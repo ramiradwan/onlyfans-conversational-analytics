@@ -143,16 +143,27 @@ def test_clock_independence_preserves_strict_challenge_validation(family, field,
     assert len(case.requests) == 1 and case.signed == []
 
 
-@pytest.mark.parametrize("field,value", [
-    ("installation_id", "invalid scope"), ("authorization_revision", 0),
-    ("installation_key_jkt", "not-a-thumbprint"), ("unexpected", "closed-object"),
-])
-def test_authorized_event_scope_validation_is_unchanged(field, value):
+@pytest.fixture
+def authorized_wait_event():
     records = json.loads((CONTRACTS / "initial-installation-handoff-v2" / "schema-cases.json").read_bytes())
-    event = copy.deepcopy(next(item["value"] for item in records if item["case_id"] == "wait-event-valid"))
-    event["scope"][field] = value
+    return next(item["value"] for item in records if item["case_id"] == "wait-event-valid")
+
+
+@pytest.mark.parametrize("prefix", ["-", "_"])
+def test_authorized_event_accepts_base64url_thumbprint_prefixes(authorized_wait_event, prefix):
+    authorized_wait_event["scope"]["installation_key_jkt"] = prefix + "A" * 42
+    assert validate_wait_event(authorized_wait_event) == authorized_wait_event
+
+
+@pytest.mark.parametrize("field,value", [
+    ("installation_id", "invalid scope"), ("installation_id", "_installation"),
+    ("authorization_revision", 0), ("installation_key_jkt", "not-a-thumbprint"),
+    ("installation_key_jkt", "A" * 42 + "B"), ("unexpected", "closed-object"),
+])
+def test_authorized_event_rejects_invalid_scope(authorized_wait_event, field, value):
+    authorized_wait_event["scope"][field] = value
     with pytest.raises(HostedGrantUnavailable):
-        validate_wait_event(event)
+        validate_wait_event(authorized_wait_event)
 
 
 @pytest.mark.parametrize("offset", [-0.05, 0, 0.05])

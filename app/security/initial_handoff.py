@@ -177,8 +177,9 @@ def validate_scope(scope: dict) -> None:
               "installation_id", "installation_key_jkt", "action_digests", "authorization_revision"}
     if not isinstance(scope, dict) or set(scope) != fields:
         raise HostedGrantUnavailable("Invalid initial scope")
+    identifiers = ("onboarding_transaction_id", "organization_id", "intended_creator_id", "installation_id")
     if (type(scope["authorization_revision"]) is not int or not 1 <= scope["authorization_revision"] <= 9007199254740991
-            or not all(valid_identifier(scope[name]) for name in fields - {"authorization_revision", "action_digests"})
+            or not all(valid_identifier(scope[name]) for name in identifiers)
             or not valid_uuid7(scope["association_request_id"])):
         raise HostedGrantUnavailable("Invalid initial scope")
     digests = scope["action_digests"]
