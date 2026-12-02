@@ -151,6 +151,11 @@ class TextAnalysisNativeAcquisition:
                      else "authorized")
         elif pending and state in ("prepared", "awaiting_browser", "unavailable", "confirmation_required"):
             state = "confirming"
+        elif (state == "unavailable" and latest is not None and latest.operation == "read"
+              and "operation_expires_at" not in record.data and "submit" not in record.data):
+            # A read can precede the first accepted prepare. Keep the original
+            # request available for an explicit retry with the same operation ID.
+            state = "prepared"
         elif expiry and _parse(expiry) <= now and state in ("awaiting_browser", "confirmation_required"):
             state = "expired" if not pending else "confirming"
         review = None

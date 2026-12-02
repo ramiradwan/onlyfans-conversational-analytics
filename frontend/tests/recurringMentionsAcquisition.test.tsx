@@ -50,6 +50,19 @@ beforeEach(() => { useUserStore.getState().actions.setUserRole('creator-ceo'); }
 afterEach(() => { cleanup(); useUserStore.getState().actions.setUserRole(null); });
 
 describe('Installed text analysis acquisition', () => {
+  it.each(['preview', 'paid'] as const)('offers an explicit retry of a locally prepared %s request', async (kind) => {
+    const pending = { ...row('prepared', kind), expires_at: null };
+    const x = setup(kind, pending);
+    render(x.view());
+    const label = kind === 'preview' ? 'Request free preview' : 'Start test checkout';
+    const retry = await screen.findByRole('button', { name: label });
+    expect(x.paths()).toEqual(['']);
+    expect(x.openEntry).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(x.openEntry).toHaveBeenCalledExactlyOnceWith(kind, entry));
+    expect(x.paths()).toEqual(['', '/prepare', '/' + id + '/browser-entry']);
+  });
+
   it.each(['paid', 'preview'] as const)('opens the fixed hosted %s entry and submits only the independently reviewed operation', async (kind) => {
     const x = setup(kind), paid = kind === 'paid', rendered = render(x.view());
     const start = paid ? 'Start test checkout' : 'Request free preview', check = paid ? 'Check payment' : 'Check preview access';
