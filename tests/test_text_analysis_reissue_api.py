@@ -81,10 +81,10 @@ def make_acquisition_fixture(http, monkeypatch, *, kind="preview", schemas=None)
     release = canonical(prepare["release_identity"])
     profiles = tuple(sorted(REQUIRED_PREVIEW if kind == "preview" else REQUIRED_LICENSE))
     selected = AcquisitionSelection(release, canonical(scope), profiles)
-    state = SimpleNamespace(paid_ready=False, consented=False, lose_prepare=False, lose_submit=False,
+    state = SimpleNamespace(paid_ready=False, consented=False, lose_prepare=False, lose_prepare_challenge=False, lose_submit=False,
                             lose_issue=False, issuance=None, adopted=None, calls=[], challenges={},
                             basis_ready=False, basis_calls=[], refuse_basis=False, retained_calls=[],
-                            current_release=release, retained_releases={release}, retained_scope=selected.expected_scope,
+                            challenge_lead=0, current_release=release, retained_releases={release}, retained_scope=selected.expected_scope,
                             retained_profiles=profiles, prepares={}, review_seconds=300)
     fixed_delivery = b'{"test_delivery":"opaque fixture"}'
 
@@ -107,8 +107,10 @@ def make_acquisition_fixture(http, monkeypatch, *, kind="preview", schemas=None)
             challenge_id = "019a1957-0000-7000-8000-" + str(len(state.challenges) + 1).zfill(12)
             challenge = dict(profile=value["profile"], purpose=value["purpose"], audience=_operation(name).audience,
                              challenge_id=challenge_id, challenge="A" * 43, request_digest=prepared.request_digest.hex(),
-                             issued_at=stamp(), expires_at=stamp(60))
+                             issued_at=stamp(state.challenge_lead), expires_at=stamp(60 + state.challenge_lead))
             state.challenges[challenge_id] = (name, proof, prepared, challenge)
+            if name.endswith("-prepare") and state.lose_prepare_challenge:
+                raise httpx.ReadError("fixture disconnect before the protected prepare")
             return reply(challenge)
         supplied = value["proof"]
         name, proof, signed_request, challenge = state.challenges.pop(supplied["challenge_id"])
@@ -128,6 +130,8 @@ def make_acquisition_fixture(http, monkeypatch, *, kind="preview", schemas=None)
         outer = dict(profile=inner["profile"], operation_id=inner["operation_id"], binding=binding)
         if kind == "paid":
             outer["terms"] = PAID_TERMS
+        if name.endswith("-read") and inner["operation_id"] not in state.prepares:
+            return reply(outer | {"state": "unavailable"})
         if name.endswith("-prepare"):
             assert state.prepares.setdefault(inner["operation_id"], inner) == inner
         if name.endswith("-prepare") or not state.paid_ready:
@@ -173,6 +177,7 @@ def make_acquisition_fixture(http, monkeypatch, *, kind="preview", schemas=None)
 
     transport = NativeAcquisitionTransport("https://provider.example", transport=httpx.MockTransport(handle))
     wire = NativeAcquisitionClient(transport, source.client.key_authority, schemas, clock=lambda: source.clock[0])
+    state.wire = wire
 
     def select(policy, selected_kind, registered, *, refresh):
         assert registered == binding
@@ -331,6 +336,78 @@ def test_native_acquisition_rejects_extended_review_before_and_after_update(http
     assert client.post(request + "/read", json={}).status_code == 409
     assert client.get(route).json()["current"]["review"] == review
     assert provider.issuance is None and provider.basis_calls == []
+
+
+def test_native_acquisition_can_retry_the_original_unreceived_prepare(http, monkeypatch, native_acquisition_case):
+    kind, schemas = native_acquisition_case
+    _, client, provider = make_acquisition_fixture(http, monkeypatch, kind=kind, schemas=schemas)
+    route = f"/api/v1/nlp/text-analysis-acquisition/{kind}"
+    provider.lose_prepare_challenge = True
+    assert client.post(route + "/prepare", json={}).status_code == 503
+    pending = client.get(route).json()["current"]
+    request = route + "/" + pending["flow_id"]
+    assert pending["state"] == "prepared"
+    assert client.post(request + "/read", json={}).json()["current"] == pending
+    assert client.get(route).json()["current"] == pending
+    assert [name for name, _ in provider.calls] == [kind + "-read"]
+    original_id = provider.calls[0][1]["operation_id"]
+
+    provider.lose_prepare_challenge = False
+    accepted = client.post(route + "/prepare", json={}).json()["current"]
+    assert accepted["flow_id"] == pending["flow_id"] and accepted["navigation_available"]
+    assert list(provider.prepares) == [original_id]
+    assert provider.adopted is None and not provider.consented
+
+    # Once the desktop has seen the hosted entry, an unavailable read cannot start it over.
+    provider.prepares.clear()
+    unavailable = client.post(request + "/read", json={}).json()["current"]
+    assert unavailable["state"] == "unavailable" and not unavailable["navigation_available"]
+    assert client.post(route + "/prepare", json={}).json()["current"] == unavailable
+    assert [name for name, _ in provider.calls] == [kind + "-read", kind + "-prepare", kind + "-read"]
+
+
+def test_native_acquisition_waits_for_a_slightly_early_challenge(http, monkeypatch, native_acquisition_case):
+    from datetime import timedelta
+
+    kind, schemas = native_acquisition_case
+    source, client, provider = make_acquisition_fixture(http, monkeypatch, kind=kind, schemas=schemas)
+    waits = []
+    def wait(seconds):
+        waits.append(seconds)
+        source.clock[0] += timedelta(seconds=seconds)
+    provider.wire.sleep = wait
+    provider.challenge_lead = 0.060
+    route = f"/api/v1/nlp/text-analysis-acquisition/{kind}/prepare"
+    response = client.post(route, json={})
+    assert response.status_code == 200 and response.json()["current"]["navigation_available"]
+    # The Provider serializes the issue time to whole milliseconds.
+    assert len(waits) == 1 and 0.059 <= waits[0] <= 0.060
+    assert [name for name, _ in provider.calls] == [kind + "-prepare"]
+
+
+@pytest.mark.parametrize("condition", ["distant", "stalled", "late_send"])
+def test_native_acquisition_keeps_the_original_proof_window(http, monkeypatch, condition):
+    _, client, provider = make_acquisition_fixture(http, monkeypatch)
+    elapsed = [0.0]
+    waits = []
+    provider.wire.monotonic = lambda: elapsed[0]
+    provider.wire.sleep = waits.append
+    if condition == "late_send":
+        request = provider.wire.transport.request
+        def delayed_request(path, body, *, maximum, before_send):
+            if path.endswith(":prepare"):
+                elapsed[0] = 60.0
+            return request(path, body, maximum=maximum, before_send=before_send)
+        monkeypatch.setattr(provider.wire.transport, "request", delayed_request)
+    else:
+        provider.challenge_lead = 1.0 if condition == "distant" else 0.060
+    response = client.post("/api/v1/nlp/text-analysis-acquisition/preview/prepare", json={})
+    assert response.status_code == 409
+    if condition == "stalled":
+        assert len(waits) == 1 and 0.059 <= waits[0] <= 0.060
+    else:
+        assert not waits
+    assert not provider.calls
 
 
 def test_native_preview_reconciles_lost_prepare_submit_and_issue_without_new_consent(http, monkeypatch):
