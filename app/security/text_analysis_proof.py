@@ -229,8 +229,7 @@ def _timestamp(value):
         raise TextAnalysisProofError("invalid_timestamp") from None
 
 
-def validate_challenge(raw: bytes, *, prepared: PreparedProofRequest, schemas: TextAnalysisSchemas,
-                       now: datetime) -> dict:
+def _bound_challenge(raw: bytes, prepared: PreparedProofRequest, schemas: TextAnalysisSchemas):
     operation = _operation(prepared.operation)
     value = _json(raw, 4096)
     schemas.require(operation.challenge_schema, value)
@@ -244,8 +243,39 @@ def validate_challenge(raw: bytes, *, prepared: PreparedProofRequest, schemas: T
     lifetime = expires - issued
     _need((timedelta(0) < lifetime <= timedelta(seconds=60)) if operation.reissue_v2 or operation.family == "paid-acquisition"
           else lifetime == timedelta(seconds=60), "challenge_lifetime")
+    return value, issued, expires
+
+
+def validate_challenge(raw: bytes, *, prepared: PreparedProofRequest, schemas: TextAnalysisSchemas,
+                       now: datetime) -> dict:
+    value, issued, expires = _bound_challenge(raw, prepared, schemas)
     _need(issued <= _now(now) < expires, "challenge_expired")
     return value
+
+
+def acquisition_proof_clock(raw, *, prepared, schemas, clock, monotonic, sleep):
+    """Wait briefly for issue time and keep the original deadline through the send."""
+    started = monotonic()
+    _need(type(started) in (int, float) and math.isfinite(started), "invalid_clock")
+    received_at = _now(clock())
+    _, issued, expires = _bound_challenge(raw, prepared, schemas)
+    budget = (expires - max(received_at, issued)).total_seconds()
+    _need(budget > 0 and issued - received_at <= timedelta(milliseconds=250), "challenge_expired")
+
+    def current():
+        tick = monotonic()
+        _need(type(tick) in (int, float) and math.isfinite(tick) and 0 <= tick - started < budget, "proof_deadline")
+        now = _now(clock())
+        _need(issued <= now < expires, "challenge_expired")
+        return now
+
+    if issued > received_at:
+        # Parsing and binding the challenge may already have used up the wait.
+        delay = (issued - max(received_at, _now(clock()))).total_seconds()
+        if delay > 0:
+            sleep(delay)
+    current()
+    return current
 
 
 def verify_proof(signature: str, *, prepared: PreparedProofRequest, challenge_id: str,

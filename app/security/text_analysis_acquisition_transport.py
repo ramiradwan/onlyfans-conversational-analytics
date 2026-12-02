@@ -1,9 +1,10 @@
 """Fixed protected routes for native text-analysis acquisition and delivery."""
 from dataclasses import dataclass
+import time
 
 from app.security.signed_objects import decode
 from app.security.text_analysis_contract import canonical, parse_json
-from app.security.text_analysis_proof import ProofContext, prepare_request, sign_request
+from app.security.text_analysis_proof import ProofContext, acquisition_proof_clock, prepare_request, sign_request
 from app.security.text_analysis_reissue import TextAnalysisReissueError
 from app.security.text_analysis_reissue_transport import TextAnalysisReissueHTTPTransport, _origin
 
@@ -67,11 +68,13 @@ def acquisition_entry_url(origin: str, kind: str, reference: str) -> str:
 
 
 class NativeAcquisitionClient:
-    def __init__(self, transport, key_authority, schemas, *, clock):
+    def __init__(self, transport, key_authority, schemas, *, clock, monotonic=time.monotonic, sleep=time.sleep):
         self.transport = transport
         self.key_authority = key_authority
         self.schemas = schemas
         self.clock = clock
+        self.monotonic = monotonic
+        self.sleep = sleep
 
     def exchange(self, operation, raw, binding, key, *, before_send):
         route = ROUTES[operation]
@@ -85,11 +88,19 @@ class NativeAcquisitionClient:
             raise NativeAcquisitionUnavailable("challenge_transport_failed") from None
         if challenge.status_code not in (200, 201):
             raise NativeAcquisitionUnavailable("challenge_unavailable")
+        proof_clock = acquisition_proof_clock(challenge.body, prepared=prepared, schemas=self.schemas,
+                                             clock=self.clock, monotonic=self.monotonic, sleep=self.sleep)
         signed = sign_request(raw, challenge.body, context=proof, key_authority=self.key_authority,
-                              schemas=self.schemas, clock=self.clock)
+                              schemas=self.schemas, clock=proof_clock, monotonic=self.monotonic)
+
+        def before_protected_send():
+            if before_send is not None:
+                before_send()
+            proof_clock()
+
         try:
             response = self.transport.request(route.operation, signed, maximum=route.response_limit,
-                                              before_send=before_send)
+                                              before_send=before_protected_send)
         except TextAnalysisReissueError:
             raise NativeAcquisitionUnavailable("acquisition_transport_failed") from None
         if response.status_code in (200, 201):
