@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+import subprocess
+import sys
 from threading import Event, Thread
 
 import pytest
@@ -8,6 +10,58 @@ import pytest
 from app.persistence import database as database_module
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owner-only file security")
+def test_interrupted_reopen_keeps_private_wal_and_shared_memory(tmp_path):
+    from app.persistence.private_files import private_file_identity
+
+    database = database_module.AuthSQLite(tmp_path / "auth.sqlite3", encryption_key=b"r" * 32)
+    with database.transaction() as connection:
+        connection.execute("CREATE TABLE sample (value INTEGER NOT NULL)")
+        connection.execute("INSERT INTO sample VALUES (42)")
+    sidecars = [database.path.with_name(database.path.name + suffix) for suffix in ("-wal", "-shm")]
+    assert not any(path.exists() for path in sidecars)
+
+    # Model power loss after SQLite has opened the WAL, before the ordinary
+    # final permission check can run. No application write is in flight.
+    program = """
+import os
+from pathlib import Path
+import sys
+from app.persistence.database import AuthSQLite
+
+database = AuthSQLite(Path(sys.argv[1]), encryption_key=b"r" * 32)
+database._restrict_permissions = lambda: os._exit(41)
+database.connect()
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", program, str(database.path)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 41, result.stderr
+    for path in sidecars:
+        assert private_file_identity(path, repair_permissions=False)
+    with closing(database_module.open_encrypted_sqlite(database.path, b"r" * 32, read_only=True)) as reader:
+        assert reader.execute("SELECT value FROM sample").fetchone()[0] == 42
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owner-only file security")
+@pytest.mark.parametrize("existing", [False, True], ids=["fresh", "converted-from-delete"])
+def test_first_wal_connection_keeps_private_sidecars_when_another_closes(tmp_path, existing):
+    from app.persistence.private_files import private_file_identity
+
+    database = database_module.AuthSQLite(tmp_path / "auth.sqlite3", encryption_key=b"r" * 32)
+    if existing:
+        with closing(database_module.open_encrypted_sqlite(database.path, b"r" * 32)) as previous:
+            previous.execute("PRAGMA journal_mode = DELETE")
+            previous.execute("CREATE TABLE sample (value INTEGER)")
+    with closing(database.connect()) as first:
+        with closing(database.connect()) as second:
+            second.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+        first.execute("BEGIN IMMEDIATE")
+        for suffix in ("-shm", "-wal"):
+            path = database.path.with_name(database.path.name + suffix)
+            assert private_file_identity(path, repair_permissions=False)
+        first.rollback()
 
 
 def test_connection_ownership_rejects_other_owners_detached_and_closed_handles(tmp_path):
@@ -167,8 +221,6 @@ def test_private_file_observation_preserves_live_sqlcipher_write_lock(tmp_path):
     """A second process must never acquire an active transaction's write lock."""
     import os
     import stat
-    import subprocess
-    import sys
     from app.persistence.private_files import PrivateFileSecurityError, private_file_identity
 
     database = database_module.ProjectionsSQLite(tmp_path / "write-lock.sqlite3", encryption_key=b"r" * 32)

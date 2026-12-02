@@ -177,6 +177,76 @@ def _windows_user_sid(advapi32: object, kernel32: object) -> str:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _windows_private_descriptor(advapi: object, user_sid: str) -> ctypes.c_void_p:
+    """Allocate the owner-only descriptor. Its caller releases it with LocalFree."""
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_uint32)]
+    convert.restype = ctypes.c_int
+    descriptor = ctypes.c_void_p()
+    if not convert(f"O:{user_sid}D:P(A;;FA;;;{user_sid})", 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return descriptor
+
+
+class _WindowsSecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("descriptor", ctypes.c_void_p),
+        ("inherit_handle", ctypes.c_int),
+    ]
+
+
+def create_private_windows_wal_files(database: Path) -> None:
+    """Create missing sidecars with their final DACL before SQLite opens the WAL."""
+    from ctypes import wintypes
+
+    # An interruption after creating SHM alone is safe for a closed database.
+    # A retained WAL, in contrast, must already have its shared-memory index.
+    missing = []
+    for suffix in ("-shm", "-wal"):
+        path = database.with_name(database.name + suffix)
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            missing.append(path)
+        else:
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PrivateFileSecurityError("private SQLite sidecar must be a regular file")
+    if not missing:
+        return
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.POINTER(_WindowsSecurityAttributes), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    try:
+        descriptor = _windows_private_descriptor(advapi, _windows_user_sid(advapi, kernel))
+        try:
+            attributes = _WindowsSecurityAttributes(ctypes.sizeof(_WindowsSecurityAttributes), descriptor, False)
+            for path in missing:
+                # GENERIC_WRITE, share read/write/delete, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+                # Never replace or truncate an existing SQLite file.
+                handle = create(str(path), 0x40000000, 1 | 2 | 4, ctypes.byref(attributes), 1, 0x80, None)
+                if handle == wintypes.HANDLE(-1).value:
+                    error = ctypes.get_last_error()
+                    if error == 80:  # ERROR_FILE_EXISTS
+                        continue
+                    raise ctypes.WinError(error)
+                if not kernel.CloseHandle(handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.LocalFree(descriptor)
+    except OSError as error:
+        raise PrivateFileSecurityError("private SQLite sidecars could not be created") from error
+
+
 def _set_windows_owner_only_acl(path: Path) -> None:
     import ctypes
 
@@ -220,14 +290,6 @@ def _set_windows_owner_only_acl(path: Path) -> None:
     if owner_sid not in (user_sid, "S-1-5-32-544"):
         raise OSError("private object belongs to another Windows owner")
 
-    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_uint32),
-    ]
-    convert.restype = ctypes.c_int
     get_dacl = advapi32.GetSecurityDescriptorDacl
     get_dacl.argtypes = [
         ctypes.c_void_p,
@@ -251,14 +313,7 @@ def _set_windows_owner_only_acl(path: Path) -> None:
         ctypes.c_void_p,
     ]
     set_security.restype = ctypes.c_uint32
-    private_descriptor = ctypes.c_void_p()
-    if not convert(
-        f"O:{user_sid}D:P(A;;FA;;;{user_sid})",
-        1,
-        ctypes.byref(private_descriptor),
-        None,
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
+    private_descriptor = _windows_private_descriptor(advapi32, user_sid)
     try:
         present = ctypes.c_int()
         defaulted = ctypes.c_int()

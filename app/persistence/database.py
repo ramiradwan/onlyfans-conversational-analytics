@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import os
 from pathlib import Path
 from threading import RLock, get_ident, local
 from typing import Callable, Iterator, TypeVar
@@ -11,6 +12,7 @@ from typing import Callable, Iterator, TypeVar
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.private_files import (
     PrivateFileSecurityError,
+    create_private_windows_wal_files,
     private_file_identity,
     reject_path_aliases,
 )
@@ -205,10 +207,24 @@ class LocalSQLite:
                         _CONNECTION_COUNTS.get(self.path, 0) + 1
                     )
         try:
-            self._configure_cipher(connection)
-            connection.row_factory = sqlite3.Row
-            connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-            journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            # The last Windows connection may unlink both sidecars. Keep its
+            # close out of the interval between private creation and WAL open.
+            with transition if os.name == "nt" else nullcontext():
+                if os.name == "nt":
+                    try:
+                        create_private_windows_wal_files(self.path)
+                    except (OSError, PrivateFileSecurityError) as error:
+                        raise SQLiteConfigurationError(
+                            f"{self.store_name} SQLite private-file security failed"
+                        ) from error
+                self._configure_cipher(connection)
+                connection.row_factory = sqlite3.Row
+                connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+                journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                if os.name == "nt":
+                    # A new or converted database defers opening the WAL until
+                    # its first read. Pin it before another connection can close.
+                    connection.execute("PRAGMA schema_version").fetchone()
             if str(journal_mode).lower() != "wal":
                 raise SQLiteConfigurationError(
                     f"{self.store_name} SQLite did not enter WAL mode: {journal_mode!r}"
