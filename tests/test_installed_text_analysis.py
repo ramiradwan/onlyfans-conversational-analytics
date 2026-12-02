@@ -152,6 +152,111 @@ def delivery(kind, owner, identity, signers, release_id, *, seat=None):
     return dict(issued_from=trusted, original_issuance_request=canonical(original), delivery=canonical(response))
 
 
+@pytest.mark.parametrize("kind", ["preview", "paid"])
+def test_installed_acquisition_prepares_and_resumes_original_entry(tmp_path, schemas, monkeypatch, kind):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    import httpx
+
+    from app.core import customer_release
+    from app.persistence.auth import SQLiteAuthenticationStore
+    from app.provisioning import claim_submission
+    from app.security.installation_key import InstallationKeyAuthority
+    from app.security.text_analysis_acquisition import PAID_TERMS
+    from app.security.text_analysis_proof import ProofContext, prepare_request, verify_proof
+    from app.services import installed_findings_configuration as configuration, nlp_distribution, nlp_setup
+    from tests import test_hosted_grants
+    from tests.test_provisioning_claim_submission import EmulatedPlatformProvider
+    from tests.test_text_analysis_reissue_transport import response
+
+    provider = EmulatedPlatformProvider()
+    enrollment = InstallationKeyAuthority(SQLiteAuthenticationStore(tmp_path/'key.sqlite3'), provider)
+    monkeypatch.setattr(test_hosted_grants, '_installation_key_reference', enrollment.ensure_ready)
+    monkeypatch.setattr(claim_submission, 'installation_proof_authority',
+                        lambda auth: InstallationKeyAuthority(auth, provider))
+    origin = 'https://provider.example'
+    monkeypatch.setattr(customer_release, 'load_customer_release_config',
+                        lambda *args, **kwargs: SimpleNamespace(hosted_api_origin=origin))
+
+    with registered(tmp_path, schemas) as (owner, identity, signers):
+        policy = identity.auth.read_bridge_session(identity.session.session_value).policy
+        monkeypatch.setattr(configuration, 'installed_execution_release', lambda: owner.release)
+        monkeypatch.setattr(nlp_setup, 'load_preparation_release', lambda: SimpleNamespace(
+            execution=owner.release, distribution_base_url='https://release.example/'))
+        descriptor, body = envelope(owner.release, signers['release'])
+        fetched = []
+
+        def fetch(_transport, path, *_args, **_kwargs):
+            fetched.append(path)
+            return descriptor
+
+        monkeypatch.setattr(nlp_distribution.ProfileDistribution, 'read', fetch)
+        installed = configuration.InstalledExecutionConfiguration(identity.auth, owner.release)
+        calls = []
+        challenge_id = '019a1957-0000-7000-8000-000000000001'
+        entry_reference = encode(b'\x01'*32)
+        proof_context = None
+        prepared = None
+
+        def handle(request):
+            nonlocal proof_context, prepared
+            path = request.url.path
+            calls.append(path)
+            message = json.loads(request.content)
+            inner = message['request']
+            assert inner['binding'] == identity.scope and inner['release_identity'] == body['release_identity']
+            now = acquisition.clock()
+            def stamp(seconds):
+                return (now + timedelta(seconds=seconds)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            if path.endswith('-proof-challenges'):
+                proof_context = ProofContext(kind+'-prepare', **identity.scope,
+                    public_key_jwk=identity.key.public_key_jwk.encode(), expected_request=canonical(inner))
+                prepared = prepare_request(canonical(inner), context=proof_context, schemas=schemas)
+                challenge = dict(profile=message['profile'], purpose=message['purpose'],
+                    audience=f'urn:bridge-clean:commercial-control-plane:text-analysis-{kind}-acquisition',
+                    challenge_id=challenge_id, challenge='A'*43, request_digest=prepared.request_digest.hex(),
+                    issued_at=stamp(0), expires_at=stamp(60))
+                return response(canonical(challenge))
+            assert verify_proof(message['proof']['signature'], prepared=prepared, challenge_id=challenge_id,
+                                challenge='A'*43, context=proof_context, schemas=schemas)
+            receipt = dict(profile=inner['profile'], operation_id=inner['operation_id'], binding=inner['binding'],
+                state='awaiting-payment' if kind == 'paid' else 'awaiting-authentication',
+                expires_at=stamp(1800), entry_reference=entry_reference)
+            if kind == 'paid':
+                receipt['terms'] = PAID_TERMS
+            return response(canonical(receipt))
+
+        monkeypatch.setattr(httpx, 'HTTPTransport', lambda **kwargs: httpx.MockTransport(handle))
+        acquisition = installed.acquisition(owner)
+        assert acquisition.status(policy, kind) == {'eligible': True, 'reason': None, 'current': None}
+        assert owner.acquisition_basis(policy)[0] is None
+        view = acquisition.prepare(policy, kind)
+        assert view['state'] == 'awaiting_browser' and view['navigation_available']
+        original = acquisition.store.get(view['flow_id'])
+        assert original.data['expected_scope']['seat_id'] == expected_installation_seat(
+            identity.identity.organization_id, identity.identity.installation_id)
+        resumed = installed.acquisition(owner)
+        assert resumed.prepare(policy, kind) == view
+        entry = f'{origin}/onboarding/text-analysis-{kind}-acquisitions/{entry_reference}'
+        assert resumed.navigation(policy, kind, view['flow_id']) == entry
+        assert resumed.store.get(view['flow_id']) == original
+        assert calls == [f'/v1/text-analysis-{kind}-acquisition-proof-challenges', f'/v1/text-analysis-{kind}-acquisitions:prepare']
+        assert fetched == ['releases/'+owner.release.desktop_sha256]
+        other = replace(policy, identity=replace(policy.identity, creator_account_id='another-creator'))
+        with pytest.raises(RuntimeAuthorizationDenied):
+            resumed.navigation(other, kind, view['flow_id'])
+        replacement = dict(body, release_identity=dict(body['release_identity'], artifact_sha256='b'*64))
+        with owner.authority.database.transaction() as db:
+            db.execute('UPDATE text_analysis_release_identities SET envelope=? WHERE desktop_sha256=?',
+                       (signed(canonical(replacement), RELEASE_TYPE, signers['release']), owner.release.desktop_sha256))
+        with pytest.raises(RuntimeAuthorizationDenied):
+            resumed.navigation(policy, kind, view['flow_id'])
+        assert not resumed.status(policy, kind)['eligible']
+        assert resumed.store.get(view['flow_id']) == original
+        assert len(calls) == 2 and len(fetched) == 1
+
+
 @pytest.mark.parametrize('kind', ['license', 'preview'])
 def test_fresh_account_adopts_exact_delivery_and_refuses_unmatched_restore(tmp_path, schemas, kind, monkeypatch):
     with registered(tmp_path, schemas) as (owner, identity, signers):

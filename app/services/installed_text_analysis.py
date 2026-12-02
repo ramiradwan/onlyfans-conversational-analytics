@@ -47,6 +47,12 @@ class InstalledTextAnalysisAuthorities(InstalledTextAnalysisRecords):
                 _need(raw == self.release_identity_in(db))
         return raw, expected_installation_seat(identity.organization_id, identity.installation_id)
 
+    def retained_acquisition_basis(self, policy, release):
+        """Recheck the journal's original signed release and the current installation seat."""
+        with self._session(policy) as (db, _, identity):
+            raw = self.retained_release_identity_in(db, release)
+            return raw, expected_installation_seat(identity.organization_id, identity.installation_id)
+
     @staticmethod
     def _same_delivery_in(db, identity, kind, confirmation, issuance, response):
         operation = _read(issuance,8192)['operation_id']
