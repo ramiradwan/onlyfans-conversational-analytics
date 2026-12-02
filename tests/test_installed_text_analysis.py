@@ -1,5 +1,6 @@
 """Release descriptors and first adoption in matched encrypted stores."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -25,7 +26,7 @@ from app.services.installed_text_analysis import InstalledTextAnalysisAuthoritie
 from tests.test_nlp_preparation_release import fixture
 from tests.test_nlp_profile_authentication import keys, sign
 from tests.test_text_analysis_delivery import SIGNED, example
-from tests.test_text_analysis_identity import make_identity_fixture
+from tests.test_text_analysis_identity import NOW, make_identity_fixture
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -110,10 +111,10 @@ def test_release_signature_binds_package_scope_and_signer(schemas):
 
 
 @contextmanager
-def registered(tmp_path, schemas, *, profile_digest=None):
+def registered(tmp_path, schemas, *, profile_digest=None, now=NOW):
     document, desktop, package, signers = release_inputs(profile_digest)
     release = parse_preparation_release(canonical(document), desktop, package).execution
-    identity = make_identity_fixture(tmp_path/'auth.sqlite3')
+    identity = make_identity_fixture(tmp_path/'auth.sqlite3', now=now)
     auth, key = identity.auth, identity.key
     auth.reserve_installation_key(InstallationKeyReservation(key.provider_name, key.provider_key_name, key.algorithm, key.created_at))
     auth.activate_installation_key(key)
@@ -301,6 +302,10 @@ def test_fresh_account_adopts_exact_delivery_and_refuses_unmatched_restore(tmp_p
 
 
 def test_first_licensed_command_activates_current_scope_and_rechecks_revocation(tmp_path, schemas, monkeypatch):
+    from fastapi import FastAPI
+    from app.api.endpoints import text_analysis_client, text_analysis_execution
+    from app.services.text_analysis_client import client_service
+    from tests.text_analysis_execution_fixture import execution_http_client
     from app.core import optional_execution
     from app.models.text_analysis_enrollment import EnrollmentCommand
     from app.nlp.profiles import artifact_closure_digest, canonical_bytes
@@ -315,7 +320,7 @@ def test_first_licensed_command_activates_current_scope_and_rechecks_revocation(
     profile = selected('mentions')
     profile_digest = profile.identity_digest()
     closure = artifact_closure_digest(tuple(a for a in profile.artifacts if a.role in ('weights', 'configuration', 'tokenizer')))
-    with registered(tmp_path, schemas, profile_digest=profile_digest) as (owner, identity, signers):
+    with registered(tmp_path, schemas, profile_digest=profile_digest, now=datetime.now(timezone.utc)) as (owner, identity, signers):
         for module in (optional_execution, selections):
             monkeypatch.setattr(module, 'installed_execution_release', lambda: owner.release)
         http_policy = lambda: identity.auth.read_bridge_session(identity.session.session_value).policy
@@ -341,9 +346,38 @@ def test_first_licensed_command_activates_current_scope_and_rechecks_revocation(
             service.command(http_policy(), command)
         ref = owner.adopt(http_policy(), **delivery('license', owner, identity, signers, manifest['release_identity']))
         before = http_policy().authorization_epoch.value
-        outcome = service.command(http_policy(), command)
-        assert outcome.current.state == 'enabled' and http_policy().authorization_epoch.value == before + 1
-        assert service.command(http_policy(), command).receipt == outcome.receipt
+        # The installed UI must recover retained requests before it enables confirmation.
+        app = FastAPI()
+        app.include_router(text_analysis_client.router)
+        app.include_router(text_analysis_execution.router)
+        fixture = SimpleNamespace(service=service, auth=identity.auth, identity=identity, http_policy=http_policy)
+        path = '/api/v1/nlp/client-intents'
+        body = command.model_dump(mode='json', by_alias=True)
+        intent = {'schema_version': 'text-analysis-client-intent.v1', 'kind': 'enrollment_command',
+                  'key': command.command_key, 'body': body}
+        with execution_http_client(fixture, app=app) as client:
+            response = client.get(path, params={'limit': 64})
+            assert response.status_code == 200 and response.json()['items'] == []
+            retained = client.post(path, json=intent)
+            assert retained.status_code == 200
+            assert client.get(path).json()['items'] == [retained.json()]
+            execution_path = '/api/v1/nlp/execution'
+            assert client.get(execution_path).json()['enrollment_id'] is None
+            enabled = client.post(execution_path, json=body)
+            assert enabled.status_code == 200 and enabled.json()['current']['state'] == 'enabled'
+            assert http_policy().authorization_epoch.value == before + 1
+            assert client.post(execution_path, json=body).json()['receipt'] == enabled.json()['receipt']
+            assert client.get(f'{execution_path}/commands/{command.command_key}').json()['receipt'] == enabled.json()['receipt']
+            assert client.get(f'{path}/enrollment_command/{command.command_key}').json() == retained.json()
+            journal = client_service()
+            with monkeypatch.context() as updated:
+                updated.setattr(selections, 'installed_execution_release', lambda: None)
+                assert client.get(path).status_code == 409
+                with pytest.raises(ValueError):
+                    journal.list(http_policy())
+        assert client_service() is None
+        with pytest.raises(ValueError):
+            journal.list(http_policy())
         binding = service.bind_current(service.current_locators()[0])
         service.authorize_binding(binding, identity.identity.creator_account_id)
         with binding.execution._fence('resume') as held:

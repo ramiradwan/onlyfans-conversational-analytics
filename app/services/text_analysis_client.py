@@ -18,8 +18,11 @@ from app.security.text_analysis_identity import TextAnalysisIdentityOwner
 
 
 class TextAnalysisClientService:
-    def __init__(self, authentication, repository, pair_owner, dependencies):
-        require_optional_execution()
+    def __init__(
+        self, authentication, repository, pair_owner, dependencies, *, installed_execution=None
+    ):
+        if installed_execution is None:
+            require_optional_execution()
         if (
             type(authentication) is not SQLiteAuthenticationStore
             or type(repository) is not ContributionRepository
@@ -36,10 +39,38 @@ class TextAnalysisClientService:
             pair_owner,
             dependencies,
         )
+        self._installed_execution = installed_execution
+        self._require_current_owner()
         self.identity = TextAnalysisIdentityOwner(authentication)
         self.store = TextAnalysisClientStore(repository, clock=authentication._clock)
 
+    def _require_current_owner(self):
+        owner = self._installed_execution
+        if owner is None:
+            return
+        from app.services.installed_text_analysis_selection import (
+            InstalledLicenseSelection,
+            require_execution_selection,
+        )
+        from app.services.text_analysis_execution import execution_service
+
+        admission = self.dependencies.preparation_admission
+        if (
+            execution_service() is not owner
+            or self.dependencies.execution_owner is not owner
+            or owner.dependencies is not self.dependencies
+            or owner.authentication is not self.authentication
+            or owner.repository is not self.repository
+            or type(owner.selection) is not InstalledLicenseSelection
+            or owner.selection.pair_owner is not self.pair_owner
+            or admission is None
+            or admission.execution != owner.selection.installed_authorities.release
+        ):
+            raise ValueError('text_analysis_client_owner_invalid')
+        require_execution_selection(owner.selection)
+
     def _current(self, db, original, baseline):
+        self._require_current_owner()
         auth = self.authentication
         try:
             session = auth._require_session_current(
@@ -149,6 +180,15 @@ _service = None
 
 
 def client_service():
+    from app.services.installed_text_analysis_selection import InstalledLicenseSelection
+    from app.services.text_analysis_execution import execution_service
+
+    owner = execution_service()
+    if owner is not None and type(owner.selection) is InstalledLicenseSelection:
+        return TextAnalysisClientService(
+            owner.authentication, owner.repository, owner.selection.pair_owner, owner.dependencies,
+            installed_execution=owner,
+        )
     return _service
 
 
