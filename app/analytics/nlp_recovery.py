@@ -69,7 +69,8 @@ class RecoveryCoordinator:
         self.findings = FindingsStore(projections.database)
         self.reader = FindingsReadContext(source, projections, authorize=self.authorize,
             clock=clock, cancellation_check=self._stop_requested)
-        projections.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch)
+        projections.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch,
+                                                 repository.origin_snapshot)
 
     def check(self):
         if self.cancelled is not None and self.cancelled():

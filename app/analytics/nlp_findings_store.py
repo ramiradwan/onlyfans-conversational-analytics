@@ -1,7 +1,9 @@
 """Bounded optional findings, claims and immutable publication inputs."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import time
@@ -94,6 +96,36 @@ class Claim:
     expires_at: float
 
 
+def _record_parts(db, profile, profile_key, record_key, raw, *, decoded=None):
+    """Read the fields from current bytes after verifying their record and full profile."""
+    if raw is None or hashlib.sha256(raw).hexdigest() != record_key:
+        raise ValueError('nlp_record_invalid')
+    frame = bytes(raw)
+    checks = getattr(db, 'record_checks', None)
+    if checks is not None:
+        keys, lock = checks
+        key = (profile_key, record_key)
+        with lock:
+            known = key in keys
+        if known and decoded is None:
+            current = json.loads(frame)
+            return current['source'], [task['result'] for task in current['tasks']]
+
+    record = v2.read_profile_record(profile, frame)
+    if decoded is not None:
+        decoded[record_key] = record
+    if checks is not None and not known:
+        # A noncanonical older frame can omit defaults. It goes through its
+        # original decoder each time, so result digests include those defaults.
+        from app.nlp.profiles import canonical_bytes
+        if frame == canonical_bytes(record):
+            with lock:
+                keys[key] = None
+                if len(keys) > 16_384:
+                    del keys[next(iter(keys))]
+    return record.source.model_dump(mode='json'), [task.result.model_dump(mode='json') for task in record.tasks]
+
+
 def checked_snapshot(db, binding, *, verify_records=True, deadline=None, decoded_records=None, verify_origins=True):
     """Verify immutable stored bytes, without granting live source access."""
     deadline = min(
@@ -115,19 +147,20 @@ def checked_snapshot(db, binding, *, verify_records=True, deadline=None, decoded
         if digest(value['coverage'][task.task]) != task.coverage_sha256:
             raise ValueError('nlp_snapshot_coverage_invalid')
     seen=set()
-    for record_digest in value['records'] if verify_records else ():
+    keys = value['records'] if verify_records else ()
+    profile_key = snapshot.profile.identity_digest() if keys else None
+    for start in range(0, len(keys), PAGE_SIZE):
         check_deadline(deadline)
-        record = db.execute('SELECT document FROM nlp_records WHERE account_ref=? AND record_digest=?',
-            (binding.account_ref, record_digest)).fetchone()
-        if record is None or hashlib.sha256(bytes(record[0])).hexdigest() != record_digest:
-            raise ValueError('nlp_record_invalid')
-        decoded=v2.read_record(bytes(record[0]))
-        if decoded.source.account_scope!=binding.account_ref or decoded.source.source_ref in seen:
-            raise ValueError('nlp_snapshot_source_invalid')
-        seen.add(decoded.source.source_ref)
-        v2.validate_record(snapshot.profile, decoded.source, bytes(record[0]))
-        if decoded_records is not None:
-            decoded_records[record_digest] = decoded
+        page = keys[start:start + PAGE_SIZE]
+        records = db.execute('SELECT wanted.value,r.document FROM json_each(?) wanted '
+                             'LEFT JOIN nlp_records r ON r.account_ref=? AND r.record_digest=wanted.value',
+                             (json.dumps(page), binding.account_ref))
+        for record_digest, raw in records:
+            check_deadline(deadline)
+            source, _ = _record_parts(db, snapshot.profile, profile_key, record_digest, raw, decoded=decoded_records)
+            if source['account_scope'] != binding.account_ref or source['source_ref'] in seen:
+                raise ValueError('nlp_snapshot_source_invalid')
+            seen.add(source['source_ref'])
     return value
 
 
@@ -640,7 +673,7 @@ class FindingsStore:
                 if current is not None and not current['scan_complete'] and not current['inventory_digest']:
                     db.execute('UPDATE nlp_accounts SET inventory_digest=? WHERE account_ref=?',
                         (inventory_digest(db,ref,deadline),ref))
-        with self.database.read() as db:
+        with self.database.read() as db, getattr(db, 'origin_snapshot', nullcontext)(partial(check_deadline, deadline)):
             db.execute('BEGIN')
             require_erasure_idle(db, ref)
             state = db.execute('SELECT * FROM nlp_accounts WHERE account_ref=?',(ref,)).fetchone()
@@ -654,29 +687,31 @@ class FindingsStore:
                 "FROM nlp_jobs j JOIN nlp_sources s USING(account_ref,source_ref) JOIN nlp_records r USING(account_ref,record_digest) "
                 "WHERE j.account_ref=? AND j.state='done' AND j.source_version=s.source_version AND j.selection_epoch=? "
                 "ORDER BY j.source_ref",(ref,state['selection_epoch']))
+            profile_key = profile.identity_digest()
             hashes={b.task:hashlib.sha256(b'nlp-task-results.v1\0') for b in profile.bindings}
             assessed={b.task:0 for b in profile.bindings}
             keys=[]
-            for row in rows:
-                check_deadline(deadline)
-                from app.analytics.nlp_contribution_origins import origin_live
-                if not origin_live(db, ref, row['record_digest']):
-                    continue
-                if len(keys)>=100_000:
-                    raise ValueError('nlp_snapshot_record_limit')
-                raw=bytes(row['document'])
-                if hashlib.sha256(raw).hexdigest()!=row['record_digest']:
-                    raise ValueError('nlp_record_invalid')
-                record=v2.read_record(raw)
-                expected=SourceBinding(account_scope=ref,source_ref=row['source_ref'],
-                    source_version=row['source_version'],speaker_ref=row['speaker_ref'])
-                v2.validate_record(profile,expected,raw)
-                keys.append(row['record_digest'])
-                for task in record.tasks:
-                    raw_task=encoded(task.result.model_dump(mode='json'))
-                    hashes[task.result.payload.task].update(len(raw_task).to_bytes(8,'big'))
-                    hashes[task.result.payload.task].update(raw_task)
-                    assessed[task.result.payload.task]+=int(task.result.payload.outcome.startswith('assessed_'))
+            from app.analytics.nlp_contribution_origins import live_origin_page
+            while page := rows.fetchmany(PAGE_SIZE):
+                origins = live_origin_page(db, ref, [row['record_digest'] for row in page],
+                                           lambda: check_deadline(deadline))
+                for row in page:
+                    check_deadline(deadline)
+                    if not origins.get(row['record_digest'], True):
+                        continue
+                    if len(keys)>=100_000:
+                        raise ValueError('nlp_snapshot_record_limit')
+                    source, results = _record_parts(db, profile, profile_key, row['record_digest'], row['document'])
+                    if source != dict(account_scope=ref, source_ref=row['source_ref'],
+                                      source_version=row['source_version'], speaker_ref=row['speaker_ref']):
+                        raise v2.NlpBoundaryError('nlp_source_binding_mismatch')
+                    keys.append(row['record_digest'])
+                    for result in results:
+                        raw_task = encoded(result)
+                        task_name = result['payload']['task']
+                        hashes[task_name].update(len(raw_task).to_bytes(8, 'big'))
+                        hashes[task_name].update(raw_task)
+                        assessed[task_name] += int(result['payload']['outcome'].startswith('assessed_'))
             abandoned=db.execute("SELECT count(*) FROM nlp_jobs WHERE account_ref=? AND state='abandoned'",(ref,)).fetchone()[0]
             tasks=[]
             coverage={}

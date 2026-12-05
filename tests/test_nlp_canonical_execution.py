@@ -597,3 +597,223 @@ def test_identity_only_lookup_cannot_authorize_missing_or_unfinished_execution(e
         x.runner.process_one(ACCOUNT)
     assert not x.adapter.requests and not rows(x,'knowledge_contributions')
     assert len(rows(x,'knowledge_jobs')) == int(unfinished)
+
+
+def test_snapshot_record_checks_bind_bytes_profile_and_read_legacy_defaults(execution, monkeypatch):
+    from app.analytics.nlp_findings_store import _record_parts
+    from app.nlp import v2
+    from threading import RLock
+
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    raw = bytes(rows(x, 'knowledge_members')[0]['document'])
+    canonical = canonical_bytes(v2.read_record(raw))
+    source = v2.read_profile_record(x.profile, canonical).source.model_dump(mode='json')
+    fake = SimpleNamespace(record_checks=({}, RLock()))
+    checked = v2.read_profile_record
+    calls = []
+
+    def observed(*args):
+        calls.append(1)
+        return checked(*args)
+
+    monkeypatch.setattr(v2, 'read_profile_record', observed)
+    def read(raw, key=None, profile=None):
+        profile = profile or x.profile
+        return _record_parts(fake, profile, profile.identity_digest(),
+                             key or hashlib.sha256(raw).hexdigest(), raw)
+    first = read(canonical)
+    assert first[0] == source and first == read(canonical) and len(calls) == 1
+    with pytest.raises(ValueError, match='nlp_record_invalid'):
+        read(canonical+b' ', key=hashlib.sha256(canonical).hexdigest())
+    with pytest.raises(ValueError, match='nlp_profile_mismatch'):
+        read(canonical, profile=x.profile.model_copy(update={'revision':'other'}))
+    legacy = json.loads(canonical)
+    del legacy['tasks'][0]['result']['payload']['task_contract']
+    old = json.dumps(legacy).encode()
+    assert first == read(old) == read(old)
+    assert len(calls) == 4
+
+
+def _unrelated_writes(x, *, account='synthetic-other-owner'):
+    database = x.repository.database
+    with database.transaction() as db:
+        db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)',
+                   (account, 1, x.f.clock.now.isoformat()))
+        db.execute('INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,'
+                   'content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at) '
+                   'SELECT ?,chat_id,record_kind,platform_user_id,content_hash,winning_stream_epoch,'
+                   'winning_source_seq,is_deleted,updated_at FROM account_chats WHERE creator_account_id=?',
+                   (account, ACCOUNT))
+
+    def commit(sequence):
+        with database.transaction() as db:
+            db.execute('INSERT INTO account_messages(creator_account_id,message_id,chat_id,'
+                       'sender_platform_user_id,text,sent_at,direction,content_hash,winning_stream_epoch,'
+                       'winning_source_seq,is_deleted,updated_at) '
+                       'SELECT ?,?,chat_id,sender_platform_user_id,text,sent_at,direction,content_hash,'
+                       'winning_stream_epoch,?,is_deleted,updated_at FROM account_messages '
+                       'WHERE creator_account_id=? AND message_id=?',
+                       (account, f'new-{sequence}', sequence, ACCOUNT, 'm-0-0'))
+            db.execute('UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?',
+                       (account,))
+    return commit
+
+
+def test_startup_keeps_verified_generation_during_unrelated_commit(execution, monkeypatch):
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    assert x.runner.publish_pending(ACCOUNT).changed
+    generation = x.f.stores.database.active_generation(ACCOUNT).generation_id
+    commit = _unrelated_writes(x)
+    verify = x.repository._origin_is_live_in
+    committed = False
+
+    def verify_with_concurrent_commit(*args):
+        nonlocal committed
+        result = verify(*args)
+        if not committed:
+            assert result == 1
+            commit(1)
+            committed = True
+        return result
+
+    monkeypatch.setattr(x.repository, '_origin_is_live_in', verify_with_concurrent_commit)
+    assert x.f.stores.projections.reconcile_startup() == dict(retired=0, activated=0, completed=0, cancelled=0)
+    assert committed
+    assert x.f.stores.database.active_generation(ACCOUNT).generation_id == generation
+
+
+@pytest.mark.parametrize('same_account', [False, True])
+def test_retained_proof_completes_during_steady_writes(execution, monkeypatch, same_account):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import time
+
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    frozen = x.runner.frozen_pipeline(ACCOUNT).nlp_findings
+    with x.repository.database.transaction() as db:
+        db.execute('INSERT INTO text_analysis_account_current VALUES(?,?,?,?,?)',
+                   (x.context.installation_id, ACCOUNT, x.context.principal_id, 1, x.enrollment.enrollment_id))
+    if same_account:
+        def commit(sequence):
+            with x.repository.database.transaction() as db:
+                insert_message(db, 'chat-0', f'new-{sequence}', x.f.clock.now, sequence)
+                advance(db)
+    else:
+        commit = _unrelated_writes(x)
+
+    start, ongoing, stop = Event(), Event(), Event()
+
+    def write_until_finished():
+        if not start.wait(5):
+            return 0
+        sequence = 0
+        while not stop.is_set():
+            sequence += 1
+            commit(sequence)
+            if sequence >= 3:
+                ongoing.set()
+            stop.wait(0.05)
+        return sequence
+
+    verify = x.repository._origin_is_live_in
+
+    def verify_during_writes(*args):
+        result = verify(*args)
+        start.set()
+        assert ongoing.wait(5)
+        return result
+
+    monkeypatch.setattr(x.repository, '_origin_is_live_in', verify_during_writes)
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        writes = writer.submit(write_until_finished)
+        started = time.monotonic()
+        try:
+            assert x.owner.retained_anchor(x.runner.findings, frozen)
+        finally:
+            stop.set()
+            start.set()
+        assert writes.result() >= 3
+        assert time.monotonic() - started < 30
+
+
+def test_source_edit_during_retained_proof_cannot_acknowledge_old_findings(execution, monkeypatch):
+    from app.analytics.errors import CanonicalRevisionChanged
+    from app.analytics.nlp_findings_store import checked_snapshot
+
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    pipeline = x.runner.frozen_pipeline(ACCOUNT)
+    candidate = pipeline.build_candidate(ACCOUNT)
+    with x.f.stores.database.read() as db:
+        old_records = checked_snapshot(db, pipeline.nlp_findings)['records']
+    assert len(old_records) == 1
+    before = x.runner.findings.state(ACCOUNT)
+    verify = x.repository._origin_is_live_in
+    edited = False
+
+    def verify_during_edit(*args):
+        nonlocal edited
+        result = verify(*args)
+        if not edited:
+            assert result == 1
+            with x.repository.database.transaction() as db:
+                db.execute("UPDATE account_messages SET text='revised synthetic text',content_hash='edited' "
+                           "WHERE creator_account_id=? AND message_id=?", (ACCOUNT, 'm-0-0'))
+                advance(db)
+            edited = True
+        return result
+
+    monkeypatch.setattr(x.repository, '_origin_is_live_in', verify_during_edit)
+    with pytest.raises((ValueError, CanonicalRevisionChanged)) as refusal:
+        pipeline.publish_candidate(candidate)
+    if isinstance(refusal.value, ValueError):
+        assert str(refusal.value) in ('nlp_snapshot_stale', 'nlp_origin_retired')
+    assert edited
+    assert x.runner.findings.state(ACCOUNT)['acknowledged_revision'] == before['acknowledged_revision']
+    assert x.f.stores.database.active_generation(ACCOUNT) is None
+
+    followup = x.runner.frozen_pipeline(ACCOUNT)
+    with x.f.stores.database.read() as db:
+        assert not checked_snapshot(db, followup.nlp_findings)['records']
+    assert followup.publish_candidate(followup.build_candidate(ACCOUNT)).changed
+    after = x.runner.findings.state(ACCOUNT)
+    assert after['notification_revision'] > before['notification_revision']
+    assert after['acknowledged_revision'] == after['notification_revision']
+
+
+@pytest.mark.parametrize('slow', ['open', 'cleanup'])
+def test_retained_anchor_deadline_includes_snapshot_open_and_cleanup(execution, monkeypatch, slow):
+    from contextlib import contextmanager
+    from app.analytics import nlp_canonical_execution, nlp_findings_store
+
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    frozen = x.runner.frozen_pipeline(ACCOUNT).nlp_findings
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+    monkeypatch.setattr(nlp_canonical_execution, 'time', clock)
+    monkeypatch.setattr(nlp_findings_store, 'time', clock)
+    snapshot = x.repository.origin_snapshot
+    verify = nlp_canonical_execution.require_current_snapshot
+
+    @contextmanager
+    def slow_snapshot(*args, **kwargs):
+        outer = getattr(x.repository._origin_reader, 'proof', None) is None
+        if outer and slow == 'open':
+            clock.now += 2
+        with snapshot(*args, **kwargs) as result:
+            yield result
+        if outer and slow == 'cleanup':
+            clock.now += 2
+
+    def slow_verify(*args, **kwargs):
+        if not kwargs.get('verify_records', True):
+            clock.now += 29
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(x.repository, 'origin_snapshot', slow_snapshot)
+    monkeypatch.setattr(nlp_canonical_execution, 'require_current_snapshot', slow_verify)
+    with pytest.raises(ValueError, match='nlp_findings_deadline'):
+        x.owner.retained_anchor(x.runner.findings, frozen)

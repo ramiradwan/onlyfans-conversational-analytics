@@ -221,7 +221,8 @@ class ProjectionsDatabase(ProjectionsSQLite):
         migrations_dir: str | Path | None, contributions=None,
     ) -> None:
         if contributions is not None:
-            self.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch)
+            self.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch,
+                                           contributions.origin_snapshot)
         super().__init__(
             path,
             busy_timeout_ms=busy_timeout_ms,
@@ -230,6 +231,8 @@ class ProjectionsDatabase(ProjectionsSQLite):
         self.migrations_dir = Path(
             migrations_dir or Path(__file__).with_name("sql")
         )
+        # Digests of immutable findings whose bytes and full profile were verified.
+        self._record_checks = {}, RLock()
         self._wal_anchor_lock = RLock()
         self._wal_anchor = None
         self.migration_runner = _AnalyticsMigrationRunner(
@@ -240,6 +243,8 @@ class ProjectionsDatabase(ProjectionsSQLite):
     def connect(self):
         connection = super().connect()
         try:
+            connection.origin_snapshot = getattr(self, '_origin_snapshot', nullcontext)
+            connection.record_checks = self._record_checks
             connection.create_function('nlp_origin_live', 5, self._contribution_origin_live)
             connection.create_function('nlp_origin_epoch', 2, self._contribution_origin_epoch)
             connection.execute("PRAGMA wal_autocheckpoint=0")
@@ -264,8 +269,9 @@ class ProjectionsDatabase(ProjectionsSQLite):
         except Exception:
             return None
 
-    def bind_contribution_origins(self, checker, epoch_checker):
+    def bind_contribution_origins(self, checker, epoch_checker, origin_snapshot=nullcontext):
         """Bind a trusted current canonical owner; no path is read from stored metadata."""
+        self._origin_snapshot = origin_snapshot
         self._contribution_origin_checker = checker
         self._contribution_epoch_checker = epoch_checker
 

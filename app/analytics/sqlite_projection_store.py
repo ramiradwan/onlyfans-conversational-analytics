@@ -136,7 +136,8 @@ class SQLiteAnalyticsProjectionStore:
         if isinstance(database, ProjectionsDatabase):
             self.database = database
             if contributions is not None:
-                self.database.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch)
+                self.database.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch,
+                                                    contributions.origin_snapshot)
         elif reconcile:
             def read_startup(connection):
                 return self._read_startup_generations(connection), connection._secured_file_identity
