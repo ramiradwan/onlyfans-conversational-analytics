@@ -14,7 +14,7 @@ from app.analytics.errors import InvalidAnalyticsRequest, ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.nlp_read_projection import frozen_labels
 from app.analytics.query_runtime import QuestionResources
-from app.analytics.nlp_processing import FindingsRunner
+from app.analytics.nlp_processing import FindingsRunner, _ReconciliationResult
 from app.analytics.opaque_refs import account_ref
 from app.models.insights import FindingsCategoryFilter, FindingsRequest
 from app.nlp.profiles import AnalysisProfile
@@ -529,7 +529,10 @@ def test_baseline_and_pre_inventory_snapshot_are_unavailable(ready, monkeypatch)
         db.execute(
             "UPDATE nlp_accounts SET availability_revision=availability_revision+1,notification_revision=notification_revision+1"
         )
-    monkeypatch.setattr(ready.runner, "reconcile", lambda account: None)
+    def unreconciled(account):
+        return _ReconciliationResult(False, ready.runner.findings.state(account)["notification_revision"])
+
+    monkeypatch.setattr(ready.runner, "reconcile", unreconciled)
     legacy = ready.runner.publish_pending(ACCOUNT)
     request = ready.request.model_copy(
         update={

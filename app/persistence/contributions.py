@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import local
 from uuid import uuid4
 
 from app.models.knowledge_contributions import (
@@ -15,10 +16,27 @@ from app.models.knowledge_contributions import (
 )
 from app.nlp import v2
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
+from app.persistence import sqlite_api
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
 MAX_MEMBERS = 4096
 PAGE_SIZE = 64
+
+
+class OriginCheckerUnavailable(ValueError):
+    """The canonical owner could not prove current origin status."""
+
+
+class OriginSnapshotChanged(OriginCheckerUnavailable):
+    """Previously verified origins changed during the proof."""
+
+
+@dataclass(slots=True)
+class _OriginRead:
+    connection: object
+    store_id: str | None
+    verified: dict = field(default_factory=dict)
+    earliest_expiry: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +103,7 @@ class ContributionRepository:
             raise ValueError('knowledge_storage_limit_invalid')
         self.database, self.clock, self.max_storage_bytes = database, clock, max_storage_bytes
         self.source_guard = source_guard
+        self._origin_reader = local()
 
     def _budget(self, *, wall_clock_ms=None):
         if self.source_guard is None:
@@ -509,46 +528,104 @@ class ContributionRepository:
         with self.read_committed(contribution_id, policy=policy) as (_, manifest, _, _):
             return manifest
 
-    def origin_is_live(self, store_id, contribution_id, manifest_sha256, account_ref, record_sha256):
-        """A fresh storage fact, not an authorization decision or cached lease.
-
-        Immutable sealed membership makes this an indexed member lookup; it
-        does not rehash every result in a contribution for each derived row.
-        """
-        if self.source_guard is None:
-            return None
-        with self.database.read() as db:
+    @contextmanager
+    def origin_snapshot(self, check=lambda: None):
+        """Share one canonical read and recheck verified origins if the database advances."""
+        if getattr(self._origin_reader, 'proof', None) is not None:
+            yield
+            return
+        with closing(self.database.connect()) as db:
             db.execute('PRAGMA busy_timeout=250')
             db.execute('BEGIN')
-            identity = db.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()
-            if identity is None or identity[0] != store_id:
-                return None
-            row = db.execute('SELECT c.manifest,c.manifest_sha256,c.source_valid_until,j.spec,j.profile,j.state FROM knowledge_contributions c '
-                             'JOIN knowledge_jobs j USING(job_id) WHERE c.contribution_id=?', (contribution_id,)).fetchone()
-            if row is None:
-                return 0
-            if row['state'] != 'committed' or row['manifest_sha256'] != manifest_sha256 or _sha(bytes(row['manifest'])) != manifest_sha256:
-                return 0
-            manifest, spec = _load(ContributionManifest, row['manifest']), _load(JobSpec, row['spec'])
-            if (manifest.scope_sha256 != record_digest(spec) or manifest.contribution_id != contribution_id
-                    or manifest.source_valid_until != row['source_valid_until']
-                    or (manifest.source_valid_until is not None and manifest.source_valid_until <= self.clock())):
-                return 0
-            member = db.execute("SELECT m.document,m.identity,s.document AS source FROM knowledge_members m INDEXED BY knowledge_member_digest "
-                "JOIN knowledge_sources s USING(job_id,ordinal) WHERE m.job_id=? AND json_extract(m.identity,'$.record_sha256')=?",
-                (spec.job_id, record_sha256)).fetchone()
-            if member is None:
-                return 0
-            source = _load(SourceMemberSpec, member['source'])
-            if source.source.account_scope != account_ref or _sha(bytes(member['document'])) != record_sha256:
-                return 0
+            version = db.execute('PRAGMA data_version').fetchone()[0]
+            store = db.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()
+            proof = _OriginRead(db, store[0] if store else None)
+            self._origin_reader.proof = proof
             try:
-                self._source(db, spec, source, self.source_guard.origin_budget())
-            except ValueError as error:
-                if str(error) in ('knowledge_source_changed', 'knowledge_source_expired'):
-                    return 0
-                raise
-            return int(manifest.source_valid_until is None or manifest.source_valid_until > self.clock())
+                yield
+            finally:
+                del self._origin_reader.proof
+            db.rollback()
+            if proof.verified and db.execute('PRAGMA data_version').fetchone()[0] != version:
+                self._recheck_origin_read_set(proof, check)
+            if proof.earliest_expiry is not None and proof.earliest_expiry <= self.clock():
+                raise ValueError('nlp_origin_retired')
+
+    def _recheck_origin_read_set(self, proof, check):
+        # The global version only selects a recheck on one fresh read transaction.
+        db = proof.connection
+        try:
+            db.execute('BEGIN')
+            store = db.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()
+            if store is None or store[0] != proof.store_id:
+                raise OriginSnapshotChanged('nlp_snapshot_stale')
+            for key in proof.verified:
+                try:
+                    check()
+                except ValueError as error:
+                    raise OriginCheckerUnavailable(*error.args) from error
+                try:
+                    live = self._origin_is_live_in(proof, key)
+                except ValueError as error:
+                    raise OriginSnapshotChanged('nlp_snapshot_stale') from error
+                if live != 1:
+                    raise OriginSnapshotChanged('nlp_snapshot_stale')
+        except sqlite_api.Error as error:
+            raise OriginCheckerUnavailable('nlp_origin_checker_unavailable') from error
+        finally:
+            db.rollback()
+
+    def origin_is_live(self, store_id, contribution_id, manifest_sha256, account_ref, record_sha256):
+        if self.source_guard is None:
+            return None
+        with self.origin_snapshot():
+            proof = self._origin_reader.proof
+            if proof.store_id is None or proof.store_id != store_id:
+                return None
+            key = contribution_id, manifest_sha256, account_ref, record_sha256
+            if proof.verified.get(key, 0) > self.clock():
+                return 1
+            return self._origin_is_live_in(proof, key)
+
+    def _origin_is_live_in(self, proof, key):
+        contribution_id, manifest_sha256, account_ref, record_sha256 = key
+        db = proof.connection
+        row = db.execute('SELECT c.manifest,c.manifest_sha256,c.source_valid_until,j.spec,j.profile,j.state FROM knowledge_contributions c '
+                         'JOIN knowledge_jobs j USING(job_id) WHERE c.contribution_id=?', (contribution_id,)).fetchone()
+        if row is None:
+            return 0
+        if row['state'] != 'committed' or row['manifest_sha256'] != manifest_sha256 or _sha(bytes(row['manifest'])) != manifest_sha256:
+            return 0
+        manifest, spec = _load(ContributionManifest, row['manifest']), _load(JobSpec, row['spec'])
+        if (manifest.scope_sha256 != record_digest(spec) or manifest.contribution_id != contribution_id
+                or manifest.source_valid_until != row['source_valid_until']
+                or (manifest.source_valid_until is not None and manifest.source_valid_until <= self.clock())):
+            return 0
+        member = db.execute("SELECT m.document,m.identity,s.document AS source FROM knowledge_members m INDEXED BY knowledge_member_digest "
+            "JOIN knowledge_sources s USING(job_id,ordinal) WHERE m.job_id=? AND json_extract(m.identity,'$.record_sha256')=?",
+            (spec.job_id, record_sha256)).fetchone()
+        if member is None:
+            return 0
+        source = _load(SourceMemberSpec, member['source'])
+        if source.source.account_scope != account_ref or _sha(bytes(member['document'])) != record_sha256:
+            return 0
+        try:
+            live = self._source(db, spec, source, self.source_guard.origin_budget())
+        except ValueError as error:
+            if str(error) in ('knowledge_source_changed', 'knowledge_source_expired'):
+                return 0
+            raise
+        from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
+        expiry = live.sent_at.timestamp() + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
+        if manifest.source_valid_until is not None:
+            expiry = min(expiry, manifest.source_valid_until)
+        if expiry <= self.clock():
+            return 0
+        # Each positive observation belongs to this proof's read set.
+        proof.verified[key] = expiry
+        if proof.earliest_expiry is None or expiry < proof.earliest_expiry:
+            proof.earliest_expiry = expiry
+        return 1
 
     def origin_epoch(self, store_id, account_ref):
         with self.database.read() as db:

@@ -125,7 +125,9 @@ async def test_scoped_cleanup_finds_historical_records_without_locators_and_keep
     assert r.process_one(ACCOUNT)
     # This retained generation predates optional source-status metadata.
     original_reconcile = r.reconcile
-    r.reconcile = lambda account: None
+    r.reconcile = lambda account: processing._ReconciliationResult(
+        True, r.findings.state(account)["notification_revision"]
+    )
     with fixture.stores.database.transaction() as db:
         db.execute("UPDATE nlp_sources SET read_metadata=''")
     assert r.publish_pending(ACCOUNT).changed

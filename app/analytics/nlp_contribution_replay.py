@@ -27,7 +27,8 @@ def replay_contribution(repository, findings, contribution_id, *, policy, after_
         budget = repository._budget()
         mentions = any(binding.task == 'concept_mentions' for binding in profile.bindings)
         store_id = canonical.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()[0]
-        findings.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch)
+        findings.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch,
+                                                 repository.origin_snapshot)
         rows = canonical.execute('SELECT s.document AS source,m.document AS record FROM knowledge_sources s '
             'JOIN knowledge_members m USING(job_id,ordinal) WHERE s.job_id=? AND s.ordinal>? ORDER BY s.ordinal LIMIT ?',
             (spec.job_id, after_ordinal, limit)).fetchall()

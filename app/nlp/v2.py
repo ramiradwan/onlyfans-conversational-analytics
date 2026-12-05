@@ -377,11 +377,16 @@ def encode_record(record: EnrichmentRecord) -> bytes:
     return frame
 
 
-def validate_record(profile: AnalysisProfile, source: SourceBinding, frame: bytes) -> EnrichmentRecord:
-    """Conservative reuse requires the complete current profile and source binding."""
+def read_profile_record(profile: AnalysisProfile, frame: bytes) -> EnrichmentRecord:
     record = read_record(frame)
     if not isinstance(record, EnrichmentRecord) or record.profile != profile:
         raise NlpBoundaryError("nlp_profile_mismatch")
+    return record
+
+
+def validate_record(profile: AnalysisProfile, source: SourceBinding, frame: bytes) -> EnrichmentRecord:
+    """Conservative reuse requires the complete current profile and source binding."""
+    record = read_profile_record(profile, frame)
     if record.source != source:
         raise NlpBoundaryError("nlp_source_binding_mismatch")
     return record

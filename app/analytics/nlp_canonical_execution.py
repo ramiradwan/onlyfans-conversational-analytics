@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
+import json
 import time
 
 from app.analytics.identity import source_identity
 from app.analytics.nlp_contribution_replay import replay_contribution
-from app.analytics.nlp_findings_store import source_binding, require_current_snapshot, MAX_LOCATORS, check_deadline
+from app.analytics.nlp_findings_store import (
+    MAX_LOCATORS, VERIFICATION_SECONDS, check_deadline, require_current_snapshot, source_binding,
+)
 from app.models.knowledge_contributions import AttemptToken, InputIdentity, SourceMemberSpec, inventory_digest, record_digest
 from app.models.text_analysis_jobs import JobPlan
 from app.nlp.profiles import canonical_bytes
@@ -134,10 +138,14 @@ class CanonicalFindingsExecution:
     def retained_anchor(self, findings, frozen):
         """Check live membership of the exact frozen inventory in this enrollment."""
         with self.authority_store.database.dependency_authority_gate:
-            return self._retained_anchor(findings, frozen)
+            deadline = time.monotonic() + VERIFICATION_SECONDS
+            with self.repository.origin_snapshot(partial(check_deadline, deadline)):
+                check_deadline(deadline)
+                anchored = self._retained_anchor(findings, frozen, deadline)
+            check_deadline(deadline)
+            return anchored
 
-    def _retained_anchor(self, findings, frozen):
-        deadline=time.monotonic()+30
+    def _retained_anchor(self, findings, frozen, deadline):
         with self.repository.database.read() as db:
             store_id=db.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()[0]
         candidates=[]
@@ -145,16 +153,18 @@ class CanonicalFindingsExecution:
             value=require_current_snapshot(db,frozen,deadline=deadline)
             if len(value['records']) > MAX_LOCATORS:
                 raise ValueError('nlp_recovery_record_limit')
-            for key in value['records']:
+            keys = value['records']
+            for start in range(0, len(keys), 64):
                 check_deadline(deadline)
-                cursor=db.execute('SELECT contribution_id,manifest_sha256 FROM nlp_record_origins '
-                    'WHERE account_ref=? AND record_digest=? AND canonical_store_id=?',
-                    (frozen.account_ref,key,store_id))
-                while page:=cursor.fetchmany(64):
-                    for row in page:
-                        candidates.append(_RetainedOrigin(key,row['contribution_id'],row['manifest_sha256']))
-                        if len(candidates) > MAX_LOCATORS:
-                            raise ValueError('nlp_recovery_record_limit')
+                page = keys[start:start + 64]
+                rows = db.execute('SELECT o.record_digest,o.contribution_id,o.manifest_sha256 '
+                    'FROM json_each(?) wanted CROSS JOIN nlp_record_origins o WHERE o.account_ref=? '
+                    'AND o.record_digest=wanted.value AND o.canonical_store_id=?',
+                    (json.dumps(page), frozen.account_ref, store_id))
+                for row in rows:
+                    candidates.append(_RetainedOrigin(*row))
+                    if len(candidates) > MAX_LOCATORS:
+                        raise ValueError('nlp_recovery_record_limit')
         anchored=False
         for candidate in candidates:
             check_deadline(deadline)

@@ -69,7 +69,8 @@ class RecoveryCoordinator:
         self.findings = FindingsStore(projections.database)
         self.reader = FindingsReadContext(source, projections, authorize=self.authorize,
             clock=clock, cancellation_check=self._stop_requested)
-        projections.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch)
+        projections.database.bind_contribution_origins(repository.origin_is_live, repository.origin_epoch,
+                                                 repository.origin_snapshot)
 
     def check(self):
         if self.cancelled is not None and self.cancelled():
@@ -262,6 +263,7 @@ class RecoveryCoordinator:
         pipeline = FrozenFindingsPipeline(self.source, projections=self.projections, clock=self.clock,
             nlp_findings=frozen, nlp_authorize=partial(self.authorize, ticket.account),
             nlp_admit=partial(self.reader._publication_admission, ticket.account),
+            notification_revision=state['notification_revision'],
             on_published=partial(self.findings.acknowledge, ticket.account, state['notification_revision']),
             dependency_guard=partial(self.visibility, ticket))
         candidate = pipeline.build_candidate(ticket.account, cancellation_check=self._stop_requested)

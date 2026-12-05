@@ -405,6 +405,29 @@ def test_origin_retirement_fences_saved_publication_freeze_and_bounded_erasure(d
     assert replay_contribution(repo, findings, other.contribution_id, policy=policy)['imported'] == 0
 
 
+@pytest.mark.parametrize("event", ["edit", "expiry"])
+def test_origin_read_refuses_changes_before_its_result_is_used(data, event):
+    from app.models.knowledge_contributions import record_digest
+    from app.analytics.opaque_refs import account_ref
+
+    fixture, repo, _, _, _, _, _ = data
+    spec, manifest, frames = _additional(data, ["origin-proof"])
+    with repo.database.read() as db:
+        store = db.execute("SELECT store_id FROM knowledge_store_identity").fetchone()[0]
+    key = store, spec.contribution_id, record_digest(manifest), account_ref(ACCOUNT), hashlib.sha256(frames[0]).hexdigest()
+    with pytest.raises(ValueError, match="nlp_snapshot_stale" if event == "edit" else "nlp_origin_retired"):
+        with repo.origin_snapshot():
+            assert repo.origin_is_live(*key) == 1
+            assert repo.origin_is_live(*key) == 1
+            if event == "edit":
+                with repo.database.transaction() as writer:
+                    writer.execute("UPDATE account_messages SET text='revised fictional source' WHERE creator_account_id=?",
+                                   (ACCOUNT,))
+            else:
+                fixture.clock.now += timedelta(days=91)
+    assert repo.origin_is_live(*key) == 0
+
+
 def test_origin_lookup_uses_digest_index_constant_query_count_and_fresh_ttl(data, monkeypatch):
     f, repo, _, _, _, _, policy = data
     spec, manifest, frames = _additional(data, [f'bounded-{i}' for i in range(16)])
