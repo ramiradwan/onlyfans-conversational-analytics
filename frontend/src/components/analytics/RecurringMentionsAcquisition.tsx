@@ -87,21 +87,35 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
     } catch { if (valid()) setFailed(true); }
     finally { running.current = false; if (valid()) setBusy(false); }
   }
-  if (!canAcquire && !flow && !acquired) return null;
+  const visible = Boolean(canAcquire || flow || acquired);
+  useEffect(() => {
+    if (!paid || !visible) return;
+    function focusUnlock() {
+      if (window.location.hash !== '#unlock') return;
+      const card = document.getElementById('unlock');
+      if (!card) return;
+      card.focus();
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    }
+    focusUnlock();
+    window.addEventListener('hashchange', focusUnlock);
+    return () => window.removeEventListener('hashchange', focusUnlock);
+  }, [paid, visible]);
+  if (!visible) return null;
   const available = acquired && (!status || status.reason === 'already_acquired' || flow?.state === 'adopted');
   const eligible = Boolean(canAcquire && status?.eligible && !acquired && api.supported());
   const checkLabel = paid ? 'Check payment' : 'Check preview access';
   const initialLabel = paid ? 'Start test checkout' : 'Request free preview';
   const openLabel = paid ? 'Open test checkout' : 'Sign in';
   const state = flow?.state;
-  return <Panel component="section" aria-label={paid ? 'Full report purchase' : 'Preview access'}>
+  return <Panel component="section" id={paid ? 'unlock' : undefined} tabIndex={paid ? -1 : undefined} aria-label={paid ? 'Full report purchase' : 'Preview access'}>
     <SectionHeader title={paid ? 'Full report on recurring mentions' : 'One free preview'} />
     <Stack spacing={1.5}>
       {available ? <Typography role="status">{paid ? 'You’ve activated the text analysis module on this computer.' : 'One preview is available on this computer.'}</Typography> : <>
         {(!flow || terminal || state === 'prepared') && (paid ? <>
           <Typography>This one-time €9.99 test purchase covers version 1 of the text analysis module, including updates to that version. Use test payment details in Stripe. No real money is charged.</Typography>
-          <Typography variant="body2">After checkout, return to Dipsy to activate the module on this computer. You can read your saved reports without activating it. If you choose to download a model, Dipsy asks you to confirm that separately.</Typography>
-        </> : <Typography>Sign in, then confirm in Dipsy to allow one preview on this computer. Your preview counts the first time Dipsy shows you a usable result. If there’s nothing to show, you keep your preview.</Typography>)}
+          <Typography variant="body2">After checkout, return to the app to activate the module on this computer. You can read your saved reports without activating it. If you choose to download a model, the app asks you to confirm that separately.</Typography>
+        </> : <Typography>Sign in, then confirm in the app to allow one preview on this computer. Your preview counts the first time the app shows you a usable result. If there’s nothing to show, you keep your preview.</Typography>)}
         {state === 'awaiting_browser' && <Typography role="status">{paid ? 'Finish the test checkout in your browser. Then return here and choose Check payment.' : 'Complete sign-in in your browser, then check preview access here.'}</Typography>}
         {state === 'confirmation_required' && flow?.review && <Typography role="status">
           {paid ? 'Your test payment is confirmed. Activate the module to run new analyses on this computer.' : 'You can now authorize one preview on this computer.'}
@@ -109,7 +123,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
         {(state === 'confirming' || state === 'authorized') && <Typography role="status">The request is being verified. Check its outcome to finish.</Typography>}
         {state === 'adopted' && <Typography role="status">Access was saved on this computer. Check module access for its current availability.</Typography>}
         {terminal && <Typography role="status">{paid ? 'The checkout request' : 'The preview request'} {state === 'expired' ? 'expired.' : 'was cancelled.'}</Typography>}
-        {(failed || state === 'unavailable') && <Alert severity="warning">Dipsy couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
+        {(failed || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           {!failed && eligible && (!flow || terminal || state === 'prepared' || state === 'awaiting_browser' && !flow.navigation_available) &&
             <Button variant="contained" disabled={busy} onClick={() => void act('begin')}>{initialLabel}</Button>}

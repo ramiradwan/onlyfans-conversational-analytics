@@ -73,7 +73,7 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
       } catch (error) {
         if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
         if (error instanceof FindingsClientError || error instanceof FindingsContractError) throw error;
-        throw new FindingsClientError('error', 'Dipsy could not be reached.');
+        throw new FindingsClientError('error', 'The app could not be reached.');
       } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
     },
   };

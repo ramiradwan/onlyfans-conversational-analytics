@@ -249,7 +249,7 @@ function render(model) {
   for (const id of ['start-choice', 'desktop-entry', 'mode-choice', 'access-card', 'journey-card', 'legal-unavailable']) show(id, false);
   const recoveryExhausted = failed && !waitingForWorkspace && (!status || !legal) && model.connectionRecovery === 'exhausted';
   renderLoading(status && legal && !waitingForWorkspace ? status : null, failed, model.connectionRecovery, {
-    unavailableMessage: recoveryExhausted ? 'Open the desktop app for help.' : 'Dipsy can’t connect right now.',
+    unavailableMessage: recoveryExhausted ? 'Open the desktop app for help.' : 'The app can’t connect right now.',
   });
   renderLegalLinks(legal);
   if (!status || !legal || waitingForWorkspace) {

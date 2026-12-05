@@ -145,7 +145,7 @@ function getIssue(
       title: 'Reconnecting to the app…', detail: '', severity: 'info',
     };
     if (state.connection === 'disconnected' || state.connection === 'error') return {
-      title: hasDisplayedNumbers ? 'Dipsy can’t connect right now. Showing your saved counts.' : 'Dashboard connection interrupted',
+      title: hasDisplayedNumbers ? 'Can’t connect right now. Showing your saved counts.' : 'Dashboard connection interrupted',
       detail: '', severity: hasDisplayedNumbers ? 'warning' : 'error', updatesStopped: true,
     };
   }
@@ -533,7 +533,7 @@ export default function CreatorDashboardView({
         </Box>
         <Box data-reserved-region="dashboard-setup" data-dashboard-section={setupTask}
           sx={{ '& [data-surface-emphasis]': surfaceArrival(0, true) }}>
-          {opening ? <Box data-region-content style={{ paddingBlockStart: 20 }} sx={{ maxWidth: 760 }}><OnboardingCard title="Opening Dipsy" spot={<OnboardingSpot icon="app" />}
+          {opening ? <Box data-region-content style={{ paddingBlockStart: 20 }} sx={{ maxWidth: 760 }}><OnboardingCard title="Opening the app" spot={<OnboardingSpot icon="app" />}
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}
         </Box>

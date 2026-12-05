@@ -23,6 +23,7 @@ pub enum Action {
 pub struct Host {
     pub admitted: AtomicBool,
     pub retained_recovery: AtomicBool,
+    pub unlock_pending: AtomicBool,
     pub stopped: AtomicBool,
     pub quitting: AtomicBool,
     pub update_check_active: AtomicBool,
@@ -36,6 +37,23 @@ impl Host {
     pub fn activate(&self, journey: Option<String>) {
         if !self.retained_recovery.load(Ordering::SeqCst) {
             let _ = self.actions.try_send(Action::Activate(journey));
+        }
+    }
+
+    pub fn unlock_destination(&self, document: &url::Url) -> Option<url::Url> {
+        if !self.admitted.load(Ordering::SeqCst) || self.retained_recovery.load(Ordering::SeqCst)
+            || self.quitting.load(Ordering::SeqCst) {
+            return None;
+        }
+        let target = policy::unlock_view(document)?;
+        self.unlock_pending.swap(false, Ordering::SeqCst).then_some(target)
+    }
+
+    pub fn present_unlock(&self, window: &tauri::WebviewWindow, document: &url::Url) {
+        if let Some(target) = self.unlock_destination(document) {
+            if target != *document && window.navigate(target).is_err() {
+                self.unlock_pending.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -430,11 +448,28 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{sync_channel, TryRecvError};
 
+    #[test]
+    fn unlock_waits_for_the_admitted_app_then_opens_the_card_once() {
+        let (state, _) = startup_owner();
+        let dashboard: url::Url = format!("{}/", policy::ORIGIN).parse().unwrap();
+        state.unlock_pending.store(true, Ordering::SeqCst);
+        assert!(state.unlock_destination(&dashboard).is_none());
+        state.admitted.store(true, Ordering::SeqCst);
+        for url in ["http://tauri.localhost/index.html", "https://example.test/",
+                    "http://bridge.localhost:17871/onboarding#presentation=fixture"] {
+            assert!(state.unlock_destination(&url.parse().unwrap()).is_none());
+        }
+        assert_eq!(state.unlock_destination(&dashboard).unwrap().as_str(),
+                   "http://bridge.localhost:17871/analytics#unlock");
+        assert!(state.unlock_destination(&dashboard).is_none());
+    }
+
     fn startup_owner() -> (Host, Receiver<Action>) {
         let (actions, receiver) = sync_channel(8);
         let state = Host {
             admitted: AtomicBool::new(false),
             retained_recovery: AtomicBool::new(false),
+            unlock_pending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             update_check_active: AtomicBool::new(false),

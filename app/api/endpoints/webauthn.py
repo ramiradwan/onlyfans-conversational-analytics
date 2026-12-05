@@ -343,7 +343,7 @@ def session_state(request: Request, response: Response,
 
 def _require_legacy_passkeys(request: Request) -> None:
     if getattr(request.app.state, "account_passkey_authority", None) is not None:
-        raise HTTPException(403, "Open Dipsy to use your passkey", headers={"Cache-Control": "no-store"})
+        raise HTTPException(403, "Open the app to use your passkey", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/lock")
@@ -475,7 +475,7 @@ def begin_login(
     native = getattr(request.app.state, "account_passkey_authority", None)
     if native is not None:
         if not native.requires_native(authority.credential_id):
-            raise HTTPException(403, "Open Dipsy to set up your passkey", headers={"Cache-Control": "no-store"})
+            raise HTTPException(403, "Open the app to set up your passkey", headers={"Cache-Control": "no-store"})
         return {"windows_hello": True}
     return service.begin_authentication(authority)
 

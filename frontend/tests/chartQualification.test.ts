@@ -31,6 +31,14 @@ describe('analytical color qualification', () => {
     expect(result.diagnostics.distances).toHaveLength(56);
     expect(result.diagnostics.meaning).toContain('not accessibility scores');
   });
+  it.each(['light', 'dark'] as const)('uses the reserved family for the %s price only', (mode) => {
+    const raw = fresh();
+    expect(raw.tier3.offerPrice[mode]).toEqual({
+      fill: '{tier1.colorFamily.financial.main}', ink: '{tier1.colorFamily.financial.ink}',
+    });
+    raw.tier3.offerPrice[mode].fill = '{tier1.colorFamily.financial.dark}';
+    expect(() => generateThemeSource(JSON.stringify(raw))).toThrow(/financial tokens are reserved/);
+  });
   it.each(['light', 'dark'] as const)('rejects a below-11:1 %s offer pair', (mode) => {
     const raw = fresh();
     raw.tier3.offerPrice = offerPrice();

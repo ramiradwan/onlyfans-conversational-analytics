@@ -137,8 +137,8 @@ export function WebAuthnAccessView({
       } else {
         setRecoveringStatus(false);
         setError(kind === 'session' ? 'This app session is no longer authorized.'
-          : kind === 'forbidden' ? 'Dipsy isn’t allowed to check access on this computer.'
-            : 'Dipsy can’t confirm passkey status on this computer.');
+          : kind === 'forbidden' ? 'The app isn’t allowed to check access on this computer.'
+            : 'The app can’t confirm passkey status on this computer.');
         settled = true;
         follower.releaseRefused();
         return;
@@ -227,7 +227,7 @@ export function WebAuthnAccessView({
         const reason = cause instanceof LoginOutcomeError ? cause.reason : undefined;
         setPasskeyPermission(reason === 'permission_required');
         setError(reason === 'permission_required' ? passkeyPermissionMessage
-          : reason === 'foreground_required' ? 'Bring Dipsy to the front, then try again.'
+          : reason === 'foreground_required' ? 'Bring the app to the front, then try again.'
             : reason === 'cancelled' ? 'Windows Hello was cancelled.'
               : cause instanceof EnrollmentOutcomeError && cause.enrolled ? 'Passkey created. Sign in to continue.'
                 : failureMessage(enroll));

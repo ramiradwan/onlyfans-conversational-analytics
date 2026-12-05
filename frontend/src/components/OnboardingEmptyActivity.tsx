@@ -56,6 +56,6 @@ export function OnboardingEmptyActivity({ waitingForMessages = false, collection
   return <Box data-journey-state={waitingForMessages ? 'desktop.waiting_for_messages' : 'desktop.no_messages_yet'} sx={{ maxWidth: 760 }}>
     <OnboardingCard title={waitingForMessages ? 'Waiting for messages' : 'No messages to show yet'}
       spot={<OnboardingSpot icon="history" />}
-      body={collectionOn && 'Results will appear when Dipsy receives messages.'} />
+      body={collectionOn && 'Results will appear when the app receives messages.'} />
   </Box>;
 }

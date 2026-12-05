@@ -1295,11 +1295,11 @@ export const skeletonTokens = componentTokens.skeleton;
 
 export const offerPriceColors = {
   "dark": {
-    "fill": "oklch(88% 0.14 96)",
-    "ink": "oklch(19% 0.008 95)"
+    "fill": "oklch(84.4069% 0.16972 96.01)",
+    "ink": "oklch(19.1251% 0 0)"
   },
   "light": {
-    "fill": "oklch(87% 0.15 96)",
-    "ink": "oklch(18% 0.008 95)"
+    "fill": "oklch(84.4069% 0.16972 96.01)",
+    "ink": "oklch(19.1251% 0 0)"
   }
 } as const;

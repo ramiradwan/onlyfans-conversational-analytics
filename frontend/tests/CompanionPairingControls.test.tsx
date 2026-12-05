@@ -353,7 +353,7 @@ describe('companion pairing controls', () => {
     await click('Pair manually in another browser profile');
     fireEvent.click(screen.getByRole('checkbox'));
     await brainNotice();
-    expect(screen.getByRole('alert').textContent).toContain('Dipsy can’t check the connection right now.');
+    expect(screen.getByRole('alert').textContent).toContain('The app can’t check the connection right now.');
     expect(screen.queryByText('untrusted error body')).toBeNull();
     expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
     await brainNotice();
