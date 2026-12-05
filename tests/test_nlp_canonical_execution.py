@@ -817,3 +817,33 @@ def test_retained_anchor_deadline_includes_snapshot_open_and_cleanup(execution, 
     monkeypatch.setattr(nlp_canonical_execution, 'require_current_snapshot', slow_verify)
     with pytest.raises(ValueError, match='nlp_findings_deadline'):
         x.owner.retained_anchor(x.runner.findings, frozen)
+
+
+def test_reconciliation_can_publish_its_own_signal(execution, monkeypatch):
+    import threading
+    from collections import OrderedDict
+    from app.analytics.errors import ProjectionBuildCancelled
+    from app.analytics.nlp_runtime import FindingsRuntime
+
+    x = execution()
+    assert x.runner.process_one(ACCOUNT)
+    with x.repository.database.transaction() as db:
+        db.execute("UPDATE account_messages SET text='revised fictional quotation',content_hash='changed' "
+                   "WHERE creator_account_id=?", (ACCOUNT,))
+        advance(db)
+    runtime = object.__new__(FindingsRuntime)
+    runtime._stop, runtime._failed = threading.Event(), False
+    runtime._execution_service = object()
+    runtime._runner = x.runner
+    runtime._enrollments = {ACCOUNT: SimpleNamespace(runner=x.runner)}
+    runtime._published, runtime.pipeline = OrderedDict(), x.f.pipeline
+    before = x.runner.findings.state(ACCOUNT)["notification_revision"]
+    selected = runtime._generation_pipeline(ACCOUNT)
+    assert selected.current_signal()[-1] > before
+    monkeypatch.setattr(x.runner, "dependencies", SimpleNamespace(gate=threading.RLock()))
+    candidate = selected.build_candidate(ACCOUNT)
+    assert selected.publish_candidate(candidate).artifact is not None
+    assert runtime._published[ACCOUNT] == selected.current_signal()
+    x.runner.findings.mode(ACCOUNT, "paused")
+    with pytest.raises(ProjectionBuildCancelled):
+        selected.publish_candidate(candidate)

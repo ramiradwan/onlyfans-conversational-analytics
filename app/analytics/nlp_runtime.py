@@ -322,7 +322,12 @@ class FindingsRuntime:
         ready = True if self._execution_service is not None else runner.dependencies.ready(profile)
         signal = self._signal(state, ready)
         retained = self._execution_service is not None and state['mode'] in ('enabled', 'paused')
-        base = runner.frozen_pipeline(account) if retained or (state['mode'] == 'enabled' and ready) else self.pipeline
+        if retained or (state['mode'] == 'enabled' and ready):
+            base = runner.frozen_pipeline(account)
+            # Reconciliation can advance the notification while selecting this input.
+            signal = (*signal[:-1], base.notification_revision)
+        else:
+            base = self.pipeline
         if retained and not base.retained_anchor:
             base = self.pipeline
         def current_signal():

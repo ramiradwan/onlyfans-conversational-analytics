@@ -530,12 +530,14 @@ class FindingsStore:
             if complete and (removed or not inventory):
                 inventory = inventory_digest(db,ref,check=check)
             changed = inventory != state['inventory_digest'] or bool(complete) != bool(state['scan_complete'])
-            db.execute('UPDATE nlp_accounts SET scan_cursor=?,scan_complete=?,inventory_digest=?,'
-                'availability_revision=availability_revision+?,notification_revision=notification_revision+? WHERE account_ref=?',
-                (encoded(cursor or []).decode(),int(complete),inventory,int(changed),int(changed),ref))
+            revision = db.execute('UPDATE nlp_accounts SET scan_cursor=?,scan_complete=?,inventory_digest=?,'
+                'availability_revision=availability_revision+?,notification_revision=notification_revision+? '
+                'WHERE account_ref=? RETURNING notification_revision',
+                (encoded(cursor or []).decode(),int(complete),inventory,int(changed),int(changed),ref)).fetchone()[0]
             self._fill(db,ref)
             if check is not None:
                 check()
+            return revision
 
     def _fill(self, db, ref):
         try:

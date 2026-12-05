@@ -862,3 +862,59 @@ def test_external_cancellation_remains_observed_after_one_true_poll(fixture, rev
     with fixture.stores.database.read() as db:
         assert db.execute('SELECT count(*) FROM nlp_records').fetchone()[0] == 0
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_runtime_leaves_notice_committed_after_reconciliation_pending(fixture, monkeypatch):
+    from collections import OrderedDict
+    from contextlib import nullcontext
+    from threading import Event, RLock
+    from types import SimpleNamespace
+
+    from app.analytics.errors import ProjectionBuildCancelled
+    from app.analytics.nlp_runtime import FindingsRuntime
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from app.models.analytics import AvailabilityStatus
+
+    r, _, _ = runner(fixture)
+    assert r.process_one(ACCOUNT)
+    r.dependencies = SimpleNamespace(gate=RLock(), ready=lambda profile: True,
+        presentation_resolver=lambda profile: None, publication=lambda profile: nullcontext())
+    runtime = object.__new__(FindingsRuntime)
+    runtime._stop, runtime._failed = Event(), False
+    runtime._execution_service = None
+    runtime._runner = r
+    runtime._published, runtime.pipeline = OrderedDict(), fixture.pipeline
+    admit = r._admit_inventory
+    before = r.findings.state(ACCOUNT)
+    concurrent_revision = None
+
+    def admit_after_notice(account):
+        nonlocal concurrent_revision
+        if concurrent_revision is None:
+            with r.findings.database.transaction() as db:
+                concurrent_revision = db.execute(
+                    'UPDATE nlp_accounts SET notification_revision=notification_revision+1 '
+                    'WHERE account_ref=? RETURNING notification_revision', (before['account_ref'],)).fetchone()[0]
+        return admit(account)
+
+    monkeypatch.setattr(r, '_admit_inventory', admit_after_notice)
+    selected = runtime._generation_pipeline(ACCOUNT)
+    candidate = selected.build_candidate(ACCOUNT)
+    with pytest.raises(ProjectionBuildCancelled):
+        selected.publish_candidate(candidate)
+    pending = r.findings.state(ACCOUNT)
+    assert pending['notification_revision'] == concurrent_revision
+    assert pending['acknowledged_revision'] == before['acknowledged_revision'] < concurrent_revision
+    assert not runtime._published
+
+    scheduler = InProcessProjectionScheduler(fixture.pipeline, generation_pipeline=runtime._generation_pipeline)
+    try:
+        await scheduler.start(recover=False)
+        assert await r.notify_scheduler(scheduler, ACCOUNT)
+        assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        assert r.findings.state(ACCOUNT)['acknowledged_revision'] == concurrent_revision
+        assert runtime._published[ACCOUNT][-1] == concurrent_revision
+        assert not await r.notify_scheduler(scheduler, ACCOUNT)
+    finally:
+        assert await scheduler.close(timeout=10)

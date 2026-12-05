@@ -115,10 +115,20 @@ class _PublicationLimits:
     wall_clock_ms: int = 30_000
 
 
+@dataclass(frozen=True, slots=True)
+class _ReconciliationResult:
+    complete: bool
+    notification_revision: int
+
+    def __bool__(self):
+        return self.complete
+
+
 class FrozenFindingsPipeline(AnalyticsPipeline):
     """A publication acknowledges only the notification frozen with its input."""
-    def __init__(self, *args, on_published, dependency_guard=nullcontext, retained_anchor=False, **kwargs):
+    def __init__(self, *args, notification_revision, on_published, dependency_guard=nullcontext, retained_anchor=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.notification_revision = notification_revision
         self._on_published = on_published
         self._dependency_guard = dependency_guard
         self.retained_anchor = retained_anchor
@@ -204,7 +214,7 @@ class FindingsReadContext:
             raise ValueError('nlp_source_expired')
 
     def reconcile(self, account_id, *, maximum=MAX_SOURCES):
-        """Advance a durable scan by a bounded number of locator pages."""
+        """Advance a bounded scan and select its notification revision."""
         if not 1 <= maximum <= MAX_SOURCES:
             raise ValueError('nlp_scan_limit')
         budget, count, complete = self._budget(),0,False
@@ -213,6 +223,7 @@ class FindingsReadContext:
                                               prepare_identity=True) as scope:
             canonical = scope.identity
             state = self.findings.state(account_id)
+            revision = state['notification_revision']
             identity = findings_scan_identity(canonical.revision, canonical.content_digest)
             complete = state['scan_identity']==identity and bool(state['scan_complete'])
             cursor = json.loads(state['scan_cursor']) if state['scan_identity']==identity else None
@@ -226,15 +237,15 @@ class FindingsReadContext:
                 epoch,expected_cursor=self.findings.reconcile_page(account_id,canonical,sources,cursor,complete=not page)
                 scope.check(budget)
                 next_cursor=([page[-1].conversation_id,page[-1].message_id] if page else cursor)
-                self.findings.finish_page(account_id,canonical,epoch,next_cursor,complete=not page,
-                                          expected_cursor=expected_cursor,check=budget.check)
+                revision = self.findings.finish_page(account_id, canonical, epoch, next_cursor, complete=not page,
+                                                     expected_cursor=expected_cursor, check=budget.check)
                 if not page:
                     complete = True
                     break
                 cursor=next_cursor
                 count+=len(page)
         budget.check()
-        return complete
+        return _ReconciliationResult(complete, revision)
 
     def publish_literals(self, account_id, binding):
         """Seal only cached derivations under the existing live source owner."""
@@ -599,10 +610,9 @@ class FindingsRunner(FindingsReadContext):
     def frozen_pipeline(self, account_id):
         """Revalidate live eligibility before freezing immutable publication input."""
         self.authorize(account_id)
-        self.reconcile(account_id)
+        revision = self.reconcile(account_id).notification_revision
         canonical, due = self._admit_inventory(account_id)
-        revision=self.findings.state(account_id)['notification_revision']
-        profile=read_profile(self.findings.state(account_id)['profile_json'])
+        profile = read_profile(self.findings.state(account_id)['profile_json'])
         resolver = self.label_resolver
         if resolver is None:
             if self.dependencies is not None:
@@ -623,7 +633,7 @@ class FindingsRunner(FindingsReadContext):
         return FrozenFindingsPipeline(self.source,projections=self.projections,enrichment=self.enrichment,
             clock=self.clock,nlp_findings=frozen,nlp_authorize=lambda:self._cheap_publication_admission(account_id,due),
             nlp_admit=lambda:self._publication_admission(account_id),
-            on_published=published,
+            on_published=published, notification_revision=revision,
             retained_anchor=retained_anchor,
             dependency_guard=(lambda:self.execution_service.retained_visibility(self.execution_binding))
                 if self.execution_service is not None else
