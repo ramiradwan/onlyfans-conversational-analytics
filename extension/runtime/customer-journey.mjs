@@ -157,7 +157,7 @@ export function deriveCustomerJourney({
       id: CUSTOMER_STATES.SETUP_INCOMPLETE,
       tone: trying ? 'progress' : 'warning',
       title: trying ? 'Reconnecting to the extension' : 'Connection status unavailable',
-      body: trying ? '' : setup ? 'Dipsy can’t check the connection right now.' : 'The extension connection could not be checked.',
+      body: trying ? '' : setup ? 'The app can’t check the connection right now.' : 'The extension connection could not be checked.',
       primaryAction: null,
       primaryLabel: null,
       secondaryAction: null,

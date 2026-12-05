@@ -543,7 +543,7 @@ it('does not lock a definitely refused history change as an unknown write', asyn
   fireEvent.click(dialog.getByRole('checkbox', { name: CONSENT_LABEL }));
   vi.useFakeTimers();
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Turn on message history' })));
-  expect(consentDialog().getByText("Dipsy couldn't change message history settings.")).toBeTruthy();
+  expect(consentDialog().getByText("The app couldn't change message history settings.")).toBeTruthy();
   expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
   expect(consentDialog().getByRole('button', { name: 'Turn on message history' })).toHaveProperty('disabled', true);
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
@@ -711,7 +711,7 @@ describe('history recovery after renderer restart', () => {
     const dialog = await openConsent();
     fireEvent.click(dialog.getByRole('checkbox', { name: CONSENT_LABEL }));
     await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Turn on message history' })));
-    expect(consentDialog().getByText('Dipsy could not save the request. No change was sent.')).toBeTruthy();
+    expect(consentDialog().getByText('The app could not save the request. No change was sent.')).toBeTruthy();
     expect(api.update).not.toHaveBeenCalled();
     expect(journal.getState()).toBeNull();
   });

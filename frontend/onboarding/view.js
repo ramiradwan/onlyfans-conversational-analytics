@@ -22,7 +22,7 @@ const pairingDescription = 'New messages show up in your analytics once it’s c
 const pairingProgress = 'Keep the browser open. This window continues by itself.';
 const errors = {
   status_unavailable: 'The setup connection was interrupted. Reconnecting…',
-  connection_unavailable: "Dipsy can't connect right now.",
+  connection_unavailable: "Can't connect right now.",
   authorization_unavailable: 'Access to setup status was refused. Sign in again.',
   operation_unconfirmed: 'The action’s outcome is not confirmed.',
   operation_refused: 'The action was refused.',
@@ -38,11 +38,11 @@ const errors = {
   browser_needs_consent: 'Browser access is not turned on in the extension. Turn it on in your browser.',
   browser_needs_permission: 'Allow access to the creator site in the extension.',
   operation_expired: 'This task expired.',
-  activation_unavailable: 'Dipsy couldn’t prepare your activation.',
+  activation_unavailable: 'The app couldn’t prepare your activation.',
 };
 const passkeyErrors = {
-  passkey_status_unavailable: 'Dipsy can’t check access on this computer right now.',
-  passkey_status_network: 'Dipsy can’t check access on this computer right now.',
+  passkey_status_unavailable: 'The app can’t check access on this computer right now.',
+  passkey_status_network: 'The app can’t check access on this computer right now.',
   passkey_status_session: 'This setup session is no longer authorized.',
   passkey_status_forbidden: 'Access on this computer could not be verified.',
   passkey_status_invalid: 'Access on this computer could not be checked.',
@@ -169,7 +169,7 @@ export function renderSetup(document, state) {
   const needsNativeSetup = passkeyKnown && authentication?.nativeRequired && !authentication.enrolled;
   const localDescription = lapsed && !securing ? `${lapsed[0]}. ${lapsed[1]}`
     : needsAuthentication && !securing && passkeyKnown
-      ? needsNativeSetup ? 'Finish setting up your passkey in Dipsy.' : 'Your computer will ask you to confirm it’s you.'
+      ? needsNativeSetup ? 'Finish setting up your passkey in the app.' : 'Your computer will ask you to confirm it’s you.'
       : '';
   get('local-access').hidden = !needsAuthentication || reasonClass === 'invariant_failed' || passkeyPlaceholder
     || Boolean(securing && lapsed && !lapsed[2]);
@@ -267,7 +267,7 @@ export function renderSetup(document, state) {
   } else if (securing) {
     if (passkeyKnown) {
       taskTitle = needsNativeSetup ? 'Finish passkey setup' : authentication.enrolled ? 'Confirm it’s you' : 'Protect your analytics on this computer';
-      taskDescription = needsNativeSetup ? 'Finish setting up your passkey in Dipsy.'
+      taskDescription = needsNativeSetup ? 'Finish setting up your passkey in the app.'
         : authentication.enrolled ? 'Your computer will ask you to confirm it’s you.'
           : 'Create a passkey. Your computer will ask you to confirm it’s you, so only you can open your analytics here.';
     } else if (lapsed) [taskTitle, taskDescription] = lapsed;
@@ -318,7 +318,7 @@ export function renderSetup(document, state) {
     : reason === 'authority_unavailable' && state.savedAuthorizationExpired
       ? `${expiredAccessTitle}. ${expiredAccessDescription}`
     : reason === 'connection_unavailable' && value?.journey_id
-      ? 'Dipsy can’t connect right now. Your setup progress is saved.'
+      ? 'Can’t connect right now. Your setup progress is saved.'
       : reason === 'account_mismatch' && snapshotLive && value.facts.account === 'verified'
         ? 'Switch to the OnlyFans account you used for setup.'
         : reportedReason === 'browser_unavailable' && inChrome && recoveryTarget
@@ -389,7 +389,7 @@ export function renderSetup(document, state) {
   const supportRef = offerPasskey && !passkeyBusy ? state.passkeySupportRef : null;
   const reviewAction = document.defaultView?.customElements.get('desktop-help') ? ' Choose Get help to request a review.' : '';
   const passkeyMessage = passkeyBusy ? 'Waiting for Windows Hello…' : passkey === 'created' ? 'Passkey created.'
-    : supportRef ? `Dipsy couldn’t set up your passkey.${reviewAction} Your review reference is ${supportRef}` : state.passkeyMessage;
+    : supportRef ? `The app couldn’t set up your passkey.${reviewAction} Your review reference is ${supportRef}` : state.passkeyMessage;
   get('account-passkey-setup').hidden = !passkeySetup;
   get('account-passkey-resume').hidden = !passkeySetup || !paused;
   get('account-passkey-resume').disabled = controlsDisabled;

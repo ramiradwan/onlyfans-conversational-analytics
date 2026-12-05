@@ -17,7 +17,7 @@ export async function passkeyWindow(action) {
   } catch { return false; }
 }
 
-export const passkeyPermissionMessage = 'In Windows Settings, go to Privacy & security, then Passkey access. Allow Dipsy, then try again.';
+export const passkeyPermissionMessage = 'In Windows Settings, go to Privacy & security, then Passkey access. Allow Conversation Analytics, then try again.';
 
 export function openPasskeySettings() {
   return passkeyWindow('open_passkey_settings');

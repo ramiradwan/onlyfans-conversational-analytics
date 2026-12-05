@@ -14,7 +14,7 @@ const handoff = 'Continue in the desktop app';
 const status = {
   loading: ['Loading browser task', ''],
   unavailable: ['Set up the extension', 'Install or turn on the extension in this browser profile.'],
-  extension_disconnected: [handoff, 'Dipsy couldn’t connect to the extension.', 'desktop-handoff'],
+  extension_disconnected: [handoff, 'The app couldn’t connect to the extension.', 'desktop-handoff'],
   profile_mismatch: ['Switch browser profile', 'This isn’t the profile you used for setup.'],
   account_mismatch: ['Switch OnlyFans account', 'Sign in to the OnlyFans account you want to connect.'],
   auth_idle: ['Finish signing in', '', 'sign-in'],
@@ -31,7 +31,7 @@ const status = {
   task_expired: [handoff, 'This step expired.', 'desktop-handoff'],
   task_changed: [handoff, 'Setup moved on.', 'desktop-handoff'],
   task_completed: [handoff, 'This step is done.', 'desktop-handoff'],
-  service_unavailable: [null, 'Dipsy can’t confirm this step. Continue setup in the desktop app.'],
+  service_unavailable: [null, 'The app can’t confirm this step. Continue setup in the desktop app.'],
   status_reconnecting: ['Waiting for the desktop app', 'This page updates by itself.'],
   'needs-consent': ['Review the extension', 'See what it collects before you turn it on.'],
   'needs-permission': ['Allow site access', 'The extension needs it to read activity from your creator account.'],
@@ -118,7 +118,7 @@ export function renderBrowserTask(document, value) {
   else desktop.removeAttribute('href');
 
   const text = !payload && state === 'service_unavailable' && !failure
-    ? 'Dipsy can’t connect right now. Open the desktop app to continue setup.' : message;
+    ? 'The app can’t connect right now. Open the desktop app to continue setup.' : message;
   const tone = ['task_completed', 'reported'].includes(state) ? 'success'
     : ['auth_unconfirmed', 'paused'].includes(state) ? 'progress' : recoveryTone(classification);
   get('task-status').dataset.tone = text && !quietStatuses.includes(state) ? tone : 'none';

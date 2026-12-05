@@ -23,7 +23,7 @@ afterEach(() => {
 describe('Account', () => {
   it('shows local access and lets the user open the hosted manager in the same browser tab', () => {
     renderAccount(true);
-    expect(screen.getByText('Dipsy is unlocked on this computer.')).toBeTruthy();
+    expect(screen.getByText('The app is unlocked on this computer.')).toBeTruthy();
     const link = screen.getByRole('link', { name: 'Manage passkeys' });
     expect(link.getAttribute('href')).toBe('/account/manage-passkeys');
     expect(link.getAttribute('target')).toBeNull();
@@ -43,7 +43,7 @@ describe('Account', () => {
   it('keeps account passkey controls out of a build without that profile', () => {
     renderAccount(false);
     expect(screen.queryByText('Manage passkeys')).toBeNull();
-    expect(screen.queryByText('Lock Dipsy')).toBeNull();
+    expect(screen.queryByText('Lock the app')).toBeNull();
   });
 
   it('retires an earlier Open before the lock request and reports a failed lock', async () => {
@@ -63,7 +63,7 @@ describe('Account', () => {
     });
     vi.stubGlobal('fetch', send);
     renderAccount(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Lock Dipsy' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Lock the app' }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Couldn’t confirm'));
     expect(calls).toEqual(['discard_passkey_unlock', '/api/v1/webauthn/lock']);
     expect(send).toHaveBeenCalledWith('/api/v1/webauthn/lock', expect.objectContaining({

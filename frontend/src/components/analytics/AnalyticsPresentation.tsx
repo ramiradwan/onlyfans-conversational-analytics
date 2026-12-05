@@ -1,5 +1,5 @@
 import { Box, Stack, Tab, Tabs, Typography, styled } from '@mui/material';
-import { useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
 import { AnalyticsStateFrame } from './AnalyticsStateFrame';
@@ -93,6 +93,16 @@ export function AnalyticsPresentation({
   const tabsId = useId();
   const activeTab = (tab === 'questions' && !questions) || (tab === 'findings' && !findings)
     || (tab === 'recurring' && !recurringMentions) ? 'summary' : tab;
+  useEffect(() => {
+    function openUnlockCard() {
+      if (window.location.hash === '#unlock' && recurringMentions) {
+        setTab('recurring');
+      }
+    }
+    openUnlockCard();
+    window.addEventListener('hashchange', openUnlockCard);
+    return () => window.removeEventListener('hashchange', openUnlockCard);
+  }, [recurringMentions]);
   const model = state.data;
   const resolvedWindowSources = windowSources ?? model?.windowSources;
   const panelSources = resolvedWindowSources && {

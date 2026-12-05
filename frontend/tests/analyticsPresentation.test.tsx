@@ -27,6 +27,7 @@ import {
   storyWindowSources,
 } from '../src/story-only/analyticsFixtures';
 import { theme } from '../src/theme';
+import { RecurringMentionsAcquisition } from '../src/components/analytics/RecurringMentionsAcquisition';
 import { expectedCalendarDate, expectedCalendarRange, renderedText } from './renderedText';
 
 const PANELS = ['Message tone over time', 'Your replies', 'Topics'] as const;
@@ -70,6 +71,26 @@ function withEffectiveWindow(
 afterEach(() => cleanup());
 
 describe('analytics presentation states', () => {
+  it('opens the paid card when it becomes available, without adopting a purchase', () => {
+    window.history.replaceState(null, '', '/analytics#unlock');
+    let adoptions = 0;
+    const view = (available: boolean) => <ThemeProvider theme={theme}>
+      <AnalyticsPresentation state={storyAvailableState} dateRange={storyDateRange} onDateRangeChange={() => {}}
+        recurringMentions={<RecurringMentionsAcquisition kind="paid" account="fixture" scope="fixture"
+          canAcquire={available} acquired={false} onAdopt={() => { adoptions++; }} />} />
+    </ThemeProvider>;
+    try {
+      const mounted = render(view(false));
+      expect(screen.getByRole('tab', { name: 'Recurring mentions' }).getAttribute('aria-selected')).toBe('true');
+      expect(window.location.hash).toBe('#unlock');
+      mounted.rerender(view(true));
+      expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Full report purchase' }));
+      expect(window.location.hash).toBe('');
+      expect(adoptions).toBe(0);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
   it('requires the optional recurring mentions entry and leaves the other free analytics tabs available', () => {
     const view = (pilot = false) => <ThemeProvider theme={theme}><AnalyticsPresentation state={storyAvailableState} dateRange={storyDateRange}
       onDateRangeChange={() => {}} findings={<div>Saved findings</div>} recurringMentions={pilot ? <div>Recurring report contents</div> : null} /></ThemeProvider>;

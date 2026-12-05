@@ -7,7 +7,7 @@ export const text = (id, value) => { element(id).textContent = value; };
 // Reveal lower-page navigation after the first result, in its final position.
 // The heading and loading notice stay visible, including during recovery.
 export function renderLoading(status, failed, connectionRecovery = 'idle', {
-  unavailableMessage = "Dipsy can't connect right now.",
+  unavailableMessage = "The app can't connect right now.",
 } = {}) {
   document.querySelector('main').dataset.initialized = String(Boolean(status) || failed);
   show('loading', !status && !failed);

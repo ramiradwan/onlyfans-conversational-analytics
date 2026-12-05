@@ -94,7 +94,7 @@ export function protocolErrorText(error: Pick<ProtocolErrorPayload, 'code' | 'fa
   if (classification === 'authentication_required') return 'Your session ended. Sign in to continue.';
   if (classification === 'version_incompatible') return 'The app and this page use different versions.';
   return error.fatal
-    ? "Dipsy couldn't continue the connection."
+    ? "The app couldn't continue the connection."
     : 'The last update could not be verified.';
 }
 

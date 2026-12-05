@@ -269,7 +269,7 @@ try {
     catch {
       if (!finished && activeAction === owner && presented()) {
         passkeyFeedback = { generation: value.generation, operation: value.decision?.operation_id ?? null,
-          message: paused ? 'Dipsy couldn’t confirm that setup paused.' : 'Dipsy couldn’t resume setup. Try again.' };
+          message: paused ? 'The app couldn’t confirm that setup paused.' : 'The app couldn’t resume setup. Try again.' };
       }
     } finally {
       if (!finished && presented()) client.wake();
@@ -311,7 +311,7 @@ try {
         const messages = {
           cancelled: 'Passkey setup was cancelled.',
           permission_required: passkeyPermissionMessage,
-          foreground_required: 'Bring Dipsy to the front, then try again.',
+          foreground_required: 'Bring the app to the front, then try again.',
           credential_unavailable: 'Windows Hello could not find a passkey for this account.',
         };
         passkeyFeedback = {
@@ -319,7 +319,7 @@ try {
           operation: value.decision.operation_id,
           supportRef, outcome,
           message: outcome === 'created' ? 'Passkey created.'
-            : Object.hasOwn(messages, outcome) ? messages[outcome] : 'Dipsy couldn’t confirm passkey setup. Try again or finish later.',
+            : Object.hasOwn(messages, outcome) ? messages[outcome] : 'The app couldn’t confirm passkey setup. Try again or finish later.',
         };
         client.wake();
       }

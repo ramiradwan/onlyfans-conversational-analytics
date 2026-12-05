@@ -127,7 +127,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   const captureFailure = recoveryClass(captureRecovery, pending?.status);
   const feedbackText = browser === null ? null
     : captureFailure === 'outcome_unknown' ? "Your change hasn't been confirmed."
-      : captureFailure === 'authorization_refused' ? "Dipsy couldn't change collection of OnlyFans activity."
+      : captureFailure === 'authorization_refused' ? "The app couldn't change collection of OnlyFans activity."
         : captureFailure === 'browser_disconnected' || notice === 'unreachable' ? 'The browser extension is not connected right now.'
           : reviewFeedback?.message ?? (notice === 'failed' ? 'The change was not confirmed.' : null);
   useEffect(() => { onFeedback?.(feedbackText); }, [feedbackText, onFeedback]);
@@ -143,8 +143,8 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
     const title = browser.legal_review_required ? 'Allow OnlyFans activity collection'
       : browser.site_access !== 'granted' ? 'Allow site access'
         : browser.capture === 'off' ? 'OnlyFans activity collection is off' : 'OnlyFans activity collection is paused';
-    const description = browser.legal_review_required ? 'Review how Dipsy uses your OnlyFans activity in your browser.'
-      : browser.site_access !== 'granted' ? 'Your browser needs permission before Dipsy can collect OnlyFans activity.'
+    const description = browser.legal_review_required ? 'Review how the app uses your OnlyFans activity in your browser.'
+      : browser.site_access !== 'granted' ? 'Your browser needs permission before the app can collect OnlyFans activity.'
         : browser.capture === 'off' ? 'Review how to collect OnlyFans activity in your browser.' : 'Collection of new OnlyFans activity is paused.';
     const waiting = openingReview || desktop.browserLaunchPending || Boolean(reviewOperation) || localReviewPending;
     const progress = openingReview || desktop.browserLaunchPending ? 'Opening browser…'

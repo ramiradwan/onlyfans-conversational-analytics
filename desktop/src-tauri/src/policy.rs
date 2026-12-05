@@ -22,9 +22,18 @@ impl<T> Drop for AdmissionLease<'_, T> {
     }
 }
 
-/// App links use Chrome's canonical root path and carry a locator only.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppLink {
+    Onboarding(String),
+    Unlock,
+}
+
+/// Only onboarding carries a locator. The unlock link selects a screen.
 /// Reject duplicate, encoded or unknown fields.
-pub fn journey_link(value: &str) -> Result<String, &'static str> {
+pub fn journey_link(value: &str) -> Result<AppLink, &'static str> {
+    if matches!(value, "ofca://unlock" | "ofca://unlock/") {
+        return Ok(AppLink::Unlock);
+    }
     let journey = value
         .strip_prefix("ofca://onboarding/?journey=")
         .ok_or("invalid_app_link")?;
@@ -35,10 +44,10 @@ pub fn journey_link(value: &str) -> Result<String, &'static str> {
     {
         return Err("invalid_app_link");
     }
-    Ok(journey.to_owned())
+    Ok(AppLink::Onboarding(journey.to_owned()))
 }
 
-pub fn launch_journey(args: &[String]) -> Result<Option<String>, &'static str> {
+pub fn launch_journey(args: &[String]) -> Result<Option<AppLink>, &'static str> {
     match args {
         [_executable] => Ok(None),
         [_executable, flag, value] if flag == "--open-workspace" => journey_link(value).map(Some),
@@ -57,6 +66,17 @@ pub fn local_document(url: &Url) -> bool {
             "/" | "/inbox" | "/analytics" | "/graph-explorer" | "/settings" | "/account"
         ) || url.path() == "/onboarding"
             || url.path().starts_with("/onboarding/"))
+}
+
+pub fn unlock_view(document: &Url) -> Option<Url> {
+    if !local_document(document) || document.path().starts_with("/onboarding") {
+        return None;
+    }
+    let mut target = document.clone();
+    target.set_path("/analytics");
+    target.set_query(None);
+    target.set_fragment(Some("unlock"));
+    Some(target)
 }
 
 pub fn shell_document(url: &Url) -> bool {
@@ -333,7 +353,13 @@ mod tests {
     #[test]
     fn links_are_canonical_navigation_only() {
         let base = "ofca://onboarding/?journey=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        assert!(journey_link(base).is_ok());
+        assert!(matches!(journey_link(base), Ok(AppLink::Onboarding(_))));
+        assert_eq!(journey_link("ofca://unlock/"), Ok(AppLink::Unlock));
+        assert_eq!(journey_link("ofca://unlock"), Ok(AppLink::Unlock));
+        for value in ["ofca://unlock/?", "ofca://unlock/?order=1", "ofca://unlock/#pay",
+                      "ofca://unlock/other", "ofca://user@unlock/", "ofca://unlock:80/", "ofca://%75nlock/"] {
+            assert!(journey_link(value).is_err(), "{value}");
+        }
         for value in [
             format!("{base}&creator=123"),
             format!("{base}#token=x"),

@@ -585,12 +585,12 @@ describe('desktop setup projection', () => {
       document.documentElement.innerHTML = markup;
       renderSetup(document, { snapshot: null, connected: false, error: 'connection_unavailable' });
       expect(document.querySelector('main').dataset.journeyState).toBe('desktop.setup_unavailable');
-      expect(document.getElementById('task-status').textContent).toBe("Dipsy can't connect right now.");
+      expect(document.getElementById('task-status').textContent).toBe("Can't connect right now.");
       expect(document.getElementById('task-status').dataset.tone).toBe('error');
       expect(document.getElementById('task-reconnect')).toBeNull();
       expect([...document.querySelectorAll('button')].filter(button => !button.closest('[hidden]'))).toEqual([]);
       renderSetup(document, { snapshot: { ...initial(), journey_id: operationId }, connected: false, error: 'connection_unavailable' });
-      expect(document.getElementById('task-status').textContent).toBe('Dipsy can’t connect right now. Your setup progress is saved.');
+      expect(document.getElementById('task-status').textContent).toBe('Can’t connect right now. Your setup progress is saved.');
       expect([...document.querySelectorAll('button')].filter(button => !button.closest('[hidden]'))).toEqual([]);
 
       // After the budget, R13 stays active and reconnect repeats every 30s.
@@ -2074,9 +2074,9 @@ it('protected recovery never enables stale controls during a command or disconne
   expect(authorityRecoveryView({ snapshot: value, connected: false, error: 'session_unavailable' }))
     .toMatchObject({ status: "Setup couldn't continue.", tone: 'error', action: null, cancel: false });
   expect(authorityRecoveryView({ snapshot: { ...value, journey_id: operationId }, connected: false, error: 'connection_unavailable' }))
-    .toMatchObject({ description: '', status: 'Dipsy can’t connect right now. Your setup progress is saved.', tone: 'warning', action: null, cancel: false });
+    .toMatchObject({ description: '', status: 'Can’t connect right now. Your setup progress is saved.', tone: 'warning', action: null, cancel: false });
   expect(authorityRecoveryView({ snapshot: { ...value, journey_id: null }, connected: false, error: 'connection_unavailable' }))
-    .toMatchObject({ description: '', status: 'Dipsy can’t connect right now.', tone: 'warning', action: null, cancel: false });
+    .toMatchObject({ description: '', status: 'Can’t connect right now.', tone: 'warning', action: null, cancel: false });
   expect(authorityRecoveryView({ snapshot: value, connected: true }, 'auth.cancel').action).toBeNull();
   expect(authorityRecoveryView({ snapshot: value, connected: true, pending: 'new', pendingAction: 'auth.cancel' }).cancel).toBe(false);
   expect(authorityRecoveryView({ snapshot: value, connected: true, browserLaunchPending: true }).action).toBeNull();

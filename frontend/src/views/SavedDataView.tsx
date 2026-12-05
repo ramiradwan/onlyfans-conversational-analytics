@@ -39,7 +39,7 @@ async function post(path: string, signal: AbortSignal, csrf?: string, body?: obj
   if (path === 'login/windows-hello' && response.status === 409) {
     const { detail } = await response.json();
     const message = detail === 'permission_required' ? passkeyPermissionMessage
-      : detail === 'foreground_required' ? 'Bring Dipsy to the front, then try again.'
+      : detail === 'foreground_required' ? 'Bring the app to the front, then try again.'
         : detail === 'cancelled' ? 'Windows Hello was cancelled.' : 'Windows Hello could not open your saved data.';
     throw new HelloRefused(message, detail === 'permission_required');
   }
@@ -110,7 +110,7 @@ export function SavedDataView() {
         const options: LoginOptions | { windows_hello: true } = await (await post('login/begin', signal)).json();
         let issued;
         if ('windows_hello' in options && options.windows_hello === true) {
-          if (!nativePresentation) throw new HelloRefused('Open saved data from the Dipsy desktop app.');
+          if (!nativePresentation) throw new HelloRefused('Open saved data from the desktop app.');
           issued = await (await post('login/windows-hello', signal)).json();
         } else {
           if (automatic) return;
@@ -238,7 +238,7 @@ export function SavedDataView() {
           {permission && nativePresentation && !busy && <Button onClick={() => void openPasskeySettings()}>Open Windows settings</Button>}
         </>}
         {notice && <Typography role="status">{notice}</Typography>}
-        <Link href="/">Back to Dipsy</Link>
+        <Link href="/">Back to the dashboard</Link>
       </Stack>
     </Paper>
     <Dialog open={!!confirming} onClose={() => setConfirming(null)} aria-labelledby="saved-delete-title">

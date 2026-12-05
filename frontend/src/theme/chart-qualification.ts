@@ -31,7 +31,9 @@ export function qualifyThemeColors(root: JsonObject) {
     if (!scheme || Object.keys(scheme).length !== 2) throw new Error('Expected offer price ink and fill for ' + mode);
     const colors = ['ink', 'fill'].map(role => parseColor(color(offer, mode + '.' + role)));
     if (colors.some(value => value.a !== 1)) throw new Error(mode + ': offer price ink and fill must be opaque');
-    if (colors.some(value => reserved.some(entry => sameColor(value, entry)))) {
+    const financialPrice = sameColor(colors[0], parseColor(color(root, 'tier1.colorFamily.financial.ink')))
+      && sameColor(colors[1], parseColor(color(root, 'tier1.colorFamily.financial.main')));
+    if (!financialPrice && colors.some(value => reserved.some(entry => sameColor(value, entry)))) {
       throw new Error(mode + '.offerPrice: financial field color is reserved');
     }
     return colors;
@@ -41,10 +43,12 @@ export function qualifyThemeColors(root: JsonObject) {
       const local = isOfferPricePath(path);
       for (const literal of value.match(/oklch\([^)]*\)/gi) ?? []) {
         const parsed = parseColor(literal);
-        if (path.startsWith('tier2.intents.') && reserved.some(entry => sameColor(parsed, entry))) {
+        if ((path.startsWith('tier2.intents.') || path.startsWith('tier2.colorSchemes.'))
+            && reserved.some(entry => sameColor(parsed, entry))) {
           throw new Error(path + ': financial field color is reserved');
         }
-        if (!local && offerColors.some(entry => sameColor(parsed, entry))) {
+        const paletteDefinition = path.startsWith('tier1.') && reserved.some(entry => sameColor(parsed, entry));
+        if (!local && !paletteDefinition && offerColors.some(entry => sameColor(parsed, entry))) {
           throw new Error(path + ': offer price colors are local');
         }
       }

@@ -28,7 +28,7 @@ export default function AccountView() {
       if (!response.ok || (await response.json()).locked !== true) throw new Error();
       window.location.replace('/');
     } catch {
-      setError('Couldn’t confirm that Dipsy is locked. Try again.');
+      setError('Couldn’t confirm that the app is locked. Try again.');
       setLocking(false);
     }
   }
@@ -54,12 +54,12 @@ export default function AccountView() {
         <Stack spacing={2}>
           <Box>
             <Typography component="h2" variant="h6">This computer</Typography>
-            <Typography color="text.secondary">Dipsy is unlocked on this computer.</Typography>
+            <Typography color="text.secondary">The app is unlocked on this computer.</Typography>
             {accountPasskeys && <Button variant="outlined" sx={{ mt: 1 }} disabled={locking}
-              onClick={() => void lockDesktop()}>Lock Dipsy</Button>}
+              onClick={() => void lockDesktop()}>Lock the app</Button>}
           </Box>
           {accountPasskeys && <Box>
-            <Typography component="h2" variant="h6">Dipsy passkeys</Typography>
+            <Typography component="h2" variant="h6">Account passkeys</Typography>
             <Typography color="text.secondary" sx={{ mb: 1 }}>
               View or remove your account passkeys in your browser.
             </Typography>

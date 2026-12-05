@@ -284,6 +284,11 @@ fn main() {
         journey
     };
     let direct_open = journey.is_none() && servicing_session.is_none();
+    let unlock_pending = matches!(&journey, Some(policy::AppLink::Unlock));
+    let journey = match journey {
+        Some(policy::AppLink::Onboarding(id)) => Some(id),
+        _ => None,
+    };
     let foreground_open = direct_open && windows::foreground_startup();
     let Ok(_application_mutex) = windows::application_mutex() else {
         return;
@@ -381,6 +386,7 @@ fn main() {
     let state = Arc::new(host::Host {
         admitted: AtomicBool::new(false),
         retained_recovery: AtomicBool::new(false),
+        unlock_pending: AtomicBool::new(unlock_pending),
         stopped: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         update_check_active: AtomicBool::new(false),
@@ -402,7 +408,18 @@ fn main() {
                         return;
                     }
                     let explicit_open = journey.is_none();
-                    activation.activate(journey);
+                    match journey {
+                        Some(policy::AppLink::Unlock) => {
+                            activation.unlock_pending.store(true, Ordering::SeqCst);
+                            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
+                                if let Ok(document) = window.url() {
+                                    activation.present_unlock(&window, &document);
+                                }
+                            }
+                        }
+                        Some(policy::AppLink::Onboarding(id)) => activation.activate(Some(id)),
+                        None => activation.activate(None),
+                    }
                     frame::show_main(app, explicit_open);
                 }
             },
@@ -428,6 +445,7 @@ fn main() {
         ])
         .setup(move |app| {
             let navigation = setup.clone();
+            let unlock = setup.clone();
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Conversation Analytics")
@@ -452,6 +470,11 @@ fn main() {
                             navigation.admitted.load(Ordering::SeqCst),
                             navigation.retained_recovery.load(Ordering::SeqCst),
                         )
+                    })
+                    .on_page_load(move |window, page| {
+                        if page.event() == tauri::webview::PageLoadEvent::Finished {
+                            unlock.present_unlock(&window, page.url());
+                        }
                     })
                     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                     .on_download(|_, _| false)

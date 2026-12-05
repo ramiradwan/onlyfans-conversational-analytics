@@ -284,7 +284,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
     browserFeedback,
     listFeedback?.failed ? "Connected extensions couldn't be checked." : null,
     pairingFeedback?.message ?? entryError,
-    failed && !manualRecovery ? 'Dipsy can’t check the connection right now.' : null,
+    failed && !manualRecovery ? 'The app can’t check the connection right now.' : null,
   ].filter((text): text is string => text !== null))].join(' ') || null;
   const canCompare = !connected && !pendingPairing && (!canStart || Boolean(entryError));
   const showOptionsInline = canCompare && (lastKnownCount.current === 0
@@ -424,7 +424,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
         {failed && <DialogContent sx={{ pt: 0 }}>
           {rechecking ? <OnboardingStatus tone="pending">Checking the connection…</OnboardingStatus>
             : <Typography variant="body2" role="alert" sx={{ color: 'error.main' }}>
-              Dipsy can’t check the connection right now.
+              The app can’t check the connection right now.
             </Typography>}
           {active && <Button disabled={busy} onClick={() => void run('get')} variant="outlined" sx={{ mt: 1 }}>
             Check connection

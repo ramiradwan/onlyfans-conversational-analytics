@@ -20,7 +20,7 @@ export function authorityRecoveryView(state, acting = null) {
   if (!state.connected) {
     if (state.error === 'session_unavailable') return card('Restore access on this computer', '', "Setup couldn't continue.", 'error');
     if (state.error === 'connection_unavailable') return card(title, '',
-      value.journey_id ? 'Dipsy can’t connect right now. Your setup progress is saved.' : 'Dipsy can’t connect right now.', 'warning');
+      value.journey_id ? 'Can’t connect right now. Your setup progress is saved.' : 'Can’t connect right now.', 'warning');
     return card('', '', '', 'progress');
   }
   if (recovery === 'blocked') return card('Can’t open your analytics right now',

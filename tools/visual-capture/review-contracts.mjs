@@ -19,6 +19,15 @@ export function assertStateHierarchy(rest, hovered, selected, paper) {
   }
 }
 
+const tokenReference = /^\{([^{}]+)\}$/;
+export function resolveAuthoredToken(tokens, value, seen = []) {
+  const match = typeof value === 'string' ? tokenReference.exec(value) : null;
+  if (!match) return value;
+  if (seen.includes(match[1])) throw new Error(`Token reference cycle: ${[...seen, match[1]].join(' -> ')}`);
+  const target = match[1].split('.').reduce((node, key) => node?.[key], tokens);
+  if (target === undefined) throw new Error(`Unresolved token reference: ${match[1]}`);
+  return resolveAuthoredToken(tokens, target, [...seen, match[1]]);
+}
 export async function measureOfferPrice(dialog, mode) {
   const authored = JSON.parse(await readFile(new URL('../../frontend/src/theme/tokens.json', import.meta.url), 'utf8'));
   const measurement = await dialog.evaluate((node, expected) => {
@@ -59,7 +68,8 @@ export async function measureOfferPrice(dialog, mode) {
           && !field.querySelector('a, button, input, select, textarea, [role], [tabindex], [contenteditable]'),
       };
     } finally { probe.remove(); }
-  }, authored.tier3.offerPrice?.[mode]);
+  }, authored.tier3.offerPrice?.[mode] && Object.fromEntries(['ink', 'fill']
+    .map(key => [key, resolveAuthoredToken(authored, authored.tier3.offerPrice[mode][key])])));
   assert.equal(measurement.value, 'Free');
   assert.equal(measurement.credits, `Uses ${activationDecision.offer.pilot_credit_cost} pilot credit`);
   assert.equal(measurement.fill[3], 1, 'Price value must have an opaque fill');
@@ -457,7 +467,7 @@ export async function measureDashboardOnboarding(page, open) {
       await page.evaluate(() => { window.__workspaceFixture.disconnected(); window.__workspaceFixture.connection('reconnecting'); });
       await verifyStatus('Reconnecting to the app…', 'pending');
       await page.evaluate(() => window.__workspaceFixture.connection('disconnected'));
-      await verifyStatus('Dipsy can’t connect right now. Showing your saved counts.', 'attention');
+      await verifyStatus('Can’t connect right now. Showing your saved counts.', 'attention');
       await page.evaluate(() => window.__workspaceFixture.connection('connected'));
       await verifyStatus('Couldn’t check the latest update. Showing your saved counts.', 'attention');
       await page.evaluate(() => window.__workspaceFixture.browser({ history_error_code: 'software_update_required' }));

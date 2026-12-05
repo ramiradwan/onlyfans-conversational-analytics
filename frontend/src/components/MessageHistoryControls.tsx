@@ -225,7 +225,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         if (change.desired === 'revoked') store.clearMessageCache();
       } else if (refused && settingsIdentity(next) === settingsIdentity(change.before)) {
         setRefusedIdentity(settingsIdentity(next));
-        setError("Dipsy couldn't change message history settings.");
+        setError("The app couldn't change message history settings.");
       } else {
         setError('Message history settings changed.');
       }
@@ -436,7 +436,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     if (ownerScope && currentOwnerScope() !== ownerScope) return;
     const saved = ownerScope ? journal.claim(ownerScope, requested) : null;
     if (ownerScope && !saved && (journal.getState() || desired === 'running')) {
-      setError(journal.getState() ? CHANGE_UNCONFIRMED : 'Dipsy could not save the request. No change was sent.');
+      setError(journal.getState() ? CHANGE_UNCONFIRMED : 'The app could not save the request. No change was sent.');
       return;
     }
     // A local presentation-storage failure must not prevent a creator from
@@ -483,7 +483,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         if (refused) {
           journal.clear(change);
           setRefusedIdentity(settingsIdentity(settings));
-          setError("Dipsy couldn't change message history settings.");
+          setError("The app couldn't change message history settings.");
         } else {
           if (!saved) setPendingChange(change);
           setError(CHANGE_UNCONFIRMED);

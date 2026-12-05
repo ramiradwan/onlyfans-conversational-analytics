@@ -31,10 +31,10 @@ export function OnboardingPasskeyTask({
   const canAct = !checking && !statusUnavailable && !lapsed && !needsDesktop;
   const family = checking ? 'checking' : access ?? (statusUnavailable ? 'unavailable' : create ? 'create' : 'sign-in');
   const title = lapsed?.title ?? (checking ? 'Checking this computer…' : statusUnavailable ? 'Can’t check your passkey right now'
-    : needsDesktop ? (nativePresentation ? 'Finish passkey setup' : 'Open Dipsy')
+    : needsDesktop ? (nativePresentation ? 'Finish passkey setup' : 'Open the app')
       : create ? 'Protect your analytics on this computer' : 'Confirm it’s you');
   const body = lapsed?.body ?? (checking || statusUnavailable ? undefined : needsDesktop
-    ? enrolled === false ? 'Finish setting up your passkey in the Dipsy desktop app.' : 'Unlock Dipsy in the desktop app.'
+    ? enrolled === false ? 'Finish setting up your passkey in the desktop app.' : 'Open the desktop app to unlock it.'
     : create ? 'Create a passkey. Your computer will ask you to confirm it’s you, so only you can open your analytics here.'
       : 'Your computer will ask you to confirm it’s you.');
   const status = lapsed ? lapsed.status : error ?? (statusUnavailable ? 'This page updates by itself.' : sessionNotice);

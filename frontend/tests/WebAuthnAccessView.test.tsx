@@ -58,7 +58,7 @@ it.each([false, true])('direct browser points to desktop instead of opening a pa
   const api = { state: vi.fn(async () => ({ enrolled, authenticated: false, nativeRequired: true as const })),
     enroll: vi.fn(), login: vi.fn() };
   renderView(api);
-  expect(await screen.findByRole('heading', { name: 'Open Dipsy' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'Open the app' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: /Create passkey|Unlock|Sign in with passkey/ })).toBeNull();
   expect(api.enroll).not.toHaveBeenCalled();
   expect(api.login).not.toHaveBeenCalled();
@@ -95,7 +95,7 @@ it('discards the earlier Open if an admitted session is already live', async () 
   expect(login).not.toHaveBeenCalled();
 });
 
-it.each(['Lock saved data', 'Lock Dipsy'])('claims one native Open for saved data and stays locked after returning to that view via %s', async action => {
+it.each(['Lock saved data', 'Lock the app'])('claims one native Open for saved data and stays locked after returning to that view via %s', async action => {
   const handle = nativeOpen(true);
   const events = new EventTarget();
   const subscribe = vi.spyOn(events, 'addEventListener');
@@ -168,7 +168,7 @@ it('reports denied status access without retrying or treating it as absent enrol
   renderView({ state, enroll: vi.fn(), login: vi.fn() });
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   expect(state).toHaveBeenCalledOnce();
-  expect(screen.getByRole('alert').textContent).toContain('Dipsy isn’t allowed to check access on this computer.');
+  expect(screen.getByRole('alert').textContent).toContain('The app isn’t allowed to check access on this computer.');
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Create passkey' })).toBeNull();
 });
@@ -626,7 +626,7 @@ it('does not retry malformed status or an unknown status failure', async () => {
   await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
   expect(state).toHaveBeenCalledOnce();
   expect(screen.queryAllByRole('button')).toHaveLength(0);
-  expect(screen.getByRole('alert').textContent).toBe('Dipsy can’t confirm passkey status on this computer.');
+  expect(screen.getByRole('alert').textContent).toBe('The app can’t confirm passkey status on this computer.');
 });
 
 it('cancels scheduled recovery when the runtime passkey page closes', async () => {

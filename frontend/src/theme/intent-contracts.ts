@@ -177,7 +177,11 @@ export function buildTokenGraph(raw: JsonObject): TokenGraph {
     }
     if (ref(value)) {
       for (const dependency of result.dependencies) {
-        if (isFinancialPath(dependency) && !isFinancialPath(path)) throw new Error(path + ': financial tokens are reserved');
+        if (isFinancialPath(dependency) && !isFinancialPath(path)) {
+          const role = /^tier3\.offerPrice\.(?:light|dark)\.(fill|ink)$/.exec(path)?.[1];
+          const allowed = role === 'fill' ? 'tier1.colorFamily.financial.main' : 'tier1.colorFamily.financial.ink';
+          if (!role || ref(value) !== allowed || dependency !== allowed) throw new Error(path + ': financial tokens are reserved');
+        }
         if (isOfferPricePath(dependency) && !isOfferPricePath(path)) throw new Error(path + ': offer price tokens are local');
         const target = owner(dependency);
         if (target) {

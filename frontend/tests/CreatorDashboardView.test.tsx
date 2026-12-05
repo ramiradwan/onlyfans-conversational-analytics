@@ -232,7 +232,7 @@ describe('CreatorDashboardView', () => {
   it('opens without actions until the account is bound, then shows count placeholders', () => {
     const store = createBridgeTransportStore();
     mountDashboard(store, readinessSource(null));
-    expect(screen.getByRole('heading', { name: 'Opening Dipsy' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Opening the app' })).toBeTruthy();
     expect(screen.getByText('Checking your connection.')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('region', { name: 'Loading recent conversations…' })).toBeNull();
@@ -255,7 +255,7 @@ describe('CreatorDashboardView', () => {
     expect(screen.getByRole('heading', { name: 'Set up your browser to see your message counts' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Continue in browser' }).getAttribute('href')).toBe('/settings#browser-extension');
     expect(screen.queryByRole('heading', { name: 'No messages to show yet' })).toBeNull();
-    expect(screen.queryByText('Results will appear when Dipsy receives messages.')).toBeNull();
+    expect(screen.queryByText('Results will appear when the app receives messages.')).toBeNull();
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
@@ -265,7 +265,7 @@ describe('CreatorDashboardView', () => {
     store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
     await renderDashboard(store);
     expect(screen.getByRole('heading', { name: 'No messages to show yet' })).toBeTruthy();
-    expect(screen.getByText('Results will appear when Dipsy receives messages.')).toBeTruthy();
+    expect(screen.getByText('Results will appear when the app receives messages.')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Review message history' })).toBeNull();
     await act(async () => { store.applySnapshot(snapshot({ viewRevision: 2 })); });
@@ -280,7 +280,7 @@ describe('CreatorDashboardView', () => {
     useUserStore.getState().actions.setUserRole(null);
     await renderDashboard(store);
     expect(screen.getByRole('heading', { name: 'Waiting for messages' })).toBeTruthy();
-    expect(screen.getByText('Results will appear when Dipsy receives messages.')).toBeTruthy();
+    expect(screen.getByText('Results will appear when the app receives messages.')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'No messages to show yet' })).toBeNull();
   });
 
@@ -306,7 +306,7 @@ describe('CreatorDashboardView', () => {
     await renderDashboard(store);
     expect(screen.getByRole('heading', { name: 'Paused by you' })).toBeTruthy();
     expect(screen.getByText('New messages aren’t being collected.')).toBeTruthy();
-    expect(screen.queryByText('Results will appear when Dipsy receives messages.')).toBeNull();
+    expect(screen.queryByText('Results will appear when the app receives messages.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Review message history' })).toBeNull();
     expect(screen.queryByText("You're all set")).toBeNull();
   });
@@ -390,11 +390,11 @@ describe('CreatorDashboardView', () => {
       expect(screen.getByText('Reconnecting to the app…')).toBeTruthy();
       expect(screen.queryByText(/Last updated/)).toBeNull();
       act(() => store.setConnection('disconnected'));
-      expect(screen.getByText('Dipsy can’t connect right now. Showing your saved counts.')).toBeTruthy();
+      expect(screen.getByText('Can’t connect right now. Showing your saved counts.')).toBeTruthy();
       expect(screen.getByText(`${SAVED_BASIS} ${LAST_UPDATED}`, { exact: true })).toBeTruthy();
       act(() => { store.setConnection('connected'); store.applySnapshot(snapshot({ viewRevision: 2 })); });
       expect(screen.queryByText('Reconnecting to the app…')).toBeNull();
-      expect(screen.queryByText('Dipsy can’t connect right now. Showing your saved counts.')).toBeNull();
+      expect(screen.queryByText('Can’t connect right now. Showing your saved counts.')).toBeNull();
       expectStat('Messages', '19');
     } finally { vi.useRealTimers(); }
   });
@@ -437,7 +437,7 @@ describe('CreatorDashboardView', () => {
     const api: BrowserControlApi = { setCapture: vi.fn(async () => 'delivered'), open: vi.fn(async () => 'delivered') };
     mountDashboard(store, source, api);
     expect(screen.getByRole('heading', { name: 'Allow OnlyFans activity collection' })).toBeTruthy();
-    expect(screen.getByText('Review how Dipsy uses your OnlyFans activity in your browser.', { exact: true })).toBeTruthy();
+    expect(screen.getByText('Review how the app uses your OnlyFans activity in your browser.', { exact: true })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Review message history' })).toBeNull();
     expect(source.api.begin).not.toHaveBeenCalled();
     const review = screen.getByRole('button', { name: 'Review in browser' });
@@ -464,7 +464,7 @@ describe('CreatorDashboardView', () => {
     mountDashboard(store, source);
     expectStat('Messages', '19');
     expect(screen.getByRole('heading', { name: 'Allow site access' })).toBeTruthy();
-    expect(screen.getByText('Your browser needs permission before Dipsy can collect OnlyFans activity.', { exact: true })).toBeTruthy();
+    expect(screen.getByText('Your browser needs permission before the app can collect OnlyFans activity.', { exact: true })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Review in browser' })).toBeNull();
     await act(async () => source.publish({ snapshot: { ...source.api.getState().snapshot!, allowed_actions: ['browser.access'] } }));
     expect(screen.getByRole('button', { name: 'Review in browser' })).toBeTruthy();
