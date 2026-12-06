@@ -78,6 +78,7 @@ export interface AnalyticsPresentationProps {
   questions?: ReactNode;
   findings?: ReactNode;
   recurringMentions?: ReactNode;
+  wideRecurringReport?: boolean;
 }
 export function AnalyticsPresentation({
   state,
@@ -88,21 +89,23 @@ export function AnalyticsPresentation({
   questions,
   findings,
   recurringMentions,
+  wideRecurringReport = false,
 }: AnalyticsPresentationProps) {
   const [tab, setTab] = useState<'summary' | 'questions' | 'findings' | 'recurring'>('summary');
   const tabsId = useId();
   const activeTab = (tab === 'questions' && !questions) || (tab === 'findings' && !findings)
     || (tab === 'recurring' && !recurringMentions) ? 'summary' : tab;
+  const canOpenReport = Boolean(recurringMentions);
   useEffect(() => {
     function openUnlockCard() {
-      if (window.location.hash === '#unlock' && recurringMentions) {
+      if (['#unlock', '#recurring-report'].includes(window.location.hash) && canOpenReport) {
         setTab('recurring');
       }
     }
     openUnlockCard();
     window.addEventListener('hashchange', openUnlockCard);
     return () => window.removeEventListener('hashchange', openUnlockCard);
-  }, [recurringMentions]);
+  }, [canOpenReport]);
   const model = state.data;
   const resolvedWindowSources = windowSources ?? model?.windowSources;
   const panelSources = resolvedWindowSources && {
@@ -114,13 +117,26 @@ export function AnalyticsPresentation({
   const perPanel = sharedSource ? undefined : panelSources;
   const hasTabs = Boolean(questions || findings || recurringMentions);
   const showDateFilter = activeTab === 'summary' || activeTab === 'findings';
+  const widenReport = activeTab === 'recurring' && wideRecurringReport;
 
   return (
-    <Root data-scroll-container>
+    <Root data-scroll-container sx={widenReport ? theme => ({
+      // Take back the shell gutters only where the rail and gutters constrain the 840px report.
+      '@media (min-width: 912px) and (max-width: 967px)': {
+        '--recurring-report-gutter': theme.spacing(3),
+        marginInline: 'calc(0px - var(--recurring-report-gutter))',
+        // The narrowest desktop shell has 848px after the rail. Use the existing
+        // themed thumb and reserve 8px for a classic Chromium scrollbar.
+        scrollbarColor: 'auto',
+        scrollbarWidth: 'auto',
+        '&::-webkit-scrollbar': { width: '8px' },
+      },
+    }) : undefined}>
       <Stack
         data-visual="analytics-frame"
         spacing={2.5}
-        sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}
+        sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%',
+          paddingInline: 'var(--recurring-report-gutter, 0px)' }}
       >
         <Box>
           <Typography component="h1" variant="h4">

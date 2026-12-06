@@ -334,6 +334,19 @@ class LocalSQLite:
             connection.close()
 
     @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Read several related facts on one owned connection without reserving the writer."""
+        connection = self.connect()
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+                raise SQLiteConfigurationError("SQLite query-only mode was refused")
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
     def transaction(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
         connection = self.connect()
         try:

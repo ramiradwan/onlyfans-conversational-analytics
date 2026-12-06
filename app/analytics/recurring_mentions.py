@@ -38,6 +38,10 @@ def _incoming(scope, sources, start, cutoff, budget):
     return selected
 
 
+def recurring_mentions_start(cutoff):
+    return cutoff - timedelta(days=90)
+
+
 @dataclass
 class _Phrase:
     senders: set = field(default_factory=set)
@@ -84,7 +88,7 @@ def aggregate(value, records, generation, snapshot, request, budget, source_rows
     profile = read_profile(encoded(value["snapshot"]["profile"]))
     inventory, labels, sources = _inventory(value, records, profile, budget, source_rows)
     cutoff = snapshot.derived_at
-    start = cutoff - timedelta(days=90)
+    start = recurring_mentions_start(cutoff)
     selected = _incoming(canonical_scope, sources, start, cutoff, budget)
     tasks, _ = _summarize(profile, inventory, labels, selected, records, budget, with_evidence=False)
     extraction = next((task for task in tasks if task["task"] == "concept_mentions"), None)

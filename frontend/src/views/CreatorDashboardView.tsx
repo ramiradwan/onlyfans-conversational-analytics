@@ -13,6 +13,7 @@ import { BrowserExtensionControls } from '../components/BrowserExtensionControls
 import { CommercialActivationControls } from '../components/CommercialActivationControls';
 import { DashboardOverview, type OverviewProgress } from '../components/dashboard/DashboardOverview';
 import { RecentConversations } from '../components/dashboard/RecentConversations';
+import { ReportOverviewRow } from '../components/dashboard/ReportOverviewRow';
 import { MessageHistoryControls } from '../components/MessageHistoryControls';
 import { DashboardConnection, OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
@@ -502,6 +503,7 @@ export default function CreatorDashboardView({
         <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${Boolean(progress)}`}>
           {showOverview && <Box data-region-content style={{ paddingBlockStart: 20 }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
+              reportProgress={<ReportOverviewRow />}
               messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}

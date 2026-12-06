@@ -607,6 +607,7 @@
     "tests/test_recovered_update_reuse.py": 2,
     "tests/test_recurring_mentions.py": 2,
     "tests/test_recurring_mentions_preview.py": 4,
+    "tests/test_recurring_mentions_progress.py": 3,
     "tests/test_redemption_journal_workspace.py": 3,
     "tests/test_reference_sql_component.py": 4,
     "tests/test_registered_continuation_context.py": 2,
@@ -983,6 +984,10 @@
       {
         "selector": "tests/test_text_analysis_enrollment_runtime.py",
         "reason": "Canonical enrollment recovery and origin-bound publication share the existing Windows execution lifecycle."
+      },
+      {
+        "selector": "tests/test_recurring_mentions_progress.py",
+        "reason": "Progress reads across encrypted Windows stores must retain the current enrollment and source identity during concurrent changes."
       },
       {
         "selector": "tests/test_text_analysis_execution_api.py",
@@ -1465,6 +1470,7 @@
     "tests/test_provisioning_binding_acquisition.py": 3,
     "tests/test_provisioning_claim_submission.py": 1,
     "tests/test_qualification_host_guard.py": 2,
+    "tests/test_recurring_mentions_progress.py": 1,
     "tests/test_redemption_journal_workspace.py": 3,
     "tests/test_release_signing.py": 2,
     "tests/test_resource_paths.py": 3,

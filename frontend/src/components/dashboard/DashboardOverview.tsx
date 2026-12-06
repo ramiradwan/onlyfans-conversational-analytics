@@ -23,6 +23,7 @@ export interface DashboardOverviewProps {
   isLoading?: boolean;
   messages: string;
   progress?: OverviewProgress | null;
+  reportProgress?: React.ReactNode;
   received: string;
   sent: string;
   /** Raw counts for the received/sent bar; omitted when either is unknown. */
@@ -88,7 +89,7 @@ const headlineCount = { width: 'min(9ch, 100%)', lineHeight: 1.4, '& > span': { 
 
 /** Headline counts share a baseline; narrow layouts keep the same reading order. */
 export function DashboardOverview({
-  conversations, isLoading = false, messages, progress = null, received, sent, split = null,
+  conversations, isLoading = false, messages, progress = null, reportProgress, received, sent, split = null,
 }: DashboardOverviewProps) {
   const total = split ? split.received + split.sent : 0;
   const receivedShare = total > 0 && split ? (split.received / total) * 100 : null;
@@ -155,6 +156,7 @@ export function DashboardOverview({
           </Stack>
         </Box>
       </Stat>
+      {reportProgress}
     </Panel>
   );
 }

@@ -2686,11 +2686,15 @@ class SQLiteAuthenticationStore:
         self,
         identity: AuthContext,
         grant_reference_ids: tuple[str, ...],
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> RuntimePolicy:
         references = _unique(grant_reference_ids)
         if not references:
             raise ValueError("runtime policy requires verified grant references")
-        with self.database.read() as connection:
+        if connection is not None and (not self.database.owns_connection(connection) or not connection.in_transaction):
+            raise ValueError("Runtime policy requires an owned authentication snapshot")
+        with nullcontext(connection) if connection is not None else self.database.read() as connection:
             if identity.role == "agent" and self.desktop_lock_state(connection)[1]:
                 raise AuthenticationStateError("The desktop is locked")
             now = self._now()
