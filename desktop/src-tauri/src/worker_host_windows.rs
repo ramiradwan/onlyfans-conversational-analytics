@@ -423,6 +423,17 @@ mod tests {
             assert!(!same_path(Path::new(verbatim), Path::new(ordinary)));
         }
     }
+
+    #[test]
+    fn ordinary_and_foundry_launches_get_their_declared_job_memory_limit() {
+        let profile =
+            |bytes: u64| serde_json::json!({"resources": {"transition_peak_memory_bytes": bytes}});
+        assert_eq!(memory_limit(&profile(8_000_000_000)), Ok(8_000_000_000));
+        assert_eq!(
+            memory_limit(&profile(FOUNDRY_MEMORY)),
+            Ok(6 * 1024 * 1024 * 1024)
+        );
+    }
 }
 fn data_handle(binding: &Binding, admitted: &impl Fn() -> Result<()>) -> Result<File> {
     unsafe {
@@ -919,6 +930,13 @@ fn spawn(
     }
 }
 
+fn memory_limit(profile: &Value) -> Result<u64> {
+    profile["resources"]["transition_peak_memory_bytes"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .ok_or("resource_limit")
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(180);
     let (raw, nonce) = arguments(args)?;
@@ -1130,10 +1148,7 @@ pub fn run(args: &[String]) -> Result<()> {
         if context.len() > FRAME_LIMIT {
             return Err("resource_limit");
         }
-        let memory = profile["resources"]["transition_peak_memory_bytes"]
-            .as_u64()
-            .filter(|v| *v > 0 && (hard_deadline.is_some() || *v < FOUNDRY_MEMORY))
-            .ok_or("resource_limit")?;
+        let memory = memory_limit(&profile)?;
         held_packages = Some(packages);
         held_files = retained;
         admitted()?;

@@ -1,6 +1,6 @@
 # Foundry Local CPU Core
 
-The optional Windows x64 worker uses Microsoft Foundry Local 2.5.0 with a small native patch. The Rust SDK keeps Microsoft's 2.5.0 C API table. The patch excludes the 1DS uploader, the embedded HTTP service and Windows ML provider discovery at build time.
+The optional Windows x64 worker uses Microsoft Foundry Local 2.5.0 with a small native patch. The Rust SDK keeps Microsoft's 2.5.0 C API table. The patch removes the telemetry uploader and the source files that derive its device ID. The build script's CMake options turn off the embedded HTTP service and Windows ML provider discovery, and a guard in the patch refuses any configuration that enables them.
 
 The worker admits the `Phi-4-mini-instruct-generic-cpu:5` model with its verified file inventory. Core checks the model ID, CPU provider, classic text generator and GenAI configuration hash. Both preflight and generation use the native rendered token count, including template and special tokens. The input ceiling is 512. Generation stops after at most 64 new tokens, and the token allocation is the rendered input length plus 64, at most 576. Each turn rebuilds from committed history. The decoder uses two intra-op threads, one inter-op thread, sequential execution and disabled spinning.
 
@@ -10,7 +10,7 @@ Obtain the eight model files from `azureml://registries/azureml/models/Phi-4-min
 
 Use Windows x64, PowerShell 7, Git, CMake, Visual Studio 2022 Build Tools with Desktop development with C++, and vcpkg. The upstream manifest pins its vcpkg port baseline. Use the same toolchain and vcpkg baseline when rebuilding for a release.
 
-Obtain the Foundry Local 2.5.0 Git source at commit `b67031d25e6abce0ce1b333a3d656eca06a745b5`. The build verifies tree `86e748fb2da22b486e67d80eb92d414714122ce0` and exports the committed source without changing the input checkout. Microsoft's package metadata identifies the commit. If the Microsoft repository is unavailable, the recipe accepts a source mirror with the same commit and tree. [Release metadata](https://api.nuget.org/v3-flatcontainer/microsoft.ai.foundry.local/2.5.0/microsoft.ai.foundry.local.nuspec) · [Verified source mirror](https://github.com/bradcstevens/Foundry-Local/commit/b67031d25e6abce0ce1b333a3d656eca06a745b5)
+Obtain the Foundry Local 2.5.0 Git source at commit `b67031d25e6abce0ce1b333a3d656eca06a745b5`. The build verifies tree `86e748fb2da22b486e67d80eb92d414714122ce0` and exports the committed source without changing the input checkout. Microsoft's package metadata identifies the commit. If the Microsoft repository is unavailable, the recipe accepts a source mirror with the same commit and tree. [Release metadata](https://api.nuget.org/v3-flatcontainer/microsoft.ai.foundry.local/2.5.0/microsoft.ai.foundry.local.nuspec) · [Source mirror](https://github.com/bradcstevens/Foundry-Local/commit/b67031d25e6abce0ce1b333a3d656eca06a745b5)
 
 From the product root, replace the example paths with your local paths.
 
