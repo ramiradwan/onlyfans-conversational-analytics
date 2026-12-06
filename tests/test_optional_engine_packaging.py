@@ -400,3 +400,34 @@ def test_duplicate_json_and_oversized_inputs_are_refused(tmp_path):
     path.write_bytes(b" " * (producer.MAX_JSON + 1))
     with pytest.raises(ValueError, match="bound"):
         producer.build(path, msix.sha256(path), output, validate_only=True)
+
+def test_foundry_bundle_requires_the_explicit_qualification_schema(monkeypatch, tmp_path):
+    inputs_path, inputs, release_path, output = fixture(tmp_path)
+    release = json.loads(release_path.read_bytes())
+    release["schema"] = producer.FOUNDRY_SCHEMA
+    adapter = release["adapters"][0]
+    adapter["adapter"].update(
+        adapter_id=producer.FOUNDRY_ADAPTER, architecture=producer.FOUNDRY_ARCH,
+        artifact_format=producer.MODEL_FORMAT, tokenizer_format=producer.MODEL_FORMAT,
+    )
+    adapter.update(task_contracts=["foundry_generation.v1"], score_kinds=["none"],
+                   max_batch_items=1, max_windows=1, max_candidates=1, max_output_findings=1)
+    names = {member["file"] for member in release["artifacts"]}
+    for index, name in enumerate(sorted(producer.FOUNDRY_FILES - names), start=2):
+        binary = release_path.parent / name
+        binary.write_bytes(pe(name))
+        release["artifacts"].append(dict(file=name, artifact=dict(
+            artifact_id=f"runtime.{index}", sha256=msix.sha256(binary),
+            size_bytes=binary.stat().st_size, role="runtime", format_id="windows-pe-x64.v1",
+        )))
+    rewrite(inputs_path, inputs, release_path, release)
+    with pytest.raises(ValueError, match="runtime digest differs"):
+        producer.plan(inputs_path, msix.sha256(inputs_path), output)
+    monkeypatch.setattr(producer, "FOUNDRY_RUNTIME_DIGESTS", {
+        member["file"]: member["artifact"]["sha256"] for member in release["artifacts"]
+        if member["file"] in producer.FOUNDRY_RUNTIME_DIGESTS
+    })
+    producer.build(inputs_path, msix.sha256(inputs_path), output, runner=sdk_runner([]))
+    bundle = next(output.glob("*.msixbundle"))
+    with pytest.raises(ValueError, match="worker metadata differs"):
+        optional.verify_engine_bundle(bundle, profile())

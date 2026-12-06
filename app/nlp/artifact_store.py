@@ -84,16 +84,23 @@ def _directory(path: Path):
     return metadata
 
 
-def _filename(artifact: Artifact) -> str:
+def _filename(artifact: Artifact, profile: AnalysisProfile | None = None) -> str:
+    from app.nlp.foundry_profile import FoundryQualificationProfile, model_member
+
+    if type(profile) is FoundryQualificationProfile and model_member(artifact):
+        return artifact.artifact_id
     # Logical IDs are not filesystem names (including case and Windows devices).
     return hashlib.sha256(artifact.artifact_id.encode("utf-8")).hexdigest() + ".data"
 
 
 def _expected(profile: AnalysisProfile):
+    from app.nlp.foundry_profile import FoundryQualificationProfile, read_foundry_profile
+
     if not isinstance(profile, AnalysisProfile):
         raise ArtifactStoreError("artifact_store_profile")
     # Also reject unchecked model_copy updates before any filesystem effects.
-    profile = read_profile(canonical_bytes(profile))
+    parse = read_foundry_profile if isinstance(profile, FoundryQualificationProfile) else read_profile
+    profile = parse(canonical_bytes(profile))
     members = tuple(sorted((asset for asset in profile.artifacts if asset.role in DATA_ROLES),
                            key=lambda asset: asset.artifact_id))
     if not members:
@@ -226,18 +233,18 @@ class ArtifactStore:
     def _verify(self, directory, profile, members, encoded, size, check, root_id):
         self._poll(check, root_id)
         directory_id = _identity(_directory(directory))
-        expected = {"artifacts.json", *(_filename(asset) for asset in members)}
+        expected = {"artifacts.json", *(_filename(asset, profile) for asset in members)}
         if _names(directory) != expected:
             raise ArtifactStoreError("artifact_store_membership")
         self._read_file(directory / "artifacts.json", len(encoded), hashlib.sha256(encoded).hexdigest(), check, root_id)
         for asset in members:
-            self._read_file(directory / _filename(asset), asset.size_bytes, asset.sha256, check, root_id)
+            self._read_file(directory / _filename(asset, profile), asset.size_bytes, asset.sha256, check, root_id)
         self._poll(check, root_id)
         if (_identity(_directory(directory)) != directory_id
                 or _names(directory) != expected):
             raise ArtifactStoreError("artifact_store_directory_changed")
         return AvailableData(profile.identity_digest(), artifact_closure_digest(members), directory,
-                             tuple(AvailableArtifact(asset, directory / _filename(asset)) for asset in members), size)
+                             tuple(AvailableArtifact(asset, directory / _filename(asset, profile)) for asset in members), size)
 
     def _write_file(self, path, source, size, digest, owned, stage_id, check, root_id, ownership=None):
         self._poll(check, root_id)
@@ -303,7 +310,7 @@ class ArtifactStore:
             with hold_directory(self.root), hold_directory(directory):
                 self._read_file(directory/'artifacts.json', len(encoded), hashlib.sha256(encoded).hexdigest(),
                                 cancellation_check, root_id)
-                with hold_file(directory/_filename(asset), asset, cancellation_check) as (stream, _):
+                with hold_file(directory/_filename(asset, profile), asset, cancellation_check) as (stream, _):
                     raw = stream.read(asset.size_bytes + 1)
                     if len(raw) != asset.size_bytes or hashlib.sha256(raw).hexdigest() != asset.sha256:
                         raise ArtifactStoreError('artifact_store_hash')
@@ -352,7 +359,7 @@ class ArtifactStore:
                         raise ArtifactStoreError("artifact_store_membership")
                     seen.add(artifact_id)
                     asset = expected[artifact_id]
-                    self._write_file(stage / _filename(asset), stream, asset.size_bytes, asset.sha256,
+                    self._write_file(stage / _filename(asset, profile), stream, asset.size_bytes, asset.sha256,
                                      owned, stage_id, cancellation_check, root_id, ownership)
                 if seen != set(expected):
                     raise ArtifactStoreError("artifact_store_membership")
@@ -371,12 +378,12 @@ class ArtifactStore:
                 published = True
                 sync_directory(self.root)
                 return AvailableData(profile.identity_digest(), artifact_closure_digest(members), destination,
-                                     tuple(AvailableArtifact(asset, destination / _filename(asset)) for asset in members), size)
+                                     tuple(AvailableArtifact(asset, destination / _filename(asset, profile)) for asset in members), size)
             finally:
                 if not published:
                     self._cleanup(stage, stage_id, owned, root_id)
 
-    def recover_interrupted(self, journal, *, owner_absent):
+    def recover_interrupted(self, journal, *, owner_absent, profile=None):
         """Recover only an externally journaled dead owner's exact flat staging."""
         if not owner_absent() or not isinstance(journal, dict):
             raise ArtifactStoreError('artifact_store_owner_live')
@@ -399,8 +406,17 @@ class ArtifactStore:
                 if (list(_identity(_directory(stage))) != stage_info['identity']
                         or not present <= set(owned)):
                     raise ArtifactStoreError('artifact_store_staging_changed')
+                from app.nlp.foundry_profile import FoundryQualificationProfile
+
+                allowed_named = set()
+                if type(profile) is FoundryQualificationProfile:
+                    verified, members, _, _ = _expected(profile)
+                    if removing and name != artifact_closure_digest(members):
+                        raise ArtifactStoreError('artifact_store_staging_changed')
+                    allowed_named = {_filename(asset, verified) for asset in members}
                 for member, identity in owned.items():
-                    if (member != 'artifacts.json' and not re.fullmatch(r'[a-f0-9]{64}\.data', member)):
+                    if (member != 'artifacts.json' and member not in allowed_named
+                            and not re.fullmatch(r'[a-f0-9]{64}\.data', member)):
                         raise ArtifactStoreError('artifact_store_staging_changed')
                     if member in present and list(_identity(_regular(stage / member))) != identity:
                         raise ArtifactStoreError('artifact_store_staging_changed')

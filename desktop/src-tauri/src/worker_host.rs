@@ -24,8 +24,21 @@ pub const INSTRUCTION_RUNTIME_FILES: [&str; 6] = [
     "ggml-cpu-x64.dll",
     "ggml-cpu-alderlake.dll",
 ];
+pub const FOUNDRY_PROFILE: &str = "nlp-foundry-qualification.v1";
+pub const FOUNDRY_RELEASE: &str = "nlp-engine-foundry-qualification.v1";
+pub const FOUNDRY_MEMORY: u64 = 6 * 1024 * 1024 * 1024;
+pub const FOUNDRY_STATE: u64 = 256 * 1024 * 1024;
+pub const FOUNDRY_DURATION_MS: u64 = 120_000;
+const FOUNDRY_MODEL: &str = "foundry-phi4-mini-cpu-v5.v1";
+const FOUNDRY_RUNTIME_FILES: [&str; 3] = [
+    "foundry_local.dll",
+    "onnxruntime-genai.dll",
+    "msvcp140_atomic_wait.dll",
+];
 pub fn runtime_file(name: &str) -> bool {
-    RUNTIME_FILES.contains(&name) || INSTRUCTION_RUNTIME_FILES.contains(&name)
+    RUNTIME_FILES.contains(&name)
+        || INSTRUCTION_RUNTIME_FILES.contains(&name)
+        || FOUNDRY_RUNTIME_FILES.contains(&name)
 }
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -63,7 +76,23 @@ pub struct Launch {
     pub channel_nonce: String,
     pub profile_json: String,
     pub artifacts: Vec<Binding>,
+    #[serde(default, deserialize_with = "present_foundry_scope")]
+    pub foundry: Option<FoundryScope>,
 }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoundryScope {
+    pub state_dir: String,
+    pub deadline_tick_ms: u64,
+}
+
+fn present_foundry_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<FoundryScope>, D::Error> {
+    FoundryScope::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Control {
@@ -264,13 +293,17 @@ pub fn profile(launch: &Launch, nonce: &str, reserved: &[usize]) -> Result<Value
     if encoded != launch.profile_json
         || !matches!(
             value["schema_version"].as_str(),
-            Some("nlp-profile.v2" | "nlp-profile.v3")
+            Some("nlp-profile.v2" | "nlp-profile.v3" | FOUNDRY_PROFILE)
         )
         || value["canonicalization"] != "nlp-canonical.v1"
     {
         return Err("invalid_bootstrap");
     }
     let components = value["components"].as_array().ok_or("invalid_bootstrap")?;
+    let foundry = value["schema_version"] == FOUNDRY_PROFILE;
+    if foundry != launch.foundry.is_some() {
+        return Err("invalid_bootstrap");
+    }
     if !(1..=2).contains(&components.len()) {
         return Err("invalid_bootstrap");
     }
@@ -293,6 +326,9 @@ pub fn profile(launch: &Launch, nonce: &str, reserved: &[usize]) -> Result<Value
         .iter()
         .filter(|a| !matches!(a.role.as_str(), "engine" | "runtime"))
         .collect::<Vec<_>>();
+    if foundry {
+        validate_foundry_profile(&value, components, &data)?;
+    }
     if data.len() != launch.artifacts.len() {
         return Err("artifact_mismatch");
     }
@@ -310,12 +346,83 @@ pub fn profile(launch: &Launch, nonce: &str, reserved: &[usize]) -> Result<Value
     }
     Ok(value)
 }
+fn validate_foundry_profile(
+    profile: &Value,
+    components: &[Value],
+    data: &[&Artifact],
+) -> Result<()> {
+    let component = &components[0];
+    let bindings = profile["bindings"].as_array().ok_or("invalid_bootstrap")?;
+    let tasks = component["tasks"].as_array().ok_or("invalid_bootstrap")?;
+    if components.len() != 1
+        || bindings.len() != 1
+        || tasks.len() != 1
+        || bindings[0]["task"] != "foundry_generation"
+        || bindings[0]["component_id"] != component["component_id"]
+        || tasks[0]["task"] != "foundry_generation"
+        || tasks[0]["task_contract"] != "foundry_generation.v1"
+        || component["adapter"]["adapter_id"] != "foundry_generation"
+        || component["model_revision"] != "5"
+        || component["inference_threads"] != 2
+        || profile["resources"]["transition_peak_memory_bytes"] != FOUNDRY_MEMORY
+        || profile["resources"]["inference_threads"] != 2
+        || !profile["resources"]["temporary_bytes"]
+            .as_u64()
+            .is_some_and(|size| size <= FOUNDRY_STATE)
+        || data.len() != 8
+    {
+        return Err("invalid_bootstrap");
+    }
+    let mut sorted = data.to_vec();
+    sorted.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
+    let mut inventory = String::new();
+    for artifact in sorted {
+        let role = match artifact.artifact_id.as_str() {
+            "genai_config.json" => "configuration",
+            "model.onnx" | "model.onnx.data" => "weights",
+            "added_tokens.json"
+            | "special_tokens_map.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "vocab.json" => "tokenizer",
+            _ => return Err("artifact_mismatch"),
+        };
+        if artifact.format_id != FOUNDRY_MODEL || artifact.role != role {
+            return Err("artifact_mismatch");
+        }
+        use std::fmt::Write as _;
+        writeln!(
+            inventory,
+            "{} {} {}",
+            artifact.artifact_id, artifact.size_bytes, artifact.sha256
+        )
+        .map_err(|_| "artifact_mismatch")?;
+    }
+    if sha(inventory.as_bytes())
+        != "083d2d0b6dae5a387d9b1cbe2c759d9424400e703f5fd20107710fd0b77c30df"
+    {
+        return Err("artifact_mismatch");
+    }
+    Ok(())
+}
+
 pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
-    if meta.schema != "nlp-engine-release.v1"
-        || meta.adapters.is_empty()
+    let foundry = meta.schema == FOUNDRY_RELEASE;
+    if profile["schema_version"].is_string()
+        && (profile["schema_version"] == FOUNDRY_PROFILE) != foundry
+    {
+        return Err("identity_mismatch");
+    }
+    if !matches!(
+        meta.schema.as_str(),
+        "nlp-engine-release.v1" | FOUNDRY_RELEASE
+    ) || meta.adapters.is_empty()
         || meta.adapters.len() > 16
         || !(2..=12).contains(&meta.artifacts.len())
     {
+        return Err("artifact_mismatch");
+    }
+    if foundry && meta.adapters.len() != 1 {
         return Err("artifact_mismatch");
     }
     let expected = profile["artifacts"].as_array().ok_or("invalid_bootstrap")?;
@@ -328,6 +435,7 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
             || !ids.insert(&member.artifact.artifact_id)
             || !(member.file == WORKER || runtime_file(&member.file))
             || (member.file != WORKER && member.artifact.role != "runtime")
+            || (FOUNDRY_RUNTIME_FILES.contains(&member.file.as_str()) && !foundry)
             || (INSTRUCTION_RUNTIME_FILES.contains(&member.file.as_str())
                 && member.artifact.format_id != "llama-b11669-cpu.dll.v1")
             || !expected
@@ -393,6 +501,15 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
         return Err("artifact_mismatch");
     }
     let mut adapter_ids = BTreeSet::new();
+    if foundry
+        && (names.len() != 1 + RUNTIME_FILES.len() + FOUNDRY_RUNTIME_FILES.len()
+            || !RUNTIME_FILES
+                .iter()
+                .chain(FOUNDRY_RUNTIME_FILES.iter())
+                .all(|name| names.contains(name)))
+    {
+        return Err("artifact_mismatch");
+    }
     for cap in &meta.adapters {
         exact_keys(
             cap,
@@ -427,7 +544,12 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
         )) {
             return Err("artifact_mismatch");
         }
+        let is_foundry_adapter = a["adapter_id"] == "foundry_generation";
+        if is_foundry_adapter != foundry {
+            return Err("artifact_mismatch");
+        }
         let task_contract = match (a["adapter_id"].as_str(), a["artifact_format"].as_str()) {
+            (Some("foundry_generation"), Some(FOUNDRY_MODEL)) => "foundry_generation.v1",
             (Some("boundary_entities"), Some("onnx-boundary-entity.v1")) => "concept_mentions.v1",
             (Some("boundary_topics"), Some("onnx-boundary-classification.v1")) => {
                 "message_topics.v1"
@@ -443,7 +565,9 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
             || a["adapter_version"] != "1"
             || a["abi"] != "nlp-adapter.v1"
             || a["architecture"]
-                != if instruction {
+                != if foundry {
+                    "foundry-local-2.5.0-cpu-v1"
+                } else if instruction {
                     "llama-b11669-cpu-v1"
                 } else if encoder {
                     "encoder-cls-v1"
@@ -451,7 +575,9 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
                     "boundary-shared-v1"
                 }
             || a["tokenizer_format"]
-                != if instruction {
+                != if foundry {
+                    FOUNDRY_MODEL
+                } else if instruction {
                     "gguf-embedded.v1"
                 } else {
                     "huggingface-tokenizer-json.v1"
@@ -477,7 +603,7 @@ pub fn validate_metadata(meta: &Metadata, profile: &Value) -> Result<()> {
         {
             return Err("artifact_mismatch");
         }
-        let allowed = if instruction {
+        let allowed = if instruction || foundry {
             vec!["none"]
         } else if topics {
             vec!["probability", "none"]
@@ -1082,6 +1208,56 @@ mod tests {
         }
     }
     #[test]
+    fn foundry_scope_and_candidate_metadata_cannot_escalate_ordinary_profiles() {
+        let (mut meta, mut descriptor) = fixture();
+        let explicit_null_scope = br#"{"schema":"nlp-host-launch.v1","channel_nonce":"n","profile_json":"{}","artifacts":[],"foundry":null}"#;
+        assert!(decode::<Launch>(explicit_null_scope).is_err());
+        let launch = |profile_value: &Value, foundry| {
+            let mut profile_json = String::new();
+            canonical(profile_value, &mut profile_json);
+            Launch {
+                schema: "nlp-host-launch.v1".into(),
+                channel_nonce: "n".into(),
+                profile_json,
+                artifacts: Vec::new(),
+                foundry,
+            }
+        };
+        let scope = || FoundryScope {
+            state_dir: "R:/state".into(),
+            deadline_tick_ms: 123,
+        };
+        assert!(profile(&launch(&descriptor, None), "n", &[]).is_ok());
+        assert_eq!(
+            profile(&launch(&descriptor, Some(scope())), "n", &[]),
+            Err("invalid_bootstrap")
+        );
+        meta.schema = FOUNDRY_RELEASE.into();
+        assert_eq!(
+            validate_metadata(&meta, &descriptor),
+            Err("identity_mismatch")
+        );
+        descriptor["schema_version"] = FOUNDRY_PROFILE.into();
+        assert_eq!(
+            profile(&launch(&descriptor, None), "n", &[]),
+            Err("invalid_bootstrap")
+        );
+        assert_eq!(
+            profile(&launch(&descriptor, Some(scope())), "n", &[]),
+            Err("invalid_bootstrap")
+        );
+        assert_eq!(
+            validate_metadata(&meta, &descriptor),
+            Err("artifact_mismatch")
+        );
+        meta.schema = "nlp-engine-release.v1".into();
+        assert_eq!(
+            validate_metadata(&meta, &descriptor),
+            Err("identity_mismatch")
+        );
+    }
+
+    #[test]
     fn data_handles_are_exact_and_not_control_aliases() {
         let (_, mut value) = fixture();
         let asset = Artifact {
@@ -1099,6 +1275,7 @@ mod tests {
         canonical(&value, &mut json);
         let mut launch = Launch {
             schema: "nlp-host-launch.v1".into(),
+            foundry: None,
             channel_nonce: "n".into(),
             profile_json: json,
             artifacts: vec![Binding {

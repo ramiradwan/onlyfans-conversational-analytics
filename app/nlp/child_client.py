@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from app.nlp import adapter, v2
 from app.nlp.child_protocol import (BootstrapRequest, BootstrapResult, CloseRequest, CloseResult,
-    TransportFailure, decode_envelope, encode_envelope, read_frame, write_frame)
+    TransportFailure, decode_envelope, encode_envelope, read_frame, validate_generation, write_frame)
 from app.nlp.contracts import NlpBoundaryError
 from app.nlp.profiles import canonical_bytes
 
@@ -121,7 +121,7 @@ class ChildClient:
             if self._failed or (self._closing and not closing):
                 raise NlpBoundaryError('nlp_channel_closed')
             active = {op for op, _ in self._pending}
-            if self._pending and not (operation == 'cancel' and active in ({'analyze'}, {'prepare'})):
+            if self._pending and not (operation == 'cancel' and active in ({'analyze'}, {'prepare'}, {'generate'})):
                 raise NlpBoundaryError('nlp_channel_busy')
             pending = _Pending(validate)
             self._pending[key] = pending
@@ -151,7 +151,9 @@ class ChildClient:
                 if stop or expired:
                     stop_reason = 'nlp_deadline' if expired else 'nlp_cancelled'
                     settlement = self.monotonic() + 2
-                    if operation in ('prepare', 'analyze'):
+                    if operation == 'generate':
+                        settlement = min(settlement, deadline)
+                    if operation in ('prepare', 'analyze', 'generate'):
                         cancel = adapter.CancelRequest(request_id=uuid4().hex,
                             target_request_id=request.request_id, profile_sha256=request.profile_sha256,
                             component_sha256=request.component_sha256)
@@ -192,6 +194,11 @@ class ChildClient:
         return self._rpc('analyze', request, lambda b: v2.validate_response(self.profile, request, b),
             deadline if deadline is not None else self.monotonic() + request.deadline_ms / 1000,
             cancelled=cancelled)
+
+    def generate(self, request, *, deadline, cancelled):
+        body = self._rpc('generate', request, lambda b: validate_generation(request, b), deadline,
+                         cancelled=cancelled)
+        return validate_generation(request, body)
 
     def unload(self, request, *, deadline=None):
         return self._rpc('unload', request, lambda b: adapter.validate_lifecycle(request, b),

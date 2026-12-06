@@ -4,6 +4,7 @@
 
 - Status: Accepted boundary; installed execution requires separate qualification.
 - Date: 2026-10-23
+- Amended: 2026-12-06 (Foundry Local CPU qualification).
 - Extends: ADRs 0057 and 0058.
 
 ## Decision
@@ -25,3 +26,11 @@ Inherited query handles keep the outer Job object alive. Closing the launcher's 
 Optional package admission, data authenticity, resource policy, analysis authorization and result validation remain separate checks. The default service has no Engine provider or approved profile. This boundary changes neither resource limits nor task availability. Installed startup, cancellation, parent loss and servicing require actual Windows qualification before activation.
 
 Explicit profile acquisition and preparation may observe the exact Engine identity supplied by an authenticated, release-admitted profile. The host independently validates that identity against protected installed metadata. Observation creates no inference worker and shares the provider's deadline, cancellation, serialization and drain ownership. Startup, status and metadata planning do not observe code or prepare models. Qualification-only preparation composition follows ADR 0057 and grants no analysis authority.
+
+## Foundry Local CPU qualification
+
+The existing Brain and Bridge owner can admit a signed qualification Engine and a separately authenticated Foundry profile for fixed synthetic cases. Bridge verifies the installed package and exact CPU runtime files before launching the worker. The authenticated profile binds the eight Phi model files by name, size and digest. The artifact store keeps them together under their verified model basenames so the runtime can read them in place. Ordinary profiles keep their current storage layout, runtime selection and limits.
+
+Each case has one 120-second deadline, including preparation and drain, a 6 GiB memory limit for the one-process Job, and a fresh empty scratch directory on an NTFS volume capped at 256 MiB. Each generation request starts a fresh session. On cancellation, timeout or parent pipe EOF, the owner closes or terminates the worker and retains the model and runtime files while it waits for the Job to empty and the pipe readers to join. A drain that does not finish before the deadline is reported as not drained and fails the case.
+
+Promoting the runtime requires separate installed Windows qualification. Customer features require their own release approval and quality evaluation. [Worker and build details](../../native/nlp-worker/README.md)

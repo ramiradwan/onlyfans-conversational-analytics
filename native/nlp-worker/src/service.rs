@@ -220,6 +220,8 @@ pub struct Service {
     active: Option<Active>,
     component: Option<Value>,
     last_terminal: Option<(Value, String)>,
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    foundry: Option<(std::path::PathBuf, Instant)>,
 }
 impl Service {
     pub fn new(context: Context) -> Self {
@@ -232,7 +234,15 @@ impl Service {
             active: None,
             component: None,
             last_terminal: None,
+            #[cfg(all(windows, feature = "foundry-cpu"))]
+            foundry: None,
         }
+    }
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    pub fn enable_foundry(&mut self, scope: crate::context::FoundryScope) -> Result<()> {
+        let deadline = Instant::now() + scope.remaining()?;
+        self.foundry = Some((scope.state_dir, deadline));
+        Ok(())
     }
     fn lifecycle(&self, p: &Value, operation: &str, outcome: &str, health: &str) -> Value {
         let mut out = json!({"protocol":"nlp-worker.v2","operation":operation,"request_id":p["request_id"],"profile_sha256":p["profile_sha256"],"component_sha256":p["component_sha256"],"target_request_id":null,"outcome":outcome,"health":health});
@@ -267,6 +277,13 @@ impl Service {
             )]);
         }
         ensure!(op != "bootstrap", "unexpected_operation");
+        #[cfg(all(windows, feature = "foundry-cpu"))]
+        if self.context.profile["schema_version"] == crate::context::FOUNDRY_SCHEMA {
+            ensure!(
+                !matches!(op.as_str(), "prepare" | "analyze"),
+                "unexpected_operation"
+            );
+        }
         let rid = id(&p["request_id"])?;
         if self.seen.len() == 256 && op == "close" && self.active.is_none() {
             object(&p, &["request_id"])?;
@@ -399,6 +416,88 @@ impl Service {
                 });
                 Ok(vec![])
             }
+            #[cfg(all(windows, feature = "foundry-cpu"))]
+            "generate" => {
+                object(
+                    &p,
+                    &[
+                        "protocol",
+                        "request_id",
+                        "profile_sha256",
+                        "component_id",
+                        "component_sha256",
+                        "case_id",
+                    ],
+                )?;
+                self.context.bound(&p)?;
+                ensure!(
+                    self.active.is_none() && self.resident.is_none(),
+                    "unexpected_operation"
+                );
+                let (state, deadline) = self
+                    .foundry
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("incompatible"))?;
+                let case = p["case_id"]
+                    .as_str()
+                    .filter(|case| {
+                        ["smoke", "cancel", "length", "boundary", "oversize"].contains(case)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("invalid_payload"))?
+                    .to_owned();
+                let flag = Arc::new(AtomicBool::new(false));
+                let control = Control {
+                    cancelled: flag.clone(),
+                    deadline,
+                };
+                let context = self.context.clone();
+                let request = p.clone();
+                let join = thread::spawn(move || {
+                    let result = crate::foundry_cpu::qualify(&context, &state, &case, &control);
+                    let (outcome, samples) = match result {
+                        Ok(samples) => {
+                            let incomplete = samples.as_array().is_some_and(|values| {
+                                values
+                                    .iter()
+                                    .any(|sample| sample["output_sha256"].is_null())
+                            });
+                            (
+                                if incomplete {
+                                    "incomplete"
+                                } else {
+                                    "completed"
+                                },
+                                samples,
+                            )
+                        }
+                        Err(error) => {
+                            let status = match error.to_string().as_str() {
+                                "input_bound" => "input_bound",
+                                "cancelled" => "cancelled",
+                                "deadline" => "deadline",
+                                "artifact_mismatch" => "artifact_mismatch",
+                                "resource_limit" => "resource_limit",
+                                _ => "runtime_unavailable",
+                            };
+                            (status, json!([]))
+                        }
+                    };
+                    (
+                        None,
+                        json!({"protocol":"nlp-worker.v2","request_id":request["request_id"],
+                        "profile_sha256":request["profile_sha256"],"component_sha256":request["component_sha256"],
+                        "outcome":outcome,"samples":samples}),
+                    )
+                });
+                self.active = Some(Active {
+                    request: p,
+                    operation: op,
+                    cancel: flag,
+                    join,
+                    cancel_reply: None,
+                });
+                Ok(vec![])
+            }
             "analyze" => {
                 ensure!(self.active.is_none(), "unexpected_operation");
                 let current = &self
@@ -471,9 +570,11 @@ impl Service {
                     ensure!(
                         self.last_terminal
                             .as_ref()
-                            .is_some_and(|(target, operation)| (operation == "prepare"
-                                || operation == "analyze")
-                                && target["request_id"] == p["target_request_id"]
+                            .is_some_and(|(target, operation)| matches!(
+                                operation.as_str(),
+                                "prepare" | "analyze" | "generate"
+                            ) && target["request_id"]
+                                == p["target_request_id"]
                                 && target["component_sha256"] == p["component_sha256"]
                                 && target["profile_sha256"] == p["profile_sha256"]),
                         "binding_mismatch"

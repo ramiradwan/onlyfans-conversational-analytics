@@ -9,10 +9,11 @@ from pydantic import Field, model_validator
 
 from app.nlp.adapter import AdapterCapability
 from app.nlp.contracts import Contract, Digest, Identifier, MAX_FRAME_BYTES, NlpBoundaryError
+from app.nlp.foundry_profile import SCHEMA, read_foundry_profile
 from app.nlp.profiles import Artifact, EngineIdentity, canonical_bytes, read_profile
 from app.nlp.v2 import _decode
 
-Operation = Literal['bootstrap', 'handshake', 'prepare', 'analyze', 'cancel', 'unload',
+Operation = Literal['bootstrap', 'handshake', 'prepare', 'analyze', 'generate', 'cancel', 'unload',
                     'close', 'transport_failure']
 Nonce = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
 Handle = Annotated[int, Field(ge=1, le=2**64 - 1)]
@@ -31,7 +32,10 @@ class BootstrapRequest(Contract):
 
     @model_validator(mode='after')
     def exact_profile(self):
-        profile = read_profile(self.profile_json.encode('ascii'))
+        frame = self.profile_json.encode('ascii')
+        body = json.loads(frame)
+        parser = read_foundry_profile if isinstance(body, dict) and body.get('schema_version') == SCHEMA else read_profile
+        profile = parser(frame)
         if (canonical_bytes(profile).decode('ascii') != self.profile_json or
                 self.artifact_ids != tuple(a.artifact_id for a in profile.artifacts)):
             raise ValueError('bootstrap profile mismatch')
@@ -56,6 +60,11 @@ class ArtifactHandle(Contract):
     handle: Handle
 
 
+class FoundryHostScope(Contract):
+    state_dir: Annotated[str, Field(min_length=4, max_length=260)]
+    deadline_tick_ms: Handle
+
+
 class OwnerContext(Contract):
     schema_tag: Literal['nlp-owner-context.v1'] = Field(alias='schema')
     channel_nonce: Nonce
@@ -63,6 +72,7 @@ class OwnerContext(Contract):
     engine: EngineIdentity
     adapters: Annotated[tuple[AdapterCapability, ...], Field(min_length=1, max_length=16)]
     artifacts: Annotated[tuple[ArtifactHandle, ...], Field(min_length=1, max_length=256)]
+    foundry: FoundryHostScope | None = None
 
 
 class CloseRequest(Contract):
@@ -86,11 +96,70 @@ class TransportFailure(Contract):
                     'resource_limit', 'io_failure', 'deadline', 'host_failure']
 
 
+FoundryCase = Literal['smoke', 'cancel', 'length', 'boundary', 'oversize']
+
+
+class FoundryGenerationRequest(Contract):
+    protocol: Literal['nlp-worker.v2'] = 'nlp-worker.v2'
+    request_id: Identifier
+    profile_sha256: Digest
+    component_id: Identifier
+    component_sha256: Digest
+    case_id: FoundryCase
+
+
+class FoundrySample(Contract):
+    prompt_tokens: Annotated[int, Field(ge=1, le=512)]
+    completion_tokens: Annotated[int, Field(ge=1, le=64)]
+    output_sha256: Digest | None
+
+
+class FoundryGenerationResult(Contract):
+    protocol: Literal['nlp-worker.v2']
+    request_id: Identifier
+    profile_sha256: Digest
+    component_sha256: Digest
+    outcome: Literal['completed', 'incomplete', 'cancelled', 'deadline', 'input_bound',
+                     'artifact_mismatch', 'resource_limit', 'runtime_unavailable']
+    samples: Annotated[tuple[FoundrySample, ...], Field(max_length=2)]
+
+    @model_validator(mode='after')
+    def coherent(self):
+        if self.outcome in ('completed', 'incomplete'):
+            if not self.samples or (self.outcome == 'incomplete') != any(
+                    sample.output_sha256 is None for sample in self.samples):
+                raise ValueError('generation outcome mismatch')
+        elif self.samples:
+            raise ValueError('generation failure carried samples')
+        return self
+
+
+def validate_generation(request, body):
+    result = _decode(FoundryGenerationResult, body, 'generate')
+    if (result.request_id != request.request_id or result.profile_sha256 != request.profile_sha256
+            or result.component_sha256 != request.component_sha256):
+        raise NlpBoundaryError('nlp_generation_mismatch')
+    if result.outcome in ('completed', 'incomplete'):
+        if request.case_id == 'smoke' and result.outcome == 'completed' and len(result.samples) == 2:
+            return result
+        if len(result.samples) == 1:
+            sample = result.samples[0]
+            reached_limit = result.outcome == 'incomplete' and sample.completion_tokens == 64
+            if request.case_id == 'length' and reached_limit:
+                return result
+            if (request.case_id == 'boundary' and sample.prompt_tokens == 512
+                    and (result.outcome == 'completed' or reached_limit)):
+                return result
+        raise NlpBoundaryError('nlp_generation_mismatch')
+    return result
+
+
 class HostLaunch(Contract):
     schema_tag: Literal['nlp-host-launch.v1'] = Field(default='nlp-host-launch.v1', alias='schema')
     channel_nonce: Nonce
     profile_json: Annotated[str, Field(min_length=1, max_length=MAX_FRAME_BYTES)]
     artifacts: Annotated[tuple[ArtifactHandle, ...], Field(min_length=1, max_length=256)]
+    foundry: FoundryHostScope | None = None
 
 
 class HostControl(Contract):
@@ -142,7 +211,10 @@ class OwnedLaunchError(NlpBoundaryError):
 
 
 def payload_bytes(value: Contract | dict) -> bytes:
-    body = value.model_dump(mode='json', by_alias=True) if isinstance(value, Contract) else value
+    body = value
+    if isinstance(value, Contract):
+        body = value.model_dump(mode='json', by_alias=True,
+                                exclude_none=isinstance(value, (HostLaunch, OwnerContext)))
     try:
         data = json.dumps(body, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode('ascii')
     except (ValueError, TypeError, RecursionError, OverflowError):

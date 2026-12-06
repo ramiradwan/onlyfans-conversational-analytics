@@ -8,6 +8,7 @@ license = "MIT"
 [features]
 default = []
 instruction-topics = []
+foundry-cpu = ["dep:foundry-local-sdk", "dep:futures-core", "dep:tokio", "windows-sys/Win32_System_SystemInformation"]
 
 [build-dependencies]
 cc = "=1.8.0"
@@ -24,6 +25,9 @@ sha2 = "0.11"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27"] }
 
 [target.'cfg(windows)'.dependencies]
+foundry-local-sdk = { version = "=2.5.0", optional = true }
+futures-core = { version = "=0.3.34", optional = true }
+tokio = { version = "=1.54.1", features = ["time"], optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_LibraryLoader"] }
 
 [profile.release]

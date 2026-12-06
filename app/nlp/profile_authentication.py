@@ -17,6 +17,7 @@ from app.security import signed_objects
 
 PROFILE_JWS_TYPE = "nlp-profile.v2+jws"
 SUBSET_PROFILE_JWS_TYPE = "nlp-profile.v3+jws"
+FOUNDRY_QUALIFICATION_JWS_TYPE = "nlp-foundry-qualification.v1+jws"
 MAX_PROFILE_BYTES = 8 * 1024 * 1024
 MAX_ENVELOPE_BYTES = ((MAX_PROFILE_BYTES * 4 + 2) // 3
                       + (512 * 4 + 2) // 3 + (64 * 4 + 2) // 3 + 2)
@@ -71,13 +72,37 @@ def authenticate_profile(compact_jws: bytes, *, trusted_nlp_keys,
     Exact replay may authenticate again. No sequence, expiry or withdrawal
     state is inferred from a profile revision or from a valid signature.
     """
+    return _authenticate(
+        compact_jws, trusted_nlp_keys, expected_profile_sha256, resource_policy,
+        (PROFILE_JWS_TYPE, SUBSET_PROFILE_JWS_TYPE), _profile,
+    )
+
+
+def authenticate_foundry_profile(compact_jws: bytes, *, trusted_qualification_keys,
+                                 expected_profile_sha256: str,
+                                 resource_policy: ResourcePolicy) -> AuthenticatedProfile:
+    """Verify an opt-in Foundry qualification profile using caller-supplied QA trust."""
+    from app.nlp.foundry_profile import read_foundry_profile
+
+    def profile(raw):
+        signed_objects.parse(raw, maximum=MAX_PROFILE_BYTES)
+        return read_foundry_profile(raw)
+
+    return _authenticate(
+        compact_jws, trusted_qualification_keys, expected_profile_sha256, resource_policy,
+        (FOUNDRY_QUALIFICATION_JWS_TYPE,), profile,
+    )
+
+
+def _authenticate(compact_jws, trusted_keys, expected_profile_sha256, resource_policy,
+                  allowed_types, parse_profile):
     try:
         signed_objects.require(type(compact_jws) is bytes and 0 < len(compact_jws) <= MAX_ENVELOPE_BYTES)
         signed_objects.require(type(expected_profile_sha256) is str
                                and re.fullmatch(r"[0-9a-f]{64}", expected_profile_sha256) is not None)
         signed_objects.require(type(resource_policy) is ResourcePolicy)
         policy = ResourcePolicy.model_validate(resource_policy.model_dump(mode="python", warnings=False))
-        keys = _keys(trusted_nlp_keys)
+        keys = _keys(trusted_keys)
         # The untrusted header selects only a closed verifier domain. The exact
         # same protected header is authenticated before its payload is admitted.
         segments = compact_jws.decode("ascii").split(".")
@@ -85,9 +110,9 @@ def authenticate_profile(compact_jws: bytes, *, trusted_nlp_keys,
         header = signed_objects.parse(signed_objects.decode(segments[0], 512), maximum=512)
         signed_objects.require(type(header) is dict)
         typ = header.get("typ")
-        signed_objects.require(typ in (PROFILE_JWS_TYPE, SUBSET_PROFILE_JWS_TYPE))
+        signed_objects.require(typ in allowed_types)
         def payload(raw):
-            profile = _profile(raw)
+            profile = parse_profile(raw)
             signed_objects.require(typ == profile.schema_version + "+jws")
             return profile
         verified = signed_objects.verify_compact(

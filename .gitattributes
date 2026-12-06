@@ -67,3 +67,6 @@ frontend/index.html text eol=lf
 frontend/browser-tasks/index.html text eol=lf
 frontend/onboarding/index.html text eol=lf
 frontend/setup-code/index.html text eol=lf
+
+# Unified-diff blank context lines carry a literal space. Keep the patch hash stable on Windows.
+tools/nlp-worker/foundry/cpu-core.patch text eol=lf -whitespace

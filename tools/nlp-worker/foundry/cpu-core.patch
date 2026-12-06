@@ -1,0 +1,361 @@
+--- a/sdk_v2/cpp/CMakeLists.txt
++++ b/sdk_v2/cpp/CMakeLists.txt
+@@ -13,12 +13,12 @@
+ if(NOT DEFINED FOUNDRY_LOCAL_BUILD_SERVICE OR FOUNDRY_LOCAL_BUILD_SERVICE)
+     list(APPEND VCPKG_MANIFEST_FEATURES "service")
+ endif()
+-# Telemetry must be selected before project() so vcpkg resolves the feature. Foundry Local Core always builds with
+-# telemetry; platforms that cannot link the 1DS transport are unsupported for this target.
+-if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" OR VCPKG_TARGET_TRIPLET MATCHES "uwp")
+-    message(FATAL_ERROR "Foundry Local Core always builds with telemetry; UWP/WindowsStore is not supported.")
+-endif()
+-list(APPEND VCPKG_MANIFEST_FEATURES "telemetry")
++# This product Core is built only by the Windows x64 CPU recipe.
++if(NOT CMAKE_DISABLE_FIND_PACKAGE_WinMLEpCatalog OR
++   FOUNDRY_LOCAL_BUILD_SERVICE OR FOUNDRY_LOCAL_BUILD_TESTS OR FOUNDRY_LOCAL_BUILD_EXAMPLES OR
++   NOT CMAKE_GENERATOR_PLATFORM STREQUAL "x64" OR VCPKG_MANIFEST_FEATURES)
++    message(FATAL_ERROR "Configure the Foundry CPU Core with the product build recipe")
++endif()
+ 
+ project(foundry_local VERSION 2.5.0 LANGUAGES CXX C)
+ 
+@@ -174,12 +174,9 @@
+     find_package(WinMLEpCatalog)
+ endif()
+ 
+-# 1DS C++ client telemetry — provided by the cpp-client-telemetry vcpkg port.
+-find_package(MSTelemetry CONFIG REQUIRED)
+ if(NOT WIN32)
+     find_package(OpenSSL REQUIRED)
+ endif()
+-message(STATUS "1DS telemetry: enabled (cpp-client-telemetry found)")
+ 
+ # --------------------------------------------------------------------------
+ # Library target
+@@ -200,22 +197,12 @@
+         src/platform/windows/cross_process_file_lock.cc
+         src/platform/windows/dynlib_loader.cc
+     )
+-    if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+-        list(APPEND FOUNDRY_LOCAL_PLATFORM_SOURCES
+-            src/platform/windows_store/telemetry_device_id.cc
+-        )
+-    else()
+-        list(APPEND FOUNDRY_LOCAL_PLATFORM_SOURCES
+-            src/platform/windows/telemetry_device_id.cc
+-        )
+-    endif()
+ else()
+     list(APPEND FOUNDRY_LOCAL_PLATFORM_SOURCES
+         src/util/stacktrace_posix.cc
+         src/platform/posix/path.cc
+         src/platform/posix/file_io.cc
+         src/platform/posix/cross_process_file_lock.cc
+-        src/platform/posix/telemetry_device_id.cc
+     )
+     # Android does not support the dlopen-based loader; dynlib_loader.cc is
+     # only compiled for Linux and macOS.
+@@ -354,13 +341,11 @@
+     src/service/web_service.cc
+     src/telemetry/telemetry.cc
+     src/telemetry/telemetry_action_tracker.cc
+-    src/telemetry/device_id.cc
+     src/telemetry/download_tracker.cc
+     src/telemetry/ep_download_tracker.cc
+     src/telemetry/invocation_context.cc
+     src/telemetry/telemetry_environment.cc
+     src/telemetry/telemetry_logger.cc
+-    src/telemetry/telemetry_metadata.cc
+     src/utils.cc
+     src/util/file_lock.cc
+     src/http/http_download.cc
+@@ -414,9 +399,6 @@
+     list(APPEND FOUNDRY_LOCAL_SOURCES ${FOUNDRY_LOCAL_PROCESS_WATCH_SOURCE})
+ endif()
+ 
+-# 1DS bridge — always compiled for Foundry Local Core.
+-list(APPEND FOUNDRY_LOCAL_SOURCES src/telemetry/one_ds_telemetry.cc)
+-
+ # Organize headers into filters matching the directory structure in Visual Studio
+ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" PREFIX "Source" FILES ${FOUNDRY_LOCAL_SOURCES})
+ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include" PREFIX "Public Headers" FILES ${FOUNDRY_LOCAL_PUBLIC_HEADERS})
+@@ -508,7 +490,6 @@
+         target_compile_definitions(${TARGET} ${LINK_SCOPE} FOUNDRY_LOCAL_HAS_EP_CATALOG=0)
+     endif()
+ 
+-    target_link_libraries(${TARGET} ${LINK_SCOPE} MSTelemetry::mat)
+ 
+ endfunction()
+ 
+@@ -528,13 +509,6 @@
+ configure_file(
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/version.h.in"
+     "${CMAKE_CURRENT_BINARY_DIR}/generated/version.h"
+-    @ONLY
+-)
+-
+-# Generate the 1DS tenant-token header.
+-configure_file(
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/telemetry/one_ds_tenant_token.h.in"
+-    "${CMAKE_CURRENT_BINARY_DIR}/generated/one_ds_tenant_token.h"
+     @ONLY
+ )
+ 
+--- a/sdk_v2/cpp/src/manager.cc
++++ b/sdk_v2/cpp/src/manager.cc
+@@ -7,7 +7,6 @@
+ #include <ort_genai_c.h>
+ 
+ #include <atomic>
+-#include <DebugEvents.hpp>
+ #include <charconv>
+ #include <limits>
+ #include <string_view>
+@@ -32,9 +31,8 @@
+ #include "inferencing/session/session_manager.h"
+ #include "spdlog_logger.h"
+ #include "telemetry/telemetry_action_tracker.h"
+-#include "telemetry/one_ds_telemetry.h"
+-#include "telemetry/telemetry_environment.h"
+-#include "telemetry/telemetry_metadata.h"
++#include "telemetry/telemetry.h"
++#include "telemetry/telemetry_redaction.h"
+ #include "util/process_shutdown.h"
+ #include "util/string_utils.h"
+ #include "util/utf8_path.h"
+@@ -52,9 +50,25 @@
+ #include "platform/android/ssl_cert_checker.h"
+ #endif
+ 
++// This export identifies the patched Core without changing Microsoft's API table.
++extern "C" uint32_t __stdcall DipsyFoundryCpuPolicyVersion() noexcept {
++  return 1;
++}
++
+ namespace fl {
+ 
+ namespace {
++
++class LocalTelemetry final : public ITelemetry {
++ public:
++  void RecordAction(Action, ActionStatus, const InvocationContext&, int64_t, const std::string&) override {}
++  void RecordException(Action, const std::exception&, const InvocationContext&) override {}
++  void RecordModelUsage(const ModelUsageInfo&) override {}
++  void RecordEpDownloadAttempt(const EpDownloadAttemptInfo&) override {}
++  void RecordEpDownloadAndRegister(const EpDownloadAndRegisterInfo&) override {}
++  void RecordDownload(const DownloadInfo&) override {}
++  void RecordCatalogFetch(const CatalogFetchInfo&) override {}
++};
+ 
+ std::atomic<ILogger*> s_ort_logger{nullptr};
+ std::atomic<ILogger*> s_oga_logger{nullptr};
+@@ -206,12 +220,7 @@
+ bool Manager::s_destroyed_ = false;
+ 
+ struct Manager::InstanceOwner {
+-  explicit InstanceOwner(std::unique_ptr<Manager> initial_instance) : instance(std::move(initial_instance)) {
+-    // Prime the mutex even when the first Manager suppresses telemetry and a later Create enables it.
+-    // An empty diagnostic source starts no uploader and emits no collector event.
+-    ::Microsoft::Applications::Events::DebugEventSource source;
+-    source.DispatchEvent({});
+-  }
++  explicit InstanceOwner(std::unique_ptr<Manager> initial_instance) : instance(std::move(initial_instance)) {}
+ 
+   ~InstanceOwner() {
+     // DLL process detach runs after Windows terminates other threads, which may still own our locks.
+@@ -383,35 +392,9 @@
+ #endif
+ #endif
+ 
+-  const bool disable_nonessential_telemetry =
+-      config_.disable_nonessential_telemetry || IsAdditionalOptionEnabled(config_, "DisableNonessentialTelemetry") ||
+-      TelemetryEnvironment::IsTelemetryDisabledByEnvVar();
+-  const bool telemetry_hard_disabled = TelemetryEnvironment::IsCiEnvironment();
+-  auto telemetry = std::make_unique<OneDsTelemetry>(config_.app_name, *logger_, disable_nonessential_telemetry);
+-  try {
+-    telemetry->RecordProcessInfo(config_);
+-  } catch (const std::exception& ex) {
+-    logger_->Log(LogLevel::Warning,
+-                 fmt::format("telemetry ProcessInfo failed during Manager initialization: {}",
+-                             TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what()))));
+-  } catch (...) {
+-    logger_->Log(LogLevel::Warning, "telemetry ProcessInfo failed during Manager initialization.");
+-  }
+-
+-  telemetry_ = std::move(telemetry);
++  telemetry_ = std::make_unique<LocalTelemetry>();
+   ep_detector_ =
+       std::make_unique<EpDetector>(*ort_api_, *ort_env_, std::move(bootstrappers), *logger_, *telemetry_);
+-  if (!disable_nonessential_telemetry && !telemetry_hard_disabled) {
+-    try {
+-      telemetry_->RecordHardwareInfo(BuildHardwareInfo(ep_detector_->GetAvailableDevicesToEPs()));
+-    } catch (const std::exception& ex) {
+-      logger_->Log(LogLevel::Warning,
+-                   fmt::format("telemetry HardwareInfo failed during initialization: {}",
+-                               TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what()))));
+-    } catch (...) {
+-      logger_->Log(LogLevel::Warning, "telemetry HardwareInfo failed during initialization.");
+-    }
+-  }
+ 
+   // Read configurable download concurrency (default 64)
+   int download_concurrency = 64;
+--- a/sdk_v2/cpp/src/exports.def
++++ b/sdk_v2/cpp/src/exports.def
+@@ -6,3 +6,4 @@
+ EXPORTS
+     FoundryLocalGetApi
+     FoundryLocalGetVersionString
++    DipsyFoundryCpuPolicyVersion
+--- /dev/null
++++ b/sdk_v2/cpp/src/inferencing/generative/cpu_policy.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++namespace fl::cpu_policy {
++
++inline constexpr char kModelId[] = "Phi-4-mini-instruct-generic-cpu:5";
++inline constexpr char kConfigHash[] = "905BBDA089DEBEDFAC0A16EC34BFC4A01EB85FE04B2FD6A0B0F6769D538917BE";
++inline constexpr int kPromptLimit = 512;
++inline constexpr int kCompletionLimit = 64;
++inline constexpr int kSequenceLimit = kPromptLimit + kCompletionLimit;
++
++}  // namespace fl::cpu_policy
+--- a/sdk_v2/cpp/src/inferencing/generative/genai_model_instance.cc
++++ b/sdk_v2/cpp/src/inferencing/generative/genai_model_instance.cc
+@@ -2,6 +2,9 @@
+ // Licensed under the MIT License.
+ #include "inferencing/generative/genai_model_instance.h"
+ #include "exception.h"
++#include "inferencing/generative/cpu_policy.h"
++#include "util/sha256.h"
++#include "util/utf8_path.h"
+ #include "inferencing/execution_provider.h"
+ #include "inferencing/generative/chat/onnx_chat_engine.h"
+ #include "inferencing/generative/toolcalling/qwen_xml_tool_call_decoder.h"
+@@ -378,6 +381,15 @@
+       ep_(resolved_ep),
+       logger_(logger),
+       last_activity_(std::chrono::steady_clock::now()) {
++  if (model_id_ != cpu_policy::kModelId ||
++      (ep_ != ExecutionProvider::kDefault && ep_ != ExecutionProvider::kCPU) ||
++      genai_config_.GetChatBackendKind() != ChatBackendKind::kGenerator ||
++      !genai_config_.DefaultProviderView().empty() || IsMultiModal() ||
++      Sha256File(PathFromUtf8(model_path_) / "genai_config.json") != cpu_policy::kConfigHash) {
++    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Unsupported Foundry CPU model configuration");
++  }
++  ep_ = ExecutionProvider::kCPU;
++
+   // Create OGA Config from the effective model directory
+   std::unique_ptr<OgaConfig> oga_config;
+   try {
+@@ -422,6 +434,15 @@
+ 
+   // Create OGA Model
+   try {
++    oga_config->Overlay(R"({
++      "model": {"decoder": {"session_options": {
++        "intra_op_num_threads": 2,
++        "inter_op_num_threads": 1,
++        "session.execution_mode": "sequential",
++        "session.intra_op.allow_spinning": "0",
++        "session.inter_op.allow_spinning": "0"
++      }}}
++    })");
+     oga_model_ = OgaModel::Create(*oga_config);
+     const OgaString model_type = oga_model_->GetType();
+     const auto* model_type_text = static_cast<const char*>(model_type);
+--- a/sdk_v2/cpp/src/inferencing/generative/chat/chat_session.cc
++++ b/sdk_v2/cpp/src/inferencing/generative/chat/chat_session.cc
+@@ -7,6 +7,7 @@
+ #include "contracts/tool_definitions.h"
+ #include "contracts/chat_completions_converter.h"
+ #include "inferencing/execution_provider.h"
++#include "inferencing/generative/cpu_policy.h"
+ #include "inferencing/generative/chat/media_input.h"
+ #include "inferencing/generative/chat/onnx_chat_engine.h"
+ #include "inferencing/generative/chat/onnx_chat_generator.h"
+@@ -1800,22 +1801,8 @@
+     request_.reset();
+     auto prepared = PrepareChatRequest(request, transcript_, base_session_options_,
+                                        tool_definitions_, model_info_, model_, logger_, message_preparer_);
+-    auto context_limit = static_cast<int64_t>(GetModelMaxContextLength(model_.GetGenAIConfig()));
+-    if (prepared->backend_kind == ChatBackendKind::kEngine && !prepared->prompt.HasMedia()) {
+-      const auto* engine = model_.GetChatEngine();
+-      if (!engine) {
+-        FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Engine request preflight requires a loaded chat engine");
+-      }
+-      if (engine->MaxRequestLength() > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+-        FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Engine max_request_length exceeds the preflight result range");
+-      }
+-      context_limit = static_cast<int64_t>(engine->MaxRequestLength());
+-    }
+-
+-    const auto output_reserve =
+-        ResolveOutputReserve(prepared->options, prepared->backend_kind, prepared->prompt.HasMedia(),
+-                             prepared->prompt.prompt_token_count, context_limit);
+-    return ComputeRequestBudget(prepared->prompt.prompt_token_count, output_reserve, context_limit);
++    return ComputeRequestBudget(prepared->prompt.prompt_token_count, cpu_policy::kCompletionLimit,
++                                cpu_policy::kSequenceLimit);
+   }
+ 
+  private:
+@@ -1925,6 +1912,11 @@
+   auto prepared = PrepareChatRequest(request, transcript_, SessionOptions(), ToolDefinitions(),
+                                      CatalogModel().Info(), Model(), logger_, message_preparer_);
+ 
++  if (prepared->prompt.prompt_token_count > cpu_policy::kPromptLimit) {
++    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Rendered prompt exceeds 512 tokens");
++  }
++  // Allocation is sized to the current prompt. Re-render committed history for each turn.
++  InvalidateCachedGenerator();
+   if (prepared->json_passthrough) {
+     ProcessChatCompletionsJson(*prepared, request, response);
+     return;
+--- a/sdk_v2/cpp/src/inferencing/generative/chat/onnx_chat_generator.cc
++++ b/sdk_v2/cpp/src/inferencing/generative/chat/onnx_chat_generator.cc
+@@ -2,6 +2,7 @@
+ // Licensed under the MIT License.
+ #include "inferencing/generative/chat/onnx_chat_generator.h"
+ #include "exception.h"
++#include "inferencing/generative/cpu_policy.h"
+ #include "items/audio_item.h"
+ #include "items/image_item.h"
+ #include "items/message_item.h"
+@@ -107,7 +108,7 @@
+ // ---------------------------------------------------------------------------
+ 
+ bool OnnxChatGenerator::IsDone() const {
+-  if (cancelled_) {
++  if (cancelled_ || TokenCount() - turn_start_token_count_ >= max_output_tokens_) {
+     return true;
+   }
+ 
+@@ -410,14 +411,21 @@
+     const SearchOptions& options,
+     GenAIModelInstance& model,
+     const ToolCallContext& tool_ctx,
+-    bool use_full_context) {
++    bool /*use_full_context*/) {
++  if (prepared.HasMedia() || prepared.prompt_token_count <= 0 ||
++      prepared.prompt_token_count > cpu_policy::kPromptLimit) {
++    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Expected a rendered text prompt of 1 to 512 tokens");
++  }
+   const int input_token_count = static_cast<int>(prepared.prompt_token_count);
+   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
+-  const int default_max_output_tokens = GetDefaultMaxOutputTokens(prepared.HasMedia());
+-  const int max_length =
+-      ApplySearchOptions(options, input_token_count, model.GetGenAIConfig(), *gen_params, model.EP(),
+-                         use_full_context, default_max_output_tokens);
+-  const int max_output_tokens = ResolveMaxOutputTokens(options, default_max_output_tokens);
++  auto bounded_options = options;
++  const int max_output_tokens = std::min(ResolveMaxOutputTokens(options, cpu_policy::kCompletionLimit),
++                                         cpu_policy::kCompletionLimit);
++  bounded_options.max_output_tokens = max_output_tokens;
++  ApplySearchOptions(bounded_options, input_token_count, model.GetGenAIConfig(), *gen_params, model.EP(),
++                     /*use_full_context=*/false, cpu_policy::kCompletionLimit);
++  const int max_length = input_token_count + cpu_policy::kCompletionLimit;
++  gen_params->SetSearchOption("max_length", max_length);
+ 
+   auto reasoning_markers = ResolveReasoningMarkers(tool_ctx, model);
+   const bool prompt_opens_reasoning =

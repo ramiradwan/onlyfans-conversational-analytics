@@ -1,7 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(all(feature = "foundry-cpu", not(target_feature = "crt-static")))]
+compile_error!("foundry-cpu requires -C target-feature=+crt-static");
 mod context;
 mod encoder_topics;
 mod entity;
+#[cfg(all(windows, feature = "foundry-cpu"))]
+mod foundry_cpu;
 mod instruction_runtime;
 mod instruction_topics;
 mod onnx;
@@ -25,9 +29,20 @@ fn run() -> Result<()> {
         std::env::set_var("TOKENIZERS_PARALLELISM", "false");
     }
     let (owner, files) = owned::owner(handle)?;
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    let foundry = owner.foundry.clone();
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    if foundry.is_some() {
+        // The process has not loaded any inference libraries or started worker threads.
+        unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
+    }
     let context = context::Context::bind(owner, files)?;
     let mut input = owned::Input::new()?;
     let mut service = service::Service::new(context);
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    if let Some(scope) = foundry {
+        service.enable_foundry(scope)?;
+    }
     let mut output = std::io::stdout().lock();
     loop {
         for (op, payload) in service.poll()? {

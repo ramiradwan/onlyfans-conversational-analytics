@@ -619,3 +619,75 @@ def test_native_observation_uses_one_deadline_and_never_caches_late_success(monk
         launcher.observe(identity, deadline=1)
     assert launcher._observed is None and not launcher.current(identity)
     if failure == 'spawn_deadline': assert owner.sent == []
+
+def test_foundry_generate_frame_accepts_only_bound_synthetic_indicators():
+    from app.nlp.child_protocol import FoundryGenerationRequest, validate_generation
+
+    request = FoundryGenerationRequest(request_id="case", profile_sha256="a" * 64,
+        component_id="phi", component_sha256="b" * 64, case_id="length")
+    response = dict(protocol="nlp-worker.v2", request_id=request.request_id,
+        profile_sha256=request.profile_sha256, component_sha256=request.component_sha256,
+        outcome="incomplete", samples=[dict(prompt_tokens=512, completion_tokens=64, output_sha256=None)])
+    assert validate_generation(request, payload_bytes(response)).samples[0].output_sha256 is None
+
+    for changed in (
+        dict(request_id="another"),
+        dict(samples=[dict(prompt_tokens=513, completion_tokens=64, output_sha256=None)]),
+        dict(samples=[dict(prompt_tokens=512, completion_tokens=65, output_sha256=None)]),
+        dict(samples=[dict(prompt_tokens=512, completion_tokens=63, output_sha256=None)]),
+        dict(samples=[dict(prompt_tokens=512, completion_tokens=64, output_sha256=None, text="synthetic")]),
+        dict(samples=response["samples"] * 2),
+        dict(outcome="completed"),
+    ):
+        with pytest.raises(ValueError):
+            validate_generation(request, payload_bytes(response | changed))
+
+
+def test_ordinary_host_launch_omits_foundry_scope():
+    from app.nlp.child_protocol import ArtifactHandle, HostLaunch
+
+    profile, _ = example()
+    frame = HostLaunch(channel_nonce=NONCE, profile_json="{}",
+        artifacts=(ArtifactHandle(artifact=profile.artifacts[0], handle=4),))
+    assert "foundry" not in json.loads(payload_bytes(frame))
+
+
+def test_foundry_smoke_requires_two_complete_samples_and_cancel_cannot_complete():
+    from app.nlp.child_protocol import FoundryGenerationRequest, validate_generation
+
+    request = FoundryGenerationRequest(request_id="case", profile_sha256="a" * 64,
+        component_id="phi", component_sha256="b" * 64, case_id="smoke")
+    sample = dict(prompt_tokens=12, completion_tokens=1, output_sha256="c" * 64)
+    response = dict(protocol=request.protocol, request_id=request.request_id,
+        profile_sha256=request.profile_sha256, component_sha256=request.component_sha256,
+        outcome="completed", samples=[sample, sample])
+    assert len(validate_generation(request, payload_bytes(response)).samples) == 2
+    with pytest.raises(ValueError):
+        validate_generation(request, payload_bytes(response | {"samples": [sample]}))
+    cancel = request.model_copy(update={"case_id": "cancel"})
+    with pytest.raises(ValueError):
+        validate_generation(cancel, payload_bytes(response))
+    assert validate_generation(cancel, payload_bytes(response | {
+        "outcome": "cancelled", "samples": [],
+    })).outcome == "cancelled"
+
+
+
+def test_foundry_boundary_requires_512_tokens_and_oversize_carries_no_sample():
+    from app.nlp.child_protocol import FoundryGenerationRequest, validate_generation
+
+    request = FoundryGenerationRequest(request_id="case", profile_sha256="a" * 64,
+        component_id="phi", component_sha256="b" * 64, case_id="boundary")
+    sample = dict(prompt_tokens=512, completion_tokens=64, output_sha256=None)
+    response = dict(protocol=request.protocol, request_id=request.request_id,
+        profile_sha256=request.profile_sha256, component_sha256=request.component_sha256,
+        outcome="incomplete", samples=[sample])
+    assert validate_generation(request, payload_bytes(response)).samples[0].prompt_tokens == 512
+    with pytest.raises(ValueError):
+        validate_generation(request, payload_bytes(response | {"samples": [sample | {"prompt_tokens": 511}]}))
+    oversize = request.model_copy(update={"case_id": "oversize"})
+    with pytest.raises(ValueError):
+        validate_generation(oversize, payload_bytes(response))
+    assert validate_generation(oversize, payload_bytes(response | {
+        "outcome": "input_bound", "samples": [],
+    })).outcome == "input_bound"

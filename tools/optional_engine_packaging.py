@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from pydantic import Field
 from app.nlp.adapter import AdapterCapability
 from app.nlp.contracts import Contract, Digest
+from app.nlp.foundry_profile import ADAPTER as FOUNDRY_ADAPTER, ARCHITECTURE as FOUNDRY_ARCH, MODEL_FORMAT
 from app.nlp.profiles import Artifact, EngineIdentity
 from tools import msix_packaging as msix, optional_msix as optional
 
@@ -39,10 +40,22 @@ RUNTIME_FILES = {"onnxruntime.dll", "onnxruntime_providers_shared.dll", "msvcp14
                  "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
 INSTRUCTION_FILES = {"libomp.dll", "ggml-base.dll", "ggml.dll", "llama.dll",
                      "ggml-cpu-x64.dll", "ggml-cpu-alderlake.dll"}
+FOUNDRY_SCHEMA = "nlp-engine-foundry-qualification.v1"
+FOUNDRY_RUNTIME_DIGESTS = {
+    "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+    "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+    "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+    "msvcp140_1.dll": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d",
+    "msvcp140_atomic_wait.dll": "640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479",
+    "onnxruntime.dll": "348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042",
+    "onnxruntime_providers_shared.dll": "6caf57ac07c9cf72fb4e73c5bb0fe156f02dd60bbbd7385530c9a5654f10f950",
+    "onnxruntime-genai.dll": "67086f6dfc760725f15241ae0dfd4955f56fd64fe60bb6e62f453e2c3de89dbe",
+}
+FOUNDRY_FILES = {"TextAnalysisWorker.exe", "foundry_local.dll", *FOUNDRY_RUNTIME_DIGESTS}
 PRODUCER_FILES = (
     "tools/optional_engine_packaging.py", "tools/optional_msix.py", "tools/msix_packaging.py",
     "tools/packaging_policy.py", "tools/nlp-worker/prepare.py", "app/nlp/contracts.py",
-    "app/nlp/profiles.py", "app/nlp/adapter.py", "app/nlp/v2.py", "app/core/desktop_release.py",
+    "app/nlp/profiles.py", "app/nlp/foundry_profile.py", "app/nlp/adapter.py", "app/nlp/v2.py", "app/core/desktop_release.py",
     "packaging/msix/package-profile-v2.schema.json", "packaging/msix/direct-delivery.json",
     "shared/desktop-release/prerequisite-policy.json",
 )
@@ -82,6 +95,15 @@ class WorkerRelease(Contract):
     engine: EngineIdentity
     artifacts: Annotated[tuple[WorkerArtifact, ...], Field(min_length=2, max_length=12)]
     adapters: Annotated[tuple[AdapterCapability, ...], Field(min_length=1, max_length=16)]
+
+
+class FoundryCapability(AdapterCapability):
+    task_contracts: tuple[Literal["foundry_generation.v1"]]
+
+
+class FoundryWorkerRelease(WorkerRelease):
+    schema_: Literal["nlp-engine-foundry-qualification.v1"] = Field(alias="schema")
+    adapters: tuple[FoundryCapability]
 
 
 def regular(path: Path) -> Path:
@@ -173,6 +195,20 @@ def verify_producer_sources() -> None:
 
 def validate_capabilities(release: WorkerRelease, names: set[str]) -> None:
     """Match installed-owner metadata admission; this does not inspect compiled code."""
+    if isinstance(release, FoundryWorkerRelease):
+        cap = release.adapters[0]
+        adapter = cap.adapter
+        if (names != FOUNDRY_FILES or adapter.adapter_id != FOUNDRY_ADAPTER
+                or adapter.adapter_version != "1" or adapter.adapter_build_sha256 != release.engine.engine_build_sha256
+                or adapter.architecture != FOUNDRY_ARCH or adapter.artifact_format != MODEL_FORMAT
+                or adapter.tokenizer_format != MODEL_FORMAT or cap.score_kinds != ("none",)
+                or (cap.max_batch_items, cap.max_windows, cap.max_candidates, cap.max_output_findings) != (1, 1, 1, 1)):
+            raise ValueError("Foundry qualification worker capability or inventory differs")
+        for member in release.artifacts:
+            digest = FOUNDRY_RUNTIME_DIGESTS.get(member.file)
+            if digest is not None and member.artifact.sha256 != digest:
+                raise ValueError("Foundry qualification runtime digest differs")
+        return
     identities = set()
     instruction = False
     for cap in release.adapters:
@@ -238,8 +274,9 @@ def plan(inputs_path: Path, expected_sha256: str, output: Path) -> dict:
             or profile["servicing"]["installed_artifact"]["kind"] != "related_bundle"):
         raise ValueError("optional Engine requires a v2 direct related profile")
     release_raw = pinned_bytes(inputs.worker_release, 1048576)
-    optional._decode_object(release_raw, 1048576)
-    release = WorkerRelease.model_validate_json(release_raw)
+    release_json = optional._decode_object(release_raw, 1048576)
+    foundry = release_json.get("schema") == FOUNDRY_SCHEMA
+    release = (FoundryWorkerRelease if foundry else WorkerRelease).model_validate_json(release_raw)
     engine = release.engine
     optional.validate_identity(engine)
     relation = optional._release_relation(profile)
@@ -258,6 +295,7 @@ def plan(inputs_path: Path, expected_sha256: str, output: Path) -> dict:
     sources = [inputs_path, directory, *paths]
     fresh_output(output, sources)
     names, ids, payload, inventory = set(), set(), {}, []
+    permitted_files = FOUNDRY_FILES if foundry else {"TextAnalysisWorker.exe"} | RUNTIME_FILES | INSTRUCTION_FILES
     def payload_member(name, path, sha256, size_bytes):
         payload[name] = path
         inventory.append(dict(file=name, sha256=sha256, size_bytes=size_bytes))
@@ -266,7 +304,7 @@ def plan(inputs_path: Path, expected_sha256: str, output: Path) -> dict:
         artifact = entry.artifact
         if ("/" in name or name.casefold() in names or artifact.artifact_id in ids
                 or artifact.role not in ("engine", "runtime")
-                or name not in {"TextAnalysisWorker.exe"} | RUNTIME_FILES | INSTRUCTION_FILES
+                or name not in permitted_files
                 or (artifact.role == "engine" and name != "TextAnalysisWorker.exe")
                 or (artifact.role == "runtime" and not name.endswith(".dll"))
                 or (name in INSTRUCTION_FILES and artifact.format_id != "llama-b11669-cpu.dll.v1")):
@@ -307,7 +345,7 @@ def plan(inputs_path: Path, expected_sha256: str, output: Path) -> dict:
         raise ValueError("Engine payload exceeds its bound")
     return dict(inputs=inputs, raw=raw, profile=profile, engine=engine, payload=payload,
                 manifest=manifest, inventory=sorted(inventory, key=lambda item: item["file"]),
-                pins=pins, sources=sources, release_raw=release_raw)
+                pins=pins, sources=sources, release_raw=release_raw, foundry=foundry)
 
 
 def verify_payload(directory: Path, inventory: list[dict]) -> None:
@@ -361,7 +399,8 @@ def verify_application(raw: bytes, inventory: list[dict]) -> None:
         raise ValueError("packed payload is incomplete")
 
 
-def verify_bundle(bundle: Path, application: Path, profile: dict) -> None:
+def verify_bundle(bundle: Path, application: Path, profile: dict, *,
+                  expected_worker_schema: str = "nlp-engine-release.v1") -> None:
     if not 0 < bundle.stat().st_size <= MAX_BUNDLE:
         raise ValueError("packed bundle exceeds its bound")
     manifest_name = "AppxMetadata/AppxBundleManifest.xml"
@@ -384,7 +423,7 @@ def verify_bundle(bundle: Path, application: Path, profile: dict) -> None:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != msix.sha256(application):
             raise ValueError("bundle application differs from its packed input")
-    optional.verify_engine_bundle(bundle, profile)
+    optional.verify_engine_bundle(bundle, profile, expected_worker_schema=expected_worker_schema)
 
 
 def build(inputs_path: Path, expected_sha256: str, output: Path, *, validate_only=False, runner=subprocess.run) -> dict:
@@ -419,7 +458,10 @@ def build(inputs_path: Path, expected_sha256: str, output: Path, *, validate_onl
     if not 0 < application.stat().st_size <= MAX_APPLICATION:
         raise ValueError("packed application exceeds its bound")
     verify_application(read_bounded(application, MAX_APPLICATION), prepared["inventory"])
-    verify_bundle(bundle, application, prepared["profile"])
+    if prepared["foundry"]:
+        verify_bundle(bundle, application, prepared["profile"], expected_worker_schema=FOUNDRY_SCHEMA)
+    else:
+        verify_bundle(bundle, application, prepared["profile"])
     for pin in prepared["pins"]:
         checked(pin)
     # Recheck binary inputs and exact directory membership after packing as well.
