@@ -36,7 +36,7 @@ function Expand-NuGet {
     param([string]$Package, [string]$Id, [string]$Version, [string]$Hash, [string]$Destination)
     if (-not $Package) {
         $Package = Join-Path $WorkDirectory "$Id.$Version.nupkg"
-        Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$Id/$Version/$Id.$Version.nupkg" -OutFile $Package
+        Invoke-WebRequest -UseBasicParsing "https://api.nuget.org/v3-flatcontainer/$Id/$Version/$Id.$Version.nupkg" -OutFile $Package
     }
     Assert-FileHash $Package $Hash
     New-Item -ItemType Directory -Path $Destination | Out-Null
