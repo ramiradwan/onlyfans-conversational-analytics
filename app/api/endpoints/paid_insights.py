@@ -7,7 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.activation import require_activated_runtime
 from app.api.dependencies import account_bound_to_session, get_authenticated_account_session
-from app.api.security import require_creator
+from app.api.security import get_runtime_policy, require_creator
+from app.analytics.errors import AnalyticsError
+from app.models.recurring_mentions import RecurringMentionsProgress
+from app.persistence.database import SQLiteConfigurationError
+from app.persistence.sqlite_api import DatabaseError
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 
 
@@ -62,8 +66,11 @@ def _status_for(release, policy, authorities, acquisition):
     if authorities is None:
         return passive
     try:
-        preview_state = authorities.preview_state(policy)
         licensed = authorities.read_current(policy, kind="license") is not None
+    except (OSError, ValueError):
+        return passive
+    try:
+        preview_state = authorities.preview_state(policy)
         offer_preview = (preview_state is None and acquisition is not None
                          and acquisition.status(policy, "preview")["eligible"] is True)
         offer_purchase = (not licensed and acquisition is not None
@@ -71,7 +78,7 @@ def _status_for(release, policy, authorities, acquisition):
     except (OSError, ValueError):
         # Existing reports have their own authenticated local read and erasure checks.
         # A refused or unavailable commercial read closes new actions on this screen.
-        return passive
+        return passive.model_copy(update={"can_process": licensed})
     return PaidInsightsStatus(
         profile_sha256=release.profile_sha256,
         can_acquire_preview=offer_preview,
@@ -96,4 +103,35 @@ def status(request: Request, response: Response, policy=Depends(get_authenticate
         raise HTTPException(503, detail={"code": "paid_insights_unavailable"}, headers=_HEADERS) from None
     if result is None:
         raise HTTPException(404, detail={"code": "paid_insights_unavailable"}, headers=_HEADERS)
+    return result
+
+
+@router.get("/recurring-views/progress", response_model=RecurringMentionsProgress)
+def recurring_mentions_progress(request: Request, response: Response,
+                                policy=Depends(get_authenticated_account_session)):
+    from app.services.text_analysis_execution import execution_service
+
+    response.headers.update(_HEADERS)
+    account = account_bound_to_session(policy, None)
+    require_creator(policy)
+    if request.query_params or request.headers.get("sec-fetch-site") not in (None, "same-origin"):
+        raise HTTPException(422, detail={"code": "recurring_mentions_progress_invalid"}, headers=_HEADERS)
+    service = execution_service()
+    try:
+        result = service.read_recurring_mentions_progress(policy, account) if service is not None else None
+        require_activated_runtime()
+        current = get_runtime_policy(request)
+        if current.identity != policy.identity or current.authorization_epoch != policy.authorization_epoch:
+            raise RuntimeAuthorizationDenied("recurring_mentions_account_unavailable")
+        require_creator(current)
+        account_bound_to_session(current, account)
+    except RuntimeAuthorizationDenied:
+        raise HTTPException(403, detail={"code": "recurring_mentions_account_unavailable"}, headers=_HEADERS) from None
+    except (AnalyticsError, DatabaseError, OSError, SQLiteConfigurationError, ValueError):
+        raise HTTPException(503, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS) from None
+    # Without a bound service the enrollment is unknown. 404 means only no enabled or paused enrollment.
+    if service is None:
+        raise HTTPException(503, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS)
+    if result is None:
+        raise HTTPException(404, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS)
     return result

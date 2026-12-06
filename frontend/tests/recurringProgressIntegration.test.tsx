@@ -1,0 +1,695 @@
+import { webcrypto } from 'node:crypto';
+
+import { ThemeProvider } from '@mui/material/styles';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import resultExample from '../../shared/nlp/application/v1/fixtures/enrollment-result.json';
+import viewExample from '../../shared/nlp/application/v1/fixtures/enrollment-view.json';
+import { reportFixture } from './recurringMentionsFixture';
+import { expectedAccountRef } from '../src/analytics/questionContract';
+import { parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
+import { parseRecurringProgress, type RecurringProgress } from '../src/analytics/recurringProgress';
+import { ReadingRate } from '../src/analytics/recurringReadingRate';
+import { parseEnrollmentCommandResult, parseEnrollmentView, textAnalysisDigest, type ClientIntentRecord } from '../src/analytics/textAnalysisContract';
+import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
+import { ReportOverviewRow } from '../src/components/dashboard/ReportOverviewRow';
+import * as reportHooks from '../src/hooks/useRecurringReport';
+import { nlpDependenciesApi, type NlpDependencyStatus, type ReportModelProgress } from '../src/services/nlpDependenciesApi';
+import { textAnalysisApi } from '../src/services/textAnalysisApi';
+import { setAnalyticsStoryState } from '../src/store/analyticsStore';
+import { bridgeTransportStore } from '../src/store/transportStore';
+import { useUserStore } from '../src/store/userStore';
+import { storyModelAnalyticsModel } from '../src/story-only/analyticsFixtures';
+import { findingsAccount, findingsBaselineFixture as baseline, findingsSource, findingsSourceText } from '../src/story-only/findingsFixtures';
+import { theme } from '../src/theme';
+import AnalyticsView from '../src/views/AnalyticsView';
+
+const profile = 'a'.repeat(64);
+const progress: RecurringProgress = {
+  schema_version: 'recurring-views-progress.v1', account_ref: baseline.account_ref, profile_sha256: profile,
+  enrollment_id: 'invented-enrollment', source_revision: baseline.source_revision, mode: 'enabled', scan_complete: true,
+  discovered: 3, pending: 0, running: 1, assessed: 2, partly_read: 0, unreadable: 0, notification_revision: 8, acknowledged_revision: 7,
+};
+let restore: () => void;
+beforeEach(() => {
+  vi.stubGlobal('crypto', webcrypto);
+  restore = setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
+    data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision,
+      projectionGeneration: baseline.projection_generation, projectionDigest: baseline.projection_digest } });
+});
+afterEach(() => { cleanup(); restore(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+function open(status: RecurringProgress | number, view: 'card' | 'overview' = 'card', phase: ReportModelProgress['phase'] = 'ready') {
+  const fetcher = vi.fn<typeof fetch>(async () => typeof status === 'number' ? new Response(null, { status }) : Response.json(status));
+  vi.stubGlobal('fetch', fetcher);
+  const client = {
+    capability: vi.fn<RecurringMentionsClient['capability']>(),
+    report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
+    evidence: vi.fn<RecurringMentionsClient['evidence']>(async ref => findingsSource(ref)),
+    context: vi.fn<RecurringMentionsClient['context']>(),
+  } satisfies RecurringMentionsClient;
+  const checkAccess = vi.fn();
+  let rescope = (_scope: string) => {};
+  if (view === 'overview') {
+    vi.spyOn(reportHooks, 'useRecurringAccess').mockReturnValue({ account: findingsAccount, scope: 'fictional-session', client,
+      access: { schema_version: 'paid-insights-pilot.v1', profile_sha256: profile, can_process: true, can_preview: false,
+        can_acquire_preview: false, can_purchase: false }, checkAccess });
+    vi.spyOn(nlpDependenciesApi, 'get').mockResolvedValue({ configured: true, selected: null, failure: null,
+      resume_granularity: 'verified_files_and_rehashed_prefix', acquisitions: [], available_profiles: [profile],
+      profiles: [{ profile_id: 'invented', revision: '1', profile_sha256: profile, prepared: phase === 'ready', installed: phase === 'ready',
+        withdrawn: false, catalogued: true, storage_state: 'installed', languages: null, tasks: null, resources: null }] });
+    render(<ThemeProvider theme={theme}><MemoryRouter><ReportOverviewRow /></MemoryRouter></ThemeProvider>);
+  } else {
+    const card = (scope: string) => <ThemeProvider theme={theme}>
+      <PaidRecurringReport account={findingsAccount} profile={profile} scope={scope} client={client}
+        files={{ phase, operation: null }} checkAccess={checkAccess} />
+    </ThemeProvider>;
+    const { rerender } = render(card('fictional-session'));
+    rescope = scope => rerender(card(scope));
+  }
+  return { client, fetcher, rescope };
+}
+
+// Lets a test request reads without waiting for the poll interval.
+function captureReport() {
+  const original = reportHooks.useRecurringReport;
+  const hook: { value?: ReturnType<typeof original> } = {};
+  vi.spyOn(reportHooks, 'useRecurringReport').mockImplementation((...args) => (hook.value = original(...args)));
+  return hook;
+}
+
+// The second request starts only after the first read is applied.
+async function readTwice(hook: ReturnType<typeof captureReport>, fetcher: ReturnType<typeof open>['fetcher']) {
+  const calls = fetcher.mock.calls.length;
+  act(() => { hook.value?.retry(); hook.value?.retry(); });
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(calls + 2));
+}
+
+const filePhases = ['checking', 'unavailable', 'missing', 'acquiring', 'interrupted', 'paused', 'installed', 'ready'] as const;
+
+// Waits on real event-loop turns. Testing Library's own waits need a real setTimeout, which some tests fake.
+async function until(check: () => void, limit = 3000) {
+  const start = performance.now();
+  for (;;) {
+    try { check(); return; } catch (error) { if (performance.now() - start > limit) throw error; }
+    await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+  }
+}
+
+describe('saved report progress', () => {
+  it('opens a verified early quote and returns from the partial report', async () => {
+    const { client, fetcher } = open(progress);
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/nlp/recurring-views/progress',
+      expect.objectContaining({ credentials: 'same-origin', cache: 'no-store', redirect: 'error' }));
+    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect(client.evidence).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Show all/ }));
+    expect(screen.getByText('2 of 3 messages. Counts can still change.').getAttribute('role')).toBe('status');
+    await screen.findByRole('button', { name: 'Show quotes for item' });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to progress' }));
+    expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
+  });
+
+  it('opens the quote of a phrase clicked in the same task its button appears', async () => {
+    const { client } = open(progress);
+    // The click lands after the commit that shows the button and before that commit's passive effects run.
+    await waitFor(() => fireEvent.click(screen.getByRole('button', { name: /item.*2 fans/ })));
+    const quote = client.report.mock.calls.find(([request]) => request.phraseId !== null);
+    expect(quote?.[1].aborted).toBe(false);
+    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+  });
+
+  it('opens the saved report automatically after publication acknowledges matching coverage', async () => {
+    const { client } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 });
+    await screen.findByText('Your full report is ready.');
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Back to progress' })).toBeNull();
+    expect(client.report).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds a terminal read until its notification is acknowledged', async () => {
+    open({ ...progress, running: 0, unreadable: 1 });
+    await screen.findByText('Your report opens here by itself');
+    expect(screen.queryByText('Your full report is ready.')).toBeNull();
+    expect(await screen.findByText("1 couldn't be read and don't count")).toBeTruthy();
+  });
+
+  it('keeps partially read messages in report coverage and their verified phrases available', async () => {
+    const { client } = open({ ...progress, running: 0, partly_read: 1, acknowledged_revision: 8 });
+    client.report.mockImplementation(async request => {
+      const result = reportFixture(request);
+      result.coverage = { ...result.coverage!, partial_messages: 1, uncertain_messages: 0 };
+      return parseRecurringReport(result, request);
+    });
+    await screen.findByText('Your full report is ready.');
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+  });
+
+  it('withholds old phrases when the scan has a newer source revision', async () => {
+    const { client } = open({ ...progress, source_revision: baseline.source_revision + 1 });
+    await screen.findByText('2 of 3 messages');
+    expect(screen.queryByRole('button', { name: /item.*2 fans/ })).toBeNull();
+    expect(client.report).not.toHaveBeenCalled();
+  });
+
+  it('links Overview to live progress without reading a report page during processing', async () => {
+    const { client } = open(progress, 'overview');
+    await screen.findByText('Reading each message · 2 of 3');
+    expect(screen.getByRole('link', { name: 'View progress' }).getAttribute('href')).toBe('/analytics#recurring-report');
+    expect(client.report).not.toHaveBeenCalled();
+  });
+
+  it('offers Open report in Overview once the matching publication is available', async () => {
+    const { client } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 }, 'overview');
+    expect((await screen.findByRole('link', { name: 'Open report' })).getAttribute('href')).toBe('/analytics#recurring-report');
+    expect(client.report).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports reading during discovery without claiming a final total', async () => {
+    open({ ...progress, scan_complete: false });
+    await screen.findByText('2 read so far');
+    expect(screen.getByText('3 found so far')).toBeTruthy();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  });
+
+  it('rejects counters from the wrong account, profile, or revision order', () => {
+    expect(() => parseRecurringProgress(progress, 'unrelated', profile)).toThrow();
+    expect(() => parseRecurringProgress(progress, progress.account_ref, 'unrelated')).toThrow();
+    expect(() => parseRecurringProgress({ ...progress, acknowledged_revision: 9 }, progress.account_ref, profile)).toThrow();
+    expect(() => parseRecurringProgress({ ...progress, discovered: 1 }, progress.account_ref, profile)).toThrow();
+  });
+
+  it('does not open a quote when a saved source changes', async () => {
+    const { client } = open(progress);
+    client.evidence.mockImplementation(async ref => ({ ...findingsSource(ref), direction: 'outbound' }));
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/quote could not be verified/));
+    expect(screen.queryByRole('blockquote')).toBeNull();
+  });
+
+  it.each(filePhases.flatMap(phase => [[phase, 404], [phase, 503]] as const))(
+    'shows the saved report while the analysis files are %s and progress reads %i', async (phase, status) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const { fetcher } = open(status, 'card', phase);
+      // A failed read shows from the third in a row. The reads are one second apart.
+      if (status === 503) {
+        for (const reads of [1, 2]) {
+          await until(() => expect(fetcher).toHaveBeenCalledTimes(reads));
+          await act(() => vi.advanceTimersByTimeAsync(1000));
+        }
+      }
+      await until(() => expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy());
+    });
+
+  it('shows current progress instead of the saved report before the analysis files are ready', async () => {
+    open(progress, 'card', 'installed');
+    expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
+    expect(within(screen.getByRole('list', { name: 'Progress' })).getByText('Prepare the analysis files')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Saved recurring mentions' })).toBeNull();
+  });
+
+  it('does not claim progress without an enabled or paused enrollment', async () => {
+    open(404);
+    expect(await screen.findByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
+    expect(screen.queryByText('This updates by itself')).toBeNull();
+  });
+
+  it.each(['ready', 'missing'] as const)('omits the Overview row without an enabled or paused enrollment when the files are %s', async phase => {
+    const hook = captureReport();
+    open(404, 'overview', phase);
+    await waitFor(() => expect(hook.value).toBeDefined());
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Report preparation' })).toBeNull());
+    await waitFor(() => expect(hook.value?.kind).toBe('inactive'));
+    expect(screen.queryByRole('region', { name: 'Report preparation' })).toBeNull();
+  });
+
+  it('shows the Overview row for an enrollment before the analysis files are ready', async () => {
+    open(progress, 'overview', 'missing');
+    expect(await screen.findByText('Get the analysis files')).toBeTruthy();
+    expect(screen.getByText('Making your full report')).toBeTruthy();
+  });
+
+  it.each(['card', 'overview'] as const)('keeps verified progress and the open report in the %s through failed reads', async view => {
+    const hook = captureReport();
+    const { fetcher } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 }, view);
+    const ready = view === 'card' ? 'Your full report is ready.' : 'Full report ready';
+    await screen.findByText(ready);
+    if (view === 'card') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
+      await screen.findByRole('region', { name: 'Quotes for item' });
+    }
+    fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
+    await readTwice(hook, fetcher);
+    expect(screen.getByText(ready)).toBeTruthy();
+    expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+    expect(screen.queryAllByText('Making your full report')).toHaveLength(0);
+    if (view === 'card') expect(screen.getByRole('region', { name: 'Quotes for item' })).toBeTruthy();
+  });
+
+  it('shows the error state when no progress was verified for the current scope', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const hook = captureReport();
+    const { fetcher, rescope } = open(progress);
+    await until(() => screen.getByText('2 of 3 messages'));
+    fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
+    rescope('another-session');
+    await until(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    // The first two failures in a row are retried after a second and change nothing.
+    for (const reads of [3, 4]) {
+      expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(fetcher).toHaveBeenCalledTimes(reads);
+    }
+    await until(() => expect(screen.getAllByText('Couldn’t check progress')).not.toHaveLength(0));
+    expect(hook.value?.current).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+  });
+
+  it('counts the messages read so far in the partial report during discovery', async () => {
+    open({ ...progress, scan_complete: false });
+    fireEvent.click(await screen.findByRole('button', { name: /Show all/ }));
+    expect(screen.getByText('2 messages read so far. Counts can still change.').getAttribute('role')).toBe('status');
+  });
+});
+
+describe('measured reading time', () => {
+  function sample(assessed: number, discovered = 2000) {
+    return { ...progress, assessed, discovered, pending: discovered - assessed - 1 };
+  }
+  it('requires 15 minutes of recent completions and drops the estimate after sleep or a changed source', () => {
+    const rate = new ReadingRate();
+    // Thirty seconds between observations; the worker completes twenty messages per observation.
+    for (let i = 0; i < 30; i++) expect(rate.observe(sample(i * 20), i * 30_000).minutes).toBeNull();
+    expect(rate.observe(sample(600), 900_000).minutes).toBe(35);
+    expect(rate.observe(sample(610), 990_000)).toEqual({ minutes: null, lostEstimate: true });
+    expect(rate.observe({ ...sample(620), source_revision: 99 }, 1_020_000)).toEqual({ minutes: null, lostEstimate: false });
+  });
+
+  it('keeps the measurement and a withdrawn estimate across a failed read', () => {
+    const rate = new ReadingRate();
+    for (let i = 0; i < 30; i++) rate.observe(sample(i * 20), i * 30_000);
+    expect(rate.observe(sample(600), 900_000).minutes).toBe(35);
+    expect(rate.observe(null, 930_000)).toEqual({ minutes: null, lostEstimate: true });
+    expect(rate.observe(sample(620), 960_000).minutes).toBe(36);
+    expect(rate.observe(sample(630), 1_050_000)).toEqual({ minutes: null, lostEstimate: true });
+    expect(rate.observe(null, 1_080_000)).toEqual({ minutes: null, lostEstimate: true });
+    expect(rate.observe(sample(640), 1_110_000)).toEqual({ minutes: null, lostEstimate: true });
+  });
+
+  it('does not start an estimate when fewer than 500 messages remain or when the run is paused', () => {
+    const rate = new ReadingRate();
+    for (let i = 0; i <= 30; i++) expect(rate.observe(sample(i * 20, 1000), i * 30_000).minutes).toBeNull();
+    expect(rate.observe({ ...sample(620), mode: 'paused' }, 930_000).minutes).toBeNull();
+  });
+});
+
+const done: RecurringProgress = { ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 };
+// One more message arrives, and reading it completes the report again.
+const restarted: RecurringProgress = { ...done, scan_complete: false, discovered: 4, pending: 1 };
+const finished: RecurringProgress = { ...done, discovered: 4, assessed: 3, notification_revision: 9, acknowledged_revision: 9 };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(settle => { resolve = settle; });
+  return { promise, resolve };
+}
+
+// A page that covers `finished`, optionally from a later snapshot with another phrase.
+function finishedReport(request: RecurringReportRequest, phrase = 'item') {
+  const result = reportFixture(request);
+  result.coverage = { ...result.coverage!, eligible_messages: 4, complete_messages: 3 };
+  if (phrase !== 'item') {
+    const id = `sha256:${'7'.repeat(64)}`;
+    result.snapshot_sha256 = `sha256:${'6'.repeat(64)}`;
+    result.row_page.items = result.row_page.items.map(row => ({ ...row, phrase_id: id, literal_key: phrase }));
+    result.evidence_page.items = result.evidence_page.items.map(item => ({ ...item, phrase_id: id }));
+  }
+  return parseRecurringReport(result, request);
+}
+
+async function openFullReport() {
+  const hook = captureReport();
+  const opened = open(done);
+  await screen.findByText('Your full report is ready.');
+  await screen.findByRole('button', { name: 'Show quotes for item' });
+  const read = (next: RecurringProgress) => {
+    opened.fetcher.mockImplementation(async () => Response.json(next));
+    act(() => hook.value?.retry());
+  };
+  return { ...opened, hook, read, region: screen.getByRole('region', { name: 'Saved recurring mentions' }) };
+}
+
+describe('an opened full report', () => {
+  it('stays open without earlier rows while a new baseline is read', async () => {
+    const x = await openFullReport();
+    const page = deferred<void>();
+    x.client.report.mockImplementation(async request => { await page.promise; return finishedReport(request, 'gift'); });
+    const later = { sourceRevision: baseline.source_revision + 1, projectionGeneration: baseline.projection_generation + 1,
+      projectionDigest: `sha256:${'8'.repeat(64)}` };
+    x.fetcher.mockImplementation(async () => Response.json({ ...restarted, source_revision: later.sourceRevision }));
+    const reads = x.fetcher.mock.calls.length;
+    act(() => { setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
+      data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, ...later } }); });
+    expect(screen.queryByText('item')).toBeNull();
+    // The new projection generation wakes a progress read.
+    await waitFor(() => expect(x.fetcher.mock.calls.length).toBeGreaterThan(reads));
+    expect(await screen.findByText('2 messages read so far. Counts can still change.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Back to progress' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
+    await waitFor(() => expect(x.client.report).toHaveBeenCalledWith(expect.objectContaining({
+      baseline: expect.objectContaining({ projection_generation: later.projectionGeneration }) }), expect.anything()));
+    expect(screen.queryByText('item')).toBeNull();
+    x.fetcher.mockImplementation(async () => Response.json({ ...finished, source_revision: later.sourceRevision }));
+    await act(async () => { page.resolve(); x.hook.value?.retry(); });
+    expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Show quotes for gift' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
+    expect(screen.queryByText('item')).toBeNull();
+  });
+
+  it('stays open while new messages are read for the same baseline', async () => {
+    const x = await openFullReport();
+    x.read(restarted);
+    expect(await screen.findByText('2 messages read so far. Counts can still change.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Back to progress' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
+    // The snapshot hasn't changed, so its rows stay readable.
+    expect(screen.getByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+    x.client.report.mockImplementation(async request => finishedReport(request));
+    x.read(finished);
+    expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
+  });
+
+  it('returns from a held report to progress and opens the report again at the next completion', async () => {
+    const x = await openFullReport();
+    x.read(restarted);
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to progress' }));
+    expect(await screen.findByRole('region', { name: 'Making your full report' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Saved recurring mentions' })).toBeNull();
+    x.client.report.mockImplementation(async request => finishedReport(request));
+    x.read(finished);
+    expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+  });
+
+  it('does not hold the report open for a different enrollment', async () => {
+    const x = await openFullReport();
+    x.read({ ...restarted, enrollment_id: 'replacement-enrollment' });
+    expect(await screen.findByRole('region', { name: 'Making your full report' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Back to progress' })).toBeNull();
+    expect(screen.queryByText('2 messages read so far. Counts can still change.')).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Saved recurring mentions' })).toBeNull();
+  });
+});
+
+describe('an early quote', () => {
+  type Client = ReturnType<typeof open>['client'];
+  // The quote request is the report read for one phrase.
+  const quoteSignal = (client: Client) => client.report.mock.calls.find(([request]) => request.phraseId !== null)?.[1];
+  // A new projection changes the saved snapshot. The next page comes from a later snapshot once `page` resolves.
+  function changeSnapshot(client: Client, page: Promise<void> = Promise.resolve()) {
+    client.report.mockImplementation(async request => { await page; return finishedReport(request, 'gift'); });
+    act(() => { setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
+      data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision,
+        projectionGeneration: baseline.projection_generation + 1, projectionDigest: `sha256:${'8'.repeat(64)}` } }); });
+  }
+  // Quote requests wait for the returned answer. Page reads answer at once.
+  function holdQuote(client: Client) {
+    const answer = deferred<void>();
+    client.report.mockImplementation(async request => {
+      if (request.phraseId !== null) await answer.promise;
+      return parseRecurringReport(reportFixture(request), request);
+    });
+    return answer;
+  }
+
+  it('closes at once when the saved snapshot changes and stays closed after the new page loads', async () => {
+    const { client } = open(progress);
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    await screen.findByRole('blockquote');
+    expect(document.body.textContent).toContain(findingsSourceText);
+    const page = deferred<void>();
+    changeSnapshot(client, page.promise);
+    expect(document.body.textContent).not.toContain(findingsSourceText);
+    // The dialog element stays until its close transition ends. The next page is still held.
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await act(async () => { page.resolve(); });
+    // Found by its text, because an open dialog would hide the phrase button from role queries.
+    expect(await screen.findByText('“gift”')).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.body.textContent).not.toContain(findingsSourceText);
+  });
+
+  it('cancels its pending request when the saved snapshot changes', async () => {
+    const { client } = open(progress);
+    const answer = holdQuote(client);
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(quoteSignal(client)?.aborted).toBe(false);
+    changeSnapshot(client);
+    expect(quoteSignal(client)?.aborted).toBe(true);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await act(async () => { answer.resolve(); });
+    await waitFor(() => expect(client.evidence).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('cancels its pending request on unmount', async () => {
+    const { client } = open(progress);
+    holdQuote(client);
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    expect(quoteSignal(client)?.aborted).toBe(false);
+    cleanup();
+    expect(quoteSignal(client)?.aborted).toBe(true);
+  });
+});
+
+const progressPath = '/api/v1/nlp/recurring-views/progress';
+const filesReady = (sha: string): NlpDependencyStatus => ({ configured: true, selected: null, failure: null,
+  resume_granularity: 'verified_files_and_rehashed_prefix', acquisitions: [], available_profiles: [sha],
+  profiles: [{ profile_id: 'profile.synthetic', revision: '1', profile_sha256: sha, prepared: true, installed: true, withdrawn: false,
+    catalogued: true, storage_state: 'installed', languages: ['en'], tasks: ['concept_mentions'], resources: null }] });
+
+// Mounts the analytics view on the Recurring mentions tab, the way the Overview link opens it.
+function workspace(reply: () => Response | Promise<Response>,
+  { canProcess = true, account = findingsAccount, sha = profile, files = Promise.resolve(filesReady(sha)) } = {}) {
+  const fetcher = vi.fn<typeof fetch>(async input => input === progressPath ? reply() : new Response(null, { status: 503 }));
+  vi.stubGlobal('fetch', fetcher);
+  const client = {
+    capability: vi.fn<RecurringMentionsClient['capability']>(),
+    report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
+    evidence: vi.fn<RecurringMentionsClient['evidence']>(async ref => findingsSource(ref)),
+    context: vi.fn<RecurringMentionsClient['context']>(),
+  } satisfies RecurringMentionsClient;
+  vi.spyOn(reportHooks, 'useRecurringAccess').mockReturnValue({ account, scope: 'fictional-session', client, checkAccess: vi.fn(),
+    access: { schema_version: 'paid-insights-pilot.v1', profile_sha256: sha, can_process: canProcess, can_preview: false,
+      can_acquire_preview: false, can_purchase: false } });
+  vi.spyOn(nlpDependenciesApi, 'get').mockReturnValue(files);
+  // The analysis files are read for the bound account, so the card can show progress and its errors.
+  if (bridgeTransportStore.getState().creatorAccountId !== account) bridgeTransportStore.bindAccount(account);
+  window.history.replaceState(null, '', '/analytics#recurring-report');
+  render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
+  return { fetcher, reads: () => fetcher.mock.calls.filter(([input]) => input === progressPath).length,
+    root: () => screen.getByRole('tabpanel').firstElementChild as HTMLElement };
+}
+const controls = () => screen.queryByRole('button', { name: 'Check module access' });
+
+// Lets queued work finish without moving fake timers.
+async function settle() {
+  for (let turn = 0; turn < 20; turn++) await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+}
+
+// A connected account that isn't enrolled yet. Enabling it makes progress readable.
+async function enrollable() {
+  const account = 'example-account', sha = viewExample.profile.profile_sha256;
+  const accountRef = await expectedAccountRef(account);
+  setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null, data: { ...storyModelAnalyticsModel, accountRef,
+    sourceRevision: baseline.source_revision, projectionGeneration: baseline.projection_generation, projectionDigest: baseline.projection_digest } });
+  bridgeTransportStore.bindAccount(account);
+  bridgeTransportStore.acceptSession({ connection_id: '10000000-0000-4000-8000-000000000001',
+    bridge_session_id: '20000000-0000-4000-8000-000000000001', creator_account_id: account,
+    negotiated_protocol_version: '2', server_version: 'example' });
+  useUserStore.getState().actions.setUserRole('creator-ceo');
+  let view = parseEnrollmentView({ current: { ...viewExample.current, enrollment_id: null, mode_version: 0, state: 'retired',
+    capsule_available: false }, profile: null }, account);
+  const journal = new Map<string, ClientIntentRecord>();
+  vi.spyOn(textAnalysisApi, 'current').mockImplementation(async () => structuredClone(view));
+  vi.spyOn(textAnalysisApi, 'command').mockImplementation(async body => {
+    view = parseEnrollmentView(viewExample, account);
+    return parseEnrollmentCommandResult({ ...structuredClone(resultExample), receipt: { ...resultExample.receipt,
+      command_key: body.command_key, meaning_sha256: await textAnalysisDigest(body) } }, body.command_key);
+  });
+  vi.spyOn(textAnalysisApi, 'commandReceipt').mockResolvedValue(null);
+  vi.spyOn(textAnalysisApi, 'outcome').mockResolvedValue(null);
+  vi.spyOn(textAnalysisApi, 'savedList').mockResolvedValue({ items: [], next_after: null });
+  vi.spyOn(textAnalysisApi, 'retainedList').mockResolvedValue({ items: [], next_after: null });
+  vi.spyOn(textAnalysisApi, 'retain').mockImplementation(async intent => {
+    const record: ClientIntentRecord = { ...intent, schema_version: 'text-analysis-client-intent-record.v1',
+      body_sha256: await textAnalysisDigest(intent.body), retained_at: '2026-10-25T00:00:00Z' };
+    journal.set(`${intent.kind}:${intent.key}`, record);
+    return record;
+  });
+  vi.spyOn(textAnalysisApi, 'retained').mockImplementation(async (kind, key) => journal.get(`${kind}:${key}`) ?? null);
+  const x = workspace(() => view.current.enrollment_id ? Response.json({ ...progress, account_ref: accountRef, profile_sha256: sha })
+    : new Response(null, { status: 404 }), { account, sha });
+  await until(() => screen.getByText('Processing: not enrolled.'));
+  await until(() => expect(x.reads()).toBe(1));
+  return x;
+}
+// The progress card is in the document, shown or not. A hidden element has no accessible name.
+const card = () => screen.queryByText('Making your full report');
+
+describe('recurring mentions workspace', () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    window.history.replaceState(null, '', '/');
+    bridgeTransportStore.reset();
+    useUserStore.setState({ role: null, roleResolved: false });
+  });
+
+  it('stays hidden while the first progress read is pending', async () => {
+    const x = workspace(() => new Promise<Response>(() => {}));
+    await waitFor(() => expect(x.reads()).toBe(1));
+    expect(screen.getByRole('tab', { name: 'Recurring mentions' }).getAttribute('aria-selected')).toBe('true');
+    expect(x.root().contains(screen.getByText('Check module access'))).toBe(true);
+    expect(controls()).toBeNull();
+    expect(getComputedStyle(x.root()).visibility).toBe('hidden');
+  });
+
+  it('keeps its status lines hidden while the first progress read is pending', async () => {
+    const read = deferred<Response>();
+    const x = workspace(() => read.promise, { files: new Promise<NlpDependencyStatus>(() => {}) });
+    await waitFor(() => expect(x.reads()).toBe(1));
+    // The dependency and processing status lines each render a details button.
+    expect(within(x.root()).getAllByText('Show details')).toHaveLength(2);
+    expect(within(x.root()).queryAllByRole('button')).toHaveLength(0);
+    const visible = Array.from(x.root().querySelectorAll('*')).filter(element => getComputedStyle(element).visibility === 'visible');
+    expect(visible.map(element => element.textContent)).toEqual([]);
+    await act(async () => read.resolve(Response.json(progress)));
+    await waitFor(() => expect(controls()).toBeTruthy());
+    expect(within(x.root()).getAllByRole('button', { name: 'Show details' })).not.toHaveLength(0);
+  });
+
+  it('shows the progress card and the controls in the same update', async () => {
+    const read = deferred<Response>();
+    const x = workspace(() => read.promise);
+    await waitFor(() => expect(x.reads()).toBe(1));
+    expect(controls()).toBeNull();
+    await act(async () => read.resolve(Response.json(progress)));
+    await waitFor(() => expect(controls()).toBeTruthy());
+    expect(screen.getByRole('region', { name: 'Making your full report' })).toBeTruthy();
+    expect(getComputedStyle(x.root()).visibility).not.toBe('hidden');
+  });
+
+  it('shows the saved report and the controls in the same update without an enrollment', async () => {
+    const read = deferred<Response>();
+    const x = workspace(() => read.promise);
+    await waitFor(() => expect(x.reads()).toBe(1));
+    expect(controls()).toBeNull();
+    await act(async () => read.resolve(new Response(null, { status: 404 })));
+    await waitFor(() => expect(controls()).toBeTruthy());
+    expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy();
+    expect(card()).toBeNull();
+  });
+
+  it('shows the controls after 4 seconds when the first read never returns', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const x = workspace(() => new Promise<Response>(() => {}));
+    await until(() => expect(x.reads()).toBe(1));
+    await act(() => vi.advanceTimersByTimeAsync(3999));
+    expect(controls()).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(controls()).toBeTruthy();
+    expect(card()).toBeNull();
+  });
+
+  it('shows the workspace from the first render for an account that can’t process', () => {
+    const x = workspace(() => new Promise<Response>(() => {}), { canProcess: false });
+    expect(controls()).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Recurring mentions' })).toBeTruthy();
+    expect(getComputedStyle(x.root()).visibility).toBe('visible');
+  });
+
+  it('retries failed first reads after one second and shows no error before the third', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const failures = [503, 503];
+    const x = workspace(() => failures.length ? new Response(null, { status: failures.shift() }) : Response.json(progress));
+    let errorShown = false;
+    const watch = new MutationObserver(() => {
+      if (document.body.textContent?.includes('Couldn’t check progress')) errorShown = true;
+    });
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    try {
+      await until(() => expect(x.reads()).toBe(1));
+      for (const reads of [2, 3]) {
+        await act(() => vi.advanceTimersByTimeAsync(999));
+        expect(x.reads()).toBe(reads - 1);
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(x.reads()).toBe(reads);
+      }
+      await until(() => expect(screen.getByRole('region', { name: 'Making your full report' })).toBeTruthy());
+      // With the files ready, the card would name a failed read.
+      expect(screen.getByText('Analysis files ready')).toBeTruthy();
+    } finally {
+      watch.disconnect();
+    }
+    expect(errorShown).toBe(false);
+    expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+  });
+
+  it('shows the error state after the third failed read and then reads at the normal interval', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const x = workspace(() => new Response(null, { status: 503 }));
+    await until(() => expect(x.reads()).toBe(1));
+    for (const reads of [2, 3]) {
+      expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(x.reads()).toBe(reads);
+    }
+    await until(() => expect(screen.getAllByText('Couldn’t check progress')).not.toHaveLength(0));
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(7999));
+    expect(x.reads()).toBe(3);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(x.reads()).toBe(4);
+  });
+
+  it('reads progress at once after an enrollment command changes the enrollment', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const x = await enrollable();
+    await until(() => expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy());
+    await until(() => expect(screen.getByRole('button', { name: 'Review enablement' }).hasAttribute('disabled')).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Review enablement' }));
+    await until(() => screen.getByRole('dialog', { name: 'Review processing change' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Review processing change' }))
+      .getByRole('button', { name: 'Confirm processing change' }));
+    await until(() => screen.getByText('Processing: enabled.'));
+    // No timer has moved, so the 8-second poll can't have run.
+    await settle();
+    expect(x.reads()).toBe(2);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    await until(() => expect(screen.getByRole('region', { name: 'Making your full report' })).toBeTruthy());
+    expect(screen.queryByText('Saved report')).toBeNull();
+    expect(x.reads()).toBe(2);
+  });
+
+  it('does not read progress again for the first enrollment view after mount', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const x = await enrollable();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    await settle();
+    expect(x.reads()).toBe(1);
+  });
+});

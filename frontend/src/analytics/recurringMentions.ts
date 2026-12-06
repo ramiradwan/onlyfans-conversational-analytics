@@ -138,6 +138,17 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
 }
 export type RecurringMentionsClient = ReturnType<typeof createRecurringMentionsClient>;
 
+/** Both the early row and the finished report open the same saved evidence. */
+export async function resolveRecurringQuote(client: RecurringMentionsClient, report: RecurringReport,
+  row: RecurringRow, reference: RecurringReport['evidence_page']['items'][number]['reference'], signal: AbortSignal) {
+  check(report.row_page.items.some(item => item.phrase_id === row.phrase_id && item.literal_key === row.literal_key)
+    && report.evidence_page.items.some(item => item.phrase_id === row.phrase_id && evidenceKey(item.reference) === evidenceKey(reference)));
+  const source = await client.evidence(reference, signal);
+  const span = source.browser_span;
+  check(span && source.direction === 'inbound' && literalKey(source.text.slice(span.start, span.end)) === row.literal_key);
+  return source;
+}
+
 /** Read all pages of the same published report before offering its local download. */
 export async function exportRecurringReport(client: RecurringMentionsClient, baseline: RecurringReportRequest['baseline'],
   original: RecurringReport, signal: AbortSignal) {

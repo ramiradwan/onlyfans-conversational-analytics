@@ -62,6 +62,34 @@ class MentionCoverage(QuestionRecord):
     unrepresentable_occurrences: Count
 
 
+ProgressCount = Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
+
+
+class RecurringMentionsProgress(QuestionRecord):
+    schema_version: Literal["recurring-views-progress.v1"] = "recurring-views-progress.v1"
+    account_ref: AccountRef
+    enrollment_id: str
+    profile_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    source_revision: ProgressCount
+    mode: Literal["enabled", "paused"]
+    scan_complete: bool
+    discovered: ProgressCount
+    pending: ProgressCount
+    running: ProgressCount
+    assessed: ProgressCount
+    partly_read: ProgressCount = 0
+    unreadable: ProgressCount
+    notification_revision: ProgressCount
+    acknowledged_revision: ProgressCount
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if (self.pending + self.running + self.assessed + self.partly_read + self.unreadable != self.discovered
+                or self.acknowledged_revision > self.notification_revision):
+            raise ValueError("Invalid recurring mentions progress.")
+        return self
+
+
 T = TypeVar("T")
 
 

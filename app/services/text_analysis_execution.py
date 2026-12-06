@@ -14,6 +14,7 @@ from app.nlp.execution_parameters import require_original_parameters
 from app.nlp.profiles import AnalysisProfile, canonical_bytes, read_profile
 from app.persistence.auth import AuthenticationStateError, RevocationKey, RevocationScopeType, SQLiteAuthenticationStore
 from app.persistence.authoritative_pair import AuthoritativePairOwner
+from app.persistence.nlp_dependencies import DependencyPersistence
 from app.security.runtime_policy import RuntimeAuthorizationDenied, RuntimePolicy, authorized_account
 from app.security.text_analysis_identity import TextAnalysisIdentityOwner
 from app.security.text_analysis_policy import decode_run_context, encode_run_context
@@ -254,6 +255,71 @@ class TextAnalysisExecutionService:
                 self.authorize_binding(binding, binding.locator.creator_account_id)
                 yield barrier
                 self.authorize_binding(binding, binding.locator.creator_account_id)
+
+    def _progress_selection_in(self, auth_db, db, http_policy, account):
+        require_execution_selection(self.selection)
+        owner = self.selection
+        installed = type(owner) is InstalledLicenseSelection
+        identity = self.identity.capture_read_in(auth_db, http_policy, require_installed_key=installed)
+        if (identity.creator_account_id != account or identity.installation_id != owner.installation_id
+                or identity.role != 'creator'):
+            raise RuntimeAuthorizationDenied('recurring_mentions_account_unavailable')
+        session = self.identity.rebuild_read_in(auth_db, identity)
+        owner.pair_owner.validate_text_analysis_access_in(auth_db, db, require_established=False)
+        current = self.enrollments.read_current_in(db, policy=session)
+        if current.enrollment_id is None:
+            return None
+        pair = owner.pair_owner.validate_read_in(auth_db, db)
+        capsule = self.enrollments.read_capsule_in(db, current.enrollment_id, policy=session)
+        original = capsule.identity
+        scope = ('principal_id', 'creator_account_id', 'role', 'organization_id', 'installation_id',
+                 'installation_key_id', 'installation_key_jkt')
+        if any(getattr(identity, field) != getattr(original, field) for field in scope):
+            raise RuntimeAuthorizationDenied('recurring_mentions_account_unavailable')
+        baseline = self.identity.rebuild_read_in(auth_db, original)
+        context = decode_run_context(capsule.intent.run_context)
+        profile = read_profile(capsule.profile_bytes)
+        require_original_parameters(profile, capsule.intent.parameters)
+        if current.state not in ('enabled', 'paused') or not any(
+                task.task == 'concept_mentions' for task in profile.bindings):
+            return None
+        if installed:
+            owner.lifecycle.validate(auth_db, baseline, context, 'license')
+            trust, schemas = owner.installed_authorities.release.trust, owner.installed_authorities.schemas
+        else:
+            if not any(item.context == context for item in owner.selections):
+                raise RuntimeAuthorizationDenied('recurring_mentions_authority_unavailable')
+            trust, schemas = owner.trust, owner.schemas
+        authority = owner.authority
+        licensed = authority.compose_policy_in(auth_db, baseline, context.reference_id, context,
+            trust=trust, schemas=schemas, kind='license', now=self.authentication._clock())
+        evidence = authority._current_evidence_in(auth_db, baseline, context, trust, fixture_only=not installed)
+        authority._check_current_in(auth_db, licensed, context, evidence, phase='read')
+        dependency = DependencyPersistence._authority(auth_db)
+        if dependency['trust_sha256'] is None:
+            raise RuntimeAuthorizationDenied('recurring_mentions_authority_unavailable')
+        return current, capsule.capsule_sha256, context.algorithm_profile_sha256, pair, evidence
+
+    def read_recurring_mentions_progress(self, http_policy, account):
+        from app.analytics.recurring_mentions_progress import observe
+
+        database = self.repository.database
+        auth = self.authentication
+        with database.read_snapshot() as db:
+            with auth.database.read_snapshot() as auth_db:
+                basis = self._progress_selection_in(auth_db, db, http_policy, account)
+            if basis is None:
+                return None
+            token, identity = self.source.observed_scan_in(db, account)
+            current, _, profile, pair, _ = basis
+            result = observe(self.dependencies.findings, db, account, identity, current, profile,
+                             pair.canonical_store_id, auth._clock())
+        with auth.database.read_snapshot() as auth_db, database.read_snapshot() as db:
+            if self._progress_selection_in(auth_db, db, http_policy, account) != basis:
+                raise RuntimeAuthorizationDenied('recurring_mentions_authority_changed')
+            if self.source.observed_scan_in(db, account) != (token, identity):
+                raise ValueError('recurring_mentions_scan_changed')
+        return result
 
 
 _service = None

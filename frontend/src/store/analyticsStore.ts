@@ -231,7 +231,7 @@ export function createAnalyticsStore(
       if (!scope) return;
       publicationScope = scope;
       const sequence = publicationSequence;
-      closePublications = subscribePublications(() => {
+      const readPublication = () => {
         if (!active || sequence !== publicationSequence) return;
         retryCount = 0;
         // A commit notification supersedes the delayed safety read. Coalesce
@@ -239,7 +239,8 @@ export function createAnalyticsStore(
         if (refreshTimer !== null) clearTimeout(refreshTimer);
         refreshTimer = null;
         scheduleRefresh(0);
-      });
+      };
+      closePublications = subscribePublications(readPublication, readPublication);
     };
 
     const actions: AnalyticsStoreActions = {

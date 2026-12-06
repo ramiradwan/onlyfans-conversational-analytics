@@ -43,12 +43,14 @@ def test_selected_release_alone_grants_no_actions():
     assert not any((result.can_acquire_preview, result.can_preview, result.can_purchase, result.can_process))
 
 
-def test_a_refused_commercial_read_keeps_the_saved_report_entry_available():
+@pytest.mark.parametrize("licensed", [False, True])
+def test_a_refused_preview_read_preserves_known_licensed_status(licensed):
     authorities = Mock(spec_set=["preview_state", "read_current"])
+    authorities.read_current.return_value = object() if licensed else None
     authorities.preview_state.side_effect = RuntimeAuthorizationDenied("commercial_reference_unavailable")
     acquisition = Mock(spec_set=["status"])
     result = paid_insights._status_for(RELEASE, POLICY, authorities, acquisition)
-    assert result == paid_insights.PaidInsightsStatus(profile_sha256=RELEASE.profile_sha256)
+    assert result == paid_insights.PaidInsightsStatus(profile_sha256=RELEASE.profile_sha256, can_process=licensed)
     acquisition.status.assert_not_called()
 
 

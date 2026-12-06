@@ -10,7 +10,7 @@ import { StatusLine } from './ui/ReservedRegion';
 import type { EngineAcquisitionApi } from '../api/engineAcquisition';
 import { usePermissions } from '../hooks/usePermissions';
 import {
-  nlpDependenciesApi, NlpDependenciesHttpError, parseNlpDependencyPlan,
+  nlpDependenciesApi, NlpDependenciesHttpError, parseNlpDependencyPlan, pendingAcquisition, reportModelProgress, type ReportModelProgress,
   type NlpDependenciesApi, type NlpDependencyCommand, type NlpDependencyObservation,
   type NlpDependencyPlan, type NlpDependencyProfile, type NlpDependencyStatus,
 } from '../services/nlpDependenciesApi';
@@ -64,12 +64,6 @@ function ProfileSupport({ profile }: { profile: NlpDependencyProfile }) {
     <Typography variant="body2" sx={{ color: 'text.secondary' }}>Supported tasks: {profile.tasks!.map((task) => taskNames[task]).join(', ')}.</Typography>
   </>;
 }
-function pendingAcquisition(status: NlpDependencyStatus, preferredProfile?: string) {
-  const acquisitions = status.acquisitions.filter((item) => item.kind === 'acquire' && (!preferredProfile || item.profile_sha256 === preferredProfile));
-  return acquisitions.find((item) => item.in_flight || item.state === 'running')
-    ?? acquisitions.find((item) => ['paused', 'interrupted'].includes(item.state));
-}
-
 type TextAnalysisPart = 'reissue' | 'engine' | 'dependencies' | 'processing';
 const TEXT_ANALYSIS_PARTS: readonly TextAnalysisPart[] = ['reissue', 'engine', 'dependencies', 'processing'];
 
@@ -125,9 +119,10 @@ export function NlpDependencyControls({ api = nlpDependenciesApi, engineApi, cli
 }
 
 export function ModelDownloadControls({ api = nlpDependenciesApi, account, onStatus, onAvailability, onSettled, menu,
-  preferredProfile, onReadinessChange }: {
+  preferredProfile, onReadinessChange, onReportProgress }: {
   api?: NlpDependenciesApi; account: string | null; onStatus?: (status: SectionStatus | null) => void;
   preferredProfile?: string; onReadinessChange?: (prepared: boolean) => void;
+  onReportProgress?: (progress: ReportModelProgress) => void;
   /** True once a read shows that this installation has text analysis configured. */
   onAvailability?: (available: boolean) => void;
   /** Called once this session's first read has settled. */
@@ -180,7 +175,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
         if (!active(controller.signal, version)) return;
         if (preferredProfile && value.profile_sha256 !== preferredProfile) throw new Error('The selected download changed');
         setOperation(value);
-        if (value.in_flight || value.state === 'running') timer = setTimeout(() => { void poll(); }, 1000);
+        if (value.in_flight || value.retry_scheduled || value.state === 'running') timer = setTimeout(() => { void poll(); }, 1000);
         else {
           const next = await api.get(controller.signal);
           if (active(controller.signal, version)) setStatus(next);
@@ -243,6 +238,11 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const configured = Boolean(account && status?.configured);
   const profiles = status?.profiles.filter((profile) => !preferredProfile || profile.profile_sha256 === preferredProfile) ?? [];
   const ready = profiles.some((profile) => profile.prepared && profile.installed && !profile.withdrawn);
+  useEffect(() => {
+    if (!preferredProfile || !onReportProgress) return;
+    onReportProgress(readFailure ? { phase: 'unavailable', operation: null }
+      : reportModelProgress(status, preferredProfile, operation));
+  }, [onReportProgress, operation, preferredProfile, readFailure, status]);
   useEffect(() => { if (!loading) onReadinessChange?.(ready && !unavailable); }, [loading, onReadinessChange, ready, unavailable]);
   // Only a completed read decides availability. A reload or a failed read keeps the last answer, so a reconnect
   // neither hides and shows the section nor hides its failure and any recovery under way.
