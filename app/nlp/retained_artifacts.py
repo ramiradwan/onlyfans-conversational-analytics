@@ -142,7 +142,7 @@ def retain_data(profile, available, check):
     if (available.profile_sha256 != profile.identity_digest() or available.data_closure_sha256 != closure
             or not directory.is_absolute() or directory.name != closure
             or len(actual) != len(available.artifacts) or set(actual) != set(expected)
-            or any(actual[key].artifact != value or actual[key].path != directory / _filename(value)
+            or any(actual[key].artifact != value or actual[key].path != directory / _filename(value, profile)
                    for key, value in expected.items())):
         raise NlpBoundaryError('nlp_artifact_mismatch')
     with ExitStack() as stack:

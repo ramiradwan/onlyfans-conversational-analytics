@@ -402,3 +402,118 @@ def test_authority_inputs_have_no_ambient_defaults():
     compact = sign(canonical_bytes(profile()))
     with pytest.raises(TypeError):
         authentication.authenticate_profile(compact)
+
+def _foundry_profile_document(inventory):
+    from app.nlp import foundry_profile as foundry
+
+    document = profile().model_dump(mode="json")
+    component = document["components"][0]
+    task = component["tasks"][0]
+    task.update(task="foundry_generation", task_contract="foundry_generation.v1", enabled_ids=[])
+    task["score_policy"].update(kind="none", calibration="not_calibrated", calibration_sha256=None)
+    component["adapter"].update(
+        adapter_id=foundry.ADAPTER, adapter_version="1", architecture=foundry.ARCHITECTURE,
+        artifact_format=foundry.MODEL_FORMAT, tokenizer_format=foundry.MODEL_FORMAT,
+    )
+    component.update(
+        tasks=[task], model_revision="5", artifact_ids=list(foundry.MODEL_FILES),
+        executed_labels=[], max_batch_items=1, max_windows=1, max_candidates=1,
+        max_output_findings=1, inference_threads=2,
+    )
+    files = [
+        dict(artifact_id=name, sha256=digest, size_bytes=size,
+             role=foundry.MODEL_FILES[name], format_id=foundry.MODEL_FORMAT)
+        for name, size, digest in inventory
+    ]
+    engine = next(a for a in document["artifacts"] if a["role"] == "engine")
+    runtime = [dict(artifact_id=f"runtime.{i}", sha256="d" * 64, size_bytes=1,
+                    role="runtime", format_id="test-dll.v1") for i in range(9)]
+    document.update(
+        schema_version=foundry.SCHEMA, components=[component],
+        bindings=[dict(task=foundry.ADAPTER, component_id=component["component_id"])],
+        artifacts=[engine, *runtime, *files],
+    )
+    document["resources"].update(transition_peak_memory_bytes=foundry.MAX_MEMORY, inference_threads=2)
+    artifacts = tuple(Artifact.model_validate(a) for a in document["artifacts"])
+    size = sum(a.size_bytes for a in artifacts)
+    document["resources"]["installed_bytes"] = max(document["resources"]["installed_bytes"], size)
+    document["resources"]["download_bytes"] = max(document["resources"]["download_bytes"], size)
+    component["artifact_closure_sha256"] = artifact_closure_digest(artifacts)
+    component["tokenizer_sha256"] = artifact_closure_digest(tuple(a for a in artifacts if a.role == "tokenizer"))
+    return document
+
+
+def _synthetic_foundry_profile(monkeypatch):
+    from app.nlp import foundry_profile as foundry
+
+    payloads = {name: f"synthetic member {name}".encode() for name in foundry.MODEL_FILES}
+    inventory = [(name, len(body), hashlib.sha256(body).hexdigest()) for name, body in sorted(payloads.items())]
+    lines = "".join(f"{name} {size} {digest}\n" for name, size, digest in inventory)
+    monkeypatch.setattr(foundry, "MODEL_INVENTORY", hashlib.sha256(lines.encode("ascii")).hexdigest())
+    document = _foundry_profile_document(inventory)
+    return foundry.FoundryQualificationProfile.model_validate_json(json.dumps(document)), payloads
+
+
+def test_public_phi_v5_inventory_uses_ordinal_names_and_binds_each_file():
+    from app.nlp.foundry_profile import FoundryQualificationProfile
+
+    # Microsoft Phi-4-mini-instruct-generic-cpu version 5, in noncanonical input order.
+    inventory = [
+        ("added_tokens.json", 249, "d4f2aceb0f20b71dd1f4bcc7e052e4412946bf281840b8f83d39f259571af486"),
+        ("genai_config.json", 1518, "905bbda089debedfac0a16ec34bfc4a01eb85fe04b2fd6a0b0f6769d538917be"),
+        ("model.onnx", 52147096, "0c66afce72f1ee85fbcbebf80cc90beb36a0a9516414ae4ea568710a57242b73"),
+        ("model.onnx.data", 5570789376, "73dcd31cdde7b1890dd4472945f8dc703da918b7dce984c8c15a597ef1189687"),
+        ("special_tokens_map.json", 587, "aff38493227d813e29fcf8406e8e90062f1f031aa47d589325e9c31d89ac7cc3"),
+        ("tokenizer_config.json", 2960, "621411310bc2104103df0b4db8b545a239c4d1b78c7ea4abaa9640ddc0e6330a"),
+        ("tokenizer.json", 15524093, "f234cd37e117c9c05f8bd0e25da524f174f505d4b22f57c52ca0c0ca48f55519"),
+        ("vocab.json", 3910310, "6cb65a857824fa6615bb1782d95d882617a8bbce1da0317118586b36f39e98bd"),
+    ]
+    FoundryQualificationProfile.model_validate_json(json.dumps(_foundry_profile_document(inventory)))
+
+    config, tokenizer = inventory[5:7]
+    inventory[5:7] = [(config[0], *tokenizer[1:]), (tokenizer[0], *config[1:])]
+    with pytest.raises(ValidationError, match="invalid generation model"):
+        FoundryQualificationProfile.model_validate_json(json.dumps(_foundry_profile_document(inventory)))
+
+
+def test_foundry_qualification_authentication_and_storage_are_explicit(monkeypatch, tmp_path):
+    from io import BytesIO
+
+    from app.nlp import foundry_profile as foundry
+    from app.nlp.artifact_store import ArtifactStore, StoreLimits, _filename
+    from app.nlp.profiles import read_profile
+    from app.nlp.retained_artifacts import retain_data
+
+    candidate, payloads = _synthetic_foundry_profile(monkeypatch)
+    raw = canonical_bytes(candidate)
+    typ = authentication.FOUNDRY_QUALIFICATION_JWS_TYPE
+    signed = sign(raw, typ=typ)
+    policy = BASELINE_RESOURCE_POLICY.model_copy(update={"transition_peak_memory_bytes": foundry.MAX_MEMORY})
+    resolved = authentication.authenticate_foundry_profile(
+        signed, trusted_qualification_keys=keys(), expected_profile_sha256=candidate.identity_digest(),
+        resource_policy=policy,
+    )
+    assert resolved.profile == candidate
+    with pytest.raises(authentication.ProfileAuthenticationRejected):
+        authentication.authenticate_profile(signed, trusted_nlp_keys=keys(),
+                                            expected_profile_sha256=candidate.identity_digest(),
+                                            resource_policy=policy)
+    with pytest.raises(authentication.ProfileAuthenticationRejected):
+        authentication.authenticate_foundry_profile(
+            sign(raw), trusted_qualification_keys=keys(), expected_profile_sha256=candidate.identity_digest(),
+            resource_policy=policy,
+        )
+    with pytest.raises(ValueError):
+        read_profile(raw)
+
+    target = ArtifactStore(tmp_path / "data", StoreLimits(65_536, 65_536, 0))
+    available = target.stage(resolved.profile, ((name, BytesIO(body)) for name, body in payloads.items()))
+    assert target.reopen(resolved.profile) == available
+    with retain_data(resolved.profile, available, lambda: None) as retained:
+        assert len(retained.artifacts) == len(payloads)
+        assert all(member.path.name == member.artifact.artifact_id for member in available.artifacts)
+    target.remove(resolved.profile)
+    assert not available.directory.exists()
+
+    lookalike = available.artifacts[0].artifact
+    assert _filename(lookalike, profile()) == hashlib.sha256(lookalike.artifact_id.encode()).hexdigest() + ".data"

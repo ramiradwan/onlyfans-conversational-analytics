@@ -48,6 +48,26 @@ pub struct Owner {
     pub engine: Value,
     pub adapters: Vec<Value>,
     pub artifacts: Vec<OwnerArtifact>,
+    #[cfg(all(windows, feature = "foundry-cpu"))]
+    pub foundry: Option<FoundryScope>,
+}
+#[cfg(all(windows, feature = "foundry-cpu"))]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoundryScope {
+    pub state_dir: PathBuf,
+    pub deadline_tick_ms: u64,
+}
+#[cfg(all(windows, feature = "foundry-cpu"))]
+impl FoundryScope {
+    pub fn remaining(&self) -> Result<std::time::Duration> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let remaining = self
+            .deadline_tick_ms
+            .saturating_sub(unsafe { GetTickCount64() });
+        ensure!((1..=120_000).contains(&remaining), "deadline");
+        Ok(std::time::Duration::from_millis(remaining))
+    }
 }
 pub struct BoundFile {
     pub artifact: Artifact,
@@ -64,6 +84,9 @@ pub struct Context {
     pub files: BTreeMap<String, BoundFile>,
 }
 pub const ADAPTER: &str = "boundary_entities";
+pub const FOUNDRY_ADAPTER: &str = "foundry_generation";
+pub const FOUNDRY_SCHEMA: &str = "nlp-foundry-qualification.v1";
+pub const FOUNDRY_MODEL_FORMAT: &str = "foundry-phi4-mini-cpu-v5.v1";
 pub fn supported_adapter(v: &Value) -> Result<()> {
     object(
         v,
@@ -77,6 +100,21 @@ pub fn supported_adapter(v: &Value) -> Result<()> {
             "tokenizer_format",
         ],
     )?;
+    if v["adapter_id"] == FOUNDRY_ADAPTER {
+        ensure!(
+            cfg!(all(windows, feature = "foundry-cpu"))
+                && v["adapter_version"] == "1"
+                && v["abi"] == "nlp-adapter.v1"
+                && v["architecture"] == "foundry-local-2.5.0-cpu-v1"
+                && v["artifact_format"] == FOUNDRY_MODEL_FORMAT
+                && v["tokenizer_format"] == FOUNDRY_MODEL_FORMAT
+                && v["adapter_build_sha256"]
+                    .as_str()
+                    .is_some_and(|s| wire::hex(s, 64)),
+            "incompatible"
+        );
+        return Ok(());
+    }
     let topics = v["adapter_id"] == crate::topic::ADAPTER;
     let encoder = v["adapter_id"] == crate::encoder_topics::ADAPTER;
     let instruction = v["adapter_id"] == crate::instruction_topics::ADAPTER;
@@ -156,19 +194,22 @@ pub fn capability(v: &Value) -> Result<()> {
     )?;
     supported_adapter(&v["adapter"])?;
     let instruction = v["adapter"]["adapter_id"] == crate::instruction_topics::ADAPTER;
+    let foundry = v["adapter"]["adapter_id"] == FOUNDRY_ADAPTER;
     let topics = v["adapter"]["adapter_id"] == crate::topic::ADAPTER
         || v["adapter"]["adapter_id"] == crate::encoder_topics::ADAPTER
         || instruction;
     ensure!(
         v["task_contracts"]
-            == if topics {
+            == if foundry {
+                json!(["foundry_generation.v1"])
+            } else if topics {
                 json!(["message_topics.v1"])
             } else {
                 json!(["concept_mentions.v1"])
             },
         "incompatible"
     );
-    if instruction {
+    if instruction || foundry {
         ensure!(v["score_kinds"] == json!(["none"]), "incompatible");
     }
     let scores = array(&v["score_kinds"])?;
@@ -234,11 +275,13 @@ pub fn validate_profile(v: &Value) -> Result<()> {
             "execution_mode",
         ],
     )?;
+    let foundry = v["schema_version"] == FOUNDRY_SCHEMA;
     ensure!(
         v["canonicalization"] == "nlp-canonical.v1"
-            && ["nlp-profile.v2", "nlp-profile.v3"]
+            && (["nlp-profile.v2", "nlp-profile.v3"]
                 .iter()
                 .any(|s| v["schema_version"] == *s)
+                || foundry && cfg!(all(windows, feature = "foundry-cpu")))
             && v["execution_mode"] == "serial_unload",
         "invalid_payload"
     );
@@ -383,6 +426,36 @@ pub fn validate_profile(v: &Value) -> Result<()> {
         );
     }
     ensure!(pairs == bp, "binding_mismatch");
+    ensure!(
+        components
+            .iter()
+            .any(|c| c["adapter"]["adapter_id"] == FOUNDRY_ADAPTER)
+            == foundry,
+        "binding_mismatch"
+    );
+    if foundry {
+        let c = &components[0];
+        supported_adapter(&c["adapter"])?;
+        ensure!(
+            components.len() == 1
+                && bindings.len() == 1
+                && bindings[0]["task"] == FOUNDRY_ADAPTER
+                && c["tasks"][0]["task_contract"] == "foundry_generation.v1"
+                && c["tasks"][0]["score_policy"]["kind"] == "none"
+                && c["tasks"][0]["score_policy"]["calibration"] == "not_calibrated"
+                && c["tasks"][0]["score_policy"]["calibration_sha256"].is_null()
+                && c["tasks"][0]["enabled_ids"] == json!([])
+                && c["executed_labels"] == json!([])
+                && c["model_revision"] == "5"
+                && c["max_batch_items"] == 1
+                && c["max_windows"] == 1
+                && c["max_candidates"] == 1
+                && c["max_output_findings"] == 1
+                && v["resources"]["transition_peak_memory_bytes"] == 6u64 * 1024 * 1024 * 1024
+                && v["resources"]["inference_threads"] == 2,
+            "binding_mismatch"
+        );
+    }
     if v["schema_version"] == "nlp-profile.v2" {
         ensure!(
             bindings.len() == 2
@@ -413,6 +486,9 @@ impl Context {
         );
         let profile = wire::parse(owner.profile_json.as_bytes())?;
         validate_profile(&profile)?;
+        let foundry = profile["schema_version"] == FOUNDRY_SCHEMA;
+        #[cfg(all(windows, feature = "foundry-cpu"))]
+        ensure!(foundry == owner.foundry.is_some(), "binding_mismatch");
         ensure!(
             canonical(&profile)? == owner.profile_json,
             "context_mismatch"
@@ -447,6 +523,18 @@ impl Context {
             ensure!(
                 cap["adapter"]["adapter_build_sha256"] == owner.engine["engine_build_sha256"],
                 "context_mismatch"
+            );
+        }
+        if foundry {
+            let component = &profile["components"][0];
+            ensure!(
+                owner
+                    .adapters
+                    .iter()
+                    .any(|cap| cap["adapter"] == component["adapter"]
+                        && cap["runtime_requirements_sha256"]
+                            == component["runtime_requirements"]["sha256"]),
+                "incompatible"
             );
         }
         let artifacts: Vec<Artifact> = serde_json::from_value(profile["artifacts"].clone())?;
@@ -857,6 +945,8 @@ mod tests {
                 engine,
                 adapters,
                 artifacts: owners,
+                #[cfg(all(windows, feature = "foundry-cpu"))]
+                foundry: None,
             },
             files,
         )

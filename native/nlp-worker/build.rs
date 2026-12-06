@@ -1,6 +1,24 @@
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_FOUNDRY_CPU").is_some() {
+        println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_RUNTIME_VERSION");
+        assert!(
+            std::env::var("FOUNDRY_LOCAL_RUNTIME_VERSION")
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "use the source-built Foundry closure instead of the SDK runtime acquisition option"
+        );
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("windows")
+        );
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("x86_64")
+        );
+    }
     println!("cargo:rerun-if-env-changed=LLAMA_CPP_INCLUDE");
     println!("cargo:rerun-if-changed=src/instruction_runtime.cpp");
     if std::env::var_os("CARGO_FEATURE_INSTRUCTION_TOPICS").is_none() {

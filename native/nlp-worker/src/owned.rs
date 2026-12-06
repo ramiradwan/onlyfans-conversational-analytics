@@ -85,6 +85,10 @@ mod platform {
             let mut buffer = [0; 65536];
             let mut total = 0;
             loop {
+                #[cfg(feature = "foundry-cpu")]
+                if let Some(scope) = &owner.foundry {
+                    scope.remaining()?;
+                }
                 let n = file.read(&mut buffer)?;
                 if n == 0 {
                     break;

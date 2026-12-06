@@ -8,9 +8,11 @@ from uuid import uuid4
 
 from app.nlp import adapter, v2
 from app.nlp.child_client import ChildClient
-from app.nlp.child_protocol import OwnedLaunchError
+from app.nlp.child_protocol import FoundryGenerationRequest, FoundryHostScope, OwnedLaunchError
 from app.nlp.contracts import NlpBoundaryError
-from app.nlp.profiles import ResourcePolicy, validate_resource_policy
+from app.nlp.foundry_profile import FoundryQualificationProfile, MAX_MEMORY, MAX_STATE, read_foundry_profile
+from app.nlp.profile_authentication import AuthenticatedProfile
+from app.nlp.profiles import ResourcePolicy, canonical_bytes, validate_resource_policy
 from app.nlp.retained_artifacts import retain_data
 
 
@@ -235,6 +237,16 @@ class _Session:
         with self._operation(deadline, request.deadline_ms / 1000) as deadline:
             return self.client.analyze(request, cancelled, deadline=deadline)
 
+    def generate(self, case_id, *, deadline, cancelled):
+        if self._preparation_only or type(self.profile) is not FoundryQualificationProfile:
+            raise NlpBoundaryError('nlp_generation_unavailable')
+        component = self.profile.components[0]
+        request = FoundryGenerationRequest(request_id=uuid4().hex,
+            profile_sha256=self.profile.identity_digest(), component_id=component.component_id,
+            component_sha256=component.identity_digest(), case_id=case_id)
+        with self._operation(deadline, 120) as deadline:
+            return self.client.generate(request, deadline=deadline, cancelled=cancelled)
+
     def unload(self, request, *, deadline=None):
         with self._operation(deadline, 5) as deadline:
             return self.client.unload(request, deadline=deadline)
@@ -248,3 +260,57 @@ class _Session:
             return self.client.close(max(0, deadline - self.client.monotonic()))
         finally:
             self._gate.release()
+
+_qualification_gate = threading.Lock()
+_retained_qualification = None
+
+
+def qualify_foundry(authenticated, available, state_dir, case_id, *, cancelled=lambda: False):
+    """Run one private synthetic case through signed installed Brain, Bridge and Engine."""
+    import ctypes
+    from app.nlp.windows_host import NativeHostLauncher
+
+    global _retained_qualification
+
+    if (type(authenticated) is not AuthenticatedProfile
+            or type(authenticated.profile) is not FoundryQualificationProfile
+            or case_id not in ('smoke', 'cancel', 'length', 'boundary', 'oversize')):
+        raise NlpBoundaryError('nlp_generation_unavailable')
+    profile = read_foundry_profile(canonical_bytes(authenticated.profile))
+    if profile.identity_digest() != authenticated.profile_sha256:
+        raise NlpBoundaryError('nlp_generation_unavailable')
+    if not _qualification_gate.acquire(blocking=False):
+        raise NlpBoundaryError('nlp_channel_busy')
+    try:
+        # Reserve time from the same clock for graceful close and forced Job drain.
+        hard_deadline = time.monotonic() + 120
+        work_deadline = hard_deadline - 10
+        if _retained_qualification is not None:
+            if not _retained_qualification.close(timeout=5):
+                raise NlpBoundaryError('nlp_worker_not_drained')
+            _retained_qualification = None
+        if not hasattr(ctypes, 'WinDLL'):
+            raise NlpBoundaryError('nlp_host_unavailable')
+        ticks = ctypes.WinDLL('kernel32').GetTickCount64
+        ticks.restype = ctypes.c_uint64
+        scope = FoundryHostScope(state_dir=str(state_dir), deadline_tick_ms=ticks() +
+                                 int(1000 * (hard_deadline - time.monotonic())))
+        provider = ProcessEngineProvider(NativeHostLauncher(foundry=scope), resource_policy=ResourcePolicy(
+            download_bytes=MAX_MEMORY, installed_bytes=2 * MAX_MEMORY, temporary_bytes=MAX_STATE,
+            transition_peak_memory_bytes=MAX_MEMORY, inference_threads=2))
+        _retained_qualification = provider
+
+        def check():
+            if cancelled():
+                raise NlpBoundaryError('nlp_cancelled')
+
+        try:
+            provider.observe(profile, check, deadline=work_deadline)
+            with provider.open(profile, available, check, deadline=work_deadline) as session:
+                return session.generate(case_id, deadline=work_deadline, cancelled=cancelled)
+        finally:
+            if not provider.close(timeout=max(0, hard_deadline - time.monotonic())):
+                raise NlpBoundaryError('nlp_worker_not_drained')
+            _retained_qualification = None
+    finally:
+        _qualification_gate.release()

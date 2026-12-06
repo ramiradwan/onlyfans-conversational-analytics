@@ -87,6 +87,8 @@ pub fn envelope(bytes: &[u8]) -> Result<Envelope> {
             "handshake",
             "prepare",
             "analyze",
+            #[cfg(all(windows, feature = "foundry-cpu"))]
+            "generate",
             "cancel",
             "unload",
             "close"

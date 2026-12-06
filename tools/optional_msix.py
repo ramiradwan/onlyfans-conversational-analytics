@@ -370,7 +370,10 @@ def _bounded_bundle_xml(archive, name):
     return ET.fromstring(body)
 
 
-def verify_engine_bundle(path: Path, profile: dict) -> None:
+def verify_engine_bundle(path: Path, profile: dict, *,
+                         expected_worker_schema: str = "nlp-engine-release.v1") -> None:
+    if expected_worker_schema not in ("nlp-engine-release.v1", "nlp-engine-foundry-qualification.v1"):
+        raise ValueError("unsupported worker metadata schema")
     """Exact external bundle relation, without installing or admitting a worker."""
     import io
     relation = _release_relation(profile)
@@ -429,7 +432,7 @@ def verify_engine_bundle(path: Path, profile: dict) -> None:
                 publisher=relation.publisher, package_version=relation.package_version,
                 core_package_name=relation.core_package_name, core_package_version=relation.core_package_version,
                 related_set_id=profile["servicing"]["installed_artifact"]["related_set_id"])
-            if (release.get("schema") != "nlp-engine-release.v1" or type(release.get("engine")) is not dict
+            if (release.get("schema") != expected_worker_schema or type(release.get("engine")) is not dict
                     or any(release["engine"].get(key) != value for key, value in expected.items())):
                 raise ValueError("Engine worker metadata differs from the selected release")
 

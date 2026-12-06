@@ -13,9 +13,10 @@ import time
 from uuid import uuid4
 
 from app.core.desktop_release import current_desktop_release
-from app.nlp.child_protocol import (ArtifactHandle, HostControl, HostLaunch, HostObservation,
+from app.nlp.child_protocol import (ArtifactHandle, FoundryHostScope, HostControl, HostLaunch, HostObservation,
     HostStatus, OwnedLaunchError, payload_bytes, read_frame, write_frame)
 from app.nlp.contracts import NlpBoundaryError
+from app.nlp.foundry_profile import FoundryQualificationProfile
 from app.nlp.profiles import canonical_bytes
 from app.nlp.v2 import _decode
 
@@ -25,12 +26,15 @@ OUTER_JOB_HANDLE_ENV = 'BRAIN_OUTER_JOB_QUERY_HANDLE'
 class NativeHostLauncher:
     """Observation is explicit; current() never starts a process or reads a model."""
 
-    def __init__(self, *, monotonic=time.monotonic):
+    def __init__(self, *, monotonic=time.monotonic, foundry=None):
         if os.name != 'nt' or not getattr(sys, 'frozen', False) or Path(sys.executable).name.lower() != 'brain.exe':
             raise NlpBoundaryError('nlp_host_unavailable')
         release = current_desktop_release()
         if release is None or release.update_owner != 'direct-appinstaller':
             raise NlpBoundaryError('nlp_host_unavailable')
+        if foundry is not None and type(foundry) is not FoundryHostScope:
+            raise NlpBoundaryError('nlp_host_unavailable')
+        self._foundry = foundry
         self.image = Path(sys.executable).parent / 'Bridge.exe'
         self.monotonic = monotonic
         self._lock = threading.Lock()
@@ -88,13 +92,15 @@ class NativeHostLauncher:
             return False
 
     def open(self, profile, files, nonce, check, *, deadline):
+        if (type(profile) is FoundryQualificationProfile) != (self._foundry is not None):
+            raise NlpBoundaryError('nlp_host_unavailable')
         if not self.current(profile.components[0].engine):
             raise NlpBoundaryError('nlp_engine_unavailable')
         owner = self._spawn(nonce, files.artifacts, check)
-        launch_deadline = min(deadline, self.monotonic() + 20)
+        launch_deadline = deadline if self._foundry is not None else min(deadline, self.monotonic() + 20)
         try:
             owner.send(HostLaunch(channel_nonce=nonce, profile_json=canonical_bytes(profile).decode('ascii'),
-                artifacts=owner.bindings), launch_deadline, check)
+                artifacts=owner.bindings, foundry=self._foundry), launch_deadline, check)
             owner.wait_for('ready', launch_deadline, check)
             owner.send(HostControl(channel_nonce=nonce, operation='commit'), launch_deadline, check)
             owner.wait_for('running', launch_deadline, check)

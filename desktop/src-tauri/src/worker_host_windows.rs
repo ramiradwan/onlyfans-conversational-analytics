@@ -24,6 +24,7 @@ use windows_sys::Win32::{
         Diagnostics::ToolHelp::*,
         JobObjects::*,
         Pipes::{CreatePipe, PeekNamedPipe},
+        SystemInformation::GetTickCount64,
         Threading::*,
     },
 };
@@ -331,7 +332,11 @@ fn parent_identity(
         Ok(())
     }
 }
-fn hash_file(file: &mut File, artifact: &Artifact) -> Result<()> {
+fn hash_file(
+    file: &mut File,
+    artifact: &Artifact,
+    admitted: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let m = file.metadata().map_err(|_| "artifact_mismatch")?;
     if !m.is_file()
         || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -343,8 +348,9 @@ fn hash_file(file: &mut File, artifact: &Artifact) -> Result<()> {
         .map_err(|_| "artifact_mismatch")?;
     let mut hash = Sha256::new();
     let mut count = 0;
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        admitted()?;
         let n = file.read(&mut buf).map_err(|_| "artifact_mismatch")?;
         if n == 0 {
             break;
@@ -418,7 +424,7 @@ mod tests {
         }
     }
 }
-fn data_handle(binding: &Binding) -> Result<File> {
+fn data_handle(binding: &Binding, admitted: &impl Fn() -> Result<()>) -> Result<File> {
     unsafe {
         let raw = binding.handle as HANDLE;
         inherited(raw)?;
@@ -456,7 +462,7 @@ fn data_handle(binding: &Binding) -> Result<File> {
             return Err("artifact_mismatch");
         }
         drop(original);
-        hash_file(&mut file, &binding.artifact)?;
+        hash_file(&mut file, &binding.artifact, admitted)?;
         Ok(file)
     }
 }
@@ -529,11 +535,79 @@ pub(crate) fn inspect_installed_engine() -> Result<()> {
     });
     validate_metadata(&meta, &observed)
 }
+fn pin_foundry_state(scope: &FoundryScope) -> Result<Vec<File>> {
+    let path = Path::new(&scope.state_dir);
+    let bytes = scope.state_dir.as_bytes();
+    if !(4..260).contains(&bytes.len())
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+        || scope.state_dir[3..]
+            .split(['/', '\\'])
+            .any(|part| part.is_empty() || part.ends_with(['.', ' ']) || part.contains([':', '\0']))
+    {
+        return Err("resource_limit");
+    }
+    let mut pins = Vec::new();
+    for ancestor in path
+        .ancestors()
+        .filter(|dir| dir.has_root())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(ancestor)
+            .map_err(|_| "resource_limit")?;
+        let info = dir.metadata().map_err(|_| "resource_limit")?;
+        if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("resource_limit");
+        }
+        pins.push(dir);
+    }
+    let root = wide(OsStr::new(&format!("{}:\\", bytes[0] as char)));
+    let mut file_system = [0u16; 16];
+    let mut capacity = 0;
+    unsafe {
+        if GetDriveTypeW(root.as_ptr()) != 3  // DRIVE_FIXED
+            || GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(),
+                null_mut(), file_system.as_mut_ptr(), file_system.len() as u32) == 0
+            || file_system[..5] != [78, 84, 70, 83, 0] // NTFS
+            || GetDiskFreeSpaceExW(wide(path.as_os_str()).as_ptr(), null_mut(), &mut capacity, null_mut()) == 0
+            || !(1..=FOUNDRY_STATE).contains(&capacity)
+        {
+            return Err("resource_limit");
+        }
+    }
+    if path
+        .read_dir()
+        .map_err(|_| "resource_limit")?
+        .next()
+        .is_some()
+    {
+        return Err("resource_limit");
+    }
+    Ok(pins)
+}
+
+fn bounded_deadline(hard: Option<Instant>, seconds: u64) -> Instant {
+    let local = Instant::now() + Duration::from_secs(seconds);
+    hard.map_or(local, |end| end.min(local))
+}
+
+fn wait_ms(end: Instant) -> u32 {
+    end.saturating_duration_since(Instant::now()).as_millis() as u32
+}
+
 struct Worker {
     process: Handle,
     job: Handle,
     pid: u32,
     joined: bool,
+    hard_deadline: Option<Instant>,
 }
 impl Worker {
     fn empty(&self) -> Result<bool> {
@@ -554,10 +628,14 @@ impl Worker {
     }
     fn drain(&mut self) -> Result<()> {
         unsafe {
-            if WaitForSingleObject(self.process.0, 5000) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(
+                self.process.0,
+                wait_ms(bounded_deadline(self.hard_deadline, 5)),
+            ) != WAIT_OBJECT_0
+            {
                 return Err("timeout");
             }
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = bounded_deadline(self.hard_deadline, 5);
             while !self.empty()? {
                 if Instant::now() >= end {
                     return Err("timeout");
@@ -576,10 +654,14 @@ impl Worker {
         unsafe {
             TerminateJobObject(self.job.0, 1);
             TerminateProcess(self.process.0, 1);
-            if WaitForSingleObject(self.process.0, 5000) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(
+                self.process.0,
+                wait_ms(bounded_deadline(self.hard_deadline, 5)),
+            ) != WAIT_OBJECT_0
+            {
                 return false;
             }
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = bounded_deadline(self.hard_deadline, 5);
             loop {
                 match self.empty() {
                     Ok(true) => {
@@ -603,7 +685,10 @@ impl Drop for Worker {
             unsafe {
                 TerminateJobObject(self.job.0, 1);
                 TerminateProcess(self.process.0, 1);
-                WaitForSingleObject(self.process.0, 5000);
+                WaitForSingleObject(
+                    self.process.0,
+                    wait_ms(bounded_deadline(self.hard_deadline, 5)),
+                );
             }
         }
     }
@@ -615,6 +700,8 @@ fn spawn(
     context: &[u8],
     files: &[(Artifact, File)],
     memory: u64,
+    hard_deadline: Option<Instant>,
+    foundry: Option<&FoundryScope>,
     parent: HANDLE,
     outer: HANDLE,
     lifetime: HANDLE,
@@ -692,7 +779,7 @@ fn spawn(
         )));
         let directory = wide(image.parent().ok_or("launch_failure")?.as_os_str());
         let root = std::env::var_os("SystemRoot").ok_or("launch_failure")?;
-        let values = [
+        let mut values = vec![
             (
                 "PATH",
                 std::ffi::OsString::from(format!(
@@ -702,8 +789,13 @@ fn spawn(
                 )),
             ),
             ("SystemRoot", root.clone()),
-            ("WINDIR", root),
         ];
+        if let Some(scope) = foundry {
+            let state = std::ffi::OsString::from(scope.state_dir.as_str());
+            values.push(("TEMP", state.clone()));
+            values.push(("TMP", state));
+        }
+        values.push(("WINDIR", root));
         use std::os::windows::ffi::OsStrExt;
         let mut env = Vec::new();
         for (k, v) in values {
@@ -739,6 +831,7 @@ fn spawn(
             job,
             pid: pi.dwProcessId,
             joined: false,
+            hard_deadline,
         };
         *tree_drained = false;
         let result = (|| -> Result<()> {
@@ -770,6 +863,9 @@ fn spawn(
                 return Err("identity_mismatch");
             }
             alive(parent, lifetime)?;
+            if hard_deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err("timeout");
+            }
             if ResumeThread(thread.0) == u32::MAX {
                 return Err("launch_failure");
             }
@@ -780,11 +876,14 @@ fn spawn(
             let mut writer = File::from_raw_handle(write.0);
             std::mem::forget(write);
             let task = std::thread::spawn(move || writer.write_all(&payload));
-            let end = Instant::now() + Duration::from_secs(20);
+            let end = bounded_deadline(hard_deadline, 20);
             while !task.is_finished() {
                 if Instant::now() >= end || alive(parent, lifetime).is_err() {
                     TerminateJobObject(worker.job.0, 1);
-                    WaitForSingleObject(worker.process.0, 5000);
+                    WaitForSingleObject(
+                        worker.process.0,
+                        wait_ms(bounded_deadline(hard_deadline, 5)),
+                    );
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -794,7 +893,7 @@ fn spawn(
                 use std::os::windows::io::AsRawHandle;
                 windows_sys::Win32::System::IO::CancelSynchronousIo(task.as_raw_handle());
             }
-            let cancel_end = Instant::now() + Duration::from_secs(5);
+            let cancel_end = bounded_deadline(hard_deadline, 5);
             while !task.is_finished() && Instant::now() < cancel_end {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -850,6 +949,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut tree_drained = true;
     let mut held_packages: Option<crate::servicing::WorkerPackages> = None;
     let mut held_files = Vec::new();
+    let mut _held_state = Vec::new();
     let mut stage = FailureStage::ParentAccess;
     let result = (|| {
         // Authenticate the direct parent before optional-package enumeration.
@@ -983,8 +1083,29 @@ pub fn run(args: &[String]) -> Result<()> {
         stage = FailureStage::MetadataBinding;
         validate_metadata(&meta, &profile)?;
         stage = FailureStage::ArtifactBindings;
+        let hard_deadline = if let Some(scope) = &launch.foundry {
+            let remaining = scope
+                .deadline_tick_ms
+                .saturating_sub(unsafe { GetTickCount64() });
+            if !(1..=FOUNDRY_DURATION_MS).contains(&remaining) {
+                return Err("resource_limit");
+            }
+            _held_state = pin_foundry_state(scope)?;
+            Some(Instant::now() + Duration::from_millis(remaining))
+        } else {
+            None
+        };
+        let work_deadline = hard_deadline.map_or(deadline, |hard| {
+            hard.checked_sub(Duration::from_secs(5)).unwrap_or(hard)
+        });
+        let admitted = || {
+            if Instant::now() >= work_deadline {
+                return Err("timeout");
+            }
+            alive(parent.0, lifetime.0)
+        };
         for binding in &launch.artifacts {
-            retained.push((binding.artifact.clone(), data_handle(binding)?));
+            retained.push((binding.artifact.clone(), data_handle(binding, &admitted)?));
         }
         let mut bindings = Vec::new();
         for item in profile["artifacts"].as_array().ok_or("invalid_bootstrap")? {
@@ -998,20 +1119,24 @@ pub fn run(args: &[String]) -> Result<()> {
                 serde_json::json!({"artifact":a,"handle":f.1.as_raw_handle()as usize as u64}),
             );
         }
-        let context=serde_json::to_vec(&serde_json::json!({"schema":"nlp-owner-context.v1","channel_nonce":nonce,"profile_json":launch.profile_json,"engine":meta.engine,"adapters":meta.adapters,"artifacts":bindings})).map_err(|_|"invalid_bootstrap")?;
+        let mut context = serde_json::json!({
+            "schema": "nlp-owner-context.v1", "channel_nonce": nonce, "profile_json": launch.profile_json,
+            "engine": meta.engine, "adapters": meta.adapters, "artifacts": bindings,
+        });
+        if let Some(scope) = &launch.foundry {
+            context["foundry"] = serde_json::to_value(scope).map_err(|_| "invalid_bootstrap")?;
+        }
+        let context = serde_json::to_vec(&context).map_err(|_| "invalid_bootstrap")?;
         if context.len() > FRAME_LIMIT {
             return Err("resource_limit");
         }
         let memory = profile["resources"]["transition_peak_memory_bytes"]
             .as_u64()
-            .filter(|v| *v > 0)
+            .filter(|v| *v > 0 && (hard_deadline.is_some() || *v < FOUNDRY_MEMORY))
             .ok_or("resource_limit")?;
         held_packages = Some(packages);
         held_files = retained;
-        if Instant::now() >= deadline {
-            return Err("timeout");
-        }
-        alive(parent.0, lifetime.0)?;
+        admitted()?;
         status(status_pipe.0, &nonce, "ready", "none", None, true)?;
         stage = FailureStage::WorkerControl;
         control(
@@ -1019,7 +1144,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 command.0,
                 parent.0,
                 lifetime.0,
-                deadline.min(Instant::now() + Duration::from_secs(20)),
+                work_deadline.min(Instant::now() + Duration::from_secs(20)),
             )?,
             &nonce,
             "commit",
@@ -1032,6 +1157,8 @@ pub fn run(args: &[String]) -> Result<()> {
             &context,
             &held_files,
             memory,
+            hard_deadline,
+            launch.foundry.as_ref(),
             parent.0,
             outer.0,
             lifetime.0,
@@ -1042,7 +1169,7 @@ pub fn run(args: &[String]) -> Result<()> {
         status(status_pipe.0, &nonce, "running", "none", worker_pid, false)?;
         stage = FailureStage::WorkerControl;
         control(
-            &frame(command.0, parent.0, lifetime.0, deadline)?,
+            &frame(command.0, parent.0, lifetime.0, work_deadline)?,
             &nonce,
             "close",
         )?;
