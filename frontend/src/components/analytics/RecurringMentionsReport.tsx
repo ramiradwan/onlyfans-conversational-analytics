@@ -3,9 +3,8 @@ import { useEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import type { FindingsBaseline } from '../../analytics/analyticsReadModel';
-import { literalKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type QuestionEvidence, type SourceEvidence } from '../../analytics/questionContract';
-import { exportRecurringReport, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
+import { exportRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { Panel, SectionHeader } from '../ui';
 
@@ -17,7 +16,7 @@ type Page = typeof firstPage;
 type SourceState = { reference: QuestionEvidence; source: SourceEvidence | null; error: boolean };
 type Props = {
   account: string; baseline: FindingsBaseline | null; client: RecurringMentionsClient;
-  onRefreshBaseline: () => void; selection?: { current: string | null };
+  onRefreshBaseline: () => void; selection?: { current: string | null }; initialPage?: RecurringReport | null;
 };
 
 function Coverage({ report }: { report: RecurringReport }) {
@@ -41,8 +40,8 @@ function Coverage({ report }: { report: RecurringReport }) {
 }
 
 /** Entry is keyed by the authenticated desktop session. The snapshot key also excludes stale report or source reads. */
-export function RecurringMentionsReport({ account, baseline, client, onRefreshBaseline, selection }: Props) {
-  const [requested, setRequested] = useState(false);
+export function RecurringMentionsReport({ account, baseline, client, onRefreshBaseline, selection, initialPage }: Props) {
+  const [requested, setRequested] = useState(Boolean(initialPage));
   const [page, setPage] = useState<Page>(firstPage);
   const [revision, setRevision] = useState(0);
   const [read, setRead] = useState<{ key: string; report: RecurringReport | null; error?: string } | null>(null);
@@ -76,7 +75,10 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     void (async () => {
       if (await expectedAccountRef(account) !== baseline.account_ref) throw new Error('The account changed.');
       if (controller.signal.aborted) return;
-      const result = await client.report(request, controller.signal);
+      const reuseFirst = revision === 0 && page === firstPage && initialPage && initialPage.account_ref === baseline.account_ref
+        && initialPage.source_revision === baseline.source_revision && initialPage.projection_generation === baseline.projection_generation
+        && initialPage.projection_digest === baseline.projection_digest;
+      const result = reuseFirst ? initialPage : await client.report(request, controller.signal);
       if (controller.signal.aborted) return;
       const priorId = remembered.current;
       if (page.normalization === null && priorId !== null && result.normalization_sha256 !== null) {
@@ -104,7 +106,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
       if (!controller.signal.aborted) setRead({ key, report: null, error: 'The saved report could not be verified. Check for updates to try again.' });
     });
     return () => controller.abort();
-  }, [account, baseline, client, key, page, remembered, requested, snapshotKey]);
+  }, [account, baseline, client, initialPage, key, page, remembered, requested, revision, snapshotKey]);
   useEffect(() => () => { sourceController.current?.abort(); exportController.current?.abort(); }, []);
 
   function refresh() {
@@ -126,10 +128,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     sourceController.current = controller;
     setSource({ reference, source: null, error: false });
     try {
-      const resolved = await client.evidence(reference, controller.signal), span = resolved.browser_span;
-      if (!span || resolved.direction !== 'inbound' || literalKey(resolved.text.slice(span.start, span.end)) !== row.literal_key) {
-        throw new Error('The saved quote changed.');
-      }
+      const resolved = await resolveRecurringQuote(client, report, row, reference, controller.signal);
       if (!controller.signal.aborted) setSource({ reference, source: resolved, error: false });
     } catch {
       if (!controller.signal.aborted) setSource({ reference, source: null, error: true });

@@ -54,11 +54,56 @@ class TextAnalysisIdentityOwner:
             raise RuntimeAuthorizationDenied('text_analysis_delivery_unavailable')
 
     def _not_revoked(self, identity: EnrollmentIdentity) -> None:
+        with self.authentication.database.read() as db:
+            self._not_revoked_in(db, identity)
+
+    def _not_revoked_in(self, db, identity: EnrollmentIdentity) -> None:
         scopes = ((RevocationScopeType.PRINCIPAL, identity.principal_id),
                   (RevocationScopeType.CREATOR_ACCOUNT, identity.creator_account_id),
                   (RevocationScopeType.INSTALLATION, identity.installation_id))
-        if any(self.authentication.scope_is_revoked(RevocationKey(kind, value)) for kind, value in scopes):
+        if any(self.authentication._scope_is_revoked(db, RevocationKey(kind, value)) for kind, value in scopes):
             _deny()
+
+    def capture_read_in(self, db, policy: RuntimePolicy, *, require_installed_key: bool) -> EnrollmentIdentity:
+        """Check the unlocked durable session on an owned read snapshot."""
+        auth = self.authentication
+        if (type(policy) is not RuntimePolicy or type(policy.identity) is not AuthContext
+                or not policy.identity.session_id or not auth.database.owns_connection(db) or not db.in_transaction):
+            _deny()
+        try:
+            references = policy.signed_object_reference_ids
+            if auth.desktop_lock_state(db)[1] or len(references) != len(set(references)):
+                _deny()
+            rebuilt = auth.build_runtime_policy_from_grants(policy.identity, references, connection=db)
+            identity = _scope(rebuilt)
+            if policy.identity_authority is not None and _scope(policy) != identity:
+                _deny()
+            if require_installed_key:
+                self.require_current_session_in(db, policy, identity)
+            else:
+                row = auth._require_session_current(db, policy.identity.session_id, auth._clock())
+                if ((row['principal_id'], row['creator_account_id'], row['role']) !=
+                        (identity.principal_id, identity.creator_account_id, identity.role)
+                        or set(auth._session_grants(db, policy.identity.session_id)) != set(references)):
+                    _deny()
+            if not auth.runtime_policy_is_current_in(db, policy, now=auth._clock()):
+                _deny()
+            self._not_revoked_in(db, identity)
+        except (AuthenticationStateError, ValueError):
+            _deny()
+        return identity
+
+    def rebuild_read_in(self, db, original: EnrollmentIdentity) -> RuntimePolicy:
+        auth = self.authentication
+        try:
+            identity = AuthContext(original.principal_id, original.creator_account_id, original.role)
+            policy = auth.build_runtime_policy_from_grants(identity, original.grant_reference_ids, connection=db)
+            if _scope(policy) != original or not auth.runtime_policy_is_current_in(db, policy, now=auth._clock()):
+                _deny()
+            self._not_revoked_in(db, original)
+        except (AuthenticationStateError, ValueError):
+            _deny()
+        return policy
 
     def capture(self, policy: RuntimePolicy) -> EnrollmentIdentity:
         """Capture one actual current durable Bridge session's identity subset."""

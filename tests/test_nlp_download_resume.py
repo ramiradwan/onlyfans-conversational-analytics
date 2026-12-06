@@ -2,12 +2,15 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
+import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from app.services.nlp_distribution import BLOCK_BYTES, ProfileDistribution
+from app.services import nlp_dependencies
 from app.nlp.release_catalog import DependencyRejected
 from tests.continuous_analytics_fixture import cleanup
 from tests.test_nlp_artifact_store import example, profile_from
@@ -16,8 +19,7 @@ from tests.test_nlp_dependencies import Environment
 pytestmark = pytest.mark.ci_tier('integration')
 
 
-@pytest.fixture
-def interrupted(tmp_path):
+def arrange_interruption(tmp_path):
     def profile(kind):
         original, payloads = example(kind)
         document = original.model_dump(mode='json')
@@ -47,6 +49,8 @@ def interrupted(tmp_path):
         if state.first:
             state.first = False
             return httpx.Response(200, stream=Interrupted())
+        if state.mode == 'always':
+            raise httpx.ReadError('still interrupted')
         if state.mode == 'ignore':
             return httpx.Response(200, stream=httpx.ByteStream(raw))
         assert request.headers['range'] == f'bytes={BLOCK_BYTES}-'
@@ -59,10 +63,20 @@ def interrupted(tmp_path):
 
     env.distribution = ProfileDistribution('https://example.invalid/nlp/', transport=httpx.MockTransport(respond))
     env.service.distribution = env.distribution
+    return env, state, asset, raw
+
+
+@pytest.fixture
+def interrupted(tmp_path, monkeypatch):
+    monkeypatch.setattr(nlp_dependencies, 'TRANSFER_RETRY_DELAYS', ())
+    env, state, asset, raw = arrange_interruption(tmp_path)
     try:
         operation_id = env.acquire()
         op = env.service._operation(operation_id)
         assert op['state'] == 'interrupted' and not env.service.ready(env.profile)
+        observation = env.service.observation(operation_id)
+        assert observation['transfer_issue'] == 'connection'
+        assert BLOCK_BYTES <= observation['saved_bytes'] < observation['total_bytes']
         partial = op['partials'][asset.artifact_id]
         assert partial['bytes'] == BLOCK_BYTES
         assert partial['sha256'] == hashlib.sha256(raw[:BLOCK_BYTES]).hexdigest()
@@ -70,6 +84,53 @@ def interrupted(tmp_path):
         path = env.service.spool / operation_id / name
         assert path.read_bytes() == raw[:BLOCK_BYTES]
         yield env, state, operation_id, path, raw
+    finally:
+        assert env.service.close()
+        cleanup(env.fixture)
+
+
+@pytest.mark.parametrize('action', ['complete', 'cancel', 'pause', 'exhaust', 'hash'])
+def test_approved_transfer_retries_only_the_same_connection_failure(tmp_path, monkeypatch, action):
+    env, state, _, _ = arrange_interruption(tmp_path)
+    if action == 'exhaust':
+        state.mode = 'always'
+    if action == 'hash':
+        state.mode = 'bad_hash'
+    assert nlp_dependencies.TRANSFER_RETRY_DELAYS == (2, 8, 30)
+    delays = (.05, .08, .1) if action == 'exhaust' else (.7, 1, 2)
+    monkeypatch.setattr(nlp_dependencies, 'TRANSFER_RETRY_DELAYS', delays)
+    try:
+        plan = env.service.plan(env.profile.profile_id, env.profile.revision)
+        operation = env.service.acquire(env.profile.profile_id, env.profile.revision, plan_id=plan['operation_id'])
+        if action in ('complete', 'cancel', 'pause'):
+            deadline = time.monotonic() + 8
+            while not (observation := env.service.observation(operation))['retry_scheduled']:
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            assert observation['state'] == 'interrupted' and observation['in_flight']
+            assert observation['transfer_issue'] == 'connection'
+            with pytest.raises(DependencyRejected, match='nlp_acquisition_busy'):
+                env.service.resume(operation)
+            if action == 'complete':
+                previous = dict(env.service._operation(operation), id=uuid4().hex,
+                                state='interrupted', in_flight=False)
+                env.persistence.operation(previous)
+                env.service.pause(previous['id'])
+            if action != 'complete':
+                env.service.pause(operation, cancel=action == 'cancel')
+                env.service.pause(operation, cancel=action == 'cancel')
+        env.service.thread.join(10)
+        assert not env.service.thread.is_alive()
+        result = env.service.observation(operation)
+        assert result['id'] == operation and not result['retry_scheduled'] and not result['in_flight']
+        expected = {'complete': ('complete', 2), 'cancel': ('cancelled', 1), 'pause': ('paused', 1),
+                    'exhaust': ('interrupted', 4), 'hash': ('interrupted', 2)}
+        assert (result['state'], len(state.requests)) == expected[action]
+        assert state.requests[1:] == [f'bytes={BLOCK_BYTES}-'] * (len(state.requests) - 1)
+        if action == 'cancel':
+            assert not (env.service.spool / operation).exists()
+        if action == 'hash':
+            assert result['transfer_issue'] is None
     finally:
         assert env.service.close()
         cleanup(env.fixture)
@@ -95,6 +156,9 @@ def test_reopen_rehashes_prefix_and_handles_range_or_full_restart(interrupted, m
     with path.open('ab') as stream:
         stream.write(b'uncommitted')
     assert resume(env, operation_id)['state'] == 'complete'
+    finished = env.service.observation(operation_id)
+    assert finished['saved_bytes'] == finished['total_bytes']
+    assert finished['transfer_issue'] is None
     assert state.requests == [None, f'bytes={BLOCK_BYTES}-']
     available = env.artifacts.reopen(env.profile)
     assert any(a.path.read_bytes() == raw for a in available.artifacts)
@@ -119,6 +183,7 @@ def test_resume_uses_remaining_space_in_reviewed_download(interrupted, monkeypat
     operation = resume(env, operation_id)
     if short_by:
         assert operation["state"] == "interrupted"
+        assert env.service.observation(operation_id)['transfer_issue'] == 'disk_space'
         assert state.requests == [None]
         assert not env.service.ready(env.profile)
     else:

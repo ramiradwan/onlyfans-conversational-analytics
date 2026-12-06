@@ -1,0 +1,400 @@
+.recurring-progress {
+  --rp-paper: white;
+  --rp-subtle: oklch(96.1577% 0.00574 84.57);
+  --rp-ink: oklch(21.9569% 0.00360 164.71);
+  --rp-muted: oklch(49.1619% 0.00685 153.64);
+  --rp-next: oklch(52.9987% 0.00786 145.46);
+  --rp-line: oklch(91.4244% 0.00918 78.28);
+  --rp-edge: oklch(86.8321% 0.01343 82.40);
+  --rp-jade: oklch(52.3257% 0.08827 186.65);
+  --rp-tint: oklch(95.0072% 0.01094 182.87);
+  --rp-shadow: 0 1px 2px rgb(22 27 25 / 4%), 0 12px 32px -16px rgb(22 27 25 / 20%);
+  box-sizing: border-box;
+  container-type: inline-size;
+  width: 100%;
+  max-width: 840px;
+  min-width: 0;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 28px;
+  color: var(--rp-ink);
+  background: var(--rp-paper);
+  border: 1px solid var(--rp-edge);
+  border-radius: 20px;
+  box-shadow: var(--rp-shadow);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+[data-mui-color-scheme="dark"] .recurring-progress {
+  --rp-paper: oklch(24.1875% 0.00825 169.61);
+  --rp-subtle: oklch(28.2061% 0.01007 164.17);
+  --rp-ink: oklch(96.7794% 0.00449 134.85);
+  --rp-muted: oklch(81.7817% 0.01289 156.94);
+  --rp-next: oklch(71.2460% 0.01862 158.93);
+  --rp-line: oklch(34.9609% 0.01582 156.31);
+  --rp-edge: oklch(47.9449% 0.02524 157.88);
+  --rp-jade: oklch(75.5245% 0.06228 181.42);
+  --rp-tint: oklch(75.5245% 0.06228 181.42 / 14%);
+  --rp-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 16px 40px -20px rgb(0 0 0 / 60%);
+}
+
+.recurring-progress :is(h2, h3, p, ol) {
+  margin: 0;
+  padding: 0;
+}
+
+.recurring-progress__header {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+}
+
+.recurring-progress__header > div:last-child { min-width: 0; }
+.recurring-progress__header h2 {
+  margin-bottom: 6px;
+  font-size: 22px;
+  line-height: 1.28;
+  font-weight: 650;
+  letter-spacing: -.015em;
+}
+
+.recurring-progress__header p {
+  min-height: 3em;
+  max-width: 60ch;
+  color: var(--rp-muted);
+}
+
+.recurring-progress__mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  background: var(--rp-tint);
+  fill: var(--rp-jade);
+}
+
+.recurring-progress__sheet {
+  fill: var(--rp-paper);
+  stroke: var(--rp-edge);
+  stroke-width: 1.2;
+}
+
+.recurring-progress__mark-lines { transform-box: fill-box; transform-origin: left center; }
+.recurring-progress__mark[data-complete="false"] .recurring-progress__mark-lines { transform: scaleX(.75); }
+.recurring-progress__mark[data-complete="false"] .recurring-progress__spark { opacity: 0; }
+
+.recurring-progress__meter {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-height: 60px;
+  font-variant-numeric: tabular-nums;
+}
+
+.recurring-progress__meter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+  row-gap: 2px;
+  min-height: 32px;
+  color: var(--rp-muted);
+}
+
+.recurring-progress__meter-summary strong {
+  color: var(--rp-ink);
+  font-size: 28px;
+  font-weight: 650;
+  line-height: 32px;
+  letter-spacing: -.02em;
+}
+
+.recurring-progress__meter-summary[data-has-value="false"] {
+  align-items: center;
+  color: var(--rp-ink);
+  font-weight: 500;
+}
+
+.recurring-progress__meter-track-slot,
+.recurring-progress__meter-track {
+  height: 8px;
+}
+
+.recurring-progress__meter-track {
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--rp-subtle);
+}
+
+.recurring-progress__meter-track span,
+.recurring-progress__finding-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--rp-jade);
+}
+
+.recurring-progress__meter-track span { transition: width 400ms cubic-bezier(.2, 0, 0, 1); }
+.recurring-progress__meter-hint {
+  color: var(--rp-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.recurring-progress__body {
+  display: grid;
+  grid-template-columns: 296px minmax(0, 1fr);
+  align-items: start;
+  gap: 28px;
+}
+
+.recurring-progress :is(.recurring-progress__steps, .recurring-progress__findings) { list-style: none; }
+.recurring-progress__steps li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: start;
+  column-gap: 12px;
+  min-height: 56px;
+}
+
+.recurring-progress__steps li:not(:last-child)::after {
+  position: absolute;
+  left: 11px;
+  top: 30px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--rp-line);
+  content: "";
+}
+
+.recurring-progress__steps li[data-state="done"]:not(:last-child)::after {
+  background: var(--rp-jade);
+  opacity: .4;
+}
+
+.recurring-progress__step-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--rp-muted);
+}
+
+.recurring-progress__steps [data-state="done"] .recurring-progress__step-icon,
+.recurring-progress__steps [data-state="current"] .recurring-progress__step-icon { color: var(--rp-jade); }
+.recurring-progress__steps [data-state="current"] .recurring-progress__step-icon svg { animation: recurring-progress-spin 1s linear infinite; }
+.recurring-progress__steps [data-state="next"] .recurring-progress__step-icon { color: var(--rp-next); }
+
+.recurring-progress__step-copy > span {
+  display: block;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.recurring-progress__steps [data-state="next"] .recurring-progress__step-copy > span {
+  color: var(--rp-next);
+  font-weight: 500;
+}
+
+.recurring-progress__step-copy p {
+  min-height: 20px;
+  color: var(--rp-muted);
+  font-size: 13px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.recurring-progress__early {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: var(--rp-subtle);
+}
+
+.recurring-progress__early-heading { min-height: 64px; }
+.recurring-progress__early-heading h3 {
+  margin-bottom: 2px;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 650;
+}
+
+.recurring-progress__early-heading p {
+  color: var(--rp-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.recurring-progress__findings {
+  position: relative;
+  min-width: 0;
+  height: 176px;
+}
+
+.recurring-progress__finding {
+  height: 44px;
+  border-top: 1px solid var(--rp-line);
+  animation: recurring-progress-fade-in 180ms ease-out both;
+}
+
+.recurring-progress__finding:first-child { border-top-color: transparent; }
+
+.recurring-progress__action,
+.recurring-progress__finding-link {
+  appearance: none;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.recurring-progress__finding-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(58px, 8vw, 112px) auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border-radius: 4px;
+  text-align: left;
+}
+
+.recurring-progress__phrase {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.recurring-progress__finding-bar {
+  display: block;
+  min-width: 0;
+  height: 8px;
+}
+
+.recurring-progress__finding-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  color: var(--rp-muted);
+  white-space: nowrap;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.recurring-progress__finding-end svg { flex: none; color: var(--rp-jade); }
+.recurring-progress__finding-link:is(:hover, :focus-visible) .recurring-progress__phrase {
+  color: var(--rp-jade);
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+
+.recurring-progress__ghost > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 32%;
+  align-items: center;
+  gap: 14px;
+  height: 44px;
+}
+
+.recurring-progress__ghost span {
+  width: 74%;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--rp-line);
+}
+
+.recurring-progress__ghost > div:nth-child(2) span { width: 60%; }
+.recurring-progress__ghost > div:nth-child(3) span { width: 66%; }
+.recurring-progress__more { display: flex; align-items: center; min-height: 36px; }
+
+.recurring-progress__action {
+  min-height: 36px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--rp-jade);
+  text-align: start;
+  font-weight: 600;
+}
+
+.recurring-progress__action:hover { text-decoration: underline; text-underline-offset: .15em; }
+.recurring-progress :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--rp-jade);
+  outline-offset: 3px;
+}
+
+.recurring-progress__footer {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+  min-height: 66px;
+  padding-top: 18px;
+  border-top: 1px solid var(--rp-line);
+}
+
+.recurring-progress__footer strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.recurring-progress__footer strong svg { flex: none; color: var(--rp-jade); }
+.recurring-progress__footer p {
+  min-height: 20px;
+  color: var(--rp-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+@media (max-width: 911px) {
+  .recurring-progress { padding: 20px; gap: 18px; }
+  .recurring-progress__header { flex-direction: column; align-items: flex-start; gap: 14px; }
+  .recurring-progress__header h2 { font-size: 20px; }
+  .recurring-progress__body { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .recurring-progress__findings { height: 180px; }
+  .recurring-progress__finding, .recurring-progress__ghost > div { height: 60px; }
+  .recurring-progress__finding:nth-child(n + 4) { display: none; }
+  .recurring-progress__finding-link {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "phrase count" "bar bar";
+    align-content: center;
+    gap: 6px 12px;
+  }
+  .recurring-progress__phrase { grid-area: phrase; }
+  .recurring-progress__finding-bar { grid-area: bar; }
+  .recurring-progress__finding-end { grid-area: count; }
+  .recurring-progress__footer { flex-direction: column; align-items: flex-start; gap: 10px; }
+}
+
+@container (max-width: 650px) {
+  .recurring-progress__body { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+}
+
+@keyframes recurring-progress-spin { to { transform: rotate(360deg); } }
+@keyframes recurring-progress-fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .recurring-progress__steps [data-state="current"] .recurring-progress__step-icon svg,
+  .recurring-progress__finding { animation: none; }
+  .recurring-progress__meter-track span { transition: none; }
+}

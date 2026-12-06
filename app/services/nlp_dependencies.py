@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+import errno
 import hashlib
 import copy
 import json
@@ -12,6 +13,8 @@ import re
 import threading
 import time
 from uuid import uuid4
+
+import httpx
 
 from app.analytics.nlp_execution import require_findings_execution
 from app.nlp import adapter
@@ -25,6 +28,7 @@ from app.persistence.private_files import (reject_path_aliases, apply_private_di
 from app.services.nlp_distribution import ACQUISITION_SECONDS, BLOCK_BYTES
 
 PARTIAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
+TRANSFER_RETRY_DELAYS = (2, 8, 30)
 
 
 class ProcessOwners:
@@ -97,6 +101,8 @@ class DependencyService:
         self.gate = persistence.gate
         self.thread = None
         self.stopping = threading.Event()
+        self._retry_wakeup = threading.Event()
+        self._scheduled_retry = None
         self.available = {}
         self.catalog = None
         self.failure = None
@@ -466,11 +472,25 @@ class DependencyService:
             return self._observation(self._operation(operation_id))
 
     def _observation(self, op):
+        sizes = op.get('data_member_sizes')
+        total = op.get('plan_costs', {}).get('incremental_data_download_bytes')
+        saved = None
+        if total == 0:
+            saved = 0
+        elif sizes is not None and sum(sizes.values()) == total:
+            # Prefixes count only up to the durable checkpoint. Verified files
+            # have already discarded their prefix and count once at signed size.
+            saved = sum(sizes[key] for key in op.get('verified', {}) if key in sizes)
+            saved += sum(part['bytes'] for key, part in op.get('partials', {}).items()
+                         if key in sizes and key not in op.get('verified', {}))
         return {'id': op['id'], 'kind': op['kind'], 'state': op['state'],
                 'profile_sha256': op.get('profile'),
                 'profile_id': op.get('entry', {}).get('profile_id'),
                 'revision': op.get('entry', {}).get('revision'),
                 'verified_files': len(op.get('verified', {})),
+                'saved_bytes': saved, 'total_bytes': total,
+                'transfer_issue': op.get('transfer_issue') if op['state'] == 'interrupted' else None,
+                'retry_scheduled': op['id'] == self._scheduled_retry and op['state'] == 'interrupted',
                 'in_flight': op.get('in_flight', False),
                 'resume_granularity': self.resume_granularity}
 
@@ -547,6 +567,8 @@ class DependencyService:
             if op['state'] in ('running', 'paused', 'interrupted'):
                 op['state'] = 'cancelled' if cancel else 'paused'
                 self.persistence.operation(op)
+                if self._scheduled_retry == operation_id:
+                    self._retry_wakeup.set()
                 if cancel and not op.get('in_flight'):
                     directory = self.spool / op['id']
                     if directory.exists():
@@ -575,11 +597,49 @@ class DependencyService:
             self._launch(op)
 
     def _launch(self, operation):
+        self._retry_wakeup.clear()
         self.thread = threading.Thread(target=self._download, args=(operation,), name='nlp-acquisition', daemon=False)
         self.thread.start()
 
     def _download(self, op):
         deadline = self.monotonic() + ACQUISITION_SECONDS
+        operation_id = op['id']
+        try:
+            for delay in (*TRANSFER_RETRY_DELAYS, None):
+                self._download_attempt(op, deadline)
+                with self.gate:
+                    op = self._operation(operation_id)
+                    if (delay is None or self.stopping.is_set() or self.monotonic() + delay >= deadline
+                            or op['state'] != 'interrupted' or op.get('transfer_issue') != 'connection'
+                            or op.get('storage')):
+                        return
+                    self._scheduled_retry = operation_id
+                self._retry_wakeup.wait(delay)
+                with self.gate:
+                    self._scheduled_retry = None
+                    op = self._operation(operation_id)
+                    if self.stopping.is_set() or self._retry_wakeup.is_set() or op['state'] != 'interrupted':
+                        return
+                    op['state'] = 'running'
+                    self.persistence.operation(op)
+                    if self.failure == 'nlp_acquisition_interrupted':
+                        self.failure = None
+        finally:
+            with self.gate:
+                self._scheduled_retry = None
+                current = self._operation(operation_id)
+                if current['state'] == 'cancelled':
+                    directory = self.spool / operation_id
+                    try:
+                        if directory.exists():
+                            self._clean_spool(directory, current)
+                        current.update(files={}, verified={}, partials={})
+                    except (ValueError, OSError):
+                        current['state'] = 'cleanup_required'
+                current['in_flight'] = False
+                self.persistence.operation(current)
+
+    def _download_attempt(self, op, deadline):
         digest = op['entry']['profile_sha256']
         directory = self.spool / op['id']
 
@@ -632,6 +692,7 @@ class DependencyService:
             from app.nlp.profiles import artifact_closure_digest
             with self.gate:
                 op['closure'] = artifact_closure_digest(tuple(members))
+                op['data_member_sizes'] = {a.artifact_id: a.size_bytes for a in members}
                 self._not_removing(op['closure'])
                 save()
             spool_bytes = sum(a.size_bytes for a in members)
@@ -687,23 +748,19 @@ class DependencyService:
                 op['state'], op['storage'] = 'complete', None
                 self.persistence.operation(op)
             self._clean_spool(directory, op)
-        except Exception:
+        except Exception as error:
             with self.gate:
                 current = self._operation(op['id'])
                 op['state'] = current['state'] if current['state'] in ('paused', 'cancelled') else 'interrupted'
-                if op['state'] == 'cancelled' and directory.exists():
-                    try:
-                        self._clean_spool(directory, op)
-                        op.update(files={}, verified={}, partials={})
-                    except (ValueError, OSError):
-                        op['state'] = 'cleanup_required'
+                op['transfer_issue'] = None
+                if isinstance(error, (httpx.NetworkError, httpx.TimeoutException)):
+                    op['transfer_issue'] = 'connection'
+                elif (isinstance(error, DependencyRejected) and error.args == ('nlp_disk_reserve',)
+                      or isinstance(error, ArtifactStoreError) and error.args == ('artifact_store_disk_reserve',)
+                      or isinstance(error, OSError) and (error.errno == errno.ENOSPC or getattr(error, 'winerror', None) == 112)):
+                    op['transfer_issue'] = 'disk_space'
                 self.persistence.operation(op)
                 self.failure = 'nlp_acquisition_interrupted'
-        finally:
-            with self.gate:
-                current = self._operation(op['id'])
-                current['in_flight'] = False
-                self.persistence.operation(current)
 
     @contextmanager
     def _artifact_stream(self, asset, offset, check, deadline):
@@ -1110,6 +1167,7 @@ class DependencyService:
     def close(self, timeout=5):
         deadline = self.monotonic() + max(0, timeout)
         self.stopping.set()
+        self._retry_wakeup.set()
         engine_drained = self.engine is None or self.engine.close(max(0, deadline - self.monotonic()))
         if self.thread is not None:
             self.thread.join(timeout=max(0, deadline - self.monotonic()))

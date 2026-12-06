@@ -138,6 +138,13 @@ class HistoryAnalyticsSource:
         if self.connection is None:
             self.read_identity(account_id)
 
+    def observed_scan_in(self, db, account_id):
+        """Use a current verified source identity without initiating a scan."""
+        if not self.history.database.owns_connection(db) or not db.in_transaction:
+            raise ValueError("canonical_snapshot_required")
+        token = self._identity_cache.token(db, account_id)
+        return token, self._identity_cache.get(account_id, token)
+
     def prepare_question_identity(self, account_id: str, *, cancellation_check=None,
                                   budget=None, return_proof=False):
         """Independently prepare expiring identities on the runtime's owned worker."""
@@ -649,14 +656,23 @@ def read_incoming_participant_evidence(connection, account_id, locations, budget
     return result
 
 
-def _incoming_participant_rows(connection, account_id, requested):
+def incoming_participant_times(connection, account_id, locations):
+    """Read the report eligibility and time without returning any message text."""
+    if not locations or len(locations) > 64:
+        raise ValueError("incoming_evidence_page_limit")
+    return {(row["chat_id"], row["message_id"]): datetime.fromisoformat(row["sent_at"])
+            for row in _incoming_participant_rows(connection, account_id, locations, times_only=True)}
+
+
+def _incoming_participant_rows(connection, account_id, requested, *, times_only=False):
     from app.analytics.query_facts import imported_history_kind
 
     placeholders = ",".join("(?,?)" for _ in requested)
     params = [part for key in requested for part in key]
+    columns = "m.sent_at,m.sender_platform_user_id" if times_only else _EVIDENCE_COLUMNS
     rows = connection.execute(
         f"""WITH requested(chat,message) AS (VALUES {placeholders})
-            SELECT {_EVIDENCE_COLUMNS},m.event_kind_json,m.chat_id,m.message_id
+            SELECT {columns},m.event_kind_json,m.chat_id,m.message_id
               FROM {_EVIDENCE_TABLES}
               JOIN requested ON requested.chat=m.chat_id AND requested.message=m.message_id
              WHERE m.creator_account_id=? AND m.direction='inbound'

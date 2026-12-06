@@ -12,9 +12,14 @@ const profile = z.object({
 });
 const observation = z.object({
   id: operationId, kind: z.string(), state: z.string(), verified_files: bytes,
+  saved_bytes: bytes.nullable().optional(), total_bytes: bytes.nullable().optional(),
+  transfer_issue: z.enum(['connection', 'disk_space']).nullable().optional(),
+  retry_scheduled: z.boolean().optional(),
   profile_sha256: digest.nullable(), profile_id: z.string().nullable(), revision: z.string().nullable(),
   in_flight: z.boolean(), resume_granularity: resume,
-});
+}).refine(value => (value.saved_bytes == null || value.total_bytes == null || value.saved_bytes <= value.total_bytes)
+  && (value.transfer_issue == null || value.state === 'interrupted')
+  && (!value.retry_scheduled || value.transfer_issue === 'connection'));
 const status = z.object({
   configured: z.boolean(), profiles: z.array(profile).max(64), available_profiles: z.array(digest),
   failure: z.string().nullable(), resume_granularity: resume,
@@ -35,6 +40,27 @@ const plan = z.object({
 export type NlpDependencyStatus = z.infer<typeof status>;
 export type NlpDependencyProfile = z.infer<typeof profile>;
 export type NlpDependencyObservation = z.infer<typeof observation>;
+export type ReportModelProgress = {
+  phase: 'checking' | 'unavailable' | 'missing' | 'acquiring' | 'interrupted' | 'paused' | 'installed' | 'ready';
+  operation: NlpDependencyObservation | null;
+};
+export function pendingAcquisition(status: NlpDependencyStatus, preferredProfile?: string) {
+  const acquisitions = status.acquisitions.filter(item => item.kind === 'acquire' && (!preferredProfile || item.profile_sha256 === preferredProfile));
+  return acquisitions.find(item => item.in_flight || item.state === 'running')
+    ?? acquisitions.find(item => ['paused', 'interrupted'].includes(item.state));
+}
+export function reportModelProgress(status: NlpDependencyStatus | null, profileId: string,
+  operation?: NlpDependencyObservation | null): ReportModelProgress {
+  if (!status) return { phase: 'checking', operation: null };
+  const profile = status.profiles.find(item => item.profile_sha256 === profileId && !item.withdrawn);
+  if (!status.configured || !profile) return { phase: 'unavailable', operation: null };
+  const observed = operation === undefined ? pendingAcquisition(status, profileId)
+    : operation?.profile_sha256 === profileId ? operation : null;
+  const phase = observed?.state === 'running' ? 'acquiring' : observed?.state === 'interrupted' ? 'interrupted'
+    : observed?.state === 'paused' ? 'paused' : profile.prepared && profile.installed ? 'ready'
+    : profile.installed ? 'installed' : profile.catalogued ? 'missing' : 'unavailable';
+  return { phase, operation: observed ?? null };
+}
 export type NlpDependencyPlan = z.infer<typeof plan>;
 export type NlpDependencyCommand =
   | { action: 'refresh' | 'rollback' | 'account_pause' | 'account_enable' }

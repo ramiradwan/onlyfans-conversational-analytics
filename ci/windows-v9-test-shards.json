@@ -468,6 +468,7 @@
     "tests/test_recovery_publication_boundaries.py": 8,
     "tests/test_recurring_mentions.py": 3,
     "tests/test_recurring_mentions_preview.py": 7,
+    "tests/test_recurring_mentions_progress.py": 7,
     "tests/test_redemption_journal_workspace.py": 3,
     "tests/test_reference_sql_component.py": 6,
     "tests/test_registered_continuation_context.py": 4,
@@ -642,6 +643,7 @@
     "tests/test_provisioning_binding_acquisition.py": 3,
     "tests/test_provisioning_claim_submission.py": 2,
     "tests/test_qualification_host_guard.py": 4,
+    "tests/test_recurring_mentions_progress.py": 5,
     "tests/test_redemption_journal_workspace.py": 5,
     "tests/test_release_signing.py": 3,
     "tests/test_resource_paths.py": 1,
@@ -711,64 +713,47 @@
     "tests/test_tied_insertion_scheduler.py": 1
   },
   "maintenance": {
-    "method": "four-worker serial-aware measured allocation",
-    "inventory_sha256": "499c3c6712ecdfac680e935072dc5c235c94e2da03bc48e2bb84ec87c2f48f01",
+    "method": "preserve existing owners; allocate new files by selected node count",
+    "inventory_sha256": "590747da66981b7dad85551df813c2ec4252e18662354906d07df74037589e9f",
     "changes": {
       "full": {
-        "added": [],
+        "added": [
+          "tests/test_recurring_mentions_progress.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 368.9524293499997,
-          "2": 368.95242557500046,
-          "3": 368.95236355,
-          "4": 368.95240817500115,
-          "5": 368.95270580000096,
-          "6": 368.9526388999994,
-          "7": 368.9524463750001,
-          "8": 368.95237690000033
+          "1": 2192,
+          "2": 1491,
+          "3": 1689,
+          "4": 4125,
+          "5": 2200,
+          "6": 2259,
+          "7": 998,
+          "8": 1243
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_recurring_mentions_progress.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 316.833831825001,
-          "2": 316.8659017999996,
-          "3": 316.83371049999977,
-          "4": 316.8369829250006,
-          "5": 316.8394547500004
+          "1": 384,
+          "2": 499,
+          "3": 477,
+          "4": 500,
+          "5": 374
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 136.96550619999977,
-          "2": 137.01010429999997
+          "1": 267,
+          "2": 392
         }
       }
     },
-    "timing_source": {
-      "source_commit": "a42c25837b7ed8b19775c624a58403c51a06a7bb",
-      "workflow_run_id": "47566913726",
-      "run_attempt": "1",
-      "report_sha256": {
-        "candidate-analytics-1": "43d30dcd3754da5a6545c36002a4952c257102de4c75e9979a53a6a2153b5d7c",
-        "candidate-analytics-2": "a2fc41041ae73e619b0964157fb241bc8b408e9753948432534b22a6ee1c6edb",
-        "candidate-full-1": "7356052a03153f83cd4918379b6c9fcfe270e4dff2a8cda85335ff172ae5897b",
-        "candidate-full-2": "7fc880ea012a03f92785a96db0ba191f32a09c915e33e4df89eca28d69c75364",
-        "candidate-full-3": "064fa6c238f0896ea6648f512ec0c8c7620fc43b8a8e411c6ffced537442c3ed",
-        "candidate-full-4": "69e7bb3315a745b006f423438d3af022797b33f5d7a5488dabd31b1c355c13a4",
-        "candidate-full-5": "7457e7ba86e0e0255c9fc203ad3eb7668d85589c0d6184a513515b2a0d1244e4",
-        "candidate-full-6": "ef7a8b6b9d6c52ef4d6ce96ac9317bbf3008c1cbc3dc0e17d8cead1c09c35034",
-        "candidate-full-7": "4793b6c0a89c2ed5c23d30aeb98d23540bd768e8a114a01d6d9e867bbd788992",
-        "candidate-full-8": "6d85f18fadcaf119b1f381b648d9ba2d926a377060f806e0e87cfd5dbed27286",
-        "candidate-platform-1": "be14c1a57b6cb95936f45c318152570a7d7b4d6a24003e3e9b78344153fc83f0",
-        "candidate-platform-2": "142506039ce60346795125ba1060720e11da6fd72b7a82e737e9642f707358ad",
-        "candidate-platform-3": "bcfda158abd4baa1f082403719814e3fe89c51fc62cc87c61220d8f2a572cefe",
-        "candidate-platform-4": "ed9c2cd99f4676ff00e9773d769b412fd9eaa95afd104b7cbf5174c063b5269e",
-        "candidate-platform-5": "bf2162add93ca5c57f16170e78e8ccce625b885d1adcc36fba6782564ec6074d"
-      }
-    }
+    "timing_source": null
   }
 }

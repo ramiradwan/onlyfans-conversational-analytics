@@ -29,6 +29,7 @@
         "frontend/src/components/EngineDependencyControls.tsx",
         "frontend/src/components/TextAnalysisExecutionControls.tsx",
         "frontend/src/components/analytics/TextAnalysisPreviews.tsx",
+        "frontend/src/components/analytics/RecurringReportProgress.tsx",
         "frontend/src/components/analytics/TaskFindings.tsx",
         "frontend/src/components/analytics/MentionEvidenceDialog.tsx",
         "frontend/src/components/analytics/ConversationQuestions.tsx",
@@ -262,6 +263,10 @@
         {
           "to": "textanalysis.processing_recovery",
           "by": "system"
+        },
+        {
+          "to": "textanalysis.report_progress",
+          "by": "system"
         }
       ],
       "evidence": [
@@ -274,6 +279,28 @@
           "kind": "browser",
           "file": "tools/e2e-capture/tests/text-analysis-processing.spec.mjs",
           "name": "processing commands preserve durable enrollment and canonical findings"
+        }
+      ]
+    },
+    {
+      "id": "textanalysis.report_progress",
+      "surface": "desktop.app",
+      "anchor": {
+        "file": "frontend/src/components/analytics/RecurringReportProgress.tsx",
+        "text": "data-journey-state=\"textanalysis.report_progress\""
+      },
+      "transitions": [
+        {
+          "to": "findings.source",
+          "by": "user",
+          "action": "Open a phrase in its saved source message"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "unit",
+          "file": "frontend/tests/recurringProgressIntegration.test.tsx",
+          "name": "opens a verified early quote and returns from the partial report"
         }
       ]
     },
@@ -694,6 +721,11 @@
           "to": "findings.results",
           "by": "user",
           "action": "Close the source message"
+        },
+        {
+          "to": "textanalysis.report_progress",
+          "by": "user",
+          "action": "Close the early phrase quote"
         },
         {
           "to": "textanalysis.preview_results",
