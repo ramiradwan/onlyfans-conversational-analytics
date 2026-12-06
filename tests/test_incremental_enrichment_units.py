@@ -1,9 +1,15 @@
 """Qualify immutable conversation enrichment units used by incremental projections."""
 
+from dataclasses import replace
+from datetime import timedelta
 import json
 
 import pytest
 
+from app.analytics.conversation_enrichment_units import ConversationEnrichmentReference
+from app.analytics.generation_reference import GenerationReference
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.analytics.sqlite_projection_store import ProjectionValidationError
 from app.persistence import sqlite_api as sqlite3
 from tests.continuous_analytics_fixture import (
     ACCOUNT, NOW, advance, cold_equal, insert_message, make_fixture, cleanup,
@@ -207,3 +213,59 @@ def test_explicit_artifact_read_materializes_complete_enrichments(fixture):
     artifact = fixture.stores.projections.read_generation_artifact(ACCOUNT, reference)
     assert artifact.projection.message_enrichments
     assert artifact.projection == candidate.artifact().projection
+
+
+@pytest.mark.parametrize("units", ["built", "referenced"])
+@pytest.mark.parametrize("shift", [1, -1], ids=["later", "earlier"])
+def test_stored_start_time_must_equal_the_earliest_unit_time(
+    fixture, monkeypatch, units, shift
+):
+    import app.analytics.pipeline as pipeline_module
+
+    if units == "referenced":
+        fixture.pipeline.project_account(ACCOUNT)
+        with fixture.repositories.database.transaction() as db:
+            advance(db)
+    active = fixture.stores.database.active_generation(ACCOUNT)
+    original = pipeline_module.build_creator_metrics
+    original_reference = GenerationReference.from_projection.__func__
+
+    def moved(account_id, conversations):
+        # Every digest is computed after this, so only the start time disagrees.
+        value = original(account_id, conversations)
+        start = value.active_from + timedelta(seconds=shift)
+        return value.model_copy(update={
+            "active_from": start,
+            "window": value.window.model_copy(update={"start": start}),
+        })
+
+    def handoff(cls, projection, generation_id, publication_epoch):
+        # The in-process handoff agrees with the moved start time as well.
+        value = original_reference(cls, projection, generation_id, publication_epoch)
+        return replace(value, retention_due_at=projection.creator_metrics.active_from
+                       + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
+
+    monkeypatch.setattr(pipeline_module, "build_creator_metrics", moved)
+    monkeypatch.setattr(GenerationReference, "from_projection", classmethod(handoff))
+    staged = []
+    stage = fixture.stores.projections.stage_artifact
+
+    def observed(artifact, **kwargs):
+        staged.append(tuple(kwargs.get("conversation_enrichment_units", ())))
+        return stage(artifact, **kwargs)
+
+    monkeypatch.setattr(fixture.stores.projections, "stage_artifact", observed)
+    try:
+        fixture.pipeline.project_account(ACCOUNT)
+    except ProjectionValidationError as error:
+        rejected = str(error)
+    else:
+        rejected = None
+    current = fixture.stores.database.active_generation(ACCOUNT)
+    assert (rejected, current and current.generation_id) == (
+        "conversation enrichment source time differs", active and active.generation_id
+    )
+    assert len(staged) == 1 and len(staged[0]) == 3
+    assert {
+        isinstance(unit, ConversationEnrichmentReference) for unit in staged[0]
+    } == {units == "referenced"}

@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.identity import canonical_identity
+from app.analytics.opaque_refs import account_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
-from app.models.analytics import AnalyticsProjection, WindowScope
+from app.analytics.sqlite_projection_store import (
+    ProjectionValidationError,
+    SQLiteAnalyticsProjectionStore,
+)
+from app.models.analytics import (
+    AnalyticsProjection,
+    GraphNodeKind,
+    GraphTraversalBounds,
+    WindowScope,
+)
 from app.persistence.factory import create_canonical_repositories
 
 import pytest
@@ -304,3 +315,146 @@ def test_pre_bounded_generation_fails_closed_and_is_scrubbed_on_access(
             "SELECT 1 FROM projection_generations WHERE generation_id=?",
             (legacy_generation.generation_id,),
         ).fetchone() is None
+
+
+def active_generation_row(database: ProjectionsDatabase):
+    with database.read() as connection:
+        row = connection.execute(
+            """SELECT generation_id,pipeline_revision FROM projection_generations
+               WHERE creator_account_id=? AND status='active'""",
+            (account_ref(ACCOUNT),),
+        ).fetchone()
+    return None if row is None else tuple(row)
+
+
+def graph_retention_case(tmp_path: Path, case: str):
+    """Publish one generation and leave it in the named retention state."""
+    clock = MutableClock(NOW)
+    source_at = NOW - timedelta(days=89 if case == "expired" else 1)
+    repositories = seed_messages(
+        tmp_path / "canonical.sqlite3",
+        [] if case == "empty" else [("message-1", source_at)],
+    )
+    database = ProjectionsDatabase(tmp_path / "analytics-projections.sqlite3")
+    owner = dict(
+        activation=repositories.projection_activation,
+        canonical_identity_reader=identity_reader(repositories),
+    )
+    store = RetentionBoundSQLiteAnalyticsProjectionStore(database, clock=clock, **owner)
+    if case == "pre_bounded":
+        # Opening the bounded store first leaves expiry to the read under test.
+        legacy = SQLiteAnalyticsProjectionStore(database, **owner)
+        pipeline = AnalyticsPipeline(
+            history_source_for(repositories), projections=legacy, graph=legacy.graph, clock=clock
+        )
+        pipeline.pipeline_revision = pipeline.pipeline_revision.replace(
+            "analytics.pipeline.v3+", "analytics.pipeline.v2+"
+        )
+        pipeline.project_account(ACCOUNT)
+        return database, store
+    AnalyticsPipeline(
+        history_source_for(repositories), projections=store, graph=store.graph, clock=clock
+    ).project_account(ACCOUNT)
+    generation = database.active_generation(ACCOUNT).generation_id
+    if case == "expired":
+        clock.value = source_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
+    elif case == "cleared":
+        store.clear(ACCOUNT)
+    elif case == "invalid_document":
+        with database.transaction() as connection:
+            document = json.loads(connection.execute(
+                "SELECT document_json FROM analytics_projections WHERE generation_id=?",
+                (generation,),
+            ).fetchone()[0])
+            document["creator_metrics"]["active_from"] = "not-a-time"
+            connection.execute("DROP TRIGGER projection_document_update_blocked")
+            connection.execute(
+                "UPDATE analytics_projections SET document_json=? WHERE generation_id=?",
+                (json.dumps(document, separators=(",", ":")), generation),
+            )
+    elif case == "missing_document":
+        with database.transaction() as connection:
+            connection.execute("DROP TRIGGER projection_document_delete_guard")
+            connection.execute("DROP TRIGGER projection_query_metadata_delete_guard")
+            connection.execute(
+                "DELETE FROM analytics_projections WHERE generation_id=?", (generation,)
+            )
+    return database, store
+
+
+def test_graph_reads_check_retention_without_validating_the_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, store = graph_retention_case(tmp_path, "current")
+    partition = account_ref(ACCOUNT)
+    validated = []
+    original = store._validate_persisted_generation
+
+    def observed(*args, **kwargs):
+        validated.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_validate_persisted_generation", observed)
+    assert store.graph.partition_revision(partition) == 1
+    message = next(
+        node for node in store.graph.nodes(partition) if node.kind is GraphNodeKind.MESSAGE
+    )
+    result = store.graph.neighborhood(
+        partition,
+        message.node_id,
+        bounds=GraphTraversalBounds(
+            creator_account_id=partition,
+            start_time=NOW - timedelta(days=2),
+            end_time=NOW,
+            max_hops=2,
+            max_results=100,
+            max_visited=100,
+        ),
+    )
+    assert message.node_id in {node.node_id for node in result.nodes}
+    assert validated == []
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["graph_read", "retention_only"])
+@pytest.mark.parametrize(
+    "case,resolved,replaced",
+    [
+        ("current", True, False),
+        ("expired", False, True),
+        ("invalid_document", False, False),
+        ("missing_document", False, False),
+        ("cleared", True, False),
+        ("pre_bounded", False, True),
+        ("empty", True, False),
+    ],
+)
+def test_graph_read_retention_outcomes_are_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    resolved: bool,
+    replaced: bool,
+    isolated: bool,
+) -> None:
+    database, store = graph_retention_case(tmp_path, case)
+    before = active_generation_row(database)
+    assert before is not None
+    if isolated:
+        # Leave only the graph resolver's own retention decision.
+        monkeypatch.setattr(
+            SQLiteAnalyticsProjectionStore,
+            "_active_generation_for_graph",
+            lambda self, partition_ref, **kwargs: before[0],
+        )
+    partition = account_ref(ACCOUNT)
+    if case == "invalid_document" and not isolated:
+        with pytest.raises(ProjectionValidationError):
+            store.graph.partition_revision(partition)
+    else:
+        assert store.graph.partition_revision(partition) == (1 if resolved else None)
+    after = active_generation_row(database)
+    if replaced:
+        assert after is not None and after[0] != before[0]
+        assert after[1] == CLEAR_PIPELINE_REVISION
+    else:
+        assert after == before

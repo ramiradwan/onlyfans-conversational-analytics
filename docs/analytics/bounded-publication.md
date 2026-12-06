@@ -22,7 +22,7 @@ Validation-only staging and activation calls also check projection records indiv
 
 The streaming path handles the complete top-level field order produced by the canonical writer, including insignificant whitespace. Documents with another order or omitted default fields use the existing full-model compatibility path. The original JSON string remains in memory, so this is not a total memory cap. Cancellation is checked between streamed records.
 
-Publication retention checks, timer setup and retired-generation cleanup use the earliest timestamp from the validated message records. They do not infer expiry from an unverified header date. Retired documents are processed one at a time. Full reads used for other retention operations keep their existing behavior.
+Publication retention checks, timer setup and retired-generation cleanup use the earliest timestamp from the validated message records. They do not infer expiry from an unverified header date. Retired documents are processed one at a time. Graph reads and the active-generation lookup of ordinary reads check retention against the stored projection document without validating the whole generation. A compact projection document, whose message records are stored as enrichment units, supplies its header start time. Full validation rejects a compact generation whose header start time is not the same instant as its earliest unit time. Full reads used for other retention operations keep their existing behavior.
 
 Projection encoding excludes large arrays from the header serialization, then encodes one message or conversation record at a time. It preserves canonical field order, escaping, numbers, timestamps, and digest bytes. The resulting stored JSON string remains account-sized.
 

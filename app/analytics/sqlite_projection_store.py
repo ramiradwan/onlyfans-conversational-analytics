@@ -13,6 +13,7 @@ import secrets
 from app.persistence import sqlite_api as sqlite3
 import time
 from collections import Counter, OrderedDict
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
@@ -2069,8 +2070,13 @@ class SQLiteAnalyticsProjectionStore:
                     raise KeyError("projection_generation_missing")
                 if generation["status"] == "building" and not allow_building:
                     raise ProjectionValidationError("projection_generation_unvalidated")
-                from app.analytics.validation_receipt import content_stamp
-                initial_stamp = content_stamp(connection) if capture_startup is not None else None
+                from app.analytics.validation_receipt import content_stamp, generation_binding
+                previous = None
+                if generation["status"] == "active" and materialize_projection and not materialize_graph:
+                    with self._conversation_enrichment_proof_lock:
+                        previous = self._conversation_enrichment_proofs.get(generation_id)
+                initial_stamp = (content_stamp(connection)
+                    if capture_startup is not None or previous is not None else None)
                 values = recompute_generation(
                     connection,
                     generation_id,
@@ -2082,6 +2088,22 @@ class SQLiteAnalyticsProjectionStore:
                 )
                 verify_generation_values(generation, values)
                 check()
+                # An unrelated findings write invalidates the predecessor's full
+                # stamp. This complete, independent read just rechecked its bytes.
+                # Retain only the verified unit headers for this same live account.
+                if (previous is not None and initial_stamp is not None and previous.stamp != initial_stamp
+                        and previous.stamp[:3] == initial_stamp[:3]
+                        and previous.binding == generation_binding(generation)
+                        and previous.headers == tuple(sorted(values.get('enrichment_units', ()),
+                                                        key=lambda item: item.conversation_ref))
+                        and initial_stamp == content_stamp(connection)):
+                    witness = self.activation.get(generation_id)
+                    identity = CanonicalIdentity(generation['canonical_revision'], generation['canonical_content_digest'])
+                    if (self._intent_matches(generation, witness, require_completed=True)
+                            and self.canonical_identity_reader(witness.creator_account_id) == identity):
+                        with self._conversation_enrichment_proof_lock:
+                            if self._conversation_enrichment_proofs.get(generation_id) is previous:
+                                self._conversation_enrichment_proofs[generation_id] = replace(previous, stamp=initial_stamp)
                 if capture_startup is not None:
                     expected_row, witness = capture_startup
                     after = connection.execute('SELECT * FROM projection_generations WHERE generation_id=?', (generation_id,)).fetchone()
@@ -2893,6 +2915,14 @@ def _recompute_generation(
         ):
             raise ProjectionValidationError(
                 "conversation enrichment coverage differs"
+            )
+        # Retention reads of a compact document use its stored start time.
+        # It must be the same instant as the earliest checked unit time.
+        if verified_document.header.creator_metrics.active_from != min(
+            (header.first_source_at for header in enrichment_headers), default=None
+        ):
+            raise ProjectionValidationError(
+                "conversation enrichment source time differs"
             )
         projection_digest = verified_document.digest
         if materialize_projection:

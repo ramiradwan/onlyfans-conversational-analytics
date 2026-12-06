@@ -92,13 +92,23 @@ def test_completion_republishes_unchanged_source_with_exact_snapshot_and_witness
     pending=r.publish_pending(ACCOUNT)
     assert pending.changed
     old=fixture.stores.database.active_generation(ACCOUNT).generation_id
+    def local_units(generation):
+        with fixture.stores.database.read() as db:
+            return [tuple(row) for row in db.execute(
+                'SELECT conversation_ref,config_digest,unit_id FROM conversation_enrichment_refs '
+                'WHERE generation_id=? ORDER BY conversation_ref', (generation,))]
+    original_units = local_units(old)
+    assert original_units
     old_projection=pending.artifact.projection
     assert r.process_one(ACCOUNT)
     assert r.process_one(ACCOUNT)
+    fixture.source.loaded.clear()
     completed=r.publish_pending(ACCOUNT)
     assert completed.changed
+    assert fixture.source.loaded == []
     generation=fixture.stores.database.active_generation(ACCOUNT).generation_id
     assert generation!=old
+    assert local_units(generation) == original_units
     assert completed.artifact.projection.source_revision==old_projection.source_revision
     assert completed.artifact.projection.pipeline_config_digest!=old_projection.pipeline_config_digest
     assert fixture.pipeline.base_pipeline_config_digest==fixture.pipeline.pipeline_config_digest
@@ -112,6 +122,51 @@ def test_completion_republishes_unchanged_source_with_exact_snapshot_and_witness
         assert witness.pipeline_config_digest==row['pipeline_config_digest']
     assert all(t['availability']=='current' for t in snapshot(r,fixture)['snapshot']['tasks'])
     assert r.publish_pending(ACCOUNT) is None
+
+
+def stored_conversation_units(f, generation):
+    with f.stores.database.read() as db:
+        binding = tuple(db.execute('SELECT snapshot_id,base_config FROM nlp_generation_refs WHERE generation_id=?',
+            (generation,)).fetchone())
+        enrichment = [tuple(row) for row in db.execute(
+            'SELECT r.conversation_ref,r.input_digest,r.config_digest,r.retention_cutoff,r.expires_at,u.* '
+            'FROM conversation_enrichment_refs r JOIN conversation_enrichment_units u USING(creator_account_id,unit_id) '
+            'WHERE r.generation_id=? ORDER BY r.conversation_ref', (generation,))]
+        graph = [tuple(row) for row in db.execute(
+            'SELECT r.conversation_ref,r.input_digest,r.config_digest,r.retention_cutoff,r.expires_at,'
+            'r.participant_ref,r.started_at,r.ended_at,u.* '
+            'FROM conversation_graph_refs r JOIN conversation_graph_units u USING(creator_account_id,unit_id) '
+            'WHERE r.generation_id=? ORDER BY r.conversation_ref', (generation,))]
+    return binding, enrichment, graph
+
+
+def test_conversation_units_are_identical_under_different_findings_snapshots(tmp_path):
+    # Two cold stores publish the same source under different findings snapshots.
+    published = []
+    for name, complete in (('pending', False), ('complete', True)):
+        (tmp_path/name).mkdir()
+        f = make_fixture(tmp_path/name, conversations=1, messages=2)
+        try:
+            r, _, _ = runner(f)
+            r.reconcile(ACCOUNT)
+            if complete:
+                assert r.process_one(ACCOUNT)
+                assert r.process_one(ACCOUNT)
+            result = r.publish_pending(ACCOUNT)
+            assert result.changed
+            generation = f.stores.database.active_generation(ACCOUNT).generation_id
+            published.append((result.artifact.projection, *stored_conversation_units(f, generation)))
+        finally:
+            cleanup(f)
+    (first, first_binding, *first_units), (second, second_binding, *second_units) = published
+    assert first_binding[0] != second_binding[0]
+    assert first_binding[1] == second_binding[1]
+    assert first.pipeline_config_digest != second.pipeline_config_digest
+    assert all(first_units) and first_units == second_units
+    assert [item.model_dump_json() for item in first.message_enrichments] == [
+        item.model_dump_json() for item in second.message_enrichments]
+    assert [item.model_dump_json() for item in first.conversation_metrics] == [
+        item.model_dump_json() for item in second.conversation_metrics]
 
 
 @pytest.mark.parametrize('race',['completion','aba','withdrawal','removal'])

@@ -215,12 +215,15 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         )
         if generation_id is None:
             return None
-        projection = self._projection_for_generation(generation_id)
-        if projection is None:
+        try:
+            state = self._stored_retention_state(
+                generation_id, now=_utc(self._retention_clock())
+            )
+        except ValueError:
             return None
-        expired, _ = self._artifact_retention_state(
-            projection, now=_utc(self._retention_clock())
-        )
+        if state is None:
+            return None
+        expired, _ = state
         if not expired:
             return generation_id
         intent = self.activation.get(generation_id)
