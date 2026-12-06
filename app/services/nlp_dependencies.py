@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 import errno
 import hashlib
 import copy
@@ -29,6 +30,14 @@ from app.services.nlp_distribution import ACQUISITION_SECONDS, BLOCK_BYTES
 
 PARTIAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
 TRANSFER_RETRY_DELAYS = (2, 8, 30)
+RECHECK_SECONDS = 1
+
+
+@dataclass
+class RecheckCounts:
+    """Full source checks and cheap flag reads made by one execution scope."""
+    full_runs: int = 0
+    cheap_reads: int = 0
 
 
 class ProcessOwners:
@@ -326,16 +335,46 @@ class DependencyService:
         authorize()
         with self._retention(profile, ready=True):
             stack = ExitStack()
-            session = prepared = scope_deadline = dispatch_deadline = current_cancelled = None
+            session = prepared = scope_deadline = dispatch_deadline = current_cancelled = last_full = None
             broken = closed = False
             dispatch = threading.Lock()
+            counts = RecheckCounts()
 
-            def check():
-                self._running()
-                require(self.monotonic() < dispatch_deadline, 'nlp_deadline')
-                require(current_cancelled is None or not current_cancelled(), 'nlp_cancelled')
+            def recheck(full, capped):
+                # Polling callers share one allowance. Any full run restarts it.
+                nonlocal last_full
+                cheap = getattr(current_cancelled, 'poll', None)
+                if (capped and cheap is not None and last_full is not None
+                        and self.monotonic() - last_full < RECHECK_SECONDS):
+                    counts.cheap_reads += 1
+                    return cheap()
+                started = self.monotonic()
+                counts.full_runs += 1
+                stopped = full()
+                last_full = started
+                return stopped
+
+            def admitted():
+                if current_cancelled is not None and current_cancelled():
+                    return True
                 with self.gate:
                     self._admit(profile)
+                return False
+
+            def check(capped=False):
+                self._running()
+                require(self.monotonic() < dispatch_deadline, 'nlp_deadline')
+                require(not recheck(admitted, capped), 'nlp_cancelled')
+
+            def source_cancelled():
+                return recheck(current_cancelled, False)
+
+            def source_polled():
+                self._running()
+                return recheck(current_cancelled, True)
+
+            check.poll = lambda: check(True)
+            source_cancelled.poll = source_polled
 
             def execute(request, cancelled):
                 nonlocal session, prepared, scope_deadline, dispatch_deadline, current_cancelled, broken
@@ -353,8 +392,8 @@ class DependencyService:
                     current_cancelled = cancelled
                     check()
                     if session is None:
-                        available = self.artifacts.reopen(profile, cancellation_check=check)
-                        session = stack.enter_context(self.engine.open(profile, available, check, deadline=scope_deadline))
+                        available = self.artifacts.reopen(profile, cancellation_check=check.poll)
+                        session = stack.enter_context(self.engine.open(profile, available, check.poll, deadline=scope_deadline))
                         hello = adapter.HandshakeRequest(request_id=uuid4().hex, expected_engine=profile.components[0].engine)
                         adapter.validate_handshake(profile, hello, session.handshake(hello, deadline=dispatch_deadline))
                     component = profile.component(request.component_id)
@@ -368,7 +407,9 @@ class DependencyService:
                     remaining = int((dispatch_deadline - self.monotonic()) * 1000)
                     require(remaining >= 1, 'nlp_deadline')
                     dispatched = request.model_copy(update={'deadline_ms': min(request.deadline_ms, remaining)})
-                    raw = session.analyze(dispatched, cancelled, deadline=dispatch_deadline)
+                    # A callback without a poll variant reaches the reply wait unchanged.
+                    waited = source_cancelled if hasattr(cancelled, 'poll') else cancelled
+                    raw = session.analyze(dispatched, waited, deadline=dispatch_deadline)
                     v2.validate_response(profile, dispatched, raw)
                     check()
                     return raw
@@ -379,6 +420,7 @@ class DependencyService:
                     current_cancelled = None
                     dispatch.release()
 
+            execute.rechecks = counts
             try:
                 yield execute
             finally:
@@ -955,6 +997,11 @@ class DependencyService:
             check()
             return False
 
+        def polled():
+            getattr(check, 'poll', check)()
+            return False
+
+        cancelled.poll = polled
         result = adapter.validate_preparation(request, session.prepare(request, deadline=deadline, cancelled=cancelled))
         require(result.outcome == 'ready', 'nlp_prepare_failed')
 

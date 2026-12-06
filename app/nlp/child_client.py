@@ -139,12 +139,14 @@ class ChildClient:
         if not closing and (self._stopping.is_set() or (cancelled is not None and cancelled())):
             raise NlpBoundaryError('nlp_cancelled')
         pending = self._submit(operation, request, validate, closing=closing)
+        # The wait may use the callback's cheaper poll. The checks before submission and after the reply stay full.
+        polled = getattr(cancelled, 'poll', cancelled)
         stop_reason = None
         settlement = deadline
         while not pending.event.wait(min(.02, max(0, settlement - self.monotonic()))):
             if stop_reason is None:
                 try:
-                    stop = not closing and (self._stopping.is_set() or (cancelled is not None and cancelled()))
+                    stop = not closing and (self._stopping.is_set() or (polled is not None and polled()))
                 except Exception:
                     stop = True
                 expired = self.monotonic() >= deadline
