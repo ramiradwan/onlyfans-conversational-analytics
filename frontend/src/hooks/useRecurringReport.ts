@@ -59,6 +59,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     let timer: ReturnType<typeof setTimeout>;
     let fetching = false;
     let again = false;
+    let failures = 0;
     async function poll() {
       if (fetching || controller.signal.aborted) return;
       fetching = true;
@@ -69,14 +70,18 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         read = { kind: 'error' };
       }
       if (controller.signal.aborted) return;
+      failures = read.kind === 'error' ? failures + 1 : 0;
       const current = read.kind === 'current' ? read.value : null;
       const prior = latest.current?.key === key && latest.current.read.kind === 'current' ? latest.current : null;
-      // A failed read keeps the last verified progress for this scope.
-      latest.current = read.kind === 'error' && prior ? prior : { key, read, ...rate.observe(current, Date.now()) };
-      setObserved(latest.current);
+      // A failed read keeps the last verified progress for this scope. Without it, a failure shows from the
+      // third in a row, so a routine unavailable read is retried before it is reported.
+      if (read.kind !== 'error' || (!prior && failures >= 3)) {
+        latest.current = { key, read, ...rate.observe(current, Date.now()) };
+        setObserved(latest.current);
+      }
       fetching = false;
       if (read.kind === 'denied') { onDenied(); return; }
-      timer = setTimeout(() => { void poll(); }, again ? 0 : current?.running ? 3000 : 8000);
+      timer = setTimeout(() => { void poll(); }, again ? 0 : failures > 0 && failures < 3 ? 1000 : current?.running ? 3000 : 8000);
       again = false;
     }
     wake.current = () => {

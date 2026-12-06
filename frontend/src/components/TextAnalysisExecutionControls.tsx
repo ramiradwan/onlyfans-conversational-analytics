@@ -1,6 +1,6 @@
 import AutoModeOutlined from '@mui/icons-material/AutoModeOutlined';
 import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
 import { Panel, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
@@ -20,6 +20,8 @@ export interface TextAnalysisControlProps {
   onStatus?: (status: SectionStatus | null) => void;
   preferredProfile?: string;
   modelPrepared?: boolean;
+  /** Called when a later verified view in this session shows another enrollment or state. */
+  onEnrollmentChange?: () => void;
 }
 const PROCESSING_STATUS_LABELS = ['Needs attention', 'Checking…', 'Not enrolled', 'Enabled', 'Paused', 'Retired'] as const;
 export const approvedTextAnalysisProfile =(profile: NlpDependencyProfile) => profile.catalogued && !profile.withdrawn
@@ -40,8 +42,8 @@ export function TextAnalysisExecutionControls(props: TextAnalysisControlProps) {
     <ExecutionSession key={binding} {...props} transport={transport} onSettled={settle} />
   </SessionHold>;
 }
-function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDependenciesApi, transport = bridgeTransportStore, onStatus, onSettled, preferredProfile, modelPrepared }:
-  TextAnalysisControlProps & { onSettled?: () => void }) {
+function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDependenciesApi, transport = bridgeTransportStore, onStatus, onSettled, preferredProfile, modelPrepared,
+  onEnrollmentChange }: TextAnalysisControlProps & { onSettled?: () => void }) {
   const store = useMemo(() => createTextAnalysisExecutionStore(client), [client]);
   const state = useStore(store);
   const settled = !state.busy && (state.view !== null || state.status === 'error');
@@ -65,6 +67,13 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
     return () => controller.abort();
   }, [creatorAccountId, dependenciesApi, transport, modelPrepared]);
   const current = state.view?.current;
+  const enrollment = current ? JSON.stringify([current.enrollment_id, current.state]) : null;
+  const seen = useRef(enrollment);
+  useEffect(() => {
+    if (enrollment === null) return;
+    if (seen.current !== null && seen.current !== enrollment) onEnrollmentChange?.();
+    seen.current = enrollment;
+  }, [enrollment, onEnrollmentChange]);
   const selected = profiles.find((entry) => entry.profile_sha256 === (preferredProfile ?? profile)
     && (!preferredProfile || entry.installed && entry.prepared && entry.tasks?.length === 1 && entry.tasks[0] === 'concept_mentions'));
   const blocked = state.busy || !current || Boolean(state.message) || state.nextAfter !== null || state.recoveryOverflow || state.recoveryConflict

@@ -8,7 +8,7 @@
   --rp-edge: oklch(86.8321% 0.01343 82.40);
   --rp-jade: oklch(52.3257% 0.08827 186.65);
   --rp-tint: oklch(95.0072% 0.01094 182.87);
-  --rp-shadow: 0 1px 2px rgb(22 27 25 / 4%), 0 12px 32px -16px rgb(22 27 25 / 20%);
+  --rp-shadow: 0 1px 2px oklch(21.6125% 0.00846 169.46 / 4%), 0 12px 32px -16px oklch(21.6125% 0.00846 169.46 / 20%);
   box-sizing: border-box;
   container-type: inline-size;
   width: 100%;
@@ -38,7 +38,7 @@
   --rp-edge: oklch(47.9449% 0.02524 157.88);
   --rp-jade: oklch(75.5245% 0.06228 181.42);
   --rp-tint: oklch(75.5245% 0.06228 181.42 / 14%);
-  --rp-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 16px 40px -20px rgb(0 0 0 / 60%);
+  --rp-shadow: 0 1px 2px oklch(0% 0 0 / 30%), 0 16px 40px -20px oklch(0% 0 0 / 60%);
 }
 
 .recurring-progress :is(h2, h3, p, ol) {

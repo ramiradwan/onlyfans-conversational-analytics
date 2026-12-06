@@ -1,5 +1,5 @@
 import { Alert, Box, Button, Stack, Typography } from '@mui/material';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { RecurringMentionsReport } from './RecurringMentionsReport';
@@ -12,21 +12,31 @@ import type { ReportModelProgress } from '../../services/nlpDependenciesApi';
 import { analyticsStoreActions } from '../../store/analyticsStore';
 
 type Props = { account: string; scope: string; profile: string; files: ReportModelProgress;
-  client: RecurringMentionsClient; checkAccess: () => void };
+  client: RecurringMentionsClient; checkAccess: () => void;
+  /** Called once the report has a state to show. */
+  onReady?: () => void;
+  /** Each change reads progress again at once. */
+  wake?: number };
 type Quote = { key: string; source: SourceEvidence | null; error: boolean };
 
-export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess }: Props) {
+export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, wake = 0 }: Props) {
   const data = useRecurringReport(account, scope, profile, client, checkAccess);
   const { baseline, page, pageKey, current, complete } = data;
   const frame = reportProgressPresentation(files, data);
-  const [partial, setPartial] = useState<string | null>(null);
+  // The report stays open for its enrollment after Show all or completion, until Back to progress.
+  const [held, setHeld] = useState<string | null>(null);
+  if (complete && current && held !== current.enrollment_id) setHeld(current.enrollment_id);
   const [quote, setQuote] = useState<Quote | null>(null);
   const pending = useRef<AbortController | null>(null);
   const focus = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
   const currentQuoteKey = page && pageKey ? JSON.stringify([pageKey, page.snapshot_sha256]) : null;
-  const showReport = complete || Boolean(current && partial === current.enrollment_id);
-  useEffect(() => {
+  const showReport = complete || Boolean(current && held === current.enrollment_id);
+  const known = data.kind !== undefined;
+  useEffect(() => { if (known) onReady?.(); }, [known, onReady]);
+  const woken = useRef(wake);
+  useEffect(() => { if (wake !== woken.current) { woken.current = wake; data.retry(); } }, [wake]);
+  useLayoutEffect(() => {
     pending.current?.abort();
     setQuote(null);
     return () => pending.current?.abort();
@@ -63,7 +73,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
     {showReport ? <Stack spacing={1}>
       <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, minHeight: 64 }}>
         <Typography role="status">{complete ? 'Your full report is ready.' : `${partialCount}. Counts can still change.`}</Typography>
-        {!complete && <Button onClick={() => { restoreFocus.current = true; setPartial(null); }}>Back to progress</Button>}
+        {!complete && <Button onClick={() => { restoreFocus.current = true; setHeld(null); }}>Back to progress</Button>}
       </Stack>
       {saved}
     </Stack> : <>
@@ -71,7 +81,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       {data.kind !== undefined && data.kind !== 'inactive' && <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
         findings={findings} totalFindings={page?.row_page.total}
         onOpenPhrase={id => { void openEarlyQuote(id); }}
-        onShowAll={current && findings.length ? () => { restoreFocus.current = true; setPartial(current.enrollment_id); } : undefined}
+        onShowAll={current && findings.length ? () => { restoreFocus.current = true; setHeld(current.enrollment_id); } : undefined}
         recovery={data.kind === 'error' ? { label: 'Check again', run: data.retry } : undefined} />}
       {/* Saved reports keep their independent read path while processing is unavailable. */}
       {!current && data.kind !== undefined && saved}

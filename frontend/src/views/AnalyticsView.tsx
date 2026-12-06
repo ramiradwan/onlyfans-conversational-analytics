@@ -1,5 +1,5 @@
 import { Button, Stack, Typography } from '@mui/material';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FindingsBaseline } from '../analytics/analyticsReadModel';
 import type { PaidInsightsCapability, RecurringMentionsClient } from '../analytics/recurringMentions';
 import { moduleEngineAcquisitionApi, previewEngineAcquisitionApi } from '../api/engineAcquisition';
@@ -25,14 +25,25 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
   checkAccess: () => void; selection: { current: string | null }; baseline: FindingsBaseline | null;
 }) {
   const [files, setFiles] = useState<ReportModelProgress>({ phase: 'checking', operation: null });
+  // The workspace appears once, with the report in its first state, so nothing below it moves. An account that
+  // can't process shows at once, and a slow read shows the workspace after 4 seconds.
+  const [shown, setShown] = useState(!access.can_process);
+  if (!shown && !access.can_process) setShown(true);
+  const show = useCallback(() => setShown(true), []);
+  useEffect(() => {
+    const timer = setTimeout(show, 4000);
+    return () => clearTimeout(timer);
+  }, [show]);
+  const [enrollment, setEnrollment] = useState(0);
+  // Status lines set their content visible, which shows through a hidden parent.
   return (
-    <Stack spacing={2}>
+    <Stack spacing={2} sx={shown ? undefined : { visibility: 'hidden', '& [data-region-content]': { visibility: 'hidden' } }}>
       {access.can_process ? <Stack spacing={2} sx={{ maxWidth: 840, alignSelf: 'center',
         width: 'calc(100% + var(--recurring-report-gutter, 0px) + var(--recurring-report-gutter, 0px))' }}>
         <header><Typography variant="h6" component="h2">Recurring mentions</Typography>
           <Typography variant="body2" color="text.secondary">Exact phrases that two or more fans used in messages to you.</Typography></header>
         <PaidRecurringReport account={account} scope={scope} profile={access.profile_sha256}
-          client={client} files={files} checkAccess={checkAccess} />
+          client={client} files={files} checkAccess={checkAccess} onReady={show} wake={enrollment} />
       </Stack> : <Panel component="section" aria-label="Recurring mentions">
         <SectionHeader title="Recurring mentions" summary="Exact phrases that two or more fans used in messages to you." />
       </Panel>}
@@ -44,7 +55,8 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
         onPreviewShown={checkAccess} modelPrepared={files.phase === 'ready'} engineApi={access.can_process ? moduleEngineAcquisitionApi : previewEngineAcquisitionApi} />
       <RecurringMentionsAcquisition kind="paid" scope={scope} account={account} canAcquire={access.can_purchase} acquired={access.can_process}
         onAdopt={checkAccess} />
-      {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'} />}
+      {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'}
+        onEnrollmentChange={() => setEnrollment(value => value + 1)} />}
       {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refresh} />}
     </Stack>
   );

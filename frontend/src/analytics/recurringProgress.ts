@@ -44,7 +44,7 @@ export async function readRecurringProgress(accountRef: string, profile: string,
     headers: { Accept: 'application/json' }, signal,
   });
   if (response.status === 401 || response.status === 403) return { kind: 'denied' };
-  // The account has no enabled or paused enrollment.
+  // The account has no enabled or paused enrollment for recurring mentions.
   if (response.status === 404) return { kind: 'inactive' };
   if (!response.ok) return { kind: 'error' };
   return { kind: 'current', value: parseRecurringProgress(await readBoundedFindingsJson(response), accountRef, profile) };

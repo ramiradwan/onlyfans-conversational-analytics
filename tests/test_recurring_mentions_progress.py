@@ -175,3 +175,35 @@ def test_progress_drops_an_observation_when_the_selected_scope_changes(scope, mo
     monkeypatch.setattr(recurring_mentions_progress, "observe", observe)
     with pytest.raises(RuntimeAuthorizationDenied if change == "license" else ValueError):
         read(x)
+
+
+@pytest.mark.parametrize(("case", "status", "code"), [
+    ("unbound", 503, "recurring_mentions_progress_unavailable"),
+    ("unbound_denied", 403, "recurring_mentions_account_unavailable"),
+    ("no_enrollment", 404, "recurring_mentions_progress_unavailable"),
+])
+def test_http_progress_without_a_bound_service_is_unavailable(scope, monkeypatch, case, status, code):
+    from dataclasses import replace
+    from app.security.runtime_policy import AuthorizationEpoch
+    from app.services.text_analysis_execution import configure_execution_service
+
+    x = scope
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    with execution_http_client(x, app=app) as client:
+        if case != "no_enrollment":
+            runner(x).reconcile(ACCOUNT)
+            assert client.get(PATH).status_code == 200
+            configure_execution_service(None)
+        if case == "unbound_denied":
+            admitted = paid_insights.get_runtime_policy
+
+            def changed(request):
+                policy = admitted(request)
+                return replace(policy, authorization_epoch=AuthorizationEpoch(policy.authorization_epoch.value + 1))
+
+            # The session's authorization changes after admission, so the check after the read refuses it.
+            monkeypatch.setattr(paid_insights, "get_runtime_policy", changed)
+        result = client.get(PATH)
+    assert result.status_code == status and result.headers["cache-control"] == "no-store"
+    assert result.json()["detail"] == {"code": code}

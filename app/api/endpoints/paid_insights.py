@@ -129,6 +129,9 @@ def recurring_mentions_progress(request: Request, response: Response,
         raise HTTPException(403, detail={"code": "recurring_mentions_account_unavailable"}, headers=_HEADERS) from None
     except (AnalyticsError, DatabaseError, OSError, SQLiteConfigurationError, ValueError):
         raise HTTPException(503, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS) from None
+    # Without a bound service the enrollment is unknown. 404 means only no enabled or paused enrollment.
+    if service is None:
+        raise HTTPException(503, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS)
     if result is None:
         raise HTTPException(404, detail={"code": "recurring_mentions_progress_unavailable"}, headers=_HEADERS)
     return result

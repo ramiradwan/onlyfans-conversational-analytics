@@ -470,19 +470,40 @@ def test_installed_licence_reads_progress_for_its_enrollment(tmp_path, schemas, 
         assert current.enrollment_id and store_id
 
 
+def change_authority(x, change):
+    if change == 'revoked':
+        x.owner.authority.revoke(x.ref.reference_id)
+    elif change == 'superseded':
+        from tests.test_installed_text_analysis_reissue import adopted
+        adopted(x.owner, x.identity, x.signers, x.release_id, prior=x.ref)
+    else:
+        with x.identity.auth.database.transaction() as db:
+            db.execute("UPDATE installation_key_reference SET installation_key_jkt='different'" if change == 'installation_key'
+                       else 'UPDATE desktop_access_lock SET generation=generation+1, locked=1 WHERE singleton=1')
+
+
 @pytest.mark.parametrize('change', ['installation_key', 'desktop_lock', 'revoked', 'superseded'])
 def test_installed_licence_progress_refuses_a_changed_installation_or_delivery(tmp_path, schemas, monkeypatch, change):
     with enabled_licence(tmp_path, schemas, monkeypatch) as x:
         assert x.read() is x.marker
-        if change == 'revoked':
-            x.owner.authority.revoke(x.ref.reference_id)
-        elif change == 'superseded':
-            from tests.test_installed_text_analysis_reissue import adopted
-            adopted(x.owner, x.identity, x.signers, x.release_id, prior=x.ref)
-        else:
-            with x.identity.auth.database.transaction() as db:
-                db.execute("UPDATE installation_key_reference SET installation_key_jkt='different'" if change == 'installation_key'
-                           else 'UPDATE desktop_access_lock SET generation=generation+1, locked=1 WHERE singleton=1')
+        change_authority(x, change)
+        with pytest.raises(RuntimeAuthorizationDenied):
+            x.read()
+        assert len(x.observed) == 1
+
+
+@pytest.mark.parametrize('change', ['installation_key', 'desktop_lock', 'revoked', 'superseded'])
+def test_installed_licence_progress_refuses_an_authority_change_during_the_read(tmp_path, schemas, monkeypatch, change):
+    from app.analytics import recurring_mentions_progress
+
+    with enabled_licence(tmp_path, schemas, monkeypatch) as x:
+        def observe(*args):
+            x.observed.append(args)
+            change_authority(x, change)
+            return x.marker
+
+        monkeypatch.setattr(recurring_mentions_progress, 'observe', observe)
+        # The observation runs, and the check after it refuses the counts.
         with pytest.raises(RuntimeAuthorizationDenied):
             x.read()
         assert len(x.observed) == 1
