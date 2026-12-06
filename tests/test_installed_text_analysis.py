@@ -411,3 +411,78 @@ def test_registered_account_can_prepare_acquisition_before_download(tmp_path, sc
         with identity.auth.database.read() as db:
             for name in ('authoritative_pair', 'text_analysis_native_acquisitions', 'text_analysis_release_identities'):
                 assert not db.execute(f'SELECT 1 FROM {name}').fetchone()
+
+
+@contextmanager
+def enabled_licence(tmp_path, schemas, monkeypatch):
+    """An installed licence with an enabled mentions enrollment. Progress reads record their observation."""
+    from app.analytics import recurring_mentions_progress
+    from app.core import optional_execution
+    from app.models.text_analysis_enrollment import EnrollmentCommand
+    from app.nlp.profiles import artifact_closure_digest, canonical_bytes
+    from app.persistence.contributions import ContributionRepository
+    from app.persistence.nlp_dependencies import DependencyPersistence
+    from app.persistence.text_analysis_enrollment import TextAnalysisEnrollmentStore
+    from app.persistence.text_analysis_jobs import TextAnalysisJobStore
+    from app.services import installed_text_analysis_selection as selections
+    from app.services.text_analysis_execution import TextAnalysisExecutionService
+    from tests.test_nlp_task_subsets import selected
+
+    profile = selected('mentions')
+    profile_digest = profile.identity_digest()
+    closure = artifact_closure_digest(tuple(a for a in profile.artifacts if a.role in ('weights', 'configuration', 'tokenizer')))
+    with registered(tmp_path, schemas, profile_digest=profile_digest, now=datetime.now(timezone.utc)) as (owner, identity, signers):
+        for module in (optional_execution, selections):
+            monkeypatch.setattr(module, 'installed_execution_release', lambda: owner.release)
+        http_policy = lambda: identity.auth.read_bridge_session(identity.session.session_value).policy
+        envelope_bytes, manifest = envelope(owner.release, signers['release'])
+        with owner.authority.database.transaction() as db:
+            db.execute('INSERT INTO text_analysis_release_identities VALUES(?,?)', (owner.release.desktop_sha256, envelope_bytes))
+            state = canonical({'schema':'nlp-dependency-authority.v1','epoch':2,'trust_sha256':'d'*64,
+                               'catalog_sha256':'e'*64,'withdrawals':[]})
+            db.execute('UPDATE nlp_dependency_authority SET state_json=?,state_sha256=?', (state.decode(), digest(state)))
+            db.execute("INSERT INTO nlp_dependency_profiles VALUES(?,?,?,'available')", (profile_digest, canonical_bytes(profile), closure))
+        store = TextAnalysisEnrollmentStore(TextAnalysisJobStore(ContributionRepository(owner.pair_owner.canonical_database)))
+        source = SimpleNamespace(history=SimpleNamespace(database=owner.pair_owner.canonical_database),
+                                 observed_scan_in=lambda db, account: ('scan', account))
+        deps = SimpleNamespace(persistence=DependencyPersistence(identity.auth), source=source,
+            gate=owner.authority.database.dependency_authority_gate, execution_owner=None,
+            _admit=lambda current: current == profile, ready=lambda current: current == profile,
+            preparation_admission=SimpleNamespace(execution=owner.release),
+            findings=SimpleNamespace(reconcile_enrollment=lambda *args, **kwargs: None))
+        service = TextAnalysisExecutionService(identity.auth, selections.InstalledLicenseSelection(owner, store), source, deps)
+        ref = owner.adopt(http_policy(), **delivery('license', owner, identity, signers, manifest['release_identity']))
+        service.command(http_policy(), EnrollmentCommand(command_key=str(uuid4()), action='enable', expected_enrollment_id=None,
+            expected_mode_version=0, expected_profile_sha256=profile_digest))
+        marker, observed = object(), []
+        monkeypatch.setattr(recurring_mentions_progress, 'observe', lambda *args: observed.append(args) or marker)
+        account = identity.identity.creator_account_id
+        yield SimpleNamespace(owner=owner, identity=identity, signers=signers, ref=ref, release_id=manifest['release_identity'],
+            profile=profile_digest, account=account, marker=marker, observed=observed,
+            read=lambda: service.read_recurring_mentions_progress(http_policy(), account))
+
+
+def test_installed_licence_reads_progress_for_its_enrollment(tmp_path, schemas, monkeypatch):
+    with enabled_licence(tmp_path, schemas, monkeypatch) as x:
+        assert x.read() is x.marker
+        (_, _, account, _, current, profile, store_id, _), = x.observed
+        assert (account, current.state, profile) == (x.account, 'enabled', x.profile)
+        assert current.enrollment_id and store_id
+
+
+@pytest.mark.parametrize('change', ['installation_key', 'desktop_lock', 'revoked', 'superseded'])
+def test_installed_licence_progress_refuses_a_changed_installation_or_delivery(tmp_path, schemas, monkeypatch, change):
+    with enabled_licence(tmp_path, schemas, monkeypatch) as x:
+        assert x.read() is x.marker
+        if change == 'revoked':
+            x.owner.authority.revoke(x.ref.reference_id)
+        elif change == 'superseded':
+            from tests.test_installed_text_analysis_reissue import adopted
+            adopted(x.owner, x.identity, x.signers, x.release_id, prior=x.ref)
+        else:
+            with x.identity.auth.database.transaction() as db:
+                db.execute("UPDATE installation_key_reference SET installation_key_jkt='different'" if change == 'installation_key'
+                           else 'UPDATE desktop_access_lock SET generation=generation+1, locked=1 WHERE singleton=1')
+        with pytest.raises(RuntimeAuthorizationDenied):
+            x.read()
+        assert len(x.observed) == 1

@@ -44,14 +44,14 @@ export function useFindingsBaseline() {
 type Observation = { key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };
 // Preserve the measured rate when moving between Overview and the report in this session.
 let activeRate: { scope: string; rate: ReadingRate } | null = null;
-export function useRecurringReport(account: string, scope: string, profile: string, filesReady: boolean,
+export function useRecurringReport(account: string, scope: string, profile: string,
   client: RecurringMentionsClient, onDenied: () => void, includeEarlyRows = true) {
   const baseline = useFindingsBaseline();
-  const key = JSON.stringify([scope, profile, filesReady]);
+  const key = JSON.stringify([scope, profile]);
   const [observed, setObserved] = useState<Observation | null>(null);
+  const latest = useRef<Observation | null>(null);
   const wake = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!filesReady) return;
     const controller = new AbortController();
     const ref = expectedAccountRef(account);
     if (activeRate?.scope !== key) activeRate = { scope: key, rate: new ReadingRate() };
@@ -70,7 +70,10 @@ export function useRecurringReport(account: string, scope: string, profile: stri
       }
       if (controller.signal.aborted) return;
       const current = read.kind === 'current' ? read.value : null;
-      setObserved({ key, read, ...rate.observe(current, Date.now()) });
+      const prior = latest.current?.key === key && latest.current.read.kind === 'current' ? latest.current : null;
+      // A failed read keeps the last verified progress for this scope.
+      latest.current = read.kind === 'error' && prior ? prior : { key, read, ...rate.observe(current, Date.now()) };
+      setObserved(latest.current);
       fetching = false;
       if (read.kind === 'denied') { onDenied(); return; }
       timer = setTimeout(() => { void poll(); }, again ? 0 : current?.running ? 3000 : 8000);
@@ -83,7 +86,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     };
     void poll();
     return () => { controller.abort(); clearTimeout(timer); wake.current = null; };
-  }, [account, key, profile, filesReady, onDenied]);
+  }, [account, key, profile, onDenied]);
   const generation = baseline?.projection_generation;
   const previousGeneration = useRef(generation);
   useEffect(() => {

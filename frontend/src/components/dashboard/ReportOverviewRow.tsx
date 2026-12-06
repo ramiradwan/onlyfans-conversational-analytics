@@ -30,9 +30,10 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
     void readFiles();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [profile]);
-  const report = useRecurringReport(account, scope, profile, files.phase === 'ready', client, checkAccess, false);
+  const report = useRecurringReport(account, scope, profile, client, checkAccess, false);
   const summary = reportProgressPresentation(files, report);
-  if (report.kind === 'denied') return null;
+  // Progress needs an enabled or paused enrollment. Without verified progress, a failed read shows its error.
+  if (!report.current && report.kind !== 'error') return null;
   const meter = summary.meter.progress;
   const caption = [summary.liveStatus, meter ? summary.meter.label.replace(/ messages$/u, '') : null,
     summary.footer?.estimated ? summary.footer.title : null].filter(Boolean).join(' · ');

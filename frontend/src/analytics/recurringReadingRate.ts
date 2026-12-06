@@ -12,11 +12,13 @@ export class ReadingRate {
   private previouslyShown = false;
 
   observe(progress: RecurringProgress | null, time: number) {
-    const scope = progress && JSON.stringify([progress.account_ref, progress.profile_sha256, progress.enrollment_id,
+    // A read without progress keeps the measurement and any withdrawn estimate.
+    if (!progress) return { minutes: null, lostEstimate: this.previouslyShown };
+    const scope = JSON.stringify([progress.account_ref, progress.profile_sha256, progress.enrollment_id,
       progress.source_revision, progress.discovered]);
-    if (scope !== this.scope) { this.samples = []; this.previouslyShown = false; this.scope = scope ?? ''; }
+    if (scope !== this.scope) { this.samples = []; this.previouslyShown = false; this.scope = scope; }
     let minutes: number | null = null;
-    if (!progress?.scan_complete || progress.mode !== 'enabled' || (!progress.running && !progress.pending)) {
+    if (!progress.scan_complete || progress.mode !== 'enabled' || (!progress.running && !progress.pending)) {
       this.samples = [];
     } else {
       const count = progress.assessed + progress.partly_read + progress.unreadable;

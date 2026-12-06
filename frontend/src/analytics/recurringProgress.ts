@@ -36,7 +36,7 @@ export function parseRecurringProgress(value: unknown, accountRef: string, profi
 
 export type ProgressRead =
   | { kind: 'current'; value: RecurringProgress }
-  | { kind: 'waiting' } | { kind: 'denied' } | { kind: 'error' };
+  | { kind: 'inactive' } | { kind: 'denied' } | { kind: 'error' };
 
 export async function readRecurringProgress(accountRef: string, profile: string, signal: AbortSignal): Promise<ProgressRead> {
   const response = await fetch('/api/v1/nlp/recurring-views/progress', {
@@ -44,7 +44,8 @@ export async function readRecurringProgress(accountRef: string, profile: string,
     headers: { Accept: 'application/json' }, signal,
   });
   if (response.status === 401 || response.status === 403) return { kind: 'denied' };
-  if (response.status === 404) return { kind: 'waiting' };
+  // The account has no enabled or paused enrollment.
+  if (response.status === 404) return { kind: 'inactive' };
   if (!response.ok) return { kind: 'error' };
   return { kind: 'current', value: parseRecurringProgress(await readBoundedFindingsJson(response), accountRef, profile) };
 }

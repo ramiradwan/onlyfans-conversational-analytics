@@ -16,7 +16,7 @@ type Props = { account: string; scope: string; profile: string; files: ReportMod
 type Quote = { key: string; source: SourceEvidence | null; error: boolean };
 
 export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess }: Props) {
-  const data = useRecurringReport(account, scope, profile, files.phase === 'ready', client, checkAccess);
+  const data = useRecurringReport(account, scope, profile, client, checkAccess);
   const { baseline, page, pageKey, current, complete } = data;
   const frame = reportProgressPresentation(files, data);
   const [partial, setPartial] = useState<string | null>(null);
@@ -57,22 +57,24 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const findings = page?.row_page.items.map(row => ({ id: row.phrase_id, phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
   const saved = <RecurringMentionsReport account={account} baseline={showReport && !page ? null : baseline} client={client}
     onRefreshBaseline={analyticsStoreActions.refresh} initialPage={page} />;
+  const partialCount = frame.meter.progress || !frame.meter.value ? frame.meter.label : `${frame.meter.value} ${frame.meter.label}`;
 
   return <Box id="recurring-report" ref={focus} tabIndex={-1} sx={{ width: '100%', maxWidth: 840, mx: 'auto', minWidth: 0 }}>
     {showReport ? <Stack spacing={1}>
       <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, minHeight: 64 }}>
-        <Typography role="status">{complete ? 'Your full report is ready.' : `${frame.meter.label}. Counts can still change.`}</Typography>
+        <Typography role="status">{complete ? 'Your full report is ready.' : `${partialCount}. Counts can still change.`}</Typography>
         {!complete && <Button onClick={() => { restoreFocus.current = true; setPartial(null); }}>Back to progress</Button>}
       </Stack>
       {saved}
     </Stack> : <>
-      <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
+      {/* Progress needs an enabled or paused enrollment. */}
+      {data.kind !== undefined && data.kind !== 'inactive' && <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
         findings={findings} totalFindings={page?.row_page.total}
         onOpenPhrase={id => { void openEarlyQuote(id); }}
         onShowAll={current && findings.length ? () => { restoreFocus.current = true; setPartial(current.enrollment_id); } : undefined}
-        recovery={data.kind === 'error' ? { label: 'Check again', run: data.retry } : undefined} />
+        recovery={data.kind === 'error' ? { label: 'Check again', run: data.retry } : undefined} />}
       {/* Saved reports keep their independent read path while processing is unavailable. */}
-      {!current && (data.kind === 'waiting' || data.kind === 'error' || data.kind === 'denied') && saved}
+      {!current && data.kind !== undefined && saved}
     </>}
     {data.kind === 'denied' && <Alert severity="info">Check module access to continue.</Alert>}
     <MentionEvidenceDialog state={{ source: visibleQuote?.source ?? null, sourceLoading: Boolean(visibleQuote && !visibleQuote.source && !visibleQuote.error),
