@@ -145,12 +145,25 @@ def conversation_build(store, account_id, *, compact=False, reuse=True):
             ACTIVE_CONVERSATIONS.reset(token)
 
 
+def conversation_config(pipeline):
+    local_config = pipeline.pipeline_config_digest
+    if pipeline.nlp_findings is not None:
+        from app.analytics.nlp_findings_store import effective_config
+
+        # A new findings snapshot changes the generation's identity. These
+        # conversation metrics, base enrichments and graph units never read it.
+        base = pipeline.base_pipeline_config_digest
+        if local_config == effective_config(base, pipeline.nlp_findings.snapshot_id):
+            local_config = base
+    return fingerprint({"pipeline": local_config,
+        "metrics": CONVERSATION_METRICS_PROVENANCE.model_dump(mode="json"), "fragment": "v1"})
+
+
 def assemble(pipeline, account_id, catalog, cutoff, cancellation_check):
     """Recompute changed conversations; rebuild shared topology from all live parts."""
 
     state, reuse = ACTIVE_CONVERSATIONS.get() or ConversationBuild(), ACTIVE_REUSE.get()
-    config = fingerprint({"pipeline": pipeline.pipeline_config_digest,
-        "metrics": CONVERSATION_METRICS_PROVENANCE.model_dump(mode="json"), "fragment": "v1"})
+    config = conversation_config(pipeline)
     compact = CompactGraph(account_ref(account_id)) if state.compact else None
     check = lambda: check_cancelled(cancellation_check)
     fragments, enrichments, metrics = [], [], []

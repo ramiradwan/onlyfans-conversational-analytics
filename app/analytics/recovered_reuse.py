@@ -11,9 +11,9 @@ from app.analytics.cancellation import check_cancelled
 from app.analytics.compact_graph import CompactGraph
 from app.analytics.conversation_graph_units import create_graph_unit, graph_unit_ids
 from app.analytics.conversation_pages import PAGE_RECORDS
-from app.analytics.enrichment_cache import fingerprint
+from app.analytics.conversation_reuse import conversation_config
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
-from app.analytics.metrics import build_conversation_metrics, CONVERSATION_METRICS_PROVENANCE
+from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
 from app.canonical.read_models import AccountReadModel
 
@@ -25,8 +25,7 @@ def expected_units(pipeline, account, catalog, projection, references, cancellat
         by_conversation[item.conversation_ref].append(item)
     metrics = {item.conversation_ref: item for item in projection.conversation_metrics}
     chats = {conversation_ref(account, chat): chat for chat in catalog.digests}
-    config = fingerprint({'pipeline': pipeline.pipeline_config_digest,
-        'metrics': CONVERSATION_METRICS_PROVENANCE.model_dump(mode='json'), 'fragment': 'v1'})
+    config = conversation_config(pipeline)
     now = pipeline._retention_clock()
     cutoff = now - timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     if set(metrics) != {ref.header.conversation_ref for ref in references}:

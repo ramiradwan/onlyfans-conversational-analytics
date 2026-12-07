@@ -373,10 +373,8 @@ class AnalyticsPipeline:
                 if current is not None and self._expired(current):
                     self.projections.clear(creator_account_id)
                     current = None
-                # A forced build cannot take the no-op path. Keep one checked
-                # projection, rather than holding two complete copies of it.
-                existing = (current if force and current is not None
-                            else self.projections.get(creator_account_id))
+                # The matching read has already verified the full active generation.
+                existing = current if current is not None else self.projections.get(creator_account_id)
                 graph_revision = (None if force else self.graph.partition_revision(
                     account_ref(creator_account_id)
                 ))
