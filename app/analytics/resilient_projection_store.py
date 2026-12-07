@@ -318,7 +318,12 @@ class LazySQLiteAnalyticsProjectionStore:
         except ProjectionStorageUnavailable:
             self._mark_failed(store, account_id)
             raise
-        except _STORAGE_FAILURES:
+        except _STORAGE_FAILURES as error:
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                # An interruption is not a storage failure. The budget check or
+                # the enclosing SQL scope reports it to the caller.
+                budget.check()
+                raise
             self._mark_failed(store, account_id)
             raise ProjectionStorageUnavailable() from None
 

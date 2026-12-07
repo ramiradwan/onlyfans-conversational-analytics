@@ -887,3 +887,191 @@ def test_live_permission_identities_are_not_reused_between_questions(lazy_ready,
     monkeypatch.setattr(persistence,'private_file_identity',identity)
     for _ in range(2):assert ready.resources.execute(policy(),plan()).page.rows
     assert len(seen)==4
+
+
+LONG_READ = ("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<100000) "
+             "SELECT sum(n) FROM x")
+
+
+def _question_clock(patch):
+    """Give request budgets a clock that the test moves past their deadline."""
+    from functools import partial
+    from app.analytics import query_runtime
+    now = [0.0]
+    patch.setattr(query_runtime, 'AnalyticsQuestionService',
+                  partial(query_runtime.AnalyticsQuestionService, monotonic=lambda: now[0]))
+    return now
+
+
+def _stopped_read(connection, start, seen):
+    """Run a long read and call start once SQLite is executing it."""
+    from app.persistence import sqlite_api
+    connection.set_trace_callback(lambda statement: start() if 'RECURSIVE' in statement else None)
+    try:
+        connection.execute(LONG_READ).fetchone()
+    except sqlite_api.OperationalError as error:
+        seen.append(error.sqlite_errorname)
+        raise
+    finally:
+        connection.set_trace_callback(None)
+    raise AssertionError('the read was not interrupted')
+
+
+def _watched(lazy_ready):
+    ready, store = lazy_ready
+    told = []
+    store.set_failure_callback(told.append)
+    return ready, store, store._store, told
+
+
+def _outcome(response, ready, store, opened, told):
+    return (response.status_code, response.json()['detail']['code'], store._store is opened,
+            store._needs_recovery, len(told), ready.scheduler.request_recovery.await_count)
+
+
+def _malformed_page_error(path):
+    """Return the binding's own error for a damaged table page in a scratch file."""
+    from app.persistence import sqlite_api
+    db = sqlite_api.connect(str(path))
+    db.execute('CREATE TABLE t(x)')
+    db.executemany('INSERT INTO t VALUES (?)', [('x' * 500,)] * 50)
+    db.commit()
+    db.close()
+    damaged = bytearray(path.read_bytes())
+    damaged[4096:4112] = b'\xff' * 16
+    path.write_bytes(bytes(damaged))
+    db = sqlite_api.connect(str(path))
+    try:
+        db.execute('SELECT count(*) FROM t').fetchone()
+    except sqlite_api.DatabaseError as error:
+        return error
+    finally:
+        db.close()
+    raise AssertionError('the damaged page was read')
+
+
+def test_budget_stopped_canonical_read_does_not_mark_the_store(lazy_ready, monkeypatch):
+    from app.analytics.query_reader import _QuestionSession
+    ready, store, opened, told = _watched(lazy_ready)
+    seen = []
+    with monkeypatch.context() as patch:
+        now = _question_clock(patch)
+        def expire():
+            now[0] = 2.0
+        def stopped(session, question, budget):
+            _stopped_read(session.scope.connection, expire, seen)
+        patch.setattr(_QuestionSession, 'conversations', stopped)
+        response = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert seen == ['SQLITE_INTERRUPT']
+    assert _outcome(response, ready, store, opened, told) == (
+        503, 'analytics_question_limit_exceeded', True, False, 0, 0)
+    answer = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert answer.status_code == 200 and len(answer.json()['page']['rows']) == 2
+
+
+def test_budget_stopped_analytics_read_does_not_mark_the_store(lazy_ready, monkeypatch):
+    ready, store, opened, told = _watched(lazy_ready)
+    identity, calls, seen = store.database.store_identity, [], []
+    with monkeypatch.context() as patch:
+        now = _question_clock(patch)
+        def expire():
+            now[0] = 2.0
+        def stopped(*, connection):
+            calls.append(True)
+            if len(calls) == 1:
+                return identity(connection=connection)
+            _stopped_read(connection, expire, seen)
+        patch.setattr(store.database, 'store_identity', stopped)
+        response = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert len(calls) == 2 and seen == ['SQLITE_INTERRUPT']
+    assert _outcome(response, ready, store, opened, told) == (
+        503, 'analytics_question_limit_exceeded', True, False, 0, 0)
+    answer = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert answer.status_code == 200 and len(answer.json()['page']['rows']) == 2
+
+
+@pytest.mark.parametrize('expired', [False, True])
+def test_malformed_analytics_read_still_marks_the_store(lazy_ready, monkeypatch, tmp_path, expired):
+    ready, store, opened, told = _watched(lazy_ready)
+    error = _malformed_page_error(tmp_path / 'damaged.sqlite3')
+    assert error.sqlite_errorname == 'SQLITE_CORRUPT'
+    snapshot, calls = opened.question_snapshot, []
+    with monkeypatch.context() as patch:
+        now = _question_clock(patch)
+        def malformed(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                return snapshot(*args, **kwargs)
+            now[0] = 2.0 if expired else 0.0
+            raise error
+        patch.setattr(opened, 'question_snapshot', malformed)
+        response = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert len(calls) == 2
+    assert _outcome(response, ready, store, opened, told) == (
+        503, 'analytics_projection_storage_unavailable', False, True, 1, 1)
+
+
+def test_identity_mismatch_during_a_question_still_marks_the_store(lazy_ready, monkeypatch):
+    ready, store, opened, told = _watched(lazy_ready)
+    identity, calls = store.database.store_identity, []
+    def replaced(*, connection):
+        calls.append(True)
+        observed = identity(connection=connection)
+        return observed if len(calls) == 1 else (observed[0], 'replaced-store', *observed[2:])
+    with monkeypatch.context() as patch:
+        _question_clock(patch)
+        patch.setattr(store.database, 'store_identity', replaced)
+        response = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert len(calls) == 2
+    assert _outcome(response, ready, store, opened, told) == (
+        503, 'analytics_projection_storage_unavailable', False, True, 1, 1)
+
+
+@pytest.mark.parametrize('cause, answer', [
+    ('cancelled', 'analytics_question_cancelled'),
+    ('unexplained', 'analytics_question_result_invalid'),
+], ids=['cancelled', 'unexplained'])
+def test_interruption_with_budget_left_is_not_a_storage_failure(lazy_ready, monkeypatch, cause, answer):
+    from app.analytics.query_reader import _QuestionSession
+    ready, store, opened, told = _watched(lazy_ready)
+    seen = []
+    def evict():
+        ready.resources._policies.pop(ACCOUNT, None)
+    def stopped(session, question, budget):
+        connection = session.scope.connection
+        # Cancelled: another request evicts the account during the read and a later
+        # one admits it again before the store's handler runs. Unexplained: something
+        # other than the budget interrupts the read, so no error is saved.
+        start = evict if cause == 'cancelled' else connection._native.interrupt
+        try:
+            _stopped_read(connection, start, seen)
+        finally:
+            ready.resources._remember(policy())
+    with monkeypatch.context() as patch:
+        _question_clock(patch)
+        patch.setattr(_QuestionSession, 'conversations', stopped)
+        response = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert seen == ['SQLITE_INTERRUPT']
+    assert _outcome(response, ready, store, opened, told) == (503, answer, True, False, 0, 0)
+    later = ready.client.post('/api/v1/insights/questions', json=plan())
+    assert later.status_code == 200 and len(later.json()['page']['rows']) == 2
+
+
+def test_budget_stopped_read_outside_an_sql_scope_raises_the_budget_error(lazy_ready):
+    # No enclosing SQL scope translates this interruption, so the store's handler reports it.
+    _, store, opened, told = _watched(lazy_ready)
+    now, seen = [0.0], []
+    budget = QuestionBudget(QuestionLimits(), monotonic=lambda: now[-1])
+    def stop():
+        try:
+            budget.check()
+        except QuestionLimitExceeded:
+            return 1
+        return 0
+    database = store.question_connection_database(ACCOUNT, budget)
+    with pytest.raises(QuestionLimitExceeded):
+        with store.question_publications(ACCOUNT, budget), database.read() as connection:
+            connection.set_progress_handler(stop, 100)
+            _stopped_read(connection, lambda: now.append(2.0), seen)
+    assert seen == ['SQLITE_INTERRUPT']
+    assert (store._store is opened, store._needs_recovery, len(told)) == (True, False, 0)
