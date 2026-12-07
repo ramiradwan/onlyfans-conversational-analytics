@@ -1,7 +1,11 @@
 """Progress scopes and refusals with local fictional data and real durable grants."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 import json
+import threading
+import time
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 import pytest
@@ -59,6 +63,244 @@ def runner(x):
 
 def read(x):
     return x.service.read_recurring_mentions_progress(x.http_policy(), ACCOUNT)
+
+
+@contextmanager
+def bound_runtime(x):
+    """The runtime's own binding over the fixture's projection file, without its background loop."""
+    from app.analytics.factory import create_analytics_stores
+    from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime
+    from app.services.text_analysis_execution import execution_service
+
+    assert x.dependencies.close()
+    x.f.stores.projections.close()
+    stores = create_analytics_stores("sqlite", projections_path=x.f.stores.database.path,
+        canonical_database=x.repository.database, activation=x.f.repositories.projection_activation,
+        canonical_identity_reader=x.source.read_identity, lazy=True, retention_clock=lambda: x.f.clock.now)
+    configuration = FindingsConfiguration(dependencies=x.construct_dependencies, authorize=lambda _account: None,
+        execution=x.configuration, clock=lambda: x.f.clock.now)
+    owner = FindingsRuntime(x.source, SimpleNamespace(projections=stores.projections, enrichment=None),
+                            configuration, lambda _account: None)
+    try:
+        assert owner._bind()
+        binding = owner._dependencies.binding
+        assert binding.findings.database is binding.projections.database
+        yield SimpleNamespace(runtime=owner, binding=binding, store=stores.projections, service=execution_service())
+    finally:
+        assert owner._retire() and owner.abort()
+        stores.projections.close()
+
+
+def bound_read(bound, x):
+    return bound.service.read_recurring_mentions_progress(x.http_policy(), ACCOUNT)
+
+
+def test_progress_through_the_bound_runtime_matches_the_standalone_read(scope):
+    x = scope
+    runner(x).reconcile(ACCOUNT)
+    expected = read(x)
+    assert expected.discovered == expected.pending == 2
+    with bound_runtime(x) as bound:
+        assert bound.service.dependencies.findings is bound.binding.findings
+        assert bound_read(bound, x) == expected
+        assert read(x) == expected
+
+
+@contextmanager
+def held_elsewhere(enter, *, seconds=5, until=lambda: False):
+    """Another thread enters enter() and stays until until() is true, the seconds pass or the block ends."""
+    entered, leave, state = threading.Event(), threading.Event(), {"released": False}
+
+    def hold():
+        with enter():
+            entered.set()
+            deadline = time.monotonic() + seconds
+            while not leave.is_set() and not until() and time.monotonic() < deadline:
+                time.sleep(.01)
+            state["released"] = True
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert entered.wait(5)
+        yield state
+    finally:
+        leave.set()
+        holder.join(10)
+
+
+def test_bound_progress_waits_for_the_store_lock_and_never_for_the_gate(scope, monkeypatch):
+    from app.analytics import recurring_mentions_progress
+    from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded
+
+    x = scope
+    runner(x).reconcile(ACCOUNT)
+    expected = read(x)
+    budgets, errors, statements = [], [], []
+
+    class RecordedBudget(QuestionBudget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            budgets.append(self)
+
+    def observe(*args, original=recurring_mentions_progress.observe):
+        try:
+            return original(*args)
+        except Exception as error:
+            errors.append(error)
+            raise
+
+    def spent():
+        if not budgets:
+            return False
+        try:
+            budgets[-1].check()
+        except QuestionLimitExceeded:
+            return True
+        return False
+
+    monkeypatch.setattr(recurring_mentions_progress, "QuestionBudget", RecordedBudget)
+    monkeypatch.setattr(recurring_mentions_progress, "observe", observe)
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    with bound_runtime(x) as bound, execution_http_client(x, service=bound.service, app=app) as client:
+        database = bound.binding.store.database
+        original = database.read_snapshot
+
+        @contextmanager
+        def traced():
+            with original() as connection:
+                connection.set_trace_callback(statements.append)
+                yield connection
+
+        monkeypatch.setattr(database, "read_snapshot", traced)
+        # The gate stays held while the read answers.
+        with held_elsewhere(lambda: bound.binding.service.gate) as gate:
+            assert bound_read(bound, x) == expected
+            assert not gate["released"]
+        # A short store lock hold delays the read, which answers once the lock is free.
+        with held_elsewhere(bound.store.lifecycle_store, seconds=.5) as lock:
+            assert bound_read(bound, x) == expected
+            assert lock["released"]
+        assert statements and not errors
+        # A store lock hold that outlasts the budget. The read is refused before its first statement.
+        budgets.clear()
+        statements.clear()
+        with held_elsewhere(bound.store.lifecycle_store, seconds=10, until=spent):
+            result = client.get(PATH)
+        assert result.status_code == 503 and result.headers["cache-control"] == "no-store"
+        assert result.json()["detail"] == {"code": "recurring_mentions_progress_unavailable"}
+        assert [type(error) for error in errors] == [QuestionLimitExceeded]
+        assert len(budgets) == 1 and statements == []
+
+
+@pytest.mark.parametrize("change", ["close", "swap"])
+def test_bound_progress_is_unavailable_when_the_store_changes_during_the_read(scope, monkeypatch, change):
+    from app.analytics import recurring_mentions_progress
+    from app.analytics.errors import ProjectionStorageUnavailable
+
+    x = scope
+    runner(x).reconcile(ACCOUNT)
+    reading, resume, observed = threading.Event(), threading.Event(), {}
+    original = recurring_mentions_progress.incoming_participant_times
+
+    def paused(*args):
+        reading.set()
+        observed["resumed"] = resume.wait(10)
+        return original(*args)
+
+    def lifecycle(owner, store):
+        if not reading.wait(10):
+            return
+        if change == "close":
+            owner.close()
+        else:
+            owner._mark_failed(store, None)
+            try:
+                owner.ensure_ready()
+            except ProjectionStorageUnavailable:
+                observed["recovery"] = "refused"
+        resume.set()
+
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    with bound_runtime(x) as bound, execution_http_client(x, service=bound.service, app=app) as client:
+        assert client.get(PATH).status_code == 200
+        monkeypatch.setattr(recurring_mentions_progress, "incoming_participant_times", paused)
+        worker = threading.Thread(target=lifecycle, args=(bound.store, bound.binding.store))
+        worker.start()
+        try:
+            result = client.get(PATH)
+        finally:
+            resume.set()
+            worker.join(15)
+        assert result.status_code == 503 and result.headers["cache-control"] == "no-store"
+        assert result.json()["detail"] == {"code": "recurring_mentions_progress_unavailable"}
+        # The lifecycle operation finished while the read waited inside its snapshot.
+        # A blocked operation would leave the read to resume only when its wait expires.
+        assert observed["resumed"] is True
+        if change == "swap":
+            # Recovery cannot move the file under an open read. It is refused and retried.
+            assert observed["recovery"] == "refused"
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    bound.store.ensure_ready()
+                    break
+                except ProjectionStorageUnavailable:
+                    assert time.monotonic() < deadline
+                    time.sleep(.05)
+            with bound.store.lifecycle_store() as replacement:
+                assert replacement is not None and replacement is not bound.binding.store
+            assert client.get(PATH).status_code == 503
+
+
+@pytest.mark.parametrize("failure", [None, "closed", "recovering", "replaced", "erasing",
+                                     "configuration", "database", "os"])
+def test_http_progress_through_the_bound_runtime(scope, monkeypatch, failure):
+    from app.analytics.errors import ProjectionStorageUnavailable
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence import sqlite_api
+    from app.persistence.database import SQLiteConfigurationError
+
+    x = scope
+    runner(x).reconcile(ACCOUNT)
+    expected = read(x).model_dump(mode="json")
+    injected = {"configuration": SQLiteConfigurationError("fictional"),
+                "database": sqlite_api.DatabaseError("fictional"), "os": OSError("fictional")}
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    with bound_runtime(x) as bound, execution_http_client(x, service=bound.service, app=app) as client:
+        owner, store = bound.store, bound.binding.store
+        raised = ProjectionStorageUnavailable
+        if failure == "closed":
+            owner.close()
+        elif failure in ("recovering", "replaced"):
+            owner._mark_failed(store, None)
+            if failure == "replaced":
+                owner.ensure_ready()
+        elif failure == "erasing":
+            with bound.binding.findings.database.transaction() as db:
+                db.execute("INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase) "
+                           "VALUES(?,1,0,'index')", (account_ref(ACCOUNT),))
+            raised = ValueError
+        elif failure is not None:
+            def refused():
+                raise injected[failure]
+
+            monkeypatch.setattr(store.database, "read_snapshot", refused)
+            raised = type(injected[failure])
+        # An exception the endpoint does not answer would leave the client call here, as a server error.
+        result = client.get(PATH)
+        if failure is not None:
+            with pytest.raises(raised):
+                bound_read(bound, x)
+    assert result.headers["cache-control"] == "no-store"
+    if failure is None:
+        assert result.status_code == 200 and result.json() == expected
+    else:
+        assert result.status_code == 503
+        assert result.json()["detail"] == {"code": "recurring_mentions_progress_unavailable"}
 
 
 def test_progress_observes_only_eligible_inbound_messages_without_publication(scope):
