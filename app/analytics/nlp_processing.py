@@ -96,6 +96,8 @@ def infer_source(profile, original, execute, *, cancelled, remaining_ms, failure
 class _CancellationState:
     error: Exception | None = None
     observed: bool = False
+    full_runs: int = 0
+    cheap_reads: int = 0
 
 
 @dataclass(slots=True)
@@ -400,9 +402,14 @@ class FindingsRunner(FindingsReadContext):
             return None, True
         return _PendingSource(claim, location, original, work, _CancellationState(), []), False
 
-    def _source_cancelled(self, account_id, profile, pending):
-        self.authorize(account_id)
+    def _source_cancelled(self, account_id, profile, pending, *, polled=False):
         cancellation = pending.cancellation
+        if polled:
+            # Polling waits read only the in-process flags between full checks.
+            cancellation.cheap_reads += 1
+        else:
+            cancellation.full_runs += 1
+            self.authorize(account_id)
         if cancellation.observed:
             return True
         try:
@@ -412,6 +419,8 @@ class FindingsRunner(FindingsReadContext):
         except Exception as error:
             cancellation.error = error
             raise
+        if polled:
+            return False
         stopped = (not self.findings.valid_claim(pending.claim) or not self.execution_ready(profile)
                 or (self.dependencies is not None and not self.dependencies.ready(profile)))
         if not stopped and pending.work is not None:
@@ -482,6 +491,7 @@ class FindingsRunner(FindingsReadContext):
             if pending.work is not None and not self.execution_ready(profile):
                 return False
             cancelled = lambda:self._source_cancelled(account_id,profile,pending)
+            cancelled.poll = lambda:self._source_cancelled(account_id,profile,pending,polled=True)
             if pending.work is not None and self.dependencies is not None:
                 if not self.dependencies.ready(profile):
                     return False
@@ -557,6 +567,8 @@ class FindingsRunner(FindingsReadContext):
                                 any(task.task=='message_topics' for task in component.tasks)))
                         cancelled = lambda:(self._source_cancelled(account_id,profile,pending)
                                               or time.monotonic() >= turn_deadline)
+                        cancelled.poll = lambda:(self._source_cancelled(account_id,profile,pending,polled=True)
+                                                 or time.monotonic() >= turn_deadline)
                         for component in components:
                             if time.monotonic() >= turn_deadline or cancelled():
                                 return completed
@@ -598,12 +610,13 @@ class FindingsRunner(FindingsReadContext):
             if work is not None:
                 value = min(value, int((work.attempt.lease_expires_at-self.canonical_execution.repository.clock())*1000))
             return value
-        def check():
-            stopped = cancelled()
+        def check(polled=False):
+            stopped = cancelled.poll() if polled else cancelled()
             if cancellation.error is not None:
                 self.authorize(original.account_id)
                 raise cancellation.error
             return stopped
+        check.poll = lambda: check(True)
         return infer_source(profile, original, self.adapter if bound_adapter is None else bound_adapter,
                             cancelled=check, remaining_ms=remaining)
 
