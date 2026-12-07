@@ -1,6 +1,7 @@
 """Small executable collector checks; these are not capacity measurements."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 
@@ -31,6 +32,31 @@ def configuration(tmp_path, mode, case="empty"):
             "subject_sha256": q.digest(subject), "messages": 1000, "case": case,
             "state": "fresh", "repeat": 0, "known_kinds": True,
             "entry_point": str(ROOT / "tools/qualify_analytics_baseline.py")}
+
+
+def visibility_failure(manifest, job, report):
+    """The collector's own reason as text. Pytest shortens a message that is not text."""
+    keys = ("error_type", "error", "stopped_after_verified_failure", "unexecuted_cases",
+            "scheduler_closed", "detached_workers", "backlog", "restart_scheduler_closed",
+            "restart_detached_workers", "restart_backlog")
+    def since(value, started):
+        return round(value - started, 4) if q.finite(value) and q.finite(started) else None
+    probes = []
+    for probe in report.get("probes", []):
+        clocks = probe.get("clocks", {})
+        started = clocks.get("operation_started")
+        probes.append({
+            "case": probe.get("case"),
+            "reasons": q.check_visibility_probe(manifest, job.split("/")[1], probe),
+            "clocks": {name: since(value, started) for name, value in clocks.items()},
+            "activations": [since(event.get("at"), started) for event in probe.get("publication_events", [])
+                            if event.get("stage") == "activated"],
+            "observations": sorted({str((item.get("error"), item.get("current")))
+                                    for item in probe.get("availability_observations", [])}),
+            **{name: probe.get(name) for name in ("backlog_before", "backlog_after", "valid_current_result",
+                                                  "cleanup_complete", "stale_reference_rejected")}})
+    return json.dumps({"collector": {key: report[key] for key in keys if key in report},
+                       "probes": probes}, sort_keys=True, default=str)
 
 
 def raw_result(tmp_path, config, report):
@@ -106,8 +132,9 @@ def test_visibility_restarts_the_interpreter_not_only_backend_objects(tmp_path, 
     budget = StateBudget(config["execution_schedule"], started=time.monotonic(), token="test-owner")
     report = collect(config)
     ended = time.monotonic()
+    # Check the collector's own reason first. The state budget only reports a missing state.
+    assert report["complete"], visibility_failure(config["manifest"], config["job"], report)
     budget.poll(ended, finished=True)
-    assert report["complete"], report
     assert len(set(report["runtime_processes"])) == 2
     assert report["probes"][-1]["process_instance"] != report["probes"][0]["process_instance"]
     assert not q.check_visibility(config["manifest"], "visibility/reference-windows-16g/0", report), report
