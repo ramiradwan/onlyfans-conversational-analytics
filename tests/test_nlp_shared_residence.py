@@ -640,6 +640,249 @@ def test_turn_retains_typed_failures_without_breaking_scope(turn_sources,monkeyp
     assert all(task.result.payload.outcome=='failed' for record in saved_records(x) for task in record.tasks)
 
 
+def add_sources(x, count):
+    from tests.continuous_analytics_fixture import advance, insert_message
+    with x.f.repositories.database.transaction() as db:
+        for i in range(count):
+            insert_message(db, 'chat-0', f'added-{i}', x.f.clock.now-timedelta(days=1), i+2,
+                           text=f'Original studio photo {i}')
+        advance(db)
+
+
+def count_claims(x, monkeypatch):
+    """Record every claim call and return the claims that succeeded."""
+    calls, claims, original = [], [], x.runner.findings.claim
+    def claim(*args, **kwargs):
+        calls.append(True)
+        value = original(*args, **kwargs)
+        if value is not None:
+            claims.append(value)
+        return value
+    monkeypatch.setattr(x.runner.findings, 'claim', claim)
+    return calls, claims
+
+
+@pytest.mark.parametrize(('retained', 'expected'), [('mentions', 4), ('joint', 2), ('split', 2)], indirect=['retained'])
+def test_extended_turn_keeps_each_source_independent(turn_sources, expected):
+    e, x = turn_sources
+    add_sources(x, 2)
+    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    records = saved_records(x)
+    assert len({record.source.source_ref for record in records}) == expected
+    assert len(rows(x, 'knowledge_jobs')) == expected
+    assert names(e).count('open') == names(e).count('close') == 1
+
+
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_mention_turn_yields_before_another_claim(turn_sources, monkeypatch):
+    from app.analytics import nlp_processing
+    _, x = turn_sources
+    monkeypatch.setattr(nlp_processing, 'NEXT_SOURCE_SECONDS', 0)
+    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert len(saved_records(x)) == 1
+    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert len(saved_records(x)) == 2
+    with pytest.raises(ValueError, match='nlp_turn_limit'):
+        x.runner.process_batch(ACCOUNT, maximum=65)
+
+
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_mention_residence_admits_no_source_after_ninety_seconds(turn_sources, monkeypatch):
+    from app.analytics import nlp_processing
+    e, x = turn_sources
+    add_sources(x, 4)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(nlp_processing, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    _, claims = count_claims(x, monkeypatch)
+    e.engine.hook = lambda name, *_: setattr(clock, 'now', clock.now+30) if name == 'analyze' else None
+    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    # Sources start at 0, 30 and 60 seconds. A fourth would start at 90.
+    assert len(claims) == len(saved_records(x)) == 3 and clock.now == 190.0
+    assert names(e).count('open') == names(e).count('close') == 1
+
+
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_mention_residence_still_ends_at_the_turn_limit(turn_sources, monkeypatch):
+    from app.analytics import nlp_processing
+    e, x = turn_sources
+    add_sources(x, 4)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(nlp_processing, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(nlp_processing, 'NEXT_SOURCE_SECONDS', 1000)
+    _, claims = count_claims(x, monkeypatch)
+    calls = []
+    def advance(name, request, *_):
+        if name == 'analyze':
+            calls.append(request)
+            clock.now += 25
+    e.engine.hook = advance
+    with pytest.raises(AssertionError):
+        x.runner.process_batch(ACCOUNT, maximum=64)
+    # The fifth source starts with 20 of the 120 seconds left and is cancelled when they run out.
+    assert len(calls) == len(claims) == 5 and calls[-1].deadline_ms <= 20_000
+    assert len(saved_records(x)) == 4 and names(e)[-1] == 'close'
+
+
+@pytest.mark.parametrize('condition', ['erasure', 'paused', 'profile', 'authority', 'licence',
+                                       'stopping', 'unavailable', 'stop_requested'])
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_mention_residence_ends_before_next_claim(turn_sources, monkeypatch, condition):
+    from app.analytics.nlp_erasure import FindingsErasure
+    from app.nlp.profiles import read_profile
+    from tests.test_nlp_canonical_execution import ROOT
+    e, x = turn_sources
+    add_sources(x, 3)
+    calls, _ = count_claims(x, monkeypatch)
+    stop, refused, changed = [False], [False], []
+    x.runner.cancellation_check = lambda: stop[0]
+
+    def authorize(_):
+        if refused[0]:
+            raise ValueError('synthetic_authority_refusal')
+    x.runner.authorize = authorize
+
+    def change():
+        if condition == 'erasure':
+            FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.f.clock.now).step(
+                ACCOUNT, x.f.source.read_identity(ACCOUNT).revision, account_wide=1)
+        elif condition == 'paused':
+            x.runner.findings.mode(ACCOUNT, 'paused')
+        elif condition == 'profile':
+            x.runner.findings.select(ACCOUNT, read_profile((ROOT/'shared/nlp/v2/fixtures/joint-profile.json').read_bytes()))
+        elif condition == 'authority':
+            refused[0] = True
+        elif condition == 'licence':
+            with x.auth.database.transaction() as db:
+                db.execute("UPDATE text_analysis_authority_references SET state='revoked' WHERE reference_id=?",
+                           (x.context.reference_id,))
+        elif condition == 'stopping':
+            e.service.stopping.set()
+        elif condition == 'unavailable':
+            e.service.blocked = True
+        else:
+            stop[0] = True
+
+    release = x.runner.findings.release
+    def released(claim):
+        # The release that settles the third source is the last step before the next turn of the loop.
+        release(claim)
+        if not changed and len(saved_records(x)) == 3:
+            changed.append(True)
+            change()
+    monkeypatch.setattr(x.runner.findings, 'release', released)
+    raised = {'authority': 'synthetic_authority_refusal', 'licence': 'text_analysis_reference_unavailable'}
+    if condition in raised:
+        with pytest.raises(ValueError, match=raised[condition]):
+            x.runner.process_batch(ACCOUNT, maximum=64)
+    else:
+        assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert changed and len(calls) == len(saved_records(x)) == 3
+    assert len(rows(x, 'knowledge_jobs')) == 3
+    assert names(e).count('open') == 1 and names(e)[-1] == 'close'
+
+
+@pytest.mark.parametrize('failure', ['transport', 'authority', 'licence', 'cancel'])
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_failed_later_source_leaves_earlier_sources_sealed(turn_sources, monkeypatch, failure):
+    e, x = turn_sources
+    add_sources(x, 3)
+    _, claims = count_claims(x, monkeypatch)
+    calls, failed = [], [False]
+
+    def authorize(_):
+        if failed[0] and failure == 'authority':
+            raise ValueError('synthetic_authority_refusal')
+    x.runner.authorize = authorize
+    x.runner.cancellation_check = lambda: failed[0] and failure == 'cancel'
+
+    def fail(name, request, *_):
+        if name == 'analyze':
+            calls.append(request)
+            if len(calls) == 4:
+                failed[0] = True
+                if failure == 'transport':
+                    raise ValueError('nlp_transport_failure')
+                if failure == 'licence':
+                    with x.auth.database.transaction() as db:
+                        db.execute("UPDATE text_analysis_authority_references SET state='revoked' WHERE reference_id=?",
+                                   (x.context.reference_id,))
+    e.engine.hook = fail
+    expected = {'transport': 'nlp_transport_failure', 'authority': 'synthetic_authority_refusal',
+                'licence': 'text_analysis_reference_unavailable'}
+    with pytest.raises(AssertionError if failure == 'cancel' else ValueError, match=expected.get(failure)):
+        x.runner.process_batch(ACCOUNT, maximum=64)
+    records = saved_records(x)
+    assert len(calls) == len(claims) == 4 and len(records) == 3
+    assert {record.source.source_ref for record in records} == {claim.source_ref for claim in claims[:3]}
+    assert all(len(record.tasks) == len(x.profile.bindings) for record in records)
+    assert sum(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs')) == 3
+    assert len(rows(x, 'knowledge_members')) == 3
+    with x.f.stores.database.read() as db:
+        assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
+    assert names(e).count('open') == 1 and names(e)[-1] == 'close'
+
+
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_waiting_turn_ends_mention_residence_before_next_claim(turn_sources, monkeypatch):
+    e, x = turn_sources
+    add_sources(x, 3)
+    calls, claims = count_claims(x, monkeypatch)
+    checks = []
+
+    def waiting():
+        # The other turn starts waiting while the second source runs.
+        checks.append(len(calls))
+        return len(checks) == 2
+    assert x.runner.process_batch(ACCOUNT, maximum=64, yield_check=waiting)
+    assert checks == [1, 2] and len(calls) == len(claims) == len(saved_records(x)) == 2
+    assert len(rows(x, 'knowledge_jobs')) == 2
+    assert names(e).count('open') == 1 and names(e)[-1] == 'close'
+
+
+@pytest.mark.parametrize('checked', [False, True])
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_mention_residence_without_waiting_turn_runs_as_before(turn_sources, monkeypatch, checked):
+    e, x = turn_sources
+    add_sources(x, 3)
+    calls, claims = count_claims(x, monkeypatch)
+    checks = []
+    options = {'yield_check': lambda: checks.append(len(calls)) or False} if checked else {}
+    assert x.runner.process_batch(ACCOUNT, maximum=64, **options)
+    # Five sources, then a claim that finds none.
+    assert len(calls) == 6 and len(claims) == len(saved_records(x)) == len(rows(x, 'knowledge_jobs')) == 5
+    assert names(e).count('open') == names(e).count('close') == 1
+    assert checks == ([1, 2, 3, 4, 5] if checked else [])
+
+
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_yield_check_runs_once_per_later_claim_and_never_inside_a_source(turn_sources, monkeypatch):
+    e, x = turn_sources
+    add_sources(x, 2)
+    calls, _ = count_claims(x, monkeypatch)
+    inside, checks, polled = [False], [], []
+    source_cancelled = x.runner._source_cancelled
+
+    def observed(*args, **kwargs):
+        polled.append(kwargs.get('polled', False))
+        return source_cancelled(*args, **kwargs)
+    monkeypatch.setattr(x.runner, '_source_cancelled', observed)
+
+    def analyze(name, request, args, kwargs):
+        if name == 'analyze':
+            inside[0] = True
+            # The reply wait polls the source check. A full check precedes each submission.
+            assert not any(args[0].poll() for _ in range(3)) and not args[0]()
+            inside[0] = False
+    e.engine.hook = analyze
+
+    def waiting():
+        checks.append((len(calls), inside[0]))
+        return False
+    assert x.runner.process_batch(ACCOUNT, maximum=64, yield_check=waiting)
+    assert len(calls) == 5 and len(saved_records(x)) == 4 and True in polled
+    assert checks == [(1, False), (2, False), (3, False), (4, False)]
+
+
 class Ticks:
     """Monotonic test time in whole milliseconds. Only held waits advance it."""
     def __init__(self):
@@ -746,7 +989,21 @@ def channel(tmp_path, request, monkeypatch):
         document['resources'].update(temporary_bytes=8192, installed_bytes=4096)
         return read_profile(json.dumps(document)), payloads
 
-    e = Environment(tmp_path/'dependencies', profile_factory=larger if getattr(request, 'param', None) == 'larger' else None)
+    def mentions(kind):
+        # The concept mentions subset of the joint profile, as the retained fixture builds it.
+        import json
+        from app.nlp.profiles import read_profile
+        profile, payloads = example(kind)
+        document = profile.model_dump(mode='json')
+        document.update(schema_version='nlp-profile.v3', revision='mentions')
+        document['bindings'] = [b for b in document['bindings'] if b['task'] == 'concept_mentions']
+        component = document['components'][0]
+        component['tasks'] = [t for t in component['tasks'] if t['task'] == 'concept_mentions']
+        component['executed_labels'] = [l for l in component['executed_labels'] if l['task'] == 'concept_mentions']
+        return read_profile(json.dumps(document)), payloads
+
+    factory = {'larger': larger, 'mentions': mentions}.get(getattr(request, 'param', None))
+    e = Environment(tmp_path/'dependencies', profile_factory=factory)
     e.selected()
     e.ticks, e.launcher = Ticks(), Launcher(e.profile)
     e.service.engine = ProcessEngineProvider(e.launcher, resource_policy=e.policy, monotonic=e.ticks)
@@ -880,6 +1137,7 @@ def test_runner_stop_flag_set_during_wait_is_seen_on_next_pass(channel_sources, 
     assert not saved_records(x)
 
 
+@pytest.mark.parametrize('channel', [None, 'mentions'], indirect=True)
 @pytest.mark.parametrize('point', ['rpc_submitted', 'rpc_replied', 'scope_dispatch', 'scope_prepared',
     'scope_replied', 'infer_before', 'infer_after', 'finish_record', 'finish_seal', 'prepare_authorize'])
 def test_decision_point_runs_full_source_check_within_the_allowance(channel_sources, monkeypatch, point):
@@ -887,6 +1145,10 @@ def test_decision_point_runs_full_source_check_within_the_allowance(channel_sour
     from app.nlp.child_client import ChildClient
     from app.services.nlp_dependencies import DependencyService
     e, x = channel_sources
+    # A mention-only residence runs past the two sources where other profiles stop.
+    count = 5 if [b.task for b in x.profile.bindings] == ['concept_mentions'] else 2
+    if count > 2:
+        add_sources(x, count-2)
     calls, authorized, states = [], [], {}
     original, authorize = x.runner._source_cancelled, x.runner.authorize
 
@@ -902,14 +1164,17 @@ def test_decision_point_runs_full_source_check_within_the_allowance(channel_sour
     monkeypatch.setattr(x.runner, '_source_cancelled', recorded)
     x.runner.authorize = recorded_authorize
     HeldReply(monkeypatch, e.ticks, due_ms=100)
-    assert x.runner.process_batch(ACCOUNT)
-    assert e.ticks.ms == 200 and len(saved_records(x)) == 2
-    first, second = dict.fromkeys(ref for _, ref, _ in calls)
-    for ref in (first, second):
+    assert x.runner.process_batch(ACCOUNT, maximum=64 if count > 2 else 2)
+    assert e.ticks.ms == 100*count and len(saved_records(x)) == count
+    refs = list(dict.fromkeys(ref for _, ref, _ in calls))
+    assert len(refs) == count
+    for ref in refs:
         assert states[ref].full_runs == sum(not polled for polled, owner, _ in calls if owner == ref)
         assert states[ref].cheap_reads == sum(polled for polled, owner, _ in calls if owner == ref) > 0
-    # The second source runs while the scope's last full run is less than a second old.
-    full = [found for polled, ref, found in calls if not polled and ref == second]
+        # Each source begins with a full run.
+        assert not next(polled for polled, owner, _ in calls if owner == ref)
+    # Each later source runs while the scope's last full run is less than a second old.
+    later = [[found for polled, owner, found in calls if not polled and owner == ref] for ref in refs[1:]]
     submitted, replied = (lines_of(ChildClient._rpc, text)[0] for text in (
         'if not closing and (self._stopping.is_set() or (cancelled is not None and cancelled())):',
         'stop = self._stopping.is_set() or cancelled()'))
@@ -928,9 +1193,9 @@ def test_decision_point_runs_full_source_check_within_the_allowance(channel_sour
         'finish_seal': ('nlp_processing.py', '_finish_source', finish[1])}
     if point == 'prepare_authorize':
         prepared, = lines_of(FindingsRunner._prepare_source, 'self.authorize(account_id)')
-        assert sum(('nlp_processing.py', '_prepare_source', prepared) in found for found in authorized) == 2
+        assert sum(('nlp_processing.py', '_prepare_source', prepared) in found for found in authorized) == count
     else:
-        assert any(sites[point] in found for found in full)
+        assert all(any(sites[point] in found for found in full) for full in later)
 
 
 @pytest.mark.parametrize('withdrawal', ['authority', 'readiness'])

@@ -23,7 +23,7 @@ from app.analytics.errors import (
 )
 from app.analytics.nlp_findings_store import MAX_ACCOUNTS
 from app.analytics.nlp_dependency_runtime import DependencyRuntime
-from app.analytics.nlp_processing import FindingsRunner
+from app.analytics.nlp_processing import MENTION_RESIDENCE_SOURCES, FindingsRunner
 from app.analytics.nlp_execution import require_findings_execution
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionCancelled
@@ -74,6 +74,7 @@ class _EnrollmentRunner:
     binding: LicensedFindingsBinding
     runner: FindingsRunner
     after_job: str = ''
+    completed: bool = False
 
 
 class _GatedPipeline:
@@ -159,6 +160,7 @@ class FindingsRuntime:
         self._preview_owner = None
         self._preview_page = deque()
         self._after_preview = ''
+        self._preview_stalled = False
         self._prefer_preview = True
         self._accounts = deque(maxlen=MAX_ACCOUNTS)
         self._published = OrderedDict()
@@ -218,6 +220,7 @@ class FindingsRuntime:
         self._preview_service = self._preview_owner = None
         self._preview_page.clear()
         self._after_preview = ''
+        self._preview_stalled = False
         self._runner = None
         self._accounts.clear()
         self._published.clear()
@@ -362,11 +365,21 @@ class FindingsRuntime:
             self._after_preview = page[-1].job_id if len(page) == 64 else ''
             self._preview_page.extend(page)
         if not self._preview_page:
+            self._preview_stalled = False
             return False
         started = time.monotonic()
-        binding = self._preview_service.bind_pending(self._preview_page.popleft())
-        self._preview_owner.run(binding, started_at=started)
+        locator = self._preview_page.popleft()
+        self._preview_stalled = True
+        binding = self._preview_service.bind_pending(locator)
+        self._preview_stalled = self._preview_owner.run(binding, started_at=started) is None
         return True
+
+    def _preview_pending(self):
+        # After a failed start, pending previews wait for the next preview turn.
+        if self._preview_stalled:
+            return False
+        # An empty page costs one bounded read. The next preview turn pages the queue as before.
+        return bool(self._preview_page) or bool(self._preview_service.pending_locators(limit=1))
 
     def _legacy_turn(self):
         runner = self._runner
@@ -495,7 +508,11 @@ class FindingsRuntime:
                             pass
                         return self._stop.is_set()
                     self._service.prepare_installed(digest, cancellation_check=cancelled)
-                runner.process_batch(account)
+                waiting = {} if self._preview_service is None else {'yield_check': self._preview_pending}
+                # Calls stay short until one completes a source, so a new entry publishes its first results early.
+                maximum = MENTION_RESIDENCE_SOURCES if entry.completed else 2
+                if runner.process_batch(account, maximum=maximum, **waiting):
+                    entry.completed = True
             except ValueError:
                 runner.authorize(account)
                 with service.retained_visibility(binding):

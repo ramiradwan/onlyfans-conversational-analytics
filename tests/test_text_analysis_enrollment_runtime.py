@@ -337,6 +337,31 @@ async def test_before_first_child_projection_loss_discovers_canonical_enrollment
 
 
 @pytest.mark.asyncio
+async def test_enrollment_turn_offers_the_mention_residence_limit(tmp_path,monkeypatch):
+    offered=[]
+    original_batch=FindingsRunner.process_batch
+    def batch(runner,account,**kwargs):
+        offered.append((kwargs,None))
+        offered[-1]=(kwargs,original_batch(runner,account,**kwargs))
+        return offered[-1][1]
+    monkeypatch.setattr(FindingsRunner,'process_batch',batch)
+    x=make_execution_fixture(tmp_path,'joint')
+    verified_grants(monkeypatch,x)
+    try:
+        x.service.command(x.http_policy(),command(x))
+        async with configured_execution_runtime(x,tmp_path/'limit-runtime.sqlite3') as (owned,service):
+            await eventually(lambda: published(owned,service) and len(offered) >= 2)
+            # Without a preview service the turn passes no yield check.
+            assert owned.findings._preview_service is None
+            calls=list(offered)
+            # The first call completes both sources under the short limit. Later calls offer the residence.
+            assert calls[0]==({'maximum':2},True) and all(kwargs=={'maximum':64} for kwargs,_ in calls[1:])
+            assert len(canonical(x)) == 2
+    finally:
+        close_execution_fixture(x)
+
+
+@pytest.mark.asyncio
 async def test_paused_projection_loss_replays_without_profile_cache_engine_or_module(tmp_path,monkeypatch):
     x=make_execution_fixture(tmp_path)
     verified_grants(monkeypatch,x)
