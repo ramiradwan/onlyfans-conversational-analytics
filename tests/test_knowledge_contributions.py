@@ -6,7 +6,8 @@ from datetime import timedelta
 import hashlib
 import json
 from pathlib import Path
-from uuid import uuid4
+import random
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -24,6 +25,7 @@ from app.nlp import v2
 from app.nlp.profiles import read_profile
 from app.persistence.backup import backup_canonical_database, verify_backup
 from app.persistence.contributions import ContributionRepository
+from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, IdentityAccountAuthority, RuntimePolicy
@@ -561,3 +563,88 @@ def test_identical_record_keeps_live_exact_origin_and_refuses_unknown_owner(data
     with f.stores.database.read() as db, pytest.raises(ValueError, match='checker_unavailable'):
         checked_snapshot(db, frozen)
     f.stores.database.bind_contribution_origins(original, repo.origin_epoch)
+
+
+class _Rollback(Exception):
+    pass
+
+
+def _plan(db, statement, parameters=()):
+    return ' | '.join(row[3] for row in db.execute('EXPLAIN QUERY PLAN ' + statement, parameters))
+
+
+def _executed(db, call):
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+        call()
+    finally:
+        db.set_trace_callback(None)
+    return statements
+
+
+_JOB = ('INSERT INTO knowledge_jobs(job_id,installation_id,request_id,contribution_id,creator_account_id,spec,'
+        "spec_sha256,profile,state,lease_expires_at,created_at) VALUES(?,?,?,?,'generated',?,'x',?,?,?,0)")
+_ENROLLMENT = ('INSERT INTO text_analysis_enrollments(enrollment_id,installation_id,external_key,creator_account_id,'
+               "principal_id,meaning,meaning_sha256,context,state,created_at) "
+               "VALUES(?,?,?,'generated','principal',?,'x',?,'retired',0)")
+_INTENT = ('INSERT INTO text_analysis_intents(job_id,contribution_id,installation_id,external_key,enrollment_id,'
+           'slot_sha256,creator_account_id,principal_id,authority_kind,reference_id,compact_jws_sha256,context,'
+           'meaning_sha256,spec_sha256,scope_sha256,parameter_sha256,state,confirmation,preview_selection_policy,'
+           "created_at) VALUES(?,?,?,?,?,?,'generated','principal',?,'r','x',?,'x','x','x','x',?,?,?,0)")
+
+
+# The pending preview read before the preview index. It stays here as the oracle.
+OLD_PENDING = ('SELECT i.*,c.document_sha256 FROM text_analysis_intents i '
+               'JOIN knowledge_jobs j USING(job_id) JOIN text_analysis_preview_capsules c USING(job_id) '
+               "WHERE i.installation_id=? AND i.authority_kind='preview' AND i.job_id>? "
+               "AND (j.state='pending' OR (j.state='running' AND j.lease_expires_at<=?)) ORDER BY i.job_id LIMIT ?")
+
+
+def test_pending_preview_read_matches_the_old_statement_and_reads_the_preview_index(data):
+    repo = data[1]
+    store, rng, now = TextAnalysisPreviewStore(repo), random.Random(9), repo.clock()
+    installations, jobs = ('installation', 'second-installation', 'third-installation'), []
+    with repo.database.transaction() as db:
+        for installation in installations:
+            enrollment = f'{installation}-enrollment'
+            db.execute(_ENROLLMENT, (enrollment, installation, enrollment, b'meaning', b'context'))
+            for _ in range(40):
+                job, contribution = (str(UUID(int=rng.getrandbits(128), version=4)) for _ in range(2))
+                preview = rng.random() < 0.5
+                state = rng.choice(('prepared', 'pending', 'running', 'committed', 'failed'))
+                retained = rng.random() < 0.9
+                if retained:
+                    db.execute(_JOB, (job, installation, job, contribution, b'spec', b'profile', state,
+                                      rng.choice((None, now - 5, now, now + 5))))
+                    if rng.random() < 0.85:
+                        db.execute('INSERT INTO text_analysis_preview_capsules(job_id,document,document_sha256) '
+                                   'VALUES(?,?,?)', (job, b'capsule', hashlib.sha256(job.encode()).hexdigest()))
+                db.execute(_INTENT, (job, contribution, installation, job if preview else None,
+                                     None if preview else enrollment, None if preview else f'{job}-slot',
+                                     'preview' if preview else 'license', b'context',
+                                     state if retained else 'result_deleted', None, b'policy' if preview else None))
+                jobs.append(job)
+    pages = [(installation, after, limit) for installation in installations + ('absent',)
+             for after in ['', '8'] + sorted(jobs) + ['g'] for limit in (1, 2, 3, 64)]
+    expected = {}
+    try:
+        with repo.database.transaction() as db:
+            db.execute('DROP INDEX IF EXISTS text_analysis_intents_preview')
+            assert 'USE TEMP B-TREE FOR ORDER BY' in _plan(db, OLD_PENDING, ('installation', '', now, 1))
+            for installation, after, limit in pages:
+                expected[installation, after, limit] = [(row['job_id'], row['document_sha256']) for row in
+                                                        db.execute(OLD_PENDING, (installation, after, now, limit))]
+            raise _Rollback
+    except _Rollback:
+        pass
+    assert max(len(rows) for rows in expected.values()) > 3
+    with repo.database.read() as db:
+        for installation, after, limit in pages:
+            assert [(locator.job_id, locator.capsule_sha256) for locator in
+                    store.pending_in(db, installation, after_job=after, limit=limit)] == expected[installation, after, limit]
+        statement, = [sql for sql in _executed(db, lambda: store.pending_in(db, 'installation', limit=1))
+                      if 'text_analysis_preview_capsules' in sql]
+        plan = _plan(db, statement)
+    assert plan.startswith('SEARCH i USING INDEX text_analysis_intents_preview (installation_id=? AND job_id>?)')
+    assert 'TEMP B-TREE' not in plan
