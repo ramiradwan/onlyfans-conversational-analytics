@@ -2,7 +2,11 @@
 from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
+import inspect
+import os
+import sys
 import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -634,3 +638,359 @@ def test_turn_retains_typed_failures_without_breaking_scope(turn_sources,monkeyp
     assert x.runner.process_batch(ACCOUNT)
     assert len(saved_records(x))==2 and names(e).count('open')==1
     assert all(task.result.payload.outcome=='failed' for record in saved_records(x) for task in record.tasks)
+
+
+class Ticks:
+    """Monotonic test time in whole milliseconds. Only held waits advance it."""
+    def __init__(self):
+        self.ms = 0
+
+    def __call__(self):
+        return self.ms / 1000
+
+
+class Source:
+    """A source check that records each full run and cheap read with its time and child wait."""
+    def __init__(self, clock):
+        self.clock, self.full, self.cheap = clock, [], []
+        self.flag = self.stopped = self.raises = False
+
+    @staticmethod
+    def _wait():
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_name == '_rpc' and frame.f_code.co_filename.endswith('child_client.py'):
+                return frame.f_locals['operation']
+            frame = frame.f_back
+        return None
+
+    def __call__(self):
+        self.full.append((self.clock.ms, self._wait()))
+        if self.raises:
+            raise ValueError('synthetic_revocation')
+        return self.flag or self.stopped
+
+    def poll(self):
+        self.cheap.append((self.clock.ms, self._wait()))
+        return self.flag
+
+
+class HeldReply:
+    """Each timed-out wait for one operation takes 20 ms of test time until its reply is due.
+
+    A cancel frame waits for its acknowledgement so the scope can unload afterwards.
+    """
+    def __init__(self, monkeypatch, clock, *, operation='analyze', due_ms=3000, during=None):
+        from app.nlp.child_client import ChildClient
+        self.cancelled_at = None
+        original, held = ChildClient._submit, self
+
+        def submit(client, name, request, validate, *, closing=False):
+            pending = original(client, name, request, validate, closing=closing)
+            if name == 'cancel':
+                held.cancelled_at = clock.ms if held.cancelled_at is None else held.cancelled_at
+                assert pending.event.wait(5)
+            elif name == operation:
+                due, event = clock.ms + due_ms, pending.event
+
+                class Event:
+                    def is_set(self):
+                        return event.is_set()
+
+                    def set(self):
+                        event.set()
+
+                    def wait(self, timeout=None):
+                        step = round(timeout * 1000)
+                        if held.cancelled_at is None and clock.ms + step < due:
+                            clock.ms += step
+                            if during is not None:
+                                during(clock.ms)
+                            return False
+                        if held.cancelled_at is None:
+                            clock.ms = due
+                        return event.wait(5)
+                pending.event = Event()
+            return pending
+        monkeypatch.setattr(ChildClient, '_submit', submit)
+
+
+def frames():
+    found, frame = set(), sys._getframe(1)
+    while frame is not None:
+        found.add((os.path.basename(frame.f_code.co_filename), frame.f_code.co_name, frame.f_lineno))
+        frame = frame.f_back
+    return found
+
+
+def lines_of(function, text):
+    source, start = inspect.getsourcelines(function)
+    return [start + index for index, line in enumerate(source) if line.strip() == text]
+
+
+@pytest.fixture
+def channel(tmp_path, request, monkeypatch):
+    """Retained dependencies over a real provider and child client with an invented channel owner."""
+    from app.nlp import artifact_store
+    from app.nlp.engine_provider import ProcessEngineProvider
+    from tests.test_nlp_artifact_store import example
+    from tests.test_nlp_child_transport import Launcher
+    def larger(kind):
+        # The weights member becomes 600 bytes, with room to stage it.
+        import json
+        from app.nlp.profiles import read_profile
+        with monkeypatch.context() as patch:
+            patch.setattr(artifact_store, 'CHUNK_BYTES', 587)
+            profile, payloads = example(kind, large=True)
+        document = profile.model_dump(mode='json')
+        document['resources'].update(temporary_bytes=8192, installed_bytes=4096)
+        return read_profile(json.dumps(document)), payloads
+
+    e = Environment(tmp_path/'dependencies', profile_factory=larger if getattr(request, 'param', None) == 'larger' else None)
+    e.selected()
+    e.ticks, e.launcher = Ticks(), Launcher(e.profile)
+    e.service.engine = ProcessEngineProvider(e.launcher, resource_policy=e.policy, monotonic=e.ticks)
+    e.service.monotonic = e.ticks
+    try:
+        yield e
+    finally:
+        e.service.monotonic = e.service.engine.monotonic = time.monotonic
+        assert e.service.close()
+        for owner in e.launcher.owners:
+            owner.stdout.close()
+        cleanup(e.fixture)
+
+
+@pytest.fixture
+def channel_sources(channel, execution):
+    from tests.continuous_analytics_fixture import insert_message, advance
+    e = channel
+    x = execution('joint', modify=lambda _: e.profile)
+    with x.f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'second', x.f.clock.now-timedelta(days=2), 1, text='Second invented photo')
+        advance(db)
+    e.service.source, e.service.findings = x.f.source, x.runner.findings
+    x.runner.adapter, x.runner.dependencies, x.runner.execution_ready = None, e.service, e.service.ready
+    x.runner.reconcile(ACCOUNT)
+    return e, x
+
+
+@pytest.mark.parametrize('operation', ['analyze', 'prepare'])
+def test_three_second_wait_runs_full_source_check_at_most_four_times(channel, monkeypatch, operation):
+    e = channel
+    source = Source(e.ticks)
+    HeldReply(monkeypatch, e.ticks, operation=operation, due_ms=3000)
+    with e.service.retain(e.profile) as execute:
+        execute(request(e), source)
+    waited = [ms for ms, wait in source.full if wait == operation]
+    assert len(waited) <= 4, len(waited)
+    assert waited == [0, 1000, 2000, 3000]
+    assert len([ms for ms, wait in source.cheap if wait == operation]) == 147
+    assert (execute.rechecks.full_runs, execute.rechecks.cheap_reads) == (len(source.full), len(source.cheap))
+
+
+@pytest.mark.parametrize('channel', ['larger'], indirect=True)
+def test_file_verification_runs_full_source_check_at_most_twice(channel, monkeypatch):
+    from app.nlp import artifact_store
+    e = channel
+    monkeypatch.setattr(artifact_store, 'CHUNK_BYTES', 1)
+    source, polls, window = Source(e.ticks), [], {}
+    poll, reopen, opened = e.artifacts._poll, e.artifacts.reopen, e.service.engine.open
+
+    def counted(*args, **kwargs):
+        polls.append(e.ticks.ms)
+        return poll(*args, **kwargs)
+
+    def observed(*args, **kwargs):
+        before = len(source.full)
+        try:
+            return reopen(*args, **kwargs)
+        finally:
+            window['verify'] = len(source.full) - before
+
+    @contextmanager
+    def held(*args, **kwargs):
+        before = len(source.full)
+        with opened(*args, **kwargs) as session:
+            window['start'] = len(source.full) - before
+            yield session
+
+    monkeypatch.setattr(e.artifacts, '_poll', counted)
+    monkeypatch.setattr(e.artifacts, 'reopen', observed)
+    monkeypatch.setattr(e.service.engine, 'open', held)
+    with e.service.retain(e.profile) as execute:
+        execute(request(e), source)
+    assert len(polls) >= 700 and polls[-1] - polls[0] < 1000
+    assert window['verify'] <= 2, window['verify']
+    assert window['start'] <= 2, window['start']
+
+
+@pytest.mark.parametrize('flag', ['source', 'service'])
+def test_stop_flag_set_during_wait_is_seen_on_next_pass(channel, monkeypatch, flag):
+    e = channel
+    source, seen = Source(e.ticks), {}
+
+    def during(ms):
+        if ms == 500:
+            seen['set'] = ms
+            if flag == 'source':
+                source.flag = True
+            else:
+                e.service.stopping.set()
+
+    held = HeldReply(monkeypatch, e.ticks, during=during)
+    with e.service.retain(e.profile) as execute:
+        with pytest.raises(ValueError, match='nlp_cancelled'):
+            execute(request(e), source)
+    assert held.cancelled_at == seen['set'] == 500
+    assert e.launcher.owners[0].operations.count('cancel') == 1
+
+
+@pytest.mark.parametrize('revocation', ['stopped', 'raises'])
+def test_revocation_during_wait_is_seen_within_one_second_and_cancels(channel, monkeypatch, revocation):
+    e = channel
+    source, revoked = Source(e.ticks), {}
+
+    def during(ms):
+        if ms == 1020:
+            revoked['at'] = ms
+            setattr(source, revocation, True)
+
+    held = HeldReply(monkeypatch, e.ticks, during=during)
+    with e.service.retain(e.profile) as execute:
+        with pytest.raises(ValueError, match='nlp_cancelled'):
+            execute(request(e), source)
+    assert held.cancelled_at is not None and held.cancelled_at - revoked['at'] <= 1000
+    assert e.launcher.owners[0].operations.count('cancel') == 1
+
+
+def test_runner_stop_flag_set_during_wait_is_seen_on_next_pass(channel_sources, monkeypatch):
+    e, x = channel_sources
+    stop, seen = [False], {}
+    x.runner.cancellation_check = lambda: stop[0]
+
+    def during(ms):
+        if ms == 500:
+            stop[0], seen['set'] = True, ms
+
+    held = HeldReply(monkeypatch, e.ticks, during=during)
+    with pytest.raises(ValueError, match='nlp_cancelled'):
+        x.runner.process_batch(ACCOUNT)
+    assert held.cancelled_at == seen['set'] == 500
+    assert not saved_records(x)
+
+
+@pytest.mark.parametrize('point', ['rpc_submitted', 'rpc_replied', 'scope_dispatch', 'scope_prepared',
+    'scope_replied', 'infer_before', 'infer_after', 'finish_record', 'finish_seal', 'prepare_authorize'])
+def test_decision_point_runs_full_source_check_within_the_allowance(channel_sources, monkeypatch, point):
+    from app.analytics import nlp_processing
+    from app.nlp.child_client import ChildClient
+    from app.services.nlp_dependencies import DependencyService
+    e, x = channel_sources
+    calls, authorized, states = [], [], {}
+    original, authorize = x.runner._source_cancelled, x.runner.authorize
+
+    def recorded(account_id, profile, pending, *, polled=False):
+        calls.append((polled, pending.claim.source_ref, frames()))
+        states[pending.claim.source_ref] = pending.cancellation
+        return original(account_id, profile, pending, polled=polled)
+
+    def recorded_authorize(account_id):
+        authorized.append(frames())
+        return authorize(account_id)
+
+    monkeypatch.setattr(x.runner, '_source_cancelled', recorded)
+    x.runner.authorize = recorded_authorize
+    HeldReply(monkeypatch, e.ticks, due_ms=100)
+    assert x.runner.process_batch(ACCOUNT)
+    assert e.ticks.ms == 200 and len(saved_records(x)) == 2
+    first, second = dict.fromkeys(ref for _, ref, _ in calls)
+    for ref in (first, second):
+        assert states[ref].full_runs == sum(not polled for polled, owner, _ in calls if owner == ref)
+        assert states[ref].cheap_reads == sum(polled for polled, owner, _ in calls if owner == ref) > 0
+    # The second source runs while the scope's last full run is less than a second old.
+    full = [found for polled, ref, found in calls if not polled and ref == second]
+    submitted, replied = (lines_of(ChildClient._rpc, text)[0] for text in (
+        'if not closing and (self._stopping.is_set() or (cancelled is not None and cancelled())):',
+        'stop = self._stopping.is_set() or cancelled()'))
+    scope = lines_of(DependencyService.retain, 'check()')
+    infer = lines_of(nlp_processing.infer_component, 'if cancelled():')
+    finish = lines_of(FindingsRunner._finish_source, 'if cancelled():')
+    assert (len(scope), len(infer), len(finish)) == (3, 2, 2)
+    sites = {'rpc_submitted': ('child_client.py', '_rpc', submitted),
+        'rpc_replied': ('child_client.py', '_rpc', replied),
+        'scope_dispatch': ('nlp_dependencies.py', 'execute', scope[0]),
+        'scope_prepared': ('nlp_dependencies.py', 'execute', scope[1]),
+        'scope_replied': ('nlp_dependencies.py', 'execute', scope[2]),
+        'infer_before': ('nlp_processing.py', 'infer_component', infer[0]),
+        'infer_after': ('nlp_processing.py', 'infer_component', infer[1]),
+        'finish_record': ('nlp_processing.py', '_finish_source', finish[0]),
+        'finish_seal': ('nlp_processing.py', '_finish_source', finish[1])}
+    if point == 'prepare_authorize':
+        prepared, = lines_of(FindingsRunner._prepare_source, 'self.authorize(account_id)')
+        assert sum(('nlp_processing.py', '_prepare_source', prepared) in found for found in authorized) == 2
+    else:
+        assert any(sites[point] in found for found in full)
+
+
+@pytest.mark.parametrize('withdrawal', ['authority', 'readiness'])
+def test_reply_after_withdrawal_during_wait_is_refused_and_nothing_sealed(channel_sources, monkeypatch, withdrawal):
+    from app.nlp.child_client import ChildClient
+    e, x = channel_sources
+    withdrawn, calls, sealed = [False], [], []
+    original, ready = x.runner._source_cancelled, x.runner.execution_ready
+
+    def recorded(account_id, profile, pending, *, polled=False):
+        calls.append((polled, withdrawn[0], frames()))
+        return original(account_id, profile, pending, polled=polled)
+
+    def authorize(_):
+        if withdrawn[0] and withdrawal == 'authority':
+            raise ValueError('synthetic_authority_refusal')
+
+    def during(ms):
+        if ms == 200:
+            withdrawn[0] = True
+
+    monkeypatch.setattr(x.runner, '_source_cancelled', recorded)
+    monkeypatch.setattr(x.owner, 'seal', lambda *args, **kwargs: sealed.append(True))
+    x.runner.authorize = authorize
+    x.runner.execution_ready = lambda profile: not (withdrawn[0] and withdrawal == 'readiness') and ready(profile)
+    HeldReply(monkeypatch, e.ticks, due_ms=500, during=during)
+    with pytest.raises(ValueError, match='nlp_cancelled'):
+        x.runner.process_batch(ACCOUNT)
+    after = [(polled, found) for polled, late, found in calls if late]
+    replied, = lines_of(ChildClient._rpc, 'stop = self._stopping.is_set() or cancelled()')
+    assert after and all(polled for polled, _ in after[:-1])
+    assert not after[-1][0] and ('child_client.py', '_rpc', replied) in after[-1][1]
+    assert not sealed and not saved_records(x)
+    assert not any(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs'))
+    assert len(after) == 16
+
+
+def test_dispatch_without_source_callback_runs_as_before(channel):
+    e = channel
+    with e.service.retain(e.profile) as execute:
+        assert execute(request(e), None)
+    assert e.launcher.owners[0].operations.count('analyze') == 1
+
+
+def test_callback_without_poll_reaches_reply_wait_unchanged(channel, monkeypatch):
+    e = channel
+    passes = []
+
+    def plain():
+        passes.append(e.ticks.ms)
+        return False
+
+    def during(ms):
+        if ms == 40:
+            e.service.blocked = True
+
+    HeldReply(monkeypatch, e.ticks, due_ms=100, during=during)
+    with e.service.retain(e.profile) as execute:
+        with pytest.raises(ValueError, match='nlp_dependency_unavailable'):
+            execute(request(e), plain)
+        e.service.blocked = False
+    assert [ms for ms in passes if 0 < ms < 100] == [20, 40, 60, 80]
+    assert 'cancel' not in e.launcher.owners[0].operations
