@@ -131,6 +131,232 @@ async def test_preview_runtime_alternates_on_the_same_executor_without_creating_
         close_preview_fixture(x)
 
 
+def mention_profile(kind):
+    from tests.test_recurring_mentions_preview import mentions_only
+    joint, payloads = example(kind)
+    return mentions_only(joint), payloads
+
+
+class MentionTurns:
+    """Run the runtime's own turns one at a time and record what each one did."""
+
+    def __init__(self, x, findings, service, monkeypatch):
+        from tests.test_text_analysis_enrollment_runtime import canonical
+        self.x, self.findings, self.service, self.monkeypatch, self.canonical = x, findings, service, monkeypatch, canonical
+        self.ran, self.checks, self.reads, self.sources, self.added, self.notice = [], [], [], 0, 0, None
+        preview_turn, pending, read = findings._preview_turn, findings._preview_pending, service.pending_locators
+
+        def observed_preview():
+            # None stays recorded when the preview turn raises.
+            self.ran.append(None)
+            self.ran[-1] = preview_turn()
+            return self.ran[-1]
+        monkeypatch.setattr(findings, '_preview_turn', observed_preview)
+        monkeypatch.setattr(findings, '_preview_pending', lambda: self.checks.append(pending()) or self.checks[-1])
+        monkeypatch.setattr(service, 'pending_locators', lambda **kwargs: self.reads.append(kwargs) or read(**kwargs))
+
+    def add_sources(self, count):
+        from datetime import timedelta
+        from tests.continuous_analytics_fixture import insert_message
+        with self.x.repository.database.transaction() as db:
+            for i in range(self.added, self.added + count):
+                insert_message(db, 'chat-0', f'added-{i}', self.x.f.clock.now - timedelta(days=1), i+2)
+            advance(db)
+        self.added += count
+
+    def preview(self, *, confirm=True):
+        body = request(self.x)
+        prepared = self.service.prepare(self.x.http_policy(), body)
+
+        def confirmed():
+            return self.service.confirm(self.x.http_policy(), body.external_key, prepared.confirmation)
+        if confirm:
+            confirmed()
+        return prepared.receipt.job_id, confirmed
+
+    def during_next_analysis(self, action):
+        arrivals, original_open = [action], self.x.environment.engine.open
+
+        @contextmanager
+        def opened(*args, **kwargs):
+            with original_open(*args, **kwargs) as session:
+                analyze = session.analyze
+
+                def arriving(*args, **kwargs):
+                    value = analyze(*args, **kwargs)
+                    while arrivals:
+                        arrivals.pop()()
+                    return value
+                session.analyze = arriving
+                yield session
+        self.monkeypatch.setattr(self.x.environment.engine, 'open', opened)
+
+    async def __call__(self):
+        """Return whether a preview ran, enrollment sources committed and the pending checks.
+
+        The turn's notice stays in `notice`.
+        """
+        for record in (self.ran, self.checks, self.reads):
+            record.clear()
+        self.notice = None
+        before = len(self.canonical(self.x))
+        try:
+            self.notice = await asyncio.wrap_future(self.findings._executor.submit(self.findings._turn))
+        finally:
+            self.sources = len(self.canonical(self.x)) - before
+        return True in self.ran, self.sources, list(self.checks)
+
+
+def enable_mentions(x, service):
+    from uuid import uuid4
+    from app.models.text_analysis_enrollment import EnrollmentCommand
+    current = service.read_current(x.http_policy())
+    service.command(x.http_policy(), EnrollmentCommand(command_key=str(uuid4()),
+        expected_enrollment_id=current.enrollment_id, expected_mode_version=current.mode_version,
+        action='enable', expected_profile_sha256=x.profile.identity_digest()))
+
+
+@asynccontextmanager
+async def mention_turns(tmp_path, monkeypatch, *, enabled=True):
+    """A mention-only fixture with the periodic loop stopped.
+
+    An enabled enrollment has its first two sources committed before the loop stops.
+    """
+    from datetime import timedelta
+    from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICY
+    from tests.test_text_analysis_enrollment_runtime import canonical, verified_grants
+    x = make_preview_fixture(tmp_path, profile_factory=mention_profile,
+                             selection_policy=RECURRENCE_SELECTION_POLICY, findings=True)
+    try:
+        verified_grants(monkeypatch, x)
+        with x.repository.database.transaction() as db:
+            db.execute('UPDATE account_messages SET sent_at=? WHERE creator_account_id=?',
+                       ((x.f.clock.now - timedelta(days=2)).isoformat(), ACCOUNT))
+            advance(db)
+        if enabled:
+            enable_mentions(x, x.license_service)
+        async with configured_preview_runtime(x, tmp_path/'yield.sqlite3') as (owned, service):
+            findings = owned.findings
+            if enabled:
+                await eventually(lambda: len(canonical(x)) == 2)
+            findings._stop.set()
+            if findings._task is not None:
+                await findings._task
+            findings._stop.clear()
+            yield MentionTurns(x, findings, service, monkeypatch)
+    finally:
+        close_preview_fixture(x)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('prefer_preview', 'expected'), [
+    # Per turn: whether a preview ran, enrollment sources committed, pending checks.
+    (False, [(False, 1, [True]), (True, 0, []), (False, 2, [False, False])]),
+    # After a preview turn that found none, one more enrollment turn comes first.
+    (True, [(False, 1, [True]), (False, 1, [True]), (True, 0, []), (False, 1, [False])]),
+])
+async def test_pending_preview_ends_mention_residence_before_next_claim(tmp_path, monkeypatch, prefer_preview, expected):
+    async with mention_turns(tmp_path, monkeypatch) as turn:
+        turn.add_sources(3)
+        job, confirm = turn.preview(confirm=False)
+        # The preview becomes pending while the first source of the first turn runs.
+        turn.during_next_analysis(confirm)
+        turn.findings._prefer_preview = prefer_preview
+        observed, states = [], []
+        for _ in expected:
+            observed.append(await turn())
+            states.append(job_state(turn.x, job))
+        assert observed == expected
+        shown = [step[0] for step in expected].index(True)
+        assert states[:shown] == ['pending'] * shown and states[shown] in ('committed', 'failed')
+
+
+@pytest.mark.asyncio
+async def test_preview_that_fails_to_start_ends_no_further_residence(tmp_path, monkeypatch):
+    async with mention_turns(tmp_path, monkeypatch) as turn:
+        turn.add_sources(4)
+        job, confirm = turn.preview(confirm=False)
+        turn.during_next_analysis(confirm)
+
+        def refused(*args, **kwargs):
+            raise ValueError('knowledge_attempt_conflict')
+        monkeypatch.setattr(turn.service, 'claim', refused)
+        turn.findings._prefer_preview = False
+        assert await turn() == (False, 1, [True]) and turn.reads == [{'limit': 1}]
+        with pytest.raises(ValueError, match='knowledge_attempt_conflict'):
+            await turn()
+        assert turn.ran == [None] and turn.sources == 0 and job_state(turn.x, job) == 'pending'
+        # The preview stays pending, and the next residence neither ends for it nor reads for it.
+        assert await turn() == (False, 3, [False, False, False]) and not turn.reads
+        assert job_state(turn.x, job) == 'pending'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cleared', ['none_found', 'completed'])
+async def test_pending_preview_ends_a_residence_again_after_the_stall_clears(tmp_path, monkeypatch, cleared):
+    from app.analytics.nlp_preview_execution import PreviewComputeOwner
+    async with mention_turns(tmp_path, monkeypatch) as turn:
+        first, _ = turn.preview()
+        claim, refusals = turn.service.claim, [ValueError('knowledge_attempt_conflict')]
+
+        def refused_once(*args, **kwargs):
+            if refusals:
+                raise refusals.pop()
+            return claim(*args, **kwargs)
+        monkeypatch.setattr(turn.service, 'claim', refused_once)
+        turn.findings._prefer_preview = True
+        with pytest.raises(ValueError, match='knowledge_attempt_conflict'):
+            await turn()
+        assert await turn() == (False, 0, [])
+        if cleared == 'none_found':
+            # Finished outside the runtime, so the next preview turn finds no pending preview.
+            owner = PreviewComputeOwner(turn.service, turn.findings._service, turn.x.source,
+                                        clock=lambda: turn.x.f.clock.now)
+            binding = turn.service.bind_pending(turn.service.pending_locators(limit=1)[0])
+            assert (await asyncio.to_thread(owner.run, binding)).state in ('committed', 'failed')
+        assert await turn() == (cleared == 'completed', 0, [])
+        assert job_state(turn.x, first) in ('committed', 'failed')
+        turn.add_sources(3)
+        turn.preview()
+        assert await turn() == (False, 1, [True])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ready_at_first_call', [True, False])
+async def test_new_enrollment_publishes_after_a_short_call_then_holds_the_residence(
+        tmp_path, monkeypatch, ready_at_first_call):
+    from datetime import timedelta
+    from app.analytics.nlp_processing import FindingsRunner
+    async with mention_turns(tmp_path, monkeypatch, enabled=False) as turn:
+        calls, original = [], FindingsRunner.process_batch
+
+        def batch(runner, account, **kwargs):
+            unready, ready = not ready_at_first_call and not calls, runner.execution_ready
+            calls.append([kwargs['maximum'], None])
+            if unready:
+                # Dependencies still being prepared: the call returns at its readiness check.
+                runner.execution_ready = lambda profile: False
+            try:
+                calls[-1][1] = original(runner, account, **kwargs)
+            finally:
+                runner.execution_ready = ready
+            return calls[-1][1]
+        monkeypatch.setattr(FindingsRunner, 'process_batch', batch)
+        turn.add_sources(4)
+        enable_mentions(turn.x, turn.findings._execution_service)
+        if not ready_at_first_call:
+            assert await turn() == (False, 0, []) and calls == [[2, False]]
+            # The attempt begun before the readiness check holds its source until its lease ends.
+            assert await turn() == (False, 0, []) and calls[-1] == [2, False]
+            turn.x.f.clock.now += timedelta(seconds=121)
+        state = turn.findings._service.findings.state
+        assert await turn() == (False, 2, [False]) and calls[-1] == [2, True]
+        assert turn.notice is not None and turn.notice[0] == ACCOUNT
+        assert turn.notice[2] == state(ACCOUNT)['notification_revision']
+        assert await turn() == (False, 4, [False, False, False, False]) and calls[-1] == [64, True]
+        assert len(calls) == (2 if ready_at_first_call else 4)
+
+
 def ranked_preview_profile(kind):
     profile, payloads = example(kind)
     document = profile.model_dump(mode='json')

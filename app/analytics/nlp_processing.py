@@ -313,6 +313,14 @@ class FindingsReadContext:
 
 
 
+# Sources one worker residence may run when concept mentions is the profile's only task.
+# Each source sends one analysis request, so a full residence with setup, one cancel and
+# teardown uses at most 69 of the native session's 256 request ids.
+MENTION_RESIDENCE_SOURCES = 64
+# Residence age after which no further source is admitted.
+NEXT_SOURCE_SECONDS = 90
+
+
 class FindingsRunner(FindingsReadContext):
     """Providers and background scheduling require explicit runtime configuration.
 
@@ -515,10 +523,24 @@ class FindingsRunner(FindingsReadContext):
             finally:
                 _EXECUTION.release()
 
-    def process_batch(self, account_id, *, maximum=2):
+    def _next_source_admitted(self, profile, *, resident, yield_check=None):
+        """Recheck before the next claim what a source would otherwise notice only after it."""
+        if self.cancellation_check is not None and self.cancellation_check():
+            return False
+        # A waiting turn ends the residence between sources, never inside one.
+        if yield_check is not None and yield_check():
+            return False
+        if not resident:
+            return True
+        if not self.execution_ready(profile) or not self.dependencies.ready(profile):
+            return False
+        with self.canonical_execution._fence('start'):
+            return True
+
+    def process_batch(self, account_id, *, maximum=2, yield_check=None):
         """Execute consecutive licensed sources under one bounded worker residence."""
         require_findings_execution()
-        if type(maximum) is not int or not 1 <= maximum <= 2:
+        if type(maximum) is not int or not 1 <= maximum <= MENTION_RESIDENCE_SOURCES:
             raise ValueError('nlp_turn_limit')
         if self.canonical_execution is None or self.dependencies is None:
             raise ValueError('nlp_canonical_owner_missing')
@@ -530,15 +552,23 @@ class FindingsRunner(FindingsReadContext):
             self.reconcile(account_id)
             selected = self.findings.state(account_id)
             profile = read_profile(selected['profile_json'])
-            turn_deadline = time.monotonic() + 120
+            if len(profile.components) != 1 or [task.task for task in profile.bindings] != ['concept_mentions']:
+                maximum = min(maximum, 2)
+            started = time.monotonic()
+            turn_deadline = started + 120
             with ExitStack() as residence:
                 for index in range(maximum):
+                    if maximum > 2 and index and time.monotonic() >= started + NEXT_SOURCE_SECONDS:
+                        break
                     self.authorize(account_id)
                     state = self.findings.state(account_id)
                     if (state['mode'] != 'enabled'
                             or state['selection_epoch'] != selected['selection_epoch']
                             or state['admission_epoch'] != selected['admission_epoch']
                             or read_profile(state['profile_json']).identity_digest() != profile.identity_digest()):
+                        return completed
+                    if index and not self._next_source_admitted(profile, resident=execute is not None,
+                                                                yield_check=yield_check):
                         return completed
                     remaining = int(turn_deadline-time.monotonic())
                     if remaining < 1:
