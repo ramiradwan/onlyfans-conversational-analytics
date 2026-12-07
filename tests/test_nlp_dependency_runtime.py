@@ -228,6 +228,134 @@ def test_before_start_error_retains_unstarted_service_and_does_not_retry():
     assert owner.close()
 
 
+def test_bound_database_has_every_attribute_its_callers_use():
+    import ast
+    from pathlib import Path
+    from app.analytics.nlp_dependency_runtime import _BoundDatabase
+
+    # Receivers that hold a findings store or a bound projection owner, and the findings store's own methods.
+    used = set()
+    for path in sorted((Path(__file__).resolve().parents[1] / 'app').rglob('*.py')):
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        own = {id(node) for item in ast.walk(tree) if isinstance(item, ast.ClassDef) and item.name == 'FindingsStore'
+               for node in ast.walk(item)}
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
+                    and node.value.attr == 'database'):
+                continue
+            receiver = node.value.value
+            name = getattr(receiver, 'id', None) or getattr(receiver, 'attr', None)
+            if name in ('findings', 'projections') or (name == 'self' and id(node) in own):
+                used.add(node.attr)
+    assert {'read', 'read_snapshot', 'transaction'} <= used
+    assert sorted(name for name in used if not hasattr(_BoundDatabase, name)) == []
+
+
+@contextmanager
+def lazy_projection_binding(tmp_path):
+    """A real lazy projection store and a bound database over its current store."""
+    from app.analytics.nlp_dependency_runtime import _BoundDatabase
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+    from app.persistence.factory import create_canonical_repositories
+
+    repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path / 'canonical.sqlite3')
+    owner = LazySQLiteAnalyticsProjectionStore(tmp_path / 'analytics.sqlite3',
+                                               activation=repositories.projection_activation,
+                                               canonical_identity_reader=lambda _account: None,
+                                               retry_backoff_seconds=0)
+    try:
+        owner.ensure_ready()
+        with owner.lifecycle_store() as store:
+            assert store is not None
+        yield owner, store, _BoundDatabase(owner, store)
+    finally:
+        owner.close()
+
+
+def store_lock_is_free(owner):
+    """Whether a thread other than the caller can take the store lock now."""
+    outcome = []
+
+    def attempt():
+        taken = owner._lock.acquire(blocking=False)
+        if taken:
+            owner._lock.release()
+        outcome.append(taken)
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join(5)
+    return outcome == [True]
+
+
+def test_bound_snapshot_opens_its_connection_under_the_store_lock(tmp_path, monkeypatch):
+    with lazy_projection_binding(tmp_path) as (owner, store, database):
+        observed, original = [], store.database.read_snapshot
+
+        @contextmanager
+        def snapshot():
+            observed.append(store_lock_is_free(owner))
+            with original() as connection:
+                observed.append(store_lock_is_free(owner))
+                yield connection
+
+        monkeypatch.setattr(store.database, 'read_snapshot', snapshot)
+        with database.read_snapshot() as connection:
+            observed.append(store_lock_is_free(owner))
+            assert connection.execute('SELECT count(*) FROM sqlite_master').fetchone()[0]
+    # Held before and after the connection opens, free while the read runs.
+    assert observed == [False, False, True]
+
+
+def test_bound_snapshot_holds_off_a_quarantine_and_never_recreates_a_quarantined_store(tmp_path, monkeypatch):
+    from app.persistence.database import SQLiteConfigurationError
+
+    with lazy_projection_binding(tmp_path) as (owner, store, database):
+        path = owner.path
+        before = (path.stat().st_dev, path.stat().st_ino)
+        refused, workers, original = [], [], store.database.read_snapshot
+
+        def unavailable():
+            raise SQLiteConfigurationError('fictional reopen failure')
+
+        def recover():
+            owner._mark_failed(store, None)
+            try:
+                owner.ensure_ready()
+            except ProjectionStorageUnavailable:
+                refused.append(sorted(item.name for item in tmp_path.glob(f'.{path.name}.*')))
+
+        @contextmanager
+        def snapshot():
+            # A recovery starts as the connection is about to open. It runs at once unless the store lock is held.
+            if not workers:
+                workers.append(threading.Thread(target=recover))
+                workers[0].start()
+                workers[0].join(.5)
+            with original() as connection:
+                yield connection
+
+        # A recovery that quarantines the store and then cannot reopen it leaves the store path empty.
+        monkeypatch.setattr(owner, '_open_checked_store', unavailable)
+        monkeypatch.setattr(store.database, 'read_snapshot', snapshot)
+        with pytest.raises(ProjectionStorageUnavailable):
+            with database.read_snapshot():
+                workers[0].join(10)
+                assert not workers[0].is_alive()
+        # The recovery was refused while the snapshot was open. It moved nothing,
+        # and the file at the store path is still the store's own.
+        assert (refused, (path.stat().st_dev, path.stat().st_ino)) == ([[]], before)
+
+        # With the read closed the quarantine completes. A later read is refused before it connects.
+        with pytest.raises(ProjectionStorageUnavailable):
+            owner.ensure_ready()
+        assert not path.exists() and list(tmp_path.glob(f'.{path.name}.*.quarantine'))
+        with pytest.raises(ProjectionStorageUnavailable):
+            with database.read_snapshot():
+                pass
+        assert sorted(item.name for item in tmp_path.glob(f'{path.name}*')) == []
+
+
 def test_before_clear_error_preserves_registration_for_close_retry():
     owner, _, events, services = setup_owner()
     binding = owner.bind()

@@ -1,7 +1,7 @@
 """Explicit dependency-service ownership for one bound projection store."""
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import threading
 import asyncio
@@ -29,6 +29,23 @@ class _BoundDatabase:
     def read(self):
         with self.lease() as current, current.database.read() as connection:
             yield connection
+
+    @contextmanager
+    def read_snapshot(self):
+        # The connection is counted before the store lock is released, so a quarantine refuses while it is open.
+        # The read itself holds neither the store lock nor the gate.
+        with ExitStack() as stack:
+            with self.owner.lifecycle_store() as current:
+                if current is not self.store:
+                    raise ProjectionStorageUnavailable()
+                connection = stack.enter_context(current.database.read_snapshot())
+            yield connection
+        self._require_current()
+
+    def _require_current(self):
+        with self.owner.lifecycle_store() as current:
+            if current is not self.store:
+                raise ProjectionStorageUnavailable()
 
     @contextmanager
     def transaction(self, **kwargs):
