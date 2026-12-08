@@ -27,19 +27,19 @@ from tests.test_text_analysis_identity import make_identity_fixture
 
 
 def make_execution_fixture(path, kind='joint', *, profile_factory=None):
-    environment = Environment(path, kind, profile_factory=profile_factory)
+    # Request sessions are read on the wall clock, so the sources are dated from it too.
+    now = datetime.now(timezone.utc)
+    environment = Environment(path, kind, profile_factory=profile_factory, now=now)
     try:
-        return _bind_execution_fixture(environment, path)
+        return _bind_execution_fixture(environment, path, now)
     except BaseException:
         assert environment.service.close()
         cleanup(environment.fixture)
         raise
 
 
-def _bind_execution_fixture(environment, path):
+def _bind_execution_fixture(environment, path, now):
     f = environment.fixture
-    now = datetime.now(timezone.utc)
-    f.clock.now = now
     environment.service.clock = lambda: f.clock.now.timestamp()
     environment.service.learn(environment.catalog(sequence=2, expires=int(now.timestamp()) + 3600))
     operation = environment.acquire()

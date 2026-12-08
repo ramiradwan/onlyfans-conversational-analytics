@@ -21,7 +21,7 @@ from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.nlp_dependencies import DependencyPersistence
 from app.services.nlp_dependencies import DependencyService
 from app.services.nlp_distribution import ProfileDistribution
-from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup, advance
+from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup, advance
 from tests.test_nlp_artifact_store import example
 from tests.test_nlp_profile_authentication import keys, sign
 from tests.test_nlp_processing_publication import ConformanceAdapter
@@ -104,9 +104,9 @@ class Engine:
 
 
 class Environment:
-    def __init__(self, tmp_path, kind='joint', *, profile_factory=None):
+    def __init__(self, tmp_path, kind='joint', *, profile_factory=None, now=NOW):
         self.root = tmp_path
-        self.fixture = make_fixture(tmp_path, conversations=1, messages=2)
+        self.fixture = make_fixture(tmp_path, conversations=1, messages=2, now=now)
         self.profile, payloads = (example if profile_factory is None else profile_factory)(kind)
         self.approved = {self.profile.identity_digest()}
         self.engine, self.owners = Engine(), Owners()
