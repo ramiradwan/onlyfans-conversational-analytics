@@ -5,19 +5,64 @@ from datetime import timedelta
 
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.analytics.nlp_findings_store import (
+    SERVED_ENTRY, SERVED_FINAL, authority_withdrawals, require_servable, served_selection, served_state,
+)
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_contracts import QuestionSnapshot, utc_instant
 from app.analytics.query_sql import bounded_sql
 
 
-def published_snapshot(store, account, identity, budget, *, connection=None):
+class PublicationFence:
+    """Pin the selection a findings-bound answer is built from, for one request.
+
+    The entry read pins it. Every later read compares the pinned selection, never the
+    newest generation's, with a fresh account row and a fresh withdrawal set.
+    """
+
+    def __init__(self, database):
+        self.database, self.entered, self.pinned = database, False, None
+
+    def check(self, row):
+        if not self.entered:
+            self.pinned = served_selection(row)
+            self.entered = True
+        if self.pinned is not None:
+            require_servable(self.pinned, served_state(row), authority_withdrawals())
+
+    def recheck(self):
+        """Fresh reads for a reference this request bound and a later request opens."""
+        with self.database.read() as db:
+            state = db.execute('SELECT mode,selection_epoch,profile_json FROM nlp_accounts WHERE account_ref=?',
+                               (self.pinned.account_ref,)).fetchone()
+        require_servable(self.pinned, state, authority_withdrawals())
+
+    def evidence_fence(self):
+        if not self.entered:
+            # A reference is bound only under a selection the entry read pinned.
+            raise ValueError('publication_scope_binding_changed')
+        return None if self.pinned is None else self.recheck
+
+
+def evidence_fence(publication):
+    """The recheck that references bound under this publication read carry, if any.
+
+    A publication read always carries its fence, so a read without one binds no reference.
+    """
+    return publication.fence.evidence_fence()
+
+
+def published_snapshot(store, account, identity, budget, *, connection=None, fence=None):
     partition = account_ref(account)
     budget.check()
+    fence = PublicationFence(store.database) if fence is None else fence
     with store.database.read() if connection is None else nullcontext(connection) as db:
         with bounded_sql(db, budget):
-            generation = db.execute("""SELECT * FROM projection_generations
-                WHERE creator_account_id=? AND status='active'""", (partition,)).fetchone()
-            if generation is None or generation["canonical_revision"] != identity.revision:
+            generation = db.execute(SERVED_FINAL if fence.entered else SERVED_ENTRY, (partition,)).fetchone()
+            if generation is None:
+                raise ProjectionUnavailable()
+            fence.check(generation)
+            if generation["canonical_revision"] != identity.revision:
                 raise ProjectionUnavailable()
             if generation["canonical_content_digest"] != identity.content_digest:
                 raise ProjectionUnavailable(availability="building")

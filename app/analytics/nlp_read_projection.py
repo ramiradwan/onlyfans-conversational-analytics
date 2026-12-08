@@ -739,6 +739,8 @@ def read(resources, policy, request, *, cancellation_check=None,
                         value, records, generation, snapshot, plan, budget, source_rows,
                         connection=analytics_lease, canonical_scope=scope,
                     )
+            from app.analytics.query_publication import evidence_fence
+            fence = evidence_fence(publication)
             for reference, location in bindings:
                 budget.check()
                 resources.evidence.bind(
@@ -747,6 +749,7 @@ def read(resources, policy, request, *, cancellation_check=None,
                     location,
                     valid_until=snapshot.retention_due_at,
                     cancellation_check=lambda: budget.check() or False,
+                    fence=fence,
                 )
             scope.check(budget)
             if publication(account, scope.identity, budget) != (

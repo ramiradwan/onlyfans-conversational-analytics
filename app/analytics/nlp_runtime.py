@@ -322,9 +322,9 @@ class FindingsRuntime:
         # Authorization is independent of dependency readiness.
         runner.authorize(account)
         profile = read_profile(state['profile_json'])
-        ready = True if self._execution_service is not None else runner.dependencies.ready(profile)
+        ready = self._ready(runner, profile)
         signal = self._signal(state, ready)
-        retained = self._execution_service is not None and state['mode'] in ('enabled', 'paused')
+        retained = self._execution_service is not None and state['mode'] in ('enabled', 'paused') and ready
         if retained or (state['mode'] == 'enabled' and ready):
             base = runner.frozen_pipeline(account)
             # Reconciliation can advance the notification while selecting this input.
@@ -335,9 +335,14 @@ class FindingsRuntime:
             base = self.pipeline
         def current_signal():
             current = runner.findings.state(account)
-            ready = True if self._execution_service is not None else runner.dependencies.ready(read_profile(current['profile_json']))
-            return self._signal(current, ready)
+            return self._signal(current, self._ready(runner, read_profile(current['profile_json'])))
         return _AcknowledgedPipeline(base, runner, account, signal, self._published, current_signal)
+
+    def _ready(self, runner, profile):
+        if self._execution_service is None:
+            return runner.dependencies.ready(profile)
+        # A withdrawal retracts retained findings from the authority's commit, before the derived mode write.
+        return profile.identity_digest() not in runner.dependencies.persistence.authority()['withdrawals']
 
     @staticmethod
     def _signal(state, ready):
@@ -484,6 +489,11 @@ class FindingsRuntime:
             self._published.pop(removed, None)
         runner = entry.runner
         runner.authorize(account)
+        state = runner.findings.state(account)
+        ready = self._ready(runner, read_profile(state['profile_json']))
+        if state['mode'] not in ('enabled', 'paused') or not ready:
+            # Retracted findings have nothing to process. The notice asks for a publication without them.
+            return self._notice(runner, account, ready)
         runner.reconcile(account, maximum=64)
         with service.retained_visibility(binding):
             with service.repository.database.read() as db:
@@ -518,8 +528,10 @@ class FindingsRuntime:
                 with service.retained_visibility(binding):
                     pass
                 self.failure = 'findings_execution_unavailable'
+        return self._notice(runner, account, ready)
+
+    def _notice(self, runner, account, ready):
         state = runner.findings.state(account)
-        ready = True
         if state['notification_revision'] > 0 and (
                 state['acknowledged_revision'] != state['notification_revision']
                 or self._published.get(account) != self._signal(state, ready)):

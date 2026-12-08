@@ -758,8 +758,10 @@ class SQLiteAnalyticsProjectionStore:
         with self._question_connections_lock:
             if self._question_connections_closed:
                 raise ProjectionUnavailable(availability="error")
+        from app.analytics.query_publication import PublicationFence
         with (self.database.read() if lease is None else lease.read()) as connection:
             checks = 0
+            fence = PublicationFence(self.database)
             def read(account, identity, current_budget):
                 nonlocal checks
                 if account != account_id or current_budget is not budget:
@@ -780,8 +782,9 @@ class SQLiteAnalyticsProjectionStore:
                 if connection.in_transaction:
                     from app.analytics.errors import ProjectionUnavailable
                     raise ProjectionUnavailable(availability="error")
-                return self.question_snapshot(account, identity, budget, connection=connection)
+                return self.question_snapshot(account, identity, budget, connection=connection, fence=fence)
             read.findings = lambda snapshot: self.read_findings_snapshot(account_id,snapshot,budget,connection=connection)
+            read.fence = fence
             yield read
         budget.check()
 
@@ -800,12 +803,13 @@ class SQLiteAnalyticsProjectionStore:
                 raise ProjectionUnavailable(availability="error")
             self._question_connections.add(pool)
 
-    def question_snapshot(self, account_id, canonical_identity, budget, *, connection=None):
+    def question_snapshot(self, account_id, canonical_identity, budget, *, connection=None, fence=None):
         """Return witnessed metadata for a bounded live-source question read."""
 
         from app.analytics.query_publication import published_snapshot
 
-        return published_snapshot(self, account_id, canonical_identity, budget, connection=connection)
+        return published_snapshot(self, account_id, canonical_identity, budget, connection=connection,
+                                  fence=fence)
 
     def prepare_update_reuse(self, account, catalog, build_expected, check, source_current):
         from app.analytics.recovered_reuse import restore
