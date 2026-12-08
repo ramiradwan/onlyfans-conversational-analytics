@@ -258,6 +258,7 @@ class LazySQLiteAnalyticsProjectionStore:
         """
         from app.analytics.query_sql import bounded_sql
         from app.analytics.query_execution import QuestionLimitExceeded
+        from app.analytics.query_publication import PublicationFence
         budget.check()
         with self._lock:
             store = self._store
@@ -270,6 +271,7 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise ProjectionStorageUnavailable()
             with (store.database.read() if lease is None else lease.read()) as connection:
                 checks = 0
+                fence = PublicationFence(store.database)
                 def read(account, identity, current_budget):
                     nonlocal checks
                     if account != account_id or current_budget is not budget:
@@ -293,7 +295,7 @@ class LazySQLiteAnalyticsProjectionStore:
                                                                file_identity=file_identity))
                     if not available:
                         raise ProjectionStorageUnavailable()
-                    return store.question_snapshot(account, identity, budget, connection=connection)
+                    return store.question_snapshot(account, identity, budget, connection=connection, fence=fence)
                 def findings(snapshot):
                     if not checks:
                         raise ValueError('publication_scope_binding_changed')
@@ -310,6 +312,7 @@ class LazySQLiteAnalyticsProjectionStore:
                     validate()
                     return result
                 read.findings = findings
+                read.fence = fence
                 yield read
             budget.check()
         except QuestionLimitExceeded:

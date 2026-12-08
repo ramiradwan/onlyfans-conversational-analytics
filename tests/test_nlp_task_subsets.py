@@ -261,8 +261,10 @@ def test_subset_switch_to_legacy_invalidates_old_generation_and_keeps_rollback_i
     previous, plan = publish(subset)
     legacy = AnalysisProfile.model_validate_json((ROOT / 'shared/nlp/v2/fixtures/joint-profile.json').read_bytes())
     runner.findings.select(ACCOUNT, legacy, preserve_previous=True)
-    # Selection does not rewrite the currently published immutable generation.
-    assert resources.findings(policy, plan) == previous
+    # The stored generation is not rewritten and is no longer served.
+    with pytest.raises(ProjectionUnavailable) as refused:
+        resources.findings(policy, plan)
+    assert refused.value.availability == 'building'
     state = runner.findings.state(ACCOUNT)
     assert read_profile(state['previous_profile_json']) == profile
     runner.adapter = Occurrences(legacy)

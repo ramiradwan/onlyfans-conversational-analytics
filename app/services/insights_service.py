@@ -415,7 +415,7 @@ def _saved_projection_is_current(projection, runtime, account_id, account, cance
     from contextlib import ExitStack
     from app.analytics.errors import AnalyticsError
     from app.analytics.identity import canonical_identity
-    from app.analytics.nlp_findings_store import digest, effective_config
+    from app.analytics.nlp_findings_store import FindingsRetracted, digest, effective_config
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
     if (projection is None or projection.source_revision != account.view_revision
@@ -475,6 +475,9 @@ def _saved_projection_is_current(projection, runtime, account_id, account, cance
         budget.check()
         return (snapshot.retention_due_at is None
                 or snapshot.retention_due_at > runtime.pipeline._retention_clock())
+    except FindingsRetracted:
+        # A publication for the current selection is pending. The reader answers that analytics are being prepared.
+        raise
     except (AnalyticsError, ValueError, KeyError, TypeError):
         return False
 
@@ -547,8 +550,12 @@ def saved_metrics(account_id: str) -> dict | None:
     if projection is None or runtime.pipeline._expired(projection):
         return None
     if not _projection_is_current(projection, runtime, identity.revision):
+        from app.analytics.nlp_findings_store import FindingsRetracted
         account = runtime.pipeline.canonical_account(account_id)
-        if not _saved_projection_is_current(projection, runtime, account_id, account, lambda: False):
+        try:
+            if not _saved_projection_is_current(projection, runtime, account_id, account, lambda: False):
+                return None
+        except FindingsRetracted:
             return None
     result = projection.model_dump(mode="json", include={
         "source_revision", "projection_generation", "projection_digest",

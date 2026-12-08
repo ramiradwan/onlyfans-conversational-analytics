@@ -819,13 +819,12 @@ def test_retained_anchor_deadline_includes_snapshot_open_and_cleanup(execution, 
         x.owner.retained_anchor(x.runner.findings, frozen)
 
 
-def test_reconciliation_can_publish_its_own_signal(execution, monkeypatch):
+def _revised_runtime(x):
+    """A findings runtime under the execution service, after a canonical revision of the processed source."""
     import threading
     from collections import OrderedDict
-    from app.analytics.errors import ProjectionBuildCancelled
     from app.analytics.nlp_runtime import FindingsRuntime
 
-    x = execution()
     assert x.runner.process_one(ACCOUNT)
     with x.repository.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='revised fictional quotation',content_hash='changed' "
@@ -837,13 +836,56 @@ def test_reconciliation_can_publish_its_own_signal(execution, monkeypatch):
     runtime._runner = x.runner
     runtime._enrollments = {ACCOUNT: SimpleNamespace(runner=x.runner)}
     runtime._published, runtime.pipeline = OrderedDict(), x.f.pipeline
+    return runtime
+
+
+def _dependencies(**ports):
+    """The runner's dependency service: every profile ready, with the fixture's labels and publication."""
+    import threading
+    from contextlib import nullcontext
+    from app.nlp.presentation import load_resolver
+
+    return SimpleNamespace(gate=threading.RLock(), ready=lambda profile: True, presentation_resolver=load_resolver,
+                           publication=lambda profile: nullcontext(), **ports)
+
+
+def _authority(withdrawals=()):
+    return SimpleNamespace(authority=lambda: {'withdrawals': list(withdrawals)})
+
+
+def test_reconciliation_can_publish_its_own_signal(execution, monkeypatch):
+    from app.analytics.errors import ProjectionBuildCancelled
+
+    x = execution()
+    runtime = _revised_runtime(x)
+    monkeypatch.setattr(x.runner, "dependencies", _dependencies(persistence=_authority()))
     before = x.runner.findings.state(ACCOUNT)["notification_revision"]
     selected = runtime._generation_pipeline(ACCOUNT)
     assert selected.current_signal()[-1] > before
-    monkeypatch.setattr(x.runner, "dependencies", SimpleNamespace(gate=threading.RLock()))
     candidate = selected.build_candidate(ACCOUNT)
     assert selected.publish_candidate(candidate).artifact is not None
     assert runtime._published[ACCOUNT] == selected.current_signal()
     x.runner.findings.mode(ACCOUNT, "paused")
     with pytest.raises(ProjectionBuildCancelled):
         selected.publish_candidate(candidate)
+
+
+def test_runner_without_the_authority_port_selects_and_publishes_nothing(execution, monkeypatch):
+    x = execution()
+    runtime = _revised_runtime(x)
+    monkeypatch.setattr(x.runner, "dependencies", _dependencies(persistence=_authority()))
+    selected = runtime._generation_pipeline(ACCOUNT)
+    candidate = selected.build_candidate(ACCOUNT)
+    acknowledged = x.runner.findings.state(ACCOUNT)["acknowledged_revision"]
+    with x.runner.findings.database.read() as db:
+        generations = db.execute("SELECT COUNT(*) FROM projection_generations").fetchone()[0]
+    monkeypatch.setattr(x.runner, "dependencies", _dependencies())
+    # Without the port a withdrawal cannot be seen, so neither the build nor the publication goes ahead.
+    with pytest.raises(AttributeError, match="'persistence'"):
+        runtime._generation_pipeline(ACCOUNT)
+    with pytest.raises(AttributeError, match="'persistence'"):
+        selected.publish_candidate(candidate)
+    assert x.runner.findings.state(ACCOUNT)["acknowledged_revision"] == acknowledged
+    with x.runner.findings.database.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM projection_generations").fetchone()[0] == generations
+    assert ACCOUNT not in runtime._published

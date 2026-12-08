@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import json
 import time
 from uuid import uuid4
 
+from app.analytics.errors import ProjectionUnavailable
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.evidence_contracts import EvidenceMessage
 from app.analytics.opaque_refs import account_ref, participant_ref
@@ -240,6 +241,101 @@ def require_erasure_idle(db, ref):
         raise ValueError("nlp_erasure_pending")
 
 
+class FindingsRetracted(ProjectionUnavailable):
+    """A findings-bound generation whose selection is no longer the account's current one."""
+
+    def __init__(self):
+        super().__init__(availability='building')
+
+
+@dataclass(frozen=True)
+class ServedSelection:
+    """The selection a findings-bound generation was frozen under."""
+    account_ref: str
+    selection_epoch: int
+    profile_sha256: str
+
+
+@lru_cache(maxsize=64)
+def _profile_sha256(raw):
+    return read_profile(raw).identity_digest()
+
+
+def require_servable(selection, state, withdrawals):
+    """Allow a findings-bound generation only while its selection is the account's current one.
+
+    Every selection moves the epoch. The profile comparison also refuses a profile
+    write that did not move it. The withdrawal set is read from the authority.
+    """
+    try:
+        servable = (state is not None and state['profile_json'] is not None
+            and state['mode'] not in ('withdrawn', 'removed')
+            and state['selection_epoch'] == selection.selection_epoch
+            and _profile_sha256(state['profile_json']) == selection.profile_sha256
+            and selection.profile_sha256 not in withdrawals)
+    except Exception:
+        servable = False
+    if not servable:
+        raise FindingsRetracted()
+
+
+# Entry reads the active generation, its frozen selection and the account row in one
+# statement, so they come from one snapshot. The final read needs only the account row.
+_SERVED_ACCOUNT = ('a.account_ref AS served_account,a.mode AS served_mode,'
+                   'a.selection_epoch AS served_epoch,a.profile_json AS served_profile')
+SERVED_ENTRY = ('SELECT g.*,r.snapshot_id AS served_snapshot,'
+    "json_extract(CAST(s.document AS TEXT),'$.selection_epoch','$.snapshot.profile') AS served_selection,"
+    + _SERVED_ACCOUNT + ' FROM projection_generations g '
+    'LEFT JOIN nlp_generation_refs r ON r.generation_id=g.generation_id '
+    'LEFT JOIN nlp_snapshots s ON s.account_ref=r.account_ref AND s.snapshot_id=r.snapshot_id '
+    'LEFT JOIN nlp_accounts a ON a.account_ref=g.creator_account_id '
+    "WHERE g.creator_account_id=? AND g.status='active'")
+SERVED_FINAL = ('SELECT g.*,' + _SERVED_ACCOUNT + ' FROM projection_generations g '
+    'LEFT JOIN nlp_accounts a ON a.account_ref=g.creator_account_id '
+    "WHERE g.creator_account_id=? AND g.status='active'")
+
+
+def served_selection(row):
+    """The selection of a SERVED_ENTRY row's generation, or None when it carries no findings.
+
+    A findings generation without a readable binding is unavailable.
+    """
+    findings = '+nlp.snapshot.v1' in row['pipeline_revision']
+    if not findings and row['served_snapshot'] is None:
+        return None
+    try:
+        epoch, profile = json.loads(row['served_selection'])
+        selection = ServedSelection(row['creator_account_id'], epoch, _profile_sha256(encoded(profile)))
+    except Exception:
+        raise ProjectionUnavailable() from None
+    if not findings or type(epoch) is not int:
+        raise ProjectionUnavailable()
+    return selection
+
+
+def served_state(row):
+    """The account row a SERVED_ENTRY or SERVED_FINAL statement read."""
+    if row['served_account'] is None:
+        return None
+    return {'mode': row['served_mode'], 'selection_epoch': row['served_epoch'],
+            'profile_json': row['served_profile']}
+
+
+def authority_withdrawals():
+    """The dependency authority's withdrawal set, read without its gate.
+
+    An unreadable authority serves no findings-bound generation.
+    """
+    from app.analytics.licensed_pipeline import _auth_store
+    from app.core.config import settings
+    from app.persistence.nlp_dependencies import DependencyPersistence
+    try:
+        with _auth_store(str(settings.auth_database_path.resolve())).database.read() as db:
+            return frozenset(DependencyPersistence._authority(db)['withdrawals'])
+    except Exception:
+        raise FindingsRetracted() from None
+
+
 class FindingsStore:
     def __init__(self, database, *, clock=time.time):
         self.database, self.clock = database, clock
@@ -393,6 +489,9 @@ class FindingsStore:
             raise ValueError('nlp_account_missing')
         if state[0] == mode:
             return
+        if state[0] in ('withdrawn', 'removed') and mode not in ('withdrawn', 'removed'):
+            # Only a new selection leaves these modes, so the selection epoch always moves.
+            raise ValueError('nlp_account_unavailable')
         invalidates = mode in ('withdrawn','removed') or state[0] in ('withdrawn','removed')
         db.execute('UPDATE nlp_accounts SET mode=?,admission_epoch=admission_epoch+1,'
             'availability_revision=availability_revision+?,notification_revision=notification_revision+? '

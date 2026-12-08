@@ -39,6 +39,15 @@ class _Locator:
     expires_at: datetime
     deadline: float
     source_state_token: str | None
+    # Rechecks the selection of the findings-bound generation the reference came from.
+    fence: Callable[[], None] | None = None
+
+    def check_fence(self) -> None:
+        if self.fence is not None:
+            try:
+                self.fence()
+            except Exception:
+                raise EvidenceUnavailable() from None
 
 
 @contextmanager
@@ -126,6 +135,7 @@ class EvidenceResolver:
     def bind(
         self, policy: RuntimePolicy, reference: object, location: object, *,
         valid_until: datetime, cancellation_check: CancellationCheck | None = None,
+        fence: Callable[[], None] | None = None,
     ) -> None:
         """Register a query's exact source reference; never replace its version."""
 
@@ -149,7 +159,7 @@ class EvidenceResolver:
                 raise EvidenceUnavailable()
             entry = _Locator(account_ref(account), target, now, expiry,
                              self._monotonic() + (expiry - now).total_seconds(),
-                             message.source_state_token)
+                             message.source_state_token, fence)
             with self._lock:
                 budget.check()
                 if self._epoch != epoch:
@@ -179,6 +189,7 @@ class EvidenceResolver:
             if entry is None or entry.account != account_ref(account):
                 raise EvidenceUnavailable()
             try:
+                entry.check_fence()
                 message = self._read_exact(account, ref, entry.location, budget)
                 if message.source_state_token != entry.source_state_token:
                     raise EvidenceUnavailable()
@@ -191,6 +202,7 @@ class EvidenceResolver:
                 current = self._read_exact(account, ref, entry.location, budget)
                 if current.source_state_token != entry.source_state_token:
                     raise EvidenceUnavailable()
+                entry.check_fence()
             except EvidenceUnavailable:
                 self._invalidate(account)
                 raise
@@ -218,6 +230,7 @@ class EvidenceResolver:
             if entry is None or entry.account != account_ref(account) or entry.source_state_token is None:
                 raise EvidenceUnavailable()
             try:
+                entry.check_fence()
                 anchor = self._read_exact(account, ref, entry.location, budget)
                 if anchor.source_state_token != entry.source_state_token:
                     raise EvidenceUnavailable()
@@ -252,6 +265,7 @@ class EvidenceResolver:
                         end=len(message.text[:span.end].encode("utf-16-le")) // 2)
                     items.append(EvidenceContextItem(reference=reference, text=message.text,
                         direction=message.direction, browser_span=browser_span))
+                entry.check_fence()
             except EvidenceUnavailable:
                 self._invalidate(account)
                 raise
@@ -280,6 +294,7 @@ class EvidenceResolver:
                 if self._entries.get(key) is not entry or entry.account != account_ref(account):
                     raise EvidenceUnavailable()
             try:
+                entry.check_fence()
                 for item in response.items:
                     budget.check()
                     if not historical_retention_cutoff(now) < item.reference.sent_at <= now:
@@ -287,6 +302,7 @@ class EvidenceResolver:
                 message = self._read_exact(account, ref, entry.location, budget)
                 if message.source_state_token != entry.source_state_token:
                     raise EvidenceUnavailable()
+                entry.check_fence()
             except EvidenceUnavailable:
                 self._invalidate(account)
                 raise

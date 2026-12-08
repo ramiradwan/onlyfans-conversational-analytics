@@ -94,7 +94,9 @@ class _QuestionSession:
         if self.snapshot.retention_due_at is None:
             raise EvidenceUnavailable()
         budget.consume()
+        from app.analytics.query_publication import evidence_fence
         self.owner.evidence_resolver.bind(self.owner.policy, reference, location,
             valid_until=self.snapshot.retention_due_at,
-            cancellation_check=lambda: budget.check() or False)
+            cancellation_check=lambda: budget.check() or False,
+            fence=evidence_fence(self.publication_read))
         return reference, location

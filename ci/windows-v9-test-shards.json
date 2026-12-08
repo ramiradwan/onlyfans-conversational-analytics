@@ -399,6 +399,7 @@
     "tests/test_nlp_recovery.py": 3,
     "tests/test_nlp_release_signing.py": 7,
     "tests/test_nlp_runtime.py": 8,
+    "tests/test_nlp_selection_fence.py": 7,
     "tests/test_nlp_shared_residence.py": 4,
     "tests/test_nlp_source_validation.py": 3,
     "tests/test_nlp_task_subsets.py": 3,
@@ -714,35 +715,33 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "590747da66981b7dad85551df813c2ec4252e18662354906d07df74037589e9f",
+    "inventory_sha256": "228e16b4c50b13d5a0e34b74b2df33332e181df4741619550005ed7dd84eef2b",
     "changes": {
       "full": {
         "added": [
-          "tests/test_recurring_mentions_progress.py"
+          "tests/test_nlp_selection_fence.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 2192,
-          "2": 1491,
+          "2": 1511,
           "3": 1689,
-          "4": 4125,
-          "5": 2200,
-          "6": 2259,
-          "7": 998,
+          "4": 4179,
+          "5": 2204,
+          "6": 2262,
+          "7": 1088,
           "8": 1243
         }
       },
       "platform": {
-        "added": [
-          "tests/test_recurring_mentions_progress.py"
-        ],
+        "added": [],
         "removed": [],
         "modeled_load": {
           "1": 384,
           "2": 499,
-          "3": 477,
-          "4": 500,
-          "5": 374
+          "3": 478,
+          "4": 509,
+          "5": 398
         }
       },
       "analytics": {
@@ -750,7 +749,7 @@
         "removed": [],
         "modeled_load": {
           "1": 267,
-          "2": 392
+          "2": 408
         }
       }
     },
