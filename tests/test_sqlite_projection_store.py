@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -24,6 +24,7 @@ from app.analytics.graph_store import GraphDeadlineExceeded, GraphStoreError
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.factory import create_analytics_stores
 from app.analytics.identity import CanonicalIdentity, canonical_identity
+from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline, _auth_store
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.opaque_refs import account_ref, validated_account_ref
 from app.analytics.pipeline import AnalyticsPipeline
@@ -37,7 +38,7 @@ from app.analytics.sqlite_projection_store import (
     SQLiteAnalyticsProjectionStore,
 )
 from app.analytics.sqlite_graph_store import SQLiteGraphGenerationWriter
-from app.core.config import Settings
+from app.core.config import Settings, settings
 from app.models.analytics import (
     AvailabilityStatus,
     GraphAlgorithmBounds,
@@ -47,8 +48,10 @@ from app.models.analytics import (
     RebuildArtifact,
 )
 from app.persistence import sqlite_api as sqlite3
+from app.persistence.database import LocalSQLite, SQLiteConfigurationError
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.persistence.history import HistoryRepository, StreamKey
+from app.persistence.migrations import MigrationLockError
 from app.persistence.projection_activation import ProjectionActivationConflict
 from app.protocol.payloads import (
     IngestSnapshotBeginPayload,
@@ -164,6 +167,244 @@ async def test_scheduler_epoch_retains_and_releases_wal_anchor(tmp_path: Path) -
     assert checkpoint is not None and len(checkpoint) == 3
     assert await scheduler.close(timeout=5)
     assert store.database.open_connection_count(store.database.path) == 0
+
+
+def licensed_epoch_stores(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "auth_database_path", tmp_path / "auth.sqlite3")
+    repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
+    store = make_store(tmp_path / "analytics.sqlite3", repositories)
+    auth = _auth_store(str(settings.auth_database_path.resolve())).database
+    return repositories, store, auth
+
+
+def licensed_pipeline_for(
+    repositories: CanonicalRepositories, store: SQLiteAnalyticsProjectionStore
+) -> LicensedAnalyticsPipeline:
+    return LicensedAnalyticsPipeline(
+        history_source_for(repositories), projections=store, graph=store.graph
+    )
+
+
+def auth_connections(auth) -> int:
+    return LocalSQLite.open_connection_count(auth.path)
+
+
+def file_size(path: Path) -> int:
+    with path.open("rb") as stream:
+        return stream.seek(0, os.SEEK_END)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["close", "abort"])
+async def test_licensed_scheduler_keeps_one_idle_auth_connection(
+    tmp_path: Path, monkeypatch, ending: str
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    scheduler = InProcessProjectionScheduler(
+        licensed_pipeline_for(repositories, store),
+        worker_count=1,
+        queue_capacity=2,
+        reconciliation_interval=30,
+    )
+
+    await scheduler.start(recover=False)
+    assert auth_connections(auth) == 1
+    with auth.read() as connection:
+        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    assert auth_connections(auth) == 1
+    assert Path(f"{auth.path}-wal").exists()
+    if ending == "close":
+        assert await scheduler.close(timeout=5)
+    else:
+        scheduler.abort()
+        await asyncio.sleep(0)
+    assert auth_connections(auth) == 0
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(f"{auth.path}{suffix}")
+        if path.exists():
+            moved = path.with_name(f"{path.name}.moved")
+            os.replace(path, moved)
+            moved.unlink()
+    assert not auth.path.exists()
+
+
+@pytest.mark.parametrize("ending", ["revoke", "close_projection_storage"])
+def test_licensed_epoch_owner_releases_auth_connection(
+    tmp_path: Path, monkeypatch, ending: str
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    revoked = False
+    try:
+        assert auth_connections(auth) == 1
+        if ending == "revoke":
+            pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+            revoked = True
+        else:
+            pipeline.close_projection_storage()
+        assert auth_connections(auth) == 0
+    finally:
+        if not revoked:
+            pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+
+
+def test_each_licensed_epoch_owner_closes_only_its_auth_connection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    first = licensed_pipeline_for(repositories, store)
+    second = licensed_pipeline_for(repositories, store)
+    one = first.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    two = second.open_publication_epoch(
+        "owner-b", "capability-b", retain_fence_connection=True
+    )
+    assert auth_connections(auth) == 2
+    first.revoke_publication_epoch(one, "owner-a", "capability-a")
+    assert auth_connections(auth) == 1
+    second.revoke_publication_epoch(two, "owner-b", "capability-b")
+    assert auth_connections(auth) == 0
+
+
+@pytest.mark.parametrize("failure", ["fence", "findings_anchor"])
+def test_licensed_epoch_setup_failure_releases_auth_connection(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("injected setup failure")
+
+    if failure == "fence":
+        monkeypatch.setattr(store.activation, "prepare_publication_epoch_fence", fail)
+    else:
+        monkeypatch.setattr(store.database, "retain_wal_anchor", fail)
+    with pytest.raises(sqlite3.OperationalError, match="injected setup failure"):
+        pipeline.open_publication_epoch(
+            "owner-a", "capability-a", retain_fence_connection=True
+        )
+    assert auth_connections(auth) == 0
+    assert store.database.open_connection_count(store.database.path) == 0
+
+
+@pytest.mark.parametrize(
+    "failure", [SQLiteConfigurationError, sqlite3.OperationalError, OSError]
+)
+def test_licensed_epoch_opens_without_auth_connection_after_open_failure(
+    tmp_path: Path, monkeypatch, failure: type[Exception]
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+    connect = auth.connect
+    failures = [failure("injected open failure")]
+
+    def connect_after_failure():
+        if failures:
+            raise failures.pop()
+        return connect()
+
+    monkeypatch.setattr(auth, "connect", connect_after_failure)
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    assert not failures
+    assert auth_connections(auth) == 0
+    pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    assert auth_connections(auth) == 1
+    pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+    assert auth_connections(auth) == 0
+
+
+def test_licensed_epoch_opens_without_auth_connection_when_the_store_is_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+
+    def unavailable(path: str):
+        raise MigrationLockError("injected store failure")
+
+    monkeypatch.setattr("app.analytics.licensed_pipeline._auth_store", unavailable)
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    assert auth_connections(auth) == 0
+    pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+    assert store.database.open_connection_count(store.database.path) == 0
+
+
+def test_licensed_epoch_open_raises_an_unexpected_auth_connection_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+
+    def defect():
+        raise RuntimeError("injected defect")
+
+    monkeypatch.setattr(auth, "connect", defect)
+    with pytest.raises(RuntimeError, match="injected defect"):
+        pipeline.open_publication_epoch(
+            "owner-a", "capability-a", retain_fence_connection=True
+        )
+    assert auth_connections(auth) == 0
+    assert store.database.open_connection_count(store.database.path) == 0
+
+
+def test_licensed_epoch_auth_connection_holds_no_transaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    try:
+        assert auth_connections(auth) == 1
+        with closing(auth.connect()) as writer:
+            writer.execute("CREATE TABLE anchor_probe (value INTEGER)")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO anchor_probe VALUES (1)")
+            writer.execute("COMMIT")
+            busy = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        assert busy == 0
+        assert auth_connections(auth) == 1
+        assert file_size(Path(f"{auth.path}-wal")) == 0
+    finally:
+        pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
+
+
+def test_licensed_epoch_auth_log_resets_while_connection_is_held(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repositories, store, auth = licensed_epoch_stores(tmp_path, monkeypatch)
+    pipeline = licensed_pipeline_for(repositories, store)
+    epoch = pipeline.open_publication_epoch(
+        "owner-a", "capability-a", retain_fence_connection=True
+    )
+    wal = Path(f"{auth.path}-wal")
+    try:
+        with closing(auth.connect()) as writer:
+            # A four-page threshold on this writer shows the log reset within a few commits.
+            writer.execute("PRAGMA wal_autocheckpoint = 4")
+            frame = int(writer.execute("PRAGMA page_size").fetchone()[0]) + 24
+            writer.execute("CREATE TABLE anchor_probe (value INTEGER)")
+            largest = 0
+            for value in range(64):
+                writer.execute("INSERT INTO anchor_probe VALUES (?)", (value,))
+                largest = max(largest, file_size(wal))
+        assert auth_connections(auth) == 1
+        assert largest <= 32 + 16 * frame
+    finally:
+        pipeline.revoke_publication_epoch(epoch, "owner-a", "capability-a")
 
 
 @pytest.mark.asyncio
