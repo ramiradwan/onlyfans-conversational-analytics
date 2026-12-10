@@ -20,7 +20,7 @@ from app.models.insights import FindingsCategoryFilter, FindingsRequest
 from app.nlp.profiles import AnalysisProfile
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import AuthContext
-from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup, advance
+from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup, advance
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_nlp_processing_publication import ConformanceAdapter, FIXTURES
 
@@ -86,9 +86,8 @@ class CategoryAdapter(FixtureAdapter):
         return json.dumps(response).encode()
 
 
-@pytest.fixture
-def ready(tmp_path, request):
-    fixture = make_fixture(tmp_path, conversations=2, messages=4)
+def make_ready(tmp_path, request, now=NOW):
+    fixture = make_fixture(tmp_path, conversations=2, messages=4, now=now)
     with fixture.repositories.database.transaction() as db:
         rows = db.execute(
             "SELECT message_id FROM account_messages ORDER BY message_id"
@@ -172,6 +171,11 @@ def ready(tmp_path, request):
         resources.close()
         assert resources.wait_closed()
         cleanup(fixture)
+
+
+@pytest.fixture
+def ready(tmp_path, request):
+    yield from make_ready(tmp_path, request)
 
 
 def test_preexisting_system_finding_blocks_cached_counts_until_rescan(ready, monkeypatch):
