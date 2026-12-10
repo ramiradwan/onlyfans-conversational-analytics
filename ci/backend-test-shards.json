@@ -550,6 +550,7 @@
     "tests/test_nlp_dependencies_api.py": 3,
     "tests/test_nlp_dependency_publication.py": 1,
     "tests/test_nlp_dependency_runtime.py": 4,
+    "tests/test_nlp_dispatch_fencing.py": 3,
     "tests/test_nlp_download_resume.py": 4,
     "tests/test_nlp_enrollment_reconciliation.py": 4,
     "tests/test_nlp_execution_gate.py": 1,
@@ -1085,6 +1086,10 @@
       {
         "selector": "tests/test_protected_browser_recovery_owner.py",
         "reason": "Protected browser recovery and fresh authentication selection use the encrypted Windows authentication journal."
+      },
+      {
+        "selector": "tests/test_nlp_dispatch_fencing.py",
+        "reason": "Encrypted SQLite preserves dispatch admission at the transport writer, the guard before durable writes and the commit comparisons through the findings runner on Windows."
       }
     ],
     "analytics": [
@@ -1454,6 +1459,7 @@
     "tests/test_msix_nlp_preparation.py": 1,
     "tests/test_msix_packaging.py": 2,
     "tests/test_nlp_canonical_execution.py": 2,
+    "tests/test_nlp_dispatch_fencing.py": 3,
     "tests/test_nlp_enrollment_reconciliation.py": 1,
     "tests/test_nlp_frozen_execution_gate.py": 2,
     "tests/test_nlp_preparation_release.py": 2,
@@ -1608,6 +1614,7 @@
       "tests/test_activation_review_replacement_owner.py",
       "tests/test_installation_authority_recovery_owner.py",
       "tests/test_lost_enrollment_evidence.py",
+      "tests/test_nlp_dispatch_fencing.py",
       "tests/test_protected_authority_setup.py",
       "tests/test_protected_browser_recovery_owner.py",
       "tests/test_saved_data_access.py",

@@ -40,6 +40,24 @@ class RecheckCounts:
     cheap_reads: int = 0
 
 
+class RecheckAllowance:
+    """One residence's allowance. A capped site reads memory within RECHECK_SECONDS of the last full run."""
+    def __init__(self, monotonic):
+        self.monotonic, self.counts, self.last_full = monotonic, RecheckCounts(), None
+
+    def run(self, full, cheap=None, *, capped=True):
+        # Any full run restarts the allowance.
+        if (capped and cheap is not None and self.last_full is not None
+                and self.monotonic() - self.last_full < RECHECK_SECONDS):
+            self.counts.cheap_reads += 1
+            return cheap()
+        started = self.monotonic()
+        self.counts.full_runs += 1
+        stopped = full()
+        self.last_full = started
+        return stopped
+
+
 class ProcessOwners:
     """Observe an exact process lifetime; inaccessible observations fail closed."""
     def identity(self, pid):
@@ -285,6 +303,20 @@ class DependencyService:
             except (ValueError, OSError, TypeError):
                 return False
 
+    def resident(self, profile):
+        """The readiness facts this process holds in memory. Takes no gate and reads no store."""
+        try:
+            self._running()
+            digest = profile.identity_digest()
+            require(digest not in self.withdrawals and self.approvals is not None and self.engine is not None
+                    and self.approvals(profile) is True, 'nlp_release_unapproved')
+            validate_resource_policy(profile, self.policy)
+            if self.preparation_admission is not None:
+                self.preparation_admission.require(profile, self.policy)
+            return bool(self.engine.current(profile.components[0].engine)) and digest in self.available
+        except (ValueError, OSError, TypeError):
+            return False
+
     def presentation_resolver(self, profile):
         """Freeze display data without requiring an engine or executing pack code."""
         from app.nlp.presentation import load_resolver
@@ -309,7 +341,7 @@ class DependencyService:
             yield
 
     @contextmanager
-    def retain(self, profile, *, binding=None, attempt=None):
+    def retain(self, profile, *, binding=None, attempt=None, allowance=None):
         """Keep one lazy worker and at most one prepared component in this scope."""
         self._require_execution_owner(profile)
         require_findings_execution()
@@ -335,53 +367,62 @@ class DependencyService:
         authorize()
         with self._retention(profile, ready=True):
             stack = ExitStack()
-            session = prepared = scope_deadline = dispatch_deadline = current_cancelled = last_full = None
+            session = prepared = scope_deadline = dispatch_deadline = current_cancelled = None
             broken = closed = False
             dispatch = threading.Lock()
-            counts = RecheckCounts()
+            allowance = RecheckAllowance(self.monotonic) if allowance is None else allowance
 
-            def recheck(full, capped):
-                # Polling callers share one allowance. Any full run restarts it.
-                nonlocal last_full
-                cheap = getattr(current_cancelled, 'poll', None)
-                if (capped and cheap is not None and last_full is not None
-                        and self.monotonic() - last_full < RECHECK_SECONDS):
-                    counts.cheap_reads += 1
-                    return cheap()
-                started = self.monotonic()
-                counts.full_runs += 1
-                stopped = full()
-                last_full = started
-                return stopped
+            def full_form():
+                return getattr(current_cancelled, 'admit', current_cancelled)
 
             def admitted():
-                if current_cancelled is not None and current_cancelled():
+                if current_cancelled is not None and full_form()():
                     return True
                 with self.gate:
                     self._admit(profile)
                 return False
 
-            def check(capped=False):
+            def stopped(capped):
                 self._running()
                 require(self.monotonic() < dispatch_deadline, 'nlp_deadline')
-                require(not recheck(admitted, capped), 'nlp_cancelled')
+                return allowance.run(admitted, getattr(current_cancelled, 'poll', None), capped=capped)
+
+            def check(capped=False):
+                require(not stopped(capped), 'nlp_cancelled')
 
             def source_cancelled():
-                return recheck(current_cancelled, False)
+                # A source with a full form reads memory after the reply. Others keep their full run.
+                if hasattr(current_cancelled, 'admit'):
+                    allowance.counts.cheap_reads += 1
+                    return current_cancelled()
+                return allowance.run(current_cancelled, capped=False)
 
             def source_polled():
                 self._running()
-                return recheck(current_cancelled, True)
+                return allowance.run(full_form(), current_cancelled.poll)
+
+            def remembered():
+                # The stop flags this process holds, with no full run: the source's own poll.
+                self._running()
+                cheap = getattr(current_cancelled, 'poll', None)
+                if cheap is None:
+                    return False
+                allowance.counts.cheap_reads += 1
+                return cheap()
 
             check.poll = lambda: check(True)
-            source_cancelled.poll = source_polled
+            check.memory = lambda: require(not remembered(), 'nlp_cancelled')
+            source_cancelled.poll, source_cancelled.admit = source_polled, lambda: stopped(False)
+            source_cancelled.memory = remembered
 
             def execute(request, cancelled):
                 nonlocal session, prepared, scope_deadline, dispatch_deadline, current_cancelled, broken
                 require_findings_execution()
                 require(dispatch.acquire(blocking=False), 'nlp_channel_busy')
                 try:
-                    authorize()
+                    if not hasattr(cancelled, 'admit'):
+                        # A source's full form authorizes at the writer's admission.
+                        authorize()
                     require(not closed, 'nlp_execution_scope_closed')
                     require(not broken, 'nlp_execution_scope_broken')
                     from app.nlp import v2
@@ -390,7 +431,8 @@ class DependencyService:
                     scope_deadline = offered if scope_deadline is None else min(scope_deadline, offered)
                     dispatch_deadline = scope_deadline
                     current_cancelled = cancelled
-                    check()
+                    # A worker session starts only after a full run.
+                    check(session is not None)
                     if session is None:
                         available = self.artifacts.reopen(profile, cancellation_check=check.poll)
                         session = stack.enter_context(self.engine.open(profile, available, check.poll, deadline=scope_deadline))
@@ -403,7 +445,7 @@ class DependencyService:
                     if prepared is None:
                         self._prepare_component(profile, component, session, check, dispatch_deadline)
                         prepared = component
-                    check()
+                    check.poll()
                     remaining = int((dispatch_deadline - self.monotonic()) * 1000)
                     require(remaining >= 1, 'nlp_deadline')
                     dispatched = request.model_copy(update={'deadline_ms': min(request.deadline_ms, remaining)})
@@ -411,7 +453,7 @@ class DependencyService:
                     waited = source_cancelled if hasattr(cancelled, 'poll') else cancelled
                     raw = session.analyze(dispatched, waited, deadline=dispatch_deadline)
                     v2.validate_response(profile, dispatched, raw)
-                    check()
+                    check.poll()
                     return raw
                 except BaseException:
                     broken = True
@@ -420,7 +462,7 @@ class DependencyService:
                     current_cancelled = None
                     dispatch.release()
 
-            execute.rechecks = counts
+            execute.rechecks = allowance.counts
             try:
                 yield execute
             finally:
@@ -974,16 +1016,15 @@ class DependencyService:
             self._admit(profile)
         deadline = self.monotonic() + 120 if deadline is None else deadline
         request = adapter.HandshakeRequest(request_id=uuid4().hex, expected_engine=profile.components[0].engine)
-        with self.engine.open(profile, available, check, deadline=deadline) as session:
+        with self.engine.open(profile, available, getattr(check, 'poll', check), deadline=deadline) as session:
             adapter.validate_handshake(profile, request, session.handshake(request, deadline=deadline))
             for component in profile.components:
                 self._prepare_component(profile, component, session, check, deadline)
                 self._unload(profile, component, session, deadline=deadline)
-        check()
         require(self.monotonic() < deadline, 'nlp_deadline')
 
     def _prepare_component(self, profile, component, session, check, deadline):
-        check()
+        getattr(check, 'poll', check)()
         self._require_preparation(profile)
         with self.gate:
             self._admit(profile)
@@ -993,16 +1034,23 @@ class DependencyService:
             component_id=component.component_id, component_sha256=component.identity_digest(), artifacts=artifacts,
             max_memory_bytes=profile.resources.transition_peak_memory_bytes, inference_threads=profile.resources.inference_threads)
         adapter.validate_prepare_request(profile, request.model_dump_json().encode(), resource_policy=self.policy)
-        def cancelled():
-            check()
-            return False
-
         def polled():
             getattr(check, 'poll', check)()
             return False
 
-        cancelled.poll = polled
-        result = adapter.validate_preparation(request, session.prepare(request, deadline=deadline, cancelled=cancelled))
+        def admitted():
+            check()
+            return False
+
+        # The writer admits the request after a full run. The wait and the reply read the poll.
+        polled.admit = admitted
+        if hasattr(check, 'memory'):
+            def remembered():
+                check.memory()
+                return False
+            # The queued wait and the read after the admission run no full check.
+            polled.memory = remembered
+        result = adapter.validate_preparation(request, session.prepare(request, deadline=deadline, cancelled=polled))
         require(result.outcome == 'ready', 'nlp_prepare_failed')
 
     def _unload(self, profile, component, session, *, deadline=None):
@@ -1025,7 +1073,9 @@ class DependencyService:
     def prepare_installed(self, digest, *, cancellation_check=None):
         observed_cancel = False
         callback_error = None
-        def check():
+        allowance = RecheckAllowance(self.monotonic)
+
+        def checked(callback):
             nonlocal observed_cancel, callback_error
             self._running()
             if callback_error is not None:
@@ -1033,21 +1083,31 @@ class DependencyService:
             if observed_cancel:
                 raise ValueError('nlp_cancelled')
             try:
-                cancelled = cancellation_check is not None and cancellation_check()
+                cancelled = callback is not None and callback()
             except Exception as error:
                 callback_error = error
                 raise
             if cancelled:
                 observed_cancel = True
                 raise ValueError('nlp_cancelled')
+
+        def check():
+            allowance.run(lambda: checked(cancellation_check), capped=False)
+
+        # Each chunk reads the callback's poll between its full runs. A callback without one runs in full.
+        cheap = getattr(cancellation_check, 'poll', None)
+        check.poll = check if cheap is None else (
+            lambda: allowance.run(lambda: checked(cancellation_check), lambda: checked(cheap)))
+        if cheap is not None:
+            check.memory = lambda: checked(cheap)
         try:
             check()
             profile = self._profile(digest)
             deadline = self.monotonic() + 120
-            self._observe(profile, check, deadline=deadline, fresh=False)
+            self._observe(profile, check.poll, deadline=deadline, fresh=False)
             with self._retention(profile, ready=False):
-                check()
-                available = self.artifacts.reopen(profile, cancellation_check=check)
+                check.poll()
+                available = self.artifacts.reopen(profile, cancellation_check=check.poll)
                 check()
                 try:
                     self._prepare(profile, available, check, deadline=deadline)

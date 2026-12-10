@@ -364,6 +364,7 @@
     "tests/test_nlp_dependencies_api.py": 1,
     "tests/test_nlp_dependency_publication.py": 2,
     "tests/test_nlp_dependency_runtime.py": 7,
+    "tests/test_nlp_dispatch_fencing.py": 7,
     "tests/test_nlp_distribution.py": 2,
     "tests/test_nlp_download_resume.py": 3,
     "tests/test_nlp_encoder_profile.py": 5,
@@ -627,6 +628,7 @@
     "tests/test_msix_nlp_preparation.py": 5,
     "tests/test_msix_packaging.py": 3,
     "tests/test_nlp_canonical_execution.py": 3,
+    "tests/test_nlp_dispatch_fencing.py": 1,
     "tests/test_nlp_enrollment_reconciliation.py": 4,
     "tests/test_nlp_frozen_execution_gate.py": 4,
     "tests/test_nlp_preparation_release.py": 3,
@@ -715,18 +717,18 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "228e16b4c50b13d5a0e34b74b2df33332e181df4741619550005ed7dd84eef2b",
+    "inventory_sha256": "44f7d74446c215f288d5f5200f1f5ce0de3e7d5d1d6ac9e15296c9e3eb5ada1b",
     "changes": {
       "full": {
         "added": [
-          "tests/test_nlp_selection_fence.py"
+          "tests/test_nlp_dispatch_fencing.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 2192,
           "2": 1511,
           "3": 1689,
-          "4": 4179,
+          "4": 4161,
           "5": 2204,
           "6": 2262,
           "7": 1088,
@@ -734,10 +736,12 @@
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_nlp_dispatch_fencing.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 384,
+          "1": 416,
           "2": 499,
           "3": 478,
           "4": 509,
@@ -749,7 +753,7 @@
         "removed": [],
         "modeled_load": {
           "1": 267,
-          "2": 408
+          "2": 422
         }
       }
     },

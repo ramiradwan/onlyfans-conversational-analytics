@@ -423,6 +423,7 @@ class FindingsRuntime:
                         or current['selection_epoch'] != state['selection_epoch']
                         or current['admission_epoch'] != state['admission_epoch']
                         or read_profile(current['profile_json']).identity_digest() != digest)
+                cancelled.poll = self._stop.is_set
                 try:
                     runner.dependencies.prepare_installed(digest, cancellation_check=cancelled)
                 except Exception:
@@ -517,6 +518,7 @@ class FindingsRuntime:
                         with binding.execution._fence('prepare'):
                             pass
                         return self._stop.is_set()
+                    cancelled.poll = self._stop.is_set
                     self._service.prepare_installed(digest, cancellation_check=cancelled)
                 waiting = {} if self._preview_service is None else {'yield_check': self._preview_pending}
                 # Calls stay short until one completes a source, so a new entry publishes its first results early.
