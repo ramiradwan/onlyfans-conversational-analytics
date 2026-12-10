@@ -1,6 +1,6 @@
 """Recurrence is a count of verified incoming senders over one saved publication."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -8,9 +8,15 @@ from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.models.recurring_mentions import RecurringMentionsRequest
 from tests.continuous_analytics_fixture import ACCOUNT, advance
-from tests.test_nlp_read_projection import api, ready  # noqa: F401
+from tests.test_nlp_read_projection import api, make_ready  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier("integration")
+
+
+@pytest.fixture
+def ready(tmp_path, request):
+    # A report's window ends when its publication starts on the wall clock, so the sources are dated from it too.
+    yield from make_ready(tmp_path, request, datetime.now(timezone.utc))
 
 
 def _request(projection, **params):

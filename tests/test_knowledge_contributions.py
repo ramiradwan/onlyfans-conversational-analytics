@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -29,15 +29,14 @@ from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, IdentityAccountAuthority, RuntimePolicy
-from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
+from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PROFILE = Path(__file__).resolve().parents[1] / 'shared/nlp/v2/fixtures/joint-profile.json'
 
 
-@pytest.fixture
-def data(tmp_path):
-    f = make_fixture(tmp_path, conversations=1, messages=2)
+def make_data(tmp_path, now=NOW):
+    f = make_fixture(tmp_path, conversations=1, messages=2, now=now)
     profile = read_profile(PROFILE.read_bytes())
     policy = RuntimePolicy(AuthContext('principal', ACCOUNT, 'creator'), AuthorizationEpoch(1),
         identity_authority=IdentityAccountAuthority('organization', 'installation', 'key', 'jkt', (), ()))
@@ -75,6 +74,17 @@ def data(tmp_path):
                      analyzed_at='2026-09-18T12:00:00Z', tasks=tuple(v2.StoredTask.model_validate_json(json.dumps(t)) for t in tasks)).model_dump_json().encode())
     yield f, repository, spec, members, profile, frames, policy
     cleanup(f)
+
+
+@pytest.fixture
+def data(tmp_path):
+    yield from make_data(tmp_path)
+
+
+@pytest.fixture
+def current_data(tmp_path):
+    # The default runtime measures retention on the wall clock, so the sources are dated from it too.
+    yield from make_data(tmp_path, datetime.now(timezone.utc))
 
 
 def create(data):
@@ -485,11 +495,11 @@ def test_factory_reopen_binds_canonical_owner_before_reads_and_retirement(data, 
         stores.projections.close()
 
 
-def test_default_runtime_reopen_has_read_fence_without_execution_configuration(data):
+def test_default_runtime_reopen_has_read_fence_without_execution_configuration(current_data):
     from app.analytics.runtime import configure_default_analytics_runtime, reset_analytics_runtimes
     from app.analytics.nlp_findings_store import checked_snapshot
-    f, repo, spec, _, profile, _, policy = data
-    seal(data)
+    f, repo, spec, _, profile, _, policy = current_data
+    seal(current_data)
     findings = FindingsStore(f.stores.database)
     findings.select(ACCOUNT, profile, mode='paused')
     replay_contribution(repo, findings, spec.contribution_id, policy=policy)
