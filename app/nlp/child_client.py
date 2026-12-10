@@ -15,12 +15,21 @@ from app.nlp.contracts import NlpBoundaryError
 from app.nlp.profiles import canonical_bytes
 
 
+ADMITTED_OPERATIONS = ('prepare', 'analyze', 'generate')
+
+
 @dataclass
 class _Pending:
     validate: object
+    key: tuple = ()
     event: threading.Event = field(default_factory=threading.Event)
     body: bytes | None = None
     failed: bool = False
+    # queued, admitting, written or dropped, changed only under the channel condition.
+    state: str = 'queued'
+    admitted: bool = True
+    # The caller's deadline, set with the admission's verdict. The writer drops the item once it has passed.
+    deadline: float = float('inf')
 
 
 class ChildClient:
@@ -68,6 +77,17 @@ class ChildClient:
 
     def request_stop(self):
         self._stopping.set()
+        with self._condition:
+            self._condition.notify_all()
+
+    def _drop(self, pending):
+        # The caller holds the condition. A dropped item never reaches the worker.
+        if pending.state != 'written':
+            pending.state = 'dropped'
+            if self._pending.get(pending.key) is pending:
+                self._pending.pop(pending.key)
+            pending.event.set()
+            self._condition.notify_all()
 
     def _fail(self):
         with self._condition:
@@ -107,9 +127,25 @@ class ChildClient:
     def _write(self):
         try:
             while True:
-                body = self._writes.get()
-                if body is None:
+                item = self._writes.get()
+                if item is None:
                     return
+                pending, operation, body = item
+                with self._condition:
+                    if pending.state == 'queued':
+                        pending.state = 'admitting'
+                        self._condition.notify_all()
+                    # The caller runs the check without this lock and passes its verdict here.
+                    while (pending.state == 'admitting' and not pending.admitted and not self._failed
+                           and not self._closing and not self._stopping.is_set()):
+                        self._condition.wait()
+                    exempt = operation in ('cancel', 'close')
+                    if (pending.state != 'admitting' or not pending.admitted or self._failed
+                            or not exempt and (self._closing or self._stopping.is_set())
+                            or self.monotonic() >= pending.deadline):
+                        self._drop(pending)
+                        continue
+                    pending.state = 'written'
                 write_frame(self.owner.stdin, body)
         except Exception:
             self._fail()
@@ -123,24 +159,78 @@ class ChildClient:
             active = {op for op, _ in self._pending}
             if self._pending and not (operation == 'cancel' and active in ({'analyze'}, {'prepare'}, {'generate'})):
                 raise NlpBoundaryError('nlp_channel_busy')
-            pending = _Pending(validate)
+            pending = _Pending(validate, key, admitted=operation not in ADMITTED_OPERATIONS)
             self._pending[key] = pending
             try:
-                self._writes.put_nowait(body)
+                self._writes.put_nowait((pending, operation, body))
             except queue.Full:
                 self._pending.pop(key)
                 self._fail()
                 raise NlpBoundaryError('nlp_channel_busy') from None
             return pending
 
+    def _refusal(self, pending, deadline, stop=False):
+        # The caller holds the condition.
+        self._drop(pending)
+        if stop:
+            return NlpBoundaryError('nlp_cancelled')
+        if pending.failed or self._failed:
+            return NlpBoundaryError('nlp_transport_failure')
+        return NlpBoundaryError('nlp_deadline' if self.monotonic() >= deadline else 'nlp_cancelled')
+
+    def _admission(self, pending, admit, deadline, memory=None):
+        """Give the writer a verdict once it holds the item. The checks run with no channel lock held."""
+        if admit is not None:
+            try:
+                stop = False
+                while not stop:
+                    with self._condition:
+                        if (pending.state == 'queued' and not self._failed and not self._stopping.is_set()
+                                and self.monotonic() < deadline):
+                            self._condition.wait(min(.02, max(0, deadline - self.monotonic())))
+                        if (pending.state != 'queued' or self._failed or self._stopping.is_set()
+                                or self.monotonic() >= deadline):
+                            break
+                    # Between its waits a queued item reads the callback's cheapest form. The full form waits for
+                    # the writer.
+                    stop = memory is not None and memory()
+                with self._condition:
+                    if (stop or pending.state != 'admitting' or self._failed or self._stopping.is_set()
+                            or self.monotonic() >= deadline):
+                        raise self._refusal(pending, deadline, stop=bool(stop))
+                # The cheapest form, read again after the check, sees a stop that arrived while it ran.
+                stop = (self._stopping.is_set() or admit()
+                        or (memory is not None and memory is not admit and memory()))
+            except BaseException:
+                with self._condition:
+                    self._drop(pending)
+                raise
+        with self._condition:
+            if admit is not None and (stop or pending.state != 'admitting' or self._failed
+                                      or self.monotonic() >= deadline):
+                raise self._refusal(pending, deadline, stop=bool(stop))
+            pending.admitted, pending.deadline = True, deadline
+            self._condition.notify_all()
+            # The reply wait starts once the writer has written or dropped the item.
+            while pending.state in ('queued', 'admitting') and not self._failed and self.monotonic() < deadline:
+                self._condition.wait(min(.02, max(0, deadline - self.monotonic())))
+            if pending.state == 'dropped':
+                raise self._refusal(pending, deadline)
+
     def _rpc(self, operation, request, validate, deadline, *, cancelled=None, closing=False):
         if self.monotonic() >= deadline:
             raise NlpBoundaryError('nlp_deadline')
-        if not closing and (self._stopping.is_set() or (cancelled is not None and cancelled())):
+        # A callback without a full form for the writer's admission is called before anything is submitted.
+        if not closing and not hasattr(cancelled, 'admit') and (
+                self._stopping.is_set() or (cancelled is not None and cancelled())):
             raise NlpBoundaryError('nlp_cancelled')
         pending = self._submit(operation, request, validate, closing=closing)
-        # The wait may use the callback's cheaper poll. The checks before submission and after the reply stay full.
+        # The wait uses the callback's poll. The writer's admission runs the callback's full form. The queued
+        # wait and the read after the admission use its memory form, else its poll, else the callback itself.
         polled = getattr(cancelled, 'poll', cancelled)
+        if not pending.admitted:
+            self._admission(pending, getattr(cancelled, 'admit', cancelled), deadline,
+                            getattr(cancelled, 'memory', polled))
         stop_reason = None
         settlement = deadline
         while not pending.event.wait(min(.02, max(0, settlement - self.monotonic()))):
@@ -152,6 +242,12 @@ class ChildClient:
                 expired = self.monotonic() >= deadline
                 if stop or expired:
                     stop_reason = 'nlp_deadline' if expired else 'nlp_cancelled'
+                    with self._condition:
+                        self._drop(pending)
+                        written = pending.state == 'written'
+                    if not written:
+                        # Nothing reached the worker, so no cancel message follows.
+                        break
                     settlement = self.monotonic() + 2
                     if operation == 'generate':
                         settlement = min(settlement, deadline)
@@ -171,7 +267,8 @@ class ChildClient:
         if stop_reason is not None:
             raise NlpBoundaryError(stop_reason)
         if pending.failed or pending.body is None:
-            raise NlpBoundaryError('nlp_transport_failure')
+            raise NlpBoundaryError('nlp_cancelled' if pending.state == 'dropped' and not pending.failed
+                                   and not self._failed else 'nlp_transport_failure')
         if self.monotonic() >= deadline:
             raise NlpBoundaryError('nlp_deadline')
         if cancelled is not None:
@@ -228,6 +325,7 @@ class ChildClient:
             with self._condition:
                 first_close = not self._closing
                 self._closing = True
+                self._condition.notify_all()
                 while self._pending and not self._failed and self.monotonic() < deadline:
                     self._condition.wait(min(.02, max(0, deadline - self.monotonic())))
             graceful = False

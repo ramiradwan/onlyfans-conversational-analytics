@@ -153,10 +153,14 @@ class FindingsReadContext:
     def _dependency_admission(self, account_id):
         self.authorize(account_id)
 
-    def _retain_enrollment(self, profile):
+    def _retain_enrollment(self, profile, allowance=None):
         if getattr(self.dependencies, 'preparation_admission', None) is not None:
-            return self.dependencies.retain(profile, binding=self.execution_binding)
-        return self.dependencies.retain(profile)
+            return self.dependencies.retain(profile, binding=self.execution_binding, allowance=allowance)
+        return self.dependencies.retain(profile, allowance=allowance)
+
+    def _allowance(self):
+        from app.services.nlp_dependencies import RecheckAllowance
+        return RecheckAllowance(getattr(self.dependencies, 'monotonic', time.monotonic))
 
     def _budget(self):
         return QuestionBudget(QuestionLimits(max_records=100_000,wall_clock_ms=30_000),
@@ -381,6 +385,13 @@ class FindingsRunner(FindingsReadContext):
         location = EvidenceLocation(conversation_id=claim.conversation_id,message_id=claim.message_id)
         original = self._read(account_id,location,self._budget())
         if original is None or source_binding(original).source_version != claim.source_version:
+            # The inventory write follows the authorization and the checks a source start runs.
+            self.authorize(account_id)
+            if self.canonical_execution is not None:
+                if not self._ready(profile):
+                    return None, False
+                with self.canonical_execution._fence('start'):
+                    pass
             self.findings.invalidate_source(account_id,claim.source_ref)
             return None, False
         work = None
@@ -394,8 +405,8 @@ class FindingsRunner(FindingsReadContext):
             if work is None:
                 return None, False
             self._budget().check()
-            self.authorize(account_id)
             if work.terminal_reason is not None:
+                self.authorize(account_id)
                 self.findings.abandon(claim, work.terminal_reason)
                 return None, True
             if work.sealed or work.staged_record is not None:
@@ -413,7 +424,7 @@ class FindingsRunner(FindingsReadContext):
     def _source_cancelled(self, account_id, profile, pending, *, polled=False):
         cancellation = pending.cancellation
         if polled:
-            # Polling waits read only the in-process flags between full checks.
+            # The memory read: the stop flags and the readiness facts this process holds.
             cancellation.cheap_reads += 1
         else:
             cancellation.full_runs += 1
@@ -428,12 +439,31 @@ class FindingsRunner(FindingsReadContext):
             cancellation.error = error
             raise
         if polled:
-            return False
-        stopped = (not self.findings.valid_claim(pending.claim) or not self.execution_ready(profile)
-                or (self.dependencies is not None and not self.dependencies.ready(profile)))
+            return not self._resident(profile)
+        stopped = not self.findings.valid_claim(pending.claim) or not self._ready(profile)
         if not stopped and pending.work is not None:
             self.canonical_execution.check(pending.work)
         return stopped
+
+    def _resident(self, profile):
+        return self.dependencies is None or self.dependencies.resident(profile)
+
+    def _ready(self, profile):
+        # The runtime's readiness is the dependency service's own, so it is read once.
+        return self.execution_ready(profile) and (self.dependencies is None
+            or self.execution_ready == self.dependencies.ready or self.dependencies.ready(profile))
+
+    def _source_check(self, account_id, profile, pending, turn_deadline=None):
+        """A source's stop check. Its poll reads memory. With canonical work a call reads memory too and the
+        full form runs at the writer's admission. Without it a call runs in full."""
+        expired = lambda: turn_deadline is not None and time.monotonic() >= turn_deadline
+        polled = lambda: self._source_cancelled(account_id, profile, pending, polled=True) or expired()
+        full = lambda: self._source_cancelled(account_id, profile, pending) or expired()
+        if pending.work is None:
+            full.poll = polled
+            return full
+        polled.poll, polled.admit = polled, full
+        return polled
 
     def _remaining_ms(self, pending, *, turn_deadline=None):
         value = min(120_000, int((pending.claim.expires_at-self.findings.clock())*1000))
@@ -443,16 +473,19 @@ class FindingsRunner(FindingsReadContext):
             value = min(value, int((turn_deadline-time.monotonic())*1000))
         return value
 
-    def _finish_source(self, account_id, profile, pending, cancelled):
+    def _finish_source(self, account_id, profile, pending, cancelled, allowance):
         if pending.cancellation.error is not None:
             self.authorize(account_id)
             raise pending.cancellation.error
-        if cancelled():
-            return False
-        latest = self._read(account_id,pending.location,self._budget())
-        if latest is None or source_binding(latest) != source_binding(pending.original):
-            self.findings.invalidate_source(account_id,pending.claim.source_ref)
-            return False
+        if pending.work is not None:
+            latest = pending.original
+        else:
+            if cancelled():
+                return False
+            latest = self._read(account_id,pending.location,self._budget())
+            if latest is None or source_binding(latest) != source_binding(pending.original):
+                self.findings.invalidate_source(account_id,pending.claim.source_ref)
+                return False
         # Dispatch order may differ; saved task order remains the exact profile order.
         order = {binding.task:index for index,binding in enumerate(profile.bindings)}
         results = sorted(pending.results, key=lambda result:order[result.payload.task])
@@ -463,13 +496,20 @@ class FindingsRunner(FindingsReadContext):
         try:
             frame = v2.encode_record(record)
         except ValueError:
+            frame = None
+        if pending.work is not None:
+            # One guard right before the first durable write. The seal compares the source and the attempt itself.
+            # Memory is read again after the claim's validity. A stop, lost readiness or the turn deadline during
+            # that read ends the source.
+            if cancelled() or allowance.run(cancelled.admit,
+                                            lambda: not self.findings.valid_claim(pending.claim) or cancelled()):
+                return False
+        if frame is None:
             if pending.work is not None:
                 self.canonical_execution.finish_without_output(pending.work, 'record_limit')
             self.findings.abandon(pending.claim,'record_limit')
             return True
         if pending.work is not None:
-            if cancelled():
-                return False
             self.canonical_execution.seal(pending.work, frame)
             self._replay_canonical(pending.work, pending.claim)
             return True
@@ -498,12 +538,12 @@ class FindingsRunner(FindingsReadContext):
                 return handled
             if pending.work is not None and not self.execution_ready(profile):
                 return False
-            cancelled = lambda:self._source_cancelled(account_id,profile,pending)
-            cancelled.poll = lambda:self._source_cancelled(account_id,profile,pending,polled=True)
+            cancelled = self._source_check(account_id, profile, pending)
+            allowance = self._allowance() if pending.work is not None else None
             if pending.work is not None and self.dependencies is not None:
                 if not self.dependencies.ready(profile):
                     return False
-                with self._retain_enrollment(profile) as retained_adapter:
+                with self._retain_enrollment(profile, allowance) as retained_adapter:
                     results = self._infer_components(profile,pending.original,claim,cancelled,
                         self.adapter if self.adapter is not None else retained_adapter,pending.cancellation,work=pending.work)
             else:
@@ -515,7 +555,7 @@ class FindingsRunner(FindingsReadContext):
             if results is False:
                 return False
             pending.results.extend(results)
-            return self._finish_source(account_id,profile,pending,cancelled)
+            return self._finish_source(account_id,profile,pending,cancelled,allowance)
         finally:
             try:
                 if claim is not None:
@@ -523,8 +563,8 @@ class FindingsRunner(FindingsReadContext):
             finally:
                 _EXECUTION.release()
 
-    def _next_source_admitted(self, profile, *, resident, yield_check=None):
-        """Recheck before the next claim what a source would otherwise notice only after it."""
+    def _next_source_admitted(self, account_id, profile, allowance, *, resident, yield_check=None):
+        """Read memory before the next claim. The full check runs here only when the allowance has run out."""
         if self.cancellation_check is not None and self.cancellation_check():
             return False
         # A waiting turn ends the residence between sources, never inside one.
@@ -532,10 +572,11 @@ class FindingsRunner(FindingsReadContext):
             return False
         if not resident:
             return True
-        if not self.execution_ready(profile) or not self.dependencies.ready(profile):
-            return False
-        with self.canonical_execution._fence('start'):
-            return True
+
+        def full():
+            self.authorize(account_id)
+            return not self._ready(profile)
+        return not allowance.run(full, lambda: not self._resident(profile))
 
     def process_batch(self, account_id, *, maximum=2, yield_check=None):
         """Execute consecutive licensed sources under one bounded worker residence."""
@@ -556,19 +597,20 @@ class FindingsRunner(FindingsReadContext):
                 maximum = min(maximum, 2)
             started = time.monotonic()
             turn_deadline = started + 120
+            allowance = self._allowance()
+            if selected['mode'] != 'enabled':
+                return completed
             with ExitStack() as residence:
                 for index in range(maximum):
                     if maximum > 2 and index and time.monotonic() >= started + NEXT_SOURCE_SECONDS:
                         break
-                    self.authorize(account_id)
-                    state = self.findings.state(account_id)
-                    if (state['mode'] != 'enabled'
-                            or state['selection_epoch'] != selected['selection_epoch']
-                            or state['admission_epoch'] != selected['admission_epoch']
-                            or read_profile(state['profile_json']).identity_digest() != profile.identity_digest()):
-                        return completed
-                    if index and not self._next_source_admitted(profile, resident=execute is not None,
-                                                                yield_check=yield_check):
+                    # Each claim is compared with the selection this residence started with.
+                    if not index:
+                        # The stop flag before the first claim. Later claims read it with the rest.
+                        if self.cancellation_check is not None and self.cancellation_check():
+                            return completed
+                    elif not self._next_source_admitted(account_id, profile, allowance,
+                                                        resident=execute is not None, yield_check=yield_check):
                         return completed
                     remaining = int(turn_deadline-time.monotonic())
                     if remaining < 1:
@@ -578,7 +620,7 @@ class FindingsRunner(FindingsReadContext):
                         return completed
                     settled = False
                     try:
-                        pending, handled = self._prepare_source(account_id,state,profile,claim,
+                        pending, handled = self._prepare_source(account_id,selected,profile,claim,
                                                                turn_deadline=turn_deadline)
                         if pending is None:
                             completed = completed or handled
@@ -586,25 +628,19 @@ class FindingsRunner(FindingsReadContext):
                                 settled = True
                                 continue
                             return completed
-                        if not self.execution_ready(profile) or not self.dependencies.ready(profile):
+                        # Memory, and before the worker scope opens the claim's validity.
+                        if not self._resident(profile) or execute is None and not self.findings.valid_claim(claim):
                             return completed
                         if execute is None:
-                            retained = residence.enter_context(self._retain_enrollment(profile))
+                            retained = residence.enter_context(self._retain_enrollment(profile, allowance))
                             execute = self.adapter if self.adapter is not None else retained
                         # Preserve an already prepared component across the source boundary.
                         components = sorted(profile.components,
                             key=lambda component:(component.component_id != last_component,
                                 any(task.task=='message_topics' for task in component.tasks)))
-                        cancelled = lambda:(self._source_cancelled(account_id,profile,pending)
-                                              or time.monotonic() >= turn_deadline)
-                        cancelled.poll = lambda:(self._source_cancelled(account_id,profile,pending,polled=True)
-                                                 or time.monotonic() >= turn_deadline)
+                        cancelled = self._source_check(account_id, profile, pending, turn_deadline)
                         for component in components:
                             if time.monotonic() >= turn_deadline or cancelled():
-                                return completed
-                            latest = self._read(account_id,pending.location,self._budget())
-                            if latest is None or source_binding(latest) != source_binding(pending.original):
-                                self.findings.invalidate_source(account_id,claim.source_ref)
                                 return completed
                             results = infer_component(profile,component,pending.original,execute,cancelled=cancelled,
                                 remaining_ms=lambda:self._remaining_ms(pending,turn_deadline=turn_deadline))
@@ -612,7 +648,7 @@ class FindingsRunner(FindingsReadContext):
                                 return completed
                             pending.results.extend(results)
                             last_component = component.component_id
-                        if not self._finish_source(account_id,profile,pending,cancelled):
+                        if not self._finish_source(account_id,profile,pending,cancelled,allowance):
                             return completed
                         completed = settled = True
                     finally:
@@ -640,13 +676,15 @@ class FindingsRunner(FindingsReadContext):
             if work is not None:
                 value = min(value, int((work.attempt.lease_expires_at-self.canonical_execution.repository.clock())*1000))
             return value
-        def check(polled=False):
-            stopped = cancelled.poll() if polled else cancelled()
+        def check(form=None):
+            stopped = (form or cancelled)()
             if cancellation.error is not None:
                 self.authorize(original.account_id)
                 raise cancellation.error
             return stopped
-        check.poll = lambda: check(True)
+        check.poll = lambda: check(cancelled.poll)
+        if hasattr(cancelled, 'admit'):
+            check.admit = lambda: check(cancelled.admit)
         return infer_source(profile, original, self.adapter if bound_adapter is None else bound_adapter,
                             cancelled=check, remaining_ms=remaining)
 

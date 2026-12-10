@@ -331,15 +331,20 @@ async def test_new_enrollment_publishes_after_a_short_call_then_holds_the_reside
         calls, original = [], FindingsRunner.process_batch
 
         def batch(runner, account, **kwargs):
-            unready, ready = not ready_at_first_call and not calls, runner.execution_ready
+            unready, service, held = not ready_at_first_call and not calls, runner.dependencies, {}
             calls.append([kwargs['maximum'], None])
             if unready:
-                # Dependencies still being prepared: the call returns at its readiness check.
-                runner.execution_ready = lambda profile: False
+                # Dependencies still being prepared: no prepared component is available, and the call
+                # returns at its readiness check.
+                with service.gate:
+                    held = dict(service.available)
+                    service.available.clear()
             try:
                 calls[-1][1] = original(runner, account, **kwargs)
             finally:
-                runner.execution_ready = ready
+                if held:
+                    with service.gate:
+                        service.available.update(held)
             return calls[-1][1]
         monkeypatch.setattr(FindingsRunner, 'process_batch', batch)
         turn.add_sources(4)

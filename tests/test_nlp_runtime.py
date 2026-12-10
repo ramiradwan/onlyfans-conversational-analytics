@@ -15,6 +15,7 @@ from app.analytics.nlp_runtime import FindingsConfiguration
 from app.analytics.identity import source_identity
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.models.insights import FindingsRequest
+from app.nlp.contracts import NlpBoundaryError
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import AuthContext
 from app.services.nlp_dependencies import dependency_service
@@ -112,6 +113,9 @@ async def configured(tmp_path, *, authorize=lambda account: None, hook=None, set
         with original_open(*args, **kwargs) as session:
             analyze = session.analyze
             def execute(request, cancelled, **bounds):
+                # As the transport's writer: the full form admits a request before it reaches the worker.
+                if getattr(cancelled, 'admit', cancelled)():
+                    raise NlpBoundaryError('nlp_cancelled')
                 e.calls.append(request.component_id)
                 if hook is not None:
                     hook(e, request, cancelled)
@@ -485,11 +489,17 @@ async def test_inventory_and_preparation_final_check_use_consistent_lock_order(t
         assert checks[0] >= 2
 
 
-@pytest.mark.asyncio
-async def test_selected_accounts_rotate_between_bounded_jobs(tmp_path):
+OTHER = 'second-account'
+
+
+async def rotation(tmp_path, monkeypatch, *, refuse_first_scan=False):
+    """The account of each model call, two accounts of two sources each. The start-up publication settles
+    before the first scan, so that no canonical write of its own meets that scan."""
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.nlp_runtime import FindingsRuntime
+    from app.analytics.query_canonical import CanonicalQuestionScope
     local = threading.local()
-    seen = []
-    other = 'second-account'
+    seen, refused, released = [], [], threading.Event()
     def authorize(account):
         local.account = account
     def hook(e, request, cancelled):
@@ -500,12 +510,44 @@ async def test_selected_accounts_rotate_between_bounded_jobs(tmp_path):
                 columns = [row[1] for row in db.execute(f'PRAGMA table_info({table})')]
                 copied = ','.join('?' if name == 'creator_account_id' else name for name in columns)
                 db.execute(f'INSERT INTO {table}({",".join(columns)}) SELECT {copied} FROM {table} '
-                    'WHERE creator_account_id=?', (other, ACCOUNT))
-        e.findings.select(other, e.profile)
+                    'WHERE creator_account_id=?', (OTHER, ACCOUNT))
+        e.findings.select(OTHER, e.profile)
+    legacy_turn = FindingsRuntime._legacy_turn
+    def gated(self):
+        assert released.wait(30)
+        local.turns = getattr(local, 'turns', 0) + 1
+        return legacy_turn(self)
+    monkeypatch.setattr(FindingsRuntime, '_legacy_turn', gated)
+    check = CanonicalQuestionScope.check
+    def scanned(scope, budget):
+        if refuse_first_scan and getattr(local, 'turns', 0) == 1 and not refused:
+            # The first scan meets a concurrent canonical write.
+            refused.append(scope.account)
+            raise ProjectionUnavailable(availability='building')
+        return check(scope, budget)
+    monkeypatch.setattr(CanonicalQuestionScope, 'check', scanned)
     async with configured(tmp_path, authorize=authorize, hook=hook, setup=setup) as e:
+        for account in (ACCOUNT, OTHER):
+            await e.owned.scheduler.wait(account)
+        released.set()
         await eventually(lambda: all(e.findings.state(account)['completion_revision'] == 2
-            for account in (ACCOUNT, other)), timeout=120)
-        assert seen == [other, other, ACCOUNT, ACCOUNT, other, other, ACCOUNT, ACCOUNT]
+            for account in (ACCOUNT, OTHER)), timeout=120)
+    return seen, refused
+
+
+@pytest.mark.asyncio
+async def test_selected_accounts_rotate_between_bounded_jobs(tmp_path, monkeypatch):
+    seen, _ = await rotation(tmp_path, monkeypatch)
+    # Each bounded job's calls belong to one account and the accounts take turns.
+    assert seen == [OTHER, OTHER, ACCOUNT, ACCOUNT, OTHER, OTHER, ACCOUNT, ACCOUNT]
+
+
+@pytest.mark.asyncio
+async def test_refused_first_scan_is_retried_after_the_other_account(tmp_path, monkeypatch):
+    seen, refused = await rotation(tmp_path, monkeypatch, refuse_first_scan=True)
+    # The refused turn makes no call. Its account comes round again after the other account's job.
+    assert refused == [OTHER]
+    assert seen == [ACCOUNT, ACCOUNT, OTHER, OTHER, ACCOUNT, ACCOUNT, OTHER, OTHER]
 
 
 @pytest.mark.asyncio
