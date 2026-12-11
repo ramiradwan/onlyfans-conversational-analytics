@@ -13,7 +13,8 @@ from app.transport.manager import DEV_ACCOUNT_ID, DEV_PRINCIPAL_ID
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
-NOW = datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc)
+# The routes read the system clock, so the seeded history is dated from it.
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def policy() -> RuntimePolicy:
@@ -38,6 +39,8 @@ def reset_state(monkeypatch: pytest.MonkeyPatch):
         connection.execute("DELETE FROM archive_membership")
         connection.execute("DELETE FROM participant_deletion_chat_scopes")
         connection.execute("DELETE FROM deletion_barriers")
+        # Barrier revisions restart from one, so the derived work's completed revision goes too.
+        connection.execute("DELETE FROM derived_deletion_work")
         connection.execute("DELETE FROM archive_policies")
     app.dependency_overrides.clear()
     app.dependency_overrides[get_runtime_policy] = policy
@@ -49,6 +52,7 @@ def reset_state(monkeypatch: pytest.MonkeyPatch):
         connection.execute("DELETE FROM archive_membership")
         connection.execute("DELETE FROM participant_deletion_chat_scopes")
         connection.execute("DELETE FROM deletion_barriers")
+        connection.execute("DELETE FROM derived_deletion_work")
         connection.execute("DELETE FROM archive_policies")
 
 

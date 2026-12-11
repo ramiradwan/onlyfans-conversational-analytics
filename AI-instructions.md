@@ -31,6 +31,7 @@ For the production topology and persistence boundary, read [ADR 0009](docs/adr/0
 - Use the existing component boundaries: `app/` for Brain, `extension/` for Agent, and `frontend/` for Bridge.
 - Update or supersede an ADR when a change alters an accepted architecture decision.
 - Prefer the existing canonical specification over copying the same rule into another file. See the [documentation index](docs/README.md).
+- Keep tests independent of the date they run on. Do not pair a fixed calendar date with code that reads the system clock. See [Keep tests independent of the date](docs/testing.md#keep-tests-independent-of-the-date).
 
 ## Verification
 

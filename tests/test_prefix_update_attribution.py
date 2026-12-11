@@ -1,6 +1,7 @@
 """Prefix attribution keeps the v7 worker, oracle order and resource lifecycle."""
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -91,6 +92,8 @@ def test_real_prefix_keeps_all_three_checks_and_joins(tmp_path):
     args=SimpleNamespace(output=tmp_path,messages=1000,trace_mode='coarse',
                          full_attribution=True,timeout_seconds=9000)
     manifest=q.read_json(Path(__file__).resolve().parents[1]/'docs/analytics/acceptance-manifest.json')
+    # Questions read the system clock, so the fixture history is dated inside the retention window.
+    manifest['fixture']['evaluation_clock']=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
     result={};trace=runner.Trace()
     asyncio.run(runner.run_repeat1_prefix(args,q,None,trace,None,manifest,result,tmp_path/'work'))
     assert result['complete'],result

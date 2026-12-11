@@ -73,6 +73,8 @@ def parser() -> argparse.ArgumentParser:
                         help="update-windows-manifest: measured parallel slowdown; weighs non-serial tests by it over --workers")
     result.add_argument("--dist", default=None,
                         help="pytest-xdist scheduler for the parallel phase: load or worksteal (default: CI_PYTEST_DIST or load)")
+    result.add_argument("--clock-ahead-days", type=int, default=None,
+                        help="Run the lane with the wall clock moved ahead by this many days (default: CI_CLOCK_AHEAD_DAYS or 0)")
     return result
 
 
@@ -182,6 +184,11 @@ def build_command(args: argparse.Namespace, extra: list[str], manifest: dict[str
         raise SelectionError("--windows-v9-group requires the raw Windows lane without narrowing or extra pytest arguments")
     environment = os.environ.copy()
     environment.pop("HYPOTHESIS_PROFILE", None)
+    if args.clock_ahead_days is not None:
+        if args.clock_ahead_days < 0:
+            raise SelectionError("--clock-ahead-days must be a non-negative whole number of days")
+        # tests/conftest.py reads this variable and moves the clock for the whole pytest process tree.
+        environment["CI_CLOCK_AHEAD_DAYS"] = str(args.clock_ahead_days)
     if lane == "stateful":
         profile = manifest["stateful_profiles"].get(args.profile)
         if profile is None:
