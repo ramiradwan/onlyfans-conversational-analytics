@@ -31,6 +31,24 @@ async def eventually(predicate, timeout=60):
             await asyncio.sleep(.02)
 
 
+async def recovered(scheduler, timeout=5):
+    """Retry a refused recovery as the scheduler's loop does. Return the causes of the refusals."""
+    causes = []
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                try:
+                    await scheduler._ensure_projection_storage()
+                    return causes
+                except ProjectionStorageUnavailable as error:
+                    # The store raises this from None, so the cause is only in the context.
+                    if error.__context__ is not None:
+                        causes.append(repr(error.__context__))
+                    await asyncio.sleep(.05)
+    except TimeoutError:
+        pytest.fail(f'projection storage did not recover in {timeout} s after refusals {causes}')
+
+
 @pytest.mark.asyncio
 async def test_configured_split_processing_publishes_through_runtime_and_reader(tmp_path):
     e = Environment(tmp_path, 'split')
@@ -307,7 +325,7 @@ def test_account_pages_reject_invalid_arguments(tmp_path, arguments):
 
 
 @pytest.mark.asyncio
-async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path):
+async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path, record_property):
     entered, release = threading.Event(), threading.Event()
     def block(e, request, cancelled):
         entered.set()
@@ -319,7 +337,7 @@ async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path):
             previous_runner = e.owned.findings._runner
             previous_service = e.service
             owner._mark_failed(previous_runner.projections.database.store, None)
-            await e.owned.scheduler._ensure_projection_storage()
+            record_property('recovery_refusals', await recovered(e.owned.scheduler))
             with pytest.raises(ProjectionStorageUnavailable):
                 previous_runner.projections.graph.partition_revision('unused')
             with pytest.raises(ProjectionStorageUnavailable):
