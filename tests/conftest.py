@@ -9,10 +9,46 @@ from __future__ import annotations
 
 import os
 import gc
+import runpy
+import subprocess
+import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+
+
+# A clock-ahead run moves the wall clock before any test module is imported. The directory on PYTHONPATH
+# starts workers and Python child processes on the same moved clock.
+_CLOCK_AHEAD_SITE = Path(__file__).resolve().parent / "clock_ahead"
+_CLOCK_AHEAD_LIMIT = 36500
+
+
+def _clock_ahead_days(name):
+    try:
+        days = int(os.environ.get(name) or 0)
+    except ValueError:
+        days = -1
+    if not 0 <= days <= _CLOCK_AHEAD_LIMIT:
+        raise pytest.UsageError(f"{name} must be a whole number of days from 0 to {_CLOCK_AHEAD_LIMIT}")
+    return days
+
+
+CLOCK_AHEAD_DAYS = _clock_ahead_days("CI_CLOCK_AHEAD_DAYS")
+# A run that sets the minimum fails unless each of its pytest processes is that far ahead of a real clock.
+CLOCK_AHEAD_MIN_DAYS = _clock_ahead_days("CI_CLOCK_AHEAD_MIN_DAYS")
+_CLOCK_MOVED_HERE = False
+if CLOCK_AHEAD_DAYS:
+    _python_path = [value for value in os.environ.get("PYTHONPATH", "").split(os.pathsep) if value]
+    if str(_CLOCK_AHEAD_SITE) not in _python_path:
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(_CLOCK_AHEAD_SITE), *_python_path])
+    _before = time.time()
+    if not runpy.run_path(str(_CLOCK_AHEAD_SITE / "sitecustomize.py"))["start"]():
+        raise pytest.UsageError("CI_CLOCK_AHEAD_DAYS needs time-machine from requirements-dev.txt")
+    # False in a process that started on the moved clock, as workers and child processes do.
+    _CLOCK_MOVED_HERE = time.time() - _before > 43200
 
 
 os.environ.setdefault("CANONICAL_PERSISTENCE_BACKEND", "memory")
@@ -35,6 +71,32 @@ for _environment_name, _filename in (
     ("ANALYTICS_PROJECTION_DATABASE_PATH", "analytics-projections.sqlite3"),
 ):
     os.environ[_environment_name] = str(_TEST_DATABASE_ROOT / _filename)
+
+
+def _days_ahead_of_a_real_clock():
+    """Compare this process's clock with a Python child process that keeps the real one."""
+    environment = {name: value for name, value in os.environ.items() if name != "CI_CLOCK_AHEAD_DAYS"}
+    real = subprocess.run([sys.executable, "-c", "import time; print(time.time())"], env=environment,
+                          capture_output=True, text=True, check=True, timeout=60)
+    return (time.time() - float(real.stdout)) / 86400
+
+
+def pytest_configure(config):
+    if _CLOCK_MOVED_HERE and hasattr(config, "workerinput"):
+        # A worker imports its plugins before this file, so its interpreter has to start on the moved clock.
+        raise pytest.UsageError("a pytest-xdist worker of a clock-ahead run started on the real clock")
+    if CLOCK_AHEAD_MIN_DAYS:
+        ahead = _days_ahead_of_a_real_clock()
+        if ahead < CLOCK_AHEAD_MIN_DAYS - 0.5:
+            raise pytest.UsageError(f"CI_CLOCK_AHEAD_MIN_DAYS asks for a clock {CLOCK_AHEAD_MIN_DAYS} days ahead "
+                                    f"of a real one, and this clock is {ahead:.1f} days ahead")
+
+
+def pytest_report_header(config):
+    if CLOCK_AHEAD_DAYS:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return f"clock: {CLOCK_AHEAD_DAYS} days ahead, now reads {now}"
+    return None
 
 
 @pytest.fixture

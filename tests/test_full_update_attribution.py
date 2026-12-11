@@ -1,6 +1,7 @@
 """No production semantics change while accounting for full scheduled work."""
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -85,6 +86,8 @@ def test_full_scope_cli_is_explicit():
 def test_actual_scheduled_smoke_full_attribution(tmp_path):
     args=SimpleNamespace(messages=1000,output=tmp_path,trace_mode='coarse',full_attribution=True,focused_operation='insert')
     manifest=q.read_json(Path(__file__).resolve().parents[1]/'docs/analytics/acceptance-manifest.json')
+    # Questions read the system clock, so the fixture history is dated inside the retention window.
+    manifest['fixture']['evaluation_clock']=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
     from app.persistence.database import LocalSQLite, _TrackedConnection
     from app.analytics.pipeline import AnalyticsPipeline
     descriptors = (LocalSQLite.transaction, LocalSQLite.read, _TrackedConnection.close,

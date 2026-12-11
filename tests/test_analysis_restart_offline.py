@@ -35,7 +35,8 @@ import pytest
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 VECTORS = Path(__file__).resolve().parents[1] / "contracts" / "capability-license-v1"
-NOW = datetime(2026, 9, 13, 12, 0, tzinfo=timezone.utc)
+# The restarted path reads the system clock, so the durable authority is dated from it.
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 ACCOUNT = "creator-1"
 PRINCIPAL = "principal-1"
 

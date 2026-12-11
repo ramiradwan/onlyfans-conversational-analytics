@@ -32,6 +32,8 @@ Normal extension builds audit the checked-in WASM and need no Rust compiler. Reb
 
 Run the checks that cover your change. After building the frontend and extension, use `python tools/test_backend.py fast` for backend feedback or run a changed test directly with pytest. See [Test changes](docs/testing.md) for lane commands, prerequisites, classification and CI failure reproduction. Bare `python -m pytest` retains its broad default selection.
 
+A test must give the same result on every date. See [Keep tests independent of the date](docs/testing.md#keep-tests-independent-of-the-date).
+
 ## Write documentation
 
 Follow the [documentation style](docs/style.md). Keep docs short, neutral, and focused on one task or concept.

@@ -1,0 +1,103 @@
+# Runs the Linux backend lanes with the wall clock moved ahead. A test that passes in CI
+# and fails here most often depends on the date. It then fails here before that date arrives.
+name: Clock ahead
+'on':
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days to move the wall clock ahead
+        type: string
+        default: '400'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  PRODUCT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  CI_CLOCK_AHEAD_DAYS: ${{ inputs.days || '400' }}
+  # Each pytest process of a lane fails unless its clock is at least one day ahead of a real clock.
+  CI_CLOCK_AHEAD_MIN_DAYS: '1'
+jobs:
+  clock-ahead:
+    name: clock-ahead-${{ matrix.lane }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: backend-fast
+            selection: --lane backend-fast
+          - lane: analytics-integration-1
+            selection: --lane analytics-integration --shard 1
+          - lane: analytics-integration-2
+            selection: --lane analytics-integration --shard 2
+          - lane: analytics-integration-3
+            selection: --lane analytics-integration --shard 3
+          - lane: analytics-integration-4
+            selection: --lane analytics-integration --shard 4
+    steps:
+      - name: Checkout exact Product revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.PRODUCT_SHA }}
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            packaging/sqlcipher/fixed-runtime-sources.json
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            extension/package-lock.json
+      - name: Install pinned native Noise toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Install backend dependencies
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.1
+        run: python -m pip install -r requirements-dev.txt
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+      - name: Install extension dependencies
+        run: npm ci --prefix extension
+      - name: Build frontend
+        run: npm run build:assets --prefix frontend
+      - name: Build extension
+        run: npm run build --prefix extension
+      - name: Test the lane with the clock moved ahead
+        env:
+          CI_TEST_LANE: ${{ matrix.lane }}
+          CI_REPORT_DIR: artifacts/ci-tests/${{ matrix.lane }}
+          CI_PYTEST_WORKERS: '4'
+          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/${{ matrix.lane }}/junit.xml
+        run: python tools/test_backend.py ${{ matrix.selection }}
+      - name: Retain clock-ahead outcomes
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: clock-ahead-${{ matrix.lane }}-${{ env.PRODUCT_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/ci-tests/
+          retention-days: 14
+          if-no-files-found: error

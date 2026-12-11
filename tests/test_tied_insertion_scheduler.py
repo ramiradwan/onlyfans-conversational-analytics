@@ -1,5 +1,6 @@
 """Run the unchanged tied-time input through normal scheduler/query lifecycles."""
 import asyncio
+from datetime import datetime,timedelta,timezone
 import json
 from pathlib import Path
 from time import perf_counter
@@ -18,6 +19,8 @@ async def test_scheduler_idle_insertion_keeps_queries_cleanup_and_rebuild_equali
     from app.analytics.scheduling import InProcessProjectionScheduler
     from app.analytics import conversation_insertion as insertion
     manifest=q.read_json(Path(__file__).parents[1]/'docs/analytics/acceptance-manifest.json')
+    # Questions read the system clock, so the fixture history is dated inside the retention window.
+    manifest['fixture']['evaluation_clock']=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
     work=Workload(tmp_path/'fixture',manifest,1000,known_kinds=True)
     resources=QuestionResources(work.f.source,work.f.pipeline)
     scheduler=InProcessProjectionScheduler(work.f.pipeline,worker_count=1,queue_capacity=64,reconciliation_interval=30)

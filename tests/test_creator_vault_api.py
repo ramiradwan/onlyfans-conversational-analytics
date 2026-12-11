@@ -14,7 +14,8 @@ from app.transport.manager import DEV_ACCOUNT_ID, DEV_PRINCIPAL_ID
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
-NOW = datetime(2026, 8, 31, 12, 0, tzinfo=timezone.utc)
+# The routes read the system clock, so the seeded history is dated from it.
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def reset_test_state() -> None:

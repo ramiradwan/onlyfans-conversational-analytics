@@ -15,3 +15,6 @@ hypothesis==6.128.0
 
 # Independent protocol oracle for the production native Noise responder.
 noiseprotocol==0.3.1
+
+# Moves the wall clock for clock-ahead test runs.
+time-machine==3.6.0

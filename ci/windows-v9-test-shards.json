@@ -200,6 +200,7 @@
     "tests/test_ci_visual_metrics.py": 3,
     "tests/test_ci_windows_shards.py": 6,
     "tests/test_ci_workflow.py": 8,
+    "tests/test_clock_ahead.py": 7,
     "tests/test_cold_graph_endpoint_validation.py": 6,
     "tests/test_cold_graph_selection.py": 7,
     "tests/test_command_execution.py": 5,
@@ -717,31 +718,29 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "44f7d74446c215f288d5f5200f1f5ce0de3e7d5d1d6ac9e15296c9e3eb5ada1b",
+    "inventory_sha256": "7efbeeb6e8b1f8438f9e8cac562788931542ead1cdd26856b1790f9037a57303",
     "changes": {
       "full": {
         "added": [
-          "tests/test_nlp_dispatch_fencing.py"
+          "tests/test_clock_ahead.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 2192,
           "2": 1511,
           "3": 1689,
-          "4": 4161,
+          "4": 4174,
           "5": 2204,
           "6": 2262,
-          "7": 1088,
-          "8": 1243
+          "7": 1094,
+          "8": 1244
         }
       },
       "platform": {
-        "added": [
-          "tests/test_nlp_dispatch_fencing.py"
-        ],
+        "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 416,
+          "1": 427,
           "2": 499,
           "3": 478,
           "4": 509,

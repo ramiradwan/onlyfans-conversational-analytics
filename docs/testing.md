@@ -66,6 +66,28 @@ npm run build --prefix extension
 npm run audit --prefix extension
 ```
 
+## Keep tests independent of the date
+
+A test gives the same result on every date and at every time of day. This applies to every test suite, its fixtures and the qualification tools.
+
+- Code that needs the current time takes it as an argument, or takes a clock argument. The system clock may be the default.
+- A test passes its own time or clock, or derives every instant in its data from the clock the code under test reads. `datetime.now(timezone.utc) - timedelta(days=1)` is such an instant. A fixed calendar date is safe only when no code in the test reads the system clock.
+- A checked-in fixture with a fixed instant is used with a clock the test controls. Otherwise the test replaces the instant with one derived from the system clock.
+- Product SQL takes time as a parameter. It does not read SQLite's clock through the time value `'now'`, a date function without a time value or `CURRENT_TIMESTAMP`. One migration stamps the rows it cancels that way, and `tests/test_clock_ahead.py` lists it as the only exception.
+
+`CI_CLOCK_AHEAD_DAYS` moves the wall clock of a backend test run ahead by that many days. The pytest process, its workers and the Python child processes that inherit its environment read the moved clock. Such a run is a detection check. A test that passes without the variable and fails with it most often depends on the date. It can also be a test that compares the moved clock with one that stays real, such as a file time.
+
+`CI_CLOCK_AHEAD_MIN_DAYS` makes a run fail unless each of its pytest processes measures its clock at least that many days ahead of a real clock. Only the test tooling reads the two variables. Code under `app/` neither reads them nor imports the clock library.
+
+| Task | Command |
+| --- | --- |
+| One lane with the clock 400 days ahead | `python tools/test_backend.py fast --clock-ahead-days 400` |
+| One test with the clock 400 days ahead (PowerShell) | `$env:CI_CLOCK_AHEAD_DAYS = "400"; python -m pytest tests/test_clock_ahead.py` |
+
+The [Clock ahead workflow](../.github/workflows/clock-ahead.yml) runs the fast lane and the four integration shards with the clock 400 days ahead on pull requests to main, on pushes to main, once a day and on request. It sets the minimum to one day, so a lane that lost its moved clock fails. The daily run keeps the tested date moving with the calendar. A scheduled run can start late or be skipped, and one run a day samples one time of day.
+
+The moved clock is Python's wall clock. Monotonic clocks, SQLite's own clock, file times, native code, other programs, Node and browsers keep the real time. So does a value that a module read from the clock before the test process moved it. So does a Python child process started with `-I`, `-E` or `-S`, with an environment that drops `PYTHONPATH`, or with another `sitecustomize` module earlier on its path. The frontend, extension, native and browser suites do not run with a moved clock. The workflow runs on Linux, so a test that runs only on Windows meets the moved clock only when a developer runs it that way.
+
 ## Protected architecture-impact gate
 
 The pull-request gate classifies changed paths from the architecture manifest. Mapped invariants require an `affected` or `not affected` disposition. Affected invariants, enforced rules, authority relationships, and exceptions also require a rationale, named boundary, and safety evidence.
