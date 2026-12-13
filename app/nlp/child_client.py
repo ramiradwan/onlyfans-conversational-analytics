@@ -256,7 +256,11 @@ class ChildClient:
                             target_request_id=request.request_id, profile_sha256=request.profile_sha256,
                             component_sha256=request.component_sha256)
                         try:
-                            self._submit('cancel', cancel, lambda b: adapter.validate_lifecycle(cancel, b), closing=closing)
+                            ack = self._submit('cancel', cancel, lambda b: adapter.validate_lifecycle(cancel, b),
+                                               closing=closing)
+                            # The worker may finish the request before acknowledging cancel.
+                            if not ack.event.wait(max(0, settlement - self.monotonic())):
+                                self._fail()
                         except ValueError:
                             self._fail()
                     else:
