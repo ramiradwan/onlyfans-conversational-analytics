@@ -903,6 +903,105 @@ def test_mention_residence_admits_no_source_after_ninety_seconds(turn_sources, m
     assert names(e).count('open') == names(e).count('close') == 1
 
 
+@pytest.mark.parametrize('age', [89, 90, 91, 120])
+@pytest.mark.parametrize('retained', ['mentions'], indirect=True)
+def test_admission_callback_cannot_extend_claim_window(turn_sources, monkeypatch, age):
+    from app.analytics import nlp_processing
+
+    e, x = turn_sources
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(nlp_processing, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    calls, claims = count_claims(x, monkeypatch)
+
+    def waiting():
+        clock.now = 100.0 + age
+        return len(claims) > 1
+
+    assert x.runner.process_batch(ACCOUNT, maximum=3, yield_check=waiting)
+    assert clock.now == 100.0 + age
+    expected = 2 if age < 90 else 1
+    assert len(calls) == len(claims) == expected
+    assert names(e).count('analyze') == expected
+    if expected == 2:
+        assert claims[0].expires_at - claims[1].expires_at == age
+    members = rows(x, 'knowledge_members')
+    assert len(members) == len(rows(x, 'knowledge_contributions')) == expected
+    with x.f.stores.database.read() as db:
+        done = dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'"))
+        assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
+    assert len(done) == expected
+    for member in members:
+        frame = bytes(member['document'])
+        assert done[v2.read_record(frame).source.source_ref] == hashlib.sha256(frame).hexdigest()
+
+
+@pytest.mark.parametrize('missing,blocked', [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize('expired', [False, True])
+def test_cancel_reply_and_cleanup_preserve_the_worker_refusal(retained, monkeypatch, missing, blocked, expired):
+    from app.nlp.engine_provider import ProcessEngineProvider
+    from tests.test_nlp_child_transport import ChannelOwner, Launcher
+
+    e = retained
+    launcher = Launcher(e.profile, drained=not blocked)
+    offset = 0
+
+    def now():
+        return time.monotonic() + offset
+
+    def cancel():
+        nonlocal offset
+        if not launcher.owners or not launcher.owners[0].entered.is_set():
+            return False
+        if expired:
+            offset = 121
+        return True
+
+    reply = ChannelOwner.reply
+
+    def respond(owner, operation, payload):
+        if operation == 'cancel':
+            # The worker has already sent the analysis response.
+            if missing:
+                return
+            time.sleep(.25)
+        return reply(owner, operation, payload)
+
+    start = launcher.open
+
+    def launch(*args, **kwargs):
+        owner = start(*args, **kwargs)
+        owner.cancellable = True
+        return owner
+
+    monkeypatch.setattr(ChannelOwner, 'reply', respond)
+    monkeypatch.setattr(launcher, 'open', launch)
+    e.service.monotonic = now
+    e.service.engine = ProcessEngineProvider(launcher, resource_policy=e.policy, monotonic=now)
+    try:
+        reason = 'nlp_deadline' if expired else 'nlp_cancelled'
+        if blocked:
+            reason = 'nlp_worker_not_drained'
+        with pytest.raises(ValueError, match=f'^{reason}$'):
+            with e.service.retain(e.profile) as execute:
+                execute(request(e), cancel)
+        owner, = launcher.owners
+        assert owner.operations == ['bootstrap', 'handshake', 'prepare', 'analyze', 'cancel'] + (
+            [] if missing else ['unload', 'close'])
+        assert owner.graceful == (not missing)
+        if blocked:
+            assert not e.service.engine.drained(e.profile) and not e.service.close(0)
+            assert any(op['kind'] == 'pin' and op['state'] == 'running' for op in e.persistence.operations())
+            owner.allow_drain = True
+            assert e.service.close()
+        assert not owner.worker.is_alive() and e.service.engine.drained(e.profile)
+        assert not any(op['kind'] == 'pin' and op['state'] == 'running' for op in e.persistence.operations())
+    finally:
+        for owner in launcher.owners:
+            owner.allow_drain = True
+            if not owner.worker.is_alive():
+                owner.stdout.close()
+
+
 @pytest.mark.parametrize('retained', ['mentions'], indirect=True)
 def test_mention_residence_still_ends_at_the_turn_limit(turn_sources, monkeypatch):
     from app.analytics import nlp_processing
