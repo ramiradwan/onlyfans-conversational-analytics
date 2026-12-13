@@ -801,3 +801,132 @@ def test_absence_receipt_cannot_acknowledge_newer_target(fixture):
         )
         row = db.execute("SELECT * FROM derived_deletion_work").fetchone()
         assert row["completed_revision"] < row["target_revision"]
+
+
+
+@pytest.fixture
+def prior_erasure_store(tmp_path):
+    import shutil
+
+    catalog = tmp_path / "prior"
+    catalog.mkdir()
+    for path in (Path(__file__).resolve().parents[1] / "app/analytics/sql").glob("*.sql"):
+        if int(path.name[:4]) <= 35:
+            shutil.copyfile(path, catalog / path.name)
+    return ProjectionsDatabase(tmp_path / "prior.sqlite3", migrations_dir=catalog)
+
+
+def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
+    from app.analytics.validation_receipt import content_stamp
+
+    positions = [
+        ("complete", '["1","2"]', ""),
+        ("complete", "[]", "a" * 64),
+        ("complete", '["3","4"]', "b" * 64),
+        ("complete", "[]", ""),
+        ("index", "[]", "c" * 64),
+        ("scan", '["5","6"]', ""),
+        ("erase", '["7","8"]', "d" * 64),
+    ]
+    with prior_erasure_store.transaction() as db:
+        for i, (phase, cursor, record) in enumerate(positions, 1):
+            db.execute(
+                """INSERT INTO nlp_erasure_state
+                   (account_ref,target_revision,account_wide,phase,identity,cursor,
+                    scan_epoch,record_cursor,due_at,receipt,indexed_schema,covered_account_revision)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (str(i), i + 10, i, phase, f"identity-{i}", cursor, i + 20, record,
+                 None, json.dumps({"revision": i}) if phase == "complete" else None, i + 30, i + 40),
+            )
+
+    def read(database):
+        with database.read() as db:
+            rows = db.execute("SELECT * FROM nlp_erasure_state ORDER BY account_ref")
+            return [dict(row) for row in rows], content_stamp(db)
+
+    before, stamp = read(prior_erasure_store)
+    current = ProjectionsDatabase(prior_erasure_store.path)
+    rows, updated = read(current)
+    assert rows == [
+        dict(row, cursor="[]", record_cursor="") if row["phase"] == "complete" else row
+        for row in before
+    ]
+    assert updated[:3] == stamp[:3]
+    assert updated[3] == stamp[3] + 3
+    assert read(ProjectionsDatabase(current.path)) == (rows, updated)
+
+
+@pytest.mark.parametrize("whole, restart", [
+    (False, None), (False, "index"), (False, "scan"), (False, "erase"),
+    (True, None), (True, "index"), (True, "erase"),
+])
+def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_store, whole, restart):
+    from copy import copy
+    from dataclasses import replace
+    from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+
+    def open_store(database):
+        return RetentionBoundSQLiteAnalyticsProjectionStore(
+            database, activation=fixture.repositories.projection_activation,
+            canonical_identity_reader=fixture.source.read_identity, clock=lambda: fixture.clock.now,
+        )
+
+    def state(store):
+        with store.database.read() as db:
+            return dict(db.execute("SELECT * FROM nlp_erasure_state").fetchone())
+
+    f = copy(fixture)
+    store = open_store(prior_erasure_store if restart else fixture.stores.database)
+    try:
+        f.stores = replace(fixture.stores, projections=store, database=store.database)
+        analysis, _, _ = runner(f)
+        assert analysis.process_one(ACCOUNT) and analysis.process_one(ACCOUNT)
+        if whole:
+            delete_all(f)
+        else:
+            CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(
+                ACCOUNT, "m-0-0"
+            )
+        revision, wide = ManagedDeletionOperations(f.repositories.database).target(ACCOUNT)
+        erasure = FindingsErasure(f.source, store, clock=lambda: f.clock.now)
+        resumed = False
+        for _ in range(60):
+            receipt = erasure.step(ACCOUNT, revision, account_wide=wide)
+            row = state(store)
+            if receipt is not None:
+                break
+            if not resumed and row["phase"] == restart and row["record_cursor"]:
+                if restart == "scan" and row["cursor"] == "[]":
+                    continue
+                store.close()
+                store = open_store(ProjectionsDatabase(prior_erasure_store.path))
+                assert state(store) == row
+                erasure = FindingsErasure(f.source, store, clock=lambda: f.clock.now)
+                resumed = True
+        else:
+            pytest.fail("erasure did not finish")
+        assert resumed == (restart is not None)
+        assert row["phase"] == "complete"
+        assert json.loads(row["receipt"]) == receipt
+        assert (row["cursor"], row["record_cursor"]) == ("[]", "")
+        with store.database.read() as db:
+            assert db.execute("SELECT count(*) FROM nlp_records").fetchone()[0] == (0 if whole else 1)
+    finally:
+        store.close()
+
+
+def test_empty_erasure_replaces_old_positions_in_the_same_receipt_write(fixture):
+    erasure, _, _ = resources(fixture)
+    with fixture.stores.database.transaction() as db:
+        db.execute(
+            """INSERT INTO nlp_erasure_state
+               (account_ref,target_revision,account_wide,phase,cursor,record_cursor)
+               VALUES (?,1,0,'complete',?,?)""",
+            (account_ref(ACCOUNT), '["1","2"]', "a" * 64),
+        )
+    receipt = erasure.step(ACCOUNT, 2, account_wide=2)
+    with fixture.stores.database.read() as db:
+        row = db.execute("SELECT * FROM nlp_erasure_state").fetchone()
+        assert row["phase"] == "complete" and row["target_revision"] == 2
+        assert json.loads(row["receipt"]) == receipt
+        assert (row["cursor"], row["record_cursor"]) == ("[]", "")
