@@ -658,3 +658,102 @@ def test_pending_preview_read_matches_the_old_statement_and_reads_the_preview_in
         plan = _plan(db, statement)
     assert plan.startswith('SEARCH i USING INDEX text_analysis_intents_preview (installation_id=? AND job_id>?)')
     assert 'TEMP B-TREE' not in plan
+
+
+@pytest.mark.parametrize('snapshot', ['before_job', 'running', 'committed', 'retired', 'migration'])
+def test_restore_preserves_retirement_without_a_deletion_barrier(data, tmp_path, snapshot):
+    from app.persistence.contributions import retire_scope
+    from app.persistence.retention_restore import restore_migration_backup_with_deletion_barriers
+
+    f, repo, spec, _, _, _, policy = data
+    database = repo.database
+    backup = tmp_path / 'canonical.backup'
+    if snapshot == 'before_job':
+        backup_canonical_database(database, backup)
+    if snapshot == 'running':
+        create(data)
+        repo.claim_attempt(spec.job_id, expected_fence=0, lease_seconds=60, policy=policy)
+    else:
+        seal(data)
+    if snapshot == 'migration':
+        from tests.test_managed_recovery_publication import _migration_name, _raw_migration_snapshot
+
+        backup = _migration_name(tmp_path, f.clock.now)
+        _raw_migration_snapshot(database, backup)
+    if snapshot in ('running', 'committed'):
+        backup_canonical_database(database, backup)
+    with database.transaction() as db:
+        retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+        assert not db.execute('SELECT 1 FROM deletion_barriers').fetchone()
+        retirement = tuple(db.execute('SELECT * FROM knowledge_retired_intents').fetchone())
+    if snapshot == 'retired':
+        backup_canonical_database(database, backup)
+    if snapshot == 'migration':
+        restore_migration_backup_with_deletion_barriers(database, backup, now=f.clock.now)
+    else:
+        restore_canonical_with_deletion_barriers(backup, database.path, now=f.clock.now)
+    with database.read() as db:
+        assert [tuple(row) for row in db.execute('SELECT * FROM knowledge_retired_intents')] == [retirement]
+        assert db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()
+        for table in ('knowledge_jobs', 'knowledge_sources', 'knowledge_attempts',
+                      'knowledge_members', 'knowledge_contributions'):
+            assert not db.execute(f'SELECT 1 FROM {table}').fetchone()
+    with pytest.raises(ValueError, match='contribution_unavailable'):
+        repo.get_committed(spec.contribution_id, policy=policy)
+    with pytest.raises(ValueError, match='intent_retired'):
+        create(data)
+
+
+@pytest.mark.parametrize('conflict', ['ledger', 'job', 'missing_ledger'])
+def test_restore_refuses_unverifiable_retirement_before_publish(data, tmp_path, conflict):
+    from app.persistence.backup import SQLiteBackupError
+    from app.persistence.contributions import retire_scope
+
+    f, repo, spec, *_ = data
+    seal(data)
+    backup = tmp_path / 'canonical.backup'
+    if conflict == 'ledger':
+        with repo.database.transaction() as db:
+            retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+    backup_canonical_database(repo.database, backup)
+    with repo.database.transaction() as db:
+        retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+        if conflict == 'missing_ledger':
+            db.execute('DROP TABLE knowledge_retired_intents')
+        else:
+            db.execute('DELETE FROM knowledge_retired_intents')
+            db.execute('INSERT INTO knowledge_retired_intents VALUES (?,?,?)',
+                       (spec.installation_id, spec.request_id, 'a' * 64))
+    with pytest.raises(SQLiteBackupError, match='current_retention_authority_unavailable|retirement_conflict'):
+        restore_canonical_with_deletion_barriers(backup, repo.database.path, now=f.clock.now)
+    with repo.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        if conflict != 'missing_ledger':
+            assert db.execute('SELECT spec_sha256 FROM knowledge_retired_intents').fetchone()[0] == 'a' * 64
+
+
+@pytest.mark.parametrize('retired', [False, True])
+def test_restore_preserves_retirement_without_reusing_a_stale_projection(data, tmp_path, retired):
+    from app.persistence.backup import backup_projections_database
+    from app.persistence.contributions import retire_scope
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+    f, repo, *_ = data
+    seal(data)
+    f.pipeline.project_account(ACCOUNT)
+    backup_canonical_database(repo.database, tmp_path / 'canonical.backup')
+    backup_projections_database(f.stores.database, tmp_path / 'projection.backup')
+    if retired:
+        with repo.database.transaction() as db:
+            retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+    target = tmp_path / 'restored.sqlite3'
+    _, projection = restore_backup_pair_with_deletion_barriers(
+        tmp_path / 'canonical.backup', repo.database.path,
+        projections_backup=tmp_path / 'projection.backup', projections_destination=target, now=f.clock.now,
+    )
+    assert (projection is None) == retired
+    assert target.exists() != retired
+    if retired:
+        with repo.database.read() as db:
+            assert db.execute("SELECT 1 FROM projection_work WHERE work_kind='reseed' AND creator_account_id=?",
+                              (ACCOUNT,)).fetchone()

@@ -442,3 +442,82 @@ def test_saved_selected_output_bytes_survive_matched_restore(tmp_path,execution,
     with x.repo.database.read() as db:
         assert bytes(db.execute('SELECT document FROM text_analysis_preview_outputs WHERE contribution_id=?',(first.contribution_id,)).fetchone()[0])==frame
         assert db.execute('SELECT state FROM text_analysis_preview_admissions').fetchone()[0]=='spent'
+
+
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_matched_restore_cannot_revive_retired_output(tmp_path, execution, authority_basis, monkeypatch, interrupt):
+    from app.persistence.contributions import retire_scope
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    x = execution('preview')
+    owner = preview_pair(tmp_path, x, authority_basis)
+    first, _ = seal_preview(x)
+    create_authoritative_backup(owner, tmp_path / 'set')
+    with x.repo.database.transaction() as db:
+        retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+        assert not db.execute('SELECT 1 FROM deletion_barriers').fetchone()
+        retirement = tuple(db.execute('SELECT * FROM knowledge_retired_intents').fetchone())
+    if interrupt:
+        publish = module._publish_staged_file
+
+        def stop_before_canonical(source, target):
+            if target == x.repo.database.path:
+                raise OSError('interrupted')
+            publish(source, target)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, '_publish_staged_file', stop_before_canonical)
+            with pytest.raises(OSError, match='interrupted'):
+                restore_authoritative_backup(offline(owner), tmp_path / 'set', now=x.f.clock.now)
+        assert (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+    restore_authoritative_backup(offline(owner), tmp_path / 'set', now=x.f.clock.now, resume=interrupt)
+    assert not (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+    with x.repo.database.read() as db:
+        assert tuple(db.execute('SELECT * FROM knowledge_retired_intents').fetchone()) == retirement
+        assert db.execute('SELECT state FROM text_analysis_preview_admissions').fetchone()[0] == 'spent'
+        row = db.execute('SELECT state,confirmation,terminal_reason FROM text_analysis_intents WHERE job_id=?',
+                         (first.job_id,)).fetchone()
+        assert tuple(row) == ('result_deleted', None, 'source_retired')
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert not db.execute('SELECT 1 FROM text_analysis_preview_outputs').fetchone()
+
+
+@pytest.mark.parametrize('defect', ['conflicting_digest', 'missing_ledger', 'stale_stage'])
+def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, authority_basis, monkeypatch, defect):
+    from app.persistence import retention_restore
+    from app.persistence.contributions import retire_scope
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    x = execution('preview')
+    owner = preview_pair(tmp_path, x, authority_basis)
+    seal_preview(x)
+    create_authoritative_backup(owner, tmp_path / 'set')
+    with x.repo.database.transaction() as db:
+        retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+        if defect == 'conflicting_digest':
+            row = db.execute('SELECT installation_id, request_id FROM knowledge_retired_intents').fetchone()
+            db.execute('DELETE FROM knowledge_retired_intents')
+            db.execute('INSERT INTO knowledge_retired_intents VALUES (?,?,?)', (*row, 'a' * 64))
+        elif defect == 'missing_ledger':
+            db.execute('DROP TABLE knowledge_retired_intents')
+    if defect == 'stale_stage':
+        # Simulate a restore staged by the former reader, before the first publication.
+        read = retention_restore._read_authority
+        with monkeypatch.context() as patch:
+            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], []))
+
+            def interrupt(*_):
+                raise OSError('interrupted')
+
+            patch.setattr(module, '_publish_staged_file', interrupt)
+            with pytest.raises(OSError, match='interrupted'):
+                restore_authoritative_backup(offline(owner), tmp_path / 'set', now=x.f.clock.now)
+    before = [hashlib.sha256(db.path.read_bytes()).digest() for db in (owner.auth_database, x.repo.database)]
+    with pytest.raises(SQLiteBackupError, match='current_retention_authority_unavailable|retirement_conflict'):
+        restore_authoritative_backup(offline(owner), tmp_path / 'set', now=x.f.clock.now, resume=defect == 'stale_stage')
+    assert before == [hashlib.sha256(db.path.read_bytes()).digest() for db in (owner.auth_database, x.repo.database)]
+    if defect == 'stale_stage':
+        assert (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+    else:
+        assert not (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+        assert not list(tmp_path.rglob('*.authoritative-restore.tmp'))
