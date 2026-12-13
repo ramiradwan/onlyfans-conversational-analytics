@@ -575,6 +575,7 @@
     "tests/test_nlp_runtime.py": 3,
     "tests/test_nlp_selection_fence.py": 4,
     "tests/test_nlp_shared_residence.py": 1,
+    "tests/test_nlp_source_scoped_residence.py": 2,
     "tests/test_nlp_source_validation.py": 4,
     "tests/test_nlp_task_subsets.py": 1,
     "tests/test_onboarding_enrollment_runtime.py": 1,
@@ -658,6 +659,7 @@
     "tests/test_text_analysis_preview_service.py": 3,
     "tests/test_text_analysis_reissue_api.py": 2,
     "tests/test_text_analysis_retention_lifecycle.py": 1,
+    "tests/test_text_analysis_source_scoped_jobs.py": 1,
     "tests/test_text_analysis_views.py": 3,
     "tests/test_tied_insertion_admission.py": 2,
     "tests/test_tied_insertion_metric_reuse.py": 4,
@@ -946,6 +948,10 @@
       {
         "selector": "tests/test_nlp_frozen_execution_gate.py",
         "reason": "Frozen execution refuses mutable environment overrides while saved SQLite findings remain readable."
+      },
+      {
+        "selector": "tests/test_text_analysis_source_scoped_jobs.py",
+        "reason": "Encrypted SQLite preserves existing jobs, rejects incompatible catalogs and validates single-source admission and replay on Windows."
       },
       {
         "selector": "tests/test_text_analysis_jobs.py",
@@ -1497,6 +1503,7 @@
     "tests/test_text_analysis_execution_service.py": 3,
     "tests/test_text_analysis_identity.py": 3,
     "tests/test_text_analysis_jobs.py": 2,
+    "tests/test_text_analysis_source_scoped_jobs.py": 2,
     "tests/test_text_analysis_preview_api.py": 3,
     "tests/test_text_analysis_preview_reader.py": 3,
     "tests/test_text_analysis_preview_runtime.py": 3,

@@ -5,7 +5,7 @@
 - Status: Accepted; runtime activation requires separate qualification.
 - Date: 2026-10-19
 - Amended: 2026-10-28, 2026-11-28 (private Windows qualification of recurring mentions, a one-use preview and TEST purchase).
-- Amended: 2026-12-14 (preserve retired requests during restore).
+- Amended: 2026-12-14 (preserve retired requests during restore and define single-source jobs).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -74,6 +74,10 @@ For the paid pilot, the hosted service verifies settlement of the agreed TEST of
 <!-- CODE-VERIFY: Check app/services/text_analysis_preview.py, app/persistence/text_analysis_preview.py, app/persistence/text_analysis_client.py, app/persistence/authoritative_pair.py, app/persistence/authoritative_backup.py and app/core/startup_maintenance.py for request retention, preview recovery and matched-store lifecycle behavior. -->
 
 Brain owns durable canonical execution intents. Licensed account enablement creates an enrollment for automatic incremental processing; disposable queues do not own its identity. Pause preserves the enrollment. Account deletion retires it and its child work atomically; account recreation requires a new explicit enrollment. Child work binds exact source versions, profile and processing parameters. Sealed or deleted work cannot become a new execution through restart or projection loss.
+
+From canonical migration 22, new automatic licensed children use `knowledge-job.v2` with the single-source input in ADR 0014. Preparation verifies the live source, eligibility and retention in the transaction that creates the job. A change that invalidates a source retires its job and removes its saved output in the same canonical transaction. A later explicit import after deletion has its own lifetime. Restoring an identical deletion barrier preserves that later import.
+
+An existing child retains its slot across the change. Readers verify the original version, bytes and digest without rewriting a `knowledge-job.v1` job. Explicit jobs and previews keep their full input checks. Unknown versions fail closed. Binaries with only the earlier catalog must refuse both a newer store and its backup.
 
 Retiring processing preserves saved contributions and child receipts while preventing further execution. An explicitly selected replacement receives a new enrollment with immutable profile and authority bindings. Source deletion and retention expiry retain their erasure behavior; processing retirement does not erase saved results or release storage capacity.
 

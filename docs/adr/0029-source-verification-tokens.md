@@ -1,6 +1,7 @@
 # ADR 0029: Bind cached source verification to database changes
 
 - Status: accepted
+- Amended: 2026-12-14 (account verification and single-source admission).
 
 <!-- CODE-VERIFY: Check source_tokens.py, canonical_source.py, pipeline.py, projection_activation.py, persistence/sql/0010_analytics_source_tokens.sql, legacy_analytics_v9/0009_analytics_source_tokens.sql, and migrations.py before changing source-proof or upgrade claims. -->
 
@@ -12,7 +13,9 @@ The analytics gateway may reuse a previously computed canonical digest only when
 
 A full scan may also mint a process-local HMAC proof that binds the account, exact canonical identity, and source token. A later build or witness gate can reuse that scanned identity after the ordinary 60-second cache entry expires only when it independently reads the same current token. Restart invalidates the HMAC key. Missing tracking, malformed proof, a different token, or a different identity uses the existing scan or changed-source path.
 
-A cache miss performs the existing exact content scan under the caller's budget. Supplied transaction connections always scan their own data and never share cached identities. The canonical digest format, activation witness, deletion rules, and analysis admission are unchanged. Source tokens and process proofs cannot make an unverified generation visible.
+When a caller needs the account digest, a cache miss performs the exact content scan under the caller's budget. A supplied transaction connection computes that digest from its own data and never shares cached identities. The digest format, graph activation witness and preview scope remain unchanged. Source tokens and process proofs cannot make an unverified generation visible.
+
+An automatic licensed child under ADR 0057 uses the exact message as its input. Preparation reads the live source and checks its binding and eligibility in the canonical transaction. Neither the account token nor a cached digest can replace that check. Unrelated arrivals can change account freshness without changing the child's input.
 
 Use an indexed date filter to select range evidence and all latest-message timestamp ties for reply questions. Verify exact instants after the coarse SQL filter. Keep inferred ordering, unknown message kinds, and history coverage explicit. Bound returned source records and SQL execution time; do not raise existing query limits.
 

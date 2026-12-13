@@ -107,8 +107,6 @@ def _merge_authority(
             "VALUES (?, ?, ?) ON CONFLICT(installation_id, request_id) DO NOTHING",
             (installation, request, digest),
         )
-    for barrier in barriers:
-        retire_scope(connection, barrier['creator_account_id'], barrier['scope_kind'], barrier['scope_key'])
     for row in policies:
         connection.execute(
             """
@@ -143,22 +141,21 @@ def _merge_authority(
             ),
         )
     for row in barriers:
-        connection.execute(
+        # Replaying the same deletion would also erase later, explicitly imported work.
+        changed = connection.execute(
             """
             INSERT INTO deletion_barriers(
                 creator_account_id,scope_kind,scope_key,deletion_revision,
                 deleted_at,provenance
             ) VALUES (?,?,?,?,?,?)
             ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
-                deletion_revision=CASE
-                    WHEN excluded.deletion_revision>deletion_barriers.deletion_revision
-                    THEN excluded.deletion_revision ELSE deletion_barriers.deletion_revision END,
-                deleted_at=CASE
-                    WHEN excluded.deletion_revision>=deletion_barriers.deletion_revision
-                    THEN excluded.deleted_at ELSE deletion_barriers.deleted_at END,
-                provenance=CASE
-                    WHEN excluded.deletion_revision>=deletion_barriers.deletion_revision
-                    THEN excluded.provenance ELSE deletion_barriers.provenance END
+                deletion_revision=excluded.deletion_revision,
+                deleted_at=excluded.deleted_at,
+                provenance=excluded.provenance
+            WHERE excluded.deletion_revision>deletion_barriers.deletion_revision
+               OR (excluded.deletion_revision=deletion_barriers.deletion_revision
+                   AND (excluded.deleted_at!=deletion_barriers.deleted_at
+                        OR excluded.provenance!=deletion_barriers.provenance))
             """,
             tuple(
                 row[key]
@@ -172,6 +169,8 @@ def _merge_authority(
                 )
             ),
         )
+        if changed.rowcount:
+            retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
     connection.execute(
         """
         DELETE FROM account_messages

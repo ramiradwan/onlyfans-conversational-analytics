@@ -1,6 +1,7 @@
 # ADR 0014: Define the local authorization foundation
 
 - Status: accepted
+- Amended: 2026-12-14 (single-source input identity).
 - Proposed amendment, 23 November 2026. The saved-data session in ADR 0008 authorizes the enrolled owner to use the existing-data controls after grant expiry. Its immutable account and installation scope cannot enter the ordinary runtime or authorize a new execution.
 
 ## Context and problem statement
@@ -101,6 +102,8 @@ Every long-running capability execution has a durable, installation-unique rando
 Each job has a monotonically increasing `attempt_fence`, a nullable random UUIDv4 `job_attempt_id`, and a lease. Claiming or resuming work increments the fence and installs a new attempt identifier in one canonical transaction. Every attempt-sensitive write compares both values. A stale or concurrent attempt commits nothing and reads the winning durable state.
 
 Process termination never allocates a replacement job for the same intended execution. Restart recovery loads the durable job, reauthorizes through a newly built `RuntimePolicy`, claims a new fenced attempt, and resumes or returns the existing outcome according to the profile.
+
+For an automatic licensed job with one source under ADR 0057, the immutable input covers exactly that source. Its inventory binds the location, source version, speaker, text digest and observed canonical revision. Admission checks that source in the canonical transaction and rejects a revision ahead of the live head. The revision records provenance. An unrelated change to the account cannot change this job's identity. An explicit preview still binds the account digest and the complete selected inventory.
 
 Every committed contribution records the job, capability object and profile, organization and account, input revision and coverage, parameter digest, algorithm artifacts, model or rules identity, policy identity, and attempt fence that produced it. Provenance is immutable with the contribution.
 
