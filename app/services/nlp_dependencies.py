@@ -19,6 +19,7 @@ import httpx
 
 from app.analytics.nlp_execution import require_findings_execution
 from app.nlp import adapter
+from app.nlp.contracts import NlpBoundaryError
 from app.nlp.artifact_store import DATA_ROLES, ArtifactStoreError
 from app.nlp.profile_authentication import authenticate_profile, MAX_ENVELOPE_BYTES
 from app.nlp.profiles import MAX_SAFE_INTEGER, ResourcePolicy, canonical_bytes, validate_resource_policy, read_profile
@@ -463,8 +464,13 @@ class DependencyService:
                     dispatch.release()
 
             execute.rechecks = allowance.counts
+            refusal = None
             try:
                 yield execute
+            except NlpBoundaryError as error:
+                if str(error) in ('nlp_cancelled', 'nlp_deadline'):
+                    refusal = error
+                raise
             finally:
                 closed = True
                 with dispatch:
@@ -472,8 +478,15 @@ class DependencyService:
                     try:
                         if session is not None and prepared is not None:
                             self._unload(profile, prepared, session)
+                    except NlpBoundaryError:
+                        if refusal is None:
+                            raise
                     finally:
-                        stack.close()
+                        if refusal is None:
+                            stack.close()
+                        else:
+                            # The provider must see the refused call. A failed drain still raises.
+                            stack.__exit__(type(refusal), refusal, refusal.__traceback__)
 
     @contextmanager
     def _retention(self, profile, *, ready):

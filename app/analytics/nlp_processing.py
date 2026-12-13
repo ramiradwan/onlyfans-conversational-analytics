@@ -612,7 +612,11 @@ class FindingsRunner(FindingsReadContext):
                     elif not self._next_source_admitted(account_id, profile, allowance,
                                                         resident=execute is not None, yield_check=yield_check):
                         return completed
-                    remaining = int(turn_deadline-time.monotonic())
+                    # The admission callback can cross the claim cutoff.
+                    now = time.monotonic()
+                    if maximum > 2 and index and now >= started + NEXT_SOURCE_SECONDS:
+                        break
+                    remaining = int(turn_deadline-now)
                     if remaining < 1:
                         return completed
                     claim = self.findings.claim(account_id, deadline_seconds=120 if index==0 else min(120,remaining))
