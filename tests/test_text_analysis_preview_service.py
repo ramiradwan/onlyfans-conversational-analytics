@@ -110,9 +110,12 @@ def test_preview_commit_refuses_a_source_corrected_to_a_system_event(preview):
         db.execute('UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND message_id=?',
                    (json.dumps(synthetic_kind('non_message_event')), ACCOUNT, binding.sources[0].location.message_id))
         advance(db)
-    with pytest.raises(ValueError, match='knowledge_source_changed'):
+    with pytest.raises(ValueError, match='preview_binding_stale'):
         x.service.commit(binding, attempt, frame, validation_wall_clock_ms=30000)
     with x.repository.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert db.execute('SELECT state FROM text_analysis_intents').fetchone()[0] == 'result_deleted'
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == attempt.job_id
         assert not db.execute('SELECT 1 FROM text_analysis_preview_outputs').fetchone()
         assert db.execute('SELECT state FROM text_analysis_preview_admissions').fetchone()[0] == 'reserved'
 

@@ -35,8 +35,8 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PROFILE = Path(__file__).resolve().parents[1] / 'shared/nlp/v2/fixtures/joint-profile.json'
 
 
-def make_data(tmp_path, now=NOW):
-    f = make_fixture(tmp_path, conversations=1, messages=2, now=now)
+def make_data(tmp_path, now=NOW, *, fixture=None):
+    f = fixture if fixture is not None else make_fixture(tmp_path, conversations=1, messages=2, now=now)
     profile = read_profile(PROFILE.read_bytes())
     policy = RuntimePolicy(AuthContext('principal', ACCOUNT, 'creator'), AuthorizationEpoch(1),
         identity_authority=IdentityAccountAuthority('organization', 'installation', 'key', 'jkt', (), ()))
@@ -757,3 +757,205 @@ def test_restore_preserves_retirement_without_reusing_a_stale_projection(data, t
         with repo.database.read() as db:
             assert db.execute("SELECT 1 FROM projection_work WHERE work_kind='reseed' AND creator_account_id=?",
                               (ACCOUNT,)).fetchone()
+
+
+@pytest.mark.parametrize('change', [
+    'kind', 'head-delete', 'head-replace', 'head-move', 'chat-move', 'message-replace', 'chat-replace',
+    'message-tombstone', 'chat-tombstone', 'moved-tombstone', 'participant-scope',
+    'updated-scope', 'message-barrier', 'chat-barrier', 'account-barrier',
+    'participant-barrier', 'updated-barrier', 'moved-participant-barrier',
+])
+def test_live_source_loss_retires_the_entire_job(data, change):
+    from tests.test_history_kind_adoption import synthetic_kind
+
+    f, repo, spec, _, _, _, policy = data
+    seal(data)
+    now = f.clock.now.isoformat()
+    with repo.database.transaction() as db:
+        if change == 'kind':
+            db.execute("UPDATE account_messages SET event_kind_json=? WHERE message_id='m-0-0'",
+                       (json.dumps(synthetic_kind('non_message_event')),))
+        elif change == 'head-replace':
+            db.execute("INSERT OR REPLACE INTO account_heads SELECT * FROM account_heads")
+        elif change == 'head-delete':
+            db.execute("DELETE FROM account_heads WHERE creator_account_id=?", (ACCOUNT,))
+        elif change == 'head-move':
+            db.execute("UPDATE account_heads SET creator_account_id='moved' WHERE creator_account_id=?", (ACCOUNT,))
+        elif change == 'chat-move':
+            db.execute("PRAGMA defer_foreign_keys=ON")
+            db.execute("UPDATE account_chats SET chat_id='moved' WHERE chat_id='chat-0'")
+            assert not db.execute("SELECT 1 FROM knowledge_jobs").fetchone()
+            db.execute("UPDATE account_chats SET chat_id='chat-0' WHERE chat_id='moved'")
+        elif change == 'message-replace':
+            db.execute("INSERT OR REPLACE INTO account_messages SELECT * FROM account_messages WHERE message_id='m-0-0'")
+        elif change == 'chat-replace':
+            db.execute("INSERT OR REPLACE INTO account_chats SELECT * FROM account_chats WHERE chat_id='chat-0'")
+        elif change.endswith('tombstone'):
+            kind, key = ('chat', 'chat-0') if change == 'chat-tombstone' else ('message', 'm-0-0')
+            db.execute("INSERT INTO entity_tombstones VALUES (?,?,?,'chat-0',1,1,NULL,?)",
+                       (ACCOUNT, kind, 'elsewhere' if change == 'moved-tombstone' else key, now))
+            if change == 'moved-tombstone':
+                db.execute("UPDATE entity_tombstones SET entity_id='m-0-0' WHERE entity_id='elsewhere'")
+        elif change == 'moved-participant-barrier':
+            db.execute("INSERT INTO deletion_barriers VALUES ('other','participant','synthetic-fan',1,?,'test')",
+                       (now,))
+            assert db.execute('SELECT job_id FROM knowledge_jobs').fetchone()[0] == spec.job_id
+            db.execute("UPDATE deletion_barriers SET creator_account_id=? WHERE creator_account_id='other'", (ACCOUNT,))
+        elif change.endswith('scope'):
+            db.execute("INSERT INTO participant_deletion_chat_scopes VALUES (?,'former',?,1,?)",
+                       (ACCOUNT, 'elsewhere' if change == 'updated-scope' else 'chat-0', now))
+            if change == 'updated-scope':
+                db.execute("UPDATE participant_deletion_chat_scopes SET chat_id='chat-0' WHERE chat_id='elsewhere'")
+        else:
+            scope, key = {
+                'account-barrier': ('account', '*'),
+                'chat-barrier': ('conversation', 'chat-0'),
+                'message-barrier': ('message', 'm-0-0'),
+                'participant-barrier': ('participant', 'synthetic-fan'),
+                'updated-barrier': ('message', 'elsewhere'),
+            }[change]
+            db.execute("INSERT INTO deletion_barriers VALUES (?,?,?,1,?,'test')", (ACCOUNT, scope, key, now))
+            if change == 'updated-barrier':
+                db.execute("UPDATE deletion_barriers SET scope_key='m-0-0' WHERE scope_key='elsewhere'")
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.request_id
+        assert db.execute('SELECT epoch FROM knowledge_retirement_epochs').fetchone()[0] == 1
+    with pytest.raises(ValueError, match='contribution_unavailable'):
+        repo.get_committed(spec.contribution_id, policy=policy)
+
+
+@pytest.mark.parametrize('change', ['metadata', 'other-account', 'other-source', 'prior-import-barrier',
+                                    'prior-import-scope', 'unrelated-head'])
+def test_live_source_retirement_preserves_unaffected_work(data, change):
+    f, repo, spec, _, _, _, policy = data
+    now = f.clock.now.isoformat()
+    earlier = (f.clock.now - timedelta(days=1)).isoformat()
+    if change.startswith('prior-import'):
+        # Creator-import metadata is part of the lifetime, established before execution.
+        with repo.database.transaction() as db:
+            db.execute("UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=?", (now,))
+            if change == 'prior-import-scope':
+                db.execute("INSERT INTO participant_deletion_chat_scopes VALUES (?,'former','elsewhere',1,?)",
+                           (ACCOUNT, earlier))
+    seal(data)
+    with repo.database.transaction() as db:
+        if change == 'metadata':
+            db.execute("UPDATE account_messages SET updated_at=?,event_kind_json=event_kind_json", (earlier,))
+            db.execute("UPDATE account_chats SET display_name='Changed'")
+        elif change == 'other-account':
+            db.execute("INSERT INTO entity_tombstones VALUES ('other','message','m-0-0','chat-0',1,1,NULL,?)",
+                       (now,))
+        elif change == 'prior-import-scope':
+            db.execute("UPDATE participant_deletion_chat_scopes SET chat_id='chat-0' WHERE chat_id='elsewhere'")
+        elif change == 'unrelated-head':
+            db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1")
+        else:
+            db.execute("INSERT INTO deletion_barriers VALUES (?,'message',?,1,?,'test')",
+                       (ACCOUNT, 'm-0-0' if change == 'prior-import-barrier' else 'elsewhere', earlier))
+        assert db.execute('SELECT job_id FROM knowledge_contributions').fetchone()[0] == spec.job_id
+        assert not db.execute('SELECT 1 FROM knowledge_retired_intents').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_retirement_epochs').fetchone()
+
+
+def test_live_source_retirement_rolls_back_with_a_failed_write(data):
+    from tests.test_history_kind_adoption import synthetic_kind
+
+    _, repo, spec, *_ = data
+    create(data)
+    token = repo.claim_attempt(spec.job_id, expected_fence=0, lease_seconds=60, policy=data[-1])
+    change = json.dumps(synthetic_kind('non_message_event'))
+    sql = "UPDATE account_messages SET event_kind_json=? WHERE message_id='m-0-0'"
+    with pytest.raises(RuntimeError, match='rollback'):
+        with repo.database.transaction() as db:
+            db.execute(sql, (change,))
+            assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+            raise RuntimeError('rollback')
+    with repo.database.transaction() as db:
+        assert db.execute('SELECT state FROM knowledge_jobs').fetchone()[0] == 'running'
+        assert not db.execute('SELECT 1 FROM knowledge_retired_intents').fetchone()
+        db.execute(sql, (change,))
+    with pytest.raises(ValueError, match='knowledge_job_unavailable'):
+        repo.stage_member(token, 0, data[5][0], policy=data[-1])
+
+
+@pytest.fixture(params=['message', 'conversation', 'account', 'participant'])
+def later_import(tmp_path, request):
+    f = make_fixture(tmp_path, conversations=1, messages=2)
+    retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
+    retention.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='enable')
+    kind = request.param
+    def erase():
+        if kind == 'account':
+            return retention.delete_all(ACCOUNT)
+        key = {'message': 'm-0-0', 'conversation': 'chat-0', 'participant': 'synthetic-fan'}[kind]
+        return getattr(retention, 'delete_' + kind)(ACCOUNT, key)
+
+    erase()
+    f.clock.now += timedelta(seconds=1)
+    for index in range(1 if kind == 'message' else 2):
+        retention.import_message(
+            ACCOUNT, action_ref=f'import-{index}',
+            conversation={'chat_id': 'chat-0', 'platform_user_id': 'synthetic-fan'},
+            message={'message_id': f'm-0-{index}', 'chat_id': 'chat-0', 'sender_platform_user_id': 'synthetic-fan',
+                     'text': 'New import', 'sent_at': (f.clock.now - timedelta(days=1)).isoformat(),
+                     'direction': 'inbound'},
+        )
+    for data in make_data(tmp_path, fixture=f):
+        yield data, erase
+
+
+@pytest.mark.parametrize('delete_again', [False, True])
+def test_live_source_retirement_on_restore_respects_a_later_import(later_import, tmp_path, delete_again):
+    data, erase = later_import
+    f, repo, spec, *_ = data
+    seal(data)
+    backup_canonical_database(repo.database, tmp_path / 'canonical.backup')
+    if delete_again:
+        f.clock.now += timedelta(seconds=1)
+        erase()
+    restore_canonical_with_deletion_barriers(tmp_path / 'canonical.backup', repo.database.path, now=f.clock.now)
+    with repo.database.read() as db:
+        assert bool(db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()) != delete_again
+        assert bool(db.execute('SELECT 1 FROM knowledge_contributions WHERE job_id=?',
+                               (spec.job_id,)).fetchone()) != delete_again
+        assert bool(db.execute('SELECT 1 FROM knowledge_retired_intents WHERE request_id=?',
+                               (spec.request_id,)).fetchone()) == delete_again
+
+
+def test_live_source_retirement_does_not_scan_unrelated_sources(data):
+    f, repo, spec, *_ = data
+    create(data)
+    now = f.clock.now.isoformat()
+
+    def work(db, kind):
+        count = 0
+
+        def step():
+            nonlocal count
+            count += 1
+            return 0
+
+        db.execute('SAVEPOINT measure')
+        db.set_progress_handler(step, 1)
+        try:
+            db.execute("INSERT INTO deletion_barriers VALUES (?,?,'unrelated',1,?,'test')", (ACCOUNT, kind, now))
+        finally:
+            db.set_progress_handler(None, 0)
+            db.execute('ROLLBACK TO measure')
+            db.execute('RELEASE measure')
+        return count
+
+    with repo.database.transaction() as db:
+        kinds = ('message', 'conversation')
+        # Warm the connection before comparing identical writes on the same database.
+        for kind in kinds:
+            work(db, kind)
+        before = {kind: work(db, kind) for kind in kinds}
+        db.executemany("INSERT INTO knowledge_sources VALUES(?,?,?,?,?,?,?,?)", (
+            (spec.job_id, i + 2, ACCOUNT, f'chat-{i + 1}', f'other-{i}', 'p', str(i), b'{}')
+            for i in range(2048)
+        ))
+        for kind in kinds:
+            assert work(db, kind) <= before[kind] + 100

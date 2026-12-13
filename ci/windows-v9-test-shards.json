@@ -403,6 +403,7 @@
     "tests/test_nlp_runtime.py": 8,
     "tests/test_nlp_selection_fence.py": 7,
     "tests/test_nlp_shared_residence.py": 4,
+    "tests/test_nlp_source_scoped_residence.py": 7,
     "tests/test_nlp_source_validation.py": 3,
     "tests/test_nlp_task_subsets.py": 3,
     "tests/test_nlp_worker_build.py": 4,
@@ -545,6 +546,7 @@
     "tests/test_text_analysis_reissue_service.py": 2,
     "tests/test_text_analysis_reissue_transport.py": 1,
     "tests/test_text_analysis_retention_lifecycle.py": 3,
+    "tests/test_text_analysis_source_scoped_jobs.py": 7,
     "tests/test_text_analysis_views.py": 3,
     "tests/test_tied_insertion_admission.py": 1,
     "tests/test_tied_insertion_metric_reuse.py": 5,
@@ -671,6 +673,7 @@
     "tests/test_text_analysis_preview_reader.py": 4,
     "tests/test_text_analysis_preview_runtime.py": 5,
     "tests/test_text_analysis_preview_service.py": 4,
+    "tests/test_text_analysis_source_scoped_jobs.py": 1,
     "tests/test_text_analysis_views.py": 5,
     "tests/test_upgrade_checkpoint.py": 5,
     "tests/test_upgrade_corrective.py": 1,
@@ -718,40 +721,43 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "7efbeeb6e8b1f8438f9e8cac562788931542ead1cdd26856b1790f9037a57303",
+    "inventory_sha256": "2d264126273579877d690f8c392d87a833f525196baf1ce4f1ba612bf2bd6d10",
     "changes": {
       "full": {
         "added": [
-          "tests/test_clock_ahead.py"
+          "tests/test_nlp_source_scoped_residence.py",
+          "tests/test_text_analysis_source_scoped_jobs.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 2192,
+          "1": 2201,
           "2": 1511,
           "3": 1689,
-          "4": 4174,
+          "4": 4184,
           "5": 2204,
           "6": 2262,
-          "7": 1094,
+          "7": 1099,
           "8": 1244
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_text_analysis_source_scoped_jobs.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 427,
+          "1": 450,
           "2": 499,
           "3": 478,
           "4": 509,
-          "5": 398
+          "5": 447
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 267,
+          "1": 269,
           "2": 422
         }
       }

@@ -102,9 +102,13 @@ def test_licensed_worker_and_saved_record_require_eligible_message(execution):
         db.execute('UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND message_id=?',
                    (json.dumps(synthetic_kind('non_message_event')), ACCOUNT, 'm-0-0'))
         advance(db)
-    with pytest.raises(ValueError, match='knowledge_source_changed'):
+    assert rows(x, 'knowledge_contributions') == []
+    assert rows(x, 'knowledge_jobs') == []
+    assert len(rows(x, 'knowledge_retired_intents')) == 1
+    assert rows(x, 'text_analysis_intents')[0]['state'] == 'result_deleted'
+    with pytest.raises(ValueError, match='knowledge_contribution_unavailable'):
         x.repository.export_document(contribution, policy=x.policy)
-    with pytest.raises(ValueError, match='knowledge_source_changed'):
+    with pytest.raises(ValueError, match='knowledge_contribution_unavailable'):
         replay_contribution(x.repository, x.runner.findings, contribution, policy=x.policy, limit=1)
 
 
@@ -590,7 +594,7 @@ def test_identity_only_lookup_cannot_authorize_missing_or_unfinished_execution(e
     x = execution()
     if unfinished:
         original = x.runner._read(ACCOUNT,EvidenceLocation(conversation_id='chat-0',message_id='m-0-0'),x.runner._budget())
-        x.owner.begin(x.f.source,x.profile,original,lease_seconds=120)
+        x.owner.begin(x.profile,original,lease_seconds=120)
     x.runner.canonical_execution = CanonicalFindingsExecution(x.repository,x.authority,
         enrollment_id=x.enrollment.enrollment_id,identity_policy=identity_only(x))
     with pytest.raises(ValueError,match='^text_analysis_current_evidence_missing$'):

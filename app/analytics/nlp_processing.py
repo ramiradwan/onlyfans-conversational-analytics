@@ -401,7 +401,7 @@ class FindingsRunner(FindingsReadContext):
                 lease_seconds = min(lease_seconds, int(turn_deadline-time.monotonic()))
             if lease_seconds < 1:
                 return None, False
-            work = self.canonical_execution.begin(self.source, profile, original, lease_seconds=lease_seconds)
+            work = self.canonical_execution.begin(profile, original, lease_seconds=lease_seconds)
             if work is None:
                 return None, False
             self._budget().check()

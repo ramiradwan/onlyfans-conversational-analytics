@@ -359,7 +359,6 @@ def lease_expired(m, p):
 
 
 def event_kind_changed(m, p):
-    # The retirement trigger does not watch this column.
     canonical_write(m, [('UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND message_id=?',
                          (json.dumps(synthetic_kind('non_message_event', chat(p))), ACCOUNT, message(p)))])
 
@@ -478,7 +477,7 @@ ROWS = {
     'job_deleted': Row('canonical', 'authoritative', 'source', job_deleted),
     'attempt_superseded': Row('canonical', 'authoritative', 'source', attempt_superseded),
     'lease_expired': Row('canonical', 'authoritative', 'source', lease_expired),
-    'event_kind_changed': Row('canonical', 'characterized', 'source', event_kind_changed),
+    'event_kind_changed': Row('canonical', 'authoritative', 'source', event_kind_changed),
     'retention_passes': Row('time', 'authoritative', 'source', clock_forward(60), prepare=one_source_near_retention),
     'catalog_expires': Row('time', 'neutral', 'account', clock_forward(60), position=near_catalog_expiry),
     'clock_back': Row('time', 'authoritative', 'account', clock_back),

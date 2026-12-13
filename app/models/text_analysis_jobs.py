@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
 
-from app.models.knowledge_contributions import InputIdentity, UUIDRecord
+from app.models.knowledge_contributions import InputIdentity, SourceScopedInput, UUIDRecord
 from app.nlp.contracts import Contract, Digest
 from app.nlp.profiles import PolicyIdentity
 
@@ -21,6 +21,11 @@ class ExecutionParameters(Contract):
 
 class JobPlan(ExecutionParameters):
     input: InputIdentity
+
+
+class SourceScopedPlan(ExecutionParameters):
+    """The plan of one registered child: its input is its source alone."""
+    input: SourceScopedInput
 
 
 class ExecutionIntent(Contract):

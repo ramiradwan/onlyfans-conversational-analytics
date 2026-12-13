@@ -7,13 +7,12 @@ import hashlib
 import json
 import time
 
-from app.analytics.identity import source_identity
 from app.analytics.nlp_contribution_replay import replay_contribution
 from app.analytics.nlp_findings_store import (
     MAX_LOCATORS, VERIFICATION_SECONDS, check_deadline, require_current_snapshot, source_binding,
 )
-from app.models.knowledge_contributions import AttemptToken, InputIdentity, SourceMemberSpec, inventory_digest, record_digest
-from app.models.text_analysis_jobs import JobPlan
+from app.models.knowledge_contributions import AttemptToken, SourceMemberSpec, SourceScopedInput, inventory_digest, record_digest
+from app.models.text_analysis_jobs import SourceScopedPlan
 from app.nlp.profiles import canonical_bytes
 from app.persistence.contributions import ContributionRepository
 from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle, TextAnalysisAuthorityStore
@@ -66,14 +65,14 @@ class CanonicalFindingsExecution:
         return self.authority_store.transition_fence(self.policy, self.context, kind='license', phase=phase,
             evidence=self.evidence, lifecycle=self.lifecycle, fixture_only=self.fixture_only)
 
-    def begin(self, source, profile, original, *, lease_seconds):
+    def begin(self, profile, original, *, lease_seconds):
         if (original.account_id != self.context.creator_account_id
                 or profile.identity_digest() != self.context.algorithm_profile_sha256):
             raise ValueError('nlp_canonical_selection_mismatch')
-        lookup_member = SourceMemberSpec(ordinal=0, location=original.location.model_dump(), source=source_binding(original),
+        member = SourceMemberSpec(ordinal=0, location=original.location.model_dump(), source=source_binding(original),
             source_revision=original.source_revision, text_sha256=hashlib.sha256(original.text.encode('utf-8')).hexdigest())
         with self.repository.database.transaction() as db:
-            existing = self.jobs.find_child_in(db, self.enrollment_id, lookup_member, policy=self.policy)
+            existing = self.jobs.find_child_in(db, self.enrollment_id, member, policy=self.policy)
             if existing is not None:
                 if existing.state == 'result_deleted':
                     return None
@@ -84,14 +83,8 @@ class CanonicalFindingsExecution:
                     if existing.terminal_reason not in ('unsupported_input', 'record_limit'):
                         raise ValueError('nlp_canonical_terminal_invalid')
                     return CanonicalWork(existing.job_id, existing.contribution_id, None, None, False, existing.terminal_reason)
-        canonical = source_identity(source, original.account_id)
-        if canonical is None:
-            raise ValueError('knowledge_source_changed')
-        member = SourceMemberSpec(ordinal=0, location=original.location.model_dump(), source=source_binding(original),
-            source_revision=canonical.revision, text_sha256=hashlib.sha256(original.text.encode('utf-8')).hexdigest())
-        plan = JobPlan(**self.parameters.model_dump(mode='python'), input=InputIdentity(
-            canonical_revision=canonical.revision, canonical_content_sha256=canonical.content_digest.removeprefix('sha256:'),
-            inventory_sha256=inventory_digest((member,)), source_count=1))
+        plan = SourceScopedPlan(**self.parameters.model_dump(mode='python'), input=SourceScopedInput(
+            canonical_revision=member.source_revision, inventory_sha256=inventory_digest((member,))))
         with self._fence('prepare') as policy, self.repository.database.transaction() as db:
             receipt = self.jobs.prepare_child_in(db, self.enrollment_id, plan, (member,),
                 profile_bytes=canonical_bytes(profile), policy=policy)

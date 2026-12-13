@@ -11,7 +11,7 @@ from threading import local
 from uuid import uuid4
 
 from app.models.knowledge_contributions import (
-    AttemptToken, ContributionManifest, JobSpec, MemberIdentity, SourceMemberSpec,
+    AttemptToken, ContributionManifest, JobSpec, MemberIdentity, SourceMemberSpec, SourceScopedJobSpec,
     inventory_digest, members_digest, record_digest,
 )
 from app.nlp import v2
@@ -59,7 +59,13 @@ def _load(model, raw):
                 raise ValueError('knowledge_duplicate_key')
             result[key] = value
         return result
-    json.loads(raw, object_pairs_hook=unique)
+    document = json.loads(raw, object_pairs_hook=unique)
+    if model is JobSpec:
+        version = document.get('schema_version') if isinstance(document, dict) else None
+        if version == 'knowledge-job.v2':
+            model = SourceScopedJobSpec
+        elif version != 'knowledge-job.v1':
+            raise ValueError('knowledge_job_version_invalid')
     return model.model_validate_json(raw)
 
 
@@ -305,7 +311,13 @@ class ContributionRepository:
         raw, profile_raw, budget = canonical_bytes(spec), canonical_bytes(profile), self._budget()
         if len(raw) > 16384 or len(profile_raw) > 1048576:
             raise ValueError('knowledge_document_limit')
-        if self._module_intent(db, spec.job_id) and initial_state != 'prepared':
+        intent = self._module_intent(db, spec.job_id)
+        scoped = type(spec) is SourceScopedJobSpec
+        if scoped and (not intent or intent['authority_kind'] != 'license' or intent['enrollment_id'] is None):
+            raise ValueError('knowledge_source_scope_invalid')
+        if scoped and db.execute('PRAGMA user_version').fetchone()[0] < 22:
+            raise ValueError('knowledge_source_scope_schema')
+        if intent and initial_state != 'prepared':
             raise ValueError('knowledge_module_prepare_required')
         retired = db.execute('SELECT 1 FROM knowledge_retired_intents WHERE installation_id=? AND request_id=?',
                              (spec.installation_id, spec.request_id)).fetchone()
@@ -320,13 +332,16 @@ class ContributionRepository:
             self._write_scope(db, spec, policy, 'prepare')
             return dict(old)
         self._write_scope(db, spec, policy, 'prepare')
-        if initial_state == 'prepared' and not self._module_intent(db, spec.job_id):
+        if initial_state == 'prepared' and not intent:
             raise ValueError('knowledge_prepared_context_required')
-        self._current_input(db, spec, budget)
+        if not scoped:
+            self._current_input(db, spec, budget)
         if (db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] >= 4096
                 or self._storage(db) + len(raw) + len(profile_raw) + sum(len(canonical_bytes(m)) for m in members) > self.max_storage_bytes):
             raise ValueError('knowledge_storage_full')
         checked = [(m, self._source(db, spec, m, budget)) for m in members]
+        if scoped and checked[0][1].source_revision < spec.input.canonical_revision:
+            raise ValueError('knowledge_input_changed')
         db.execute('INSERT INTO knowledge_jobs(job_id,installation_id,request_id,contribution_id,creator_account_id,'
                    'spec,spec_sha256,profile,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                    (spec.job_id, spec.installation_id, spec.request_id, spec.contribution_id,

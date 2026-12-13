@@ -5,10 +5,10 @@ import hashlib
 import json
 from uuid import uuid4
 
-from app.models.knowledge_contributions import AttemptToken, JobSpec, SourceMemberSpec, record_digest
+from app.models.knowledge_contributions import AttemptToken, JobSpec, SourceMemberSpec, SourceScopedJobSpec, record_digest
 from app.models.text_analysis_jobs import (
     EnrollmentIntent, EnrollmentReceipt, ExecutionIntent, ExecutionReceipt,
-    JobPlan, PreviewConfirmation,
+    JobPlan, PreviewConfirmation, SourceScopedPlan,
 )
 from app.nlp.profiles import PolicyIdentity, canonical_bytes
 from app.persistence.contributions import MAX_MEMBERS, _load, _typed, _require_dormant_write
@@ -180,7 +180,8 @@ class TextAnalysisJobStore:
     def _prepare(self, db, intent, plan, members, profile_bytes, policy, context, reference, meaning,
                  *, enrollment_id=None, slot_sha256=None):
         job_id, contribution_id = str(uuid4()), str(uuid4())
-        spec = JobSpec(request_id=job_id, job_id=job_id, contribution_id=contribution_id,
+        model = SourceScopedJobSpec if type(plan) is SourceScopedPlan else JobSpec
+        spec = model(request_id=job_id, job_id=job_id, contribution_id=contribution_id,
             installation_id=context.installation_id, organization_id=context.organization_id,
             creator_account_id=context.creator_account_id, capability=capability_binding(reference, context),
             **plan.model_dump(mode='python'))
@@ -328,7 +329,7 @@ class TextAnalysisJobStore:
         context = self._read_scope(row, policy)
         reference = require_text_analysis(policy, context, kind='license', phase='prepare')
         enrollment = _load(EnrollmentIntent, bytes(row['meaning']))
-        plan = _typed(JobPlan, plan)
+        plan = _typed(SourceScopedPlan if type(plan) is SourceScopedPlan else JobPlan, plan)
         if {k: v for k, v in plan.model_dump().items() if k != 'input'} != enrollment.parameters.model_dump():
             raise ValueError('text_analysis_enrollment_plan_mismatch')
         members = self._members(sources)

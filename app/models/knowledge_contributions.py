@@ -67,6 +67,20 @@ class JobSpec(UUIDRecord):
         return self
 
 
+class SourceScopedInput(Contract):
+    """The input of one registered single-source child. The revision is provenance only."""
+    schema_version: Literal['source-scoped.v1'] = 'source-scoped.v1'
+    canonical_revision: Annotated[int, Field(ge=0)]
+    inventory_sha256: Digest
+    source_count: Annotated[int, Field(ge=1, le=1)] = 1
+
+
+class SourceScopedJobSpec(JobSpec):
+    """A job whose input is its one source. Its member binds location, version and text."""
+    schema_version: Literal['knowledge-job.v2'] = 'knowledge-job.v2'
+    input: SourceScopedInput
+
+
 class SourceLocation(Contract):
     conversation_id: Name
     message_id: Name
