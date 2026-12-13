@@ -172,7 +172,8 @@ class FindingsErasure:
                     "INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase,receipt,covered_account_revision) "
                     "VALUES(?,?,?,'complete',?,?) ON CONFLICT(account_ref) DO UPDATE SET "
                     "target_revision=excluded.target_revision,account_wide=excluded.account_wide,phase='complete',"
-                    "receipt=excluded.receipt,covered_account_revision=excluded.covered_account_revision",
+                    "cursor='[]',record_cursor='',receipt=excluded.receipt,"
+                    "covered_account_revision=excluded.covered_account_revision",
                     (
                         ref,
                         target_revision,
@@ -586,7 +587,8 @@ class FindingsErasure:
                     (inventory, ref),
                 )
             db.execute(
-                "UPDATE nlp_erasure_state SET phase='complete',receipt=?,covered_account_revision=max(covered_account_revision,account_wide) WHERE account_ref=?",
+                "UPDATE nlp_erasure_state SET phase='complete',cursor='[]',record_cursor='',"
+                "receipt=?,covered_account_revision=max(covered_account_revision,account_wide) WHERE account_ref=?",
                 (encoded(receipt).decode(), ref),
             )
         return receipt
