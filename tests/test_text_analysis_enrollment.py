@@ -256,7 +256,7 @@ def test_identity_lineage_is_closed(enrolled, field, value):
         EnrollmentIdentity(**values)
 
 
-def test_v15_active_capsuleless_enrollment_backfills_unavailable_owner(enrolled, tmp_path):
+def test_v15_active_capsuleless_enrollment_backfills_unavailable_owner(enrolled, tmp_path, monkeypatch):
     x = enrolled
     catalog = tmp_path/'v15'
     catalog.mkdir()
@@ -267,6 +267,8 @@ def test_v15_active_capsuleless_enrollment_backfills_unavailable_owner(enrolled,
     database = CanonicalSQLite(tmp_path/'legacy.sqlite3')
     MigrationRunner(database, migrations_dir=catalog).run()
     jobs = TextAnalysisJobStore(ContributionRepository(database))
+    # Populate the v15 fixture with the storage check used by that writer.
+    monkeypatch.setattr(jobs.repository, '_capacity', jobs.repository._scan_capacity)
     params = ExecutionParameters(**{k:v for k,v in x.plan.model_dump().items() if k != 'input'})
     intent = EnrollmentIntent(external_key=str(uuid4()),run_context=x.intent.run_context,parameters=params)
     with database.transaction() as db:

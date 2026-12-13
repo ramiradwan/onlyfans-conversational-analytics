@@ -214,15 +214,17 @@ class TextAnalysisEnrollmentStore:
                 self.jobs.set_enrollment_mode_in(db, current.enrollment_id, state, policy=policy)
                 enrollment_id = None if state == 'retired' else current.enrollment_id
             version = current.mode_version + 1
-            db.execute('INSERT INTO text_analysis_account_current VALUES(?,?,?,?,?) '
-                'ON CONFLICT(installation_id,creator_account_id) DO UPDATE SET '
-                'mode_version=excluded.mode_version,enrollment_id=excluded.enrollment_id',
-                (installation, account, principal, version, enrollment_id))
+            updated = db.execute('UPDATE text_analysis_account_current SET mode_version=?,enrollment_id=? '
+                                 'WHERE installation_id=? AND creator_account_id=?',
+                                 (version, enrollment_id, installation, account))
+            if not updated.rowcount:
+                db.execute('INSERT INTO text_analysis_account_current VALUES(?,?,?,?,?)',
+                           (installation, account, principal, version, enrollment_id))
             receipt = EnrollmentCommandReceipt(command_key=command.command_key, meaning_sha256=_sha(raw),
                 mode_version=version, enrollment_id=enrollment_id, state=state)
             db.execute('INSERT INTO text_analysis_enrollment_commands VALUES(?,?,?,?,?,?,?)',
                        (installation, command.command_key, account, principal, raw, _sha(raw), canonical_bytes(receipt)))
-            if self.repository._storage(db) > self.repository.max_storage_bytes:
+            if self.repository._capacity(db)[1] > self.repository.max_storage_bytes:
                 raise ValueError('knowledge_storage_full')
             return EnrollmentCommandResult(receipt=receipt, current=self.read_current_in(db, policy=policy))
 

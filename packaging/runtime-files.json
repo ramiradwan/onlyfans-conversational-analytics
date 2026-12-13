@@ -98,7 +98,8 @@
         "0019_text_analysis_client_intents.sql": "a0eab64cd283eaacaea5a8bfe46f4e8558f434910e75a2f458be126b0a205300",
         "0020_evidence_context.sql": "0001340325636b429dee94888c3ea4b943a0f0f3034149754700502ff8c817c9",
         "0021_preview_intent_index.sql": "654813ec6fcb13b47bef39814e0bc5c092d50336fb6ef1929b69eb55d1877036",
-        "0022_knowledge_source_retirement.sql": "81de9835438236ee7d80be5f439ed855b9d9f2ca8a5f6531e9862c3a197a9082"
+        "0022_knowledge_source_retirement.sql": "81de9835438236ee7d80be5f439ed855b9d9f2ca8a5f6531e9862c3a197a9082",
+        "0023_knowledge_capacity_accounting.sql": "c746723578372898c953f2b116a96d0b62a54b5ddda0bf8ae019a74292a4b680"
       }
     },
     {

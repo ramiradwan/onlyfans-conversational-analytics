@@ -216,6 +216,8 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
         patch.setattr(fixtures, 'create_canonical_repositories',
                       partial(fixtures.create_canonical_repositories, migrations_dir=previous))
         x = request.getfixturevalue('execution')(one=True)
+    # Simulate the former writer's full sums only while seeding the old catalog.
+    monkeypatch.setattr(x.repo, '_capacity', x.repo._scan_capacity)
     enrollment = enroll(x)
     with pytest.raises(ValueError, match='knowledge_source_scope_schema'):
         prepare_child(x, enrollment, scoped_plan(x))
@@ -227,6 +229,7 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
     identity = stored_spec(x, old.job_id)
     original = x.repo.export_document(old.contribution_id, policy=x.policy)
 
+    monkeypatch.delattr(x.repo, '_capacity')
     assert migrations.MigrationRunner(x.repo.database).run()[0] == 22
     assert prepare_child(x, enrollment, scoped_plan(x)).job_id == old.job_id
     assert stored_spec(x, old.job_id) == identity

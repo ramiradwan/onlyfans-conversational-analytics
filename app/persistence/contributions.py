@@ -19,6 +19,7 @@ from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_b
 from app.persistence import sqlite_api
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
+CAPACITY_TRIGGERS = 'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03'
 MAX_MEMBERS = 4096
 PAGE_SIZE = 64
 
@@ -130,6 +131,47 @@ class ContributionRepository:
         if (authority is None or authority.organization_id != spec.organization_id
                 or authority.installation_id != spec.installation_id):
             raise ValueError('knowledge_scope_invalid')
+
+    @staticmethod
+    def _capacity(db):
+        """Check the installed tracking rules on the connection that owns admission."""
+        if db.execute('PRAGMA user_version').fetchone()[0] != 23:
+            raise ValueError('knowledge_capacity_catalog')
+        rules = db.execute(
+            "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
+            "WHERE type='trigger' AND name GLOB 'canonical_capacity_*' ORDER BY name)"
+        ).fetchone()[0]
+        if not rules or _sha(rules.encode()) != CAPACITY_TRIGGERS:
+            raise ValueError('knowledge_capacity_tracking')
+        rows = db.execute('SELECT name,value,audit_failed FROM canonical_capacity ORDER BY name').fetchall()
+        if ([r[0] for r in rows] != ['job_rows', 'storage_units']
+                or any(type(r[1]) is not int or r[1] < 0 or r[2] != 0 for r in rows)):
+            raise ValueError('knowledge_capacity_invalid')
+        return rows[0][1], rows[1][1]
+
+    @staticmethod
+    def _scan_capacity(db):
+        return db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0], ContributionRepository._storage(db)
+
+    @classmethod
+    def verify_capacity_in(cls, db):
+        if cls._capacity(db) != cls._scan_capacity(db):
+            raise ValueError('knowledge_capacity_mismatch')
+
+    def audit_capacity(self):
+        with self.database.transaction() as db:
+            if self._capacity(db) == self._scan_capacity(db):
+                return True
+            db.execute('UPDATE canonical_capacity SET audit_failed=1')
+            return False
+
+    def recompute_capacity(self):
+        with self.database.transaction() as db:
+            jobs, units = self._scan_capacity(db)
+            db.executemany('UPDATE canonical_capacity SET value=?, audit_failed=0 WHERE name=?',
+                           ((jobs, 'job_rows'), (units, 'storage_units')))
+            self.verify_capacity_in(db)
+            return jobs, units
 
     @staticmethod
     def _storage(db):
@@ -336,8 +378,9 @@ class ContributionRepository:
             raise ValueError('knowledge_prepared_context_required')
         if not scoped:
             self._current_input(db, spec, budget)
-        if (db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] >= 4096
-                or self._storage(db) + len(raw) + len(profile_raw) + sum(len(canonical_bytes(m)) for m in members) > self.max_storage_bytes):
+        jobs, used = self._capacity(db)
+        if (jobs >= 4096
+                or used + len(raw) + len(profile_raw) + sum(len(canonical_bytes(m)) for m in members) > self.max_storage_bytes):
             raise ValueError('knowledge_storage_full')
         checked = [(m, self._source(db, spec, m, budget)) for m in members]
         if scoped and checked[0][1].source_revision < spec.input.canonical_revision:
@@ -427,7 +470,7 @@ class ContributionRepository:
             if bytes(existing[0]) != frame:
                 raise ValueError('knowledge_member_conflict')
             return _load(MemberIdentity, existing[1])
-        used = self._storage(db)
+        _, used = self._capacity(db)
         if used + len(frame) > self.max_storage_bytes:
             raise ValueError('knowledge_storage_full')
         identity = MemberIdentity(ordinal=ordinal, source_member_sha256=record_digest(member),
@@ -732,3 +775,4 @@ def reconcile_restored(connection, now):
         return
     retire_expired(connection, now)
     connection.execute("UPDATE knowledge_jobs SET state='pending',job_attempt_id=NULL,lease_expires_at=NULL WHERE state='running'")
+    ContributionRepository.verify_capacity_in(connection)

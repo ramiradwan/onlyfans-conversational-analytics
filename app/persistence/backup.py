@@ -708,6 +708,12 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             raise SQLiteBackupError("backup migration checksum differs")
     if int(connection.execute("PRAGMA user_version").fetchone()[0]) != len(catalog):
         raise SQLiteBackupError("backup migration version differs")
+    if store_name == "canonical":
+        from app.persistence.contributions import ContributionRepository
+        try:
+            ContributionRepository.verify_capacity_in(connection)
+        except (ValueError, sqlite3.Error) as error:
+            raise SQLiteBackupError("backup capacity verification failed") from error
     if store_name == "projections":
         try:
             for row in connection.execute(
