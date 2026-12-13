@@ -46,13 +46,27 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _current_authority(database: CanonicalSQLite) -> tuple[list[dict], list[dict]]:
+_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]]]
+
+
+def _read_authority(connection: sqlite3.Connection) -> _Authority:
+    try:
+        return (
+            [dict(row) for row in connection.execute("SELECT * FROM archive_policies")],
+            [dict(row) for row in connection.execute("SELECT * FROM deletion_barriers")],
+            [tuple(row) for row in connection.execute(
+                "SELECT installation_id, request_id, spec_sha256 FROM knowledge_retired_intents"
+            )],
+        )
+    except sqlite3.Error as error:
+        raise SQLiteBackupError("current_retention_authority_unavailable") from error
+
+
+def _current_authority(database: CanonicalSQLite) -> _Authority:
     try:
         with database.read() as connection:
-            return (
-                [dict(row) for row in connection.execute("SELECT * FROM archive_policies")],
-                [dict(row) for row in connection.execute("SELECT * FROM deletion_barriers")],
-            )
+            connection.execute("BEGIN")
+            return _read_authority(connection)
     except sqlite3.Error as error:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
 
@@ -61,8 +75,38 @@ def _merge_authority(
     connection: sqlite3.Connection,
     policies: list[dict],
     barriers: list[dict],
-) -> None:
+    retirements: list[tuple[str, str, str]],
+) -> bool:
     from app.persistence.contributions import retire_scope
+
+    # Check before a barrier can delete the job and obscure a conflicting identity.
+    removed = False
+    for installation, request, digest in retirements:
+        identity = (installation, request)
+        records = connection.execute(
+            """
+            SELECT spec_sha256 FROM knowledge_retired_intents WHERE installation_id=?1 AND request_id=?2
+            UNION ALL
+            SELECT spec_sha256 FROM knowledge_jobs WHERE installation_id=?1 AND request_id=?2
+            UNION ALL
+            SELECT spec_sha256 FROM text_analysis_intents WHERE installation_id=?1 AND job_id=?2
+            """,
+            identity,
+        )
+        if any(row[0] != digest for row in records):
+            raise SQLiteBackupError("restore_retirement_conflict")
+        # The existing deletion triggers retract output, close the intent and advance the epoch.
+        deleted = connection.execute(
+            "DELETE FROM knowledge_jobs WHERE installation_id=? AND request_id=?", identity
+        )
+        if deleted.rowcount:
+            removed = True
+            continue
+        connection.execute(
+            "INSERT INTO knowledge_retired_intents (installation_id, request_id, spec_sha256) "
+            "VALUES (?, ?, ?) ON CONFLICT(installation_id, request_id) DO NOTHING",
+            (installation, request, digest),
+        )
     for barrier in barriers:
         retire_scope(connection, barrier['creator_account_id'], barrier['scope_kind'], barrier['scope_key'])
     for row in policies:
@@ -178,6 +222,7 @@ def _merge_authority(
         )
         """
     )
+    return removed
 
 
 def _reconciled_canonical_manifest(
@@ -349,11 +394,6 @@ def restore_backup_pair_with_deletion_barriers(
         except SQLiteBackupError:
             projection_manifest = None
     canonical_database = CanonicalSQLite(canonical_target)
-    policies, barriers = (
-        _current_authority(canonical_database)
-        if canonical_target.exists()
-        else ([], [])
-    )
     if canonical_target.exists() and not overwrite:
         raise FileExistsError(canonical_target)
     if projection_target is not None and projection_target.exists() and not overwrite:
@@ -370,6 +410,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
+            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [])
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,
@@ -380,7 +421,7 @@ def restore_backup_pair_with_deletion_barriers(
             try:
                 staged_canonical.execute("PRAGMA foreign_keys=ON")
                 staged_canonical.execute("BEGIN IMMEDIATE")
-                _merge_authority(staged_canonical, policies, barriers)
+                retired = _merge_authority(staged_canonical, *authority)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged_canonical, current_time)
                 if staged_canonical.execute("PRAGMA foreign_key_check").fetchall():
@@ -396,7 +437,8 @@ def restore_backup_pair_with_deletion_barriers(
                     staged_canonical, canonical_manifest
                 )
                 compatible = (
-                    projection_manifest is not None
+                    not retired
+                    and projection_manifest is not None
                     and projection_source is not None
                     and projection_target is not None
                     and projection_temporary is not None
@@ -511,10 +553,12 @@ def restore_migration_backup_with_deletion_barriers(
     temporary = paths["canonical_temporary"]
     projection_target = paths.get("projection_discard")
     _require_current_recovery(source, now=current_time)
-    policies, barriers = _current_authority(database)
     targets = [destination] + ([] if projection_target is None else [projection_target])
     try:
         with _exclusive_targets(targets):
+            if not destination.is_file():
+                raise SQLiteBackupError("current_retention_authority_unavailable")
+            authority = _current_authority(database)
             source_connection = database.open_detached(source, read_only=True)
             staged = database.open_detached(temporary)
             try:
@@ -529,7 +573,7 @@ def restore_migration_backup_with_deletion_barriers(
                 MigrationRunner._validate_applied(staged, catalog)
                 staged.execute("PRAGMA foreign_keys=ON")
                 staged.execute("BEGIN IMMEDIATE")
-                _merge_authority(staged, policies, barriers)
+                _merge_authority(staged, *authority)
                 from app.persistence.authoritative_pair import invalidate_pair_in
                 invalidate_pair_in(staged)
                 from app.persistence.contributions import reconcile_restored

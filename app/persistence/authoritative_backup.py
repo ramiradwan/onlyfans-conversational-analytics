@@ -395,34 +395,37 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     raise SQLiteBackupError('authoritative_security_incompatible')
             finally:
                 current.close()
-            from app.persistence.retention_restore import _merge_authority
+            from app.persistence.retention_restore import _merge_authority, _read_authority
             current=owner.open_current('canonical')
             try:
-                policies=[dict(row) for row in current.execute('SELECT * FROM archive_policies')]
-                barriers=[dict(row) for row in current.execute('SELECT * FROM deletion_barriers')]
+                authority=_read_authority(current)
             finally:
                 current.close()
             new_pair=PairIdentity(manifest.pair.auth_store_id,manifest.pair.canonical_store_id,owner.installation_id,uuid4().hex)
             stages={}
-            for name,database in (('auth',owner.auth_database),('canonical',owner.canonical_database)):
-                stage=paths[name].with_name('.'+paths[name].name+'.'+uuid4().hex+'.authoritative-restore.tmp')
-                source=directory/(name+'.sqlite3')
-                single=verify_backup(source,expected_store=name)
-                _identity_preflight(source=source,destination=paths[name],stage=stage)
-                _stage_verified_file_unlocked(source,stage,single,database,_preserve_pair=True)
-                db=database.open_detached(stage)
-                try:
-                    db.execute('PRAGMA foreign_keys=ON'); db.execute('BEGIN IMMEDIATE')
-                    if name=='canonical':
-                        _merge_authority(db,policies,barriers)
-                        from app.persistence.contributions import reconcile_restored
-                        reconcile_restored(db,now or datetime.now(timezone.utc))
-                    db.execute('UPDATE authoritative_pair SET incarnation=?,valid=1',(new_pair.incarnation,))
-                    db.commit(); _verify_database(db,name)
-                finally:
-                    db.close()
-                sync_file(stage)
-                stages[name]={'path':str(stage),**_file_record(stage)}
+            # Until journal creation starts, no recovery can refer to these files.
+            with ExitStack() as cleanup:
+                for name,database in (('auth',owner.auth_database),('canonical',owner.canonical_database)):
+                    stage=paths[name].with_name('.'+paths[name].name+'.'+uuid4().hex+'.authoritative-restore.tmp')
+                    source=directory/(name+'.sqlite3')
+                    single=verify_backup(source,expected_store=name)
+                    _identity_preflight(source=source,destination=paths[name],stage=stage)
+                    _stage_verified_file_unlocked(source,stage,single,database,_preserve_pair=True)
+                    cleanup.callback(stage.unlink, missing_ok=True)
+                    db=database.open_detached(stage)
+                    try:
+                        db.execute('PRAGMA foreign_keys=ON'); db.execute('BEGIN IMMEDIATE')
+                        if name=='canonical':
+                            _merge_authority(db,*authority)
+                            from app.persistence.contributions import reconcile_restored
+                            reconcile_restored(db,now or datetime.now(timezone.utc))
+                        db.execute('UPDATE authoritative_pair SET incarnation=?,valid=1',(new_pair.incarnation,))
+                        db.commit(); _verify_database(db,name)
+                    finally:
+                        db.close()
+                    sync_file(stage)
+                    stages[name]={'path':str(stage),**_file_record(stage)}
+                cleanup.pop_all()
             journal={'schema':'authoritative-restore.v1','source':str(directory),
                 'set_manifest_sha256':file_sha256(directory/SET_MANIFEST_FILENAME),'set_id':manifest.set_id,
                 'pair':asdict(new_pair),'stages':stages,'targets':{k:str(v) for k,v in paths.items()},'security':manifest.security}
@@ -445,6 +448,21 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
             if security_projection(a)!=manifest.security or asdict(pair_identity_in(a,c,owner.installation_id))!=journal['pair']:
                 raise SQLiteBackupError('authoritative_restore_stage_mismatch')
             audit_crosslinks(a,c,owner.installation_id)
+            if resume and chosen['canonical'] != paths['canonical']:
+                # A journal from an older release can name an unreconciled stage.
+                from app.persistence.retention_restore import _read_authority
+                current = owner.open_current('canonical')
+                try:
+                    _, _, retirements = _read_authority(current)
+                finally:
+                    current.close()
+                for identity in retirements:
+                    if not c.execute(
+                        'SELECT 1 FROM knowledge_retired_intents WHERE installation_id=?1 AND request_id=?2 '
+                        'AND spec_sha256=?3 AND NOT EXISTS (SELECT 1 FROM knowledge_jobs '
+                        'WHERE installation_id=?1 AND request_id=?2)', identity,
+                    ).fetchone():
+                        raise SQLiteBackupError('restore_retirement_conflict')
         for name in ('auth','canonical'):
             owner.root_lease.assert_current(owner.root,allow_restore=True)
             if chosen[name]!=paths[name]:
