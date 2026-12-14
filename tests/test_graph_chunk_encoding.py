@@ -207,11 +207,15 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
             literal_tables = {'nlp_literal_accounts', 'nlp_literal_derivations', 'nlp_literal_derivation_batches',
                               'nlp_literal_publications', 'nlp_literal_publication_batches'}
             origin_tables = {'nlp_record_origins', 'nlp_origin_epochs'}
-            reconciliation_tables = {'nlp_enrollment_reconciliation'}
-            assert {name for kind, name in added if kind == 'table'} == literal_tables | origin_tables | reconciliation_tables
-            assert len(added) == 41 and sum(kind == 'trigger' for kind, _ in added) == 33
+            expected_tables = literal_tables | origin_tables | {'nlp_enrollment_reconciliation', 'analytics_capacity'}
+            assert {name for kind, name in added if kind == 'table'} == expected_tables
+            assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
+            assert len(added) == 64 and sum(kind == 'trigger' for kind, _ in added) == 54
             assert {key: current_schema[key] for key in schema32} == schema32
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 41
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 64
+            assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
+                'account_rows': 0, 'source_rows': 0, 'record_bytes': 0, 'snapshot_bytes': 0,
+            }
             assert connection.execute('SELECT count(*) FROM nlp_enrollment_reconciliation').fetchone()[0] == 0
             after_stamp = content_stamp(connection)
             assert after_stamp is not None and after_stamp[:2] == stamp[:2] and after_stamp[3] == stamp[3]
