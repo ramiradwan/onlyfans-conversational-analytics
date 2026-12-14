@@ -170,6 +170,14 @@ def validate_protected_impact_mappings(manifest: dict[str, Any]) -> list[str]:
             continue
         if any(not isinstance(pattern, str) or not pattern.strip() for pattern in patterns):
             errors.append(f"protected_impact.invariant_path_mappings[{index}] has an empty path pattern")
+    by_name = {item["invariant"]: item["path_patterns"] for item in entries
+               if isinstance(item, dict) and isinstance(item.get("invariant"), str)
+               and isinstance(item.get("path_patterns"), list)}
+    for invariant in ("derived-state-determinism", "deletion-closure"):
+        patterns = [pattern_to_regex(p) for p in by_name.get(invariant, ()) if isinstance(p, str)]
+        for path in ("app/analytics/nlp_report_maintenance.py", "app/analytics/nlp_queue_changes.py"):
+            if not any(pattern.match(path) for pattern in patterns):
+                errors.append(f"{path} lacks protected impact mapping for {invariant}")
     return errors
 
 

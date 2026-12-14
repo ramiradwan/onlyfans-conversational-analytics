@@ -111,8 +111,9 @@ def test_registry_limits_and_full_binding_compatibility():
         with pytest.raises(ProjectionUnavailable): registry.resolve(profile(),navigation_identity(foreign).sha256)
 
 
-def test_grouped_request_requires_pin_for_either_page_and_legacy_rejects_it():
-    body = dict(expected_generation=1,expected_projection_digest='sha256:'+'a'*64,view='grouped')
+def test_grouped_request_requires_pin_for_either_page_and_flat_rejects_it():
+    body = dict(request_version='analytics-findings-request.v1',
+                expected_publication_id='123456781234412381234567890abcde', view='grouped')
     assert GroupedFindingsRequest.model_validate(body).expected_navigation_sha256 is None
     for offset in ('conversation_offset','evidence_offset'):
         with pytest.raises(ValidationError): GroupedFindingsRequest.model_validate(body|{offset:1})

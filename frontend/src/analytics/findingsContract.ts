@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
-import type { FindingsBaseline } from './analyticsReadModel';
-import { evidenceKey, questionEvidence } from './questionContract';
+import { publication, samePublication, type FindingsScope } from './findingsPublication';
+import { evidenceKey, reportEvidence } from './questionContract';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -24,11 +24,7 @@ const task = z.object({ task: taskName, task_contract: identifier, component_id:
   eligible_messages: count, complete_messages: count, partial_messages: count, pending_messages: count,
   failed_messages: count, unsupported_messages: count, uncertain_messages: count,
   scan_complete: z.boolean(), rows: z.array(row).max(64) }).strict();
-const response = z.object({ schema_version: z.literal('analytics-findings.v1'),
-  account_ref: z.string().regex(/^a1:[0-9a-f]{64}$/), source_revision: count,
-  projection_generation: count.min(1), projection_digest: digest, canonical_content_digest: digest,
-  graph_digest: digest, pipeline_revision: z.string().min(1), pipeline_config_digest: digest,
-  pipeline_identity_digest: digest, snapshot_sha256: digest, profile_sha256: digest,
+const response = z.object({ schema_version: z.literal('analytics-findings.v5'), publication,
   presentation: policy, requested_window: windowSchema, effective_window: windowSchema,
   direction: z.enum(['all', 'inbound', 'outbound']), processing_mode: z.enum(['enabled', 'paused']),
   conversation_ref: conversationRef.nullable(),
@@ -38,15 +34,12 @@ const response = z.object({ schema_version: z.literal('analytics-findings.v1'),
     unavailable_reason: z.enum(['unbounded_window', 'zero_width_window', 'window_out_of_range']).nullable(),
     boundary_policy: z.literal('previous_end_exclusive'), requested_window: windowSchema.nullable(),
     effective_window: windowSchema.nullable(), tasks: z.array(task).max(2) }).strict(),
-  tasks: z.array(task).length(2), evidence_page: z.object({ offset: count, limit: count.min(1).max(100),
+  tasks: z.array(task).min(1).max(2), evidence_page: z.object({ offset: count, limit: count.min(1).max(100),
     total: count, has_more: z.boolean(), items: z.array(z.object({ task: taskName, category_id: identifier,
-      assessment: z.enum(['complete', 'partial']), reference: questionEvidence }).strict()).max(100) }).strict(),
+      assessment: z.enum(['complete', 'partial']), reference: reportEvidence }).strict()).max(100) }).strict(),
 }).strict();
 const taskAvailability = z.object({ task: taskName,
   availability: z.enum(['declared', 'not_declared']) }).strict();
-const subsetResponse = response.extend({ schema_version: z.literal('analytics-findings.v2'),
-  tasks: z.array(task).min(1).max(2), task_availability: z.array(taskAvailability).length(2) });
-const filteredResponse = subsetResponse.extend({ schema_version: z.literal('analytics-findings.v3'), category_filter: categoryFilter });
 const safeLabel = displayLabel.refine((value) => !/\p{C}/u.test(value));
 const navigationDeclaration = z.object({ schema_version: z.literal('nlp-category-navigation.v1'),
   policy_id: identifier, revision: identifier, source_presentation: policy,
@@ -57,25 +50,20 @@ const navigationDeclaration = z.object({ schema_version: z.literal('nlp-category
 const navigationRow = z.object({ group_id: identifier, task: taskName,
   supporting_messages: count, supporting_conversations: count, complete_supporting_messages: count,
   partial_supporting_messages: count, share_of_complete_messages: z.number().min(0).max(1).nullable() }).strict();
-const groupedResponse = subsetResponse.extend({ schema_version: z.literal('analytics-findings.v4'),
-  view: z.literal('grouped'), category_filter: categoryFilter.nullable(),
+const findingsResponse = response.extend({
+  task_availability: z.array(taskAvailability).length(2),
+  view: z.literal('grouped').nullable(), category_filter: categoryFilter.nullable(),
   navigation: z.object({ availability: z.enum(['available', 'not_declared']), policy: policy.nullable(),
     declaration: navigationDeclaration.nullable(), current: z.array(navigationRow).max(16),
-    previous: z.array(navigationRow).max(16).nullable() }).strict() });
-const versionedResponse = z.discriminatedUnion('schema_version', [response, subsetResponse, filteredResponse, groupedResponse]);
-export type FindingsResponseV1 = z.infer<typeof response>;
-export type FindingsResponseV2 = z.infer<typeof subsetResponse>;
-export type FindingsResponseV3 = z.infer<typeof filteredResponse>;
-export type FindingsResponseV4 = z.infer<typeof groupedResponse>;
+    previous: z.array(navigationRow).max(16).nullable() }).strict().nullable() });
 export type NavigationDeclaration = z.infer<typeof navigationDeclaration>;
 export type NavigationGroupRow = z.infer<typeof navigationRow>;
 export type FindingsCategoryFilter = z.infer<typeof categoryFilter>;
-export type FindingsResponse = z.infer<typeof versionedResponse>;
+export type FindingsResponse = z.infer<typeof findingsResponse>;
 export type FindingsTask = FindingsResponse['tasks'][number];
-export type FindingsTaskAvailability = z.infer<typeof taskAvailability>;
 export type FindingsDirection = FindingsResponse['direction'];
 export interface FindingsRequest {
-  baseline: FindingsBaseline;
+  baseline: FindingsScope;
   direction: FindingsDirection;
   evidence_offset: number;
   evidence_limit: number;
@@ -105,31 +93,25 @@ function checkEffective(window: FindingsResponse['effective_window'], start: big
   }
 }
 function parseResponse(value: unknown, request: FindingsRequest): FindingsResponse {
-  const checked = versionedResponse.safeParse(value);
+  const checked = findingsResponse.safeParse(value);
   if (!checked.success) throw new FindingsContractError();
   const result = checked.data;
   const selected = request.category_filter ?? null;
-  if (request.view === 'grouped' ? result.schema_version !== 'analytics-findings.v4'
-    : result.schema_version === 'analytics-findings.v4' || request.expected_navigation_sha256 != null) throw new FindingsContractError();
-  if (result.schema_version === 'analytics-findings.v4'
-    ? selected === null ? result.category_filter !== null
-      : result.category_filter?.task !== selected.task || result.category_filter.category_id !== selected.category_id
-    : selected === null ? result.schema_version === 'analytics-findings.v3'
-    : result.schema_version !== 'analytics-findings.v3'
-      || result.category_filter.task !== selected.task || result.category_filter.category_id !== selected.category_id) throw new FindingsContractError();
+  if (result.view !== (request.view ?? null) || (result.navigation !== null) !== (result.view === 'grouped')
+    || (result.view === null && request.expected_navigation_sha256 != null)
+    || result.category_filter?.task !== selected?.task || result.category_filter?.category_id !== selected?.category_id) {
+    throw new FindingsContractError();
+  }
   if (selected && !result.tasks.some((item) => item.task === selected.task && item.rows.some((r) => r.category_id === selected.category_id))) throw new FindingsContractError();
-  const { requested_window: requested, ...identity } = request.baseline;
+  const { requested_window: requested } = request.baseline;
   const start = requested.start === null ? null : instantMicros(requested.start);
   const end = requested.end === null ? null : instantMicros(requested.end);
-  for (const [key, expected] of Object.entries(identity)) {
-    if (result[key as keyof FindingsResponse] !== expected) throw new FindingsContractError();
-  }
+  if (!samePublication(result.publication, request.baseline)) throw new FindingsContractError();
   const page = result.evidence_page;
   const conversations = result.conversation_page;
   const declaredTasks = new Set(result.tasks.map((item) => item.task));
-  if (declaredTasks.size !== result.tasks.length || (result.schema_version !== 'analytics-findings.v1'
-    && (new Set(result.task_availability.map((item) => item.task)).size !== 2
-      || result.task_availability.some((item) => (item.availability === 'declared') !== declaredTasks.has(item.task))))) throw new FindingsContractError();
+  if (declaredTasks.size !== result.tasks.length || new Set(result.task_availability.map(item => item.task)).size !== 2
+    || result.task_availability.some(item => (item.availability === 'declared') !== declaredTasks.has(item.task))) throw new FindingsContractError();
   if (result.direction !== request.direction || result.requested_window.scope !== requested.scope
     || !sameInstant(result.requested_window.start, requested.start) || !sameInstant(result.requested_window.end, requested.end)
     || page.offset !== request.evidence_offset || page.limit !== request.evidence_limit
@@ -185,9 +167,10 @@ function parseResponse(value: unknown, request: FindingsRequest): FindingsRespon
   for (const item of page.items) {
     const key = JSON.stringify([item.task, item.category_id, evidenceKey(item.reference)]);
     const at = instantMicros(item.reference.sent_at);
-    if (keys.has(key) || item.reference.account_ref !== result.account_ref
+    if (keys.has(key) || item.reference.account_ref !== result.publication.account_ref
+      || item.reference.report_publication !== result.publication.publication_id
       || (selected !== null && (item.task !== selected.task || item.category_id !== selected.category_id))
-      || item.reference.source_revision !== result.source_revision
+      || item.reference.source_revision !== result.publication.source_revision
       || (request.conversation_ref !== null && item.reference.conversation_ref !== request.conversation_ref)
       || !result.tasks.find((t) => t.task === item.task)?.rows.some((r) => r.category_id === item.category_id)
       || (item.task === 'concept_mentions' && !item.reference.span)
@@ -221,9 +204,9 @@ async function canonicalDigest(value: unknown): Promise<string> {
     (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export async function parseGroupedFindings(value: unknown, request: FindingsRequest): Promise<FindingsResponseV4> {
+export async function parseGroupedFindings(value: unknown, request: FindingsRequest): Promise<FindingsResponse> {
   const result = parseResponse(value, request);
-  if (result.schema_version !== 'analytics-findings.v4') throw new FindingsContractError();
+  if (result.view !== 'grouped' || !result.navigation) throw new FindingsContractError();
   const pin = request.expected_navigation_sha256;
   if ((pin != null && !digest.safeParse(pin).success)
     || ((request.evidence_offset > 0 || request.conversation_offset > 0) && pin == null)) throw new FindingsContractError();
@@ -293,9 +276,4 @@ export async function parseGroupedFindings(value: unknown, request: FindingsRequ
 
 export function findingsSnapshot(result: FindingsResponse): string {
   return JSON.stringify({ ...result, evidence_page: undefined, conversation_page: undefined });
-}
-
-export function findingsTaskAvailability(result: FindingsResponse): FindingsTaskAvailability[] {
-  return result.schema_version !== 'analytics-findings.v1' ? result.task_availability
-    : (['message_topics', 'concept_mentions'] as const).map((task) => ({ task, availability: 'declared' }));
 }

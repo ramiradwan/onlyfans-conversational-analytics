@@ -4,23 +4,17 @@ from datetime import timedelta
 import json
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 import pytest
 
 from app.analytics.errors import InvalidAnalyticsRequest, ProjectionUnavailable
-from app.analytics.nlp_processing import FindingsRunner
 from app.analytics.nlp_record_validation import validate_source_bound_record
-from app.analytics.query_runtime import QuestionResources
-from app.models.insights import FindingsCategoryFilter, FindingsReadResponse, FindingsRequest
+from app.models.insights import FindingsCategoryFilter, FindingsResponse, FindingsRequest
 from app.nlp import profile_authentication as authentication, v2
 from app.nlp.contracts import NlpBoundaryError
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
-from app.security.local_sessions import build_runtime_policy
-from app.security.runtime_policy import AuthContext
 from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup, advance
-from tests.test_nlp_processing_publication import ConformanceAdapter
+from tests.test_nlp_processing_publication import ConformanceAdapter, failed_response
 from tests.test_nlp_profile_authentication import keys, sign
 from tests.test_nlp_record_validation import case, frame
 from tools.generate_nlp_contracts import documents_v3, fixtures_v3
@@ -154,43 +148,46 @@ class Occurrences(ConformanceAdapter):
 
 
 @pytest.fixture(params=['mentions', 'joint'])
-def subset(request, tmp_path):
+def subset(request, tmp_path, monkeypatch):
+    from tests.test_report_maintenance import report_session
     fixture = make_fixture(tmp_path, conversations=1, messages=2)
-    with fixture.repositories.database.transaction() as db:
-        db.execute("UPDATE account_messages SET text='😀 echo echo'")
-    profile = selected(request.param)
-    allowed = [True]
-    def authorize(account):
-        if not allowed[0]: raise PermissionError('denied')
-    adapter = Occurrences(profile)
-    runner = FindingsRunner(fixture.source, fixture.stores.projections, authorize=authorize,
-        execution_ready=lambda p: True, adapter=adapter, clock=lambda: fixture.clock.now,
-        enrichment=fixture.pipeline.enrichment)
-    runner.findings.select(ACCOUNT, profile)
-    resources = QuestionResources(fixture.source, fixture.pipeline, clock=lambda: fixture.clock.now)
-    policy = build_runtime_policy(AuthContext('principal.synthetic', ACCOUNT, 'creator',
-        platform_creator_id='platform.synthetic', session_id='session.synthetic'))
-    try: yield fixture, runner, profile, adapter, resources, policy, allowed
+    try:
+        with fixture.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET text='😀 echo echo'")
+            advance(db)
+        profile = selected(request.param)
+        adapter = Occurrences(profile)
+        with report_session(fixture, adapter, tmp_path, monkeypatch) as x:
+            allowed = [True]
+
+            def authorize(account):
+                if not allowed[0]:
+                    raise PermissionError('denied')
+
+            x.runner.authorize = authorize
+            fixture.report = x
+            yield fixture, x.runner, profile, adapter, x.resources, x.read_policy, allowed
     finally:
-        resources.close()
-        assert resources.wait_closed()
         cleanup(fixture)
 
 
 def publish(subset):
-    fixture, runner, profile, adapter, resources, policy, allowed = subset
-    while runner.process_one(ACCOUNT): pass
-    run = runner.publish_pending(ACCOUNT)
-    plan = FindingsRequest(expected_generation=run.artifact.projection.projection_generation,
-        expected_projection_digest=run.artifact.projection.projection_digest)
+    from tests.test_report_maintenance import drain, maintained
+    fixture, _, _, _, resources, policy, _ = subset
+    x = fixture.report
+    drain(x)
+    maintained(x, fixture.clock.now.timestamp())
+    publication = resources.findings(policy, None).publication
+    plan = FindingsRequest(request_version='analytics-findings-request.v1',
+                           expected_publication_id=publication.publication_id)
     return resources.findings(policy, plan), plan
 
 
-def test_subset_processing_snapshot_read_and_previous_window_use_only_declared_tasks(subset):
+def test_subset_processing_report_read_and_previous_window_use_only_declared_tasks(subset):
     fixture, runner, profile, adapter, resources, policy, _ = subset
     response, plan = publish(subset)
     declared = {b.task for b in profile.bindings}
-    assert response.schema_version == 'analytics-findings.v2'
+    assert response.schema_version == 'analytics-findings.v5'
     assert {t.task for t in response.tasks} == declared
     assert {t.task: t.availability for t in response.task_availability} == {
         t: 'declared' if t in declared else 'not_declared' for t in ('message_topics', 'concept_mentions')}
@@ -204,18 +201,18 @@ def test_subset_processing_snapshot_read_and_previous_window_use_only_declared_t
     bounded = resources.findings(policy, plan.model_copy(update={
         'start_date': fixture.clock.now - timedelta(days=9), 'end_date': fixture.clock.now}))
     assert {t.task for t in bounded.comparison.tasks} == declared
-    assert TypeAdapter(FindingsReadResponse).validate_json(response.model_dump_json()) == response
-    with fixture.stores.database.read() as db:
-        records = [v2.read_record(bytes(row[0])) for row in db.execute('SELECT document FROM nlp_records')]
-        snap = json.loads(db.execute('SELECT document FROM nlp_snapshots').fetchone()[0])['snapshot']
-    assert all(r.schema_version == 'nlp-result.v3' for r in records)
-    assert v2.decode_snapshot(json.dumps(snap).encode()).schema_version == 'nlp-snapshot.v3'
-    assert {t['task'] for t in snap['tasks']} == declared
+    assert TypeAdapter(FindingsResponse).validate_json(response.model_dump_json()) == response
+    with fixture.repositories.database.read() as db:
+        records = [v2.read_record(bytes(row[0])) for row in db.execute('SELECT document FROM knowledge_members')]
+    assert len(records) == 2 and all(r.schema_version == 'nlp-result.v3' for r in records)
+    assert all({task.result.payload.task for task in record.tasks} == declared for record in records)
+    assert response.publication.profile_sha256 == 'sha256:' + profile.identity_digest()
 
 
 def test_subset_failure_does_not_publish_undeclared_no_match(subset):
     _, runner, profile, _, _, _, _ = subset
-    runner.adapter = lambda *args: (_ for _ in ()).throw(RuntimeError('worker failed'))
+    adapter = runner.dependencies.adapter
+    runner.dependencies.adapter = lambda *args: failed_response(adapter(*args))
     response, _ = publish(subset)
     assert all(t.failed_messages == 2 and t.complete_messages == 0 and
                all(row.occurrences == 0 and row.share_of_complete_messages is None for row in t.rows)
@@ -229,10 +226,10 @@ def test_subset_category_keeps_availability_and_refuses_undeclared_task(subset):
     mentions = next(t for t in original.tasks if t.task == 'concept_mentions')
     pair = FindingsCategoryFilter(task='concept_mentions', category_id=mentions.rows[0].category_id)
     response = resources.findings(policy, plan.model_copy(update={'category_filter': pair}))
-    assert response.schema_version == 'analytics-findings.v3'
+    assert response.schema_version == 'analytics-findings.v5'
     assert response.tasks == original.tasks and response.comparison == original.comparison
     assert response.task_availability == original.task_availability
-    assert TypeAdapter(FindingsReadResponse).validate_json(response.model_dump_json()) == response
+    assert TypeAdapter(FindingsResponse).validate_json(response.model_dump_json()) == response
     if not any(b.task == 'message_topics' for b in profile.bindings):
         with pytest.raises(InvalidAnalyticsRequest):
             resources.findings(policy, plan.model_copy(update={'category_filter':
@@ -250,34 +247,40 @@ def test_subset_late_changes_never_complete_claim(subset, change):
                 db.execute("UPDATE account_messages SET text='different'")
                 advance(db)
     adapter.before = before
-    try: assert not runner.process_one(ACCOUNT)
-    except PermissionError: assert change == 'authorization'
+    try:
+        assert not runner.process_batch(ACCOUNT, maximum=1)
+    except PermissionError:
+        assert change == 'authorization'
+    except ValueError:
+        assert change == 'source'
+    assert adapter.requests
+    with fixture.repositories.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
     with fixture.stores.database.read() as db:
-        assert db.execute('SELECT count(*) FROM nlp_records').fetchone()[0] == 0
+        assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='done'").fetchone()
 
 
-def test_subset_switch_to_legacy_invalidates_old_generation_and_keeps_rollback_identity(subset):
-    fixture, runner, profile, _, resources, policy, _ = subset
+def test_subset_removal_and_reselection_require_a_new_publication(subset):
+    from app.persistence.findings_selection import remove_in, select_in
+    fixture, _, profile, adapter, resources, policy, _ = subset
     previous, plan = publish(subset)
-    legacy = AnalysisProfile.model_validate_json((ROOT / 'shared/nlp/v2/fixtures/joint-profile.json').read_bytes())
-    runner.findings.select(ACCOUNT, legacy, preserve_previous=True)
-    # The stored generation is not rewritten and is no longer served.
-    with pytest.raises(ProjectionUnavailable) as refused:
+    count = len(adapter.requests)
+    x = fixture.report
+    with x.repository.database.transaction() as db:
+        remove_in(db, ACCOUNT)
+    with pytest.raises(ProjectionUnavailable):
         resources.findings(policy, plan)
-    assert refused.value.availability == 'building'
-    state = runner.findings.state(ACCOUNT)
-    assert read_profile(state['previous_profile_json']) == profile
-    runner.adapter = Occurrences(legacy)
-    current, _ = publish(subset)
-    with pytest.raises(ProjectionUnavailable): resources.findings(policy, plan)
-    assert current.schema_version == 'analytics-findings.v1' and len(current.tasks) == 2
-    assert current.profile_sha256 != previous.profile_sha256
-    runner.findings.select(ACCOUNT, profile, preserve_previous=True)
-    runner.adapter = Occurrences(profile)
+    with x.repository.database.transaction() as db:
+        select_in(db, x.installation, ACCOUNT, profile.identity_digest(), enrollment=x.enrollment.enrollment_id)
+    with pytest.raises(ProjectionUnavailable):
+        resources.findings(policy, plan)
     restored, _ = publish(subset)
-    assert restored.schema_version == 'analytics-findings.v2'
-    assert restored.profile_sha256 == previous.profile_sha256
-    assert restored.snapshot_sha256 != previous.snapshot_sha256
+    assert restored.tasks == previous.tasks and len(adapter.requests) == count
+    assert restored.publication.profile_sha256 == previous.publication.profile_sha256
+    assert restored.publication.publication_id != previous.publication.publication_id
+    with pytest.raises(ProjectionUnavailable):
+        resources.findings(policy, plan)
 
 
 def test_subset_erasure_revokes_published_read_and_evidence(subset):
@@ -301,37 +304,22 @@ def test_shared_published_subset_wire_fixture(subset, tmp_path):
     evidence = resources.resolve(policy, reference)
     kind = 'mentions' if len(profile.bindings) == 1 else 'joint'
     for name, value in (
-        (f'findings-response-{kind}.v2.json', response.model_dump(mode='json')),
-        (f'findings-comparison-{kind}.v2.json', comparison.model_dump(mode='json')),
-        (f'findings-evidence-{kind}.v2.json', {'account_id': ACCOUNT, 'resolved_evidence': evidence.model_dump(mode='json')})):
+        (f'findings-response-{kind}.v5.json', response.model_dump(mode='json')),
+        (f'findings-comparison-{kind}.v5.json', comparison.model_dump(mode='json')),
+        (f'findings-evidence-{kind}.v5.json', {'account_id': ACCOUNT, 'resolved_evidence': evidence.model_dump(mode='json')})):
         path = tmp_path / name
         path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         print(path)
 
 
-def test_subset_endpoint_uses_discriminated_response_without_erasing_availability(subset, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from app.analytics.runtime import AnalyticsRuntime
-    from app.api.activation import require_activated_runtime
-    from app.api.dependencies import get_authenticated_account_session
-    from app.api.endpoints import insights
-    from app.api.security import csrf_token
-    from app.services import insights_service
-    fixture, _, _, _, resources, policy, _ = subset
+def test_subset_endpoint_preserves_declared_availability(subset, monkeypatch, tmp_path):
+    from tests.test_recurring_report_route import report_client
+    fixture = subset[0]
     response, plan = publish(subset)
-    runtime = AnalyticsRuntime(fixture.source, fixture.pipeline,
-        SimpleNamespace(request_recovery=AsyncMock()), resources)
-    monkeypatch.setattr(insights_service, 'analytics_runtime', lambda: runtime)
-    app = FastAPI()
-    app.include_router(insights.router)
-    app.dependency_overrides[get_authenticated_account_session] = lambda: policy
-    app.dependency_overrides[require_activated_runtime] = lambda: None
-    with TestClient(app) as client:
-        client.headers['x-csrf-token'] = csrf_token(policy)
+    with report_client(fixture.report, tmp_path / 'http.sqlite3', monkeypatch) as (client, _, _):
         result = client.get('/api/v1/insights/findings', params=plan.model_dump(mode='json', exclude_none=True))
     assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
-    assert TypeAdapter(FindingsReadResponse).validate_json(result.content) == response
+    assert TypeAdapter(FindingsResponse).validate_json(result.content) == response
 
 
 @pytest.mark.parametrize('fault', ['availability', 'duplicate_task', 'extra_comparison', 'extra_evidence'])
@@ -344,7 +332,7 @@ def test_subset_read_contract_refuses_undeclared_results(subset, fault):
     elif fault == 'extra_comparison': value['comparison']['tasks'] = value['tasks']
     else:
         value['evidence_page']['items'][0]['task'] = 'message_topics' if len(profile.bindings) == 1 else 'invalid'
-    with pytest.raises(ValidationError): TypeAdapter(FindingsReadResponse).validate_json(json.dumps(value))
+    with pytest.raises(ValidationError): TypeAdapter(FindingsResponse).validate_json(json.dumps(value))
 
 
 def test_signed_subset_dependency_storage_restart_selection_rollback_and_withdrawal(tmp_path):

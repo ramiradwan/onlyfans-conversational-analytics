@@ -10,6 +10,7 @@ source_modules =
     app.persistence.database
     app.persistence.migrations
     app.persistence.deletion_operations
+    app.persistence.findings_selection
 forbidden_modules =
     app.analytics
     app.services

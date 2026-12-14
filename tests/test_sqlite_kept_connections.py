@@ -261,20 +261,6 @@ def test_statements_are_classified_by_the_state_they_leave(store, sql, allowed):
             assert count(db) == 3
 
 
-def test_a_kept_findings_connection_follows_the_current_origin_binding(tmp_path, monkeypatch):
-    from app.analytics.database import ProjectionsDatabase
-    database = ProjectionsDatabase(tmp_path / 'report-projections.sqlite3')
-    opened = native_opens(database, monkeypatch)
-    database.bind_contribution_origins(None, None, nullcontext)
-    with residence(database) as owner:
-        with database.read(connections=owner):
-            assert opened[0].origin_snapshot is nullcontext
-        database.bind_contribution_origins(None, None, closing)
-        with database.read(connections=owner):
-            assert len(opened) == 1 and opened[0].origin_snapshot is closing
-    assert LocalSQLite.open_connection_count(database.path) == 0
-
-
 def test_a_different_owner_of_the_same_path_is_not_interchangeable(store):
     other = CanonicalSQLite(store.path, encryption_key=KEY)
     with residence(store) as owner:
@@ -288,7 +274,7 @@ def test_a_different_owner_of_the_same_path_is_not_interchangeable(store):
             assert fresh is not db
 
 
-@pytest.mark.parametrize('point', ['refresh', 'return', 'rollback'])
+@pytest.mark.parametrize('point', ['recheck', 'return', 'rollback'])
 def test_failure_never_strands_an_idle_handle(store, monkeypatch, point):
     opened = native_opens(store, monkeypatch)
     with residence(store) as owner:
@@ -297,8 +283,9 @@ def test_failure_never_strands_an_idle_handle(store, monkeypatch, point):
         def fail(*args):
             raise OSError('injected')
         with monkeypatch.context() as patch:
-            if point == 'refresh':
-                patch.setattr(store, '_refresh_connection', fail)
+            if point == 'recheck':
+                from app.persistence.database import _ProcessingSlot
+                patch.setattr(_ProcessingSlot, '_checked_files', fail)
             elif point == 'return':
                 patch.setattr(store, '_restrict_permissions', fail)
             else:

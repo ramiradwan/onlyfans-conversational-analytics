@@ -156,6 +156,9 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         "app/models/analytics.py",
         "app/models/insights.py",
         "app/analytics/sqlite_projection_store.py",
+        "app/analytics/nlp_report_maintenance.py",
+        "app/analytics/nlp_report_read.py",
+        "tests/report_oracle.py",
         "app/analytics/sqlite_graph_store.py",
     ]
     for rel_path in referenced_files:
@@ -307,6 +310,11 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         checks.append(check_ast_symbol("app/models/insights.py", sym))
 
     store_symbols = [
+        ("app/analytics/nlp_report_maintenance.py", "ReportMaintenance"),
+        ("app/analytics/nlp_report_read.py", "read_report"),
+        ("app/analytics/nlp_report_read.py", "read_page"),
+        ("app/persistence/findings_selection.py", "select_in"),
+        ("app/persistence/findings_selection.py", "remove_in"),
         ("app/analytics/sqlite_projection_store.py", "SQLiteAnalyticsProjectionStore"),
         ("app/analytics/sqlite_projection_store.py", "ProjectionValidationError"),
         ("app/analytics/database.py", "ProjectionGeneration"),

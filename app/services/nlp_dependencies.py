@@ -319,9 +319,12 @@ class DependencyService:
             return False
 
     def presentation_resolver(self, profile):
+        return self.presentation(profile)[1]
+
+    def presentation(self, profile):
         """Freeze display data without requiring an engine or executing pack code."""
-        from app.nlp.presentation import load_resolver
-        return load_resolver(profile, lambda artifact_id: self.artifacts.read_configuration(
+        from app.nlp.presentation import load_presentation
+        return load_presentation(profile, lambda artifact_id: self.artifacts.read_configuration(
             profile, artifact_id, cancellation_check=self._running))
 
     def _require_execution_owner(self, profile):

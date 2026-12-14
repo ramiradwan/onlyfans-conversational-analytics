@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.analytics.nlp_processing import FindingsRunner, execution_slot
+from app.analytics.nlp_processing import MENTION_RESIDENCE_SOURCES, execution_slot
 from app.nlp import v2
 from tests.continuous_analytics_fixture import ACCOUNT, cleanup
 from tests.test_nlp_dependencies import Environment, Engine
@@ -109,15 +109,15 @@ def names(e):
     return [event[0] for event in e.engine.trace]
 
 
-def test_empty_and_global_busy_do_not_open(retained):
+def test_empty_and_global_busy_do_not_open(retained, execution):
     e = retained
     with e.service.retain(e.profile):
         assert not e.engine.trace
-    runner = FindingsRunner(e.fixture.source,e.fixture.stores.projections,authorize=lambda _:None,
-        execution_ready=e.service.ready,dependencies=e.service,adapter=None,clock=lambda:e.fixture.clock.now)
+    runner = execution(modify=lambda _: e.profile).runner
+    runner.dependencies = e.service
     with execution_slot() as acquired:
         assert acquired
-        assert runner.process_one(ACCOUNT) is False
+        assert runner.process_batch(ACCOUNT, maximum=1) is False
     assert not e.engine.trace
 
 
@@ -243,32 +243,30 @@ def test_canonical_runner_without_adapter_override_and_replay_no_open(retained,e
     e = retained
     x = execution('split',modify=lambda _:e.profile)
     e.service.source, e.service.findings = x.f.source, x.runner.findings
-    x.runner.adapter = None
     x.runner.dependencies = e.service
-    x.runner.execution_ready = e.service.ready
     original_seal = x.owner.seal
     if replay=='staged':
-        def stage_then_crash(work, frame=None):
+        def stage_then_crash(work, frame=None, *, connections=None):
             with x.owner._fence('commit') as policy,x.repository.database.transaction() as db:
                 x.repository.stage_member_in(db,work.attempt,0,frame,policy=policy)
             raise RuntimeError('after stage')
         monkeypatch.setattr(x.owner,'seal',stage_then_crash)
         with pytest.raises(RuntimeError,match='after stage'):
-            x.runner.process_one(ACCOUNT)
+            x.runner.process_batch(ACCOUNT, maximum=1)
         monkeypatch.setattr(x.owner,'seal',original_seal)
         x.f.clock.now += timedelta(seconds=121)
     else:
-        assert x.runner.process_one(ACCOUNT)
+        assert x.runner.process_batch(ACCOUNT, maximum=1)
         assert rows(x,'knowledge_jobs')[0]['state']=='committed'
         raw = bytes(rows(x,'knowledge_members')[0]['document'])
         with x.f.stores.database.read() as db:
-            assert bytes(db.execute('SELECT document FROM nlp_records').fetchone()[0])==raw
-            assert db.execute('SELECT count(*) FROM nlp_record_origins').fetchone()[0]==1
+            assert db.execute("SELECT record_digest FROM nlp_jobs WHERE state='done'").fetchone()[0] == hashlib.sha256(raw).hexdigest()
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
         x.runner.findings.retry(ACCOUNT,rows(x,'knowledge_sources')[0]['source_ref'])
     opened = names(e).count('open')
     assert opened == 1
-    x.runner.execution_ready = lambda _:False
-    assert x.runner.process_one(ACCOUNT)
+    monkeypatch.setattr(e.service, 'ready', lambda *args, **kwargs: False)
+    assert x.runner.process_batch(ACCOUNT, maximum=1)
     assert names(e).count('open') == opened
     assert rows(x,'knowledge_jobs')[0]['state']=='committed'
 
@@ -334,7 +332,7 @@ def test_scope_exit_waits_for_admitted_dispatch_and_preserves_source_check(retai
 
 
 @pytest.mark.parametrize('phase',['cancelled','remaining','request'])
-def test_licensed_fallback_does_not_catch_preflight_errors(retained,monkeypatch,phase):
+def test_preflight_errors_prevent_dispatch(retained,monkeypatch,phase):
     from app.analytics import nlp_processing
     e = retained
     calls,checks = [],[]
@@ -364,14 +362,16 @@ def turn_sources(retained,execution):
         insert_message(db,'chat-0','second',x.f.clock.now-timedelta(days=2),1,text='Second invented photo')
         advance(db)
     e.service.source,e.service.findings = x.f.source,x.runner.findings
-    x.runner.adapter,x.runner.dependencies,x.runner.execution_ready = None,e.service,e.service.ready
+    x.runner.dependencies = e.service
     x.runner.reconcile(ACCOUNT)
     return e,x
 
 
 def saved_records(x):
-    with x.f.stores.database.read() as db:
-        return [v2.read_record(bytes(row[0])) for row in db.execute('SELECT document FROM nlp_records')]
+    with x.repository.database.read() as db:
+        return [v2.read_record(bytes(row[0])) for row in db.execute(
+            "SELECT m.document FROM knowledge_members m JOIN knowledge_contributions c USING(job_id) "
+            "JOIN knowledge_jobs j USING(job_id) WHERE j.state='committed'")]
 
 
 def observe_claims(x,monkeypatch):
@@ -408,7 +408,8 @@ def test_turn_reuses_boundary_component_and_commits_before_second_claim(turn_sou
     assert all(row['state']=='committed' for row in rows(x,'knowledge_jobs'))
     assert all(row['ordinal']==0 for row in rows(x,'knowledge_sources'))
     with x.f.stores.database.read() as db:
-        assert db.execute('SELECT count(*) FROM nlp_record_origins').fetchone()[0]==2
+        assert dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'")) == {
+            r.source.source_ref: hashlib.sha256(v2.encode_record(r)).hexdigest() for r in records}
 
 
 @pytest.mark.parametrize('failure_at',[2,3,4])
@@ -683,7 +684,7 @@ def test_turn_replay_first_does_not_imply_prepared_component(turn_sources,monkey
     calls = []
     e.engine.hook = lambda name,request,*_:calls.append(request) if name=='analyze' else None
     if replay=='all':
-        x.runner.execution_ready = lambda _:False
+        monkeypatch.setattr(e.service, 'ready', lambda *args, **kwargs: False)
     assert x.runner.process_batch(ACCOUNT)
     assert len(saved_records(x))==2
     if replay=='all':
@@ -868,7 +869,7 @@ def count_claims(x, monkeypatch):
 def test_extended_turn_keeps_each_source_independent(turn_sources, expected):
     e, x = turn_sources
     add_sources(x, 2)
-    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     records = saved_records(x)
     assert len({record.source.source_ref for record in records}) == expected
     assert len(rows(x, 'knowledge_jobs')) == expected
@@ -880,12 +881,12 @@ def test_mention_turn_yields_before_another_claim(turn_sources, monkeypatch):
     from app.analytics import nlp_processing
     _, x = turn_sources
     monkeypatch.setattr(nlp_processing, 'NEXT_SOURCE_SECONDS', 0)
-    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     assert len(saved_records(x)) == 1
-    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     assert len(saved_records(x)) == 2
     with pytest.raises(ValueError, match='nlp_turn_limit'):
-        x.runner.process_batch(ACCOUNT, maximum=65)
+        x.runner.process_batch(ACCOUNT, maximum=252)
 
 
 @pytest.mark.parametrize('retained', ['mentions'], indirect=True)
@@ -897,7 +898,7 @@ def test_mention_residence_admits_no_source_after_ninety_seconds(turn_sources, m
     monkeypatch.setattr(nlp_processing, 'time', SimpleNamespace(monotonic=lambda: clock.now))
     _, claims = count_claims(x, monkeypatch)
     e.engine.hook = lambda name, *_: setattr(clock, 'now', clock.now+30) if name == 'analyze' else None
-    assert x.runner.process_batch(ACCOUNT, maximum=64)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     # Sources start at 0, 30 and 60 seconds. A fourth would start at 90.
     assert len(claims) == len(saved_records(x)) == 3 and clock.now == 190.0
     assert names(e).count('open') == names(e).count('close') == 1
@@ -1018,7 +1019,7 @@ def test_mention_residence_still_ends_at_the_turn_limit(turn_sources, monkeypatc
             clock.now += 25
     e.engine.hook = advance
     with pytest.raises(AssertionError):
-        x.runner.process_batch(ACCOUNT, maximum=64)
+        x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     # The fifth source starts with 20 of the 120 seconds left and is cancelled when they run out.
     assert len(calls) == len(claims) == 5 and calls[-1].deadline_ms <= 20_000
     assert len(saved_records(x)) == 4 and names(e)[-1] == 'close'
@@ -1063,20 +1064,23 @@ def test_mention_residence_ends_before_next_claim(turn_sources, monkeypatch, con
         else:
             stop[0] = True
 
-    release = x.runner.findings.release
-    def released(claim):
-        # The release that settles the third source is the last step before the next turn of the loop.
-        release(claim)
-        if not changed and len(saved_records(x)) == 3:
+    finish = x.runner.findings.finish_claim
+
+    def finished(*args, **kwargs):
+        # A completed claim settles in the digest write, before the next admission.
+        done = finish(*args, **kwargs)
+        if done and not changed and len(saved_records(x)) == 3:
             changed.append(True)
             change()
-    monkeypatch.setattr(x.runner.findings, 'release', released)
+        return done
+
+    monkeypatch.setattr(x.runner.findings, 'finish_claim', finished)
     raised = {'authority': 'synthetic_authority_refusal', 'licence': 'text_analysis_reference_unavailable'}
     if condition in raised:
         with pytest.raises(ValueError, match=raised[condition]):
-            x.runner.process_batch(ACCOUNT, maximum=64)
+            x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     else:
-        assert x.runner.process_batch(ACCOUNT, maximum=64)
+        assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     # A fourth claim may be taken. It reaches no worker, commits nothing and is released.
     assert changed and len(calls) in (3, 4)
     assert names(e).count('analyze') == len(saved_records(x)) == 3
@@ -1111,7 +1115,7 @@ def test_failed_later_source_leaves_earlier_sources_sealed(turn_sources, monkeyp
     e.engine.hook = fail
     expected = {'transport': 'nlp_transport_failure', 'licence': 'text_analysis_reference_unavailable'}
     with pytest.raises(AssertionError if failure == 'cancel' else ValueError, match=expected.get(failure)):
-        x.runner.process_batch(ACCOUNT, maximum=64)
+        x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     records = saved_records(x)
     assert len(calls) == len(claims) == 4 and len(records) == 3
     assert {record.source.source_ref for record in records} == {claim.source_ref for claim in claims[:3]}
@@ -1134,7 +1138,7 @@ def test_waiting_turn_ends_mention_residence_before_next_claim(turn_sources, mon
         # The other turn starts waiting while the second source runs.
         checks.append(len(calls))
         return len(checks) == 2
-    assert x.runner.process_batch(ACCOUNT, maximum=64, yield_check=waiting)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES, yield_check=waiting)
     assert checks == [1, 2] and len(calls) == len(claims) == len(saved_records(x)) == 2
     assert len(rows(x, 'knowledge_jobs')) == 2
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
@@ -1148,7 +1152,7 @@ def test_mention_residence_without_waiting_turn_runs_as_before(turn_sources, mon
     calls, claims = count_claims(x, monkeypatch)
     checks = []
     options = {'yield_check': lambda: checks.append(len(calls)) or False} if checked else {}
-    assert x.runner.process_batch(ACCOUNT, maximum=64, **options)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES, **options)
     # Five sources, then a claim that finds none.
     assert len(calls) == 6 and len(claims) == len(saved_records(x)) == len(rows(x, 'knowledge_jobs')) == 5
     assert names(e).count('open') == names(e).count('close') == 1
@@ -1179,7 +1183,7 @@ def test_yield_check_runs_once_per_later_claim_and_never_inside_a_source(turn_so
     def waiting():
         checks.append((len(calls), inside[0]))
         return False
-    assert x.runner.process_batch(ACCOUNT, maximum=64, yield_check=waiting)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES, yield_check=waiting)
     assert len(calls) == 5 and len(saved_records(x)) == 4 and True in polled
     assert checks == [(1, False), (2, False), (3, False), (4, False)]
 
@@ -1332,7 +1336,7 @@ def channel_sources(channel, execution):
         insert_message(db, 'chat-0', 'second', x.f.clock.now-timedelta(days=2), 1, text='Second invented photo')
         advance(db)
     e.service.source, e.service.findings = x.f.source, x.runner.findings
-    x.runner.adapter, x.runner.dependencies, x.runner.execution_ready = None, e.service, e.service.ready
+    x.runner.dependencies = e.service
     x.runner.reconcile(ACCOUNT)
     return e, x
 
@@ -1477,7 +1481,7 @@ def test_counts_full_checks_claims_and_authorizations_per_source(channel_sources
     monkeypatch.setattr(x.runner, '_source_cancelled', recorded)
     x.runner.authorize = recorded_authorize
     HeldReply(monkeypatch, e.ticks, due_ms=100)
-    assert x.runner.process_batch(ACCOUNT, maximum=64 if count > 2 else 2)
+    assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES if count > 2 else 2)
     assert e.ticks.ms == 100*count and len(saved_records(x)) == count
     refs = list(dict.fromkeys(ref for _, ref, _ in calls))
     assert len(refs) == len(claims) == count

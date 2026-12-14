@@ -20,7 +20,8 @@ from app.models.analytics import (
     Sha256Digest,
 )
 from app.models.graph import ExtendedConversationNode
-from app.analytics.query_contracts import Count, Instant, QuestionEvidence, QuestionRecord
+from app.models.question_evidence import FindingsPublication, ReportEvidenceReference, ReportRequest
+from app.analytics.query_contracts import Count, Instant, QuestionRecord
 from app.nlp.contracts import Identifier
 from app.nlp.profiles import PolicyIdentity, TaskName
 from app.nlp.navigation import CategoryNavigationDescriptor, navigation_identity
@@ -187,9 +188,7 @@ class FindingsCategoryFilter(QuestionRecord):
     category_id: Identifier
 
 
-class FindingsRequest(QuestionRecord):
-    expected_generation: Annotated[int, Field(strict=True, ge=1)]
-    expected_projection_digest: Sha256Digest
+class FindingsRequest(ReportRequest):
     start_date: Instant | None = None
     end_date: Instant | None = None
     direction: Literal['all', 'inbound', 'outbound'] = 'all'
@@ -220,12 +219,8 @@ class FindingsRow(QuestionRecord):
     share_of_complete_messages: Annotated[float, Field(ge=0, le=1)] | None
 
 
-class FindingsTask(QuestionRecord):
+class FindingsCoverage(QuestionRecord):
     task: TaskName
-    task_contract: Identifier
-    component_id: Identifier
-    component_sha256: Sha256Digest
-    taxonomy: PolicyIdentity
     availability: Literal['current', 'partial', 'pending']
     eligible_messages: Count
     complete_messages: Count
@@ -235,6 +230,39 @@ class FindingsTask(QuestionRecord):
     unsupported_messages: Count
     uncertain_messages: Count
     scan_complete: bool
+
+    @model_validator(mode='after')
+    def partition(self):
+        if self.eligible_messages != (self.complete_messages + self.partial_messages + self.pending_messages
+                                      + self.failed_messages + self.unsupported_messages + self.uncertain_messages):
+            raise ValueError('findings_coverage_mismatch')
+        return self
+
+
+class FindingsReadiness(QuestionRecord):
+    schema_version: Literal['analytics-findings-readiness.v1'] = 'analytics-findings-readiness.v1'
+    publication: FindingsPublication
+    availability: Literal['available', 'unavailable']
+    unavailable_reason: Literal['not_prepared'] | None
+    processing_mode: Literal['enabled', 'paused'] | None
+    coverage: Annotated[tuple[FindingsCoverage, ...], Field(max_length=2)]
+
+    @model_validator(mode='after')
+    def coherent(self):
+        ready = self.availability == 'available'
+        if (ready != bool(self.coverage) or ready != (self.processing_mode is not None)
+                or ready != (self.unavailable_reason is None)
+                or (ready and self.publication.profile_sha256 is None)
+                or len({task.task for task in self.coverage}) != len(self.coverage)):
+            raise ValueError('findings_readiness_mismatch')
+        return self
+
+
+class FindingsTask(FindingsCoverage):
+    task_contract: Identifier
+    component_id: Identifier
+    component_sha256: Sha256Digest
+    taxonomy: PolicyIdentity
     rows: Annotated[tuple[FindingsRow, ...], Field(max_length=64)]
 
 
@@ -242,7 +270,7 @@ class FindingEvidence(QuestionRecord):
     task: TaskName
     category_id: Identifier
     assessment: Literal['complete', 'partial']
-    reference: QuestionEvidence
+    reference: ReportEvidenceReference
 
 
 class FindingsEvidencePage(QuestionRecord):
@@ -275,77 +303,9 @@ class FindingsConversationPage(QuestionRecord):
     items: Annotated[tuple[FindingsConversation, ...], Field(max_length=100)]
 
 
-class FindingsResponse(QuestionRecord):
-    schema_version: Literal['analytics-findings.v1'] = 'analytics-findings.v1'
-    account_ref: AccountRef
-    source_revision: Count
-    projection_generation: Annotated[int, Field(ge=1)]
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
-    snapshot_sha256: Sha256Digest
-    profile_sha256: Sha256Digest
-    presentation: PolicyIdentity
-    requested_window: AnalyticsWindow
-    effective_window: AnalyticsWindow
-    direction: Literal['all', 'inbound', 'outbound']
-    conversation_ref: ConversationRef | None
-    conversation_page: FindingsConversationPage
-    comparison: FindingsComparison
-    processing_mode: Literal['enabled', 'paused']
-    tasks: Annotated[tuple[FindingsTask, ...], Field(min_length=2, max_length=2)]
-    evidence_page: FindingsEvidencePage
-
-
 class FindingsTaskAvailability(QuestionRecord):
     task: TaskName
     availability: Literal['declared', 'not_declared']
-
-
-class SubsetFindingsResponse(FindingsResponse):
-    """Only declared tasks carry results; absent capabilities have no outcome."""
-    schema_version: Literal['analytics-findings.v2'] = 'analytics-findings.v2'
-    task_availability: Annotated[tuple[FindingsTaskAvailability, ...], Field(min_length=2, max_length=2)]
-    tasks: Annotated[tuple[FindingsTask, ...], Field(min_length=1, max_length=2)]
-
-    @model_validator(mode='after')
-    def declared_tasks(self):
-        names = {item.task for item in self.task_availability}
-        if names != {'message_topics', 'concept_mentions'}:
-            raise ValueError('findings task availability mismatch')
-        declared = {item.task for item in self.task_availability if item.availability == 'declared'}
-        if {item.task for item in self.tasks} != declared or len(self.tasks) != len(declared):
-            raise ValueError('findings declared task mismatch')
-        previous = self.comparison.tasks
-        if self.comparison.availability == 'available':
-            if {item.task for item in previous} != declared or len(previous) != len(declared):
-                raise ValueError('findings comparison task mismatch')
-        elif previous:
-            raise ValueError('unavailable comparison has tasks')
-        if any(item.task not in declared for item in self.evidence_page.items):
-            raise ValueError('findings evidence task mismatch')
-        return self
-
-
-class FilteredFindingsResponse(SubsetFindingsResponse):
-    """Category drilldown keeps the unfiltered task summaries."""
-    schema_version: Literal['analytics-findings.v3'] = 'analytics-findings.v3'
-    category_filter: FindingsCategoryFilter
-
-    @model_validator(mode='after')
-    def selected_category(self):
-        selected = self.category_filter
-        if not any(task.task == selected.task and
-                   any(row.category_id == selected.category_id for row in task.rows)
-                   for task in self.tasks):
-            raise ValueError('findings category mismatch')
-        if any(item.task != selected.task or item.category_id != selected.category_id
-               for item in self.evidence_page.items):
-            raise ValueError('findings category evidence mismatch')
-        return self
 
 
 class GroupedFindingsRequest(FindingsRequest):
@@ -399,11 +359,41 @@ class NavigationRead(QuestionRecord):
         return self
 
 
-class GroupedFindingsResponse(SubsetFindingsResponse):
-    schema_version: Literal['analytics-findings.v4'] = 'analytics-findings.v4'
-    view: Literal['grouped'] = 'grouped'
+class FindingsResponse(QuestionRecord):
+    schema_version: Literal['analytics-findings.v5'] = 'analytics-findings.v5'
+    publication: FindingsPublication
+    presentation: PolicyIdentity
+    requested_window: AnalyticsWindow
+    effective_window: AnalyticsWindow
+    direction: Literal['all', 'inbound', 'outbound']
+    conversation_ref: ConversationRef | None
+    conversation_page: FindingsConversationPage
+    comparison: FindingsComparison
+    processing_mode: Literal['enabled', 'paused']
+    evidence_page: FindingsEvidencePage
     category_filter: FindingsCategoryFilter | None
-    navigation: NavigationRead
+    view: Literal['grouped'] | None
+    navigation: NavigationRead | None
+    task_availability: Annotated[tuple[FindingsTaskAvailability, ...], Field(min_length=2, max_length=2)]
+    tasks: Annotated[tuple[FindingsTask, ...], Field(min_length=1, max_length=2)]
+
+    @model_validator(mode='after')
+    def declared_tasks(self):
+        names = {item.task for item in self.task_availability}
+        if names != {'message_topics', 'concept_mentions'}:
+            raise ValueError('findings task availability mismatch')
+        declared = {item.task for item in self.task_availability if item.availability == 'declared'}
+        if {item.task for item in self.tasks} != declared or len(self.tasks) != len(declared):
+            raise ValueError('findings declared task mismatch')
+        previous = self.comparison.tasks
+        if self.comparison.availability == 'available':
+            if {item.task for item in previous} != declared or len(previous) != len(declared):
+                raise ValueError('findings comparison task mismatch')
+        elif previous:
+            raise ValueError('unavailable comparison has tasks')
+        if any(item.task not in declared for item in self.evidence_page.items):
+            raise ValueError('findings evidence task mismatch')
+        return self
 
     @model_validator(mode='after')
     def grouped_population(self):
@@ -416,7 +406,9 @@ class GroupedFindingsResponse(SubsetFindingsResponse):
                    for item in self.evidence_page.items):
                 raise ValueError('findings category evidence mismatch')
         navigation = self.navigation
-        if navigation.availability == 'not_declared':
+        if (self.view is None) != (navigation is None):
+            raise ValueError('navigation view mismatch')
+        if navigation is None or navigation.availability == 'not_declared':
             return self
         declaration = navigation.declaration
         if declaration.source_presentation != self.presentation:
@@ -443,6 +435,3 @@ class GroupedFindingsResponse(SubsetFindingsResponse):
                         or row.share_of_complete_messages != expected):
                     raise ValueError('navigation denominator mismatch')
         return self
-
-
-FindingsReadResponse = Annotated[FindingsResponse | SubsetFindingsResponse | FilteredFindingsResponse | GroupedFindingsResponse, Field(discriminator='schema_version')]

@@ -1,4 +1,6 @@
 import { parseFindings, parseGroupedFindings, FindingsContractError, type FindingsRequest, type FindingsResponse } from './findingsContract';
+import { findingsReadiness, reportPin } from './findingsPublication';
+import { expectedAccountRef } from './questionContract';
 import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
 import { findingsRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { FINDINGS } from '../config/endpoints';
@@ -13,8 +15,7 @@ export interface FindingsClient {
   evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
 }
 export function buildFindingsUrl(request: FindingsRequest): string {
-  const params = new URLSearchParams({ expected_generation: String(request.baseline.projection_generation),
-    expected_projection_digest: request.baseline.projection_digest, direction: request.direction,
+  const params = new URLSearchParams({ ...reportPin(request.baseline), direction: request.direction,
     evidence_offset: String(request.evidence_offset), evidence_limit: String(request.evidence_limit),
     conversation_offset: String(request.conversation_offset), conversation_limit: String(request.conversation_limit) });
   if (request.conversation_ref !== null) params.set('conversation_ref', request.conversation_ref);
@@ -43,6 +44,16 @@ export async function readBoundedFindingsJson(response: Response, limitBytes = 1
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
   } finally { reader.releaseLock(); }
 }
+export async function readFindingsPublication(account: string, signal: AbortSignal) {
+  const response = await fetch(FINDINGS + '/publication', {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+  });
+  if (!response.ok) throw new FindingsContractError();
+  const ready = findingsReadiness.parse(await readBoundedFindingsJson(response, 16_384));
+  if (ready.publication.account_ref !== await expectedAccountRef(account)) throw new FindingsContractError();
+  return ready.availability === 'available' ? ready.publication : null;
+}
+
 export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: () => string | null } = {}): FindingsClient {
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
   const sources = createQuestionApi(options);

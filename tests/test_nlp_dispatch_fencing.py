@@ -30,7 +30,9 @@ import pytest
 from app.analytics import runtime
 from app.analytics.nlp_canonical_execution import CanonicalFindingsExecution
 from app.analytics.nlp_findings_store import FindingsStore
-from app.analytics.nlp_processing import FindingsRunner, FrozenFindingsPipeline
+from app.analytics.nlp_processing import FindingsRunner
+from app.analytics.errors import ProjectionUnavailable
+from app.models.insights import FindingsRequest
 from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime
 from app.analytics.opaque_refs import account_ref
 from app.core.config import settings
@@ -168,6 +170,10 @@ class Matrix:
 
         async def idle(scheduler):
             return None
+        # Drive the existing maintenance owner after the observed turn. No publication can
+        # race our before/after counts while the test positions a dispatch or commit event.
+        self.reports = self.owned.scheduler._reports.owner
+        self.owned.scheduler.attach_report_maintenance(None)
         self.owned.findings._run = idle
         await runtime.start_default_analytics_runtime()
 
@@ -221,31 +227,37 @@ class Matrix:
                 'SELECT job_id,attempt_fence,job_attempt_id FROM knowledge_attempts')}
 
     def visible(self):
-        """Source references of the records the findings reader's own query freezes."""
-        findings = self.probe.findings if self.probe is not None else None
-        if findings is None:
-            return set()
-        ref = account_ref(ACCOUNT)
-        with findings.database.read() as db:
-            state = db.execute('SELECT mode,selection_epoch FROM nlp_accounts WHERE account_ref=?', (ref,)).fetchone()
-            if state is None:
-                return set()
+        """Return the source identities at the independently maintained report cut."""
+        with self.owned.pipeline.projections.database.read() as db:
             return {row[0] for row in db.execute(
-                "SELECT j.source_ref FROM nlp_jobs j JOIN nlp_sources s USING(account_ref,source_ref) "
-                "JOIN nlp_records r USING(account_ref,record_digest) WHERE j.account_ref=? AND j.state='done' "
-                "AND j.source_version=s.source_version AND j.selection_epoch=?", (ref, state[1]))}
+                "SELECT source_ref FROM nlp_report_sources WHERE account_ref=? AND status='record'",
+                (account_ref(ACCOUNT),))}
 
     def snapshot(self):
         return dict(contributions=set(self.contributions()), attempts=self.attempts(), visible=self.visible())
 
     def reader(self):
-        """The runtime's publication reader decides whether findings are served at all."""
+        """Only authenticated, eligible sources in an available report count as served."""
+        session = self.x.auth.read_bridge_session(self.x.identity.session.session_value)
+        if session is None:
+            return 'signed out', False
+        for _ in range(10):
+            result = self.reports.run(ACCOUNT)
+            if not result.more:
+                break
+        else:
+            pytest.fail('maintenance did not settle')
         try:
-            pipeline = self.owned.findings.generation_pipeline(ACCOUNT)
-        except Exception as error:
+            readiness = self.owned.questions.findings(session.policy, None)
+            if readiness.availability != 'available':
+                return 'no findings', False
+            plan = FindingsRequest(request_version='analytics-findings-request.v1',
+                                   expected_publication_id=readiness.publication.publication_id)
+            response = self.owned.questions.findings(session.policy, plan)
+        except ProjectionUnavailable as error:
             return f'refused {describe(error)}', False
-        served = isinstance(getattr(pipeline, 'base', None), FrozenFindingsPipeline)
-        return ('findings' if served else 'no findings'), served
+        assert response.publication == readiness.publication
+        return 'findings', True
 
 
 @dataclass(frozen=True)
@@ -277,8 +289,11 @@ def chat(p):
 
 
 def sign_out(m, p):
-    # Signing out commits the next authorization epoch.
+    # A new epoch alone still allows a session to obtain a fresh read policy.
     with m.x.auth.database.transaction() as connection:
+        changed = connection.execute('UPDATE bridge_sessions SET revoked_at=? WHERE session_id=? AND revoked_at IS NULL',
+                                     (m.x.f.clock.now.isoformat(), m.x.identity.session.session_id))
+        assert changed.rowcount == 1
         m.x.auth._increment_authorization_epoch(connection)
 
 
@@ -339,8 +354,10 @@ def participant_scope(m, p):
 
 
 def job_deleted(m, p):
-    canonical_write(m, [('DELETE FROM knowledge_jobs WHERE job_id IN (SELECT job_id FROM knowledge_sources '
-                         'WHERE creator_account_id=? AND message_id=?)', (ACCOUNT, message(p)))])
+    with m.x.repository.database.transaction() as db:
+        deleted = db.execute('DELETE FROM knowledge_jobs WHERE job_id IN (SELECT job_id FROM knowledge_sources '
+                             'WHERE creator_account_id=? AND message_id=?)', (ACCOUNT, message(p)))
+        assert deleted.rowcount == 1
 
 
 def attempt_superseded(m, p):
@@ -373,8 +390,9 @@ def one_source_near_retention(m):
 
 
 def near_catalog_expiry(m):
-    expires = m.x.environment.service.catalog.expires_at
-    m.x.f.clock.now = datetime.fromtimestamp(expires - 30, tz=timezone.utc)
+    # Expire only the signed catalogue. Keep the ten-minute read session valid.
+    expires = int(m.x.f.clock.now.timestamp()) + 30
+    m.x.environment.service.learn(m.x.environment.catalog(sequence=3, expires=expires))
 
 
 def clock_forward(seconds):
@@ -479,7 +497,7 @@ ROWS = {
     'lease_expired': Row('canonical', 'authoritative', 'source', lease_expired),
     'event_kind_changed': Row('canonical', 'authoritative', 'source', event_kind_changed),
     'retention_passes': Row('time', 'authoritative', 'source', clock_forward(60), prepare=one_source_near_retention),
-    'catalog_expires': Row('time', 'neutral', 'account', clock_forward(60), position=near_catalog_expiry),
+    'catalog_expires': Row('time', 'neutral', 'account', clock_forward(60), prepare=near_catalog_expiry),
     'clock_back': Row('time', 'authoritative', 'account', clock_back),
     'shutdown': Row('lifecycle', 'lifecycle', 'account', shutdown),
     'store_quarantined': Row('lifecycle', 'derived', 'account', store_quarantined),
@@ -691,7 +709,7 @@ def install(m, p, monkeypatch):
     def fenced(self, phase, **kwargs):
         if phase == 'start' and p.processing:
             p.execution = self
-            if p.column == 'begin':
+            if p.column == 'begin' and p.row != 'job_deleted':
                 p.fire()
         value = fence(self, phase, **kwargs)
         if phase == 'commit' and p.control == 'commit_check' and p.fired:
@@ -729,6 +747,12 @@ def install(m, p, monkeypatch):
     def begun(self, *args, **kwargs):
         if p.work is not None and p.pinned('begin'):
             p.land()
+        if p.column == 'begin' and p.row == 'job_deleted' and not p.fired:
+            # New jobs are prepared and claimed atomically. Interrupt a real
+            # attempt, delete it, then retry the same source through begin.
+            interrupted = begin(self, *args, **kwargs)
+            assert interrupted.attempt is not None
+            p.fire()
         work = begin(self, *args, **kwargs)
         if p.processing and p.work is None and work is not None:
             p.work = work
@@ -748,13 +772,13 @@ def install(m, p, monkeypatch):
             raise
     monkeypatch.setattr(CanonicalFindingsExecution, 'seal', sealed)
 
-    replay = CanonicalFindingsExecution.replay
+    finish_claim = FindingsRunner._finish_claim
 
-    def replayed(self, work, findings):
+    def settled(self, *args, **kwargs):
         if p.processing and p.column == 'replay':
             p.fire()
-        return replay(self, work, findings)
-    monkeypatch.setattr(CanonicalFindingsExecution, 'replay', replayed)
+        return finish_claim(self, *args, **kwargs)
+    monkeypatch.setattr(FindingsRunner, '_finish_claim', settled)
 
     next_source = FindingsRunner._next_source_admitted
 
@@ -1031,8 +1055,12 @@ def stop_bound(row, notice):
     return 980
 
 
-# The findings store's settlement after an event: a claim's release and the replay of a committed source.
-SETTLEMENT = ('nlp_findings_store.py:release', 'nlp_contribution_replay.py:replay_contribution')
+# The findings store's settlement after an event: a claim's release and the completion of a committed source.
+SETTLEMENT = ('nlp_findings_store.py:release', 'nlp_findings_store.py:finish_claim')
+# Losing the first source leaves the second independent source eligible.
+SOURCE_REPLAY = {'job_deleted', 'text_edited', 'source_deleted', 'event_kind_changed', 'barrier'}
+# Losing the shared conversation stops the second source at its own source read.
+SCOPE_REPLAY = {'chat_deleted', 'participant_scope'}
 # Replay cells whose event the next source's memory read before its claim does not see. That claim is taken
 # and released, and the source makes no model call.
 EXTRA_CLAIM = {'replay-grant_revoked', 'replay-missed_withdrawal', 'replay-reference_revoked', 'replay-replaced-read',
@@ -1049,6 +1077,8 @@ def claims_after(row, column, position, value):
         return 1
     if column != 'replay':
         return 0
+    if row in SOURCE_REPLAY or row in SCOPE_REPLAY:
+        return 1
     if row in ('worker_exits', 'lease_expired') or position == 'begin':
         # The event leaves the next claim to go ahead, or lands after it.
         return 1
@@ -1074,8 +1104,10 @@ def predicted(row, column, notice='arrives', position=None):
     elif row == 'lease_expired' and column == 'begin':
         # Begin claims the attempt after the clock moved, so the attempt starts with a fresh lease.
         value = dict(calls=1, commits=1, visible=1)
-    elif column == 'replay' and (kind == 'memory' or row in ('lease_expired', 'trust_changed')):
-        # The first source's replay completes. The reader compares no readiness or dependency trust.
+    elif column == 'replay' and (kind == 'memory' or row in (
+            'lease_expired', 'trust_changed', 'paused', 'retired', 'reference_revoked', 'shutdown')):
+        # The first result already committed. Execution can stop while an
+        # authenticated account still has a valid selection and read authority.
         value = dict(calls=0, commits=0, visible=1)
     else:
         value = dict(calls=0, commits=0, visible=0)
@@ -1095,6 +1127,10 @@ def check(result, wanted):
         assert result['commits'] == 0, reason
     assert result['commits'] == wanted['commits'], f"canonical commits after the event: {result['commits']}"
     assert result['calls'] == wanted['calls'], f"model calls started after the event: {result['calls']}"
+    if result['row'] == 'sign_out':
+        assert result['reader'] == 'signed out'
+    if result['column'] == 'replay' and result['row'] in SOURCE_REPLAY:
+        assert (result['calls_other'], result['commits_other'], result['visible_other']) == (1, 1, 1)
     assert result['visible'] == wanted['visible'], f"findings served after the event: {result['visible']}"
     if result['column'] == 'queued':
         assert result['written_after'] is wanted['written_after'], 'queued input written after the event'
@@ -1136,8 +1172,11 @@ def cells():
 # One cell per place the commit refuses, the two writer columns, the memory read's and the rule's stop
 # bounds, and the writer admission's control. The attempt fence's refusal and the rule's bound are time cases.
 LANDED = {
+    'begin-job_deleted',
     'after_reply-sign_out', 'after_reply-trust_changed', 'after_reply-text_edited', 'after_reply-barrier',
     'after_reply-retention_passes', 'check_to_register-text_edited', 'queued-sign_out',
+    'replay-text_edited', 'replay-chat_deleted', 'replay-sign_out', 'replay-reference_revoked',
+    'replay-paused-read', 'replay-retired-read', 'replay-shutdown', 'replay-catalog_expires',
     'during_call-profile_unavailable', 'claim_before_seal', 'clock_back_during_call', 'admission',
 }
 
@@ -1343,7 +1382,8 @@ async def test_held_call_holds_nothing_and_its_poll_opens_nothing(tmp_path, monk
         m.enable()
         install(m, p, monkeypatch)
         await m.start()
-        assert await m.turn()
+        await m.turn()
+        assert len(m.contributions()) == 2
     finally:
         await m.close()
     # While the call is held the caller and the writer hold no gate and no open transaction.
@@ -2035,5 +2075,7 @@ async def test_one_turn_commits_each_source_once(tmp_path, monkeypatch):
         committed = m.contributions()
         assert len(committed) == len({source for source, _, _ in committed.values()}) == 2
         assert sum(owner.operations.count('analyze') for owner in m.launcher.owners) == 2
+        assert await asyncio.to_thread(m.reader) == ('findings', True)
+        assert len(m.visible()) == 2
     finally:
         await m.close()

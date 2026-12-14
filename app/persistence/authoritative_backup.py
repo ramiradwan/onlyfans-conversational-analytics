@@ -450,12 +450,14 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
             audit_crosslinks(a,c,owner.installation_id)
             if resume and chosen['canonical'] != paths['canonical']:
                 # A journal from an older release can name an unreconciled stage.
-                from app.persistence.retention_restore import _read_authority
+                from app.persistence.retention_restore import _read_authority, _require_removal
                 current = owner.open_current('canonical')
                 try:
-                    _, _, retirements = _read_authority(current)
+                    _, _, retirements, removals = _read_authority(current)
                 finally:
                     current.close()
+                for decision in removals:
+                    _require_removal(c, decision)
                 for identity in retirements:
                     if not c.execute(
                         'SELECT 1 FROM knowledge_retired_intents WHERE installation_id=?1 AND request_id=?2 '

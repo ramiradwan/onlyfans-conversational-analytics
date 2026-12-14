@@ -289,6 +289,13 @@ def test_v15_active_capsuleless_enrollment_backfills_unavailable_owner(enrolled,
         expected_mode_version=1,action='resume')
     with database.transaction() as db,pytest.raises(ValueError,match='capsule_unavailable'):
         store.apply_command_in(db,resume,policy=x.policy)
+    # A current writer runs only after the remaining upgrades. The old
+    # enrollment carries no proof that a saved view was still selected.
+    MigrationRunner(database, migrations_dir=original).run()
+    monkeypatch.delattr(jobs.repository, '_capacity')
+    with database.read() as db:
+        assert not db.execute("SELECT 1 FROM findings_selections").fetchone()
+        assert store.read_current_in(db, policy=x.policy) == current
     replace_command=EnrollmentCommand(command_key=str(uuid4()),expected_enrollment_id=legacy.enrollment_id,
         expected_mode_version=1,action='replace',expected_profile_sha256=x.profile.identity_digest())
     replacement_intent=intent.model_copy(update={'external_key':replace_command.command_key})
@@ -299,6 +306,7 @@ def test_v15_active_capsuleless_enrollment_backfills_unavailable_owner(enrolled,
                                      identity=x.identity,profile_bytes=x.profile_raw)
         assert result.current.enrollment_id != legacy.enrollment_id and result.current.capsule_available
         assert jobs.read_enrollment_in(db,legacy.enrollment_id,policy=x.policy)[0].state == 'retired'
+        assert db.execute('SELECT enrollment_id FROM findings_selections').fetchone()[0] == result.current.enrollment_id
 
 
 @pytest.mark.parametrize('mutation', ['profile', 'closure', 'identity', 'selection'])
@@ -421,3 +429,200 @@ def test_retired_owner_is_never_an_automatic_locator(enrolled):
         with pytest.raises(ValueError,match='locator_stale'):
             x.enrollments.read_locator_identity_in(db,selected)
         assert x.enrollments.read_capsule_in(db,first.current.enrollment_id,policy=x.policy).identity == x.identity
+
+
+def saved_selection(x):
+    with x.repo.database.read() as db:
+        row = db.execute(
+            "SELECT selection_version,state,enrollment_id,profile_sha256 FROM findings_selections "
+            "WHERE installation_id=? AND creator_account_id=?",
+            (x.context.installation_id, x.context.creator_account_id),
+        ).fetchone()
+        return tuple(row) if row else None
+
+
+@pytest.mark.parametrize('case', ('enabled', 'paused', 'retired', 'missing', 'removed', 'withdrawn',
+                                   'different_store', 'different_version', 'different_profile', 'bad_receipt',
+                                   'explicit_recovery', 'erased_after_upgrade', 'interrupted', 'over_budget',
+                                   'erasure_pending', 'damaged_counter', 'missing_owner'))
+def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, case, monkeypatch):
+    from app.persistence.migrations import MigrationError
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_findings_store import digest
+    from app.analytics.opaque_refs import account_ref
+
+    x = enrolled
+    first = apply(x, command(x)).current
+    previous_result = case in ('enabled', 'paused', 'retired', 'removed')
+    if previous_result:
+        from tests.test_text_analysis_jobs import seal_child
+        with x.held() as policy, x.repo.database.transaction() as db:
+            child = x.store.prepare_child_in(db, first.enrollment_id, x.plan, x.members,
+                                             profile_bytes=x.profile_raw, policy=policy)
+        seal_child(x, child)
+        with x.repo.database.read() as db:
+            source = db.execute('SELECT j.spec,m.document,k.contribution_id,k.manifest_sha256 FROM knowledge_jobs j '
+                                'JOIN knowledge_members m USING(job_id) JOIN knowledge_contributions k USING(job_id) '
+                                'WHERE j.job_id=?', (child.job_id,)).fetchone()
+            import json
+            assert json.loads(source['spec'])['schema_version'] == 'knowledge-job.v1'
+            key = hashlib.sha256(source['document']).hexdigest()
+    current = first
+    if case in ('paused', 'retired'):
+        current = apply(x, command(x, 'pause' if case == 'paused' else 'retire'), fenced=False).current
+    with x.repo.database.transaction() as db:
+        # Before the upgrade only the enrollment, its commands and capsule were canonical.
+        if case == 'erased_after_upgrade':
+            from app.persistence.findings_selection import remove_in
+            remove_in(db, current.creator_account_id)
+        else:
+            db.execute('DELETE FROM findings_selections')
+        store = db.execute('SELECT store_id FROM knowledge_store_identity').fetchone()[0]
+
+    catalog = tmp_path / 'prior'
+    catalog.mkdir()
+    for path in (Path(__file__).parents[1] / 'app/analytics/sql').glob('*.sql'):
+        if int(path.name[:4]) <= 37:
+            shutil.copy2(path, catalog / path.name)
+    prior = ProjectionsDatabase(tmp_path / 'prior.sqlite3', migrations_dir=catalog)
+    ref = account_ref(current.creator_account_id)
+    with prior.transaction() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 37
+        if case != 'missing':
+            mode = case if case in ('removed', 'withdrawn') else 'paused' if case == 'retired' else current.state
+            db.execute('INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode,dependency_intent) '
+                       'VALUES(?,?,1,?,?)', (ref, x.profile.model_dump_json(), mode,
+                                             str(uuid4()) if case == 'explicit_recovery' else None))
+            profile = None if case == 'retired' else x.profile.identity_digest()
+            if case == 'different_profile':
+                profile = '0' * 64
+            proof = digest({'current': current.model_dump(), 'profile': profile})
+            db.execute('INSERT INTO nlp_enrollment_reconciliation VALUES(?,?,?,?,?,?)',
+                       (ref, 'other' if case == 'different_store' else store, current.enrollment_id,
+                        current.mode_version + int(case == 'different_version'), profile,
+                        '0' * 64 if case == 'bad_receipt' else proof))
+        if previous_result:
+            db.execute('INSERT INTO nlp_records VALUES(?,?,?)', (ref, key, source['document']))
+            db.execute('INSERT INTO nlp_record_origins VALUES(?,?,?,?,?)',
+                       (ref, key, store, source['contribution_id'], source['manifest_sha256']))
+        if case == 'erasure_pending':
+            db.execute("INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase) "
+                       "VALUES(?,1,1,'scan')", (ref,))
+        if case == 'damaged_counter':
+            db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
+    if case in ('interrupted', 'over_budget', 'damaged_counter', 'missing_owner'):
+        with monkeypatch.context() as patch:
+            if case == 'interrupted':
+                def interrupt(*args):
+                    raise MigrationError('interrupted')
+                patch.setattr(MigrationRunner, '_apply', staticmethod(interrupt))
+            if case == 'over_budget':
+                patch.setattr(x.repo, 'max_storage_bytes', 1)
+            from app.analytics.errors import ProjectionStorageUnavailable
+            from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+            owner = None if case == 'missing_owner' else x.repo
+            lazy = LazySQLiteAnalyticsProjectionStore(
+                prior.path, activation=x.f.repositories.projection_activation,
+                canonical_identity_reader=x.f.source.read_identity, contributions=owner)
+            patch.setattr(lazy, '_quarantine_unlocked', lambda: pytest.fail('must preserve the old projection'))
+            try:
+                with pytest.raises(ProjectionStorageUnavailable):
+                    lazy.ensure_ready()
+            finally:
+                lazy.close()
+            with pytest.raises(MigrationError):
+                ProjectionsDatabase(prior.path, contributions=owner)
+        with prior.transaction() as db:
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 37
+            if case == 'damaged_counter':
+                db.execute("UPDATE analytics_capacity SET value=1 WHERE name='account_rows'")
+        if case == 'interrupted':
+            from app.persistence.findings_selection import remove_in
+            assert saved_selection(x)[1] == 'selected'
+            with x.repo.database.transaction() as db:
+                remove_in(db, current.creator_account_id)
+        else:
+            assert saved_selection(x) is None
+    upgraded = ProjectionsDatabase(prior.path, contributions=x.repo)
+    with upgraded.read() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 38
+        assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
+    choice = saved_selection(x)
+    if case in ('enabled', 'paused', 'retired', 'over_budget', 'damaged_counter', 'missing_owner'):
+        assert choice and choice[1:] == ('selected', first.enrollment_id, x.profile.identity_digest())
+    elif case in ('removed', 'erased_after_upgrade', 'interrupted'):
+        assert choice and choice[1:] == ('removed', None, None)
+    else:
+        assert choice is None
+    ProjectionsDatabase(prior.path, contributions=x.repo)
+    assert saved_selection(x) == choice
+    if previous_result:
+        from types import SimpleNamespace
+        from app.analytics.nlp_report_maintenance import ReportMaintenance
+        from tests.test_report_maintenance import Lifecycle
+        reports = ReportMaintenance(x.repo.database, Lifecycle(SimpleNamespace(database=upgraded)),
+                                    clock=lambda: x.f.clock.now.timestamp())
+        account = current.creator_account_id
+        assert reports.run(account).outcome == 'applied'
+        assert reports.run(account).outcome == 'idle'
+        with upgraded.read() as db:
+            records = [tuple(row) for row in db.execute(
+                "SELECT record_sha256,contribution_id FROM nlp_report_sources WHERE status='record'")]
+            assert records == ([] if case == 'removed' else [(key, source['contribution_id'])])
+        with x.repo.database.read() as db:
+            assert db.execute('SELECT document FROM knowledge_members WHERE job_id=?',
+                              (child.job_id,)).fetchone()[0] == source['document']
+    with x.repo.database.read() as db:
+        x.repo.verify_capacity_in(db)
+        assert current == x.enrollments.read_current_in(db, policy=x.policy)
+
+
+def test_registered_saved_choice_survives_execution_retirement(enrolled):
+    x = enrolled
+    assert saved_selection(x) is None
+    original = command(x)
+    first = apply(x, original)
+    choice = saved_selection(x)
+    assert choice and choice[0] > 0
+    assert choice[1:] == ('selected', first.current.enrollment_id, x.profile.identity_digest())
+    apply(x, command(x, 'pause'), fenced=False)
+    assert saved_selection(x) == choice
+    apply(x, command(x, 'resume'))
+    assert saved_selection(x) == choice
+    second = apply(x, command(x, 'replace'))
+    replacement = saved_selection(x)
+    assert replacement[0] > choice[0]
+    assert replacement[1:] == ('selected', second.current.enrollment_id, choice[3])
+    apply(x, command(x, 'retire'), fenced=False)
+    assert saved_selection(x) == replacement
+    assert apply(x, original, fenced=False).receipt == first.receipt
+    assert saved_selection(x) == replacement
+    with x.repo.database.transaction() as db:
+        retire_scope(db, x.context.creator_account_id, 'account', '*')
+    erased = saved_selection(x)
+    assert erased[0] > replacement[0] and erased[1:] == ('removed', None, None)
+    assert apply(x, original, fenced=False).receipt == first.receipt
+    assert saved_selection(x) == erased
+
+
+def test_failed_registration_rolls_back_selection_and_source_work(enrolled, monkeypatch):
+    x = enrolled
+    with x.repo.database.read() as db:
+        before = list(map(tuple, db.execute("SELECT * FROM analytics_change_heads ORDER BY creator_account_id")))
+    capacity = x.repo._capacity
+    seen = []
+
+    def exhausted_after_insert(db):
+        jobs, units = capacity(db)
+        if db.execute("SELECT 1 FROM findings_selections").fetchone():
+            seen.append(True)
+            return jobs, x.repo.max_storage_bytes + 1
+        return jobs, units
+
+    monkeypatch.setattr(ContributionRepository, '_capacity', staticmethod(exhausted_after_insert))
+    with pytest.raises(ValueError, match='knowledge_storage_full'):
+        apply(x, command(x))
+    assert seen and saved_selection(x) is None
+    with x.repo.database.read() as db:
+        assert before == list(map(tuple, db.execute("SELECT * FROM analytics_change_heads ORDER BY creator_account_id")))
+        assert not db.execute("SELECT 1 FROM text_analysis_account_current").fetchone()

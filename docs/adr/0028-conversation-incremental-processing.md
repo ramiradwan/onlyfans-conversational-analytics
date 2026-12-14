@@ -1,6 +1,7 @@
 # ADR 0028: Recompute changed conversations within full analytics generations
 
 - Status: accepted
+- Amended: 2026-12-14 (separate graph and findings maintenance).
 
 ## Decision
 
@@ -12,9 +13,11 @@ A fragment is reusable only from a completed, active generation and for the exac
 
 Combine the retained conversation parts into one graph. Resolve shared nodes by stable identity and reconstruct participant timelines from current conversation metrics. Removed conversations contribute no nodes or edges.
 
-Publication remains a full, validated generation replacement. No partial graph becomes visible, and no correctness rule depends on an atomic transaction across databases. The canonical witness uses the unchanged identity format and admission rules.
+Graph publication remains a full, validated generation replacement. No partial graph becomes visible, and no correctness rule depends on an atomic transaction across databases. The canonical witness uses the unchanged identity format and admission rules.
 
 The existing scheduler reconciles canonical state periodically as well as after notifications. It recovers missed notifications, failed startup attempts, and source expiry through normal analysis admission. Reconciliation stops with the scheduler. It is not a new broker, process, or authority.
+
+A findings-only change leaves the graph alone. The canonical transaction records affected messages, conversations or the whole account. The scheduler applies that work to relational report rows under ADR 0057. It can replace an account's rows when incremental repair lacks a trustworthy starting point. Each report read requires a complete cut, even while maintenance is paged.
 
 ## Consequences
 

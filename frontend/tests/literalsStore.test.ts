@@ -19,8 +19,8 @@ function setup(overrides: Partial<LiteralsClient> = {}) {
 const ready = () => vi.waitFor(() => expect(store.getState().status).toBe('ready'));
 describe('literal findings store', () => {
   it('keeps raw context separate and clears it when the active category changes', async () => {
-    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v1',
-      reference: request.reference, projection_generation: request.expected_generation, projection_digest: request.expected_projection_digest,
+    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v2',
+      reference: request.reference,
       checked_at: source.checked_at, anchor_index: 0,
       items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
       has_earlier_stored_items: false, has_later_stored_items: true })) }); await store.actions.load();
@@ -42,10 +42,9 @@ describe('literal findings store', () => {
     const source = store.getState().source!;
     expect(source).not.toBeNull();
     const pending = store.actions.showContext();
-    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_generation: baseline.projection_generation }), source, expect.any(AbortSignal));
+    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_publication_id: baseline.publication_id }), source, expect.any(AbortSignal));
     store.actions.closeSource();
-    resolve({ schema_version: 'analytics-evidence-context.v1', reference, projection_generation: baseline.projection_generation,
-      projection_digest: baseline.projection_digest, checked_at: source.checked_at, anchor_index: 0,
+    resolve({ schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at, anchor_index: 0,
       items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
       has_earlier_stored_items: false, has_later_stored_items: false });
     await pending;

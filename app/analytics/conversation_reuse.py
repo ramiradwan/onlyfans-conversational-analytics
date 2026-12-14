@@ -146,16 +146,7 @@ def conversation_build(store, account_id, *, compact=False, reuse=True):
 
 
 def conversation_config(pipeline):
-    local_config = pipeline.pipeline_config_digest
-    if pipeline.nlp_findings is not None:
-        from app.analytics.nlp_findings_store import effective_config
-
-        # A new findings snapshot changes the generation's identity. These
-        # conversation metrics, base enrichments and graph units never read it.
-        base = pipeline.base_pipeline_config_digest
-        if local_config == effective_config(base, pipeline.nlp_findings.snapshot_id):
-            local_config = base
-    return fingerprint({"pipeline": local_config,
+    return fingerprint({"pipeline": pipeline.pipeline_config_digest,
         "metrics": CONVERSATION_METRICS_PROVENANCE.model_dump(mode="json"), "fragment": "v1"})
 
 

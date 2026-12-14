@@ -232,8 +232,8 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
                 assert b'Hidden source' not in frame
                 assert not rows(x.repository.database, 'knowledge_contributions')
                 with service.dependencies.findings.database.read() as db:
-                    assert not db.execute('SELECT 1 FROM nlp_records').fetchone()
-                    assert not db.execute('SELECT 1 FROM nlp_record_origins').fetchone()
+                    assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
+                    assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
 
                 enable = command(x, current=execution_service().read_current(x.http_policy()))
                 await retain(client, 'enrollment_command', enable.command_key, enable)
@@ -341,8 +341,9 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
             assert_preview_erased(x, job)
             def current_records_only():
                 with service.dependencies.findings.database.read() as db:
-                    documents = sorted(bytes(row[0]) for row in db.execute('SELECT document FROM nlp_records'))
-                return documents == sorted(bytes(row[2]) for row in survivors)
+                    digests = sorted(row[0] for row in db.execute(
+                        "SELECT record_sha256 FROM nlp_report_sources WHERE status='record'"))
+                return digests == sorted(hashlib.sha256(bytes(row[2])).hexdigest() for row in survivors)
 
             async with asyncio.timeout(30):
                 while True:
@@ -356,7 +357,7 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
             if operation_id is not None:
                 assert operations.get(ACCOUNT, operation_id).status == 'complete'
             with service.dependencies.findings.database.read() as db:
-                assert not db.execute('SELECT 1 FROM nlp_record_origins WHERE contribution_id=?', (contribution,)).fetchone()
+                assert not db.execute('SELECT 1 FROM nlp_report_sources WHERE contribution_id=?', (contribution,)).fetchone()
             assert contribution_bytes(x) == survivors
             assert rows(x.repository.database, 'text_analysis_client_intents') == journal
             assert rows(x.repository.database, 'text_analysis_enrollment_commands') == commands

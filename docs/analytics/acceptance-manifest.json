@@ -190,6 +190,27 @@
     "hardware_package",
     "evidence_validity"
   ],
+  "findings_acceptance": {
+    "scope": "signed_installed_candidate",
+    "reference": {
+      "messages": 1550,
+      "eligible_messages": 700,
+      "processor_mask": "0x30",
+      "inference_threads": 2,
+      "minimum_fresh_runs": 3,
+      "maximum_seconds_per_run": 602.67,
+      "authenticated_report_and_evidence_after": [500, 1000, 1550],
+      "start": "before_enablement",
+      "end": "eligible_publication_and_settlement_including_required_reads"
+    },
+    "require_independent_reconstruction": true,
+    "require_current_authority_and_retention": true,
+    "require_worker_and_connection_drain": true,
+    "device_profiles": ["reference-windows-16g", "constrained-windows-8g"],
+    "maximum_warm_read_p95_seconds": 1.0,
+    "maximum_steady_visibility_seconds": 10.0,
+    "constrained_throughput": "report_separately"
+  },
   "package_measurements": [
     "installer_bytes",
     "unpacked_bytes",

@@ -403,6 +403,7 @@
         "app/persistence/signing_parameters.py",
         "app/persistence/nlp_dependencies.py",
         "app/persistence/contributions.py",
+        "app/persistence/findings_selection.py",
         "app/persistence/text_analysis_authority.py",
         "app/persistence/text_analysis_delivery_audit.py",
         "app/persistence/text_analysis_installed.py",
@@ -648,7 +649,10 @@
         "app/analytics/nlp_findings_store.py",
         "app/analytics/nlp_read_projection.py",
         "app/analytics/nlp_navigation.py",
-        "app/analytics/nlp_reclamation.py",
+        "app/analytics/nlp_queue_changes.py",
+        "app/analytics/nlp_report_maintenance.py",
+        "app/analytics/nlp_report_read.py",
+        "app/analytics/nlp_report_upgrade.py",
         "app/analytics/nlp_erasure.py",
         "app/analytics/nlp_processing.py",
         "app/analytics/nlp_execution.py",
@@ -729,9 +733,7 @@
         "app/analytics/recurring_mentions.py",
         "app/analytics/recurring_mentions_progress.py",
         "app/analytics/nlp_observation_read.py",
-        "app/analytics/nlp_contribution_replay.py",
         "app/analytics/nlp_contribution_sources.py",
-        "app/analytics/nlp_contribution_origins.py",
         "app/analytics/nlp_canonical_execution.py",
         "app/analytics/nlp_recovery.py",
         "app/analytics/nlp_preview.py",
@@ -1498,6 +1500,9 @@
       {
         "invariant": "canonical-authority",
         "path_patterns": [
+          "app/persistence/findings_selection.py",
+          "app/persistence/sql/0025_analytics_change_tracking.sql",
+          "app/analytics/nlp_report_*.py",
           "app/analytics/question_connections.py",
           "app/persistence/history.py",
           "app/persistence/database.py",
@@ -1513,6 +1518,8 @@
       {
         "invariant": "atomic-canonical-commit",
         "path_patterns": [
+          "app/persistence/findings_selection.py",
+          "app/persistence/sql/0025_analytics_change_tracking.sql",
           "app/persistence/history.py",
           "app/transport/manager.py",
           "app/persistence/sql/0010_analytics_source_tokens.sql",
@@ -1545,6 +1552,11 @@
       {
         "invariant": "deletion-closure",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/analytics/nlp_queue_changes.py",
+          "app/persistence/findings_selection.py",
+          "app/persistence/sql/0025_analytics_change_tracking.sql",
+          "app/analytics/sql/0038_findings_reports.sql",
           "app/analytics/question_connections.py",
           "app/persistence/deletion_operations.py",
           "app/persistence/history.py",
@@ -1608,12 +1620,14 @@
       {
         "invariant": "persistence-analytics-separation",
         "path_patterns": [
+          "app/persistence/findings_selection.py",
           "app/persistence/factory.py"
         ]
       },
       {
         "invariant": "persistence-transport-separation",
         "path_patterns": [
+          "app/persistence/findings_selection.py",
           "app/persistence/history.py",
           "app/persistence/database.py",
           "app/persistence/json_header.py"
@@ -1644,6 +1658,9 @@
       {
         "invariant": "derived-state-determinism",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/analytics/nlp_queue_changes.py",
+          "app/analytics/sql/0038_findings_reports.sql",
           "app/analytics/question_work.py",
           "app/analytics/pipeline.py",
           "app/analytics/runtime.py",
@@ -1691,6 +1708,8 @@
       {
         "invariant": "projection-reproducibility",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/analytics/sql/0038_findings_reports.sql",
           "app/analytics/question_work.py",
           "app/analytics/pipeline.py",
           "app/analytics/*projection_store.py",
@@ -1716,6 +1735,8 @@
       {
         "invariant": "projection-publication-revision",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/persistence/findings_selection.py",
           "app/analytics/question_connections.py",
           "app/persistence/projection_activation.py",
           "app/persistence/projection_pipeline.py",
@@ -1753,6 +1774,8 @@
       {
         "invariant": "derived-referential-closure",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/analytics/sql/0038_findings_reports.sql",
           "app/analytics/question_connections.py",
           "app/persistence/projection_activation.py",
           "app/analytics/*projection_store.py",
@@ -1784,6 +1807,9 @@
       {
         "invariant": "provenance-integrity",
         "path_patterns": [
+          "app/analytics/nlp_report_*.py",
+          "app/analytics/nlp_read_projection.py",
+          "app/analytics/nlp_literal_read.py",
           "app/analytics/question_connections.py",
           "app/analytics/provenance.py",
           "app/analytics/pipeline.py",

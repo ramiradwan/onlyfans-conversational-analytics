@@ -3,8 +3,9 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from app.analytics.query_contracts import Count, QuestionEvidence, QuestionRecord
-from app.models.analytics import AccountRef, AnalyticsWindow, ConversationRef, Sha256Digest
+from app.analytics.query_contracts import Count, QuestionRecord
+from app.models.question_evidence import FindingsPublication, ReportEvidenceReference
+from app.models.analytics import AnalyticsWindow, ConversationRef, Sha256Digest
 from app.models.insights import FindingsCategoryFilter, FindingsRequest, FindingsTask
 from app.nlp.contracts import Identifier
 from app.nlp.profiles import PolicyIdentity
@@ -59,7 +60,7 @@ class LiteralEvidence(QuestionRecord):
     node_id: Sha256Digest
     category_id: Identifier
     assessment: Literal['complete', 'partial']
-    reference: QuestionEvidence
+    reference: ReportEvidenceReference
 
     @model_validator(mode='after')
     def exact_occurrence(self):
@@ -90,18 +91,8 @@ class LiteralCoverage(QuestionRecord):
 
 
 class LiteralFindingsResponse(QuestionRecord):
-    schema_version: Literal['analytics-literals.v1'] = 'analytics-literals.v1'
-    account_ref: AccountRef
-    source_revision: Count
-    projection_generation: Annotated[int, Field(ge=1)]
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
-    snapshot_sha256: Sha256Digest
-    profile_sha256: Sha256Digest
+    schema_version: Literal['analytics-literals.v2'] = 'analytics-literals.v2'
+    publication: FindingsPublication
     presentation: PolicyIdentity
     requested_window: AnalyticsWindow
     effective_window: AnalyticsWindow

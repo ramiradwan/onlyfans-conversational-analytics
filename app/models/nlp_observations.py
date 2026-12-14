@@ -5,18 +5,19 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, model_validator
 
-from app.analytics.query_contracts import Count, Instant, QuestionEvidence, QuestionRecord
-from app.models.analytics import AccountRef, AnalyticsWindow, ConversationRef, Sha256Digest
+from app.analytics.query_contracts import Count, Instant, QuestionRecord
+from app.models.question_evidence import FindingsPublication, PublicationId, ReportEvidenceReference, ReportRequest
+from app.models.analytics import AnalyticsWindow, ConversationRef, Sha256Digest
 from app.models.insights import FindingsCategoryFilter, FindingsTask, FindingsTaskAvailability
 from app.models.nlp_literals import LiteralCoverage
-from app.nlp.contracts import Identifier, SourceBinding
-from app.nlp.normalization import ExtractionProvenance, literal_type_id
+from app.nlp.contracts import Digest, Identifier, SourceBinding
+from app.nlp.normalization import literal_type_id
 from app.nlp.profiles import PolicyIdentity, canonical_bytes
 
 
-PROJECTION_POLICY = PolicyIdentity(policy_id='nlp-observation-links.v1', revision='1',
-    sha256=hashlib.sha256(b'nlp-observation-links.v1\0source-incidence;complete-or-partial;'
-                          b'topic-per-message;literal-per-span;original-population;mapped-support').hexdigest())
+PROJECTION_POLICY = PolicyIdentity(policy_id='nlp-observation-links.v2', revision='2',
+    sha256=hashlib.sha256(b'nlp-observation-links.v2\0source-incidence;complete-or-partial;'
+                          b'topic-per-message;literal-per-span;original-population;mapped-support;report-publication').hexdigest())
 
 
 class CategoryObservationFocus(QuestionRecord):
@@ -32,9 +33,7 @@ class LiteralObservationFocus(QuestionRecord):
 ObservationFocus = Annotated[CategoryObservationFocus | LiteralObservationFocus, Field(discriminator='kind')]
 
 
-class ObservationLinksRequest(QuestionRecord):
-    expected_generation: Annotated[int, Field(strict=True, ge=1)]
-    expected_projection_digest: Sha256Digest
+class ObservationLinksRequest(ReportRequest):
     start_date: Instant | None = None
     end_date: Instant | None = None
     direction: Literal['all', 'inbound', 'outbound'] = 'all'
@@ -85,8 +84,14 @@ class LiteralRef(CategoryRef):
         return self
 
 
-class TopicProvenance(ExtractionProvenance):
-    task_contract: Literal['message_topics.v1'] = 'message_topics.v1'
+class ObservationProvenance(QuestionRecord):
+    publication_id: PublicationId
+    task_contract: Literal['concept_mentions.v1', 'message_topics.v1']
+    extraction_record_sha256: Digest
+    profile_sha256: Digest
+    component_id: Identifier
+    component_sha256: Digest
+    taxonomy: PolicyIdentity
 
 
 class MessageTopicLink(QuestionRecord):
@@ -94,8 +99,8 @@ class MessageTopicLink(QuestionRecord):
     source: SourceBinding
     target: CategoryRef
     assessment: Literal['complete', 'partial']
-    provenance: TopicProvenance
-    reference: QuestionEvidence
+    provenance: ObservationProvenance
+    reference: ReportEvidenceReference
 
     @model_validator(mode='after')
     def no_trigger_span(self):
@@ -109,8 +114,8 @@ class LiteralOccurrenceLink(QuestionRecord):
     source: SourceBinding
     target: LiteralRef
     assessment: Literal['complete', 'partial']
-    provenance: ExtractionProvenance
-    reference: QuestionEvidence
+    provenance: ObservationProvenance
+    reference: ReportEvidenceReference
 
     @model_validator(mode='after')
     def exact_span(self):
@@ -155,18 +160,8 @@ class ObservationLinkPage(QuestionRecord):
 
 
 class ObservationContext(QuestionRecord):
-    schema_version: Literal['analytics-observation-links.v1'] = 'analytics-observation-links.v1'
-    account_ref: AccountRef
-    source_revision: Count
-    projection_generation: Annotated[int, Field(strict=True, ge=1)]
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
-    snapshot_sha256: Sha256Digest
-    profile_sha256: Sha256Digest
+    schema_version: Literal['analytics-observation-links.v2'] = 'analytics-observation-links.v2'
+    publication: FindingsPublication
     presentation: PolicyIdentity
     requested_window: AnalyticsWindow
     effective_window: AnalyticsWindow
@@ -185,7 +180,7 @@ def view_identity(value):
     """Page size and offset do not change the selected observation view."""
     body = value.model_dump(mode='json') if isinstance(value, QuestionRecord) else value
     context = ObservationContext.model_validate({key: body[key] for key in ObservationContext.model_fields if key in body})
-    return 'sha256:' + hashlib.sha256(b'analytics-observation-links.v1\0' + canonical_bytes(context)).hexdigest()
+    return 'sha256:' + hashlib.sha256(b'analytics-observation-links.v2\0' + canonical_bytes(context)).hexdigest()
 
 
 class ObservationLinksResponse(ObservationContext):
@@ -253,13 +248,14 @@ class ObservationLinksResponse(ObservationContext):
             if ((link.assessment == 'complete' and self.support.complete_supporting_messages == 0)
                     or (link.assessment == 'partial' and self.support.partial_supporting_messages == 0)):
                 raise ValueError('observation assessment accounting invalid')
-            if (task is None or source.account_scope != self.account_ref or reference.account_ref != self.account_ref
+            if (task is None or source.account_scope != self.publication.account_ref or reference.account_ref != self.publication.account_ref
                     or source.source_ref != reference.message_ref
                     or 'sha256:' + source.source_version != reference.source_version_digest
-                    or reference.source_revision != self.source_revision
+                    or reference.source_revision != self.publication.source_revision
                     or self.conversation_ref not in (None, reference.conversation_ref)
-                    or 'sha256:' + provenance.extraction_snapshot_sha256 != self.snapshot_sha256
-                    or 'sha256:' + provenance.profile_sha256 != self.profile_sha256
+                    or provenance.publication_id != self.publication.publication_id
+                    or reference.report_publication != self.publication.publication_id
+                    or 'sha256:' + provenance.profile_sha256 != self.publication.profile_sha256
                     or provenance.component_id != task.component_id
                     or 'sha256:' + provenance.component_sha256 != task.component_sha256
                     or provenance.taxonomy != task.taxonomy or target.taxonomy != task.taxonomy

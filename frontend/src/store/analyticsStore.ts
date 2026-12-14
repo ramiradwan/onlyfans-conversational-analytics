@@ -7,6 +7,7 @@ import {
   adaptAnalyticsReadModel,
   classifyAnalyticsModel,
   fetchAnalyticsUpdate,
+  readFindingsPublication, samePublication, type FindingsPublication,
   type AnalyticsDateRange,
   type AnalyticsFrameStatus,
   type AnalyticsReadModel,
@@ -19,17 +20,20 @@ interface AnalyticsStoreActions {
   activate(): Promise<void>;
   deactivate(): void;
   refresh(): Promise<void>;
+  refreshFindings(): Promise<void>;
   setDateRange(range: AnalyticsDateRange): Promise<void>;
 }
 
 export interface AnalyticsStoreState {
   state: AnalyticsReadState;
+  publication: FindingsPublication | null;
   dateRange: AnalyticsDateRange;
   actions: AnalyticsStoreActions;
 }
 
 interface AnalyticsStoreDependencies {
   fetchUpdate?: typeof fetchAnalyticsUpdate;
+  readPublication?: typeof readFindingsPublication;
   source?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
   subscribePublications?: SubscribePublications;
 }
@@ -205,7 +209,36 @@ export function createAnalyticsStore(
       }
     };
 
+    let reportRead: AbortController | null = null;
+    let reportPending = false;
+    const refreshFindings = async () => {
+      const account = source.getState().creatorAccountId;
+      if (!active || !account || !publicationScope) return;
+      reportPending = false;
+      reportRead?.abort();
+      const controller = new AbortController();
+      reportRead = controller;
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
+        if (reportRead !== controller || controller.signal.aborted) return;
+        const previous = get().publication;
+        if (!publication || !previous || !samePublication(publication, previous)) set({ publication });
+      } catch {
+        if (reportRead === controller) set({ publication: null });
+      } finally {
+        clearTimeout(timer);
+        if (reportRead === controller) {
+          reportRead = null;
+          if (reportPending) void refreshFindings();
+        }
+      }
+    };
+
     const stopPublications = () => {
+      reportRead?.abort();
+      reportRead = null;
+      set({ publication: null });
       publicationSequence += 1;
       closePublications?.();
       closePublications = null;
@@ -240,7 +273,13 @@ export function createAnalyticsStore(
         refreshTimer = null;
         scheduleRefresh(0);
       };
-      closePublications = subscribePublications(readPublication, readPublication);
+      const readReport = () => {
+        if (!active || sequence !== publicationSequence) return;
+        if (reportRead) reportPending = true;
+        else void refreshFindings();
+      };
+      closePublications = subscribePublications(readPublication, () => { readPublication(); readReport(); }, readReport);
+      readReport();
     };
 
     const actions: AnalyticsStoreActions = {
@@ -274,7 +313,7 @@ export function createAnalyticsStore(
         invalidate();
         set({ state: loadingState() });
       },
-      refresh,
+      refresh, refreshFindings,
       async setDateRange(dateRange) {
         if (!isValidRange(dateRange)) {
           const current = get().state;
@@ -296,6 +335,7 @@ export function createAnalyticsStore(
 
     return {
       state: loadingState(),
+      publication: null,
       dateRange: { startDate: '', endDate: '' },
       actions,
     };

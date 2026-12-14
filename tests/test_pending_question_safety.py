@@ -1,6 +1,5 @@
 """Pending reads preserve validation and never establish a ready generation."""
 from types import SimpleNamespace
-from threading import RLock,Event
 from unittest.mock import Mock
 import pytest
 from app.analytics.query_reader import PublishedQuestionReader
@@ -54,8 +53,7 @@ def test_pending_cannot_supply_an_answer_after_update_ends():
 ])
 def test_scheduler_pending_notice_ends_with_ownership(condition, force_requested):
     from app.analytics.scheduling import InProcessProjectionScheduler,_AccountWork,_CancellationToken
-    scheduler=object.__new__(InProcessProjectionScheduler)
-    scheduler._state_lock=RLock();scheduler._closed=False;scheduler._publication_closed=Event()
+    scheduler = InProcessProjectionScheduler(Mock())
     scheduler._publication_epoch='epoch';scheduler._scheduler_owner_id='owner'
     work = _AccountWork(
         requested_revision=2, attempted_revision=2, cancellation=_CancellationToken(),
@@ -63,7 +61,9 @@ def test_scheduler_pending_notice_ends_with_ownership(condition, force_requested
     )
     scheduler._work = {ACCOUNT: work}
     assert scheduler._pending_question_state(ACCOUNT)==('owner','epoch',2)
-    if condition=='closed':scheduler._closed=True
+    if condition=='closed':
+        assert scheduler.abort() and scheduler.closed
+        assert work.cancellation.cancelled()
     elif condition=='publication_closed':scheduler._publication_closed.set()
     elif condition=='cancelled':work.cancellation.cancel()
     elif condition=='no_epoch':scheduler._publication_epoch=None
@@ -71,3 +71,6 @@ def test_scheduler_pending_notice_ends_with_ownership(condition, force_requested
     elif condition=='not_attempted':work.attempted_revision=None
     else:work.cancellation=None
     assert scheduler._pending_question_state(ACCOUNT) is None
+    if condition == 'publication_closed':
+        scheduler._publication_closed.clear()
+    assert scheduler.abort()

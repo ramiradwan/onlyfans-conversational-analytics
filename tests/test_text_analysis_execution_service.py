@@ -58,6 +58,31 @@ def test_new_enrollment_freezes_server_recipe_and_background_lineage(tmp_path, k
         close_execution_fixture(x)
 
 
+def test_selection_keeps_only_the_verified_display_catalogue_across_retirement(tmp_path, monkeypatch):
+    from app.nlp.presentation import catalogue_resolver, frozen_labels
+    from tests.test_nlp_presentation import presentation_example
+
+    x = make_execution_fixture(tmp_path, 'split', profile_factory=presentation_example)
+    try:
+        request = command(x)
+        result = x.service.command(x.http_policy(), request)
+        monkeypatch.setattr(x.environment.service.artifacts, 'read_configuration',
+                            lambda *a, **k: pytest.fail('A saved selection cannot depend on installed files'))
+        assert x.service.command(x.http_policy(), request).receipt == result.receipt
+        x.service.command(x.http_policy(), command(x, 'retire', current=result.current))
+        with x.repository.database.read() as db:
+            row = db.execute('SELECT selection_binding,enrollment_id FROM findings_selections').fetchone()
+            assert row['enrollment_id'] == result.current.enrollment_id
+            raw = row['selection_binding']
+        assert raw == presentation_example('split')[1]['presentation']
+        assert all(label['label_status'] == 'resolved'
+                   for label in frozen_labels(x.profile, catalogue_resolver(x.profile, raw)))
+        with pytest.raises(ValueError):
+            catalogue_resolver(x.profile, raw + b' ')
+    finally:
+        close_execution_fixture(x)
+
+
 def test_receipt_retry_precedes_missing_engine_and_module_reference(execution):
     x = execution
     enable = command(x)

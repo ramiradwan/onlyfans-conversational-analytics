@@ -1,6 +1,7 @@
 # ADR 0030: Separate generation validation from whole-file integrity checks
 
 - Status: accepted
+- Amended: 2026-12-14 (scope of report reads).
 
 ## Decision
 
@@ -13,6 +14,8 @@ Candidate validation explicitly checks graph endpoints and rejects child records
 Graph records constructed and validated from stored rows can be encoded directly for their digest within that check. Public graph inputs are always revalidated. No validated object is shared across requests or retained as a trusted mutable cache.
 
 A graph writer keeps one write connection for the duration of its lease session, separate from the heartbeat connection. Each bounded transaction renews and checks ownership before and after its writes. Successful commits need no additional wait for a heartbeat. Batch sizes can grow to a bounded maximum or shrink after slow work.
+
+Report publication has a separate validation boundary under ADR 0057. Maintenance validates eligible contributions and derives the report inside the existing storage and recovery boundaries. A normal page reads relational rows at one report cut and verifies its displayed evidence against canonical sources. No page confers a graph validation receipt. Independent reconstruction checks the result against the retained records. Startup, recovery and backup keep the file checks above.
 
 ## Consequences
 

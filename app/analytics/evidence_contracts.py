@@ -13,11 +13,11 @@ from app.analytics.query_contracts import (
     Count, Instant, QuestionEvidence, QuestionRecord, SourceSpan,
 )
 from app.analytics.query_execution import QuestionBudget
+from app.models.question_evidence import ReportEvidenceReference, ReportRequest
 
 SourceId = Annotated[StrictStr, Field(min_length=1, max_length=512)]
 MAX_EVIDENCE_TEXT_CHARS = 65_536
 MAX_EVIDENCE_CONTEXT_BYTES = 1_048_576
-SafeGeneration = Annotated[int, Field(strict=True, ge=1, le=9_007_199_254_740_991)]
 
 
 class EvidenceLocation(QuestionRecord):
@@ -59,7 +59,7 @@ class EvidenceMessage(QuestionRecord):
 
 
 class ResolvedEvidence(QuestionRecord):
-    reference: QuestionEvidence
+    reference: ReportEvidenceReference | QuestionEvidence
     location: EvidenceLocation = Field(repr=False)
     text: Annotated[StrictStr, Field(max_length=MAX_EVIDENCE_TEXT_CHARS, repr=False)]
     direction: Literal["inbound", "outbound"]
@@ -67,26 +67,22 @@ class ResolvedEvidence(QuestionRecord):
     browser_span: SourceSpan | None = None
 
 
-class EvidenceContextRequest(QuestionRecord):
-    reference: QuestionEvidence
-    expected_generation: SafeGeneration
-    expected_projection_digest: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)]
+class EvidenceContextRequest(ReportRequest):
+    reference: ReportEvidenceReference
     before: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
     after: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
 
 
 class EvidenceContextItem(QuestionRecord):
-    reference: QuestionEvidence
+    reference: ReportEvidenceReference
     text: Annotated[StrictStr, Field(max_length=MAX_EVIDENCE_TEXT_CHARS, repr=False)]
     direction: Literal["inbound", "outbound"]
     browser_span: SourceSpan | None = None
 
 
 class ResolvedEvidenceContext(QuestionRecord):
-    schema_version: Literal["analytics-evidence-context.v1"] = "analytics-evidence-context.v1"
-    reference: QuestionEvidence
-    projection_generation: SafeGeneration
-    projection_digest: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$", strict=True)]
+    schema_version: Literal["analytics-evidence-context.v2"] = "analytics-evidence-context.v2"
+    reference: ReportEvidenceReference
     checked_at: Instant
     anchor_index: Annotated[int, Field(strict=True, ge=0, le=10)]
     items: Annotated[tuple[EvidenceContextItem, ...], Field(min_length=1, max_length=11)]
@@ -100,7 +96,8 @@ class ResolvedEvidenceContext(QuestionRecord):
         seen, previous = set(), None
         for index, item in enumerate(self.items):
             ref = item.reference
-            if (ref.account_ref != self.reference.account_ref
+            if (ref.report_publication != self.reference.report_publication
+                    or ref.account_ref != self.reference.account_ref
                     or ref.conversation_ref != self.reference.conversation_ref
                     or ref.source_revision != self.reference.source_revision
                     or ref.message_ref in seen or (previous is not None and ref.sent_at < previous)):

@@ -47,7 +47,8 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]]]
+_Removal = tuple[str, str, int, str | None]
+_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal]]
 
 
 def _read_authority(connection: sqlite3.Connection) -> _Authority:
@@ -57,6 +58,10 @@ def _read_authority(connection: sqlite3.Connection) -> _Authority:
             [dict(row) for row in connection.execute("SELECT * FROM deletion_barriers")],
             [tuple(row) for row in connection.execute(
                 "SELECT installation_id, request_id, spec_sha256 FROM knowledge_retired_intents"
+            )],
+            [tuple(row) for row in connection.execute(
+                "SELECT installation_id, creator_account_id, selection_version, recovery_intent "
+                "FROM findings_selections WHERE state='removed'"
             )],
         )
     except sqlite3.Error as error:
@@ -72,16 +77,41 @@ def _current_authority(database: CanonicalSQLite) -> _Authority:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
 
 
+def _require_removal(connection: sqlite3.Connection, decision: _Removal) -> None:
+    if not connection.execute(
+        "SELECT 1 FROM findings_selections WHERE installation_id=? AND creator_account_id=? "
+        "AND selection_version=? AND recovery_intent IS ? AND state='removed'", decision,
+    ).fetchone():
+        raise SQLiteBackupError("restore_selection_conflict")
+
+
 def _merge_authority(
     connection: sqlite3.Connection,
     policies: list[dict],
     barriers: list[dict],
     retirements: list[tuple[str, str, str]],
+    removals: list[_Removal],
 ) -> bool:
     from app.persistence.contributions import retire_scope
 
     # Check before a barrier can delete the job and obscure a conflicting identity.
     removed = False
+    for installation, account, version, intent in removals:
+        # Keep the tombstone even if this snapshot predates selection. A
+        # retained recovery intent cannot be replayed after projection loss.
+        changed = connection.execute(
+            "INSERT INTO findings_selections(installation_id,creator_account_id,selection_version,"
+            "state,recovery_intent) VALUES(?,?,?,'removed',?) "
+            "ON CONFLICT(installation_id,creator_account_id) DO UPDATE SET "
+            "state='removed',selection_version=excluded.selection_version,profile_sha256=NULL,"
+            "enrollment_id=NULL,recovery_intent=excluded.recovery_intent,selection_binding=NULL "
+            "WHERE excluded.selection_version>findings_selections.selection_version",
+            (installation, account, version, intent),
+        )
+        if changed.rowcount:
+            removed = True
+        else:
+            _require_removal(connection, (installation, account, version, intent))
     for installation, request, digest in retirements:
         identity = (installation, request)
         records = connection.execute(
@@ -410,7 +440,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
-            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [])
+            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [])
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,

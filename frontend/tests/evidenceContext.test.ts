@@ -3,9 +3,8 @@ import { parseEvidenceContext } from '../src/analytics/questionContract';
 import { findingsSource, findingsResponse, findingsBaselineFixture as baseline } from '../src/story-only/findingsFixtures';
 const reference = findingsResponse().evidence_page.items[0].reference;
 const source = findingsSource(reference);
-const request = { reference, expected_generation: baseline.projection_generation, expected_projection_digest: baseline.projection_digest, before: 5, after: 5 };
-function response() { return { schema_version: 'analytics-evidence-context.v1', reference, projection_generation: request.expected_generation,
-  projection_digest: request.expected_projection_digest, checked_at: source.checked_at, anchor_index: 0,
+const request = { reference, request_version: 'analytics-findings-request.v1' as const, expected_publication_id: baseline.publication_id, before: 5, after: 5 };
+function response() { return { schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at, anchor_index: 0,
   items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
   has_earlier_stored_items: true, has_later_stored_items: false }; }
 describe('saved evidence context contract', () => {
@@ -43,7 +42,7 @@ describe('saved evidence context contract', () => {
     const mutations = [
       (v: ReturnType<typeof response>) => { v.items[0].text += 'changed'; },
       (v: ReturnType<typeof response>) => { v.anchor_index = 1; },
-      (v: ReturnType<typeof response>) => { v.projection_generation += 1; },
+      (v: ReturnType<typeof response>) => { v.reference = { ...v.reference, report_publication: '1123456789ab4def8123456789abcdef' }; },
       (v: ReturnType<typeof response>) => { v.items.push(v.items[0]); },
       (v: ReturnType<typeof response>) => { Object.assign(v.items[0], { location: source.location }); },
       (v: ReturnType<typeof response>) => { v.items[0].browser_span = { start: 999, end: 1000 }; },

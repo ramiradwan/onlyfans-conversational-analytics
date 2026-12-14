@@ -1,10 +1,10 @@
 import { z } from 'zod';
 
-import type { FindingsBaseline } from './analyticsReadModel';
 import { readBoundedFindingsJson } from './findingsClient';
 import { instantMicros } from './findingsContract';
+import { publication, samePublication, reportPin, type FindingsPublication } from './findingsPublication';
 import { literalKey } from './literalsContract';
-import { evidenceKey, questionEvidence } from './questionContract';
+import { evidenceKey, reportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
 
@@ -22,12 +22,11 @@ const row = z.object({
   supporting_senders: count.min(2), supporting_messages: count.min(2), occurrences: count.min(2),
 }).strict().refine((r) => r.supporting_senders <= r.supporting_messages && r.supporting_messages <= r.occurrences);
 const evidence = z.object({
-  phrase_id: digest, assessment: z.enum(['complete', 'partial']), reference: questionEvidence.refine((r) => r.span != null),
+  phrase_id: digest, assessment: z.enum(['complete', 'partial']), reference: reportEvidence.refine((r) => r.span != null),
 }).strict();
 const paging = { offset: count, limit: count.min(1).max(100), total: count, has_more: z.boolean() };
 const reportSchema = z.object({
-  schema_version: z.literal('analytics-recurring-mentions.v1'), account_ref: z.string().regex(/^a1:[0-9a-f]{64}$/),
-  source_revision: count, projection_generation: count.min(1), projection_digest: digest, snapshot_sha256: digest,
+  schema_version: z.literal('analytics-recurring-mentions.v2'), publication,
   normalization_sha256: digest.nullable(), phrase_id: digest.nullable(), requested_window: windowRange, effective_window: windowRange,
   availability: z.enum(['available', 'unavailable']), unavailable_reason: z.enum(['task_not_declared', 'not_prepared', 'capacity']).nullable(), coverage: coverage.nullable(),
   row_page: z.object({ ...paging, items: z.array(row).max(100) }).strict(),
@@ -41,7 +40,7 @@ export type PaidInsightsCapability = z.infer<typeof paidInsightsCapability>;
 export type RecurringReport = z.infer<typeof reportSchema>;
 export type RecurringRow = z.infer<typeof row>;
 export type RecurringReportRequest = {
-  baseline: Pick<FindingsBaseline, 'account_ref' | 'projection_generation' | 'projection_digest' | 'source_revision'>;
+  baseline: FindingsPublication;
   phraseId: string | null; normalization: string | null;
   rowOffset: number; evidenceOffset: number; limit: number;
 };
@@ -60,8 +59,7 @@ function phraseBefore(left: string, right: string) {
 export function parseRecurringReport(value: unknown, request: RecurringReportRequest): RecurringReport {
   const report = reportSchema.parse(value);
   const { baseline } = request;
-  check(report.account_ref === baseline.account_ref && report.projection_generation === baseline.projection_generation
-    && report.projection_digest === baseline.projection_digest && report.source_revision === baseline.source_revision);
+  check(samePublication(report.publication, baseline));
   check(report.phrase_id === request.phraseId && (request.normalization === null || report.normalization_sha256 === request.normalization));
   const { requested_window: period, effective_window: assessed } = report;
   check(period.scope === 'requested' && period.start !== null && period.end !== null && assessed.scope === 'effective');
@@ -98,7 +96,7 @@ export function parseRecurringReport(value: unknown, request: RecurringReportReq
   const seen = new Set<string>();
   for (const item of report.evidence_page.items) {
     const ref = item.reference, key = JSON.stringify([item.phrase_id, evidenceKey(ref)]);
-    check(!seen.has(key) && ref.account_ref === baseline.account_ref && ref.source_revision === baseline.source_revision
+    check(!seen.has(key) && ref.report_publication === baseline.publication_id && ref.account_ref === baseline.account_ref && ref.source_revision === baseline.source_revision
       && (request.phraseId === null || item.phrase_id === request.phraseId) && ref.span != null && ref.span.end <= 131_072);
     const sentAt = instantMicros(ref.sent_at);
     check(assessed.start !== null && assessed.end !== null &&
@@ -124,7 +122,7 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
     },
     async report(request: RecurringReportRequest, signal: AbortSignal): Promise<RecurringReport> {
       const params = new URLSearchParams({
-        expected_generation: String(request.baseline.projection_generation), expected_projection_digest: request.baseline.projection_digest,
+        ...reportPin(request.baseline),
         row_offset: String(request.rowOffset), row_limit: String(request.limit),
         evidence_offset: String(request.evidenceOffset), evidence_limit: String(request.limit),
       });
@@ -159,7 +157,7 @@ export async function exportRecurringReport(client: RecurringMentionsClient, bas
     signal.throwIfAborted();
     const page = await client.report({ baseline, phraseId: null, normalization: original.normalization_sha256,
       rowOffset, evidenceOffset, limit: 100 }, signal);
-    check(page.snapshot_sha256 === original.snapshot_sha256 && page.availability === 'available');
+    check(samePublication(page.publication, original.publication) && page.availability === 'available');
     check((rowTotal === undefined || rowTotal === page.row_page.total) && (evidenceTotal === undefined || evidenceTotal === page.evidence_page.total));
     rowTotal = page.row_page.total; evidenceTotal = page.evidence_page.total;
     phrases.push(...page.row_page.items); references.push(...page.evidence_page.items);
@@ -178,7 +176,7 @@ export async function exportRecurringReport(client: RecurringMentionsClient, bas
     const counted = counts.get(item.phrase_id)!;
     check(counted.occurrences === item.occurrences && counted.messages.size === item.supporting_messages);
   }
-  return { schema_version: 'recurring-mentions-export.v1', period: original.requested_window, coverage: original.coverage,
-    projection_digest: original.projection_digest, snapshot_sha256: original.snapshot_sha256,
+  return { schema_version: 'recurring-mentions-export.v2', period: original.requested_window, coverage: original.coverage,
+    publication: original.publication,
     normalization_sha256: original.normalization_sha256, phrases, sources: references };
 }

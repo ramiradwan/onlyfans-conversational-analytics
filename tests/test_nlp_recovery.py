@@ -9,8 +9,9 @@ from uuid import uuid4
 import pytest
 
 from app.analytics.factory import create_analytics_stores
-from app.analytics.nlp_findings_store import checked_snapshot
-from app.analytics.nlp_literals import _POLICY_BYTES, checked_publication, LiteralIntegrityError
+from app.analytics.nlp_report_read import _canonical
+from app.analytics.nlp_read_projection import _labels
+from app.analytics.nlp_literals import _POLICY_BYTES
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.nlp_recovery import RecoveryCoordinator
 from app.models.knowledge_contributions import record_digest
@@ -29,13 +30,18 @@ def test_current_enrollment_guard_fences_replacement_without_narrowing_saved_sco
     from app.models.text_analysis_jobs import EnrollmentIntent
     from app.security.text_analysis_policy import encode_run_context
     x=licensed_execution()
-    assert x.runner.process_one(ACCOUNT)
+    assert x.runner.process_batch(ACCOUNT, maximum=1)
     with x.repository.database.read() as db:
         manifest=x.repository.get_committed(db.execute('SELECT contribution_id FROM knowledge_contributions').fetchone()[0],policy=x.policy)
     refs=((manifest.contribution_id,record_digest(manifest)),)
     x.runner.findings.mode(ACCOUNT,'paused')
     coordinator=RecoveryCoordinator(x.repository,DependencyPersistence(x.auth),x.f.source,x.f.stores.projections,
         policy=x.policy,clock=lambda:x.f.clock.now)
+    # A paused projection alone cannot override an active canonical enrollment.
+    with pytest.raises(ValueError, match='nlp_recovery_selection_busy'):
+        coordinator.begin(ACCOUNT,x.profile,refs,intent=str(uuid4()))
+    with x.repository.database.transaction() as db:
+        x.jobs.set_enrollment_mode_in(db,x.enrollment.enrollment_id,'paused',policy=x.policy)
     ticket=None
     if when == 'visibility':
         ticket=coordinator.begin(ACCOUNT,x.profile,refs,intent=str(uuid4()))
@@ -81,9 +87,11 @@ def prepare(data, *, loss=False):
         original = coordinator.finish(complete(coordinator, coordinator.begin(ACCOUNT, profile, refs,
             intent=str(uuid4()), normalization=_POLICY_BYTES)))
         with f.stores.database.read() as db:
-            f.previous_recovery = checked_publication(db, original['snapshot'])
+            f.previous_recovery = original['publication'], tuple(db.execute(
+                "SELECT category_id,literal_key,node_id FROM nlp_report_findings WHERE literal_key IS NOT NULL "
+                "ORDER BY message_id"))
             old_store = db.execute('SELECT store_id FROM projection_store_identity').fetchone()[0]
-            assert db.execute("SELECT count(*) FROM projection_generations WHERE status='active'").fetchone()[0] == 1
+            assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
         path = f.stores.database.path
         f.stores.projections.close()
         for suffix in ('', '-wal', '-shm'):
@@ -93,10 +101,25 @@ def prepare(data, *, loss=False):
             canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now)
         with f.stores.database.read() as db:
             assert db.execute('SELECT store_id FROM projection_store_identity').fetchone()[0] != old_store
-            assert not db.execute('SELECT 1 FROM nlp_records').fetchone()
+            assert not db.execute('SELECT 1 FROM nlp_report_sources').fetchone()
         coordinator = RecoveryCoordinator(repo, authority, f.source, f.stores.projections,
             policy=policy, clock=lambda: f.clock.now)
     return coordinator, refs
+
+
+def test_recovery_refuses_storage_before_committing_the_selection_or_mirror(data, monkeypatch):
+    coordinator, refs = prepare(data)
+    f, repo, _, _, profile, *_ = data
+    with repo.database.read() as db:
+        _, used = repo._capacity(db)
+    monkeypatch.setattr(repo, 'max_storage_bytes', used)
+    with pytest.raises(ValueError, match='knowledge_storage_full'):
+        coordinator.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
+    with repo.database.read() as db:
+        assert not db.execute('SELECT 1 FROM findings_selections').fetchone()
+        assert repo._capacity(db)[1] == used
+    with f.stores.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_accounts').fetchone()
 
 
 def complete(coordinator, ticket):
@@ -107,7 +130,73 @@ def complete(coordinator, ticket):
     pytest.fail('bounded recovery did not finish')
 
 
-def test_full_projection_loss_recovers_paused_current_population_and_literals(data):
+@pytest.mark.parametrize('policy_supported', [False, True])
+def test_recover_pinned_members_after_loss_without_dispatch_or_graph(data, policy_supported):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from tests.test_report_maintenance import Lifecycle
+
+    c, refs = prepare(data)
+    f, repo, spec, members, profile, frames, _ = data
+    ticket = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()),
+                     normalization=_POLICY_BYTES if policy_supported else None)
+    # Start with a new analytics file. Neither caller nor scheduler resubmits the pins.
+    path = f.stores.database.path.with_name('replacement.sqlite3')
+    f.stores.projections.close()
+    f.stores = create_analytics_stores('sqlite', projections_path=path,
+        canonical_database=f.repositories.database, activation=f.repositories.projection_activation,
+        canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now)
+    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    assert reports.run(ACCOUNT).reconstructed
+    from app.analytics.nlp_report_read import _canonical, _report_state
+    from app.analytics.opaque_refs import account_ref
+    with repo.database.read_snapshot() as db:
+        selected = _canonical(db, ACCOUNT, {})
+    assert selected.profile == profile and selected.mode == 'paused'
+    assert selected.scope == (ACCOUNT, spec.installation_id, spec.organization_id)
+    assert bool(selected.recovery['normalization']) is policy_supported
+    with f.stores.database.read_snapshot() as db:
+        assert _report_state(db, account_ref(ACCOUNT), selected, f.clock.now)['scan_complete']
+    expected = {member.location.message_id: hashlib.sha256(raw).hexdigest() for member, raw in zip(members, frames)}
+    with f.stores.database.read() as db:
+        assert dict(db.execute("SELECT message_id,record_sha256 FROM nlp_report_sources WHERE status='record'")) == expected
+        assert {r[0] for r in db.execute("SELECT contribution_id FROM nlp_report_sources WHERE status='record'")} == {
+            spec.contribution_id}
+        assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='pending'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE task='message_topics'").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE task='concept_mentions'").fetchone()[0] == 2
+        assert db.execute("SELECT count(literal_key) FROM nlp_report_findings").fetchone()[0] == 2 * policy_supported
+        assert not db.execute("SELECT 1 FROM nlp_jobs").fetchone()
+        assert not db.execute("SELECT 1 FROM projection_generations").fetchone()
+    assert reports.run(ACCOUNT).outcome == 'idle'
+    with repo.database.transaction() as db:
+        db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-0',2,1)", (ACCOUNT,))
+    result = reports.run(ACCOUNT)
+    assert result.outcome == 'applied' and not result.reconstructed and result.sources == 1
+    with f.stores.database.read() as db:
+        assert dict(db.execute("SELECT message_id,record_sha256 FROM nlp_report_sources WHERE status='record'")) == expected
+        assert db.execute('SELECT count(*) FROM nlp_report_findings').fetchone()[0] == 4
+    with repo.database.transaction() as db:
+        insert_message(db, 'chat-0', 'unrelated', f.clock.now)
+        advance(db)
+    with pytest.MonkeyPatch.context() as patch:
+        from app.analytics import nlp_report_maintenance
+        patch.setattr(nlp_report_maintenance, 'validate_committed',
+                      lambda *a, **k: pytest.fail('unrelated arrival reproved retained origin'))
+        result = reports.run(ACCOUNT)
+        assert not result.reconstructed and result.sources == 1
+    with repo.database.transaction() as db:
+        db.execute("UPDATE account_messages SET text='replaced',content_hash='update' WHERE message_id='m-0-0'")
+        advance(db)
+    assert reports.run(ACCOUNT).outcome == 'applied'
+    with f.stores.database.read() as db:
+        assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+    with pytest.raises(ValueError):
+        with c.visibility(ticket):
+            pytest.fail('A retired origin must veto the ticket')
+
+
+def test_full_projection_loss_recovers_paused_current_population_and_literals(data, tmp_path, monkeypatch):
     c, refs = prepare(data, loss=True)
     f, repo, spec, _, profile, frames, policy = data
     ticket = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
@@ -121,35 +210,42 @@ def test_full_projection_loss_recovers_paused_current_population_and_literals(da
     assert c.findings.state(ACCOUNT)['mode'] == 'paused'
     assert output['literal_availability'] == 'current'
     with f.stores.database.read() as db:
-        value = checked_snapshot(db, output['snapshot'])
-        assert set(value['records']) == {hashlib.sha256(raw).hexdigest() for raw in frames}
-        assert value['read_inventory']['source_count'] == 3
-        assert all(task['eligible'] == 3 and task['completed'] == 2 and task['missing'] == 1 for task in value['coverage'].values())
-        assert all(item['label_status'] == 'id_only' for item in value['read_inventory']['labels'])
-        assert bytes(db.execute('SELECT document FROM nlp_records LIMIT 1').fetchone()[0]) in frames
-        literals = checked_publication(db, output['snapshot'])
-        assert literals.envelope.records == 2
-        assert literals.envelope.occurrences == f.previous_recovery.envelope.occurrences == 2
-        assert [(node.type_id, node.literal_key) for node in literals.nodes] == [(node.type_id, node.literal_key) for node in f.previous_recovery.nodes]
-        assert literals.envelope.account_namespace != f.previous_recovery.envelope.account_namespace
-        assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state='running'").fetchone()[0] == 0
+        assert {r[0] for r in db.execute("SELECT record_sha256 FROM nlp_report_sources WHERE status='record'")} == {
+            hashlib.sha256(raw).hexdigest() for raw in frames}
+        assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] == 3
+        assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
+        literals = list(db.execute("SELECT category_id,literal_key,node_id FROM nlp_report_findings "
+                                   "WHERE literal_key IS NOT NULL ORDER BY message_id"))
+        previous, rows = f.previous_recovery
+        assert previous.publication_id != output['publication'].publication_id
+        assert len(literals) == len(rows) == 2
+        assert [row[:2] for row in literals] == [row[:2] for row in rows]
+        assert all(a[2] != b[2] for a, b in zip(literals, rows, strict=True))
+        assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert record_digest(repo.get_committed(spec.contribution_id, policy=policy)) == refs[0][1]
     assert [m['record_utf8'].encode() for m in repo.export_document(spec.contribution_id, policy=policy)['members']] == frames
     from app.analytics.pipeline import AnalyticsPipeline
     from app.analytics.query_runtime import QuestionResources
     from app.models.insights import FindingsRequest, FindingsCategoryFilter
-    from app.security.runtime_policy import AuthContext
-    from app.security.local_sessions import build_runtime_policy
+    from app.analytics import licensed_pipeline
+    from app.core.config import settings
+    from tests.test_text_analysis_identity import make_identity_fixture
+    scope = dict(installation_id=spec.installation_id, organization_id=spec.organization_id,
+                 installation_key_id='key', installation_key_jkt='jkt')
+    reader = make_identity_fixture(tmp_path / 'reader.sqlite3', creator_account_id=ACCOUNT,
+                                   scope=scope, now=f.clock.now)
+    monkeypatch.setattr(licensed_pipeline, '_auth_store', lambda _: reader.auth)
+    monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     resources = QuestionResources(f.source, AnalyticsPipeline(f.source, projections=c.projections), clock=lambda: f.clock.now)
     try:
-        projection = output['generation'].artifact.projection
-        request = FindingsRequest(expected_generation=projection.projection_generation,
-            expected_projection_digest=projection.projection_digest,
+        request = FindingsRequest(request_version='analytics-findings-request.v1',
+            expected_publication_id=output['publication'].publication_id,
             category_filter=FindingsCategoryFilter(task='message_topics', category_id='topic.synthetic'))
-        read_policy = build_runtime_policy(AuthContext('reader', ACCOUNT, 'creator',
-            platform_creator_id='platform.synthetic', session_id='session.synthetic'))
-        response = resources.findings(read_policy, request)
-        assert response.schema_version == 'analytics-findings.v3'
+        response = resources.findings(reader.policy, request)
+        assert response.schema_version == 'analytics-findings.v5'
+        assert all(t.eligible_messages == 3 and t.complete_messages == 2 and t.pending_messages == 1
+                   for t in response.tasks)
+        assert all(row.label_status == 'id_only' for t in response.tasks for row in t.rows)
         assert response.tasks[0].complete_messages == 2
         assert response.tasks[0].rows[0].supporting_messages == 2
         assert response.evidence_page.total == 2
@@ -174,35 +270,37 @@ def test_remove_invalidates_old_ticket_but_fresh_explicit_intent_recovers(data):
     assert c.findings.state(ACCOUNT)['mode'] == 'paused'
 
 
-@pytest.mark.parametrize('phase', ['generation', 'literal'])
+@pytest.mark.parametrize('phase', ['commit', 'finish'])
 @pytest.mark.parametrize('mutation', ['remove', 'withdraw'])
 def test_final_visibility_rechecks_actual_authority_and_selection(data, phase, mutation, monkeypatch):
     c, refs = prepare(data)
     profile = data[4]
-    ticket = complete(c, c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES))
-    original = c.visibility
+    ticket = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
+    if phase == 'finish':
+        ticket = complete(c, ticket)
+    original = c.commit_guard
     calls = []
+
     @contextmanager
     def raced(value):
         calls.append(1)
-        # finish entry, generation commit, literal first write, literal seal.
-        target = 2 if phase == 'generation' else 4
-        if len(calls) == target:
-            with c.authority.gate:
-                if mutation == 'remove':
-                    c.findings.mode(ACCOUNT, 'removed')
-                else:
-                    c.authority.update(lambda state: {**state, 'epoch': state['epoch'] + 1,
-                        'withdrawals': [profile.identity_digest()]})
+        with c.authority.gate:
+            if mutation == 'remove':
+                c.findings.mode(ACCOUNT, 'removed')
+            else:
+                c.authority.update(lambda state: {**state, 'epoch': state['epoch'] + 1,
+                    'withdrawals': [profile.identity_digest()]})
         with original(value):
             yield
-    monkeypatch.setattr(c, 'visibility', raced)
-    with pytest.raises((ValueError, LiteralIntegrityError, ProjectionUnavailable)):
-        c.finish(ticket)
+
+    monkeypatch.setattr(c, 'commit_guard', raced)
+    with pytest.raises((ValueError, ProjectionUnavailable)):
+        c.step(ticket) if phase == 'commit' else c.finish(ticket)
+    assert calls == [1]
     with c.projections.database.read() as db:
-        if phase == 'generation':
-            assert db.execute("SELECT count(*) FROM projection_generations WHERE status='active'").fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM nlp_literal_publications WHERE state='sealed'").fetchone()[0] == 0
+        if phase == 'commit':
+            assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
+        assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
 
 
 def test_canonical_retirement_cancel_and_busy_selection_refuse(data):
@@ -255,26 +353,30 @@ def test_whole_pinned_selection_conflicts_or_keeps_every_exact_origin(data, iden
         assert f.stores.database.active_generation(ACCOUNT) is None
     else:
         ticket = complete(c, c.begin(ACCOUNT, profile, references, intent=str(uuid4())))
-        output = c.finish(ticket)
+        c.finish(ticket)
+        with repo.database.read() as db:
+            assert len(_canonical(db, ACCOUNT, {}).recovery['references']) == 2
+            assert db.execute('SELECT count(*) FROM knowledge_members').fetchone()[0] == 4
         with c.projections.database.read() as db:
-            assert db.execute('SELECT count(*) FROM nlp_record_origins').fetchone()[0] == 4
-            assert len(checked_snapshot(db, output['snapshot'])['records']) == 2
+            assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='record'").fetchone()[0] == 2
 
 
 def test_original_presentation_and_unavailable_normalization_do_not_relabel_saved_view(data):
-    from app.analytics.nlp_read_projection import frozen_labels
+    from app.nlp.presentation import frozen_labels
     c, refs = prepare(data)
     profile = data[4]
     labels = json.dumps(frozen_labels(profile, lambda identity: None if identity['task_contract'] == 'concept_mentions.v1'
         else {**identity, 'display_label': 'Frozen label'})).encode()
     first = c.finish(complete(c, c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), presentation=labels)))
-    second = c.finish(complete(c, c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=b'unsupported-original-policy')))
-    assert second['literal_availability'] == 'unavailable'
-    with c.projections.database.read() as db:
-        old_labels = checked_snapshot(db, first['snapshot'])['read_inventory']['labels']
+    with c.repository.database.read() as db:
+        old_labels = _labels(_canonical(db, ACCOUNT, {})).values()
         assert any(x['display_label'] == 'Frozen label' for x in old_labels)
         assert any(x['label_status'] == 'id_only' for x in old_labels)
-        assert all(x['label_status'] == 'id_only' for x in checked_snapshot(db, second['snapshot'])['read_inventory']['labels'])
+    second = c.finish(complete(c, c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=b'unsupported')))
+    assert second['literal_availability'] == 'unavailable'
+    assert first['publication'] != second['publication']
+    with c.repository.database.read() as db:
+        assert all(x['label_status'] == 'id_only' for x in _labels(_canonical(db, ACCOUNT, {})).values())
 
 
 @pytest.mark.parametrize('literal', [False, True])
@@ -311,7 +413,7 @@ def test_real_dependency_mutations_share_visibility_gate_across_facades(data, li
                 'issued_at': 900, 'expires_at': 2000, 'profiles': [],
                 'withdrawals': [profile.identity_digest()]}), typ=CATALOG_TYPE))
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with (c.literal_visibility(ticket) if literal else c.visibility(ticket)):
+        with (c.commit_guard(ticket) if literal else c.visibility(ticket)):
             future = pool.submit(change)
             assert contended.wait(3)
             assert not future.done()
@@ -321,77 +423,68 @@ def test_real_dependency_mutations_share_visibility_gate_across_facades(data, li
 
 
 @pytest.mark.parametrize('damage', ['malformed', 'extra', 'digest', 'source'])
-def test_literal_exact_raw_intake_remains_source_and_digest_checked(data, damage):
-    from app.analytics.nlp_literals import capture_record
-    from app.analytics.canonical_source import read_transaction_evidence
-    from app.nlp import v2
+def test_recovery_refuses_damaged_captured_members_before_publication(data, damage, monkeypatch):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from tests.test_report_maintenance import Lifecycle
+
     c, refs = prepare(data)
-    f, repo, _, members, profile, frames, _ = data
-    c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
-    raw = frames[0]
-    record = v2.read_record(raw)
-    with f.repositories.database.read() as db:
-        source = read_transaction_evidence(db, ACCOUNT, members[0].location.model_dump(), repo.source_guard.budget())
-    digest = hashlib.sha256(raw).hexdigest()
-    if damage == 'malformed':
-        raw = b'{'
-    elif damage == 'extra':
-        value = json.loads(raw); value['extra'] = True; raw = json.dumps(value).encode()
-        digest = hashlib.sha256(raw).hexdigest()
-    elif damage == 'digest':
-        raw += b' '
-    else:
-        with f.repositories.database.read() as db:
-            source = read_transaction_evidence(db, ACCOUNT, members[1].location.model_dump(), repo.source_guard.budget())
-    with f.stores.database.transaction() as db, pytest.raises((ValueError, LiteralIntegrityError)):
-        capture_record(db, profile, source, record, digest, record_bytes=raw)
+    f, repo, _, _, profile, frames, _ = data
+    c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
+    maintenance = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    capture = maintenance._capture
+
+    def damaged(*args):
+        batch = capture(*args)
+        child, = batch.children.values()
+        row = dict(child.sources[0])
+        if damage == 'malformed':
+            row['record'] = b'{'
+        elif damage == 'extra':
+            row['record'] = json.dumps(dict(json.loads(frames[0]), extra=True)).encode()
+        elif damage == 'digest':
+            row['record'] += b' '
+        else:
+            row['message_id'] = child.sources[1]['message_id']
+        child.sources[0] = row
+        return batch
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, '_capture', damaged)
+        assert maintenance.run(ACCOUNT).reason == 'report_recovery_invalid'
+    with f.stores.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+    assert maintenance.run(ACCOUNT).findings == 4
 
 
 @pytest.mark.parametrize('reuse', [False, True])
-def test_expiry_after_actual_literal_writer_acquisition_cannot_seal_or_reuse(data, reuse, monkeypatch):
-    from app.analytics import nlp_literals as literals
+def test_expiry_after_actual_writer_or_reader_acquisition_refuses(data, reuse, monkeypatch):
     c, refs = prepare(data)
     f, _, _, _, profile, _, _ = data
-    ticket = complete(c, c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES))
+    ticket = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
     if reuse:
-        c.finish(ticket)
+        ticket = complete(c, ticket)
     with c.projections.database.read() as db:
-        before = [tuple(r) for r in db.execute("SELECT * FROM nlp_literal_publications WHERE state='sealed'")]
+        before = [tuple(r) for r in db.execute('SELECT * FROM nlp_report_state')]
     expires = f.clock.now + timedelta(seconds=1)
     c.policy = replace(c.policy, expires_at=expires)
-    armed, entered = [], []
-    if reuse:
-        checked = literals.checked_publication
-        def arm_reuse(*args, **kwargs):
-            result = checked(*args, **kwargs)
-            armed.append(True)
-            return result
-        monkeypatch.setattr(literals, 'checked_publication', arm_reuse)
-    else:
-        rows = literals._rows
-        def arm_seal(db, table, *args, **kwargs):
-            result = rows(db, table, *args, **kwargs)
-            if table == 'nlp_literal_publication_batches':
-                armed.append(True)
-            return result
-        monkeypatch.setattr(literals, '_rows', arm_seal)
-    transaction = c.projections.database.transaction
+    entered = []
+    method = 'read_snapshot' if reuse else 'transaction'
+    original = getattr(c.projections.database, method)
+
     @contextmanager
-    def writer(*args, **kwargs):
-        with transaction(*args, **kwargs) as db:
-            if armed and not entered:
-                # The real SQLite writer is held; no authorization has run in it yet.
-                entered.append(True)
-                f.clock.now = expires + timedelta(seconds=1)
+    def expire(*args, **kwargs):
+        with original(*args, **kwargs) as db:
+            entered.append(True)
+            f.clock.now = expires + timedelta(seconds=1)
             yield db
-    monkeypatch.setattr(c.projections.database, 'transaction', writer)
-    with pytest.raises(LiteralIntegrityError) as refused:
-        c.finish(ticket)
+
+    monkeypatch.setattr(c.projections.database, method, expire)
+    with pytest.raises(ValueError, match='nlp_recovery_read_expired'):
+        c.finish(ticket) if reuse else c.step(ticket)
     assert entered == [True]
-    assert str(refused.value.__cause__) == 'nlp_recovery_read_expired'
     with c.projections.database.read() as db:
-        assert [tuple(r) for r in db.execute("SELECT * FROM nlp_literal_publications WHERE state='sealed'")] == before
-        assert not db.execute("SELECT 1 FROM nlp_literal_publications WHERE state='building'").fetchone()
+        assert [tuple(r) for r in db.execute('SELECT * FROM nlp_report_state')] == before
 
 
 @pytest.mark.parametrize('boundary', ['begin_expiry', 'begin_epoch', 'visibility_expiry', 'literal_source_expiry'])
@@ -426,7 +519,7 @@ def test_fresh_read_authorization_after_owner_or_source_guard_wait(data, boundar
     def operation():
         if begins:
             return c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
-        with (c.literal_visibility(ticket) if boundary == 'literal_source_expiry' else c.visibility(ticket)):
+        with (c.commit_guard(ticket) if boundary == 'literal_source_expiry' else c.visibility(ticket)):
             yielded.set()
     with ThreadPoolExecutor(max_workers=1) as pool:
         with held:
@@ -443,3 +536,77 @@ def test_fresh_read_authorization_after_owner_or_source_guard_wait(data, boundar
     if begins:
         with c.projections.database.read() as db:
             assert not db.execute('SELECT 1 FROM nlp_accounts').fetchone()
+
+
+def test_recovery_rechecks_canonical_choice_even_if_the_mirror_lags(data):
+    c, refs = prepare(data)
+    profile = data[4]
+    intent = str(uuid4())
+    ticket = c.begin(ACCOUNT, profile, refs, intent=intent, normalization=_POLICY_BYTES)
+    installation = c.policy.identity_authority.installation_id
+
+    def choice():
+        with c.repository.database.read() as db:
+            row = db.execute(
+                "SELECT selection_version,state,enrollment_id,profile_sha256,recovery_intent,selection_binding "
+                "FROM findings_selections WHERE creator_account_id=? AND installation_id=?",
+                (ACCOUNT, installation),
+            ).fetchone()
+            return tuple(row) if row else None
+
+    first = choice()
+    assert first and first[1:5] == ('selected', None, profile.identity_digest(), intent)
+    assert json.loads(first[5])['references'] == [list(pair) for pair in refs]
+    assert c.begin(ACCOUNT, profile, refs, intent=intent, normalization=_POLICY_BYTES) == ticket
+    assert choice() == first
+    with pytest.raises(ValueError, match='intent_conflict'):
+        c.begin(ACCOUNT, profile, refs, intent=intent)
+    with pytest.raises(ValueError, match='selection_changed'):
+        c.step(replace(ticket, normalization=None))
+    with c.repository.database.transaction() as db:
+        db.execute("UPDATE findings_selections SET selection_version=selection_version+1, "
+                   "state='removed',profile_sha256=NULL,selection_binding=NULL")
+    assert c.findings.state(ACCOUNT)['mode'] == 'paused'
+    with pytest.raises(ValueError, match='selection_changed'):
+        c.step(ticket)
+    with pytest.raises(ValueError, match='intent_stale'):
+        c.begin(ACCOUNT, profile, refs, intent=intent)
+    updated = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
+    assert choice()[0] > first[0] + 1
+    assert choice()[4] == updated.intent
+    with pytest.raises(ValueError, match='selection_changed'):
+        c.step(ticket)
+
+
+def test_removing_recovered_view_survives_loss_of_the_projection(data):
+    c, refs = prepare(data)
+    f, repo, _, _, profile, _, _ = data
+    ticket = c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
+    with c.authority.gate:
+        c.findings.mode(ACCOUNT, 'removed')
+    path = f.stores.database.path
+    f.stores.projections.close()
+    for suffix in ('', '-wal', '-shm'):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    f.stores = create_analytics_stores('sqlite', projections_path=path,
+        canonical_database=f.repositories.database, activation=f.repositories.projection_activation,
+        canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now)
+    recreated = RecoveryCoordinator(repo, c.authority, f.source, f.stores.projections,
+        policy=c.policy, clock=lambda: f.clock.now)
+    with pytest.raises(ValueError, match='intent_stale'):
+        recreated.begin(ACCOUNT, profile, refs, intent=ticket.intent)
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from tests.test_report_maintenance import Lifecycle
+    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    assert reports.run(ACCOUNT).reconstructed
+    with f.stores.database.read() as db:
+        assert not db.execute("SELECT 1 FROM nlp_accounts").fetchone()
+        assert tuple(db.execute('SELECT selection_state,availability FROM nlp_report_state').fetchone()) == (
+            'removed', 'unavailable')
+        assert not db.execute('SELECT 1 FROM nlp_report_sources').fetchone()
+    fresh = recreated.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
+    assert fresh.intent != ticket.intent
+    assert recreated.findings.state(ACCOUNT)['mode'] == 'paused'
+    assert reports.run(ACCOUNT).reconstructed
+    with f.stores.database.read() as db:
+        assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='record'").fetchone()[0] == 2

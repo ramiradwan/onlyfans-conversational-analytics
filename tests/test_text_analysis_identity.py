@@ -28,7 +28,8 @@ class NoTransport:
 
 
 def make_identity_fixture(path, *, scope=None, creator_account_id='account', principal_id='person',
-                          role='creator', authentication=None, now=NOW, grant_id_offset=0):
+                          role='creator', authentication=None, now=NOW, grant_id_offset=0,
+                          additional_accounts=(), reuse_credential=False):
     clock = SimpleNamespace(now=now)
     auth = authentication or SQLiteAuthenticationStore(path, clock=lambda:clock.now)
     bundle = signed_bundle(iat=int(now.timestamp()) - 60)
@@ -50,7 +51,7 @@ def make_identity_fixture(path, *, scope=None, creator_account_id='account', pri
             payload.update(creator_account_id=creator_account_id,
                            sub=f"installation:{scope['installation_id']}:creator:{creator_account_id}")
         else:
-            payload['allowed_creator_account_ids'] = [creator_account_id]
+            payload['allowed_creator_account_ids'] = [creator_account_id, *additional_accounts]
         purpose = 'membership' if kind == 'membership_snapshot' else 'installation-binding'
         trust = next(row for row in bundle.trust_set['keys'] if row['purpose'] == purpose)
         protected_type = {'installation_grant':'installation', 'membership_snapshot':'membership',
@@ -61,12 +62,13 @@ def make_identity_fixture(path, *, scope=None, creator_account_id='account', pri
     grants = verifier._verify_bundle(tokens, grant_types=ACCOUNT_AUTHORITY_GRANT_TYPES,
         organization_id=scope['organization_id'], installation_id=scope['installation_id'], key=key, identity=identity)
     auth.record_verified_grants(grants)
-    private = ec.generate_private_key(ec.SECP256R1())
     credential_id = 'identity-credential-' + principal_id
-    auth.register_webauthn_credential(WebAuthnCredential(credential_id, principal_id, grants[0].issuer,
-        grants[0].subject, scope['installation_id'],
-        private.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo),
-        0, now))
+    if not reuse_credential:
+        private = ec.generate_private_key(ec.SECP256R1())
+        auth.register_webauthn_credential(WebAuthnCredential(credential_id, principal_id, grants[0].issuer,
+            grants[0].subject, scope['installation_id'],
+            private.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo),
+            0, now))
     session = auth.issue_bridge_session(BridgeSessionIssue(credential_id, principal_id, creator_account_id, role,
         now + timedelta(minutes=10), tuple(grant.reference_id for grant in grants)))
     policy = auth.read_bridge_session(session.session_value).policy

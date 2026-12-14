@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
-import { findingsBaseline } from '../analytics';
+import { findingsScope } from '../analytics';
 import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
 import { readRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
 import { ReadingRate } from '../analytics/recurringReadingRate';
-import { useAnalyticsStore } from '../store/analyticsStore';
+import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore } from '../store/transportStore';
 import { useUserRole } from '../store/userStore';
@@ -34,11 +34,10 @@ export function useRecurringAccess() {
   return { account, scope, client, access: pilot?.scope === scope ? pilot.value : null, checkAccess };
 }
 
-export function useFindingsBaseline() {
-  const state = useAnalyticsStore(store => store.state);
+export function useFindingsScope() {
+  const publication = useAnalyticsStore(store => store.publication);
   const range = useAnalyticsStore(store => store.dateRange);
-  return useMemo(() => (state.status === 'model' || state.status === 'baseline') && !state.isRefreshing
-    ? findingsBaseline(state.data, range) : null, [state, range]);
+  return useMemo(() => publication ? findingsScope(publication, range) : null, [publication, range]);
 }
 
 type Observation = { key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };
@@ -46,7 +45,7 @@ type Observation = { key: string; read: ProgressRead; minutes: number | null; lo
 let activeRate: { scope: string; rate: ReadingRate } | null = null;
 export function useRecurringReport(account: string, scope: string, profile: string,
   client: RecurringMentionsClient, onDenied: () => void, includeEarlyRows = true) {
-  const baseline = useFindingsBaseline();
+  const baseline = useFindingsScope();
   const key = JSON.stringify([scope, profile]);
   const [observed, setObserved] = useState<Observation | null>(null);
   const latest = useRef<Observation | null>(null);
@@ -92,21 +91,26 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     void poll();
     return () => { controller.abort(); clearTimeout(timer); wake.current = null; };
   }, [account, key, profile, onDenied]);
-  const generation = baseline?.projection_generation;
-  const previousGeneration = useRef(generation);
+  const publicationId = baseline?.publication_id;
+  const previousPublication = useRef(publicationId);
   useEffect(() => {
-    if (generation !== undefined && generation !== previousGeneration.current) wake.current?.();
-    previousGeneration.current = generation;
-  }, [generation]);
+    if (publicationId && publicationId !== previousPublication.current) wake.current?.();
+    previousPublication.current = publicationId;
+  }, [publicationId]);
   const value = observed?.key === key ? observed : null;
   const current = value?.read.kind === 'current' ? value.read.value : null;
   // A published phrase and its quote must belong to this enrollment and the
   // same saved sources as the scan. Discovering or settling work grants no row.
   const settled = current?.scan_complete && !current.pending && !current.running
-    && current.notification_revision === current.acknowledged_revision;
-  const source = current && (includeEarlyRows || settled) && baseline?.source_revision === current.source_revision ? baseline : null;
-  const pageKey = source && current ? JSON.stringify([key, current.enrollment_id, source.account_ref,
-    source.projection_generation, source.projection_digest, current.acknowledged_revision]) : null;
+    && current.current_publication_id !== null && current.current_publication_id === publicationId;
+  useEffect(() => {
+    if (current?.current_publication_id && current.current_publication_id !== publicationId) {
+      void analyticsStoreActions.refreshFindings();
+    }
+  }, [current, publicationId]);
+  const source = current && (includeEarlyRows || settled) && baseline?.source_revision === current.source_revision
+    && baseline.profile_sha256 === 'sha256:' + profile && baseline.account_ref === current.account_ref ? baseline : null;
+  const pageKey = source && current ? JSON.stringify([key, current.enrollment_id, source.account_ref, source.publication_id]) : null;
   const [first, setFirst] = useState<{ key: string; page: RecurringReport } | null>(null);
   useEffect(() => {
     if (!source || !pageKey) { setFirst(null); return; }

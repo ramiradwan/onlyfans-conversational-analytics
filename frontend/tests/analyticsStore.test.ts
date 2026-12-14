@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AnalyticsClientError, type AnalyticsUpdateDocument } from '../src/analytics';
 import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
+import { identity } from '../src/story-only/findingsFixtures';
 import { analyticsUpdateFixture } from './analyticsFixture';
 
 function deferred<T>() {
@@ -126,6 +127,41 @@ it('retires old publication callbacks and reads on disconnect before reopening f
   expect(fetchUpdate).toHaveBeenCalledTimes(3);
   store.getState().actions.deactivate();
   expect(closes[1]).toHaveBeenCalledOnce();
+});
+
+it('coalesces report notices independently and rejects a late response from a closed session', async () => {
+  vi.useFakeTimers();
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1'); source.setConnection('connected');
+  const reports: (() => void)[] = [];
+  const subscribePublications = (_graph: () => void, _reconnect?: () => void, report?: () => void) => {
+    reports.push(report!); return vi.fn();
+  };
+  const pending = deferred<typeof identity>();
+  const late = deferred<typeof identity>();
+  const readPublication = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(identity)
+    .mockReturnValueOnce(late.promise).mockRejectedValue(new Error('denied'));
+  const fetchUpdate = vi.fn().mockResolvedValue(analyticsUpdateFixture());
+  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications, readPublication });
+  await store.getState().actions.activate();
+  reports[0](); reports[0](); reports[0]();
+  expect(readPublication).toHaveBeenCalledOnce();
+  expect(readPublication.mock.calls[0][1].aborted).toBe(false);
+  pending.resolve(identity); await vi.advanceTimersByTimeAsync(0);
+  expect(readPublication).toHaveBeenCalledTimes(2);
+  expect(fetchUpdate).toHaveBeenCalledOnce();
+  expect(store.getState().publication).toEqual(identity);
+  reports[0]();
+  source.setConnection('disconnected');
+  expect(readPublication.mock.calls[2][1].aborted).toBe(true);
+  expect(store.getState().publication).toBeNull();
+  source.bindAccount('creator-2'); source.setConnection('connected');
+  late.resolve(identity); reports[0]();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(readPublication).toHaveBeenCalledTimes(4);
+  expect(readPublication.mock.calls[3][0]).toBe('creator-2');
+  expect(store.getState().publication).toBeNull();
+  store.getState().actions.deactivate();
 });
 
 function baseline(document: AnalyticsUpdateDocument): AnalyticsUpdateDocument {

@@ -26,7 +26,7 @@ sidecar keeps its unknown interpretation and cannot substitute for this field.
 Text findings exclude supported system events before selecting the latest 32
 preview messages and when checking saved evidence. Records of unknown kind
 remain eligible for text analysis. Source retrieval and surrounding stored
-entries in `analytics-evidence-context.v1` retain platform notices.
+entries in `analytics-evidence-context.v2` retain platform notices.
 
 The conversation graph omits supported system events before deriving message
 nodes, speaker relations, literal entities and message order. The same selection

@@ -7,7 +7,7 @@ from app.analytics.nlp_processing import execution_slot, infer_source
 from app.analytics.nlp_preview import PreviewAccumulator
 from app.nlp.profiles import AnalysisProfile
 from tests.test_nlp_preview import case
-from tests.test_nlp_processing_publication import ConformanceAdapter
+from tests.test_nlp_processing_publication import ConformanceAdapter, failed_response
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -28,16 +28,24 @@ def test_split_interruption_never_fabricates_missing_task_results():
     profile = AnalysisProfile.model_validate_json((Path(__file__).resolve().parents[1] /
         'shared/nlp/v2/fixtures/split-profile.json').read_bytes())
     execute = ConformanceAdapter(profile)
-    result = infer_source(profile, case()[3][0], execute,
-        cancelled=lambda: bool(execute.requests), remaining_ms=lambda: 1000)
+    replies = []
+    def interrupted(request, cancelled):
+        replies.append(execute(request, cancelled))
+        return replies[-1]
+    result = infer_source(profile, case()[3][0], interrupted,
+        cancelled=lambda: bool(replies), remaining_ms=lambda: 1000)
     assert result is False and len(execute.requests) == 1
 
 
-def test_worker_failure_fallback_remains_truthful_for_licensed_consumer():
+def test_failed_dispatch_cannot_supply_a_result_and_typed_failure_is_preserved():
     _, profile, _, messages = case()
     def failed(request, cancelled):
         raise ValueError('worker_unavailable')
-    results = infer_source(profile, messages[0], failed, cancelled=lambda: False, remaining_ms=lambda: 1000)
+    with pytest.raises(ValueError, match='worker_unavailable'):
+        infer_source(profile, messages[0], failed, cancelled=lambda: False, remaining_ms=lambda: 1000)
+    adapter = ConformanceAdapter(profile)
+    results = infer_source(profile, messages[0], lambda *args: failed_response(adapter(*args)),
+                           cancelled=lambda: False, remaining_ms=lambda: 1000)
     assert all(result.payload.outcome == 'failed' and result.payload.reason == 'worker_failure'
                and not result.payload.findings for result in results)
 
@@ -246,7 +254,7 @@ def catalogue_preview_execution(tmp_path, request):
 
 def test_actual_preview_freezes_verified_catalogue_names_after_preparation(catalogue_preview_execution, monkeypatch):
     from contextlib import contextmanager
-    from app.analytics.nlp_read_projection import frozen_labels
+    from app.nlp.presentation import frozen_labels
     x = catalogue_preview_execution
     events = []
     ready = x.dependencies.ready
@@ -319,7 +327,7 @@ def test_actual_preview_refuses_corrupt_catalogue_without_spend(catalogue_previe
 
 
 def test_actual_legacy_preview_keeps_id_only_labels(preview_execution):
-    from app.analytics.nlp_read_projection import frozen_labels
+    from app.nlp.presentation import frozen_labels
     x = preview_execution
     result = x.compute.run(x.binding)
     shown = x.service.read_shown(x.http_policy(), result.contribution_id)

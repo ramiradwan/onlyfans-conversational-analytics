@@ -6,8 +6,8 @@ export const literalsRequest: LiteralsRequest = { baseline: findingsRequest.base
   row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, node_id: null, expected_normalization_sha256: null };
 export function literalsResponse(request = literalsRequest): LiteralFindings {
   const source = findingsResponse({ ...findingsRequest, baseline: request.baseline, direction: request.direction, conversation_ref: request.conversation_ref });
-  const { processing_mode: _mode, conversation_page: _conversations, comparison: _comparison, tasks, ...identity } = source;
-  void _mode; void _conversations; void _comparison;
+  const { publication, presentation, requested_window, effective_window, direction, conversation_ref, tasks } = source;
+  const identity = { publication, presentation, requested_window, effective_window, direction, conversation_ref };
   const task = { ...structuredClone(tasks[1]), task: 'concept_mentions' as const, task_contract: 'concept_mentions.v1' as const };
   task.rows[0].occurrences = 4; task.rows[0].supporting_messages = 2;
   task.rows[0].partial_supporting_messages = 1;
@@ -20,7 +20,7 @@ export function literalsResponse(request = literalsRequest): LiteralFindings {
   const evidence = [{ node_id: first, span: { start: 5, end: 9 } }, { node_id: first, span: { start: 14, end: 18 } }, { node_id: second, span: { start: 19, end: 24 } }]
     .filter((e) => request.node_id === null || request.node_id === e.node_id)
     .map((e) => ({ node_id: e.node_id, category_id: base.category_id, assessment: 'complete' as const, reference: { ...reference, span: e.span } }));
-  return structuredClone({ ...identity, schema_version: 'analytics-literals.v1', category_filter: request.category_filter, node_id: request.node_id,
+  return structuredClone({ ...identity, schema_version: 'analytics-literals.v2', category_filter: request.category_filter, node_id: request.node_id,
     availability: 'available', unavailable_reason: null, normalization_sha256: `sha256:${'4'.repeat(64)}`,
     normalization_policy: { policy_id: 'synthetic.literal-policy', revision: 'one', sha256: '4'.repeat(64) }, extraction: task,
     normalization_coverage: { eligible_occurrences: 4, mapped_occurrences: 3, unrepresentable_occurrences: 1, supporting_messages: 2 },

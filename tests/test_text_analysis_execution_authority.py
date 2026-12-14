@@ -36,6 +36,10 @@ CASES = json.loads((Path(__file__).resolve().parents[1] / 'contracts/text-analys
 
 @pytest.fixture
 def basis(tmp_path):
+    return make_authority_basis(tmp_path)
+
+
+def make_authority_basis(tmp_path):
     auth = SQLiteAuthenticationStore(tmp_path / 'auth.sqlite3', clock=lambda: NOW)
     store = TextAnalysisAuthorityStore(auth)
     trust, schemas = fixture_trust(environment='test'), TextAnalysisSchemas()

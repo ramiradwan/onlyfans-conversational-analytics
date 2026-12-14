@@ -164,6 +164,36 @@ def test_canonical_read_model_ownership_allows_other_ingestion_symbols() -> None
     )
 
 
+def test_report_reads_use_one_publication_boundary() -> None:
+    analytics = ROOT / "app" / "analytics"
+    for module, methods in {
+        "nlp_read_projection": {"read": "read_page"},
+        "recurring_mentions": {"read": "read_page"},
+        "nlp_report_read": {"read_page": "read_report", "resolve_report": "read_report"},
+    }.items():
+        tree = ast.parse((analytics / f"{module}.py").read_text(encoding="utf-8"))
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        for name, owner in methods.items():
+            calls = [node.func.id for node in ast.walk(functions[name])
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+            assert calls.count(owner) == 1, (module, name, calls)
+
+    retired = {"FrozenFindingsPipeline", "checked_snapshot", "nlp_contribution_replay",
+               "nlp_contribution_origins", "nlp_reclamation"}
+    for path in analytics.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if not any(symbol in text for symbol in retired):
+            continue
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.alias)):
+                assert node.name.split(".")[-1] not in retired, path.name
+            elif isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[-1] not in retired, path.name
+            elif isinstance(node, ast.Attribute):
+                assert node.attr not in retired, path.name
+
+
 def test_canonical_persistence_no_upward_contract() -> None:
     """Contract A: Core canonical persistence modules must not import analytics, services, API, provisioning, or transport."""
     result = run_import_linter(

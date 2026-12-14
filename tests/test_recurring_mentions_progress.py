@@ -15,7 +15,7 @@ from app.api.endpoints import paid_insights
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 from tests.continuous_analytics_fixture import ACCOUNT, advance, insert_message
 from tests.test_history_kind_adoption import synthetic_kind
-from tests.test_nlp_processing_publication import ConformanceAdapter
+from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies
 from tests.test_text_analysis_enrollment_runtime import verified_grants
 from tests.text_analysis_execution_fixture import (
     close_execution_fixture, command, execution_http_client, make_execution_fixture,
@@ -57,7 +57,7 @@ def runner(x):
     x.service.command(x.http_policy(), command(x))
     owner = x.service.bind_current(x.service.current_locators()[0]).execution
     return FindingsRunner(x.source, x.f.stores.projections, authorize=lambda _account: None,
-        execution_ready=lambda _profile: True, adapter=ConformanceAdapter(x.profile),
+        dependencies=FixtureDependencies(ConformanceAdapter(x.profile)),
         clock=lambda: x.f.clock.now, lease_clock=lambda: x.f.clock.now.timestamp(), canonical_execution=owner)
 
 
@@ -333,20 +333,43 @@ def test_progress_assessed_and_abandoned_partition(scope):
     for _ in range(5):
         if read(x).assessed == 1:
             break
-        work.process_one(ACCOUNT)
+        work.process_batch(ACCOUNT, maximum=1)
     done = read(x)
     assert done.pending == done.running == 0
     assert done.assessed == done.unreadable == 1 and done.discovered == 2
-    assert done.notification_revision > done.acknowledged_revision
-    work.findings.acknowledge(ACCOUNT, done.notification_revision - 1)
-    assert read(x).acknowledged_revision == done.acknowledged_revision
+    assert done.current_publication_id is None
+
+
+def test_progress_offers_only_the_current_acknowledged_report(scope, monkeypatch):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from tests.test_report_maintenance import Lifecycle
+
+    x = scope
+    work = runner(x)
+    work.reconcile(ACCOUNT)
+    owner = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections),
+                              clock=lambda: x.f.clock.now.timestamp())
+    assert owner.run(ACCOUNT).outcome == 'applied'
+    first = read(x).current_publication_id
+    assert first
+    assert work.process_batch(ACCOUNT, maximum=1)
+    assert read(x).current_publication_id is None
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, '_acknowledge', lambda *args: 0)
+        assert owner.run(ACCOUNT).outcome == 'applied'
+        assert read(x).current_publication_id is None
+    assert owner.run(ACCOUNT).outcome == 'applied'
+    second = read(x).current_publication_id
+    assert second and second != first
+    with x.f.stores.database.read() as db:
+        assert db.execute('SELECT publication_id FROM nlp_report_state').fetchone()[0] == second
 
 
 def test_partly_read_messages_can_still_support_a_saved_phrase(scope):
     x = scope
     work = runner(x)
     work.reconcile(ACCOUNT)
-    original = work.adapter
+    original = work.dependencies.adapter
 
     def partial(request, cancelled):
         response = json.loads(original(request, cancelled))
@@ -359,12 +382,21 @@ def test_partly_read_messages_can_still_support_a_saved_phrase(scope):
                     payload["coverage"]["examined"] = []
         return json.dumps(response).encode()
 
-    work.adapter = partial
-    while work.process_one(ACCOUNT):
+    work.dependencies.adapter = partial
+    while work.process_batch(ACCOUNT, maximum=1):
         pass
     result = read(x)
     assert result.partly_read == result.discovered == 2
     assert result.pending == result.running == result.assessed == result.unreadable == 0
+    work.dependencies.adapter = lambda *a, **k: pytest.fail("repeated inference")
+    with work.findings.database.transaction() as db:
+        db.execute("DELETE FROM nlp_queue_positions")
+    with pytest.raises(ValueError):
+        read(x)
+    work.reconcile(ACCOUNT)
+    recovered = read(x)
+    assert recovered.partly_read == 2 and recovered.scan_complete
+    assert x.f.stores.projections.get(ACCOUNT) is None
 
 
 def test_http_progress_access_and_changed_scan_refusal(scope):
@@ -378,7 +410,7 @@ def test_http_progress_access_and_changed_scan_refusal(scope):
         work.reconcile(ACCOUNT)
         result = client.get(PATH)
         assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
-        assert result.json()["schema_version"] == "recurring-views-progress.v1"
+        assert result.json()["schema_version"] == "recurring-views-progress.v2"
         assert result.json()["discovered"] == 2
         assert client.get(PATH, params={"account": "other"}).status_code == 422
         assert client.get(PATH, headers={"sec-fetch-site": "cross-site"}).status_code == 422

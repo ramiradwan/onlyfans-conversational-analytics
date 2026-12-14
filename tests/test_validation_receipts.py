@@ -158,22 +158,12 @@ def test_every_tracking_trigger_is_required(fixture):
     with fixture.stores.database.read() as db:
         names = [row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'generation_content_*'")]
-        # Catalogs 22 and 23 add four cleanup guards and one graph epoch guard.
-        # Catalog 26 adds six optional-findings content epoch triggers.
-        # Catalog 27 also tracks immutable membership and backfill progress.
-        # Catalog 28 tracks erasure progress and historical record bindings.
-        # Catalog 30 also tracks immutable findings source pages.
-        # Catalog 33 tracks all five literal payload tables.
-        literal_tables = ('nlp_literal_accounts', 'nlp_literal_derivations', 'nlp_literal_derivation_batches',
-                          'nlp_literal_publications', 'nlp_literal_publication_batches')
-        literal_names = {f'generation_content_{table}_{event}'
-                         for table in literal_tables for event in ('insert', 'update', 'delete')}
-        assert literal_names <= set(names)
-        origin_names = {f'generation_content_nlp_origins_{event}' for event in ('insert', 'delete')}
-        origin_names |= {f'generation_content_nlp_origin_epoch_{event}' for event in ('insert', 'update', 'delete')}
-        assert origin_names <= set(names)
-        assert len(set(names) - literal_names - origin_names) == 108
-        assert len(names) == 128
+        # Only the namespace and erasure state still affect the graph content stamp.
+        assert {name for name in names if name.startswith('generation_content_nlp_')} == {
+            f'generation_content_nlp_{table}_{event}'
+            for table in ('literal_accounts', 'erasure') for event in ('insert', 'update', 'delete')
+        }
+        assert len(names) == 92
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)

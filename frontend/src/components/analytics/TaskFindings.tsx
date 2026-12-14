@@ -6,8 +6,8 @@ import { useStore } from 'zustand';
 import { ChartPanel } from './ChartPanel';
 import { LiteralFindings } from './LiteralFindings';
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
-import type { FindingsBaseline } from '../../analytics/analyticsReadModel';
-import { findingsTaskAvailability, type FindingsCategoryFilter, type FindingsDirection, type FindingsResponse, type FindingsTask, type NavigationDeclaration, type NavigationGroupRow } from '../../analytics/findingsContract';
+import { type FindingsCategoryFilter, type FindingsDirection, type FindingsResponse, type FindingsTask, type NavigationDeclaration, type NavigationGroupRow } from '../../analytics/findingsContract';
+import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatRatioPercent } from '../../analytics/formatAnalytics';
 import { createFindingsStore, findingsBinding, type createFindingsPresentation, type FindingsStore } from '../../store/findingsStore';
 import type { LiteralsStore } from '../../store/literalsStore';
@@ -198,7 +198,7 @@ function FindingsSummary({ result, title, first, navigation, onCategory, selecte
 }
 
 interface Props {
-  baseline: FindingsBaseline | null; controller?: FindingsStore; literalsController?: LiteralsStore;
+  baseline: FindingsScope | null; controller?: FindingsStore; literalsController?: LiteralsStore;
   presentation?: ReturnType<typeof createFindingsPresentation>;
   transport?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
   onRefreshBaseline?: () => Promise<void>;
@@ -259,7 +259,7 @@ function FindingsSession({ baseline, controller, literalsController, presentatio
   const result = state.binding === binding ? state.result : null;
   const firstInsight = result !== null && state.firstInsight;
   const insightTitle = firstInsight ? 'Your first insights are ready' : 'Insights';
-  const navigation = result?.schema_version === 'analytics-findings.v4' ? result.navigation : null;
+  const navigation = result?.view === 'grouped' ? result.navigation : null;
   const currentNavigation = navigation?.availability === 'available' && navigation.declaration
     ? { declaration: navigation.declaration, rows: navigation.current } : null;
   const unpinned = navigation?.availability === 'not_declared';
@@ -371,7 +371,7 @@ function FindingsSession({ baseline, controller, literalsController, presentatio
       {unpinned && <Box><Typography>Use a flat view to browse additional source or conversation pages.</Typography>
         <Button onClick={() => { store.actions.invalidate(); setView(null); }}>Use flat categories</Button></Box>}
       </Panel>
-      {findingsTaskAvailability(result).map((item) => item.availability === 'declared'
+      {result.task_availability.map((item) => item.availability === 'declared'
         ? <TaskSection key={item.task} task={result.tasks.find((task) => task.task === item.task)!} onCategory={selectCategory} selected={category?.filter}
             navigation={currentNavigation} />
         : <ChartPanel key={item.task} title={taskLabel(item.task)}>

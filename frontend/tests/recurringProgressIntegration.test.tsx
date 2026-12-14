@@ -18,26 +18,29 @@ import { ReportOverviewRow } from '../src/components/dashboard/ReportOverviewRow
 import * as reportHooks from '../src/hooks/useRecurringReport';
 import { nlpDependenciesApi, type NlpDependencyStatus, type ReportModelProgress } from '../src/services/nlpDependenciesApi';
 import { textAnalysisApi } from '../src/services/textAnalysisApi';
-import { setAnalyticsStoryState } from '../src/store/analyticsStore';
+import { analyticsStore, setAnalyticsStoryState } from '../src/store/analyticsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
 import { storyModelAnalyticsModel } from '../src/story-only/analyticsFixtures';
-import { findingsAccount, findingsBaselineFixture as baseline, findingsSource, findingsSourceText } from '../src/story-only/findingsFixtures';
+import { identity, findingsAccount, findingsBaselineFixture as baseline, findingsSource, findingsSourceText } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
 import AnalyticsView from '../src/views/AnalyticsView';
 
-const profile = 'a'.repeat(64);
+const profile = identity.profile_sha256.slice(7);
+const later = { ...identity, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
 const progress: RecurringProgress = {
-  schema_version: 'recurring-views-progress.v1', account_ref: baseline.account_ref, profile_sha256: profile,
+  schema_version: 'recurring-views-progress.v2', account_ref: baseline.account_ref, profile_sha256: profile,
   enrollment_id: 'invented-enrollment', source_revision: baseline.source_revision, mode: 'enabled', scan_complete: true,
-  discovered: 3, pending: 0, running: 1, assessed: 2, partly_read: 0, unreadable: 0, notification_revision: 8, acknowledged_revision: 7,
+  discovered: 3, pending: 0, running: 1, assessed: 2, partly_read: 0, unreadable: 0, current_publication_id: null,
 };
 let restore: () => void;
 beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto);
-  restore = setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
-    data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision,
-      projectionGeneration: baseline.projection_generation, projectionDigest: baseline.projection_digest } });
+  const previous = analyticsStore.getState().publication;
+  analyticsStore.setState({ publication: identity });
+  const reset = setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
+    data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision } });
+  restore = () => { reset(); analyticsStore.setState({ publication: previous }); };
 });
 afterEach(() => { cleanup(); restore(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
@@ -124,7 +127,7 @@ describe('saved report progress', () => {
   });
 
   it('opens the saved report automatically after publication acknowledges matching coverage', async () => {
-    const { client } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 });
+    const { client } = open({ ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id });
     await screen.findByText('Your full report is ready.');
     expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Back to progress' })).toBeNull();
@@ -139,7 +142,7 @@ describe('saved report progress', () => {
   });
 
   it('keeps partially read messages in report coverage and their verified phrases available', async () => {
-    const { client } = open({ ...progress, running: 0, partly_read: 1, acknowledged_revision: 8 });
+    const { client } = open({ ...progress, running: 0, partly_read: 1, current_publication_id: identity.publication_id });
     client.report.mockImplementation(async request => {
       const result = reportFixture(request);
       result.coverage = { ...result.coverage!, partial_messages: 1, uncertain_messages: 0 };
@@ -164,7 +167,7 @@ describe('saved report progress', () => {
   });
 
   it('offers Open report in Overview once the matching publication is available', async () => {
-    const { client } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 }, 'overview');
+    const { client } = open({ ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id }, 'overview');
     expect((await screen.findByRole('link', { name: 'Open report' })).getAttribute('href')).toBe('/analytics#recurring-report');
     expect(client.report).toHaveBeenCalledTimes(1);
   });
@@ -176,10 +179,10 @@ describe('saved report progress', () => {
     expect(screen.queryByRole('progressbar')).toBeNull();
   });
 
-  it('rejects counters from the wrong account, profile, or revision order', () => {
+  it('rejects counters from the wrong account, profile, or publication', () => {
     expect(() => parseRecurringProgress(progress, 'unrelated', profile)).toThrow();
     expect(() => parseRecurringProgress(progress, progress.account_ref, 'unrelated')).toThrow();
-    expect(() => parseRecurringProgress({ ...progress, acknowledged_revision: 9 }, progress.account_ref, profile)).toThrow();
+    expect(() => parseRecurringProgress({ ...progress, current_publication_id: 'invalid' }, progress.account_ref, profile)).toThrow();
     expect(() => parseRecurringProgress({ ...progress, discovered: 1 }, progress.account_ref, profile)).toThrow();
   });
 
@@ -236,7 +239,7 @@ describe('saved report progress', () => {
 
   it.each(['card', 'overview'] as const)('keeps verified progress and the open report in the %s through failed reads', async view => {
     const hook = captureReport();
-    const { fetcher } = open({ ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 }, view);
+    const { fetcher } = open({ ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id }, view);
     const ready = view === 'card' ? 'Your full report is ready.' : 'Full report ready';
     await screen.findByText(ready);
     if (view === 'card') {
@@ -308,10 +311,10 @@ describe('measured reading time', () => {
   });
 });
 
-const done: RecurringProgress = { ...progress, running: 0, unreadable: 1, acknowledged_revision: 8 };
+const done: RecurringProgress = { ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id };
 // One more message arrives, and reading it completes the report again.
-const restarted: RecurringProgress = { ...done, scan_complete: false, discovered: 4, pending: 1 };
-const finished: RecurringProgress = { ...done, discovered: 4, assessed: 3, notification_revision: 9, acknowledged_revision: 9 };
+const restarted: RecurringProgress = { ...done, current_publication_id: null, scan_complete: false, discovered: 4, pending: 1 };
+const finished: RecurringProgress = { ...done, discovered: 4, assessed: 3, current_publication_id: later.publication_id };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -325,7 +328,6 @@ function finishedReport(request: RecurringReportRequest, phrase = 'item') {
   result.coverage = { ...result.coverage!, eligible_messages: 4, complete_messages: 3 };
   if (phrase !== 'item') {
     const id = `sha256:${'7'.repeat(64)}`;
-    result.snapshot_sha256 = `sha256:${'6'.repeat(64)}`;
     result.row_page.items = result.row_page.items.map(row => ({ ...row, phrase_id: id, literal_key: phrase }));
     result.evidence_page.items = result.evidence_page.items.map(item => ({ ...item, phrase_id: id }));
   }
@@ -349,23 +351,21 @@ describe('an opened full report', () => {
     const x = await openFullReport();
     const page = deferred<void>();
     x.client.report.mockImplementation(async request => { await page.promise; return finishedReport(request, 'gift'); });
-    const later = { sourceRevision: baseline.source_revision + 1, projectionGeneration: baseline.projection_generation + 1,
-      projectionDigest: `sha256:${'8'.repeat(64)}` };
-    x.fetcher.mockImplementation(async () => Response.json({ ...restarted, source_revision: later.sourceRevision }));
+    const next = { ...later, source_revision: baseline.source_revision + 1 };
+    x.fetcher.mockImplementation(async () => Response.json({ ...restarted, source_revision: next.source_revision }));
     const reads = x.fetcher.mock.calls.length;
-    act(() => { setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
-      data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, ...later } }); });
+    act(() => analyticsStore.setState({ publication: next }));
     expect(screen.queryByText('item')).toBeNull();
-    // The new projection generation wakes a progress read.
+    // The new publication wakes a progress read.
     await waitFor(() => expect(x.fetcher.mock.calls.length).toBeGreaterThan(reads));
     expect(await screen.findByText('2 messages read so far. Counts can still change.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Back to progress' })).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
     expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
     await waitFor(() => expect(x.client.report).toHaveBeenCalledWith(expect.objectContaining({
-      baseline: expect.objectContaining({ projection_generation: later.projectionGeneration }) }), expect.anything()));
+      baseline: expect.objectContaining({ publication_id: next.publication_id }) }), expect.anything()));
     expect(screen.queryByText('item')).toBeNull();
-    x.fetcher.mockImplementation(async () => Response.json({ ...finished, source_revision: later.sourceRevision }));
+    x.fetcher.mockImplementation(async () => Response.json({ ...finished, source_revision: next.source_revision }));
     await act(async () => { page.resolve(); x.hook.value?.retry(); });
     expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
     expect(await screen.findByRole('button', { name: 'Show quotes for gift' })).toBeTruthy();
@@ -383,6 +383,7 @@ describe('an opened full report', () => {
     // The snapshot hasn't changed, so its rows stay readable.
     expect(screen.getByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
     x.client.report.mockImplementation(async request => finishedReport(request));
+    act(() => analyticsStore.setState({ publication: later }));
     x.read(finished);
     expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
     expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
@@ -396,6 +397,7 @@ describe('an opened full report', () => {
     expect(await screen.findByRole('region', { name: 'Making your full report' })).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Saved recurring mentions' })).toBeNull();
     x.client.report.mockImplementation(async request => finishedReport(request));
+    act(() => analyticsStore.setState({ publication: later }));
     x.read(finished);
     expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Making your full report' })).toBeNull();
@@ -416,12 +418,10 @@ describe('an early quote', () => {
   type Client = ReturnType<typeof open>['client'];
   // The quote request is the report read for one phrase.
   const quoteSignal = (client: Client) => client.report.mock.calls.find(([request]) => request.phraseId !== null)?.[1];
-  // A new projection changes the saved snapshot. The next page comes from a later snapshot once `page` resolves.
+  // A new publication replaces the saved report. The next page comes from a later snapshot once `page` resolves.
   function changeSnapshot(client: Client, page: Promise<void> = Promise.resolve()) {
     client.report.mockImplementation(async request => { await page; return finishedReport(request, 'gift'); });
-    act(() => { setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
-      data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision,
-        projectionGeneration: baseline.projection_generation + 1, projectionDigest: `sha256:${'8'.repeat(64)}` } }); });
+    act(() => analyticsStore.setState({ publication: later }));
   }
   // Quote requests wait for the returned answer. Page reads answer at once.
   function holdQuote(client: Client) {
@@ -515,7 +515,8 @@ async function enrollable() {
   const account = 'example-account', sha = viewExample.profile.profile_sha256;
   const accountRef = await expectedAccountRef(account);
   setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null, data: { ...storyModelAnalyticsModel, accountRef,
-    sourceRevision: baseline.source_revision, projectionGeneration: baseline.projection_generation, projectionDigest: baseline.projection_digest } });
+    sourceRevision: baseline.source_revision } });
+  analyticsStore.setState({ publication: { ...identity, account_ref: accountRef, profile_sha256: 'sha256:' + sha } });
   bridgeTransportStore.bindAccount(account);
   bridgeTransportStore.acceptSession({ connection_id: '10000000-0000-4000-8000-000000000001',
     bridge_session_id: '20000000-0000-4000-8000-000000000001', creator_account_id: account,

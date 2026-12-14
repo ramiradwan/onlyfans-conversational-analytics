@@ -391,9 +391,7 @@ def seal_child(x, child):
         return x.repo.commit(token, policy=current)
 
 
-def test_retirement_preserves_sealed_bytes_baseline_replay_and_distinct_enrollment(execution, monkeypatch):
-    from app.analytics.nlp_contribution_replay import replay_contribution
-    from app.analytics.nlp_findings_store import FindingsStore
+def test_retirement_preserves_sealed_bytes_baseline_export_and_distinct_enrollment(execution, monkeypatch):
     from app.core.config import settings
     x = execution(one=True)
     intent, parent, child = enrolled_child(x)
@@ -414,12 +412,7 @@ def test_retirement_preserves_sealed_bytes_baseline_replay_and_distinct_enrollme
         with x.repo.database.read() as db:
             assert x.store.read_in(db, child.job_id, policy=baseline).state == 'committed'
             assert x.store.list_children_in(db, parent.enrollment_id, policy=baseline)[0].job_id == child.job_id
-        findings = FindingsStore(x.f.stores.projections.database)
-        findings.select(ACCOUNT, x.profile, mode='paused')
-        assert replay_contribution(x.repo, findings, child.contribution_id, policy=baseline)['complete']
-        with findings.database.read() as db:
-            assert bytes(db.execute('SELECT document FROM nlp_records').fetchone()[0]) == x.frames[0]
-        assert replay_contribution(x.repo, findings, child.contribution_id, policy=baseline)['imported'] == 0
+        assert original['members'][0]['record_utf8'].encode() == x.frames[0]
     with x.repo.database.transaction() as db:
         replacement = x.store.enroll_in(db, intent.model_copy(update={'external_key':str(uuid4())}), policy=x.policy)
         new_child = x.store.prepare_child_in(db, replacement.enrollment_id, x.plan, x.members,
@@ -636,9 +629,9 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == [24]
+    assert MigrationRunner(database).run() == [24, 25]
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 24
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 25
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
         assert snapshot(db) == before

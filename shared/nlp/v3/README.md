@@ -6,6 +6,6 @@ Profiles, records and snapshots in this family declare one or both supported tas
 
 `read_profile`, `read_record` and `decode_snapshot` dispatch by explicit version. Profile authentication uses the distinct protected type `nlp-profile.v3+jws`, with the existing dedicated keys, exact digest and resource-policy checks. Authentication alone grants no execution authority.
 
-Worker messages remain `nlp-worker.v2`; task payloads retain their existing contracts and original Unicode codepoint coordinates. `analytics-findings.v2` carries results for declared tasks and a `task_availability` entry for each supported task. Comparisons use the same declared task set; evidence belongs only to declared tasks.
+Worker messages remain `nlp-worker.v2`; task payloads retain their existing contracts and original Unicode codepoint coordinates. `analytics-findings.v5` carries results for declared tasks and a `task_availability` entry for each supported task. Comparisons use the same declared task set; evidence belongs only to declared tasks.
 
 Run `python tools/generate_nlp_contracts.py` to regenerate schemas and invented fixtures. Source-linked publication and resolver fixtures are checked by `tests/test_nlp_task_subsets.py` and `frontend/tests/publishedFindings.test.ts`.

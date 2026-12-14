@@ -4,13 +4,12 @@ import { useMemo } from 'react';
 
 import { findingsAccount, findingsBaselineFixture, findingsResponse, findingsFilteredResponse, findingsSource, groupedFindingsResponse } from './findingsFixtures';
 import { literalsResponse } from './literalsFixtures';
-import publishedComparison from '../../../shared/analytics/findings-comparison.v1.json';
-import publishedEvidence from '../../../shared/analytics/findings-evidence.v1.json';
-import publishedResponse from '../../../shared/analytics/findings-response.v1.json';
-import type { AccountRef } from '../analytics/analyticsContract';
-import type { FindingsBaseline } from '../analytics/analyticsReadModel';
+import publishedComparison from '../../../shared/analytics/findings-comparison.v5.json';
+import publishedEvidence from '../../../shared/analytics/findings-evidence.v5.json';
+import publishedResponse from '../../../shared/analytics/findings-response.v5.json';
 import { FindingsClientError } from '../analytics/findingsClient';
 import { parseFindings, parseGroupedFindings } from '../analytics/findingsContract';
+import { publication, type FindingsScope } from '../analytics/findingsPublication';
 import { parseLiterals } from '../analytics/literalsContract';
 import { parseSourceEvidence } from '../analytics/questionContract';
 import { TaskFindings } from '../components/analytics/TaskFindings';
@@ -20,12 +19,8 @@ import { createBridgeTransportStore } from '../store/transportStore';
 
 export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?: 'synthetic' | 'published' | 'comparison'; pending?: boolean }) {
   const wire = kind === 'comparison' ? publishedComparison : publishedResponse;
-  const baseline: FindingsBaseline = useMemo(() => kind === 'synthetic' ? findingsBaselineFixture : {
-    account_ref: wire.account_ref as AccountRef, source_revision: wire.source_revision,
-    projection_generation: wire.projection_generation, projection_digest: wire.projection_digest,
-    canonical_content_digest: wire.canonical_content_digest, graph_digest: wire.graph_digest,
-    pipeline_revision: wire.pipeline_revision, pipeline_config_digest: wire.pipeline_config_digest,
-    pipeline_identity_digest: wire.pipeline_identity_digest,
+  const baseline: FindingsScope = useMemo(() => kind === 'synthetic' ? findingsBaselineFixture : {
+    ...publication.parse(wire.publication),
     requested_window: { scope: 'requested', start: wire.requested_window.start, end: wire.requested_window.end },
   }, [kind, wire]);
   const controller = useMemo(() => createFindingsStore({

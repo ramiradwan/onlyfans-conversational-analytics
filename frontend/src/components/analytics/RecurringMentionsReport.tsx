@@ -2,8 +2,8 @@ import { Alert, Button, Stack, Typography } from '@mui/material';
 import { useEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
-import type { FindingsBaseline } from '../../analytics/analyticsReadModel';
-import { evidenceKey, expectedAccountRef, type QuestionEvidence, type SourceEvidence } from '../../analytics/questionContract';
+import { samePublication, type FindingsScope } from '../../analytics/findingsPublication';
+import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { Panel, SectionHeader } from '../ui';
@@ -13,9 +13,9 @@ const number = new Intl.NumberFormat();
 const date = (value: string) => new Date(value).toLocaleString();
 const firstPage = { phraseId: null as string | null, normalization: null as string | null, rowOffset: 0, evidenceOffset: 0 };
 type Page = typeof firstPage;
-type SourceState = { reference: QuestionEvidence; source: SourceEvidence | null; error: boolean };
+type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; error: boolean };
 type Props = {
-  account: string; baseline: FindingsBaseline | null; client: RecurringMentionsClient;
+  account: string; baseline: FindingsScope | null; client: RecurringMentionsClient;
   onRefreshBaseline: () => void; selection?: { current: string | null }; initialPage?: RecurringReport | null;
 };
 
@@ -51,7 +51,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   const [exportStatus, setExportStatus] = useState<'idle' | 'exporting' | 'error'>('idle');
   const localSelection = useRef<string | null>(null);
   const remembered = selection ?? localSelection;
-  const snapshotKey = baseline && JSON.stringify([baseline.account_ref, baseline.projection_generation, baseline.projection_digest]);
+  const snapshotKey = baseline && JSON.stringify([baseline.account_ref, baseline.publication_id]);
   const previousSnapshot = useRef<string | null>(null);
   const key = JSON.stringify([snapshotKey, page, revision]);
   const report = read?.key === key ? read.report : null;
@@ -75,9 +75,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     void (async () => {
       if (await expectedAccountRef(account) !== baseline.account_ref) throw new Error('The account changed.');
       if (controller.signal.aborted) return;
-      const reuseFirst = revision === 0 && page === firstPage && initialPage && initialPage.account_ref === baseline.account_ref
-        && initialPage.source_revision === baseline.source_revision && initialPage.projection_generation === baseline.projection_generation
-        && initialPage.projection_digest === baseline.projection_digest;
+      const reuseFirst = revision === 0 && page === firstPage && initialPage && samePublication(initialPage.publication, baseline);
       const result = reuseFirst ? initialPage : await client.report(request, controller.signal);
       if (controller.signal.aborted) return;
       const priorId = remembered.current;
@@ -94,7 +92,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           const next = await client.report({ ...request, normalization: result.normalization_sha256,
             rowOffset: rows.offset + rows.items.length, limit: 100 }, controller.signal);
           if (controller.signal.aborted) return;
-          if (next.snapshot_sha256 !== result.snapshot_sha256 || next.row_page.total !== result.row_page.total) {
+          if (!samePublication(next.publication, result.publication) || next.row_page.total !== result.row_page.total) {
             throw new Error('The saved report changed.');
           }
           rows = next.row_page;
@@ -121,7 +119,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     remembered.current = row.phrase_id;
     setPage({ ...page, phraseId: row.phrase_id, normalization: report.normalization_sha256, evidenceOffset: 0 });
   }
-  async function openQuote(reference: QuestionEvidence, row: RecurringRow) {
+  async function openQuote(reference: ReportEvidence, row: RecurringRow) {
     if (!report?.evidence_page.items.some((item) => item.phrase_id === row.phrase_id && evidenceKey(item.reference) === evidenceKey(reference))) return;
     sourceController.current?.abort();
     const controller = new AbortController();

@@ -1,16 +1,14 @@
 {
-  "schema_version": "analytics-findings.v4",
-  "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
-  "source_revision": 1,
-  "projection_generation": 1,
-  "projection_digest": "sha256:7867f22510ad54f9b79581549215d3f31b070e87b1fecfaa2ca523954037e43f",
-  "canonical_content_digest": "sha256:4b8a9f9e3e69489b1a1e81c79833ea0f5c95777859f037a984e1fd1932745351",
-  "graph_digest": "sha256:6988eaead10f5950fd2069e40161904c015d17c12d2b83d8b495508f40472cc9",
-  "pipeline_revision": "analytics.pipeline.v3+rule_based_sentiment@sentiment.rules.v1+rule_based_topics_entities@topics-entities.rules.v1+rule_based_engagement@engagement.rules.v1+graph.relationship.v1+enrichment.units.v1+graph.segment-root.v1+nlp.snapshot.v1",
-  "pipeline_config_digest": "sha256:6300d35ebe110d2d4d2f28bdce8a4964d182ed66f962ebdf3c5ca6f903f51efa",
-  "pipeline_identity_digest": "sha256:e1167c55e9e46c57a769bc16ac3b3050178b3587291b2ff79454fc97ad4e4c9f",
-  "snapshot_sha256": "sha256:136299ca3f35091fe8129e92528ca86f0fbcb756047a2d9faca6f7b82f8ce897",
-  "profile_sha256": "sha256:45fcd0ed19bb6d10fe08ee22471bd756ab38bb1a5eaf1d14c72e9a2652ea1075",
+  "schema_version": "analytics-findings.v5",
+  "publication": {
+    "schema_version": "analytics-findings-publication.v1",
+    "publication_id": "f7ebba9a8f344a43977faceec08f3799",
+    "publication_revision": 1,
+    "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+    "profile_sha256": "sha256:45fcd0ed19bb6d10fe08ee22471bd756ab38bb1a5eaf1d14c72e9a2652ea1075",
+    "source_revision": 1,
+    "cut_at": "2026-09-18T12:00:00Z"
+  },
   "presentation": {
     "policy_id": "presentation",
     "revision": "1",
@@ -57,14 +55,6 @@
     "tasks": [
       {
         "task": "message_topics",
-        "task_contract": "message_topics.v1",
-        "component_id": "joint",
-        "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
-        "taxonomy": {
-          "policy_id": "taxonomy",
-          "revision": "1",
-          "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
-        },
         "availability": "current",
         "eligible_messages": 2,
         "complete_messages": 2,
@@ -74,12 +64,20 @@
         "unsupported_messages": 0,
         "uncertain_messages": 0,
         "scan_complete": true,
+        "task_contract": "message_topics.v1",
+        "component_id": "joint",
+        "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
+        "taxonomy": {
+          "policy_id": "taxonomy",
+          "revision": "1",
+          "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
+        },
         "rows": [
           {
             "category_id": "topic.synthetic",
-            "display_label": "Example label",
-            "label_status": "resolved",
-            "label_identity_sha256": "sha256:d28ae18489f89434cecbf302528b62f4a08b43a62fca9a896b52dc1abf8dd808",
+            "display_label": "topic.synthetic",
+            "label_status": "id_only",
+            "label_identity_sha256": "sha256:15ade58b258757f5b099b6dab5d620365b42cf1e13a9a2eaf25ff14e1835f56c",
             "supporting_messages": 2,
             "supporting_conversations": 1,
             "occurrences": 2,
@@ -103,14 +101,6 @@
       },
       {
         "task": "concept_mentions",
-        "task_contract": "concept_mentions.v1",
-        "component_id": "joint",
-        "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
-        "taxonomy": {
-          "policy_id": "taxonomy",
-          "revision": "1",
-          "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
-        },
         "availability": "current",
         "eligible_messages": 2,
         "complete_messages": 2,
@@ -120,12 +110,20 @@
         "unsupported_messages": 0,
         "uncertain_messages": 0,
         "scan_complete": true,
+        "task_contract": "concept_mentions.v1",
+        "component_id": "joint",
+        "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
+        "taxonomy": {
+          "policy_id": "taxonomy",
+          "revision": "1",
+          "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
+        },
         "rows": [
           {
             "category_id": "concept.synthetic",
-            "display_label": "Example label",
-            "label_status": "resolved",
-            "label_identity_sha256": "sha256:6b179e271f7199ddbb4c8fc1fdee863eace1b50ecd31a532a51a6b0d99e1c073",
+            "display_label": "concept.synthetic",
+            "label_status": "id_only",
+            "label_identity_sha256": "sha256:df7edbd333beac958d70f196fdfb381ed48090e67a3db8a17252b903e2d52e8f",
             "supporting_messages": 2,
             "supporting_conversations": 1,
             "occurrences": 4,
@@ -138,88 +136,6 @@
     ]
   },
   "processing_mode": "enabled",
-  "tasks": [
-    {
-      "task": "message_topics",
-      "task_contract": "message_topics.v1",
-      "component_id": "joint",
-      "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
-      "taxonomy": {
-        "policy_id": "taxonomy",
-        "revision": "1",
-        "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
-      },
-      "availability": "partial",
-      "eligible_messages": 2,
-      "complete_messages": 0,
-      "partial_messages": 1,
-      "pending_messages": 0,
-      "failed_messages": 0,
-      "unsupported_messages": 0,
-      "uncertain_messages": 1,
-      "scan_complete": true,
-      "rows": [
-        {
-          "category_id": "topic.synthetic",
-          "display_label": "Example label",
-          "label_status": "resolved",
-          "label_identity_sha256": "sha256:d28ae18489f89434cecbf302528b62f4a08b43a62fca9a896b52dc1abf8dd808",
-          "supporting_messages": 1,
-          "supporting_conversations": 1,
-          "occurrences": 1,
-          "complete_supporting_messages": 0,
-          "partial_supporting_messages": 1,
-          "share_of_complete_messages": null
-        },
-        {
-          "category_id": "topic.second",
-          "display_label": "topic.second",
-          "label_status": "id_only",
-          "label_identity_sha256": "sha256:1075dbabd100be0a4ac66112cf2df27c1dcfb483d722dd93fa9619b84fdde46e",
-          "supporting_messages": 1,
-          "supporting_conversations": 1,
-          "occurrences": 1,
-          "complete_supporting_messages": 0,
-          "partial_supporting_messages": 1,
-          "share_of_complete_messages": null
-        }
-      ]
-    },
-    {
-      "task": "concept_mentions",
-      "task_contract": "concept_mentions.v1",
-      "component_id": "joint",
-      "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
-      "taxonomy": {
-        "policy_id": "taxonomy",
-        "revision": "1",
-        "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
-      },
-      "availability": "partial",
-      "eligible_messages": 2,
-      "complete_messages": 0,
-      "partial_messages": 1,
-      "pending_messages": 0,
-      "failed_messages": 0,
-      "unsupported_messages": 1,
-      "uncertain_messages": 0,
-      "scan_complete": true,
-      "rows": [
-        {
-          "category_id": "concept.synthetic",
-          "display_label": "Example label",
-          "label_status": "resolved",
-          "label_identity_sha256": "sha256:6b179e271f7199ddbb4c8fc1fdee863eace1b50ecd31a532a51a6b0d99e1c073",
-          "supporting_messages": 1,
-          "supporting_conversations": 1,
-          "occurrences": 1,
-          "complete_supporting_messages": 0,
-          "partial_supporting_messages": 1,
-          "share_of_complete_messages": null
-        }
-      ]
-    }
-  ],
   "evidence_page": {
     "offset": 0,
     "limit": 50,
@@ -240,7 +156,8 @@
           "span": {
             "start": 2,
             "end": 6
-          }
+          },
+          "report_publication": "f7ebba9a8f344a43977faceec08f3799"
         }
       },
       {
@@ -254,7 +171,8 @@
           "source_revision": 1,
           "source_version_digest": "sha256:200be6204f175356f1b21f9a9f2eb3321183d879d125579785328b374b644be4",
           "sent_at": "2026-09-10T12:02:00Z",
-          "span": null
+          "span": null,
+          "report_publication": "f7ebba9a8f344a43977faceec08f3799"
         }
       },
       {
@@ -268,23 +186,14 @@
           "source_revision": 1,
           "source_version_digest": "sha256:200be6204f175356f1b21f9a9f2eb3321183d879d125579785328b374b644be4",
           "sent_at": "2026-09-10T12:02:00Z",
-          "span": null
+          "span": null,
+          "report_publication": "f7ebba9a8f344a43977faceec08f3799"
         }
       }
     ]
   },
-  "task_availability": [
-    {
-      "task": "message_topics",
-      "availability": "declared"
-    },
-    {
-      "task": "concept_mentions",
-      "availability": "declared"
-    }
-  ],
-  "view": "grouped",
   "category_filter": null,
+  "view": "grouped",
   "navigation": {
     "availability": "available",
     "policy": {
@@ -414,5 +323,97 @@
         "share_of_complete_messages": 1.0
       }
     ]
-  }
+  },
+  "task_availability": [
+    {
+      "task": "message_topics",
+      "availability": "declared"
+    },
+    {
+      "task": "concept_mentions",
+      "availability": "declared"
+    }
+  ],
+  "tasks": [
+    {
+      "task": "message_topics",
+      "availability": "partial",
+      "eligible_messages": 2,
+      "complete_messages": 0,
+      "partial_messages": 1,
+      "pending_messages": 0,
+      "failed_messages": 0,
+      "unsupported_messages": 0,
+      "uncertain_messages": 1,
+      "scan_complete": true,
+      "task_contract": "message_topics.v1",
+      "component_id": "joint",
+      "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
+      "taxonomy": {
+        "policy_id": "taxonomy",
+        "revision": "1",
+        "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
+      },
+      "rows": [
+        {
+          "category_id": "topic.synthetic",
+          "display_label": "topic.synthetic",
+          "label_status": "id_only",
+          "label_identity_sha256": "sha256:15ade58b258757f5b099b6dab5d620365b42cf1e13a9a2eaf25ff14e1835f56c",
+          "supporting_messages": 1,
+          "supporting_conversations": 1,
+          "occurrences": 1,
+          "complete_supporting_messages": 0,
+          "partial_supporting_messages": 1,
+          "share_of_complete_messages": null
+        },
+        {
+          "category_id": "topic.second",
+          "display_label": "topic.second",
+          "label_status": "id_only",
+          "label_identity_sha256": "sha256:1075dbabd100be0a4ac66112cf2df27c1dcfb483d722dd93fa9619b84fdde46e",
+          "supporting_messages": 1,
+          "supporting_conversations": 1,
+          "occurrences": 1,
+          "complete_supporting_messages": 0,
+          "partial_supporting_messages": 1,
+          "share_of_complete_messages": null
+        }
+      ]
+    },
+    {
+      "task": "concept_mentions",
+      "availability": "partial",
+      "eligible_messages": 2,
+      "complete_messages": 0,
+      "partial_messages": 1,
+      "pending_messages": 0,
+      "failed_messages": 0,
+      "unsupported_messages": 1,
+      "uncertain_messages": 0,
+      "scan_complete": true,
+      "task_contract": "concept_mentions.v1",
+      "component_id": "joint",
+      "component_sha256": "sha256:84a4f26d85174011c3e57cc99900053b8922158b0cc290621b8af1185fac5b51",
+      "taxonomy": {
+        "policy_id": "taxonomy",
+        "revision": "1",
+        "sha256": "49a8ed7c48e45d451bea1754d1f10f9341de34915df0515d0dda7d3a6316ca09"
+      },
+      "rows": [
+        {
+          "category_id": "concept.synthetic",
+          "display_label": "concept.synthetic",
+          "label_status": "id_only",
+          "label_identity_sha256": "sha256:df7edbd333beac958d70f196fdfb381ed48090e67a3db8a17252b903e2d52e8f",
+          "supporting_messages": 1,
+          "supporting_conversations": 1,
+          "occurrences": 1,
+          "complete_supporting_messages": 0,
+          "partial_supporting_messages": 1,
+          "share_of_complete_messages": null
+        }
+      ]
+    }
+  ]
 }

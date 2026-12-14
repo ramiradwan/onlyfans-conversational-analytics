@@ -198,11 +198,12 @@ def test_participant_deletion_scope_account_chat_lookup_is_indexed(tmp_path: Pat
     db = database(tmp_path / "index.db")
     with db.connect() as connection:
         rows = connection.execute(
-            "PRAGMA index_info(participant_deletion_chat_scopes_account_chat)"
+            "PRAGMA index_info(participant_deletion_chat_scopes_latest)"
         ).fetchall()
         assert [row["name"] for row in rows] == [
             "creator_account_id",
             "chat_id",
+            "deleted_at",
         ]
 
         query_plan = connection.execute(
@@ -214,5 +215,12 @@ def test_participant_deletion_scope_account_chat_lookup_is_indexed(tmp_path: Pat
             ("creator-1", "chat-1"),
         ).fetchall()
         detail = " ".join(str(row["detail"]) for row in query_plan)
-        assert "USING INDEX participant_deletion_chat_scopes_account_chat" in detail or "USING COVERING INDEX participant_deletion_chat_scopes_account_chat" in detail
+        assert "SEARCH s USING COVERING INDEX participant_deletion_chat_scopes_latest" in detail
+        assert "(creator_account_id=? AND chat_id=?)" in detail
+        latest = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT deleted_at FROM participant_deletion_chat_scopes "
+            "WHERE creator_account_id=? AND chat_id=? ORDER BY deleted_at DESC LIMIT 1",
+            ("creator-1", "chat-1"),
+        ).fetchall()
+        assert "TEMP B-TREE" not in " ".join(row["detail"] for row in latest)
 

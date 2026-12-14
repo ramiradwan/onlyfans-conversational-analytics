@@ -17,7 +17,7 @@ from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_findings_store import source_binding
 from app.analytics.nlp_preview import PreviewAccumulator, encode_preview
 from app.analytics.nlp_processing import execution_slot, infer_source
-from app.analytics.nlp_read_projection import frozen_labels
+from app.nlp.presentation import frozen_labels
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionCancelled
 from app.models.text_analysis_preview import NoPreviewOutput, PreviewLabel
 from app.nlp import v2
@@ -131,7 +131,7 @@ class PreviewComputeOwner:
                             if original is None:
                                 break
                             results = infer_source(binding.profile, original, execute,
-                                cancelled=check, remaining_ms=remaining_compute, failure_policy="propagate")
+                                cancelled=check, remaining_ms=remaining_compute)
                             if results is False or check():
                                 break
                             latest = read(member)
