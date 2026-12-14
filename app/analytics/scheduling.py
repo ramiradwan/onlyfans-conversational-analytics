@@ -32,7 +32,7 @@ from app.models.analytics import AvailabilityStatus
 
 _Result = TypeVar("_Result")
 LOGGER = logging.getLogger(__name__)
-REPORT_SPACING_SECONDS = 1.0
+REPORT_SPACING_SECONDS = 3.0
 _RebuildScope = Callable[[], AbstractContextManager]
 
 
@@ -329,12 +329,10 @@ class _ReportQueue:
                                 self.displaced_retry = False
                 else:
                     self._complete(key, result, completed)
-                    if result is not None and result.outcome == 'applied' and result.complete:
-                        from app.analytics.publication_events import publication_events
-                        publication_events.publish(key, report=True)
             self._pump(asyncio.get_running_loop())
 
     def _complete(self, key, result, completed):
+        published = result is not None and result.outcome == 'applied' and result.complete
         entry = self.entries[key]
         entry.served = True
         if (result is None or result.outcome == 'refused'
@@ -350,9 +348,15 @@ class _ReportQueue:
             self.ready.append(key)
         else:
             entry.backoff = 0.
-            entry.due = completed + REPORT_SPACING_SECONDS
+            # Leave time to open evidence before the next publication invalidates it.
+            # Keep the short delay when cooling entries would stall account discovery.
+            coalesce = published and len(self.entries) < self.capacity
+            entry.due = completed + (REPORT_SPACING_SECONDS if coalesce else 1.)
             entry.state = 'waiting' if entry.again or result.more else 'cooling'
             entry.again = False
+        if published:
+            from app.analytics.publication_events import publication_events
+            publication_events.publish(key, report=True)
 
 
 class InProcessProjectionScheduler:
