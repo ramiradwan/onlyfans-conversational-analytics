@@ -498,8 +498,8 @@ class FindingsStore:
             'availability_revision=availability_revision+?,notification_revision=notification_revision+? '
             'WHERE account_ref=?',(mode,int(invalidates),int(invalidates),ref))
         db.execute("UPDATE nlp_jobs SET state='pending',owner=NULL,expires_at=NULL WHERE account_ref=? AND state='running'",(ref,))
-    def state(self, account_id):
-        with self.database.read() as db:
+    def state(self, account_id, *, connections=None):
+        with self.database.read(connections=connections) as db:
             row = db.execute('SELECT * FROM nlp_accounts WHERE account_ref=?',(account_ref(account_id),)).fetchone()
             if row is None:
                 raise ValueError('nlp_account_missing')
@@ -664,11 +664,11 @@ class FindingsStore:
         db.executemany("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,state,lane) VALUES(?,?,?,?,?,'pending',?)",
             [(ref,r['source_ref'],r['source_version'],state['selection_epoch'],state['admission_epoch'],r['lane']) for r in missing])
 
-    def claim(self, account_id, *, deadline_seconds=MAX_JOB_SECONDS):
+    def claim(self, account_id, *, deadline_seconds=MAX_JOB_SECONDS, connections=None):
         if not 1 <= deadline_seconds <= MAX_JOB_SECONDS:
             raise ValueError('nlp_deadline_invalid')
         ref, now = account_ref(account_id), self.clock()
-        with self.database.transaction() as db:
+        with self.database.transaction(connections=connections) as db:
             try:
                 require_erasure_idle(db, ref)
             except ValueError:
@@ -699,8 +699,8 @@ class FindingsStore:
             return Claim(ref,row['source_ref'],row['source_version'],state['selection_epoch'],state['admission_epoch'],
                 owner,row['conversation_id'],row['message_id'],now+deadline_seconds)
 
-    def valid_claim(self, claim):
-        with self.database.read() as db:
+    def valid_claim(self, claim, *, connections=None):
+        with self.database.read(connections=connections) as db:
             return self._valid_claim(db,claim)
 
     def release(self, claim):

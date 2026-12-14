@@ -688,12 +688,12 @@ def install(m, p, monkeypatch):
 
     fence = CanonicalFindingsExecution._fence
 
-    def fenced(self, phase):
+    def fenced(self, phase, **kwargs):
         if phase == 'start' and p.processing:
             p.execution = self
             if p.column == 'begin':
                 p.fire()
-        value = fence(self, phase)
+        value = fence(self, phase, **kwargs)
         if phase == 'commit' and p.control == 'commit_check' and p.fired:
             return Unchecked(value, p)
         return value
@@ -737,11 +737,11 @@ def install(m, p, monkeypatch):
 
     seal = CanonicalFindingsExecution.seal
 
-    def sealed(self, work, frame=None):
+    def sealed(self, work, frame=None, **kwargs):
         if p.column == 'before_seal' and p.processing:
             p.fire()
         try:
-            return seal(self, work, frame)
+            return seal(self, work, frame, **kwargs)
         except Exception as error:
             if p.fired and not p.measuring:
                 p.refusals.append(('seal', site(error), describe(error)))

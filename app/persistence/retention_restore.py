@@ -27,6 +27,7 @@ from app.persistence.backup import (
     _paired_witnesses_match,
     _path_identity,
     _publish_staged_file,
+    _replace_canonical_history,
     _stage_verified_file_unlocked,
     _witnesses,
     verify_backup,
@@ -573,8 +574,7 @@ def restore_migration_backup_with_deletion_barriers(
                 staged.execute("PRAGMA foreign_keys=ON")
                 staged.execute("BEGIN IMMEDIATE")
                 _merge_authority(staged, *authority)
-                from app.persistence.authoritative_pair import invalidate_pair_in
-                invalidate_pair_in(staged)
+                _replace_canonical_history(staged)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged, current_time)
                 if staged.execute("PRAGMA foreign_key_check").fetchall():

@@ -596,15 +596,19 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     tables = ('knowledge_store_identity', 'knowledge_retirement_epochs', 'knowledge_jobs',
               'knowledge_attempts', 'knowledge_sources', 'knowledge_members',
               'knowledge_contributions', 'knowledge_retired_intents')
+    def historical_rows(db, table):
+        columns = 'singleton,store_id' if table == 'knowledge_store_identity' else '*'
+        return [tuple(row) for row in db.execute(f'SELECT {columns} FROM {table} ORDER BY 1,2')]
+
     with f.repositories.database.read() as source, database.transaction() as target:
         for table in ('account_heads', 'account_chats', 'account_messages') + tables:
-            rows = source.execute(f'SELECT * FROM {table}').fetchall()
+            rows = historical_rows(source, table)
             target.execute(f'DELETE FROM {table}')
             if rows:
                 target.executemany(f'INSERT INTO {table} VALUES({",".join("?" for _ in rows[0])})',
-                                   [tuple(r) for r in rows])
+                                   rows)
     def snapshot(db):
-        return {table:[tuple(r) for r in db.execute(f'SELECT * FROM {table} ORDER BY 1,2')] for table in tables}
+        return {table:historical_rows(db, table) for table in tables}
     with database.read() as db:
         before = snapshot(db)
         before_high_water = storage_high_water(db)
@@ -623,15 +627,30 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
                           'text_analysis_enrollment_capsules', 'text_analysis_account_current',
                           'text_analysis_enrollment_commands'):
                 assert db.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone() is None
-    assert MigrationRunner(database).run() == [15, 16, 17, 18, 19, 20, 21, 22, 23]
+    # The historical high-water digest covers all columns. Check it before
+    # migration 24 adds the restore incarnation to the identity row.
+    for path in CANONICAL_MIGRATIONS_DIR.glob('*.sql'):
+        if 15 <= int(path.name[:4]) <= 23:
+            (catalog/path.name).write_bytes(path.read_bytes())
+    assert MigrationRunner(database, migrations_dir=catalog).run() == list(range(15, 24))
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 23
+        assert snapshot(db) == before
+        assert storage_high_water(db) == before_high_water
+    assert MigrationRunner(database).run() == [24]
+    with database.read() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 24
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
         assert snapshot(db) == before
-        assert storage_high_water(db) == before_high_water
+        incarnation = db.execute('SELECT restore_incarnation FROM knowledge_store_identity').fetchone()[0]
+        assert len(incarnation) == 32 and int(incarnation, 16) != 0
+        after_high_water = storage_high_water(db)
+        assert after_high_water['rows'] == before_high_water['rows']
+        assert after_high_water['sha256'] != before_high_water['sha256']
         assert [tuple(r) for r in db.execute('SELECT * FROM schema_migrations WHERE version<=14 ORDER BY version')] == ledger
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'migration15_%'").fetchone()[0] == 0
     assert MigrationRunner(database).run() == []
+    with database.read() as db:
+        assert storage_high_water(db) == after_high_water

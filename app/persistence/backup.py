@@ -606,6 +606,18 @@ def _exclusive_targets(paths: list[Path]):
         raise SQLiteBackupError("restore target is in use") from error
 
 
+def _replace_canonical_history(connection):
+    """Invalidate the pair or rotate the identity of an unpaired restore."""
+    from app.persistence.authoritative_pair import invalidate_pair_in
+
+    invalidate_pair_in(connection)
+    if not connection.execute('SELECT 1 FROM authoritative_pair').fetchone():
+        rotated = connection.execute(
+            'UPDATE knowledge_store_identity SET restore_incarnation=lower(hex(randomblob(16))) WHERE singleton=1')
+        if rotated.rowcount != 1:
+            raise SQLiteBackupError('restore_identity_missing')
+
+
 def _stage_verified_file_unlocked(
     backup_path: str | Path,
     temporary: Path,
@@ -633,10 +645,11 @@ def _stage_verified_file_unlocked(
             _verify_database(target, manifest.store_name)
             if _reader_for_store(manifest.store_name)(target) != manifest.high_water:
                 raise SQLiteBackupError("restored_rows_differ")
-            if manifest.store_name in ('auth','canonical') and not _preserve_pair:
-                from app.persistence.authoritative_pair import invalidate_pair_in
-                invalidate_pair_in(target)
+            if manifest.store_name == 'canonical' and not _preserve_pair:
+                _replace_canonical_history(target)
                 target.commit()
+            elif manifest.store_name == 'auth' and not _preserve_pair:
+                raise SQLiteBackupError('auth_restore_requires_matched_set')
         finally:
             target.close()
             source.close()

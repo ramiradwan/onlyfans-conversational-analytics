@@ -63,8 +63,8 @@ class DependencyPersistence:
                             (raw.decode(), hashlib.sha256(raw).hexdigest()))
         require(cursor.rowcount == 1, 'nlp_authority_missing')
 
-    def authority(self):
-        with self.gate, self.database.read() as db:
+    def authority(self, *, connections=None):
+        with self.gate, self.database.read(connections=connections) as db:
             return self._authority(db)
 
     def update(self, transform):

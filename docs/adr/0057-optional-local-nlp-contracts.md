@@ -5,7 +5,7 @@
 - Status: Accepted; runtime activation requires separate qualification.
 - Date: 2026-10-19
 - Amended: 2026-10-28, 2026-11-28 (private Windows qualification of recurring mentions, a one-use preview and TEST purchase).
-- Amended: 2026-12-14 (preserve retired requests during restore and define single-source jobs).
+- Amended: 2026-12-14 (preserve retired requests, define single-source jobs and bind processing connections to a store history).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -106,6 +106,8 @@ Preview uses a separate versioned canonical representation. Retain selected summ
 Permitted preview output, its manifest, job/result links and spend commit in one canonical transaction. No showable result means no output and no spend, with complete empty assessment distinguished from unavailable or incomplete examination. Deletion and projection failure never replenish admission. Installation-lifetime content-free intent and consumption receipts survive content cascades. Supported authoritative backup and restore verify one matched auth/canonical set before transitions; an older internally matching set can restore earlier local admission.
 
 When restoring over current canonical history, keep its irreversible request retirements even when the source still exists. Match the installation, request and specification digest. Remove matching jobs and output from the staged copy and close their intents before publication. Refuse a conflicting identity or unreadable retirement history. A matched backup can still restore earlier preview admission.
+
+A licensed batch may keep one idle connection to each of its authentication, canonical and findings stores on its processing thread. Each operation checks the exact store owner, private file access and current store history. A nested operation opens its own checked connection. Only bounded results leave an operation. Neither a database transaction nor an authority reservation spans the wait for the worker. Exclusive replacement closes idle handles and refuses active ones. A restored unpaired canonical store keeps its durable store ID and gets a new restore identifier. An earlier batch cannot continue against that new history.
 
 Durable store identities and a mirrored pairing incarnation bind that authoritative set. Pair coherence grants no execution authority. Supported replacement uses the process root lease; a single-store restore invalidates the pair. Matched restore verifies encrypted files, protected key sidecars, schemas, high-water values and current security compatibility before publication, preserving deletion barriers. A durable restore journal precedes either file replacement. Normal startup refuses an incomplete restore; exact recovery uses nonmigrating, noncreating store handles before normal constructors, validates both files, then establishes a fresh pair and clears the journal. Restoration refuses security-state differences rather than undoing newer denials or merging authority. This permits compatible earlier local preview admission without providing filesystem rollback protection.
 

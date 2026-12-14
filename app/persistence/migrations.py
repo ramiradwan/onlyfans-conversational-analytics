@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import LocalSQLite, ProjectionsSQLite
+from app.persistence.database import LocalSQLite, ProjectionsSQLite, _checked_capacity_rows
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -564,7 +564,10 @@ class MigrationRunner:
             if migration.name == "knowledge_capacity_accounting":
                 from app.persistence.contributions import ContributionRepository
                 try:
-                    ContributionRepository.verify_capacity_in(connection)
+                    # Later migrations have not run yet. Verify the values in the creating transaction.
+                    values = _checked_capacity_rows(connection, 'canonical_capacity')
+                    if (values['job_rows'], values['storage_units']) != ContributionRepository._scan_capacity(connection):
+                        raise ValueError('knowledge_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("canonical capacity verification failed") from error
             elif migration.name == "findings_capacity":

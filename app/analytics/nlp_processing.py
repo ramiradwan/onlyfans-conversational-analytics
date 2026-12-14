@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import time
-from threading import Lock
+from threading import Lock, current_thread
 from typing import Literal
 from uuid import uuid4
 
@@ -24,6 +24,7 @@ from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.nlp import v2
 from app.nlp.profiles import read_profile
+from app.persistence.database import ProcessingConnections
 
 _EXECUTION = Lock()
 
@@ -108,6 +109,7 @@ class _PendingSource:
     work: object
     cancellation: _CancellationState
     results: list
+    connections: ProcessingConnections | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,12 +152,18 @@ class FindingsReadContext:
         self.cancellation_check = cancellation_check
         self.findings = FindingsStore(projections.database)
 
+    def _processing_authorize(self, account, connections):
+        if connections is not None and getattr(self, 'execution_service', None) is not None:
+            return self.authorize(account, connections=connections)
+        return self.authorize(account)
+
     def _dependency_admission(self, account_id):
         self.authorize(account_id)
 
-    def _retain_enrollment(self, profile, allowance=None):
+    def _retain_enrollment(self, profile, allowance=None, *, connections=None):
         if getattr(self.dependencies, 'preparation_admission', None) is not None:
-            return self.dependencies.retain(profile, binding=self.execution_binding, allowance=allowance)
+            return self.dependencies.retain(profile, binding=self.execution_binding, allowance=allowance,
+                                            connections=connections)
         return self.dependencies.retain(profile, allowance=allowance)
 
     def _allowance(self):
@@ -219,16 +227,16 @@ class FindingsReadContext:
         if due is not None and due <= self.clock():
             raise ValueError('nlp_source_expired')
 
-    def reconcile(self, account_id, *, maximum=MAX_SOURCES):
+    def reconcile(self, account_id, *, maximum=MAX_SOURCES, connections=None):
         """Advance a bounded scan and select its notification revision."""
         if not 1 <= maximum <= MAX_SOURCES:
             raise ValueError('nlp_scan_limit')
         budget, count, complete = self._budget(),0,False
-        self.authorize(account_id)
+        self._processing_authorize(account_id, connections)
         with self.source.open_question_scope(account_id, budget, verify_source_token=True,
                                               prepare_identity=True) as scope:
             canonical = scope.identity
-            state = self.findings.state(account_id)
+            state = self.findings.state(account_id, connections=connections)
             revision = state['notification_revision']
             identity = findings_scan_identity(canonical.revision, canonical.content_digest)
             complete = state['scan_identity']==identity and bool(state['scan_complete'])
@@ -378,7 +386,7 @@ class FindingsRunner(FindingsReadContext):
             return self._process_one(account_id, bound_adapter=execute if self.adapter is None else self.adapter,
                                      expected_profile=profile.identity_digest())
 
-    def _prepare_source(self, account_id, state, profile, claim, *, turn_deadline=None):
+    def _prepare_source(self, account_id, state, profile, claim, *, turn_deadline=None, connections=None):
         """Return independently admitted source work, or an already handled outcome."""
         if claim.selection_epoch != state['selection_epoch'] or claim.admission_epoch != state['admission_epoch']:
             return None, False
@@ -401,7 +409,7 @@ class FindingsRunner(FindingsReadContext):
                 lease_seconds = min(lease_seconds, int(turn_deadline-time.monotonic()))
             if lease_seconds < 1:
                 return None, False
-            work = self.canonical_execution.begin(profile, original, lease_seconds=lease_seconds)
+            work = self.canonical_execution.begin(profile, original, lease_seconds=lease_seconds, connections=connections)
             if work is None:
                 return None, False
             self._budget().check()
@@ -411,7 +419,7 @@ class FindingsRunner(FindingsReadContext):
                 return None, True
             if work.sealed or work.staged_record is not None:
                 if not work.sealed:
-                    self.canonical_execution.seal(work)
+                    self.canonical_execution.seal(work, connections=connections)
                 self._replay_canonical(work, claim)
                 return None, True
         if any(len(original.text)>component.max_source_codepoints for component in profile.components):
@@ -419,16 +427,19 @@ class FindingsRunner(FindingsReadContext):
                 self.canonical_execution.finish_without_output(work, 'unsupported_input')
             self.findings.abandon(claim,'unsupported_input')
             return None, True
-        return _PendingSource(claim, location, original, work, _CancellationState(), []), False
+        return _PendingSource(claim, location, original, work, _CancellationState(), [], connections), False
 
     def _source_cancelled(self, account_id, profile, pending, *, polled=False):
+        connections = pending.connections
+        if connections is not None and connections.thread is not current_thread():
+            connections = None
         cancellation = pending.cancellation
         if polled:
             # The memory read: the stop flags and the readiness facts this process holds.
             cancellation.cheap_reads += 1
         else:
             cancellation.full_runs += 1
-            self.authorize(account_id)
+            self._processing_authorize(account_id, connections)
         if cancellation.observed:
             return True
         try:
@@ -440,16 +451,18 @@ class FindingsRunner(FindingsReadContext):
             raise
         if polled:
             return not self._resident(profile)
-        stopped = not self.findings.valid_claim(pending.claim) or not self._ready(profile)
+        stopped = not self.findings.valid_claim(pending.claim, connections=connections) or not self._ready(profile, connections=connections)
         if not stopped and pending.work is not None:
-            self.canonical_execution.check(pending.work)
+            self.canonical_execution.check(pending.work, connections=connections)
         return stopped
 
     def _resident(self, profile):
         return self.dependencies is None or self.dependencies.resident(profile)
 
-    def _ready(self, profile):
+    def _ready(self, profile, *, connections=None):
         # The runtime's readiness is the dependency service's own, so it is read once.
+        if connections is not None and self.execution_service is not None and self.execution_ready == self.dependencies.ready:
+            return self.dependencies.ready(profile, connections=connections)
         return self.execution_ready(profile) and (self.dependencies is None
             or self.execution_ready == self.dependencies.ready or self.dependencies.ready(profile))
 
@@ -502,7 +515,7 @@ class FindingsRunner(FindingsReadContext):
             # Memory is read again after the claim's validity. A stop, lost readiness or the turn deadline during
             # that read ends the source.
             if cancelled() or allowance.run(cancelled.admit,
-                                            lambda: not self.findings.valid_claim(pending.claim) or cancelled()):
+                                            lambda: not self.findings.valid_claim(pending.claim, connections=pending.connections) or cancelled()):
                 return False
         if frame is None:
             if pending.work is not None:
@@ -510,7 +523,10 @@ class FindingsRunner(FindingsReadContext):
             self.findings.abandon(pending.claim,'record_limit')
             return True
         if pending.work is not None:
-            self.canonical_execution.seal(pending.work, frame)
+            if pending.connections is None:
+                self.canonical_execution.seal(pending.work, frame)
+            else:
+                self.canonical_execution.seal(pending.work, frame, connections=pending.connections)
             self._replay_canonical(pending.work, pending.claim)
             return True
         return self.findings.complete(pending.claim,profile,latest,frame)
@@ -563,7 +579,7 @@ class FindingsRunner(FindingsReadContext):
             finally:
                 _EXECUTION.release()
 
-    def _next_source_admitted(self, account_id, profile, allowance, *, resident, yield_check=None):
+    def _next_source_admitted(self, account_id, profile, allowance, *, resident, yield_check=None, connections=None):
         """Read memory before the next claim. The full check runs here only when the allowance has run out."""
         if self.cancellation_check is not None and self.cancellation_check():
             return False
@@ -574,8 +590,8 @@ class FindingsRunner(FindingsReadContext):
             return True
 
         def full():
-            self.authorize(account_id)
-            return not self._ready(profile)
+            self._processing_authorize(account_id, connections)
+            return not self._ready(profile, connections=connections)
         return not allowance.run(full, lambda: not self._resident(profile))
 
     def process_batch(self, account_id, *, maximum=2, yield_check=None):
@@ -587,11 +603,21 @@ class FindingsRunner(FindingsReadContext):
             raise ValueError('nlp_canonical_owner_missing')
         if not _EXECUTION.acquire(blocking=False):
             return False
+        try:
+            execution = self.canonical_execution
+            findings = self.findings.database
+            with ProcessingConnections(execution.authority_store.database, execution.repository.database,
+                                       getattr(findings, 'processing_owner', findings)) as connections:
+                return self._process_batch(account_id, maximum, yield_check, connections)
+        finally:
+            _EXECUTION.release()
+
+    def _process_batch(self, account_id, maximum, yield_check, connections):
         completed, last_component, execute, claim = False, None, None, None
         try:
-            self.authorize(account_id)
-            self.reconcile(account_id)
-            selected = self.findings.state(account_id)
+            self._processing_authorize(account_id, connections)
+            self.reconcile(account_id, connections=connections)
+            selected = self.findings.state(account_id, connections=connections)
             profile = read_profile(selected['profile_json'])
             if len(profile.components) != 1 or [task.task for task in profile.bindings] != ['concept_mentions']:
                 maximum = min(maximum, 2)
@@ -610,7 +636,7 @@ class FindingsRunner(FindingsReadContext):
                         if self.cancellation_check is not None and self.cancellation_check():
                             return completed
                     elif not self._next_source_admitted(account_id, profile, allowance,
-                                                        resident=execute is not None, yield_check=yield_check):
+                                                        resident=execute is not None, yield_check=yield_check, connections=connections):
                         return completed
                     # The admission callback can cross the claim cutoff.
                     now = time.monotonic()
@@ -619,13 +645,13 @@ class FindingsRunner(FindingsReadContext):
                     remaining = int(turn_deadline-now)
                     if remaining < 1:
                         return completed
-                    claim = self.findings.claim(account_id, deadline_seconds=120 if index==0 else min(120,remaining))
+                    claim = self.findings.claim(account_id, connections=connections, deadline_seconds=120 if index==0 else min(120,remaining))
                     if claim is None:
                         return completed
                     settled = False
                     try:
                         pending, handled = self._prepare_source(account_id,selected,profile,claim,
-                                                               turn_deadline=turn_deadline)
+                                                               turn_deadline=turn_deadline, connections=connections)
                         if pending is None:
                             completed = completed or handled
                             if handled:
@@ -633,10 +659,10 @@ class FindingsRunner(FindingsReadContext):
                                 continue
                             return completed
                         # Memory, and before the worker scope opens the claim's validity.
-                        if not self._resident(profile) or execute is None and not self.findings.valid_claim(claim):
+                        if not self._resident(profile) or execute is None and not self.findings.valid_claim(claim, connections=connections):
                             return completed
                         if execute is None:
-                            retained = residence.enter_context(self._retain_enrollment(profile, allowance))
+                            retained = residence.enter_context(self._retain_enrollment(profile, allowance, connections=connections))
                             execute = self.adapter if self.adapter is not None else retained
                         # Preserve an already prepared component across the source boundary.
                         components = sorted(profile.components,
@@ -661,11 +687,8 @@ class FindingsRunner(FindingsReadContext):
                             claim = None
             return completed
         finally:
-            try:
-                if claim is not None:
-                    self.findings.release(claim)
-            finally:
-                _EXECUTION.release()
+            if claim is not None:
+                self.findings.release(claim)
 
     def _replay_canonical(self, work, claim):
         guard = self.execution_service.retained_visibility(self.execution_binding) if self.execution_service is not None else nullcontext()

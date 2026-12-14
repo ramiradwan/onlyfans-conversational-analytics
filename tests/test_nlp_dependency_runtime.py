@@ -22,7 +22,8 @@ class Projections:
         return SimpleNamespace(database=object(), graph=SimpleNamespace(read=lambda: name))
 
     @contextmanager
-    def lifecycle_store(self):
+    def lifecycle_store(self, *, connections=None):
+        assert connections is None
         yield self.store
 
 

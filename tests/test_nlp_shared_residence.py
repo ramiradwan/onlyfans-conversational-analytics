@@ -585,8 +585,8 @@ def lose_during_claim_read(e, x, monkeypatch, fact, *, oversized=False):
             raise ValueError('record_limit')
         return encode(record)
 
-    def reading(claim):
-        value = valid(claim)
+    def reading(claim, **kwargs):
+        value = valid(claim, **kwargs)
         if encoded and not lost:
             lost.append(fact)
             if fact == 'prepared':
@@ -696,8 +696,8 @@ def test_turn_replay_first_does_not_imply_prepared_component(turn_sources,monkey
 def test_turn_staged_replay_needs_no_worker(turn_sources,monkeypatch):
     e,x = turn_sources
     seal = x.owner.seal
-    def stage(work,frame=None):
-        with x.owner._fence('commit') as policy,x.repository.database.transaction() as db:
+    def stage(work,frame=None, **kwargs):
+        with x.owner._fence('commit', **kwargs) as policy,x.repository.database.transaction(**kwargs) as db:
             x.repository.stage_member_in(db,work.attempt,0,frame,policy=policy)
         raise RuntimeError('after stage')
     monkeypatch.setattr(x.owner,'seal',stage)

@@ -574,6 +574,7 @@
     "tests/test_nlp_read_projection.py": 4,
     "tests/test_nlp_reclamation.py": 2,
     "tests/test_nlp_recovery.py": 1,
+    "tests/test_nlp_residence_connections.py": 2,
     "tests/test_nlp_runtime.py": 3,
     "tests/test_nlp_selection_fence.py": 4,
     "tests/test_nlp_shared_residence.py": 1,
@@ -589,6 +590,8 @@
     "tests/test_predecessor_graph_handoff.py": 4,
     "tests/test_prefix_update_attribution.py": 1,
     "tests/test_private_file_memory.py": 4,
+    "tests/test_processing_file_security.py": 1,
+    "tests/test_processing_replacement.py": 2,
     "tests/test_projection_activation.py": 2,
     "tests/test_projection_backup_restore_retention.py": 1,
     "tests/test_projection_currentness.py": 4,
@@ -642,6 +645,7 @@
     "tests/test_sqlite_canonical_persistence.py": 3,
     "tests/test_sqlite_connection_lifecycle.py": 1,
     "tests/test_sqlite_graph_store.py": 4,
+    "tests/test_sqlite_kept_connections.py": 4,
     "tests/test_sqlite_projection_store.py": 2,
     "tests/test_stale_reference_revision.py": 3,
     "tests/test_startup_maintenance.py": 2,
@@ -966,6 +970,18 @@
       {
         "selector": "tests/test_findings_capacity.py",
         "reason": "Encrypted SQLite keeps findings counts and storage limits exact through replay, migrations, cascades and recovery on Windows."
+      },
+      {
+        "selector": "tests/test_sqlite_kept_connections.py",
+        "reason": "Verify encrypted processing ownership, checkpoint release and lifecycle races on Windows."
+      },
+      {
+        "selector": "tests/test_processing_file_security.py",
+        "reason": "Use Windows restricted tokens to verify owner-only access to the database and WAL sidecars."
+      },
+      {
+        "selector": "tests/test_processing_replacement.py",
+        "reason": "Exercise replacement of encrypted stores and processing shutdown on Windows."
       },
       {
         "selector": "tests/test_nlp_canonical_execution.py",
@@ -1476,6 +1492,9 @@
     "tests/test_msix_nlp_preparation.py": 1,
     "tests/test_msix_packaging.py": 2,
     "tests/test_nlp_canonical_execution.py": 2,
+    "tests/test_processing_replacement.py": 1,
+    "tests/test_processing_file_security.py": 1,
+    "tests/test_sqlite_kept_connections.py": 2,
     "tests/test_findings_capacity.py": 2,
     "tests/test_nlp_dispatch_fencing.py": 3,
     "tests/test_nlp_enrollment_reconciliation.py": 1,
