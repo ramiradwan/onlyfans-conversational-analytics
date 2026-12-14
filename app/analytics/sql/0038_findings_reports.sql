@@ -246,7 +246,7 @@ END;
 
 -- Retire only generations bound to the disposable snapshot. Startup cancels
 -- reservations whose generation is gone. Shared graph segments keep their owners.
-UPDATE projection_generations SET status='retired',retired_at=strftime('%Y-%m-%dT%H:%M:%f000Z','now')
+UPDATE projection_generations SET status='retired'
  WHERE pipeline_revision LIKE '%+nlp.snapshot.v1%' AND status!='retired';
 DELETE FROM graph_owned_edges WHERE generation_id IN
  (SELECT generation_id FROM projection_generations WHERE pipeline_revision LIKE '%+nlp.snapshot.v1%');

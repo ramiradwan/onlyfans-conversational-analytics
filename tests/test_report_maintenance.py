@@ -1080,8 +1080,10 @@ WRITES = {
     'selection added': (lambda db: db.execute(
         "INSERT INTO findings_selections VALUES('other-installation',?,1,'removed',NULL,NULL,NULL,NULL)", (ACCOUNT,)),
         {(A, '*')}, False),
-    'enrollment paused': (lambda db: db.execute(
-        "UPDATE text_analysis_enrollments SET state='paused' WHERE creator_account_id=?", (ACCOUNT,)), {(A, '*')}, False),
+    'pause and resume': (_many(
+        lambda db: db.execute("UPDATE text_analysis_enrollments SET state='paused' WHERE creator_account_id=?", (ACCOUNT,)),
+        lambda db: db.execute("UPDATE text_analysis_enrollments SET state='enabled' WHERE creator_account_id=?", (ACCOUNT,))),
+        set(), False),
     'enrollment retired': (lambda db: db.execute(
         "UPDATE text_analysis_enrollments SET state='retired' WHERE creator_account_id=?", (ACCOUNT,)), {(A, '*')}, True),
 }
@@ -1981,8 +1983,7 @@ def test_a_pending_account_scope_is_applied_before_older_pages(env):
         for message in ('a1', 'b1', 'c1'):
             db.execute("UPDATE account_messages SET content_hash=? WHERE creator_account_id=? AND message_id=?",
                        ('older-' + message, ACCOUNT, message))
-        # A pause records the account scope and changes no report row.
-        db.execute("UPDATE text_analysis_enrollments SET state='paused' WHERE creator_account_id=?", (ACCOUNT,))
+        db.execute("INSERT INTO analytics_change_requests VALUES(?,'account','*',1,0)", (ACCOUNT,))
     assert [row[0] for row in dirty(x)] == ['account', 'message', 'message', 'message']
     result = x.maintenance.run(ACCOUNT)
     assert result.reconstructed and result.complete and not dirty(x)

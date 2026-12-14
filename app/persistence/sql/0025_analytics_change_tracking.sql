@@ -74,7 +74,7 @@ CREATE INDEX analytics_inactive_queue_work ON analytics_change_heads(creator_acc
 CREATE INDEX analytics_active_enrollment_account ON text_analysis_enrollments(creator_account_id,installation_id)
  WHERE state IN ('enabled','paused');
 
-INSERT INTO analytics_change_limits VALUES(1,4096,'b380d331fcc9218620601c2200d96b23fd0e75f0b6a836776e0355da564bde53',lower(hex(randomblob(16))));
+INSERT INTO analytics_change_limits VALUES(1,4096,'b15a6a006486274374461445bee64bc65b1a20890b5d2e487be42c044c403d32',lower(hex(randomblob(16))));
 INSERT INTO analytics_insert_notes VALUES
  ('account_heads',0,NULL),('account_chats',0,NULL),('account_messages',0,NULL),
  ('entity_tombstones',0,NULL),('deletion_barriers',0,NULL),('findings_selections',0,NULL);
@@ -329,10 +329,11 @@ BEGIN
  INSERT INTO analytics_change_source_requests VALUES(OLD.creator_account_id,'account','*',4,1);
 END;
 
+-- Pause and resume change admission only. Readers check the live mode.
 CREATE TRIGGER analytics_change_enrollment_state AFTER UPDATE OF state ON text_analysis_enrollments
-WHEN NEW.state IS NOT OLD.state
+WHEN NEW.state='retired'
 BEGIN
- INSERT INTO analytics_change_source_requests VALUES(NEW.creator_account_id,'account','*',4,NEW.state='retired');
+ INSERT INTO analytics_change_source_requests VALUES(NEW.creator_account_id,'account','*',4,1);
 END;
 
 CREATE TRIGGER analytics_change_heads_no_displacing_insert

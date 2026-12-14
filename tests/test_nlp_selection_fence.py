@@ -94,6 +94,8 @@ def test_pause_keeps_the_eligible_cut_but_never_admits_more_work(ready):
     before = x.resources.findings(x.read_policy, ready.request)
     with x.repository.database.transaction() as db:
         x.jobs.set_enrollment_mode_in(db, x.enrollment.enrollment_id, 'paused', policy=x.policy)
+    # Give the scheduler a turn before the next pinned read.
+    assert x.maintenance.run(ACCOUNT).outcome == 'idle'
     after = x.resources.findings(x.read_policy, ready.request)
     assert (before.processing_mode, after.processing_mode) == ('enabled', 'paused')
     assert before.tasks == after.tasks and before.publication == after.publication

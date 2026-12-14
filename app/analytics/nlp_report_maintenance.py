@@ -39,7 +39,7 @@ from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.text_analysis_policy import decode_run_context
 
 LOGGER = logging.getLogger(__name__)
-TRACKING_SHA256 = 'b380d331fcc9218620601c2200d96b23fd0e75f0b6a836776e0355da564bde53'
+TRACKING_SHA256 = 'b15a6a006486274374461445bee64bc65b1a20890b5d2e487be42c044c403d32'
 CONTRACT = 'nlp-report.findings.v1'
 PAGE = 256
 READ_PAGE = 64
