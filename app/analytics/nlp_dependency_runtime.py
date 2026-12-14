@@ -56,10 +56,6 @@ class _BoundDatabase:
         with self.lease(connections=kwargs.get('connections')) as current, current.database.transaction(**kwargs) as connection:
             yield connection
 
-    def bind_contribution_origins(self, *args):
-        with self.lease() as current:
-            current.database.bind_contribution_origins(*args)
-
 
 class _BoundProjections:
     def __init__(self, owner, store):
@@ -228,7 +224,7 @@ class DependencyRuntime:
             if dependency_service() is not None:
                 raise ValueError('findings_dependency_owner_conflict')
             bound = _BoundProjections(self.projections, store)
-            findings = FindingsStore(bound.database)
+            findings = FindingsStore(bound.database, source=self.source)
             self._store, self._failed = store, True
             service = self.factory(self.source, findings)
             self._service = service

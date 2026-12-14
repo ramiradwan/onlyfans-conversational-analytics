@@ -143,11 +143,11 @@ test('processing commands preserve durable enrollment and canonical findings', a
       }
       const { value: context, body: request } = await readFromUi('/api/v1/insights/questions/evidence/context',
         () => dialog.getByRole('button', { name: 'Show surrounding messages', exact: true }).click());
-      check(sameMeaning(request, { reference: item.reference, expected_generation: baseline.projection_generation,
-        expected_projection_digest: baseline.projection_digest, before: 5, after: 5 })
-        && context.schema_version === 'analytics-evidence-context.v1'
-        && sameMeaning(context.reference, source.reference) && context.projection_generation === baseline.projection_generation
-        && context.projection_digest === baseline.projection_digest && context.items.length === 2
+      check(sameMeaning(request, { reference: item.reference, request_version: 'analytics-findings-request.v1',
+        expected_publication_id: baseline.publication.publication_id, before: 5, after: 5 })
+        && context.schema_version === 'analytics-evidence-context.v2'
+        && sameMeaning(context.reference, source.reference) && context.items.length === 2
+        && context.items.every(entry => entry.reference.report_publication === baseline.publication.publication_id)
         && !context.has_earlier_stored_items && !context.has_later_stored_items, 'context_binding');
       const anchor = context.items[context.anchor_index];
       check(sameMeaning(anchor.reference, source.reference) && anchor.text === source.text

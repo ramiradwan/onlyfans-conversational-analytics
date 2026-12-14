@@ -41,6 +41,15 @@ def test_manifest_schema_and_integrity() -> None:
     assert not errors, f"Manifest schema validation failed: {errors}"
 
 
+def test_report_maintenance_requires_deletion_impact_review() -> None:
+    manifest = load_manifest(DEFAULT_MANIFEST_PATH)
+    mappings = manifest["protected_impact"]["invariant_path_mappings"]
+    deletion = next(item for item in mappings if item["invariant"] == "deletion-closure")
+    deletion["path_patterns"].remove("app/analytics/nlp_report_*.py")
+    errors = validate_manifest_schema(manifest, repo_root=ROOT)
+    assert any("nlp_report_maintenance.py lacks protected impact mapping for deletion-closure" in e for e in errors)
+
+
 def test_manifest_markdown_consistency() -> None:
     """Human-readable documentation must be consistent with the machine manifest."""
     manifest = load_manifest(DEFAULT_MANIFEST_PATH)

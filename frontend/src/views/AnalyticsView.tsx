@@ -1,6 +1,6 @@
 import { Button, Stack, Typography } from '@mui/material';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { FindingsBaseline } from '../analytics/analyticsReadModel';
+import type { FindingsScope } from '../analytics/findingsPublication';
 import type { PaidInsightsCapability, RecurringMentionsClient } from '../analytics/recurringMentions';
 import { moduleEngineAcquisitionApi, previewEngineAcquisitionApi } from '../api/engineAcquisition';
 import { AnalyticsPresentation } from '../components/analytics';
@@ -13,7 +13,7 @@ import { TextAnalysisPreviews } from '../components/analytics/TextAnalysisPrevie
 import { ModelDownloadControls } from '../components/NlpDependencyControls';
 import { TextAnalysisExecutionControls } from '../components/TextAnalysisExecutionControls';
 import { Panel, SectionHeader } from '../components/ui';
-import { useFindingsBaseline, useRecurringAccess } from '../hooks/useRecurringReport';
+import { useFindingsScope, useRecurringAccess } from '../hooks/useRecurringReport';
 import type { ReportModelProgress } from '../services/nlpDependenciesApi';
 import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
 import { createFindingsPresentation } from '../store/findingsStore';
@@ -22,7 +22,7 @@ const findingsPresentation = createFindingsPresentation();
 
 function RecurringWorkspace({ account, scope, client, access, checkAccess, selection, baseline }: {
   account: string; scope: string; client: RecurringMentionsClient; access: PaidInsightsCapability;
-  checkAccess: () => void; selection: { current: string | null }; baseline: FindingsBaseline | null;
+  checkAccess: () => void; selection: { current: string | null }; baseline: FindingsScope | null;
 }) {
   const [files, setFiles] = useState<ReportModelProgress>({ phase: 'checking', operation: null });
   // The workspace appears once, with the report in its first state, so nothing below it moves. An account that
@@ -57,7 +57,7 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
         onAdopt={checkAccess} />
       {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'}
         onEnrollmentChange={() => setEnrollment(value => value + 1)} />}
-      {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refresh} />}
+      {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
     </Stack>
   );
 }
@@ -67,11 +67,11 @@ export default function AnalyticsView() {
   const selection = useMemo(() => ({ current: null as string | null }), [scope]);
   const state = useAnalyticsStore(store => store.state);
   const dateRange = useAnalyticsStore(store => store.dateRange);
-  const baseline = useFindingsBaseline();
+  const baseline = useFindingsScope();
   return (
     <AnalyticsPresentation
       questions={<ConversationQuestions />}
-      findings={<><TaskFindings baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refresh} />
+      findings={<><TaskFindings baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refreshFindings} />
         {!access && <TextAnalysisPreviews creatorAccountId={account} />}</>}
       recurringMentions={access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
         account={account} scope={scope} client={client} access={access} checkAccess={checkAccess}

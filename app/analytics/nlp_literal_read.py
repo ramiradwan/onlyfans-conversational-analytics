@@ -1,205 +1,125 @@
-"""Read literal recurrence from an authenticated saved publication."""
-from collections import defaultdict
-
-from app.analytics.errors import InvalidAnalyticsRequest, ProjectionUnavailable
-from app.analytics.nlp_findings_store import FrozenFindings, digest, encoded
-from app.analytics.nlp_read_projection import _effective, _inventory, _select, _summarize
-from app.analytics.query_contracts import SourceSpan
-from app.analytics.validation_receipt import content_stamp
-from app.models.analytics import AnalyticsWindow, WindowScope
-from app.models.nlp_literals import LiteralFindingsRequest, LiteralFindingsResponse
-from app.nlp.profiles import read_profile
+"""Literal recurrence on an authenticated report."""
+from app.analytics.errors import InvalidAnalyticsRequest
+from app.analytics.nlp_literals import POLICY
+from app.analytics.nlp_report_read import ReportReadUnavailable, _page
 
 
-def _page(rows, offset, limit):
-    if offset > len(rows):
-        raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The selected page is unavailable.')
-    items = rows[offset:offset + limit]
-    return {'offset': offset, 'limit': limit, 'total': len(rows),
-            'has_more': offset + len(items) < len(rows), 'items': items}
+def literal_unavailable(db, account, recovery=None):
+    from app.analytics import nlp_literals
+
+    if recovery is not None and recovery.get('normalization') != POLICY.sha256:
+        return 'not_prepared'
+    if db.execute(
+        "SELECT EXISTS(SELECT 1 FROM nlp_report_sources WHERE account_ref=? AND status='record' LIMIT 1 OFFSET ?) "
+        "OR EXISTS(SELECT 1 FROM nlp_report_findings WHERE account_ref=? AND task='concept_mentions' LIMIT 1 OFFSET ?)",
+        (account, nlp_literals.MAX_RECORDS, account, nlp_literals.MAX_OCCURRENCES)
+    ).fetchone()[0]:
+        return 'capacity'
+    reason = db.execute("SELECT reason FROM nlp_report_findings WHERE account_ref=? "
+                        "AND task='concept_mentions' AND reason IN ('capacity','policy_unavailable') LIMIT 1",
+                        (account,)).fetchone()
+    if reason:
+        return 'capacity' if reason[0] == 'capacity' else 'not_prepared'
+    return None
 
 
-def _matches(record, category):
-    if category is None:
-        return True
-    if record is None:
-        return False
-    payload = next(t.result.payload for t in record.tasks if t.result.payload.task == category.task)
-    return payload.outcome in ('assessed_findings', 'partial') and any(
-        (finding.topic_id if category.task == 'message_topics' else finding.concept_id) == category.category_id
-        for finding in payload.findings)
+def normalization_coverage(db, window, category=None):
+    where, params = window
+    if category is not None:
+        where += ' AND f.category_id=:focus'
+        params = dict(params, focus=category)
+    total, mapped, messages = db.execute(
+        'SELECT count(*),count(f.node_id),count(DISTINCT s.message_id) FROM nlp_report_findings f '
+        "JOIN nlp_report_sources s USING(account_ref,message_id) WHERE f.task='concept_mentions' AND " + where,
+        params).fetchone()
+    return dict(eligible_occurrences=total, mapped_occurrences=mapped,
+                unrepresentable_occurrences=total - mapped, supporting_messages=messages)
 
 
-def index_literal_publication(publication, records, budget):
-    """Verify the node and extraction indices against the retained snapshot."""
-    nodes = {}
-    for node in publication.nodes:
-        budget.check()
-        if node.node_id in nodes:
-            raise ValueError('nlp_literal_node_duplicate')
-        nodes[node.node_id] = node
-    states = {}
-    for state in publication.records:
-        budget.check()
-        key = state.record_sha256
-        if key in states or key not in records or records[key].source != state.source:
-            raise ValueError('nlp_literal_source_invalid')
-        states[key] = state
-    if states.keys() != records.keys():
-        raise ValueError('nlp_literal_records_invalid')
-    return nodes, states
-
-
-def aggregate(value, records, generation, snapshot, request, budget, source_rows, *, connection):
-    from app.analytics.nlp_literals import LiteralUnavailable, checked_publication
-
-    profile = read_profile(encoded(value['snapshot']['profile']))
-    inventory, labels, sources = _inventory(value, records, profile, budget, source_rows)
-    selected = _select(sources, request.start_date, request.end_date, request.direction,
-                       conversation=request.conversation_ref)
-    tasks, _ = _summarize(profile, inventory, labels, selected, records, budget, with_evidence=False)
-    if request.category_filter is not None and not any(
-            task['task'] == request.category_filter.task and any(
-                row['category_id'] == request.category_filter.category_id for row in task['rows'])
-            for task in tasks):
-        raise InvalidAnalyticsRequest('analytics_findings_request_invalid',
-                                      'The selected category is unavailable for this analysis profile.')
-    extraction = next((task for task in tasks if task['task'] == 'concept_mentions'), None)
-    common = {public: generation[stored] for public, stored in (
-        ('account_ref', 'creator_account_id'), ('source_revision', 'canonical_revision'),
-        ('projection_digest', 'projection_digest'), ('canonical_content_digest', 'canonical_content_digest'),
-        ('graph_digest', 'graph_digest'), ('pipeline_revision', 'pipeline_revision'),
-        ('pipeline_config_digest', 'pipeline_config_digest'), ('pipeline_identity_digest', 'pipeline_identity_digest'))}
-    common.update(projection_generation=snapshot.projection_generation,
-        snapshot_sha256='sha256:' + digest(value), profile_sha256='sha256:' + profile.identity_digest(),
-        presentation=profile.presentation,
-        requested_window=AnalyticsWindow(scope=WindowScope.REQUESTED, start=request.start_date, end=request.end_date),
-        effective_window=_effective(selected), direction=request.direction,
-        conversation_ref=request.conversation_ref, category_filter=request.category_filter, node_id=request.node_id,
-        extraction=extraction)
-
-    def unavailable(reason):
-        if request.expected_normalization_sha256 is not None:
-            raise ProjectionUnavailable(availability='building')
-        return LiteralFindingsResponse(**common, availability='unavailable', unavailable_reason=reason,
-            normalization_sha256=None, normalization_policy=None, normalization_coverage=None,
-            row_page=_page([], request.row_offset, request.row_limit),
-            evidence_page=_page([], request.evidence_offset, request.evidence_limit)), []
-
-    if extraction is None:
-        return unavailable('task_not_declared')
-    binding = FrozenFindings(snapshot.account_ref, digest(value))
-    try:
-        data = checked_publication(connection, binding, check=budget.check)
-    except LiteralUnavailable as error:
-        return unavailable(getattr(error, 'reason', 'not_prepared'))
-    publication_id = 'sha256:' + data.publication_id
-    if request.expected_normalization_sha256 not in (None, publication_id):
-        raise ProjectionUnavailable(availability='building')
-    nodes, record_states = index_literal_publication(data, records, budget)
-    if request.node_id is not None and request.node_id.removeprefix('sha256:') not in nodes:
+def node_category(db, account, node):
+    row = db.execute('SELECT category_id FROM nlp_report_findings WHERE account_ref=? AND node_id=? LIMIT 1',
+                     (account, node)).fetchone()
+    if row is None:
         raise InvalidAnalyticsRequest('analytics_findings_request_invalid',
                                       'The selected literal value is unavailable for this saved analysis.')
-    population = {}
-    matching = set()
-    for item, reference, location in selected:
+    return row[0]
+
+
+def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=None):
+    from app.analytics.nlp_read_projection import (
+        finding_page, report_summary, require_category, source_window,
+    )
+    from app.nlp.normalization import literal_type_id
+
+    account = state['account_ref']
+    window = source_window(account, request)
+    tasks, effective = report_summary(db, window, profile, labels, bool(state['scan_complete']), budget)
+    category = request.category_filter
+    require_category(tasks, category)
+    task = next((t for t in tasks if t['task'] == 'concept_mentions'), None)
+    reason = 'task_not_declared' if task is None else literal_unavailable(db, account, recovery)
+    result = dict(extraction=task, effective_window=effective, unavailable_reason=reason)
+    if reason:
+        return result
+
+    # A category selects messages. It does not discard other mentions from a matching message.
+    where, params = window
+    where += ' AND f.node_id IS NOT NULL'
+    if category is not None:
+        where += (' AND EXISTS(SELECT 1 FROM nlp_report_findings m WHERE m.account_ref=s.account_ref '
+                  'AND m.message_id=s.message_id AND m.task=:task AND m.category_id=:category)')
+        params = dict(params, task=category.task, category=category.category_id)
+    order = 'conversations DESC,messages DESC,occurrences DESC,node_id'
+    rows = db.execute(f"""
+        WITH groups AS MATERIALIZED (
+            SELECT f.node_id,f.category_id,f.literal_key,count(*) AS occurrences,
+                   count(DISTINCT s.conversation_ref) AS conversations,count(DISTINCT s.message_id) AS messages,
+                   count(DISTINCT CASE WHEN s.coverage='complete' THEN s.message_id END) AS complete,
+                   count(DISTINCT CASE WHEN s.coverage='partial' THEN s.message_id END) AS partial
+            FROM nlp_report_findings f JOIN nlp_report_sources s USING(account_ref,message_id)
+            WHERE {where} GROUP BY f.node_id
+        ), page AS (SELECT * FROM groups ORDER BY {order} LIMIT :limit OFFSET :offset)
+        SELECT page.*,total FROM (SELECT count(*) AS total FROM groups) LEFT JOIN page ON 1=1 ORDER BY {order}
+        """, dict(params, limit=request.row_limit, offset=request.row_offset)).fetchall()
+    items = []
+    for row in rows:
         budget.check()
-        key = item['record_digest']
-        if key is None:
+        if row['node_id'] is None:
             continue
-        population[item['source'].source_ref] = (item, reference, location)
-        if _matches(records[key], request.category_filter):
-            matching.add(item['source'].source_ref)
-    coverage = {'eligible_occurrences': 0, 'mapped_occurrences': 0,
-                'unrepresentable_occurrences': 0, 'supporting_messages': 0}
-    for source, (item, _, _) in population.items():
-        budget.check()
-        state = record_states[item['record_digest']]
-        coverage['eligible_occurrences'] += state.occurrences
-        coverage['mapped_occurrences'] += state.mapped
-        coverage['unrepresentable_occurrences'] += state.unrepresentable
-        coverage['supporting_messages'] += int(state.occurrences > 0)
-    grouped = defaultdict(lambda: {'messages': set(), 'conversations': set(), 'complete': set(),
-                                   'partial': set(), 'occurrences': set()})
-    evidence, seen = [], set()
-    for mapping in data.mappings:
-        budget.check()
-        anchor = mapping.occurrence
-        if anchor.source.source_ref not in matching:
-            continue
-        item, reference, location = population[anchor.source.source_ref]
-        if anchor.source != item['source'] or mapping.extraction.extraction_record_sha256 != item['record_digest']:
-            raise ValueError('nlp_literal_source_invalid')
-        state = record_states[item['record_digest']]
-        if state.outcome not in ('assessed_findings', 'partial'):
-            raise ValueError('nlp_literal_outcome_invalid')
-        occurrence = (anchor.source.source_ref, anchor.source.source_version, anchor.category_id,
-                      anchor.span.start, anchor.span.end)
-        if occurrence in seen:
-            raise ValueError('nlp_literal_occurrence_duplicate')
-        seen.add(occurrence)
-        node = nodes.get(mapping.node_id)
-        if node is None or node.type_id != mapping.type_id:
-            raise ValueError('nlp_literal_node_invalid')
-        assessment = 'partial' if state.outcome == 'partial' else 'complete'
-        row = grouped[mapping.node_id]
-        row['messages'].add(reference.message_ref)
-        row['conversations'].add(reference.conversation_ref)
-        row[assessment].add(reference.message_ref)
-        row['occurrences'].add(occurrence)
-        if 'category_id' in row and row['category_id'] != anchor.category_id:
-            raise ValueError('nlp_literal_type_invalid')
-        row['category_id'] = anchor.category_id
-        if request.node_id in (None, 'sha256:' + mapping.node_id):
-            exact = reference.model_copy(update={'span': SourceSpan(start=anchor.span.start, end=anchor.span.end)})
-            evidence.append((mapping.node_id, anchor.category_id, assessment, exact, location))
-    rows = []
-    for node_id, counts in grouped.items():
-        budget.check()
-        node = nodes[node_id]
-        label = labels[('concept_mentions.v1', counts['category_id'])]
-        rows.append({'node_id': 'sha256:' + node_id, 'type_id': node.type_id,
-            **{key: label[key] for key in ('category_id', 'display_label', 'label_status', 'label_identity_sha256')},
-            'literal_key': node.literal_key, 'supporting_conversations': len(counts['conversations']),
-            'supporting_messages': len(counts['messages']), 'occurrences': len(counts['occurrences']),
-            'complete_supporting_messages': len(counts['complete']), 'partial_supporting_messages': len(counts['partial'])})
-    rows.sort(key=lambda row: (-row['supporting_conversations'], -row['supporting_messages'], -row['occurrences'], row['node_id']))
-    evidence.sort(key=lambda entry: (entry[3].message_ref, entry[0], entry[1], entry[3].span.start, entry[3].span.end))
-    evidence_page = _page(evidence, request.evidence_offset, request.evidence_limit)
-    page = evidence_page['items']
-    budget.check()
-    return LiteralFindingsResponse(**common, availability='available', unavailable_reason=None,
-        normalization_sha256=publication_id, normalization_policy=data.envelope.publication.normalization_policy,
-        normalization_coverage=coverage, row_page=_page(rows, request.row_offset, request.row_limit),
-        evidence_page={'offset': request.evidence_offset, 'limit': request.evidence_limit, 'total': len(evidence),
-            'has_more': request.evidence_offset + len(page) < len(evidence),
-            'items': [{'node_id': 'sha256:' + node, 'category_id': category,
-                       'assessment': assessment, 'reference': reference} for node, category, assessment, reference, _ in page]}), [
-                (reference, location) for _, _, _, reference, location in page]
+        category_id = row['category_id']
+        label = labels[task['task_contract'], category_id]
+        items.append(dict(node_id='sha256:' + row['node_id'], category_id=category_id,
+                          type_id=literal_type_id(task['task_contract'], task['taxonomy'], category_id),
+                          display_label=label['display_label'], label_status=label['label_status'],
+                          label_identity_sha256=label['label_identity_sha256'], literal_key=row['literal_key'],
+                          supporting_messages=row['messages'], supporting_conversations=row['conversations'],
+                          occurrences=row['occurrences'], complete_supporting_messages=row['complete'],
+                          partial_supporting_messages=row['partial']))
+    if request.node_id is not None:
+        node = request.node_id.removeprefix('sha256:')
+        node_category(db, account, node)
+        where += ' AND f.node_id=:node'
+        params = dict(params, node=node)
+    page = finding_page(db, (where, params), request, literal=True)
+    if request.evidence_offset > page['evidence_total']:
+        raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The selected page is unavailable.')
+    return dict(result, **page, normalization_coverage=normalization_coverage(db, window),
+                row_page=_page(items, rows[0]['total'], request.row_offset, request.row_limit))
 
 
-def _assert_current(connection, response, budget):
-    if response.normalization_sha256 is not None:
-        from app.analytics.nlp_literals import assert_publication
-        assert_publication(connection, FrozenFindings(response.account_ref, response.snapshot_sha256.removeprefix('sha256:')),
-                           response.normalization_sha256.removeprefix('sha256:'), check=budget.check)
+def normalization(request, reason, *, topic=False):
+    policy = None if topic or reason else POLICY
+    identity = None if policy is None else 'sha256:' + policy.sha256
+    if request.expected_normalization_sha256 not in (None, identity):
+        raise ReportReadUnavailable('report_normalization_changed')
+    return dict(availability='unavailable' if reason else 'available',
+                normalization_policy=policy, normalization_sha256=identity)
 
 
-def read(resources, policy, request, *, cancellation_check=None):
-    from app.analytics.nlp_read_projection import read as read_saved
-    stamp = None
-
-    def project(*args, connection, canonical_scope):
-        nonlocal stamp
-        stamp = content_stamp(connection)
-        if stamp is None:
-            raise ProjectionUnavailable(availability='error', reason_code='analytics_literals_invalid')
-        return aggregate(*args, connection=connection)
-
-    def recheck(connection, response, budget):
-        _assert_current(connection, response, budget)
-        if content_stamp(connection) != stamp:
-            raise ProjectionUnavailable(availability='building')
-
-    return read_saved(resources, policy, request, cancellation_check=cancellation_check,
-        request_model=LiteralFindingsRequest, projector=project, response_check=recheck)
+def literals(common, recovery, db, state, profile, labels, request, budget):
+    page = aggregate_literals(db, state, profile, labels, request, budget, recovery=recovery)
+    reason = page['unavailable_reason']
+    if reason:
+        page.update(evidence=[], evidence_total=0, normalization_coverage=None,
+                    row_page=_page([], 0, request.row_offset, request.row_limit))
+    return dict(common, **page, node_id=request.node_id, **normalization(request, reason))

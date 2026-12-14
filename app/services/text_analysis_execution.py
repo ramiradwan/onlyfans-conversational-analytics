@@ -90,7 +90,9 @@ class TextAnalysisExecutionService:
                             command.expected_profile_sha256, identity, self.dependencies, http_policy)
                     else:
                         profile, parameters, context = self.selection.choose(command.expected_profile_sha256, identity, self.dependencies)
-                    payload = dict(identity=identity, profile_bytes=canonical_bytes(profile),
+                    # Verify display data before taking either store's writer reservation.
+                    presentation, _ = self.dependencies.presentation(profile)
+                    payload = dict(identity=identity, profile_bytes=canonical_bytes(profile), presentation=presentation,
                         intent=EnrollmentIntent(external_key=command.command_key,
                             run_context=encode_run_context(context), parameters=parameters))
                 else:
@@ -310,14 +312,14 @@ class TextAnalysisExecutionService:
                 basis = self._progress_selection_in(auth_db, db, http_policy, account)
             if basis is None:
                 return None
-            token, identity = self.source.observed_scan_in(db, account)
+            token = self.source.observed_token_in(db, account)
             current, _, profile, pair, _ = basis
-            result = observe(self.dependencies.findings, db, account, identity, current, profile,
+            result = observe(self.dependencies.findings, db, account, token, current, profile,
                              pair.canonical_store_id, auth._clock())
         with auth.database.read_snapshot() as auth_db, database.read_snapshot() as db:
             if self._progress_selection_in(auth_db, db, http_policy, account) != basis:
                 raise RuntimeAuthorizationDenied('recurring_mentions_authority_changed')
-            if self.source.observed_scan_in(db, account) != (token, identity):
+            if self.source.observed_token_in(db, account) != token:
                 raise ValueError('recurring_mentions_scan_changed')
         return result
 

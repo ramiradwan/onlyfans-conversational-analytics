@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { publicationId } from './findingsPublication';
+
 const instant = z.string().max(64).refine((value) =>
   /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value)));
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -28,6 +30,9 @@ export const questionEvidence = z.object({
   span: span.nullable().optional(),
 }).strict();
 export type QuestionEvidence = z.infer<typeof questionEvidence>;
+export const reportEvidence = questionEvidence.extend({ report_publication: publicationId });
+export type ReportEvidence = z.infer<typeof reportEvidence>;
+export const evidenceReference = z.union([reportEvidence, questionEvidence]);
 const evidenceRow = z.object({
   account_ref: ref('a1'), conversation_ref: ref('c1'), latest_evidence_at: instant,
   coverage,
@@ -74,7 +79,7 @@ const reasons: Record<QuestionId, QuestionRow['reason']> = {
   'participant_activity_decline.v1': 'participant_activity_decline',
 };
 export const evidenceResponse = z.object({
-  reference: questionEvidence,
+  reference: evidenceReference,
   location: z.object({ conversation_id: z.string().min(1).max(512),
     message_id: z.string().min(1).max(512) }).strict(),
   text: z.string().max(131072), direction: z.enum(['inbound', 'outbound']),
@@ -91,7 +96,7 @@ export class QuestionContractError extends Error {
   constructor() { super('The response could not be verified. Run the question again.'); }
 }
 export function evidenceKey(value: QuestionEvidence): string {
-  return JSON.stringify(questionEvidence.parse(value));
+  return JSON.stringify(evidenceReference.parse(value));
 }
 export function snapshotKey(result: QuestionResult): string {
   return JSON.stringify([result.question.account_ref, result.question.definition_digest,
@@ -182,14 +187,14 @@ export async function expectedAccountRef(accountId: string): Promise<string> {
 
 
 export const evidenceContextRequest = z.object({
-  reference: questionEvidence, expected_generation: count.min(1), expected_projection_digest: digest,
+  reference: reportEvidence, request_version: z.literal('analytics-findings-request.v1'),
+  expected_publication_id: publicationId,
   before: count.max(5).default(5), after: count.max(5).default(5),
-}).strict();
+}).strict().refine(r => r.reference.report_publication === r.expected_publication_id);
 export type EvidenceContextRequest = z.infer<typeof evidenceContextRequest>;
-const contextItem = evidenceResponse.omit({ location: true, checked_at: true });
+const contextItem = evidenceResponse.omit({ location: true, checked_at: true }).extend({ reference: reportEvidence });
 const evidenceContextResponse = z.object({
-  schema_version: z.literal('analytics-evidence-context.v1'), reference: questionEvidence,
-  projection_generation: count.min(1), projection_digest: digest, checked_at: instant,
+  schema_version: z.literal('analytics-evidence-context.v2'), reference: reportEvidence, checked_at: instant,
   anchor_index: count.max(10), items: z.array(contextItem).min(1).max(11),
   has_earlier_stored_items: z.boolean(), has_later_stored_items: z.boolean(),
 }).strict();
@@ -202,7 +207,7 @@ export function parseEvidenceContext(value: unknown, request: EvidenceContextReq
   const anchor = r.items[r.anchor_index];
   if (evidenceKey(r.reference) !== evidenceKey(request.reference)
     || evidenceKey(source.reference) !== evidenceKey(request.reference)
-    || r.projection_generation !== request.expected_generation || r.projection_digest !== request.expected_projection_digest
+    || r.reference.report_publication !== request.expected_publication_id
     || !anchor || r.anchor_index > request.before || r.items.length - r.anchor_index - 1 > request.after
     || new Set(r.items.map((item) => item.reference.message_ref)).size !== r.items.length
     || evidenceKey(anchor.reference) !== evidenceKey(source.reference) || anchor.text !== source.text
@@ -210,7 +215,8 @@ export function parseEvidenceContext(value: unknown, request: EvidenceContextReq
   let previous = -Infinity;
   for (const [index, item] of r.items.entries()) {
     const at = Date.parse(item.reference.sent_at);
-    if (item.reference.account_ref !== request.reference.account_ref
+    if (item.reference.report_publication !== request.expected_publication_id
+      || item.reference.account_ref !== request.reference.account_ref
       || item.reference.conversation_ref !== request.reference.conversation_ref
       || item.reference.source_revision !== request.reference.source_revision || at < previous
       || (index !== r.anchor_index && (item.reference.span != null || item.browser_span !== null))) throw new QuestionContractError();

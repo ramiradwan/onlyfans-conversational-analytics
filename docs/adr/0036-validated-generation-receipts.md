@@ -1,6 +1,7 @@
 # ADR 0036: Bind activation to a verified content epoch
 
 - Status: accepted
+- Amended: 2026-12-14 (separate report assurance from graph receipts).
 
 <!-- CODE-VERIFY: Check validation_receipt.py, source_tokens.py, pipeline.py, sqlite_projection_store.py, and projection_activation.py before changing proof-reuse claims. -->
 
@@ -12,13 +13,17 @@ The analytics database maintains a monotonic content epoch through insert, updat
 
 Activation consumes a receipt once, inside its existing immediate transaction. That transaction excludes competing writers until the active-generation change commits. The receipt expires after 60 seconds; at most eight receipts are retained. The exact tracking-trigger definitions and catalog version must match the reviewed contract. No receipt is persisted or accepted from a caller.
 
-A missing, expired, evicted or mismatched receipt requires independent full validation. Changes to stored content, the schema, store identity or bound generation fields invalidate reuse. A future catalog version disables reuse until its tracked tables are reviewed. Startup, recovery, explicit artifact reads and backup retain their full validation paths.
+A missing, expired, evicted or mismatched receipt requires independent full validation. Changes to tracked generation content, the schema, store identity or bound generation fields invalidate reuse. A future catalog version disables reuse until its tracked tables are reviewed. Startup, recovery, explicit artifact reads and backup retain their full validation paths.
 
 ## Authority and retention
 
 The canonical witness, live source identity, publication epoch, current owner and predecessor compare-and-swap remain required. Receipts do not authorize analysis or bypass source-time expiry. Updates that only advance publication status, lease or witness metadata are checked by the existing activation protocol rather than treated as graph changes.
 
 The content epoch covers logical SQL changes. It does not claim protection against a privileged process rewriting the encrypted file or deliberately replacing the schema and its version counters. SQLCipher integrity checks and the existing storage trust boundary remain in force.
+
+### Findings publication
+
+Graph receipts do not certify reports. Findings maintenance depends on the trusted local writer, transactional change tracking, verified schema and triggers, conditional acknowledgement and the read checks in ADR 0057. A normal read does not recompute the full contribution inventory. It can detect invalidated eligibility and mismatches at the locations it checks. It cannot prove the absence of an unrelated, internally consistent logical error. Independent reconstruction tests the derivation. File integrity checks and recovery retain their separate scope.
 
 ## Consequences
 

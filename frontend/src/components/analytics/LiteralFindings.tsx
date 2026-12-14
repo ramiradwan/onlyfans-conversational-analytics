@@ -4,15 +4,15 @@ import { useStore } from 'zustand';
 
 import { ChartPanel } from './ChartPanel';
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
-import type { FindingsBaseline } from '../../analytics/analyticsReadModel';
 import type { FindingsCategoryFilter, FindingsDirection } from '../../analytics/findingsContract';
+import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount } from '../../analytics/formatAnalytics';
 import { createLiteralsStore, literalsBinding, type LiteralsStore } from '../../store/literalsStore';
 import type { BridgeTransportStore } from '../../store/transportStore';
 import { FindingsTableSkeleton } from '../ui/Skeletons';
 
 interface Props {
-  baseline: FindingsBaseline | null; direction: FindingsDirection; conversation: string | null;
+  baseline: FindingsScope | null; direction: FindingsDirection; conversation: string | null;
   category?: FindingsCategoryFilter | null; controller?: LiteralsStore;
   transport: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
 }

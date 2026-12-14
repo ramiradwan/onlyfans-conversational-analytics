@@ -15,9 +15,8 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from app.analytics.database import ProjectionsDatabase
+from app.analytics.database import ProjectionsDatabase, ReportUpgradeError
 from app.analytics.errors import ProjectionStorageUnavailable
-from app.analytics.nlp_contribution_origins import OriginCheckerUnavailable
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.sqlite_projection_store import (
@@ -97,9 +96,19 @@ class LazySQLiteAnalyticsProjectionStore:
             self._failure_callback = callback
 
     @contextmanager
-    def lifecycle_store(self, *, connections=None):
-        """Open existing state strictly; erasure cannot replace or quarantine it."""
-        with self._lock:
+    def _question_lifecycle(self, budget):
+        while not self._lock.acquire(timeout=min(.025, budget.remaining_seconds())):
+            budget.check()
+        try:
+            budget.check()
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def lifecycle_store(self, *, budget=None, connections=None):
+        """Open existing state without replacing or quarantining it."""
+        with self._lock if budget is None else self._question_lifecycle(budget):
             if self._closed or self._needs_recovery:
                 raise ProjectionStorageUnavailable()
             if not self.path.exists():
@@ -111,6 +120,8 @@ class LazySQLiteAnalyticsProjectionStore:
                 yield None
                 return
             if self._store is None:
+                if budget is not None:  # Recovery and migration belong to startup or maintenance.
+                    raise ProjectionStorageUnavailable()
                 store, file_identity, store_identity = self._open_checked_store()
                 self._store, self._file_identity, self._store_identity = (
                     store,
@@ -145,8 +156,8 @@ class LazySQLiteAnalyticsProjectionStore:
                 if recover_first:
                     self._quarantine_unlocked()
                 store, file_identity, store_identity = self._open_checked_store()
-            except OriginCheckerUnavailable:
-                raise
+            except ReportUpgradeError:
+                raise ProjectionStorageUnavailable() from None
             except Exception:
                 if recover_first:
                     self._record_recovery_failure_unlocked()
@@ -154,8 +165,8 @@ class LazySQLiteAnalyticsProjectionStore:
                 try:
                     self._quarantine_unlocked()
                     store, file_identity, store_identity = self._open_checked_store()
-                except OriginCheckerUnavailable:
-                    raise
+                except ReportUpgradeError:
+                    raise ProjectionStorageUnavailable() from None
                 except Exception:
                     self._record_recovery_failure_unlocked()
                     raise ProjectionStorageUnavailable() from None
@@ -226,9 +237,6 @@ class LazySQLiteAnalyticsProjectionStore:
         with self.question_publications(account_id, budget) as read:
             return read(account_id, canonical_identity, budget)
 
-    def read_findings_snapshot(self, account_id, snapshot, budget):
-        return self._read('read_findings_snapshot', account_id, account_id, snapshot, budget)
-
     def question_connection_database(self, account_id, budget):
         """Borrow only an already available store; recovery retains creation."""
         budget.check()
@@ -258,7 +266,6 @@ class LazySQLiteAnalyticsProjectionStore:
         """
         from app.analytics.query_sql import bounded_sql
         from app.analytics.query_execution import QuestionLimitExceeded
-        from app.analytics.query_publication import PublicationFence
         budget.check()
         with self._lock:
             store = self._store
@@ -271,7 +278,6 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise ProjectionStorageUnavailable()
             with (store.database.read() if lease is None else lease.read()) as connection:
                 checks = 0
-                fence = PublicationFence(store.database)
                 def read(account, identity, current_budget):
                     nonlocal checks
                     if account != account_id or current_budget is not budget:
@@ -295,24 +301,7 @@ class LazySQLiteAnalyticsProjectionStore:
                                                                file_identity=file_identity))
                     if not available:
                         raise ProjectionStorageUnavailable()
-                    return store.question_snapshot(account, identity, budget, connection=connection, fence=fence)
-                def findings(snapshot):
-                    if not checks:
-                        raise ValueError('publication_scope_binding_changed')
-                    def validate():
-                        budget.check()
-                        observed = lease.observe() if lease is not None else store.database._restrict_permissions()
-                        with self._lock:
-                            if (self._closed or self._store is not store
-                                    or not self._identity_matches_unlocked(store, connection=connection,
-                                                                         file_identity=observed)):
-                                raise ProjectionStorageUnavailable()
-                    validate()
-                    result = store.read_findings_snapshot(account_id, snapshot, budget, connection=connection)
-                    validate()
-                    return result
-                read.findings = findings
-                read.fence = fence
+                    return store.question_snapshot(account, identity, budget, connection=connection)
                 yield read
             budget.check()
         except QuestionLimitExceeded:

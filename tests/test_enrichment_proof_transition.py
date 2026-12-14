@@ -42,12 +42,12 @@ def test_one_changed_guard_invalidates_receipts_without_normalization(fixture, m
     from app.analytics.enrichment_proof_transition import _guards_match
     with fixture.stores.database.transaction() as db:
         assert _guards_match(db) and content_stamp(db) is not None
-        original = db.execute("SELECT sql FROM sqlite_master WHERE name='nlp_generation_refs_building'").fetchone()[0]
-        changed = (original.replace('creator_account_id=NEW.account_ref', 'creator_account_id<>NEW.account_ref')
+        original = db.execute("SELECT sql FROM sqlite_master WHERE name='nlp_literal_accounts_replace_blocked'").fetchone()[0]
+        changed = (original.replace('account_ref=NEW.account_ref', 'account_ref<>NEW.account_ref')
                    if mutation == 'condition' else original.replace('\n', '\r\n'))
         assert changed != original
         db.execute('SAVEPOINT original_guard')
-        db.execute('DROP TRIGGER nlp_generation_refs_building')
+        db.execute('DROP TRIGGER nlp_literal_accounts_replace_blocked')
         db.execute(changed)
         assert not _guards_match(db) and content_stamp(db) is None
         db.execute('ROLLBACK TO original_guard')

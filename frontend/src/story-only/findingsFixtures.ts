@@ -1,20 +1,23 @@
 /** STORY ONLY: invented response and source text for isolated visual inspection. */
 import type { AccountRef } from '../analytics/analyticsContract';
-import type { FindingsBaseline } from '../analytics/analyticsReadModel';
-import { navigationCanonicalJson, type FindingsRequest, type FindingsResponse, type FindingsResponseV1, type FindingsResponseV2, type FindingsResponseV3, type FindingsResponseV4, type FindingsTask, type NavigationDeclaration } from '../analytics/findingsContract';
+import { navigationCanonicalJson, type FindingsRequest, type FindingsResponse, type FindingsTask, type NavigationDeclaration } from '../analytics/findingsContract';
+import type { FindingsScope } from '../analytics/findingsPublication';
 import type { QuestionEvidence, SourceEvidence } from '../analytics/questionContract';
 
 export const findingsAccount = 'synthetic-question-account';
 const digest = `sha256:${'1'.repeat(64)}`;
-const identity = { account_ref: 'a1:f4b9e6888355be647493a70419d2b6320d6d58375f062450acb63246a8ff202f' as AccountRef,
-  source_revision: 7, projection_generation: 2, projection_digest: digest, canonical_content_digest: digest,
-  graph_digest: digest, pipeline_revision: 'synthetic.pipeline.v1', pipeline_config_digest: digest, pipeline_identity_digest: digest };
-export const findingsBaselineFixture: FindingsBaseline = { ...identity, requested_window: { scope: 'requested',
+export const identity = { account_ref: 'a1:f4b9e6888355be647493a70419d2b6320d6d58375f062450acb63246a8ff202f' as AccountRef,
+  source_revision: 7, schema_version: 'analytics-findings-publication.v1' as const,
+  publication_id: '0123456789ab4def8123456789abcdef', publication_revision: 2,
+  cut_at: '2026-09-19T13:00:00Z', profile_sha256: digest };
+export const findingsBaselineFixture: FindingsScope = { ...identity, requested_window: { scope: 'requested',
   start: '2026-09-18T00:00:00.000Z', end: '2026-09-19T23:59:59.999Z' } };
 export const findingsRequest: FindingsRequest = { baseline: findingsBaselineFixture, direction: 'all', evidence_offset: 0, evidence_limit: 50, conversation_ref: null, conversation_offset: 0, conversation_limit: 50 };
 const policy = { policy_id: 'synthetic-policy', revision: 'one', sha256: '1'.repeat(64) };
-const reference: QuestionEvidence = { account_ref: identity.account_ref, conversation_ref: `c1:${'2'.repeat(64)}`,
-  message_ref: `m1:${'3'.repeat(64)}`, source_revision: 7, source_version_digest: digest, sent_at: '2026-09-19T10:00:00Z', span: null };
+function reportReference(scope: FindingsScope) {
+  return { report_publication: scope.publication_id, account_ref: scope.account_ref, conversation_ref: `c1:${'2'.repeat(64)}`,
+  message_ref: `m1:${'3'.repeat(64)}`, source_revision: scope.source_revision, source_version_digest: digest, sent_at: '2026-09-19T10:00:00Z', span: null };
+}
 export const findingsSourceText = '😀 e\u0301 item and item <img>';
 export function findingsSource(value: QuestionEvidence): SourceEvidence {
   const points = Array.from(findingsSourceText);
@@ -22,7 +25,7 @@ export function findingsSource(value: QuestionEvidence): SourceEvidence {
     location: { conversation_id: 'synthetic-conversation', message_id: 'synthetic-message' },
     browser_span: value.span ? { start: points.slice(0, value.span.start).join('').length, end: points.slice(0, value.span.end).join('').length } : null };
 }
-export function findingsResponse(request = findingsRequest): FindingsResponseV1 {
+export function findingsResponse(request = findingsRequest): FindingsResponse {
   const tasks: FindingsResponse['tasks'] = (['message_topics', 'concept_mentions'] as const).map((task) => ({
     task, task_contract: `${task}.v1`, component_id: 'synthetic-component', component_sha256: digest, taxonomy: policy,
     availability: 'pending', eligible_messages: 7, complete_messages: 2, partial_messages: 1,
@@ -32,11 +35,15 @@ export function findingsResponse(request = findingsRequest): FindingsResponseV1 
       label_identity_sha256: digest, supporting_messages: 1, supporting_conversations: 1, occurrences: task === 'message_topics' ? 1 : 2,
       complete_supporting_messages: 1, partial_supporting_messages: 0, share_of_complete_messages: 0.5 }],
   }));
+  const reference = reportReference(request.baseline);
   const evidence: FindingsResponse['evidence_page']['items'] = [
     ...[{ start: 5, end: 9 }, { start: 14, end: 18 }].map((span) => ({ task: 'concept_mentions' as const, category_id: 'synthetic-mention', assessment: 'complete' as const, reference: { ...reference, span } })),
     { task: 'message_topics', category_id: 'synthetic-topic', assessment: 'complete', reference },
   ];
-  return structuredClone({ ...identity, ...request.baseline, schema_version: 'analytics-findings.v1', snapshot_sha256: digest, profile_sha256: digest, presentation: policy,
+  const { requested_window, ...publication } = request.baseline;
+  return structuredClone({ publication, requested_window, schema_version: 'analytics-findings.v5',
+    view: null, navigation: null, category_filter: null,
+    task_availability: tasks.map(t => ({ task: t.task, availability: 'declared' as const })), presentation: policy,
     effective_window: { scope: 'effective', start: reference.sent_at, end: reference.sent_at }, direction: request.direction, processing_mode: 'paused', tasks,
     conversation_ref: request.conversation_ref, conversation_page: { offset: request.conversation_offset, limit: request.conversation_limit, total: 1, has_more: false,
       items: request.conversation_offset === 0 ? [{ conversation_ref: reference.conversation_ref, eligible_messages: 7 }] : [] },
@@ -51,11 +58,11 @@ export function findingsResponse(request = findingsRequest): FindingsResponseV1 
 }
 
 export function findingsSubsetResponse(request = findingsRequest,
-  declared: FindingsTask['task'][] = ['concept_mentions']): FindingsResponseV2 {
+  declared: FindingsTask['task'][] = ['concept_mentions']): FindingsResponse {
   const value = findingsResponse(request);
   const evidence = findingsResponse({ ...request, evidence_offset: 0, evidence_limit: 100 })
     .evidence_page.items.filter((item) => declared.includes(item.task));
-  return { ...value, schema_version: 'analytics-findings.v2',
+  return { ...value,
     task_availability: (['message_topics', 'concept_mentions'] as const).map((task) => ({
       task, availability: declared.includes(task) ? 'declared' : 'not_declared' })),
     tasks: value.tasks.filter((task) => declared.includes(task.task)),
@@ -67,12 +74,12 @@ export function findingsSubsetResponse(request = findingsRequest,
 }
 
 export function findingsFilteredResponse(request: FindingsRequest,
-  declared: FindingsTask['task'][] = ['message_topics', 'concept_mentions']): FindingsResponseV3 {
+  declared: FindingsTask['task'][] = ['message_topics', 'concept_mentions']): FindingsResponse {
   if (!request.category_filter) throw new Error('Category required');
   const value = findingsSubsetResponse(request, declared);
   const evidence = findingsSubsetResponse({ ...request, evidence_offset: 0, evidence_limit: 100 }, declared)
     .evidence_page.items.filter((item) => item.task === request.category_filter!.task && item.category_id === request.category_filter!.category_id);
-  return { ...value, schema_version: 'analytics-findings.v3', category_filter: { ...request.category_filter },
+  return { ...value, category_filter: { ...request.category_filter },
     conversation_page: evidence.length ? value.conversation_page : { ...value.conversation_page, items: [], total: 0, has_more: false },
     evidence_page: { ...value.evidence_page, total: evidence.length,
       has_more: request.evidence_offset + request.evidence_limit < evidence.length,
@@ -84,7 +91,7 @@ async function fixtureHash(value: unknown) {
     (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export async function groupedFindingsResponse(request: FindingsRequest = { ...findingsRequest, view: 'grouped' }): Promise<FindingsResponseV4> {
+export async function groupedFindingsResponse(request: FindingsRequest = { ...findingsRequest, view: 'grouped' }): Promise<FindingsResponse> {
   const value = findingsSubsetResponse({ ...request, evidence_offset: 0, evidence_limit: 100 }, ['message_topics', 'concept_mentions']);
   const topics = value.tasks.find((task) => task.task === 'message_topics')!;
   topics.rows.push({ ...topics.rows[0], category_id: 'synthetic-secondary', display_label: 'Second category' });
@@ -102,12 +109,12 @@ export async function groupedFindingsResponse(request: FindingsRequest = { ...fi
     groups: [{ group_id: 'subjects', display_label: 'Subjects', task: 'message_topics', member_ids: ['synthetic-topic', 'synthetic-secondary'] },
       { group_id: 'formats', display_label: 'Formats café 😀', task: 'message_topics', member_ids: ['synthetic-secondary'] }] };
   const evidence = [...value.evidence_page.items,
-    { task: 'message_topics' as const, category_id: 'synthetic-secondary', assessment: 'complete' as const, reference }]
+    { task: 'message_topics' as const, category_id: 'synthetic-secondary', assessment: 'complete' as const, reference: reportReference(request.baseline) }]
     .filter((item) => !request.category_filter || (item.task === request.category_filter.task && item.category_id === request.category_filter.category_id));
   const groupRows = (old: boolean) => declaration.groups.map((group) => ({ group_id: group.group_id, task: group.task,
     supporting_messages: old ? 0 : 1, supporting_conversations: old ? 0 : 1,
     complete_supporting_messages: old ? 0 : 1, partial_supporting_messages: 0, share_of_complete_messages: old ? null : 0.5 }));
-  return { ...value, schema_version: 'analytics-findings.v4', view: 'grouped', category_filter: request.category_filter ? { ...request.category_filter } : null,
+  return { ...value, view: 'grouped', category_filter: request.category_filter ? { ...request.category_filter } : null,
     navigation: { availability: 'available', declaration,
       policy: { policy_id: declaration.policy_id, revision: declaration.revision, sha256: await fixtureHash(declaration) },
       current: groupRows(false), previous: groupRows(true) },

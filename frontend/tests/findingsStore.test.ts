@@ -111,16 +111,16 @@ describe('findings store', () => {
     setup({ read });
     await vi.waitFor(() => expect(store.getState().status).toBe(input === 'building' ? 'building' : 'ready'));
     expect(store.getState().firstInsight).toBe(false);
-    const next = { ...baseline, projection_generation: baseline.projection_generation + 1 };
+    const next = { ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
     store.actions.setContext(next, context(), 'all');
     await ready();
-    expect(store.getState().result?.projection_generation).toBe(next.projection_generation);
+    expect(store.getState().result?.publication.publication_revision).toBe(next.publication_revision);
     expect(store.getState().firstInsight).toBe(true);
   });
 
   it('keeps raw context separate and clears it when the active category changes', async () => {
-    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v1',
-      reference: request.reference, projection_generation: request.expected_generation, projection_digest: request.expected_projection_digest,
+    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v2',
+      reference: request.reference,
       checked_at: source.checked_at, anchor_index: 0,
       items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
       has_earlier_stored_items: false, has_later_stored_items: true })) }); await ready();
@@ -142,10 +142,9 @@ describe('findings store', () => {
     const source = store.getState().source!;
     expect(source).not.toBeNull();
     const pending = store.actions.showContext();
-    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_generation: baseline.projection_generation }), source, expect.any(AbortSignal));
+    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_publication_id: baseline.publication_id }), source, expect.any(AbortSignal));
     store.actions.closeSource();
-    resolve({ schema_version: 'analytics-evidence-context.v1', reference, projection_generation: baseline.projection_generation,
-      projection_digest: baseline.projection_digest, checked_at: source.checked_at, anchor_index: 0,
+    resolve({ schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at, anchor_index: 0,
       items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
       has_earlier_stored_items: false, has_later_stored_items: false });
     await pending;
@@ -163,7 +162,7 @@ describe('findings store', () => {
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ evidence_offset: 0, conversation_offset: 0,
       category_filter: { task: 'message_topics', category_id: 'synthetic-topic' } }), expect.any(AbortSignal));
     await store.actions.read();
-    expect(store.getState().result?.schema_version).toBe('analytics-findings.v3');
+    expect(store.getState().result?.schema_version).toBe('analytics-findings.v5');
     store.actions.setContext(baseline, context(), 'all', null, { task: 'concept_mentions', category_id: 'synthetic-mention' });
     expect(store.getState().result).toBeNull(); await ready();
     expect(store.getState().result?.evidence_page.total).toBe(2);
@@ -212,9 +211,9 @@ describe('findings store', () => {
     const read = vi.fn<FindingsClient['read']>().mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
       .mockImplementation(async (request) => parseFindings(findingsResponse(request), request));
     setup({ read }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    store.actions.setContext({ ...baseline, projection_generation: 3 }, context(), 'all'); await ready();
+    store.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, context(), 'all'); await ready();
     resolve(findingsResponse()); await Promise.resolve();
-    expect(store.getState().result?.projection_generation).toBe(3);
+    expect(store.getState().result?.publication.publication_revision).toBe(3);
   });
   it('discards a late summary after the requested dates change', async () => {
     let resolve!: (value: FindingsResponse) => void;
@@ -247,8 +246,16 @@ describe('findings store', () => {
     resolve(findingsSource(reference)); await pending;
     expect(store.getState().source).toBeNull(); await ready();
     expect(store.getState().result?.direction).toBe('outbound');
+    const result = store.getState().result;
     store.actions.setContext(baseline, { ...context(), projection: { ...context().projection, canonical_revision: 8 } }, 'outbound');
-    expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('unavailable');
+    expect(store.getState().result).toBe(result);
+    const late = store.actions.openSource(result!.evidence_page.items[1].reference);
+    store.actions.setContext({ ...baseline, publication_id: '1123456789ab4def8123456789abcdef',
+      publication_revision: 3, source_revision: 8 }, context(), 'outbound');
+    expect(store.getState().result).toBeNull();
+    resolve(findingsSource(reference)); await late; await ready();
+    expect(store.getState().source).toBeNull();
+    expect(store.getState().result?.publication.source_revision).toBe(8);
   });
   it('clears stale source text and refuses a changed source version', async () => {
     const api = setup(); await ready();
@@ -260,7 +267,7 @@ describe('findings store', () => {
   });
   it('refuses mixed immutable snapshots across evidence pages', async () => {
     const api = setup(); await ready();
-    vi.mocked(api.read).mockImplementationOnce(async (request) => ({ ...findingsResponse(request), snapshot_sha256: `sha256:${'9'.repeat(64)}` }));
+    vi.mocked(api.read).mockImplementationOnce(async (request) => ({ ...findingsResponse(request), publication: { ...findingsResponse(request).publication, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' } }));
     await store.actions.read(1);
     expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('error');
   });

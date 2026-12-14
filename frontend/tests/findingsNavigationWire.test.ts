@@ -2,7 +2,8 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import wire from '../../shared/analytics/findings-grouped.v4.json';
+import wire from '../../shared/analytics/findings-grouped.v5.json';
+import { publication } from '../src/analytics/findingsPublication';
 import { parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
 
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
@@ -11,11 +12,7 @@ afterEach(() => vi.unstubAllGlobals());
 it('verifies the backend grouped wire fixture and its Unicode policy digest', async () => {
   const request: FindingsRequest = {
     baseline: {
-      account_ref: wire.account_ref, source_revision: wire.source_revision,
-      projection_generation: wire.projection_generation, projection_digest: wire.projection_digest,
-      canonical_content_digest: wire.canonical_content_digest, graph_digest: wire.graph_digest,
-      pipeline_revision: wire.pipeline_revision, pipeline_config_digest: wire.pipeline_config_digest,
-      pipeline_identity_digest: wire.pipeline_identity_digest,
+      ...publication.parse(wire.publication),
       requested_window: { scope: 'requested', start: wire.requested_window.start, end: wire.requested_window.end },
     },
     direction: 'all', conversation_ref: wire.conversation_ref, category_filter: null, view: 'grouped',

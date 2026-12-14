@@ -63,9 +63,7 @@ def head_revision(x):
                           (ACCOUNT,)).fetchone()[0]
 
 
-def test_a_registered_child_prepares_commits_and_replays_without_an_account_scan(execution, monkeypatch):
-    from app.analytics.nlp_contribution_replay import replay_contribution
-    from app.analytics.nlp_findings_store import FindingsStore
+def test_a_registered_child_prepares_commits_and_exports_without_an_account_scan(execution, monkeypatch):
     x = execution(one=True)
     calls = refuse_account_scans(monkeypatch)
     child = prepare_child(x, enroll(x), scoped_plan(x))
@@ -74,12 +72,9 @@ def test_a_registered_child_prepares_commits_and_replays_without_an_account_scan
     spec = _load(JobSpec, raw)
     assert type(spec) is SourceScopedJobSpec and spec.input.source_count == 1
     assert canonical_bytes(spec) == raw and record_digest(spec) == digest == intent_digest == manifest.scope_sha256
-    findings = FindingsStore(x.f.stores.projections.database)
-    findings.select(ACCOUNT, x.profile, mode='paused')
     baseline = replace(x.policy, text_analysis_authority=None, text_analysis_fence=None)
-    assert replay_contribution(x.repo, findings, child.contribution_id, policy=baseline)['complete']
-    with findings.database.read() as db:
-        assert bytes(db.execute('SELECT document FROM nlp_records').fetchone()[0]) == x.frames[0]
+    saved = x.repo.export_document(child.contribution_id, policy=baseline)
+    assert saved['members'][0]['record_utf8'].encode() == x.frames[0]
     assert calls == []
 
 
@@ -207,6 +202,11 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
     from app.persistence.backup import backup_canonical_database, verify_backup
     from tests import continuous_analytics_fixture as fixtures
 
+    from app.analytics import canonical_source
+    # The historic reader used the same live-source rules without this later index hint.
+    live = canonical_source._LIVE_EVIDENCE
+    monkeypatch.setattr(canonical_source, '_LIVE_EVIDENCE',
+                        live.replace(' INDEXED BY participant_deletion_chat_scopes_latest', ''))
     previous = tmp_path / 'previous'
     previous.mkdir()
     for source in migrations.CANONICAL_MIGRATIONS_DIR.glob('*.sql'):
@@ -231,6 +231,7 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
 
     monkeypatch.delattr(x.repo, '_capacity')
     assert migrations.MigrationRunner(x.repo.database).run()[0] == 22
+    monkeypatch.setattr(canonical_source, '_LIVE_EVIDENCE', live)
     assert prepare_child(x, enrollment, scoped_plan(x)).job_id == old.job_id
     assert stored_spec(x, old.job_id) == identity
     assert x.repo.export_document(old.contribution_id, policy=x.policy) == original

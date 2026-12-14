@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import unicodedata
 
 from app.nlp.release_catalog import canonical as canonical_bytes
 
@@ -44,7 +45,54 @@ def _parse(raw):
         raise ValueError("nlp_presentation_invalid") from error
 
 
+def frozen_labels(profile, resolver=None):
+    """Names are display metadata; category and taxonomy identities remain authority.
+
+    A production resolver reads hash-verified configuration data. Callbacks never
+    arrive from distribution documents or execute downloaded code.
+    """
+    labels = []
+    for binding in profile.bindings:
+        descriptor = next(
+            t
+            for t in profile.component(binding.component_id).tasks
+            if t.task == binding.task
+        )
+        for category in descriptor.enabled_ids:
+            identity = {
+                "presentation": profile.presentation.model_dump(mode="json"),
+                "task_contract": descriptor.task_contract,
+                "taxonomy": descriptor.taxonomy.model_dump(mode="json"),
+                "category_id": category,
+            }
+            answer = resolver(copy.deepcopy(identity)) if resolver is not None else None
+            if answer is None:
+                label, status = category, "id_only"
+            else:
+                if (
+                    type(answer) is not dict
+                    or set(answer) != set(identity) | {"display_label"}
+                    or any(answer[k] != value for k, value in identity.items())
+                ):
+                    raise ValueError("nlp_display_identity_invalid")
+                label, status = answer["display_label"], "resolved"
+            if (
+                type(label) is not str
+                or not 1 <= len(label) <= 256
+                or any(unicodedata.category(c).startswith("C") for c in label)
+            ):
+                raise ValueError("nlp_display_label_invalid")
+            label.encode("utf-8", errors="strict")
+            item = {**identity, "display_label": label, "label_status": status}
+            labels.append({**item, "label_identity_sha256": "sha256:" + hashlib.sha256(canonical_bytes(item)).hexdigest()})
+    return labels
+
+
 def load_resolver(profile, read_configuration=None):
+    return load_presentation(profile, read_configuration)[1]
+
+
+def load_presentation(profile, read_configuration=None):
     """Load verified configuration members once per freeze, before resolving labels.
 
     The callback is supplied by DependencyService and reads ArtifactStore leases.
@@ -58,7 +106,7 @@ def load_resolver(profile, read_configuration=None):
     if not configs:
         if catalogues:
             raise ValueError("nlp_presentation_configuration")
-        return None
+        return None, None
     if read_configuration is None:
         raise ValueError("nlp_presentation_unavailable")
     catalogue_ids = set()
@@ -82,7 +130,7 @@ def load_resolver(profile, read_configuration=None):
     if (type(raw) is not bytes or len(raw) != asset.size_bytes
             or hashlib.sha256(raw).hexdigest() != asset.sha256):
         raise ValueError("nlp_presentation_hash")
-    return catalogue_resolver(profile, raw)
+    return raw, catalogue_resolver(profile, raw)
 
 
 def catalogue_resolver(profile, raw):
@@ -95,7 +143,6 @@ def catalogue_resolver(profile, raw):
             or hashlib.sha256(raw).hexdigest() != profile.presentation.sha256
             or type(value["labels"]) is not list or len(value["labels"]) > 128):
         raise ValueError("nlp_presentation_identity")
-    from app.analytics.nlp_read_projection import frozen_labels
     expected = {(row["task_contract"], row["category_id"]): row
                 for row in frozen_labels(profile)}
     entries = {}

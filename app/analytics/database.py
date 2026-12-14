@@ -10,7 +10,7 @@ from typing import Literal
 from threading import RLock
 
 from app.persistence.database import ProjectionsSQLite
-from app.persistence.migrations import MigrationRunner
+from app.persistence.migrations import MigrationError, MigrationRunner
 from app.analytics.opaque_refs import normalize_account_ref
 
 
@@ -182,7 +182,25 @@ class ProjectionGeneration:
         return self.creator_account_id
 
 
+class ReportUpgradeError(MigrationError):
+    """Retry with the original projection. A blank store cannot prove a prior choice."""
+
+
 class _AnalyticsMigrationRunner(MigrationRunner):
+    def __init__(self, database, *, migrations_dir, contributions=None):
+        super().__init__(database, migrations_dir=migrations_dir)
+        self.contributions = contributions
+
+    def _apply(self, connection, migration):
+        if migration.name != "findings_reports":
+            return super()._apply(connection, migration)
+        from app.analytics.nlp_report_upgrade import adopt_saved_choices
+        try:
+            adopt_saved_choices(connection, self.contributions)
+            super()._apply(connection, migration)
+        except Exception as error:
+            raise ReportUpgradeError("saved report migration incomplete") from error
+
     @staticmethod
     def _validate_database(connection) -> None:
         with startup_validation_cache(connection):
@@ -220,9 +238,6 @@ class ProjectionsDatabase(ProjectionsSQLite):
         self, path: str | Path, *, busy_timeout_ms: int,
         migrations_dir: str | Path | None, contributions=None,
     ) -> None:
-        if contributions is not None:
-            self.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch,
-                                           contributions.origin_snapshot)
         super().__init__(
             path,
             busy_timeout_ms=busy_timeout_ms,
@@ -231,25 +246,17 @@ class ProjectionsDatabase(ProjectionsSQLite):
         self.migrations_dir = Path(
             migrations_dir or Path(__file__).with_name("sql")
         )
-        # Digests of immutable findings whose bytes and full profile were verified.
-        self._record_checks = {}, RLock()
         self._wal_anchor_lock = RLock()
         self._wal_anchor = None
         self.migration_runner = _AnalyticsMigrationRunner(
             self,
             migrations_dir=self.migrations_dir,
+            contributions=contributions,
         )
-
-    def _refresh_connection(self, connection):
-        connection.origin_snapshot = getattr(self, '_origin_snapshot', nullcontext)
-        connection.record_checks = self._record_checks
 
     def connect(self):
         connection = super().connect()
         try:
-            self._refresh_connection(connection)
-            connection.create_function('nlp_origin_live', 5, self._contribution_origin_live)
-            connection.create_function('nlp_origin_epoch', 2, self._contribution_origin_epoch)
             connection.execute("PRAGMA wal_autocheckpoint=0")
             if int(connection.execute("PRAGMA wal_autocheckpoint").fetchone()[0]) != 0:
                 raise RuntimeError("analytics_wal_autocheckpoint_not_disabled")
@@ -257,26 +264,6 @@ class ProjectionsDatabase(ProjectionsSQLite):
         except BaseException:
             connection.close()
             raise
-
-    def _contribution_origin_live(self, *identity):
-        checker = getattr(self, '_contribution_origin_checker', None)
-        try:
-            return None if checker is None else checker(*identity)
-        except Exception:
-            return None
-
-    def _contribution_origin_epoch(self, *identity):
-        checker = getattr(self, '_contribution_epoch_checker', None)
-        try:
-            return None if checker is None else checker(*identity)
-        except Exception:
-            return None
-
-    def bind_contribution_origins(self, checker, epoch_checker, origin_snapshot=nullcontext):
-        """Bind a trusted current canonical owner; no path is read from stored metadata."""
-        self._origin_snapshot = origin_snapshot
-        self._contribution_origin_checker = checker
-        self._contribution_epoch_checker = epoch_checker
 
     def retain_wal_anchor(self) -> None:
         """Keep one idle connection open so commits never own last-close checkpointing."""

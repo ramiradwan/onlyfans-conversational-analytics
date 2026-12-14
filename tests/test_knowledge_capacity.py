@@ -80,12 +80,35 @@ def test_retirement_and_rollback_keep_the_exact_storage_total(data, recursive):
         assert equal(db) == after
 
 
+@pytest.mark.parametrize('recursive', (0, 1))
+def test_saved_selection_shares_canonical_budget_on_insert_replace_and_removal(data, recursive):
+    from app.persistence.findings_selection import remove_in, select_in
+
+    _, repo, *_ = data
+    with repo.database.transaction() as db:
+        db.execute(f'PRAGMA recursive_triggers={recursive}')
+        initial = equal(db)
+        select_in(db, 'unit', ACCOUNT, 'a' * 64, intent='intent', binding=b'abc')
+        selected = equal(db)
+        assert selected[1] == initial[1] + len('unit' + ACCOUNT + 'selected' + 'a' * 64 + 'intent') + 8 + 3
+        with pytest.raises(sqlite3.IntegrityError, match='source_displacing_insert'):
+            db.execute('INSERT OR REPLACE INTO findings_selections SELECT * FROM findings_selections')
+        assert equal(db) == selected
+        select_in(db, 'unit', ACCOUNT, 'a' * 64, intent='intent', binding=b'abcdef')
+        assert equal(db)[1] == selected[1] + 3
+        remove_in(db, ACCOUNT)
+        assert equal(db)[1] == initial[1] + len('unit' + ACCOUNT + 'removed' + 'intent') + 8
+        db.execute('DELETE FROM findings_selections')
+        assert equal(db) == initial
+
+
 def test_every_rule_is_required_on_the_admitting_connection(data):
     _, repo, *_ = data
     with repo.database.transaction() as db:
         triggers = db.execute("SELECT name FROM sqlite_master WHERE type='trigger' "
-                              "AND name GLOB 'canonical_capacity_*'").fetchall()
-        assert len(triggers) == 57
+                              "AND (name GLOB 'canonical_capacity_*' OR "
+                              "name GLOB 'analytics_change_findings_selections_*')").fetchall()
+        assert len(triggers) == 63
         for row in triggers:
             db.execute('SAVEPOINT gap')
             db.execute(f'DROP TRIGGER {row[0]}')

@@ -1,9 +1,9 @@
 import { createStore } from 'zustand';
 
 import type { BridgeTransportState } from './transportStore';
-import type { FindingsBaseline } from '../analytics/analyticsReadModel';
 import { FindingsClientError } from '../analytics/findingsClient';
 import type { FindingsCategoryFilter, FindingsDirection } from '../analytics/findingsContract';
+import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
 import { createLiteralsClient, type LiteralsClient } from '../analytics/literalsClient';
 import { literalKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
@@ -15,7 +15,7 @@ export interface LiteralsState {
   source: SourceEvidence | null; sourceLoading: boolean; sourceError: string | null;
 }
 const initial: LiteralsState = { status: 'idle', binding: '', result: null, message: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null };
-export const literalsBinding = (baseline: FindingsBaseline | null, direction: FindingsDirection, conversation: string | null, category?: FindingsCategoryFilter | null) =>
+export const literalsBinding = (baseline: FindingsScope | null, direction: FindingsDirection, conversation: string | null, category?: FindingsCategoryFilter | null) =>
   JSON.stringify([baseline, direction, conversation, category?.task ?? null, category?.category_id ?? null]);
 export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()) {
   const store = createStore<LiteralsState>(() => ({ ...initial }));
@@ -46,13 +46,12 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
         message: error instanceof FindingsClientError ? error.message : 'These literal values could not be verified. Refresh the saved analysis.' });
     }
   }
-  function setContext(baseline: FindingsBaseline | null, next: Context, direction: FindingsDirection, conversation: string | null = null, category: FindingsCategoryFilter | null = null) {
+  function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null, category: FindingsCategoryFilter | null = null) {
     const binding = literalsBinding(baseline, direction, conversation, category);
-    const key = JSON.stringify([binding, next.creatorAccountId, next.session, next.connection, next.readModelState, next.projection]);
+    const key = JSON.stringify([binding, next.creatorAccountId, next.session, next.connection, next.readModelState]);
     if (key === contextKey) return;
     invalidate(); contextKey = key; snapshot = null; account = next.creatorAccountId;
-    selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime' && next.projection.status === 'current'
-      && next.projection.canonical_revision === baseline.source_revision && next.projection.projected_revision === baseline.source_revision
+    selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
       ? { baseline: structuredClone(baseline), direction, conversation_ref: conversation, category_filter: category ? { ...category } : null,
         row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, node_id: null, expected_normalization_sha256: null } : null;
     store.setState({ ...initial, binding, status: selected ? 'idle' : 'unavailable', message: selected ? null : 'Literal values are unavailable for the current analytics view.' });
@@ -80,8 +79,8 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
   async function showContext() {
     const source = store.getState().source;
     if (!source || !selected || store.getState().contextLoading) return;
-    const request = { reference: source.reference, expected_generation: selected.baseline.projection_generation,
-      expected_projection_digest: selected.baseline.projection_digest, before: 5, after: 5 };
+    if (!('report_publication' in source.reference) || source.reference.report_publication !== selected.baseline.publication_id) return;
+    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5 };
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
     store.setState({ sourceContext: null, contextLoading: true, contextError: null });
     try {

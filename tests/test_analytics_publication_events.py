@@ -25,6 +25,9 @@ async def test_publication_stream_is_account_scoped_and_reconciles_on_connect():
     frames = stream.frames()
     try:
         assert await anext(frames) == "event: analytics-changed\ndata: {}\n\n"
+        # Either publication can change between the initial HTTP request
+        # and registration of this listener.
+        assert await asyncio.wait_for(anext(frames), 2) == "event: findings-changed\ndata: {}\n\n"
         events.publish("creator-2")
         await asyncio.sleep(0)
         assert other[2].is_set()
@@ -33,6 +36,12 @@ async def test_publication_stream_is_account_scoped_and_reconciles_on_connect():
         await asyncio.sleep(0)
         events.publish("creator-1")
         assert await asyncio.wait_for(waiting, 2) == "event: analytics-changed\ndata: {}\n\n"
+        events.publish("creator-1", report=True)
+        events.publish("creator-1", report=True)
+        events.publish("creator-1")
+        await asyncio.sleep(0)
+        assert await asyncio.wait_for(anext(frames), 2) == "event: analytics-changed\ndata: {}\n\n"
+        assert await asyncio.wait_for(anext(frames), 2) == "event: findings-changed\ndata: {}\n\n"
         waiting = asyncio.create_task(anext(frames))
         allowed = False
         events.publish("creator-1")

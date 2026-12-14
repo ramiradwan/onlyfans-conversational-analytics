@@ -1,4 +1,5 @@
 import { FindingsClientError } from './findingsClient';
+import { reportPin } from './findingsPublication';
 import { LiteralsContractError, parseLiterals, type LiteralFindings, type LiteralsRequest } from './literalsContract';
 import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
 import { LITERAL_FINDINGS } from '../config/endpoints';
@@ -10,8 +11,7 @@ export interface LiteralsClient {
   evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
 }
 export function buildLiteralsUrl(r: LiteralsRequest): string {
-  const params = new URLSearchParams({ expected_generation: String(r.baseline.projection_generation), expected_projection_digest: r.baseline.projection_digest,
-    direction: r.direction, row_offset: String(r.row_offset), row_limit: String(r.row_limit), evidence_offset: String(r.evidence_offset), evidence_limit: String(r.evidence_limit) });
+  const params = new URLSearchParams({ ...reportPin(r.baseline), direction: r.direction, row_offset: String(r.row_offset), row_limit: String(r.row_limit), evidence_offset: String(r.evidence_offset), evidence_limit: String(r.evidence_limit) });
   if (r.conversation_ref !== null) params.set('conversation_ref', r.conversation_ref);
   if (r.category_filter) { params.set('category_task', r.category_filter.task); params.set('category_id', r.category_filter.category_id); }
   if (r.node_id !== null) params.set('node_id', r.node_id);

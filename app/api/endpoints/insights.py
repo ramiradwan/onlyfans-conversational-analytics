@@ -37,12 +37,14 @@ from app.models.insights import (
     ResponseTimeMetricsResponse,
     SentimentTrendResponse,
     TopicMetricsCollection,
+    FindingsReadiness,
     FindingsRequest,
     GroupedFindingsRequest,
-    FindingsReadResponse,
+    FindingsResponse,
 )
 from app.services import insights_service
 from app.models.nlp_literals import LiteralFindingsRequest, LiteralFindingsResponse
+from app.models.question_evidence import ReportEvidenceReference
 from app.models.recurring_mentions import RecurringMentionsReport, RecurringMentionsRequest
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
 
@@ -82,11 +84,9 @@ class AnalyticsPublicationResponse(StreamingResponse):
         signal = self.listener[2]
         try:
             while True:
-                signal.clear()
-                await anyio.to_thread.run_sync(self.authorize)
-                # Subscription precedes the first frame. Reconnection always
-                # reconciles the latest committed state, including missed events.
-                yield "event: analytics-changed\ndata: {}\n\n"
+                for event in signal.take():
+                    await anyio.to_thread.run_sync(self.authorize)
+                    yield f"event: {event}\ndata: {{}}\n\n"
                 while not signal.is_set():
                     try:
                         await asyncio.wait_for(signal.wait(), 15)
@@ -280,10 +280,8 @@ async def get_projection(
 
 
 
-@router.get('/findings', response_model=FindingsReadResponse, operation_id='fetchTaskFindings',
-            responses=PROTECTED_ERROR_RESPONSES)
 async def get_findings(request: Request, response: Response,
-        expected_generation: int = Query(...,ge=1), expected_projection_digest: str = Query(...,pattern=r'^sha256:[0-9a-f]{64}$'),
+        request_version: str = Query(...), expected_publication_id: str = Query(...),
         start_date: str | None = None, end_date: str | None = None,
         direction: str = Query('all',pattern=r'^(all|inbound|outbound)$'),
         evidence_offset: int = Query(0,ge=0,le=1_000_000), evidence_limit: int = Query(50,ge=1,le=100),
@@ -295,7 +293,7 @@ async def get_findings(request: Request, response: Response,
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     account_bound_to_session(policy,None)
     response.headers['Cache-Control'] = 'no-store'
-    allowed = {'expected_generation','expected_projection_digest','start_date','end_date','direction',
+    allowed = {'request_version','expected_publication_id','start_date','end_date','direction',
                'evidence_offset','evidence_limit','conversation_ref','conversation_offset','conversation_limit',
                'category_task','category_id','view','expected_navigation_sha256'}
     try:
@@ -307,13 +305,11 @@ async def get_findings(request: Request, response: Response,
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid','The findings request is invalid.')
         request_model = GroupedFindingsRequest if view == 'grouped' else FindingsRequest
         navigation = {} if view is None else {'view': view, 'expected_navigation_sha256': expected_navigation_sha256}
-        plan = request_model(expected_generation=expected_generation,
-            expected_projection_digest=expected_projection_digest,start_date=_timestamp(start_date),end_date=_timestamp(end_date),
+        plan = request_model(request_version=request_version,
+            expected_publication_id=expected_publication_id,start_date=_timestamp(start_date),end_date=_timestamp(end_date),
             direction=direction,evidence_offset=evidence_offset,evidence_limit=evidence_limit,
             conversation_ref=conversation_ref,conversation_offset=conversation_offset,conversation_limit=conversation_limit,
             category_filter=None if category_task is None else {'task':category_task,'category_id':category_id}, **navigation)
-        if view == 'grouped':
-            return await insights_service.fetch_grouped_findings(policy, plan)
         return await insights_service.fetch_findings(policy,plan)
     except AnalyticsError as error:
         failure = _analytics_http_error(error)
@@ -325,11 +321,8 @@ async def get_findings(request: Request, response: Response,
             headers={'Cache-Control':'no-store'}) from None
 
 
-@router.get('/findings/literals', response_model=LiteralFindingsResponse,
-            operation_id='fetchLiteralFindings', responses=PROTECTED_ERROR_RESPONSES)
 async def get_literal_findings(request: Request, response: Response,
-        expected_generation: int = Query(..., ge=1),
-        expected_projection_digest: str = Query(..., pattern=r'^sha256:[0-9a-f]{64}$'),
+        request_version: str = Query(...), expected_publication_id: str = Query(...),
         start_date: str | None = None, end_date: str | None = None,
         direction: str = Query('all', pattern=r'^(all|inbound|outbound)$'),
         evidence_offset: int = Query(0, ge=0, le=1_000_000), evidence_limit: int = Query(50, ge=1, le=100),
@@ -341,21 +334,21 @@ async def get_literal_findings(request: Request, response: Response,
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
-    allowed = {'expected_generation', 'expected_projection_digest', 'start_date', 'end_date', 'direction',
+    allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date', 'direction',
                'evidence_offset', 'evidence_limit', 'conversation_ref', 'category_task', 'category_id',
                'row_offset', 'row_limit', 'node_id', 'expected_normalization_sha256'}
     try:
         if (any(key not in allowed or len(request.query_params.getlist(key)) != 1 for key in request.query_params)
                 or (category_task is None) != (category_id is None)):
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The findings request is invalid.')
-        plan = LiteralFindingsRequest(expected_generation=expected_generation,
-            expected_projection_digest=expected_projection_digest,
+        plan = LiteralFindingsRequest(request_version=request_version,
+            expected_publication_id=expected_publication_id,
             start_date=_timestamp(start_date), end_date=_timestamp(end_date), direction=direction,
             evidence_offset=evidence_offset, evidence_limit=evidence_limit, conversation_ref=conversation_ref,
             category_filter=None if category_task is None else {'task': category_task, 'category_id': category_id},
             row_offset=row_offset, row_limit=row_limit, node_id=node_id,
             expected_normalization_sha256=expected_normalization_sha256)
-        return await insights_service.fetch_literal_findings(policy, plan)
+        return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:
         failure = _analytics_http_error(error)
         failure.headers = {'Cache-Control': 'no-store'}
@@ -367,8 +360,7 @@ async def get_literal_findings(request: Request, response: Response,
 
 
 async def recurring_mentions(request: Request, response: Response,
-        expected_generation: int = Query(..., ge=1),
-        expected_projection_digest: str = Query(..., pattern=r'^sha256:[0-9a-f]{64}$'),
+        request_version: str = Query(...), expected_publication_id: str = Query(...),
         phrase_id: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         row_offset: int = Query(0, ge=0, le=100_000), row_limit: int = Query(50, ge=1, le=100),
@@ -381,11 +373,11 @@ async def recurring_mentions(request: Request, response: Response,
         params = request.query_params
         if any(key not in RecurringMentionsRequest.model_fields or len(params.getlist(key)) != 1 for key in params):
             raise ValueError('invalid_report_parameters')
-        plan = RecurringMentionsRequest(expected_generation=expected_generation,
-            expected_projection_digest=expected_projection_digest, phrase_id=phrase_id,
+        plan = RecurringMentionsRequest(request_version=request_version,
+            expected_publication_id=expected_publication_id, phrase_id=phrase_id,
             expected_normalization_sha256=expected_normalization_sha256, row_offset=row_offset, row_limit=row_limit,
             evidence_offset=evidence_offset, evidence_limit=evidence_limit)
-        return await insights_service.fetch_literal_findings(policy, plan)
+        return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:
         failure = _analytics_http_error(error)
         failure.headers = headers
@@ -397,11 +389,15 @@ async def recurring_mentions(request: Request, response: Response,
 
 class _ProtectedFindingsReadRoute(APIRoute):
     def get_route_handler(self):
+        from app.analytics.nlp_report_read import check_response_expiry
         handler = super().get_route_handler()
 
         async def protected(request: Request):
             try:
-                return await handler(request)
+                with check_response_expiry():
+                    return await handler(request)
+            except AnalyticsError as error:
+                raise _question_failure(error) from None
             except RequestValidationError:
                 raise HTTPException(422, detail={'code': 'analytics_findings_request_invalid',
                     'message': 'The findings request is invalid.', 'availability': 'unavailable'},
@@ -410,14 +406,37 @@ class _ProtectedFindingsReadRoute(APIRoute):
         return protected
 
 
+async def findings_publication(request: Request, response: Response,
+                               policy: RuntimePolicy = Depends(get_authenticated_account_session)):
+    account_bound_to_session(policy, None)
+    response.headers['Cache-Control'] = 'no-store'
+    if request.query_params:
+        raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The findings request is invalid.')
+    return await insights_service.fetch_findings(policy, None)
+
+
+router.add_api_route('/findings', get_findings, methods=['GET'],
+                     response_model=FindingsResponse, operation_id='fetchTaskFindings',
+                     responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
+
+
+router.add_api_route('/findings/literals', get_literal_findings, methods=['GET'],
+                     response_model=LiteralFindingsResponse, operation_id='fetchLiteralFindings',
+                     responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
+
+
+router.add_api_route('/findings/publication', findings_publication, methods=['GET'],
+                     response_model=FindingsReadiness, operation_id='fetchFindingsPublication',
+                     responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
+
+
 router.add_api_route('/findings/recurring-mentions', recurring_mentions, methods=['GET'],
                      response_model=RecurringMentionsReport, operation_id='fetchRecurringMentions',
                      responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
 
 
 async def get_observation_links(request: Request, response: Response,
-        expected_generation: int = Query(..., ge=1),
-        expected_projection_digest: str = Query(..., pattern=r'^sha256:[0-9a-f]{64}$'),
+        request_version: str = Query(...), expected_publication_id: str = Query(...),
         start_date: str | None = None, end_date: str | None = None,
         direction: str = Query('all', pattern=r'^(all|inbound|outbound)$'),
         evidence_offset: int = Query(0, ge=0, le=1_000_000),
@@ -430,7 +449,7 @@ async def get_observation_links(request: Request, response: Response,
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
-    allowed = {'expected_generation', 'expected_projection_digest', 'start_date', 'end_date',
+    allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date',
                'direction', 'evidence_offset', 'evidence_limit', 'conversation_ref',
                'category_task', 'category_id', 'node_id', 'expected_normalization_sha256',
                'expected_view_sha256'}
@@ -442,13 +461,13 @@ async def get_observation_links(request: Request, response: Response,
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The findings request is invalid.')
         focus = ({'kind': 'literal', 'node_id': node_id} if node_id is not None else
                  {'kind': 'category', 'selection': {'task': category_task, 'category_id': category_id}})
-        plan = ObservationLinksRequest(expected_generation=expected_generation,
-            expected_projection_digest=expected_projection_digest,
+        plan = ObservationLinksRequest(request_version=request_version,
+            expected_publication_id=expected_publication_id,
             start_date=_timestamp(start_date), end_date=_timestamp(end_date), direction=direction,
             conversation_ref=conversation_ref, evidence_offset=evidence_offset, evidence_limit=evidence_limit,
             expected_normalization_sha256=expected_normalization_sha256,
             expected_view_sha256=expected_view_sha256, focus=focus)
-        return await insights_service.fetch_observation_links(policy, plan)
+        return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:
         failure = _analytics_http_error(error)
         failure.headers = {'Cache-Control': 'no-store'}
@@ -465,7 +484,8 @@ router.add_api_route('/findings/observations', get_observation_links, methods=['
 
 
 def _question_schema(model):
-    schema = model.model_json_schema()
+    from pydantic import TypeAdapter
+    schema = TypeAdapter(model).json_schema()
     definitions = schema.pop("$defs", {})
 
     def expand(value):
@@ -582,9 +602,6 @@ async def rebuild_projection(request: Request, response: Response,
         raise _question_failure(error) from None
 
 
-@router.post("/questions/evidence", response_model=ResolvedEvidence,
-             operation_id="resolveAnalyticsEvidence", responses=PROTECTED_ERROR_RESPONSES,
-             openapi_extra=_question_schema(QuestionEvidence))
 async def resolve_evidence(request: Request, response: Response,
                            policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     response.headers["Cache-Control"] = "no-store"
@@ -597,9 +614,12 @@ async def resolve_evidence(request: Request, response: Response,
         raise _question_failure(error) from None
 
 
-@router.post("/questions/evidence/context", response_model=ResolvedEvidenceContext,
-             operation_id="resolveAnalyticsEvidenceContext", responses=PROTECTED_ERROR_RESPONSES,
-             openapi_extra=_question_schema(EvidenceContextRequest))
+router.add_api_route("/questions/evidence", resolve_evidence, methods=["POST"], response_model=ResolvedEvidence,
+                     operation_id="resolveAnalyticsEvidence", responses=PROTECTED_ERROR_RESPONSES,
+                     openapi_extra=_question_schema(QuestionEvidence | ReportEvidenceReference),
+                     route_class_override=_ProtectedFindingsReadRoute)
+
+
 async def resolve_evidence_context(request: Request, response: Response,
                                    policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     response.headers["Cache-Control"] = "no-store"
@@ -614,6 +634,12 @@ async def resolve_evidence_context(request: Request, response: Response,
     except (ValueError, TypeError):
         raise _question_failure(InvalidAnalyticsRequest(
             "analytics_findings_request_invalid", "The findings request is invalid.")) from None
+
+
+router.add_api_route("/questions/evidence/context", resolve_evidence_context, methods=["POST"],
+                     response_model=ResolvedEvidenceContext, operation_id="resolveAnalyticsEvidenceContext",
+                     responses=PROTECTED_ERROR_RESPONSES, openapi_extra=_question_schema(EvidenceContextRequest),
+                     route_class_override=_ProtectedFindingsReadRoute)
 
 
 @router.delete("/questions/evidence", status_code=204, operation_id="clearAnalyticsEvidence",

@@ -561,18 +561,22 @@ class MigrationRunner:
         """
         try:
             connection.executescript(script)
-            if migration.name == "knowledge_capacity_accounting":
+            if migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
                 from app.persistence.contributions import ContributionRepository
                 try:
                     # Later migrations have not run yet. Verify the values in the creating transaction.
-                    values = _checked_capacity_rows(connection, 'canonical_capacity')
+                    values = _checked_capacity_rows(connection, 'canonical_capacity',
+                                                    creating_version=migration.version)
                     if (values['job_rows'], values['storage_units']) != ContributionRepository._scan_capacity(connection):
                         raise ValueError('knowledge_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("canonical capacity verification failed") from error
-            elif migration.name == "findings_capacity":
+            elif migration.name in ("findings_capacity", "findings_reports"):
                 try:
-                    ProjectionsSQLite.verify_capacity_in(connection)
+                    values = _checked_capacity_rows(connection, 'analytics_capacity',
+                                                    creating_version=migration.version)
+                    if values != ProjectionsSQLite.scan_capacity(connection):
+                        raise ValueError('nlp_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("findings capacity verification failed") from error
             connection.commit()

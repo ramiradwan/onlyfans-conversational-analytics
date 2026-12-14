@@ -164,15 +164,21 @@ class Environment:
         return op
 
 
+def licensed_runner(e):
+    from tests.test_report_maintenance import build
+    from tests.test_text_analysis_execution_authority import make_authority_basis
+    path = e.root / 'licensed'
+    path.mkdir()
+    x = build(path, make_authority_basis(path), fixture=e.fixture, profile=e.profile, select_queue=False)
+    x.runner.dependencies = e.service
+    return x
+
+
 def test_bound_process_session_is_used_without_adapter_override(env):
-    from app.analytics.nlp_processing import FindingsRunner
     e = env
     e.selected()
     before = e.engine.prepares
-    runner = FindingsRunner(e.fixture.source, e.fixture.stores.projections, authorize=lambda _: None,
-        execution_ready=e.service.ready, dependencies=e.service, adapter=None,
-        clock=lambda: e.fixture.clock.now, enrichment=e.fixture.pipeline.enrichment)
-    assert runner.process_one(ACCOUNT)
+    assert licensed_runner(e).runner.process_batch(ACCOUNT, maximum=1)
     assert e.engine.prepares == before + len(e.profile.components)
     assert e.engine.events[-1][0] == 'unload'
 
@@ -244,18 +250,17 @@ def env(tmp_path):
 
 @pytest.mark.parametrize('kind', ['joint', 'split'])
 def test_signed_acquisition_storage_selection_and_both_task_publication(tmp_path, kind):
-    from app.analytics.nlp_processing import FindingsRunner
+    from tests.test_report_maintenance import maintained
     e = Environment(tmp_path, kind)
     try:
         e.selected()
-        r = FindingsRunner(e.fixture.source, e.fixture.stores.projections, authorize=lambda a: None,
-            execution_ready=e.service.ready, dependencies=e.service, adapter=ConformanceAdapter(e.profile),
-            clock=lambda: e.fixture.clock.now, enrichment=e.fixture.pipeline.enrichment)
-        r.reconcile(ACCOUNT)
-        assert r.process_one(ACCOUNT)
-        assert r.process_one(ACCOUNT)
-        result = r.publish_pending(ACCOUNT)
-        assert result.changed
+        x = licensed_runner(e)
+        assert x.runner.process_batch(ACCOUNT)
+        maintained(x, x.cut)
+        with e.fixture.stores.database.read() as db:
+            assert [tuple(row) for row in db.execute(
+                'SELECT status,coverage,topic_coverage FROM nlp_report_sources'
+            )] == [('record', 'complete', 'complete')] * 2
         assert len(e.service.available) == 1
         assert e.findings.state(ACCOUNT)['selection_epoch'] == 1
         e.acquire()
@@ -997,20 +1002,26 @@ def test_delete_after_preliminary_source_check_cannot_commit_selection(env, monk
         e.findings.state(ACCOUNT)
 
 
-def test_withdrawal_after_build_blocks_final_publication(env):
-    from app.analytics.nlp_processing import FindingsRunner
+def test_signed_withdrawal_during_read_blocks_delivery(env, monkeypatch):
+    from app.analytics.nlp_report_read import ReportReadUnavailable
+    from tests.test_report_maintenance import _reader, maintained
     e = env
     e.selected()
-    r = FindingsRunner(e.fixture.source, e.fixture.stores.projections, authorize=lambda a:None,
-        execution_ready=e.service.ready, dependencies=e.service, adapter=ConformanceAdapter(e.profile),
-        clock=lambda:e.fixture.clock.now, enrichment=e.fixture.pipeline.enrichment)
-    r.reconcile(ACCOUNT)
-    assert r.process_one(ACCOUNT)
-    pipeline = r.frozen_pipeline(ACCOUNT)
-    candidate = pipeline.build_candidate(ACCOUNT)
-    e.service.learn(e.catalog(sequence=2, withdrawals=[e.profile.identity_digest()]))
-    with pytest.raises(ValueError):
-        pipeline.publish_candidate(candidate)
+    x = licensed_runner(e)
+    assert x.runner.process_batch(ACCOUNT, maximum=1)
+    maintained(x, x.cut)
+    auth = SQLiteAuthenticationStore(e.root / 'auth.sqlite3', clock=lambda: x.now)
+    publication, _ = _reader(x, e.root, monkeypatch, authentication=auth)
+    assert publication()
+
+    def withdraw():
+        e.service.learn(e.catalog(sequence=2, withdrawals=[e.profile.identity_digest()]))
+
+    with pytest.raises(ReportReadUnavailable):
+        publication(withdraw)
+    with pytest.raises(ReportReadUnavailable):
+        publication()
+    assert not e.service.ready(e.profile)
 
 
 @pytest.mark.parametrize('status', [302, 404, 500])
@@ -1072,10 +1083,7 @@ def test_reselect_current_preserves_distinct_rollback_and_its_artifacts(env, wit
     e.selected()
     before = e.findings.state(ACCOUNT)
     assert AnalysisProfile.model_validate_json(before['previous_profile_json']) == previous
-    from app.analytics.nlp_processing import FindingsRunner
-    runner = FindingsRunner(e.fixture.source, e.fixture.stores.projections, authorize=lambda account: None,
-        execution_ready=e.service.ready, adapter=ConformanceAdapter(e.profile), clock=lambda: e.fixture.clock.now)
-    runner.reconcile(ACCOUNT)
+    assert licensed_runner(e).runner.reconcile(ACCOUNT)
     claim = e.findings.claim(ACCOUNT)
     assert claim is not None and e.findings.valid_claim(claim)
     before = e.findings.state(ACCOUNT)
@@ -1083,7 +1091,7 @@ def test_reselect_current_preserves_distinct_rollback_and_its_artifacts(env, wit
     repeated = e.findings.state(ACCOUNT)
     assert repeated['selection_epoch'] == before['selection_epoch'] + 1
     assert repeated['admission_epoch'] == before['admission_epoch'] + 1
-    assert repeated['availability_revision'] == before['availability_revision'] + 1
+    assert repeated['queue_epoch'] == before['queue_epoch'] + 1
     assert not e.findings.valid_claim(claim)
     with e.fixture.stores.database.read() as db:
         assert db.execute('SELECT count(*) FROM nlp_jobs').fetchone()[0] == 0

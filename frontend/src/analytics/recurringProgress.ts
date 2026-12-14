@@ -1,10 +1,11 @@
 import { z } from 'zod';
 
 import { readBoundedFindingsJson } from './findingsClient';
+import { publicationId } from './findingsPublication';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const progressSchema = z.object({
-  schema_version: z.literal('recurring-views-progress.v1'),
+  schema_version: z.literal('recurring-views-progress.v2'),
   account_ref: z.string().regex(/^a1:[a-f0-9]{64}$/),
   profile_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   enrollment_id: z.string().min(1).max(128),
@@ -17,8 +18,7 @@ const progressSchema = z.object({
   assessed: count,
   partly_read: count.default(0),
   unreadable: count,
-  notification_revision: count,
-  acknowledged_revision: count,
+  current_publication_id: publicationId.nullable(),
 }).strict();
 
 export type RecurringProgress = z.infer<typeof progressSchema>;
@@ -28,7 +28,7 @@ export function parseRecurringProgress(value: unknown, accountRef: string, profi
   const total = [progress.pending, progress.running, progress.assessed, progress.partly_read, progress.unreadable]
     .reduce((sum, item) => sum + BigInt(item), 0n);
   if (progress.account_ref !== accountRef || progress.profile_sha256 !== profile ||
-      total !== BigInt(progress.discovered) || progress.acknowledged_revision > progress.notification_revision) {
+      total !== BigInt(progress.discovered) || (!progress.scan_complete && progress.current_publication_id !== null)) {
     throw new Error('Report progress could not be verified.');
   }
   return progress;

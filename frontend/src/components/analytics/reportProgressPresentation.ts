@@ -74,7 +74,7 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
       : current.running ? 'Reading each message' : 'Waiting to read the next message', outcomes);
   if (terminal) {
     steps.finish = complete ? step('done', 'Full report ready')
-      : current.notification_revision > current.acknowledged_revision ? step('current', 'Finishing your report', 'Checking quotes against your messages')
+      : !current.current_publication_id ? step('current', 'Finishing your report', 'Checking quotes against your messages')
       : step('waiting', 'Waiting for the saved report');
     if (steps.finish.status === 'current') footer.title = 'Your report opens here by itself';
   } else if (minutes !== null) {

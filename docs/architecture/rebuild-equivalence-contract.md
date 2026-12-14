@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/analytics/pipeline.py app/analytics/canonical_source.py app/analytics/historical_derivation.py app/analytics/metrics.py app/analytics/analyzers.py app/analytics/enrichment.py app/analytics/graph_projection.py app/analytics/graph_identity.py app/analytics/opaque_refs.py app/models/analytics.py app/models/insights.py app/analytics/sqlite_projection_store.py app/analytics/sqlite_graph_store.py app/persistence/projection_activation.py -->
+<!-- CODE-VERIFY: app/analytics/pipeline.py app/analytics/canonical_source.py app/analytics/historical_derivation.py app/analytics/metrics.py app/analytics/analyzers.py app/analytics/enrichment.py app/analytics/graph_projection.py app/analytics/graph_identity.py app/analytics/opaque_refs.py app/models/analytics.py app/models/insights.py app/analytics/sqlite_projection_store.py app/analytics/sqlite_graph_store.py app/persistence/projection_activation.py app/analytics/nlp_report_maintenance.py app/analytics/nlp_report_read.py tests/report_oracle.py -->
 
 # Rebuild equivalence contract
 
@@ -313,6 +313,12 @@ Exceptions: Stale canonical revision or content digest mismatches raise `Project
   - `packaging/sqlcipher/` builds a checksum-pinned Windows wheel with SQLCipher 4.17.0 and SQLite 3.53.3. Runtime probes verify encrypted readback, wrong-key rejection, integrity checks, and the native versions loaded by Python and the frozen executable.
   - Hosted Windows CI and release-package runs must build and probe that wheel and retain its provenance before file-backed analytics stores are considered production-equivalent.
   - Version numbers and advisory ranges are dated observations. Re-evaluate current upstream advisories against every deployed runtime.
+
+### 8.4 Independent report reconstruction
+
+Graph generation equivalence and report equivalence have different inputs. Compare a report for the same selected account, retained source versions, task declarations, eligible contributions, normalization rules and time window. Preserve source evidence, spans, ordering, counts, task coverage, availability and refusal decisions. A fresh publication ID after reconstruction is expected. A previously registered quote must never acquire the replacement ID.
+
+The independent reader in `tests/report_oracle.py` derives the expected population from canonical inputs. `tests/test_report_maintenance.py` compares that population with incremental output, including replacement during acknowledgement, replay after a crash, removal and store loss. `tests/test_recurring_report_route.py` checks the authenticated read boundary. Incomplete pages of maintenance cannot establish equivalence. Neither a matching count nor a graph receipt can replace the source comparison.
 
 ## 9. CI shrinking benchmark design
 

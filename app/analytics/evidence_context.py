@@ -1,33 +1,77 @@
-"""Bounded conversation context for an already registered saved finding."""
+"""Bounded context around a registered finding, on its exact source cut."""
+from datetime import timedelta
+
+from app.analytics.canonical_source import read_transaction_evidence
 from app.analytics.evidence import EvidenceUnavailable
-from app.analytics.evidence_contracts import EvidenceContextRequest
-from app.analytics.nlp_read_projection import read
+from app.analytics.evidence_contracts import EvidenceContextItem, EvidenceContextRequest, ResolvedEvidenceContext
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
+from app.analytics.nlp_report_read import _accept, read_report
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
+from app.analytics.query_sql import bounded_sql
+from app.models.question_evidence import ReportEvidenceReference, SourceSpan
+
+
+def neighbors(db, source, account, location, request, now, budget):
+    ref = request.reference
+    locations, anchor, earlier, later = source.evidence_context_locations(
+        db, account, location, request.before, request.after, budget, cutoff=historical_retention_cutoff(now), now=now)
+    if (not 1 <= len(locations) <= request.before + request.after + 1
+            or not 0 <= anchor < len(locations) or locations[anchor] != location):
+        raise EvidenceUnavailable()
+    messages = []
+    for index, loc in enumerate(locations):
+        message = read_transaction_evidence(db, account, loc, budget, exclude_system=index == anchor)
+        if message is None or message.source_revision != ref.source_revision:
+            raise EvidenceUnavailable()
+        messages.append(message)
+    return messages, anchor, earlier, later
+
+
+def verify_neighbors(db, account, request, page, now, budget):
+    messages, anchor, earlier, later = page
+    items = []
+    for index, observed in enumerate(messages):
+        current = read_transaction_evidence(db, account, observed.location, budget, exclude_system=index == anchor)
+        if current != observed or not historical_retention_cutoff(now) < observed.sent_at <= now:
+            raise EvidenceUnavailable()
+        span = request.reference.span if index == anchor else None
+        ref = ReportEvidenceReference(**observed.reference(span).model_dump(),
+                                      report_publication=request.expected_publication_id)
+        if index == anchor and ref != request.reference:
+            raise EvidenceUnavailable()
+        browser_span = None if span is None else SourceSpan(
+            start=len(observed.text[:span.start].encode('utf-16-le')) // 2,
+            end=len(observed.text[:span.end].encode('utf-16-le')) // 2)
+        items.append(EvidenceContextItem(reference=ref, text=observed.text,
+                                         direction=observed.direction, browser_span=browser_span))
+    return ResolvedEvidenceContext(reference=request.reference, checked_at=now,
+        anchor_index=anchor, items=items, has_earlier_stored_items=earlier, has_later_stored_items=later)
 
 
 def read_context(resources, policy, request, *, cancellation_check=None):
-    context_budget, anchor_lease = None, None
-
-    def project(value, records, generation, snapshot, plan, budget, source_rows, *, connection, canonical_scope):
-        nonlocal context_budget, anchor_lease
-        reference = plan.reference.model_copy(update={'span': None})
-        present = False
-        for item in source_rows:
-            budget.check()
-            if item['reference'] == reference:
-                present = True
-                break
-        if not present:
+    account = resources._remember(policy)
+    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000),
+                            cancellation_check=lambda: resources._cancelled(account, cancellation_check))
+    try:
+        request = EvidenceContextRequest.model_validate(request)
+        if request.expected_publication_id != request.reference.report_publication:
             raise EvidenceUnavailable()
-        context_budget = QuestionBudget(QuestionLimits(max_records=128,
-            wall_clock_ms=max(1, min(5000, int(budget.remaining_seconds() * 1000)))),
-            cancellation_check=lambda: budget.check() or False)
-        response, anchor_lease = resources.evidence.resolve_context(policy, plan, context_budget)
-        return response, []
+        with resources.evidence.registered_report(policy, request.reference, budget) as entry:
+            def select(db, state, selected):
+                if (state['availability'] != 'available' or request.expected_publication_id != state['publication_id']
+                        or request.reference.source_revision != state['source_revision']):
+                    raise EvidenceUnavailable()
+                with resources.source.history.database.read_snapshot() as c, bounded_sql(c, budget):
+                    return neighbors(c, resources.source, account, entry.location, request, resources.report_clock(), budget)
 
-    def recheck(connection, response, budget):
-        budget.check()
-        resources.evidence.check_context(policy, response, context_budget, anchor_lease)
+            def verify(c, account, state, page):
+                return verify_neighbors(c, account, request, page, resources.report_clock(), budget)
 
-    return read(resources, policy, request, cancellation_check=cancellation_check,
-                request_model=EvidenceContextRequest, projector=project, response_check=recheck)
+            result = read_report(resources, policy, budget, select, verify=verify, evidence=True, recheck_publication=True)
+            oldest = min(item.reference.sent_at for item in result.items)
+            expiry = min(entry.expires_at, oldest + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
+            _accept(resources, expiry.timestamp(), evidence=True)
+            return result
+    except Exception:
+        resources.evidence.clear_account(policy)
+        raise

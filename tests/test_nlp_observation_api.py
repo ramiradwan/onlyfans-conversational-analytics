@@ -20,6 +20,8 @@ from tests.test_nlp_read_projection import api, ready  # noqa: F401
 pytestmark = pytest.mark.ci_tier('integration')
 PATH = '/api/v1/insights/findings/observations'
 DIGEST = 'sha256:' + '1' * 64
+PINS = dict(request_version='analytics-findings-request.v1',
+            expected_publication_id='123456781234412381234567890abcde')
 
 
 def policy():
@@ -30,7 +32,7 @@ def policy():
 @pytest.fixture
 def closed_api(monkeypatch):
     dispatcher = AsyncMock()
-    monkeypatch.setattr(insights_service, 'fetch_observation_links', dispatcher)
+    monkeypatch.setattr(insights_service, 'fetch_findings', dispatcher)
     app = FastAPI()
     app.include_router(insights.router)
     app.dependency_overrides[require_activated_runtime] = lambda: None
@@ -41,7 +43,7 @@ def closed_api(monkeypatch):
 
 def test_observation_query_rejects_unknown_duplicate_and_ambiguous_focus(closed_api):
     client, dispatcher = closed_api
-    base = {'expected_generation': 1, 'expected_projection_digest': DIGEST,
+    base = {**PINS,
             'category_task': 'message_topics', 'category_id': 'topic.synthetic'}
     invalid = [
         {'node_id': DIGEST}, {'category_task': 'unknown'}, {'category_id': ''},
@@ -68,11 +70,11 @@ def test_observation_query_rejects_unknown_duplicate_and_ambiguous_focus(closed_
         else:
             rejected(base | extra)
     for omitted in (('category_id',), ('category_task',), ('category_task', 'category_id'),
-                    ('expected_generation',), ('expected_projection_digest',)):
+                    ('request_version',), ('expected_publication_id',)):
         rejected({k: v for k, v in base.items() if k not in omitted})
     for key in base:
         rejected(list(base.items()) + [(key, base[key])])
-    literal = {'expected_generation': 1, 'expected_projection_digest': DIGEST, 'node_id': DIGEST}
+    literal = {**PINS, 'node_id': DIGEST}
     rejected(literal)
     dispatcher.assert_not_called()
 
@@ -81,15 +83,17 @@ def test_observation_validation_wrapper_preserves_typed_openapi_and_other_routes
     client, _ = closed_api
     paths = [route.path for route in insights.router.routes if isinstance(route, insights._ProtectedFindingsReadRoute)]
     recurring_path = '/api/v1/insights/findings/recurring-mentions'
-    assert sorted(paths) == sorted([PATH, recurring_path])
+    assert set(paths) == {'/api/v1/insights/' + suffix for suffix in (
+        'findings', 'findings/publication', 'findings/literals', 'findings/observations',
+        'findings/recurring-mentions', 'questions/evidence', 'questions/evidence/context')}
     published = client.app.openapi()['paths']
     recurring = published[recurring_path]['get']
     assert recurring['operationId'] == 'fetchRecurringMentions'
     operation = published[PATH]['get']
     assert operation['operationId'] == 'fetchObservationLinks'
     parameters = {item['name']: item for item in operation['parameters']}
-    assert parameters['expected_generation']['required']
-    assert parameters['expected_projection_digest']['required']
+    assert parameters['request_version']['required']
+    assert parameters['expected_publication_id']['required']
     assert parameters['evidence_limit']['schema']['type'] == 'integer'
     assert parameters['evidence_limit']['schema']['maximum'] == 100
     for endpoint in (operation, recurring):
@@ -106,8 +110,8 @@ def test_observation_validation_wrapper_preserves_typed_openapi_and_other_routes
 async def test_observation_parser_constructs_exact_focus_without_unused_fields(monkeypatch, focus):
     actual_policy, result = policy(), object()
     dispatcher = AsyncMock(return_value=result)
-    monkeypatch.setattr(insights_service, 'fetch_observation_links', dispatcher)
-    parameters = dict(expected_generation=1, expected_projection_digest=DIGEST,
+    monkeypatch.setattr(insights_service, 'fetch_findings', dispatcher)
+    parameters = dict(**PINS,
         start_date=None, end_date=None, direction='all', evidence_offset=0, evidence_limit=50,
         conversation_ref=None, category_task=None, category_id=None, node_id=None,
         expected_normalization_sha256=None, expected_view_sha256=None) | focus
@@ -130,7 +134,7 @@ async def test_observation_parser_constructs_exact_focus_without_unused_fields(m
 def test_observation_http_uses_existing_error_contract(closed_api):
     client, dispatcher = closed_api
     dispatcher.side_effect = ProjectionUnavailable(building=True)
-    response = client.get(PATH, params={'expected_generation': 1, 'expected_projection_digest': DIGEST,
+    response = client.get(PATH, params={**PINS,
         'category_task': 'message_topics', 'category_id': 'topic.synthetic'})
     assert response.status_code == 503 and response.headers['cache-control'] == 'no-store'
     assert response.json()['detail']['code'] == 'analytics_projection_building'
@@ -138,15 +142,14 @@ def test_observation_http_uses_existing_error_contract(closed_api):
 
 def test_observation_http_reads_topic_and_literal_sources_without_writes_or_recovery(api, ready):
     client, scheduler = api
-    base = {'expected_generation': ready.request.expected_generation,
-            'expected_projection_digest': ready.request.expected_projection_digest}
+    base = ready.request.model_dump(mode='json', include={'request_version', 'expected_publication_id'})
     with ready.fixture.stores.database.read() as db:
         before = content_stamp(db)
     topic = client.get(PATH, params=base | {'category_task': 'message_topics', 'category_id': 'topic.synthetic'})
     assert topic.status_code == 200, topic.text
     assert topic.headers['cache-control'] == 'no-store'
     topic_body = topic.json()
-    assert topic_body['schema_version'] == 'analytics-observation-links.v1'
+    assert topic_body['schema_version'] == 'analytics-observation-links.v2'
     assert topic_body['normalization_status'] == 'not_required'
     assert topic_body['link_page']['total'] == 3
     assert all(item['kind'] == 'message_topic' and item['reference']['span'] is None
@@ -174,4 +177,4 @@ def test_observation_http_reads_topic_and_literal_sources_without_writes_or_reco
     assert stale.status_code == 503 and stale.headers['cache-control'] == 'no-store'
     with ready.fixture.stores.database.read() as db:
         assert content_stamp(db) == before
-    scheduler.request_recovery.assert_not_called()
+    assert not scheduler

@@ -504,7 +504,7 @@ def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, au
         # Simulate a restore staged by the former reader, before the first publication.
         read = retention_restore._read_authority
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], []))
+            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], [], []))
 
             def interrupt(*_):
                 raise OSError('interrupted')
@@ -521,3 +521,52 @@ def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, au
     else:
         assert not (owner.root / RESTORE_JOURNAL_FILENAME).exists()
         assert not list(tmp_path.rglob('*.authoritative-restore.tmp'))
+
+
+@pytest.mark.parametrize('restore', ['matched', 'stale_journal', 'missing_decisions'])
+def test_restored_saved_view_respects_later_removal(tmp_path, monkeypatch, restore):
+    from app.persistence import retention_restore
+
+    owner = make_pair(tmp_path / 'live')
+    intent = 'dd93e232-39ae-4a2d-b639-abc119bbd7df'
+    with owner.canonical_database.transaction() as db:
+        db.execute(
+            "INSERT INTO findings_selections VALUES(?,?,1,'selected',?,NULL,?,?)",
+            (owner.installation_id, 'account', 'a' * 64, intent, b'{}'),
+        )
+    create_authoritative_backup(owner, tmp_path / 'set')
+    with owner.canonical_database.transaction() as db:
+        if restore == 'missing_decisions':
+            db.execute('DROP TABLE findings_selections')
+        else:
+            db.execute("UPDATE findings_selections SET selection_version=2,state='removed',"
+                       "profile_sha256=NULL,selection_binding=NULL")
+
+    def restore_set(*, resume=False):
+        restore_authoritative_backup(offline(owner), tmp_path / 'set', resume=resume)
+
+    if restore == 'missing_decisions':
+        with pytest.raises(SQLiteBackupError, match='current_retention_authority_unavailable'):
+            restore_set()
+        assert not (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+        return
+    if restore == 'stale_journal':
+        read = retention_restore._read_authority
+
+        def interrupt(*_):
+            raise OSError('interrupted')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:3], []))
+            patch.setattr(module, '_publish_staged_file', interrupt)
+            with pytest.raises(OSError, match='interrupted'):
+                restore_set()
+        with pytest.raises(SQLiteBackupError, match='restore_selection_conflict'):
+            restore_set(resume=True)
+        assert (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+        return
+    restore_set()
+    with owner.canonical_database.read() as db:
+        assert tuple(db.execute("SELECT * FROM findings_selections").fetchone()) == (
+            owner.installation_id, 'account', 2, 'removed', None, None, intent, None,
+        )

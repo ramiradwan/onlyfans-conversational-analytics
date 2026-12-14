@@ -21,22 +21,58 @@ _LIVE_EVIDENCE = """
     AND m.is_deleted=0 AND c.is_deleted=0
     AND NOT EXISTS (
         SELECT 1 FROM entity_tombstones AS t
-        WHERE t.creator_account_id=m.creator_account_id
-          AND ((t.entity_kind='message' AND t.entity_id=m.message_id)
-            OR (t.entity_kind='chat' AND t.entity_id=m.chat_id)))
+        WHERE t.creator_account_id=m.creator_account_id AND t.entity_kind='message' AND t.entity_id=m.message_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM entity_tombstones AS t
+        WHERE t.creator_account_id=m.creator_account_id AND t.entity_kind='chat' AND t.entity_id=m.chat_id)
+    AND NOT COALESCE((
+        SELECT m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR p.deleted_at>=m.lifecycle_started_at
+          FROM participant_deletion_chat_scopes AS p INDEXED BY participant_deletion_chat_scopes_latest
+         WHERE p.creator_account_id=m.creator_account_id AND p.chat_id=m.chat_id
+         ORDER BY p.deleted_at DESC LIMIT 1),0)
+""" + ''.join(
+    f"""
     AND NOT EXISTS (
         SELECT 1 FROM deletion_barriers AS b
-        WHERE b.creator_account_id=m.creator_account_id
-          AND (m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR b.deleted_at>=m.lifecycle_started_at)
-          AND ((b.scope_kind='account' AND b.scope_key='*')
-            OR (b.scope_kind='conversation' AND b.scope_key=m.chat_id)
-            OR (b.scope_kind='message' AND b.scope_key=m.message_id)
-            OR (b.scope_kind='participant' AND b.scope_key=c.platform_user_id)))
-    AND NOT EXISTS (
-        SELECT 1 FROM participant_deletion_chat_scopes AS p
-        WHERE p.creator_account_id=m.creator_account_id AND p.chat_id=m.chat_id
-          AND (m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR p.deleted_at>=m.lifecycle_started_at))
+        WHERE b.creator_account_id=m.creator_account_id AND b.scope_kind='{kind}' AND b.scope_key={key}
+          AND (m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR b.deleted_at>=m.lifecycle_started_at))
 """
+    for kind, key in (('account', "'*'"), ('conversation', 'm.chat_id'),
+                      ('message', 'm.message_id'), ('participant', 'c.platform_user_id'))
+)
+
+
+class ProcessingScope:
+    """A processing pass's canonical scope, bound to the account's source token and revision.
+
+    Each read runs its statements in one read transaction. The comparison runs after that transaction is
+    closed, so a commit that moves no source token leaves the scope valid."""
+
+    def __init__(self, source, connection, account_id, identity, token):
+        self.source, self.connection, self.account = source, connection, account_id
+        self.identity, self.token = identity, token
+
+    def _compare(self, seen):
+        from app.analytics.errors import ProjectionUnavailable
+
+        current = self.source._identity_cache.token(self.connection, self.account)
+        if seen != self.token or current != self.token or current.revision != self.identity.revision:
+            raise ProjectionUnavailable(availability="building")
+
+    def check(self, budget):
+        budget.check()
+        self._compare(self.token)
+
+    @contextmanager
+    def read(self):
+        """One read in one read transaction. The caller writes or calls a worker only after it."""
+        self.connection.execute("BEGIN")
+        try:
+            seen = self.source._identity_cache.token(self.connection, self.account)
+            yield
+        finally:
+            self.connection.rollback()
+        self._compare(seen)
 
 
 class HistoryAnalyticsSource:
@@ -138,12 +174,11 @@ class HistoryAnalyticsSource:
         if self.connection is None:
             self.read_identity(account_id)
 
-    def observed_scan_in(self, db, account_id):
-        """Use a current verified source identity without initiating a scan."""
+    def observed_token_in(self, db, account_id):
+        """Observe the current source change token without loading an account identity."""
         if not self.history.database.owns_connection(db) or not db.in_transaction:
             raise ValueError("canonical_snapshot_required")
-        token = self._identity_cache.token(db, account_id)
-        return token, self._identity_cache.get(account_id, token)
+        return self._identity_cache.token(db, account_id)
 
     def prepare_question_identity(self, account_id: str, *, cancellation_check=None,
                                   budget=None, return_proof=False):
@@ -288,6 +323,47 @@ class HistoryAnalyticsSource:
                 del self._question_scope_local.connection
                 del self._question_scope_local.interrupted
 
+    @contextmanager
+    def open_processing_scope(self, account_id, budget, *, prepare_identity=True):
+        """Bound a processing pass's canonical reads to the account's source token and revision.
+
+        Only processing passes open this form. Its reads run through `ProcessingScope.read`, and no
+        transaction stays open between them. Question readers keep `open_question_scope`."""
+
+        from app.analytics.errors import CanonicalAccountNotFound, ProjectionUnavailable
+        from app.analytics.query_sql import bounded_sql
+        from app.analytics.source_tokens import SourceIdentityProof, verify_source_identity_proof
+
+        if self.connection is not None or getattr(self._question_scope_local, 'lease', None) is not None:
+            raise ValueError("question_live_read_required")
+        interrupted = []
+        with self.history.database.read() as connection, bounded_sql(connection, budget, interrupted=interrupted):
+            if getattr(self._question_scope_local, "connection", None) is not None:
+                raise RuntimeError("nested_question_scope")
+            self._question_scope_local.connection = connection
+            self._question_scope_local.interrupted = interrupted
+            try:
+                budget.consume(2)
+                # Preparation reads in its own transaction and compares the token after closing it.
+                prepared = (self.prepare_question_identity(account_id, budget=budget, return_proof=True)
+                            if prepare_identity else None)
+                token = self._identity_cache.token(connection, account_id)
+                if token is None:
+                    if connection.execute("SELECT 1 FROM account_heads WHERE creator_account_id=?",
+                                          (account_id,)).fetchone() is None:
+                        raise CanonicalAccountNotFound()
+                    raise ProjectionUnavailable(availability="building")
+                if prepare_identity and (not isinstance(prepared, SourceIdentityProof)
+                        or verify_source_identity_proof(account_id, prepared.identity, prepared, token) is not True):
+                    raise ProjectionUnavailable(availability="building")
+                scope = ProcessingScope(self, connection, account_id, prepared.identity if prepare_identity else token, token)
+                yield scope
+                budget.consume(2)
+                scope.check(budget)
+            finally:
+                del self._question_scope_local.connection
+                del self._question_scope_local.interrupted
+
     def read_evidence_message(
         self, account_id: str, location: EvidenceLocation, budget: QuestionBudget,
         *, exclude_system: bool = False, incoming_participant: bool = False,
@@ -357,15 +433,15 @@ class HistoryAnalyticsSource:
             source_state_token=source_state_token,
         )
 
-    def evidence_context_locations(self, account_id, location, before, after, budget, *, cutoff, now):
+    def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
 
         if any(type(n) is not int or not 0 <= n <= 5 for n in (before, after)):
             raise ValueError('evidence_context_limit_invalid')
-        db = getattr(self._question_scope_local, 'connection', None)
-        if db is None or self.connection is not None:
+        if (self.connection is not None or not self.history.database.owns_connection(db)
+                or not db.in_transaction):
             raise EvidenceUnavailable()
         location = EvidenceLocation.model_validate(location)
         budget.consume(2)
@@ -475,15 +551,14 @@ class HistoryAnalyticsSource:
         """Serialize a short dependent selection with canonical lifecycle writers."""
         if self.connection is not None:
             raise ValueError('nlp_selection_live_source_required')
-        # The existing canonical writer transaction is only a fence here. No
-        # source fields are copied or changed; dependent storage commits first.
+        # The same writer can record a selection against this exact source cut.
         with self.history.database.transaction() as db:
             token = self._identity_cache.token(db, account_id)
             exists = db.execute('SELECT 1 FROM account_heads WHERE creator_account_id=?', (account_id,)).fetchone()
             if (exists is None or token is None or
                     f'{token.schema}:{token.value}:{token.revision}' != expected_token):
                 raise ValueError('nlp_selection_source_changed')
-            yield
+            yield db
 
     def account_revision(self, account_id: str) -> int | None:
         with self._read() as connection:
@@ -637,6 +712,12 @@ _EVIDENCE_TEXT_BOUNDS = "length(m.text)<=? AND length(CAST(m.text AS BLOB))<=?"
 
 def read_incoming_participant_evidence(connection, account_id, locations, budget):
     """Read a bounded page of live messages from known correspondents in this transaction."""
+    return {key: message for key, (message, _) in
+            read_report_evidence(connection, account_id, locations, budget, incoming_only=True).items()}
+
+
+def read_report_evidence(connection, account_id, locations, budget, *, incoming_only=False):
+    """Return live non-system messages and their recurring-mention eligibility for one page."""
     if len(locations) > 64:
         raise ValueError("incoming_evidence_page_limit")
     requested = {}
@@ -648,10 +729,10 @@ def read_incoming_participant_evidence(connection, account_id, locations, budget
         return {}
     budget.consume(2 * len(requested))
     result = {}
-    for row in _incoming_participant_rows(connection, account_id, requested):
+    for row in _evidence_page(connection, account_id, requested, incoming_only=incoming_only):
         budget.check()
         key = row["chat_id"], row["message_id"]
-        result[key] = _transaction_message(account_id, requested[key], row)
+        result[key] = _transaction_message(account_id, requested[key], row), bool(row['participant'] and row['sender_platform_user_id'].strip())
     budget.check()
     return result
 
@@ -661,34 +742,36 @@ def incoming_participant_times(connection, account_id, locations):
     if not locations or len(locations) > 64:
         raise ValueError("incoming_evidence_page_limit")
     return {(row["chat_id"], row["message_id"]): datetime.fromisoformat(row["sent_at"])
-            for row in _incoming_participant_rows(connection, account_id, locations, times_only=True)}
+            for row in _evidence_page(connection, account_id, locations, times_only=True)}
 
 
-def _incoming_participant_rows(connection, account_id, requested, *, times_only=False):
+def _evidence_page(connection, account_id, requested, *, times_only=False, incoming_only=True):
     from app.analytics.query_facts import imported_history_kind
 
     placeholders = ",".join("(?,?)" for _ in requested)
     params = [part for key in requested for part in key]
     columns = "m.sent_at,m.sender_platform_user_id" if times_only else _EVIDENCE_COLUMNS
+    participant = "m.direction='inbound' AND length(trim(m.sender_platform_user_id))>0 AND m.sender_platform_user_id=c.platform_user_id"
+    restriction = f"AND {participant}" if incoming_only else ""
+    # CROSS JOIN keeps the requested page as the outer loop. Without it a full page makes the planner
+    # read every message of the account once per page.
     rows = connection.execute(
         f"""WITH requested(chat,message) AS (VALUES {placeholders})
-            SELECT {columns},m.event_kind_json,m.chat_id,m.message_id
-              FROM {_EVIDENCE_TABLES}
-              JOIN requested ON requested.chat=m.chat_id AND requested.message=m.message_id
-             WHERE m.creator_account_id=? AND m.direction='inbound'
-               AND length(trim(m.sender_platform_user_id))>0
-               AND m.sender_platform_user_id=c.platform_user_id
+            SELECT {columns},m.event_kind_json,m.chat_id,m.message_id,({participant}) AS participant
+              FROM requested CROSS JOIN {_EVIDENCE_TABLES}
+             WHERE requested.chat=m.chat_id AND requested.message=m.message_id
+               AND m.creator_account_id=? {restriction}
                AND {_EVIDENCE_TEXT_BOUNDS} {_LIVE_EVIDENCE}""",
         (*params, account_id, MAX_EVIDENCE_TEXT_CHARS, 4 * MAX_EVIDENCE_TEXT_CHARS),
     )
     for row in rows:
-        if row["sender_platform_user_id"].strip() and imported_history_kind(row["event_kind_json"], row["chat_id"]) != "system":
+        if (not incoming_only or row["sender_platform_user_id"].strip()) and imported_history_kind(row["event_kind_json"], row["chat_id"]) != "system":
             yield row
 
 
 def _read_evidence_row(connection, account_id, location, *, exclude_system, incoming_participant=False):
     if incoming_participant:
-        return next(_incoming_participant_rows(connection, account_id, [(location.conversation_id, location.message_id)]), None)
+        return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)]), None)
     kind_column = ",m.event_kind_json" if exclude_system else ""
     row = connection.execute(
         f"""SELECT {_EVIDENCE_COLUMNS}{kind_column} FROM {_EVIDENCE_TABLES}

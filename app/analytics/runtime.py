@@ -83,8 +83,9 @@ def _abort_runtime(runtime: AnalyticsRuntime) -> bool:
         closed = False
         LOGGER.warning('analytics_question_event reason_code=question_connections_close_incomplete')
     finally:
-        runtime.scheduler.abort()
-    return closed and (runtime.questions is None or runtime.questions.wait_closed(0))
+        drained = runtime.scheduler.abort()
+    return (closed and drained is not False and not getattr(runtime.scheduler, 'detached_worker_count', 0)
+            and (runtime.questions is None or runtime.questions.wait_closed(0)))
 
 
 def configure_default_analytics_runtime(
@@ -201,12 +202,7 @@ def _runtime_for_source_locked(
         and not existing.scheduler.closed
     ):
         return existing
-    if (existing is not None and existing.source is source
-            and existing.questions is not None and not existing.questions.wait_closed(0)):
-        raise ProjectionCoordinatorClosed()
-    if existing is not None and existing.findings is not None and not existing.findings.abort():
-        raise ProjectionCoordinatorClosed()
-    if existing is not None and existing.dependencies is not None and not existing.dependencies.abort():
+    if existing is not None and not _abort_runtime(existing):
         raise ProjectionCoordinatorClosed()
     pipeline = _build_pipeline(source, configuration=configuration)
     findings = None
@@ -221,14 +217,18 @@ def _runtime_for_source_locked(
     runtime = AnalyticsRuntime(
         source=source,
         pipeline=pipeline,
-        scheduler=InProcessProjectionScheduler(pipeline, reconciliation_interval=30,
-            generation_pipeline=findings.generation_pipeline if findings is not None else None),
+        scheduler=InProcessProjectionScheduler(pipeline, reconciliation_interval=30),
         questions=QuestionResources(source, pipeline, clock=pipeline._retention_clock,
             findings_navigation=configuration.findings_navigation if configuration is not None else None),
         findings=findings,
         dependencies=(DependencyRuntime(source, pipeline.projections, configuration.dependencies.factory)
                       if configuration is not None and configuration.dependencies is not None else None),
     )
+    if configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None:
+        from app.analytics.nlp_report_maintenance import ReportMaintenance
+
+        runtime.scheduler.attach_report_maintenance(ReportMaintenance(
+            configuration.canonical_database, pipeline.projections, clock=lambda: runtime.questions.report_clock().timestamp()))
     _RUNTIMES[key] = runtime
     return runtime
 
@@ -390,6 +390,7 @@ async def request_projection_rebuild(
         runtime.questions.discard(creator_account_id)
     if runtime.scheduler.closed:
         return False
+    runtime.scheduler.request_report_maintenance(creator_account_id)
     revision = await runtime.scheduler.canonical_revision(creator_account_id)
     await runtime.scheduler.request_recovery(creator_account_id, revision)
     if runtime.findings is not None:

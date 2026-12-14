@@ -96,8 +96,8 @@ def test_baseline_read_survives_pair_invalidation_module_cache_and_projection_lo
         assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
         assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
     with x.dependencies.findings.database.read() as db:
-        assert not db.execute('SELECT 1 FROM nlp_records').fetchone()
-        assert not db.execute('SELECT 1 FROM nlp_record_origins').fetchone()
+        assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
 
 
 @pytest.mark.parametrize('change', ['unshown_erasure', 'shown_system'])

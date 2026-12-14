@@ -124,8 +124,8 @@ class TextAnalysisJobStore:
         return tuple(self._receipt(row) for row in rows)
 
     @staticmethod
-    def _child_slot(enrollment_id, member, parameters):
-        return _digest(['text-analysis-child.v1', enrollment_id, member.source.model_dump(), member.text_sha256,
+    def child_slot(enrollment_id, binding, text_sha256, parameters):
+        return _digest(['text-analysis-child.v1', enrollment_id, binding.model_dump(), text_sha256,
                         parameters.model_dump()])
 
     def find_child_in(self, db, enrollment_id, member, *, policy):
@@ -135,7 +135,7 @@ class TextAnalysisJobStore:
         member = _typed(SourceMemberSpec, member)
         if member.ordinal != 0:
             raise ValueError('text_analysis_child_source_count')
-        slot = self._child_slot(enrollment_id, member, enrollment.parameters)
+        slot = self.child_slot(enrollment_id, member.source, member.text_sha256, enrollment.parameters)
         row = db.execute('SELECT * FROM text_analysis_intents WHERE slot_sha256=?', (slot,)).fetchone()
         if row is None:
             return None
@@ -336,7 +336,7 @@ class TextAnalysisJobStore:
         if len(members) != 1:
             raise ValueError('text_analysis_child_source_count')
         member = members[0]
-        slot = self._child_slot(enrollment_id, member, enrollment.parameters)
+        slot = self.child_slot(enrollment_id, member.source, member.text_sha256, enrollment.parameters)
         old = db.execute('SELECT * FROM text_analysis_intents WHERE slot_sha256=?', (slot,)).fetchone()
         if old:
             return self._receipt(old)

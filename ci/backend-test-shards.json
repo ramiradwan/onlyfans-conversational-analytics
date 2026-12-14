@@ -570,11 +570,12 @@
     "tests/test_nlp_preview_execution.py": 1,
     "tests/test_nlp_process_owners.py": 1,
     "tests/test_nlp_processing_publication.py": 2,
+    "tests/test_nlp_queue_changes.py": 2,
     "tests/test_nlp_read_erasure.py": 2,
     "tests/test_nlp_read_projection.py": 4,
-    "tests/test_nlp_reclamation.py": 2,
     "tests/test_nlp_recovery.py": 1,
     "tests/test_nlp_residence_connections.py": 2,
+    "tests/test_nlp_retired_queue.py": 4,
     "tests/test_nlp_runtime.py": 3,
     "tests/test_nlp_selection_fence.py": 4,
     "tests/test_nlp_shared_residence.py": 1,
@@ -616,11 +617,15 @@
     "tests/test_recurring_mentions.py": 2,
     "tests/test_recurring_mentions_preview.py": 4,
     "tests/test_recurring_mentions_progress.py": 3,
+    "tests/test_recurring_report_route.py": 2,
     "tests/test_redemption_journal_workspace.py": 3,
     "tests/test_reference_sql_component.py": 4,
     "tests/test_registered_continuation_context.py": 2,
     "tests/test_removed_graph_endpoints.py": 2,
     "tests/test_reply_source_selection.py": 4,
+    "tests/test_report_erasure_owner.py": 2,
+    "tests/test_report_maintenance.py": 4,
+    "tests/test_report_scheduling.py": 2,
     "tests/test_retention_ci_regressions.py": 1,
     "tests/test_retention_ingress_paths.py": 2,
     "tests/test_retention_maintenance.py": 2,
@@ -982,6 +987,26 @@
       {
         "selector": "tests/test_processing_replacement.py",
         "reason": "Exercise replacement of encrypted stores and processing shutdown on Windows."
+      },
+      {
+        "selector": "tests/test_nlp_queue_changes.py",
+        "reason": "Check account change tracking, bounded queue repair and encrypted store replacement on Windows."
+      },
+      {
+        "selector": "tests/test_nlp_retired_queue.py",
+        "reason": "Check retired and restored execution against the on-disk queue on Windows."
+      },
+      {
+        "selector": "tests/test_recurring_report_route.py",
+        "reason": "Check pinned report and source access through the authenticated Windows application."
+      },
+      {
+        "selector": "tests/test_report_erasure_owner.py",
+        "reason": "Exercise account erasure and restart on encrypted Windows stores."
+      },
+      {
+        "selector": "tests/test_report_maintenance.py",
+        "reason": "Exercise independent report maintenance, reconstruction and encrypted storage on Windows."
       },
       {
         "selector": "tests/test_nlp_canonical_execution.py",
@@ -1492,6 +1517,11 @@
     "tests/test_msix_nlp_preparation.py": 1,
     "tests/test_msix_packaging.py": 2,
     "tests/test_nlp_canonical_execution.py": 2,
+    "tests/test_report_maintenance.py": 3,
+    "tests/test_report_erasure_owner.py": 1,
+    "tests/test_recurring_report_route.py": 2,
+    "tests/test_nlp_retired_queue.py": 3,
+    "tests/test_nlp_queue_changes.py": 1,
     "tests/test_processing_replacement.py": 1,
     "tests/test_processing_file_security.py": 1,
     "tests/test_sqlite_kept_connections.py": 2,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import logging
 import secrets
 import threading
 import time
@@ -30,6 +31,8 @@ from app.models.analytics import AvailabilityStatus
 
 
 _Result = TypeVar("_Result")
+LOGGER = logging.getLogger(__name__)
+REPORT_SPACING_SECONDS = 1.0
 _RebuildScope = Callable[[], AbstractContextManager]
 
 
@@ -57,7 +60,6 @@ class _AccountWork:
     requested_revision: int
     force_requested: int = 0
     attempted_revision: int | None = None
-    requested_input_revision: int = 0
     cancellation: _CancellationToken | None = None
     rebuild_scope: _RebuildScope | None = None
 
@@ -123,6 +125,236 @@ class _OwnedBoundedExecutor:
         self._executor.shutdown(wait=True, cancel_futures=True)
 
 
+@dataclass(slots=True)
+class _ReportEntry:
+    state: str = 'ready'
+    due: float = 0.
+    backoff: float = 0.
+    again: bool = False
+    served: bool = False
+
+
+class _ReportQueue:
+    """One bounded lane. All transitions use the scheduler lock."""
+
+    capacity = 64
+
+    def __init__(self, lock, stop, prefix):
+        self.lock, self.stop = lock, stop
+        self.clock = time.monotonic
+        self.loop = None
+        self.prefix = prefix
+        self.executor = _OwnedBoundedExecutor(max_workers=1, max_tasks=1, thread_name_prefix=prefix)
+        self.owner = self.future = self.timer = self.tick = None
+        self.entries = {}
+        self.ready = deque()
+        self.scan = self.rescan = self.posted = False
+        self.displaced_retry = False
+        self.cursor = None
+        self.reserved = 0
+        self.scan_due = self.scan_delay = 0.
+        self.prefer_scan = True
+
+    def attach(self, owner):
+        with self.lock:
+            if self.stop.is_set():
+                return
+            self.clear()
+            self.owner = owner
+            if owner is not None and hasattr(owner, 'cancelled'):
+                owner.cancelled = self.stop.is_set
+
+    def clear(self):
+        if self.tick:
+            self.tick.cancel()
+            self.tick = None
+        if self.timer:
+            self.timer.cancel()
+        self.timer = self.owner = self.cursor = self.loop = None
+        self.ready.clear()
+        self.entries.clear()
+        self.scan = self.rescan = self.posted = False
+        self.displaced_retry = False
+        self.reserved = 0
+        self.scan_due = self.scan_delay = 0.
+
+    def start(self, loop, interval):
+        with self.lock:
+            if self.stop.is_set() or self.owner is None or self.tick is not None:
+                return
+            self.loop = loop
+            self.request(loop, None)
+            if interval:
+                def reconcile():
+                    self.tick = None
+                    self.start(loop, interval)
+                self.tick = loop.call_later(interval, reconcile)
+
+    def pending(self):
+        with self.lock:
+            active = sum(slot.state != 'cooling' for slot in self.entries.values())
+            return active + int(self.scan or self.rescan or self.reserved > 0)
+
+    def _enqueue(self, key, *, discovered=False):
+        entry = self.entries.get(key)
+        if entry is None:
+            if len(self.entries) + self.reserved >= self.capacity:
+                if self.scan and (self.cursor is not None or self.reserved):
+                    self.rescan = True
+                self.scan = True
+                return
+            self.entries[key] = _ReportEntry(backoff=30. if self.displaced_retry else 0.)
+            self.ready.append(key)
+        elif entry.state == 'running' and not discovered:
+            entry.again = True
+        elif entry.state == 'cooling':
+            entry.state = 'waiting'
+
+    def request(self, loop, key, *, posted=False):
+        with self.lock:
+            if self.stop.is_set() or self.owner is None:
+                return
+            if key is None:
+                self.scan = True
+            else:
+                self._enqueue(key)
+            if self.loop is not None and loop is not self.loop:
+                loop, posted = self.loop, True
+            if not posted:
+                self._pump(loop)
+            elif not self.posted:
+                self.posted = True
+                try:
+                    loop.call_soon_threadsafe(self.wake)
+                except RuntimeError:
+                    self.posted = False
+
+    def wake(self):
+        with self.lock:
+            self.posted = False
+            self._pump(asyncio.get_running_loop())
+
+    def _due(self):
+        with self.lock:
+            self.timer = None
+            self._pump(asyncio.get_running_loop())
+
+    def _yield_due(self):
+        # Only ready work can yield. Its previous delay has already elapsed.
+        # Keep new admissions until served and allow the first retry in place.
+        continuous = all(e.served and e.state == 'ready' for e in self.entries.values())
+        for key, entry in tuple(self.entries.items()):
+            if (entry.state == 'ready' and entry.served and entry.backoff != 1.
+                    and (entry.due or continuous)):
+                self.ready.remove(key)
+                del self.entries[key]
+                if entry.backoff:
+                    self.displaced_retry = True
+                self.rescan = True
+                if self.capacity - len(self.entries) == 16:
+                    break
+
+    def _pump(self, loop):
+        if self.stop.is_set() or self.owner is None or self.future is not None:
+            return
+        now = self.clock()
+        for key, entry in tuple(self.entries.items()):
+            if entry.due <= now:
+                if entry.state == 'cooling':
+                    del self.entries[key]
+                elif entry.state == 'waiting':
+                    entry.state = 'ready'
+                    self.ready.append(key)
+        if (self.scan and self.prefer_scan and self.scan_due <= now
+                and len(self.entries) == self.capacity):
+            self._yield_due()
+        free = self.capacity - len(self.entries)
+        discover = self.scan and free and self.scan_due <= now
+        owner = self.owner
+        if discover and (self.prefer_scan or not self.ready):
+            key = None
+            self.prefer_scan = False
+            self.reserved = min(free, 16)
+            call = functools.partial(owner.accounts_with_work, self.cursor, self.reserved)
+        elif self.ready:
+            self.prefer_scan = True
+            key = self.ready.popleft()
+            self.entries[key].state = 'running'
+            call = functools.partial(owner.run, key)
+        else:
+            times = [s.due for s in self.entries.values() if s.state in ('waiting','cooling')]
+            if self.scan and free:
+                times.append(self.scan_due)
+            if times and self.timer is None:
+                self.timer = loop.call_later(max(0., min(times)-now), self._due)
+            return
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.future = self.executor.submit(call)
+
+        def finish(done):
+            completed = self.clock()
+            try:
+                loop.call_soon_threadsafe(self._finish, owner, key, done, completed)
+            except RuntimeError:
+                pass
+
+        self.future.add_done_callback(finish)
+
+    def _finish(self, owner, key, future, completed):
+        try:
+            result = future.result()
+        except (Exception, asyncio.CancelledError):
+            LOGGER.warning('analytics_report_event reason_code=maintenance_unavailable')
+            result = None
+        with self.lock:
+            self.future = None
+            if self.stop.is_set():
+                return
+            if owner is self.owner:
+                if key is None:
+                    self.reserved = 0
+                    if result is None:
+                        self.scan_delay = min(30., self.scan_delay*2 or 1.)
+                        self.scan_due = completed+self.scan_delay
+                    else:
+                        self.scan_delay = self.scan_due = 0.
+                        for account in result.accounts:
+                            self._enqueue(account, discovered=True)
+                        self.cursor = result.cursor
+                        if self.cursor is None:
+                            self.scan, self.rescan = self.rescan, False
+                            if not self.scan:
+                                self.displaced_retry = False
+                else:
+                    self._complete(key, result, completed)
+                    if result is not None and result.outcome == 'applied' and result.complete:
+                        from app.analytics.publication_events import publication_events
+                        publication_events.publish(key, report=True)
+            self._pump(asyncio.get_running_loop())
+
+    def _complete(self, key, result, completed):
+        entry = self.entries[key]
+        entry.served = True
+        if (result is None or result.outcome == 'refused'
+                or (result.scopes and not result.acknowledged and not result.reconstructed)):
+            entry.backoff = min(30., entry.backoff*2 or 1.)
+            entry.due = completed + entry.backoff
+            entry.state = 'waiting'
+            entry.again = False
+        elif result.more and result.acknowledged:
+            entry.backoff = 0.
+            entry.due = 0.
+            entry.state = 'ready'
+            self.ready.append(key)
+        else:
+            entry.backoff = 0.
+            entry.due = completed + REPORT_SPACING_SECONDS
+            entry.state = 'waiting' if entry.again or result.more else 'cooling'
+            entry.again = False
+
+
 class InProcessProjectionScheduler:
     """Coalesce revisions through a bounded, fixed-concurrency coordinator."""
 
@@ -134,7 +366,6 @@ class InProcessProjectionScheduler:
         queue_capacity: int = 64,
         failure_state_capacity: int | None = None,
         reconciliation_interval: float = 0,
-        generation_pipeline: Callable[[str], AnalyticsPipeline] | None = None,
     ) -> None:
         if worker_count <= 0:
             raise ValueError("worker_count must be positive")
@@ -146,7 +377,6 @@ class InProcessProjectionScheduler:
         self._reconciliation_task = None
         self._identity_preparation_task = None
         self.pipeline = pipeline
-        self.generation_pipeline = generation_pipeline
         self.worker_count = worker_count
         self.queue_capacity = queue_capacity
         self.failure_state_capacity = (
@@ -173,14 +403,17 @@ class InProcessProjectionScheduler:
         self._publication_epoch_storage_serial = -1
         self._projection_storage_failure_serial = 0
         self._epoch_lock = asyncio.Lock()
+        self._opening_epoch = None
         self._recovery_requests: dict[str, int] = {}
         self._recovery_task: asyncio.Task[None] | None = None
-        self._accepting = True
-        self._closed = False
-        self._close_result: bool | None = None
-        self._detached_worker_count = 0
+        self._closing_calls = ()
+        self._closing_tasks = ()
+        self._closing_epoch = None
+        self._cleanup = None
+        self._storage_closed = False
+        self._reports = _ReportQueue(self._state_lock, self._publication_closed, f"analytics-report-{id(self):x}")
         self._thread_name_prefix = f"analytics-projection-{id(self):x}"
-        self._executor: _OwnedBoundedExecutor | None = _OwnedBoundedExecutor(
+        self._executor = _OwnedBoundedExecutor(
             max_workers=worker_count,
             max_tasks=worker_count + queue_capacity,
             thread_name_prefix=self._thread_name_prefix,
@@ -196,7 +429,7 @@ class InProcessProjectionScheduler:
         """A refusal hint bound to the currently owned attempt, not a ready result."""
         with self._state_lock:
             work = self._work.get(account)
-            if (self._closed or self._publication_closed.is_set()
+            if (self._publication_closed.is_set()
                     or self._publication_epoch is None or work is None
                     or work.attempted_revision is None or work.cancellation is None
                     or work.cancellation.cancelled()):
@@ -207,7 +440,7 @@ class InProcessProjectionScheduler:
     @property
     def closed(self) -> bool:
         with self._state_lock:
-            return self._closed
+            return self._publication_closed.is_set()
 
     @property
     def retained_account_count(self) -> int:
@@ -229,19 +462,45 @@ class InProcessProjectionScheduler:
         )
 
     @property
-    def detached_worker_count(self) -> int:
-        return self._detached_worker_count
+    def report_thread_count(self) -> int:
+        return sum(t.is_alive() and t.name.startswith(self._reports.prefix)
+                   for t in threading.enumerate())
 
-    async def _run_owned(self, callable_: Callable[[], _Result]) -> _Result:
+    @property
+    def detached_worker_count(self) -> int:
+        with self._state_lock:
+            return sum(not call.done() for call in self._closing_calls) + int(
+                self._cleanup is not None and not self._cleanup.done()
+            )
+
+    def _submit_owned(self, callable_: Callable[[], _Result]) -> concurrent.futures.Future[_Result]:
         with self._state_lock:
             executor = self._executor
-            if self._closed or executor is None:
+            if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
             try:
-                future = executor.submit(callable_)
+                return executor.submit(callable_)
             except _ExecutorSaturated as error:
                 raise ProjectionBackpressure() from error
-        return await asyncio.wrap_future(future)
+
+    async def _run_owned(self, callable_: Callable[[], _Result]) -> _Result:
+        return await asyncio.wrap_future(self._submit_owned(callable_))
+
+    def attach_report_maintenance(self, maintenance) -> None:
+        self._reports.attach(maintenance)
+
+    @property
+    def report_pending(self) -> int:
+        return self._reports.pending()
+
+    def request_report_maintenance(self, creator_account_id: str) -> None:
+        self._reports.request(asyncio.get_running_loop(), creator_account_id)
+
+    def post_report_maintenance(self, loop, account) -> None:
+        self._reports.request(loop, account, posted=True)
+
+    async def reconcile_reports(self) -> None:
+        self._reports.request(asyncio.get_running_loop(), None)
 
     async def canonical_account(self, creator_account_id: str) -> AccountReadModel:
         """Read canonical state without blocking the event-loop thread."""
@@ -299,7 +558,8 @@ class InProcessProjectionScheduler:
                     raise ProjectionCoordinatorClosed()
                 self._active_publications += 1
             try:
-                result = (candidate.publication_pipeline or self.pipeline).publish_candidate(candidate)
+                candidate = replace(candidate, publication_cancelled=self._publication_closed.is_set)
+                result = self.pipeline.publish_candidate(candidate)
                 if result.changed:
                     from app.analytics.publication_events import publication_events
                     publication_events.publish(candidate.creator_account_id)
@@ -307,81 +567,30 @@ class InProcessProjectionScheduler:
                 with self._state_lock:
                     self._active_publications -= 1
 
+    def _open_epoch(self, storage_serial):
+        opened = self.pipeline.open_publication_epoch(
+            self._scheduler_owner_id, self._publication_capability, retain_fence_connection=True,
+        )
+        # The awaiting coroutine can be cancelled while the open is in flight.
+        with self._state_lock:
+            if self._publication_closed.is_set():
+                self._closing_epoch = opened
+            elif storage_serial == self._projection_storage_failure_serial:
+                self._publication_epoch = opened
+                self._publication_epoch_storage_serial = storage_serial
+
     async def _ensure_publication_epoch(self) -> str:
         async with self._epoch_lock:
             while True:
                 with self._state_lock:
-                    storage_serial = self._projection_storage_failure_serial
-                    epoch = self._publication_epoch
-                    if (
-                        epoch is not None
-                        and self._publication_epoch_storage_serial == storage_serial
-                    ):
-                        return epoch
                     if self._publication_closed.is_set():
                         raise ProjectionCoordinatorClosed()
-                opened = await self._run_owned(
-                    functools.partial(
-                        self.pipeline.open_publication_epoch,
-                        self._scheduler_owner_id,
-                        self._publication_capability,
-                        retain_fence_connection=True,
-                    )
-                )
-                with self._state_lock:
-                    if self._publication_closed.is_set():
-                        close_opened = True
-                    elif storage_serial != self._projection_storage_failure_serial:
-                        close_opened = False
-                    else:
-                        self._publication_epoch = opened
-                        self._publication_epoch_storage_serial = storage_serial
-                        return opened
-                if close_opened:
-                    self.pipeline.fence_publication_epoch(opened)
-                    try:
-                        await asyncio.to_thread(
-                            self.pipeline.revoke_publication_epoch,
-                            opened,
-                            self._scheduler_owner_id,
-                            self._publication_capability,
-                        )
-                    except AnalyticsError:
-                        pass
-                    raise ProjectionCoordinatorClosed()
-
-    def _revoke_and_close_storage(
-        self,
-        publication_epoch: str | None,
-        deadline: float,
-    ) -> bool:
-        """Persist the close fence without extending the caller's hard deadline."""
-
-        revoked = publication_epoch is None
-        if publication_epoch is not None:
-            attempts = 0
-            while True:
-                attempts += 1
-                try:
-                    self.pipeline.revoke_publication_epoch(
-                        publication_epoch,
-                        self._scheduler_owner_id,
-                        self._publication_capability,
-                    )
-                    revoked = True
-                    break
-                except Exception:
-                    if attempts >= 2 and time.monotonic() >= deadline:
-                        break
-                    # The deadline bounds the caller's join, not this background
-                    # fail-closed cleanup. Always make one retry after a transient
-                    # first failure, even when the thread started near the deadline.
-                    continue
-        try:
-            self.pipeline.close_projection_storage()
-        except Exception:
-            return False
-        return revoked
+                    serial = self._projection_storage_failure_serial
+                    if self._publication_epoch is not None and self._publication_epoch_storage_serial == serial:
+                        return self._publication_epoch
+                    if self._opening_epoch is None or self._opening_epoch.done():
+                        self._opening_epoch = self._submit_owned(functools.partial(self._open_epoch, serial))
+                await asyncio.wrap_future(self._opening_epoch)
 
     async def _ensure_projection_storage(self) -> None:
         if not self.pipeline.projection_storage_requires_recovery():
@@ -404,7 +613,7 @@ class InProcessProjectionScheduler:
         """Queue one coalesced scheduler-owned repair/rebuild and return."""
 
         with self._state_lock:
-            if self._closed or not self._accepting:
+            if self._publication_closed.is_set():
                 return
             self._available.pop(creator_account_id, None)
             self._failures.pop(creator_account_id, None)
@@ -425,7 +634,7 @@ class InProcessProjectionScheduler:
         delay = 0.05
         while True:
             with self._state_lock:
-                if self._closed:
+                if self._publication_closed.is_set():
                     self._recovery_requests.clear()
                     return
                 requests = dict(self._recovery_requests)
@@ -483,7 +692,7 @@ class InProcessProjectionScheduler:
         """Schedule every canonical account that lacks a current projection."""
 
         with self._state_lock:
-            if not self._accepting or self._closed:
+            if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
         if not recover:
             await self._ensure_projection_storage()
@@ -497,6 +706,8 @@ class InProcessProjectionScheduler:
                 and (self._identity_preparation_task is None or self._identity_preparation_task.done())):
             self._identity_preparation_task = asyncio.create_task(self._prepare_identities_periodically(),
                 name="analytics-question-identity-preparation")
+        await self._ensure_projection_storage()
+        self._reports.start(asyncio.get_running_loop(), self.reconciliation_interval)
         await self.reconcile_once()
 
     async def _reconcile_periodically(self) -> None:
@@ -549,7 +760,7 @@ class InProcessProjectionScheduler:
                 return
             try:
                 current = await self._projection_is_current(creator_account_id, revision)
-            except ProjectionBackpressure:
+            except (ProjectionBackpressure, ProjectionCoordinatorClosed):
                 return
             except Exception:
                 current = False
@@ -572,13 +783,6 @@ class InProcessProjectionScheduler:
                     # only after admitted work has had an opportunity to finish.
                     await asyncio.sleep(0.001)
 
-    async def request_findings(self, creator_account_id: str, canonical_revision: int, input_revision: int) -> None:
-        """Invalidate canonical-only availability after a durable findings change."""
-        if self.generation_pipeline is None or type(input_revision) is not int or input_revision < 1:
-            raise ValueError('findings_scheduler_provider_required')
-        await self.schedule(creator_account_id, canonical_revision, retry_failed=True,
-                            input_revision=input_revision)
-
     async def schedule(
         self,
         creator_account_id: str,
@@ -586,7 +790,6 @@ class InProcessProjectionScheduler:
         *,
         retry_failed: bool = False,
         force: bool = False,
-        input_revision: int | None = None,
         rebuild_scope: _RebuildScope | None = None,
     ) -> None:
         """Admit immediately, coalesce an account, or reject with backpressure."""
@@ -596,14 +799,13 @@ class InProcessProjectionScheduler:
         if rebuild_scope is not None and not force:
             raise ValueError("creator admission requires an explicit rebuild")
         with self._state_lock:
-            if not self._accepting or self._closed:
+            if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
             existing = self._work.get(creator_account_id)
             if existing is not None:
                 existing.force_requested += int(force)
                 if force:
                     existing.rebuild_scope = rebuild_scope
-                existing.requested_input_revision = max(existing.requested_input_revision, input_revision or 0)
                 existing.requested_revision = max(
                     existing.requested_revision,
                     canonical_revision,
@@ -618,18 +820,17 @@ class InProcessProjectionScheduler:
             ):
                 return
             available = self._available.get(creator_account_id)
-            if input_revision is None and not force and available is not None and available >= canonical_revision:
+            if not force and available is not None and available >= canonical_revision:
                 return
         loop = asyncio.get_running_loop()
         with self._state_lock:
-            if not self._accepting or self._closed:
+            if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
             existing = self._work.get(creator_account_id)
             if existing is not None:
                 existing.force_requested += int(force)
                 if force:
                     existing.rebuild_scope = rebuild_scope
-                existing.requested_input_revision = max(existing.requested_input_revision, input_revision or 0)
                 existing.requested_revision = max(
                     existing.requested_revision,
                     canonical_revision,
@@ -649,7 +850,7 @@ class InProcessProjectionScheduler:
             self._available.pop(creator_account_id, None)
             self._work[creator_account_id] = _AccountWork(
                 requested_revision=canonical_revision, force_requested=int(force),
-                requested_input_revision=input_revision or 0, rebuild_scope=rebuild_scope
+                rebuild_scope=rebuild_scope
             )
             self._pending.append(creator_account_id)
             self._launch_workers_locked(loop)
@@ -659,12 +860,6 @@ class InProcessProjectionScheduler:
         creator_account_id: str,
         canonical_revision: int,
     ) -> bool:
-        if self.generation_pipeline is not None:
-            def current():
-                pipeline = self.generation_pipeline(creator_account_id)
-                return pipeline.prepare_questions(creator_account_id, canonical_revision,
-                    cancellation_check=self._publication_closed.is_set)
-            return await self._run_owned(current)
         return await self._run_owned(
             functools.partial(
                 self.pipeline.prepare_questions,
@@ -706,7 +901,7 @@ class InProcessProjectionScheduler:
             pass
         with self._state_lock:
             self._workers.discard(task)
-            if self._accepting and self._pending:
+            if not self._publication_closed.is_set() and self._pending:
                 try:
                     loop = task.get_loop()
                     if not loop.is_running():
@@ -718,7 +913,7 @@ class InProcessProjectionScheduler:
     async def _worker(self) -> None:
         while True:
             with self._state_lock:
-                if self._closed or not self._pending:
+                if self._publication_closed.is_set() or not self._pending:
                     return
                 creator_account_id = self._pending.popleft()
                 work = self._work.get(creator_account_id)
@@ -740,16 +935,13 @@ class InProcessProjectionScheduler:
         emit("build_started", **fields)
         try:
             with rebuild_scope() if rebuild_scope else nullcontext():
-                pipeline = self.generation_pipeline(account) if self.generation_pipeline else self.pipeline
-                candidate = pipeline.build_candidate(
+                candidate = self.pipeline.build_candidate(
                     account, publication_epoch=epoch, cancellation_check=token.cancelled,
                     **({"force": True, "full_rebuild": True} if force else {}),
                 )
         except ProjectionBuildCancelled:
             emit("build_cancelled", **fields)
             raise
-        if self.generation_pipeline is not None:
-            candidate = replace(candidate, publication_pipeline=pipeline)
         fields["canonical_revision"] = candidate.source_revision
         emit("build_completed", generation_id=candidate.staged_generation_id, **fields)
         return candidate
@@ -761,13 +953,12 @@ class InProcessProjectionScheduler:
     ) -> None:
         while True:
             with self._state_lock:
-                if self._closed or self._work.get(creator_account_id) is not work:
+                if self._publication_closed.is_set() or self._work.get(creator_account_id) is not work:
                     self._work.pop(creator_account_id, None)
                     return
                 attempted_revision = work.requested_revision
                 force_attempted = work.force_requested
                 rebuild_scope, work.rebuild_scope = work.rebuild_scope, None
-                input_attempted = work.requested_input_revision
                 work.attempted_revision = attempted_revision
                 token = _CancellationToken()
                 work.cancellation = token
@@ -799,7 +990,7 @@ class InProcessProjectionScheduler:
             if candidate is not None and reason_code is None:
                 with self._state_lock:
                     eligible = (
-                        not self._closed
+                        not self._publication_closed.is_set()
                         and self._work.get(creator_account_id) is work
                         and candidate.source_revision >= work.requested_revision
                     )
@@ -826,7 +1017,7 @@ class InProcessProjectionScheduler:
 
             with self._state_lock:
                 work.cancellation = None
-                if self._closed or self._work.get(creator_account_id) is not work:
+                if self._publication_closed.is_set() or self._work.get(creator_account_id) is not work:
                     self._work.pop(creator_account_id, None)
                     return
                 if (
@@ -835,7 +1026,6 @@ class InProcessProjectionScheduler:
                     and candidate is not None
                     and candidate.source_revision >= work.requested_revision
                     and force_attempted == work.force_requested
-                    and input_attempted == work.requested_input_revision
                 ):
                     self._work.pop(creator_account_id, None)
                     self._failures.pop(creator_account_id, None)
@@ -850,8 +1040,7 @@ class InProcessProjectionScheduler:
                          recovery_requests=len(self._recovery_requests),
                          active_publications=self._active_publications)
                     return
-                if (work.requested_revision > attempted_revision or work.force_requested > force_attempted
-                        or work.requested_input_revision > input_attempted):
+                if work.requested_revision > attempted_revision or work.force_requested > force_attempted:
                     continue
                 self._work.pop(creator_account_id, None)
                 failure = ProjectionScheduleState(
@@ -911,164 +1100,121 @@ class InProcessProjectionScheduler:
     def _cancel_task(task: asyncio.Task[None]) -> None:
         if task.done():
             return
+        loop = task.get_loop()
         try:
-            loop = task.get_loop()
             current_loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            current_loop = None
         if loop is current_loop:
             task.cancel()
         elif loop.is_running():
             loop.call_soon_threadsafe(task.cancel)
 
-    async def close(self, *, timeout: float = 5.0) -> bool:
-        """Close admission/publication first, then join cooperative owned work."""
+    def _seal(self):
+        with self._state_lock:
+            if self._publication_closed.is_set():
+                return
+            self._publication_closed.set()
+            self._closing_epoch, self._publication_epoch = self._publication_epoch, None
+            self._publication_epoch_storage_serial = -1
+            for work in self._work.values():
+                if work.cancellation is not None:
+                    work.cancellation.cancel()
+            self._pending.clear()
+            self._work.clear()
+            self._failures.clear()
+            self._available.clear()
+            self._recovery_requests.clear()
+            self._reports.clear()
+            self._closing_calls = (
+                self._reports.executor.begin_shutdown() + self._executor.begin_shutdown()
+            )
+            self._closing_tasks = tuple(t for t in (
+                *self._workers, self._recovery_task, self._reconciliation_task,
+                self._identity_preparation_task,
+            ) if t is not None)
+        for task in self._closing_tasks:
+            self._cancel_task(task)
 
+    def _finish_storage(self, receipt):
+        # Revoke while an old publisher is still running. Join before releasing storage.
+        try:
+            with self._state_lock:
+                epoch = self._closing_epoch
+            if epoch is not None:
+                self.pipeline.fence_publication_epoch(epoch)
+                for attempt in range(2):
+                    try:
+                        self.pipeline.revoke_publication_epoch(
+                            epoch, self._scheduler_owner_id, self._publication_capability,
+                        )
+                        break
+                    except Exception:
+                        if attempt:
+                            raise
+                with self._state_lock:
+                    self._closing_epoch = None
+            if all(f.done() for f in self._closing_calls):
+                self._reports.executor.join()
+                self._executor.join()
+                with self._state_lock:
+                    can_close = self._closing_epoch is None
+                if can_close:
+                    self.pipeline.close_projection_storage()
+                    with self._state_lock:
+                        self._storage_closed = True
+        except Exception:
+            receipt.set_result(False)
+        else:
+            receipt.set_result(True)
+
+    def _advance_close(self, loop=None):
+        with self._state_lock:
+            if self._cleanup is not None:
+                if not self._cleanup.done():
+                    return None
+                succeeded = self._cleanup.result()
+                self._cleanup = None
+                if not succeeded:
+                    return False
+            if self._storage_closed:
+                return True if all(t.done() for t in self._closing_tasks) else None
+            if self._closing_epoch is None and any(not f.done() for f in self._closing_calls):
+                return None
+            # This receipt survives cancellation of an individual close caller.
+            self._cleanup = receipt = concurrent.futures.Future()
+        if loop is not None:
+            try:
+                loop.run_in_executor(None, self._finish_storage, receipt)
+            except RuntimeError:
+                receipt.set_result(False)
+            return None
+        self._finish_storage(receipt)
+        return self._advance_close()
+
+    async def close(self, *, timeout: float = 5.0) -> bool:
+        """Seal both lanes immediately and retain unfinished cleanup for a later join."""
         if timeout < 0:
             raise ValueError("timeout must be non-negative")
         deadline = time.monotonic() + timeout
-        with self._state_lock:
-            if self._close_result is not None:
-                return self._close_result
-            self._accepting = False
-            self._closed = True
-            self._publication_closed.set()
-            tasks = tuple(self._workers)
-            for work in self._work.values():
-                if work.cancellation is not None:
-                    work.cancellation.cancel()
-            self._pending.clear()
-            self._work.clear()
-            self._failures.clear()
-            self._available.clear()
-            self._recovery_requests.clear()
-            executor = self._executor
-            recovery_task = self._recovery_task
-            reconciliation_task = self._reconciliation_task
-            identity_task = self._identity_preparation_task
-            epoch = self._publication_epoch
-            self._publication_epoch = None
-            self._publication_epoch_storage_serial = -1
+        self._seal()
+        loop = asyncio.get_running_loop()
+        while True:
+            result = self._advance_close(loop)
+            remaining = deadline - time.monotonic()
+            if result is not None or remaining <= 0:
+                return result is True and remaining >= 0
+            await asyncio.sleep(min(.001, remaining))
 
-        local_fenced = True
-        if epoch is not None:
+    def abort(self) -> bool:
+        """Synchronous reset may only discard a fully drained owner."""
+        self._seal()
+        if any(not call.done() for call in self._closing_calls):
+            # A live worker can hold the lifecycle lock needed by revocation.
             try:
-                # This is an in-memory, non-I/O fence. It is established before
-                # yielding so a detached publication cannot pass its final check.
-                self.pipeline.fence_publication_epoch(epoch)
-            except Exception:
-                local_fenced = False
-
-        storage_task = asyncio.create_task(
-            asyncio.to_thread(self._revoke_and_close_storage, epoch, deadline),
-            name="analytics-projection-storage-close",
-        )
-
-        futures = executor.begin_shutdown() if executor is not None else ()
-        for task in tasks:
-            self._cancel_task(task)
-        if recovery_task is not None:
-            self._cancel_task(recovery_task)
-        if reconciliation_task is not None:
-            self._cancel_task(reconciliation_task)
-        if identity_task is not None:
-            self._cancel_task(identity_task)
-        joined_tasks = (
-            tasks
-            + ((recovery_task,) if recovery_task is not None else ())
-            + ((reconciliation_task,) if reconciliation_task is not None else ())
-            + ((identity_task,) if identity_task is not None else ())
-            + (storage_task,)
-        )
-
-        while time.monotonic() < deadline:
-            if all(future.done() for future in futures) and all(
-                task.done() for task in joined_tasks
-            ):
-                break
-            await asyncio.sleep(min(0.001, max(0.0, deadline - time.monotonic())))
-
-        joined = all(future.done() for future in futures) and all(
-            task.done() for task in joined_tasks
-        )
-        storage_fenced = False
-        if storage_task.done() and not storage_task.cancelled():
-            try:
-                storage_fenced = bool(storage_task.result())
-            except Exception:
-                storage_fenced = False
-        if joined and executor is not None:
-            executor.join()
-        detached = sum(not future.done() for future in futures)
-        with self._state_lock:
-            self._detached_worker_count = detached
-            self._workers.clear()
-            self._executor = None
-            self._close_result = joined and local_fenced and storage_fenced
-        return self._close_result
-
-    def abort(self) -> None:
-        """Synchronous fail-closed reset seam used by process/test teardown."""
-
-        with self._state_lock:
-            if self._closed and self._executor is None:
-                return
-            self._accepting = False
-            self._closed = True
-            self._publication_closed.set()
-            tasks = tuple(self._workers)
-            for work in self._work.values():
-                if work.cancellation is not None:
-                    work.cancellation.cancel()
-            self._pending.clear()
-            self._work.clear()
-            self._failures.clear()
-            self._available.clear()
-            self._recovery_requests.clear()
-            executor = self._executor
-            recovery_task = self._recovery_task
-            reconciliation_task = self._reconciliation_task
-            identity_task = self._identity_preparation_task
-            epoch = self._publication_epoch
-            self._publication_epoch = None
-            self._publication_epoch_storage_serial = -1
-        if epoch is not None:
-            try:
-                self.pipeline.fence_publication_epoch(epoch)
-            except Exception:
-                pass
-            try:
-                self.pipeline.revoke_publication_epoch(
-                    epoch,
-                    self._scheduler_owner_id,
-                    self._publication_capability,
-                )
-            except Exception:
-                pass
-        self.pipeline.close_projection_storage()
-        futures = executor.begin_shutdown() if executor is not None else ()
-        for task in tasks:
-            if task.done():
-                continue
-            loop = task.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(task.cancel)
-        if recovery_task is not None and not recovery_task.done():
-            loop = recovery_task.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(recovery_task.cancel)
-        if reconciliation_task is not None and not reconciliation_task.done():
-            loop = reconciliation_task.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(reconciliation_task.cancel)
-        if identity_task is not None and not identity_task.done():
-            loop = identity_task.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(identity_task.cancel)
-        with self._state_lock:
-            self._detached_worker_count = sum(
-                not future.done() for future in futures
-            )
-            self._workers.clear()
-            self._executor = None
-            self._close_result = not self._detached_worker_count
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return False
+            self._advance_close(loop)
+            return False
+        return self._advance_close() is True

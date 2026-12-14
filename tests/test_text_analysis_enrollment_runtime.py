@@ -11,10 +11,12 @@ from uuid import uuid4
 import pytest
 
 from app.analytics import runtime
-from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime, _AcknowledgedPipeline
+from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime
 from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
+from app.models.insights import FindingsRequest
 from app.analytics.errors import ProjectionBuildCancelled, ProjectionCoordinatorClosed, ProjectionUnavailable
 from app.analytics.nlp_processing import FindingsRunner
+from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionCancelled
 from app.core.config import settings
 from app.models.text_analysis_enrollment import EnrollmentBindingSuperseded
@@ -69,22 +71,6 @@ async def configured_execution_runtime(x,path):
                 observe_failure(owned.findings,error)
                 raise
         owned.findings._turn=observed
-        request=owned.scheduler.request_findings
-        async def observed_request(*args):
-            try:
-                return await request(*args)
-            except Exception as error:
-                observe_failure(owned.findings,error)
-                raise
-        owned.scheduler.request_findings=observed_request
-        generation=owned.scheduler.generation_pipeline
-        def observed_generation(account):
-            try:
-                return generation(account)
-            except Exception as error:
-                observe_failure(owned.findings,error)
-                raise
-        owned.scheduler.generation_pipeline=observed_generation
         submit=owned.findings._executor.submit
         def observed_submit(*args,**kwargs):
             try:
@@ -112,12 +98,17 @@ async def configured_execution_runtime(x,path):
 def published(owned,service):
     if owned.findings.observed_failures:
         raise owned.findings.observed_failures[0]
-    try:
-        state=service.dependencies.findings.state(ACCOUNT)
-        return (state['completion_revision'] >= 2 and state['acknowledged_revision'] == state['notification_revision']
-                and owned.pipeline.projections.get(ACCOUNT) is not None)
-    except ValueError:
-        return False
+    with service.dependencies.findings.database.read() as db:
+        state = db.execute('SELECT complete,scan_complete,applied_change_revision FROM nlp_report_state '
+                           'WHERE account_ref=?', (account_ref(ACCOUNT),)).fetchone()
+        if state is None or not state[0] or not state[1]:
+            return False
+        completed = db.execute("SELECT count(*) FROM nlp_report_sources WHERE account_ref=? AND status='record'",
+                               (account_ref(ACCOUNT),)).fetchone()[0]
+    with service.repository.database.read() as db:
+        heads = db.execute('SELECT change_revision,findings_applied_revision,dirty_count,queue_dirty_count '
+                           'FROM analytics_change_heads WHERE creator_account_id=?', (ACCOUNT,)).fetchone()
+    return completed == 2 and tuple(heads) == (state[2], state[2], 0, 0)
 
 
 def canonical(x):
@@ -158,6 +149,7 @@ def queued_enrollment_runtime(error):
         return SimpleNamespace()
     owned._execution_service = SimpleNamespace(current_locators=locators, bind_current=bind)
     owned._locator_page, owned._after_account = deque(), ''
+    owned._retract_inactive = lambda: None
     owned._enrollments = OrderedDict()
     owned.source = SimpleNamespace(account_exists=lambda account: False)
     return owned, old, current, polled, bound
@@ -187,46 +179,21 @@ def test_enrollment_poll_preserves_unrelated_failures(error):
     EnrollmentBindingSuperseded(), ValueError('unexpected'), ValueError('text_analysis_locator_stale'),
     RuntimeAuthorizationDenied('text_analysis_identity_unavailable'),
 ])
-def test_superseded_binding_cancels_held_pipeline_without_hiding_other_failures(error):
+def test_superseded_binding_cancels_processing_before_leasing_storage(error):
     owned = object.__new__(FindingsRuntime)
-    gate, calls, leases = threading.RLock(), [], []
-    @contextmanager
-    def lease():
-        leases.append(True)
-        yield
+    owned._stop = threading.Event()
+
     def authorize(binding, account, *, connections=None):
-        assert connections is None
-        assert binding is entry.binding and account == ACCOUNT
+        assert binding is entry.binding and account == ACCOUNT and connections is None
         raise error
-    runner = SimpleNamespace(dependencies=SimpleNamespace(gate=gate),
-        projections=SimpleNamespace(database=SimpleNamespace(lease=lease)),
-        findings=SimpleNamespace(state=lambda account: {}))
-    entry = SimpleNamespace(binding=object(), runner=runner)
-    runner.authorize = lambda account: owned._authorize_enrollment(entry, account)
-    owned._stop, owned._gate = threading.Event(), gate
-    owned._dependencies = SimpleNamespace(service=None, store=None)
-    owned._runner, owned._failed = None, False
+
     owned._execution_service = SimpleNamespace(authorize_binding=authorize)
-    owned._enrollments = {ACCOUNT: entry}
-    def forbidden(*args, **kwargs):
-        calls.append(True)
-        raise AssertionError('obsolete_pipeline_called')
-    base = SimpleNamespace(prepare_questions=forbidden, build_candidate=forbidden, publish_candidate=forbidden)
-    held = _AcknowledgedPipeline(base, runner, ACCOUNT, (), {}, lambda: ())
+    entry = SimpleNamespace(binding=object(), runner=None)
     stale = isinstance(error, EnrollmentBindingSuperseded)
-    for call in (lambda: held.prepare_questions(ACCOUNT), lambda: held.build_candidate(ACCOUNT),
-                 lambda: held.publish_candidate(object())):
-        with pytest.raises(ProjectionBuildCancelled if stale else type(error)) as caught:
-            call()
-        if not stale:
-            assert caught.value is error
-    with pytest.raises(ProjectionUnavailable if stale else type(error)) as caught:
-        owned.generation_pipeline(ACCOUNT)
-    if stale:
-        assert caught.value.availability == 'building' and caught.value.reason_code is None
-    else:
+    with pytest.raises(ProjectionBuildCancelled if stale else type(error)) as caught:
+        owned._authorize_enrollment(entry, ACCOUNT)
+    if not stale:
         assert caught.value is error
-    assert not calls and not leases
 
 
 @pytest.mark.asyncio
@@ -238,7 +205,7 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
     invalidated=[]
     rejected=[]
     original_reconcile=FindingsRunner.reconcile
-    original_scope=x.source.open_question_scope
+    original_scope=x.source.open_processing_scope
 
     def reconcile(runner,*args,**kwargs):
         active.reconciling=True
@@ -268,7 +235,7 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
             raise
 
     monkeypatch.setattr(FindingsRunner,'reconcile',reconcile)
-    monkeypatch.setattr(x.source,'open_question_scope',source_scope)
+    monkeypatch.setattr(x.source,'open_processing_scope',source_scope)
     try:
         first=x.service.command(x.http_policy(),command(x))
         reads=x.source.full_reads
@@ -278,11 +245,12 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
             assert rejected[0] in owned.findings.observed_transients
             assert not owned.findings.observed_failures
             current=x.source.read_identity(ACCOUNT)
-            projection=owned.pipeline.projections.get(ACCOUNT)
             assert current.revision == invalidated[0].revision+1
-            assert current.content_digest != invalidated[0].content_digest
-            assert projection.source_revision == current.revision
-            assert projection.canonical_content_digest == current.content_digest
+            with service.dependencies.findings.database.read() as db:
+                report = db.execute('SELECT source_revision FROM nlp_report_state WHERE account_ref=?',
+                                    (account_ref(ACCOUNT),)).fetchone()
+                assert report[0] == current.revision
+            assert not hasattr(owned.scheduler, 'request_findings')
             assert len(canonical(x)) == 2
             assert service.read_current(x.http_policy()).enrollment_id == first.current.enrollment_id
             assert len(owned.findings._enrollments) == 1
@@ -300,7 +268,7 @@ async def test_before_first_child_projection_loss_discovers_canonical_enrollment
     original_batch=FindingsRunner.process_batch
     def batch(runner,account,**kwargs):
         turns.append(account)
-        assert runner.canonical_execution is not None and runner.adapter is None
+        assert runner.canonical_execution is not None and runner.dependencies is runner.execution_service.dependencies
         return original_batch(runner,account,**kwargs)
     monkeypatch.setattr(FindingsRunner,'process_batch',batch)
     x=make_execution_fixture(tmp_path,kind)
@@ -324,7 +292,7 @@ async def test_before_first_child_projection_loss_discovers_canonical_enrollment
                     if calls:
                         stacks.append(calls)
                 state=service.dependencies.findings.state(ACCOUNT)
-                raise AssertionError(dict(state={key:state[key] for key in ('mode','completion_revision','notification_revision','acknowledged_revision')},
+                raise AssertionError(dict(state={key:state[key] for key in ('mode','queue_epoch','scan_complete')},
                     failure=owned.findings.failure,children=canonical(x),cached=len(owned.findings._enrollments),stacks=stacks)) from None
             assert turns and set(turns)=={ACCOUNT}
             assert len(canonical(x)) == 2
@@ -356,7 +324,7 @@ async def test_enrollment_turn_offers_the_mention_residence_limit(tmp_path,monke
             assert owned.findings._preview_service is None
             calls=list(offered)
             # The first call completes both sources under the short limit. Later calls offer the residence.
-            assert calls[0]==({'maximum':2},True) and all(kwargs=={'maximum':64} for kwargs,_ in calls[1:])
+            assert calls[0]==({'maximum':2},True) and all(kwargs=={'maximum':251} for kwargs,_ in calls[1:])
             assert len(canonical(x)) == 2
     finally:
         close_execution_fixture(x)
@@ -386,9 +354,10 @@ async def test_paused_projection_loss_replays_without_profile_cache_engine_or_mo
             assert canonical(x) == saved
             assert service.dependencies.findings.state(ACCOUNT)['mode'] == 'paused'
             with service.dependencies.findings.database.read() as db:
-                derived=sorted(hashlib.sha256(bytes(r[0])).hexdigest() for r in db.execute('SELECT document FROM nlp_records'))
+                derived = sorted(r[0] for r in db.execute("SELECT record_sha256 FROM nlp_report_sources "
+                                                          "WHERE status='record'"))
                 assert derived == sorted(originals)
-                assert db.execute('SELECT count(*) FROM nlp_record_origins').fetchone()[0] == 2
+                assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state <> 'done'").fetchone()
     finally:
         close_execution_fixture(x)
 
@@ -425,11 +394,10 @@ async def test_enrollment_without_retained_record_never_authorizes_starter(tmp_p
         x.service.command(x.http_policy(),command(x,'pause'))
         async with configured_execution_runtime(x,tmp_path/'unanchored.sqlite3') as (owned,service):
             await eventually(lambda: ACCOUNT in owned.findings._enrollments)
-            selected=owned.findings.generation_pipeline(ACCOUNT)
             assert type(owned.pipeline) is LicensedAnalyticsPipeline
-            assert selected.base is owned.pipeline
+            assert owned.scheduler.pipeline is owned.pipeline
             with pytest.raises(RuntimeAuthorizationDenied):
-                selected.build_candidate(ACCOUNT)
+                owned.scheduler.pipeline.build_candidate(ACCOUNT)
             assert not canonical(x)
     finally:
         close_execution_fixture(x)
@@ -445,3 +413,144 @@ def test_runtime_observer_preserves_active_failures_and_accepts_expected_stop(st
     expected = [] if stopped and type(error) in (ProjectionCoordinatorClosed, QuestionCancelled) else [error]
     assert findings.observed_failures == expected
     assert not findings.observed_transients
+
+
+@pytest.fixture
+def composed(tmp_path, monkeypatch):
+    from app.analytics import licensed_pipeline, runtime
+    from tests.text_analysis_execution_fixture import close_execution_fixture, command, make_execution_fixture
+    x = make_execution_fixture(tmp_path, 'joint')
+    try:
+        verified_grants(monkeypatch, x)
+        # Stands in for an agent session that cached a current analysis admission for this account.
+        monkeypatch.setattr(licensed_pipeline, 'require_cached_analysis_run', lambda store, account: None)
+        scheduler = runtime.InProcessProjectionScheduler
+
+        def notices_only(pipeline, **options):
+            # Without the periodic reconciliation only a runtime notice publishes within the bound.
+            return scheduler(pipeline, **{**options, 'reconciliation_interval': 3600})
+        monkeypatch.setattr(runtime, 'InProcessProjectionScheduler', notices_only)
+        x.service.command(x.http_policy(), command(x))
+        yield x
+    finally:
+        close_execution_fixture(x)
+
+
+def active_generation(owned):
+    store = owned.findings._dependencies.store
+    with store.database.read() as db:
+        row = db.execute("SELECT generation_id,pipeline_revision FROM projection_generations "
+                         "WHERE creator_account_id=? AND status='active'", (account_ref(ACCOUNT),)).fetchone()
+    if row is not None:
+        assert row[1] == owned.pipeline.pipeline_revision
+        return row[0]
+
+
+@asynccontextmanager
+async def held_turns(owned):
+    """Hold the runtime's turns once its publication is acknowledged and nothing is scheduled. Yields the turn."""
+    turns = threading.Lock()
+    turn = owned.findings._turn
+
+    def gated():
+        with turns:
+            return turn()
+    owned.findings._turn = gated
+    settled = lambda: ACCOUNT not in owned.scheduler._work and active_generation(owned) is not None and not owned.scheduler.report_pending
+    for _ in range(50):
+        await eventually(settled)
+        await asyncio.to_thread(turns.acquire)
+        if settled():
+            break
+        turns.release()
+    else:
+        raise AssertionError('the runtime did not settle')
+    try:
+        yield turn
+    finally:
+        turns.release()
+
+
+def request_for(owned, policy):
+    reference = owned.questions.findings(policy, None).publication
+    return FindingsRequest(request_version='analytics-findings-request.v1',
+                           expected_publication_id=reference.publication_id)
+
+
+async def unchanged_graph(owned, before):
+    from app.services import insights_service
+    current = await insights_service.active_projection(ACCOUNT)
+    assert active_generation(owned) == before
+    assert current.pipeline_revision == owned.pipeline.pipeline_revision
+    assert ACCOUNT not in owned.scheduler._work
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event', ['withdraw', 'remove', 'withdraw_derived_write_fails'])
+async def test_withdrawal_or_removal_blocks_reports_without_rebuilding_graph(composed, tmp_path, monkeypatch, event):
+    x = composed
+    async with configured_execution_runtime(x, tmp_path / 'runtime.sqlite3') as (owned, service):
+        await eventually(lambda: published(owned, service))
+        policy = x.http_policy()
+        async with held_turns(owned):
+            # No turn straddles the event and no publication is in flight when it commits.
+            x.source.prepare_question_identity(ACCOUNT)
+            before = active_generation(owned)
+            request = request_for(owned, policy)
+            report = owned.questions.findings(policy, request)
+            assert report.tasks and all(task.eligible_messages == 2 for task in report.tasks)
+            if event == 'remove':
+                service.dependencies.findings.mode(ACCOUNT, 'removed')
+            else:
+                if event == 'withdraw_derived_write_fails':
+                    def failing(digest):
+                        raise ValueError('synthetic_derived_write_failure')
+                    monkeypatch.setattr(service.dependencies.findings, 'withdraw_profile', failing)
+                try:
+                    service.dependencies.learn(x.environment.catalog(
+                        sequence=3, withdrawals=[x.profile.identity_digest()],
+                        expires=int(x.f.clock.now.timestamp()) + 3600))
+                except ValueError as error:
+                    assert str(error) == 'synthetic_derived_write_failure'
+            with pytest.raises(ProjectionUnavailable):
+                owned.questions.findings(policy, request)
+            await unchanged_graph(owned, before)
+        await unchanged_graph(owned, before)
+        with pytest.raises(ProjectionUnavailable):
+            owned.questions.findings(policy, request)
+        assert not owned.findings.observed_failures
+
+
+@pytest.mark.asyncio
+async def test_turn_reads_the_stored_profile_before_its_mode_check(composed, tmp_path):
+    x = composed
+    async with configured_execution_runtime(x, tmp_path / 'runtime.sqlite3') as (owned, service):
+        await eventually(lambda: published(owned, service))
+        policy, ref = x.http_policy(), account_ref(ACCOUNT)
+        database = service.dependencies.findings.database
+        async with held_turns(owned) as turn:
+            x.source.prepare_question_identity(ACCOUNT)
+            before = active_generation(owned)
+            request = request_for(owned, policy)
+            service.dependencies.findings.mode(ACCOUNT, 'removed')
+            # The turn never reads a null profile: the column refuses it.
+            with pytest.raises(Exception, match='NOT NULL'):
+                with database.transaction() as db:
+                    db.execute('UPDATE nlp_accounts SET profile_json=NULL WHERE account_ref=?', (ref,))
+            with database.read() as db:
+                stored = db.execute('SELECT profile_json FROM nlp_accounts WHERE account_ref=?', (ref,)).fetchone()[0]
+            with database.transaction() as db:
+                db.execute("UPDATE nlp_accounts SET profile_json='{}' WHERE account_ref=?", (ref,))
+            # An unreadable profile fails the turn before its mode check, so a removed account sends no notice.
+            with pytest.raises(ValueError) as failed:
+                await asyncio.to_thread(turn)
+            frames = [entry.name for entry in failed.traceback]
+            assert frames[frames.index('_current_enrollment_turn') + 1] == 'read_profile'
+            await unchanged_graph(owned, before)
+            with pytest.raises(ProjectionUnavailable):
+                owned.questions.findings(policy, request)
+            with database.transaction() as db:
+                db.execute('UPDATE nlp_accounts SET profile_json=? WHERE account_ref=?', (stored, ref))
+        await unchanged_graph(owned, before)
+        with pytest.raises(ProjectionUnavailable):
+            owned.questions.findings(policy, request)

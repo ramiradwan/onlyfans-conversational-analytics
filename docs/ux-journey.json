@@ -694,8 +694,8 @@
         },
         {
           "kind": "unit",
-          "file": "tests/test_nlp_runtime.py",
-          "name": "test_saved_findings_publication_notifies_without_new_canonical_data"
+          "file": "tests/test_report_scheduling.py",
+          "name": "test_only_a_complete_report_commit_notifies_its_account"
         },
         {
           "kind": "unit",

@@ -13,9 +13,7 @@ import pytest
 
 from app.analytics.canonical_source import read_transaction_evidence
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
-from app.analytics.database import ProjectionsDatabase
-from app.analytics.nlp_contribution_replay import replay_contribution
-from app.analytics.nlp_findings_store import FindingsStore, source_binding
+from app.analytics.nlp_findings_store import source_binding
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.core.config import settings
 from app.models.knowledge_contributions import (
@@ -151,30 +149,15 @@ def test_staging_incomplete_or_conflicting_results_are_not_committed(data):
         repo.stage_member(token, 0, changed, policy=policy)
 
 
-def test_crash_after_seal_replay_is_exact_idempotent_and_rebuilds_deleted_projection(data, tmp_path, monkeypatch):
+def test_crash_after_seal_preserves_exact_results_without_a_projection(data, monkeypatch):
     f, repo, spec, _, profile, frames, policy = data
     _, manifest = seal(data)  # No derived import before reopening the repository.
     repo = ContributionRepository(f.repositories.database, source_guard=ContributionSourceGuard(), clock=repo.clock)
     monkeypatch.setattr(settings, 'environment', 'production')
     assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
-    path = tmp_path / 'replay.sqlite3'
-    for attempt in range(2):
-        projections = ProjectionsDatabase(path)
-        findings = FindingsStore(projections)
-        findings.select(ACCOUNT, profile, mode='paused')
-        page = replay_contribution(repo, findings, spec.contribution_id, policy=policy, limit=1)
-        assert page['imported'] == 1 and not page['complete']
-        # Lost page response redelivery neither changes completion nor repeats work.
-        assert replay_contribution(repo, findings, spec.contribution_id, policy=policy, limit=1)['imported'] == 0
-        assert replay_contribution(repo, findings, spec.contribution_id, policy=policy,
-                                   after_ordinal=page['after_ordinal'])['complete']
-        with projections.read() as db:
-            saved = [bytes(r[0]) for r in db.execute('SELECT document FROM nlp_records ORDER BY record_digest')]
-            assert saved == sorted(frames, key=lambda b: hashlib.sha256(b).hexdigest())
-            assert db.execute('SELECT count(*) FROM nlp_jobs WHERE state="running"').fetchone()[0] == 0
-        if attempt == 0:
-            # All connections are context-owned and closed; delete only this fixture DB.
-            path.unlink()
+    for _ in range(2):
+        result = repo.export_document(spec.contribution_id, policy=policy)
+        assert [row['record_utf8'].encode() for row in result['members']] == frames
     with pytest.raises(ValueError, match='findings_execution_unavailable'):
         repo.create_job(spec, [], profile_bytes=profile.model_dump_json().encode(), policy=policy)
 
@@ -285,7 +268,7 @@ def test_unrelated_account_revision_change_preserves_fixed_source_population(dat
     assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
 
 
-def test_positive_typed_findings_and_stable_occurrence_ids_survive_export_and_replay(data, tmp_path):
+def test_positive_typed_findings_and_stable_occurrence_ids_survive_export(data):
     _, repo, spec, _, profile, frames, policy = data
     value = json.loads(frames[0])
     for task in value['tasks']:
@@ -298,13 +281,8 @@ def test_positive_typed_findings_and_stable_occurrence_ids_survive_export_and_re
     seal(data)
     first = repo.export_document(spec.contribution_id, policy=policy)
     assert len(first['members'][0]['finding_ids']) == len(set(first['members'][0]['finding_ids'])) == 2
-    findings = FindingsStore(ProjectionsDatabase(tmp_path / 'positive-replay.sqlite3'))
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy)
+    assert first['members'][0]['record_utf8'].encode() == frames[0]
     assert repo.export_document(spec.contribution_id, policy=policy) == first
-    with findings.database.read() as db:
-        assert bytes(db.execute('SELECT document FROM nlp_records WHERE record_digest=?',
-                                (hashlib.sha256(frames[0]).hexdigest(),)).fetchone()[0]) == frames[0]
 
 
 def _positive(profile, frame):
@@ -316,263 +294,6 @@ def _positive(profile, frame):
         payload['findings'] = ([{'topic_id': descriptor.enabled_ids[0]}] if payload['task'] == 'message_topics' else
                                [{'concept_id': descriptor.enabled_ids[0], 'span': {'start': 0, 'end': 6}}])
     return json.dumps(value).encode()
-
-
-def _additional(data, message_ids):
-    f, repo, spec, _, profile, frames, policy = data
-    from tests.continuous_analytics_fixture import insert_message, advance
-    with f.repositories.database.transaction() as db:
-        for mid in message_ids:
-            insert_message(db, 'chat-0', mid, f.clock.now)
-        advance(db)
-    budget = repo.source_guard.budget()
-    with f.repositories.database.read() as db:
-        sources = [read_transaction_evidence(db, ACCOUNT, {'conversation_id': 'chat-0', 'message_id': mid}, budget)
-                   for mid in message_ids]
-    identity = f.source.read_identity(ACCOUNT)
-    members, results = [], []
-    for ordinal, source in enumerate(sources):
-        binding = source_binding(source)
-        members.append(SourceMemberSpec(ordinal=ordinal, location=source.location.model_dump(), source=binding,
-            source_revision=source.source_revision, text_sha256=hashlib.sha256(source.text.encode()).hexdigest()))
-        frame = json.loads(_positive(profile, frames[0]))
-        frame['source'] = binding.model_dump(mode='json')
-        for task in frame['tasks']:
-            task['source'] = binding.model_dump(mode='json')
-        results.append(json.dumps(frame).encode())
-    new_id = str(uuid4())
-    other = spec.model_copy(update={'request_id': new_id, 'job_id': new_id, 'contribution_id': str(uuid4()),
-        'input': InputIdentity(canonical_revision=identity.revision,
-            canonical_content_sha256=identity.content_digest.removeprefix('sha256:'),
-            inventory_sha256=inventory_digest(members), source_count=len(members))})
-    repo.create_job(other, members, profile_bytes=profile.model_dump_json().encode(), policy=policy)
-    token = repo.claim_attempt(other.job_id, expected_fence=0, lease_seconds=60, policy=policy)
-    for ordinal, frame in enumerate(results):
-        repo.stage_member(token, ordinal, frame, policy=policy)
-    return other, repo.commit(token, policy=policy), results
-
-
-@pytest.mark.parametrize('retirement', ['delete', 'edit'])
-@pytest.mark.parametrize('partial', [False, True])
-def test_origin_retirement_fences_saved_publication_freeze_and_bounded_erasure(data, retirement, partial):
-    f, repo, spec, _, profile, frames, policy = data
-    frames[:] = [_positive(profile, frame) for frame in frames]
-    seal(data)
-    other, _, other_frames = _additional(data, ['independent-d'])
-    findings = FindingsStore(f.stores.database)
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy, limit=1 if partial else 64)
-    replay_contribution(repo, findings, other.contribution_id, policy=policy)
-    from app.analytics.nlp_findings_store import checked_snapshot, require_current_snapshot, bind_generation
-    identity = f.source.read_identity(ACCOUNT)
-    frozen = findings.freeze(ACCOUNT, identity)
-    with f.stores.database.read() as db:
-        assert len(checked_snapshot(db, frozen)['records']) == (2 if partial else 3)
-    from app.analytics.pipeline import AnalyticsPipeline
-    from app.analytics.nlp_findings_store import check_generation
-    pipeline = AnalyticsPipeline(f.source, projections=f.stores.projections, enrichment=f.pipeline.enrichment,
-        clock=lambda: f.clock.now, nlp_findings=frozen, nlp_authorize=lambda: None, nlp_admit=lambda: None)
-    pipeline.rebuild_account(ACCOUNT)
-    published = f.stores.database.active_generation(ACCOUNT).generation_id
-    if retirement == 'delete':
-        target = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-1' if partial else 'm-0-0')
-    else:
-        with f.repositories.database.transaction() as db:
-            db.execute('UPDATE account_messages SET text=? WHERE creator_account_id=? AND message_id=?',
-                       ('edited', ACCOUNT, 'm-0-1' if partial else 'm-0-0'))
-        target = 0
-    # No cleanup has run. The remaining old source is still live but its whole origin is retired.
-    with f.stores.database.transaction() as db:
-        generation = db.execute('SELECT * FROM projection_generations WHERE generation_id=?', (published,)).fetchone()
-        with pytest.raises(ValueError, match='origin_retired'):
-            check_generation(db, generation, current=True, verify_records=False)
-        with pytest.raises(ValueError, match='origin_retired'):
-            check_generation(db, generation, current=False)
-        with pytest.raises(ValueError, match='origin_retired'):
-            checked_snapshot(db, frozen)
-        with pytest.raises(ValueError, match='origin_retired'):
-            require_current_snapshot(db, frozen)
-        with pytest.raises(ValueError, match='origin_retired'):
-            bind_generation(db, 'not-published', frozen, 'base', identity)
-    current = findings.freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    with f.stores.database.read() as db:
-        value = checked_snapshot(db, current)
-        assert value['records'] == [hashlib.sha256(other_frames[0]).hexdigest()]
-        assert all(v['assessed'] == 1 and v['missing'] >= 1 for v in value['coverage'].values())
-    # A reopened projection has no implicit access to a stored canonical path.
-    reopened = ProjectionsDatabase(f.stores.database.path)
-    with pytest.raises(ValueError, match='checker_unavailable'):
-        FindingsStore(reopened).freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    reopened.bind_contribution_origins(repo.origin_is_live, repo.origin_epoch)
-    assert FindingsStore(reopened).freeze(ACCOUNT, f.source.read_identity(ACCOUNT)) == current
-    from app.analytics.nlp_erasure import FindingsErasure
-    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
-    for _ in range(80):
-        if erasure.step(ACCOUNT, target, account_wide=0):
-            break
-    else:
-        pytest.fail('bounded erasure did not finish')
-    with f.stores.database.read() as db:
-        assert [bytes(r[0]) for r in db.execute('SELECT document FROM nlp_records')] == other_frames
-    assert replay_contribution(repo, findings, other.contribution_id, policy=policy)['imported'] == 0
-
-
-@pytest.mark.parametrize("event", ["edit", "expiry"])
-def test_origin_read_refuses_changes_before_its_result_is_used(data, event):
-    from app.models.knowledge_contributions import record_digest
-    from app.analytics.opaque_refs import account_ref
-
-    fixture, repo, _, _, _, _, _ = data
-    spec, manifest, frames = _additional(data, ["origin-proof"])
-    with repo.database.read() as db:
-        store = db.execute("SELECT store_id FROM knowledge_store_identity").fetchone()[0]
-    key = store, spec.contribution_id, record_digest(manifest), account_ref(ACCOUNT), hashlib.sha256(frames[0]).hexdigest()
-    with pytest.raises(ValueError, match="nlp_snapshot_stale" if event == "edit" else "nlp_origin_retired"):
-        with repo.origin_snapshot():
-            assert repo.origin_is_live(*key) == 1
-            assert repo.origin_is_live(*key) == 1
-            if event == "edit":
-                with repo.database.transaction() as writer:
-                    writer.execute("UPDATE account_messages SET text='revised fictional source' WHERE creator_account_id=?",
-                                   (ACCOUNT,))
-            else:
-                fixture.clock.now += timedelta(days=91)
-    assert repo.origin_is_live(*key) == 0
-
-
-def test_origin_lookup_uses_digest_index_constant_query_count_and_fresh_ttl(data, monkeypatch):
-    f, repo, _, _, _, _, policy = data
-    spec, manifest, frames = _additional(data, [f'bounded-{i}' for i in range(16)])
-    from app.models.knowledge_contributions import record_digest
-    from app.analytics.opaque_refs import account_ref
-    with f.repositories.database.read() as db:
-        store = db.execute('SELECT store_id FROM knowledge_store_identity').fetchone()[0]
-        plan = ' '.join(str(tuple(r)) for r in db.execute("EXPLAIN QUERY PLAN SELECT document FROM knowledge_members INDEXED BY knowledge_member_digest "
-            "WHERE job_id=? AND json_extract(identity,'$.record_sha256')=?", (spec.job_id, hashlib.sha256(frames[0]).hexdigest())))
-        assert 'knowledge_member_digest' in plan
-    queries = []
-    connect = f.repositories.database.connect
-    def traced():
-        db = connect()
-        db.set_trace_callback(queries.append)
-        return db
-    monkeypatch.setattr(f.repositories.database, 'connect', traced)
-    for frame in frames:
-        before = len(queries)
-        assert repo.origin_is_live(store, spec.contribution_id, record_digest(manifest), account_ref(ACCOUNT), hashlib.sha256(frame).hexdigest()) == 1
-        statements = queries[before:]
-        assert len([q for q in statements if q.lstrip().upper().startswith('SELECT')]) <= 6
-        assert not any('FROM knowledge_sources s LEFT JOIN account_messages' in q for q in statements)
-    f.clock.now += timedelta(days=91)
-    assert repo.origin_is_live(store, spec.contribution_id, record_digest(manifest), account_ref(ACCOUNT), hashlib.sha256(frames[0]).hexdigest()) == 0
-
-
-@pytest.mark.parametrize('lazy', [False, True])
-def test_factory_reopen_binds_canonical_owner_before_reads_and_retirement(data, lazy):
-    from app.analytics.factory import create_analytics_stores
-    from app.analytics.nlp_findings_store import checked_snapshot
-    f, repo, spec, _, profile, _, policy = data
-    seal(data)
-    findings = FindingsStore(f.stores.database)
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy)
-    frozen = findings.freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    stores = create_analytics_stores('sqlite', projections_path=f.stores.database.path,
-        canonical_database=f.repositories.database, activation=f.repositories.projection_activation,
-        canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now, lazy=lazy)
-    try:
-        if lazy:
-            stores.projections.ensure_ready()
-            database = stores.projections._store.database
-        else:
-            database = stores.database
-        with database.read() as db:
-            assert len(checked_snapshot(db, frozen)['records']) == 2
-        CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
-        with database.read() as db, pytest.raises(ValueError, match='origin_retired'):
-            checked_snapshot(db, frozen)
-    finally:
-        stores.projections.close()
-
-
-def test_default_runtime_reopen_has_read_fence_without_execution_configuration(current_data):
-    from app.analytics.runtime import configure_default_analytics_runtime, reset_analytics_runtimes
-    from app.analytics.nlp_findings_store import checked_snapshot
-    f, repo, spec, _, profile, _, policy = current_data
-    seal(current_data)
-    findings = FindingsStore(f.stores.database)
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy)
-    frozen = findings.freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    try:
-        runtime = configure_default_analytics_runtime(f.source, backend='sqlite',
-            projections_path=f.stores.database.path, canonical_database=f.repositories.database,
-            activation=f.repositories.projection_activation, post_commit_rebuild_enabled=False)
-        assert runtime.findings is None
-        projections = runtime.pipeline.projections
-        projections.ensure_ready()
-        with projections._store.database.read() as db:
-            assert len(checked_snapshot(db, frozen)['records']) == 2
-        projections.close()
-    finally:
-        reset_analytics_runtimes()
-
-
-def test_unbound_factory_owner_refuses_saved_origins_without_quarantine(data):
-    from app.analytics.factory import create_analytics_stores
-    from app.analytics.nlp_contribution_origins import OriginCheckerUnavailable
-    from app.analytics.nlp_findings_store import checked_snapshot
-    f, repo, spec, _, profile, _, policy = data
-    seal(data)
-    findings = FindingsStore(f.stores.database)
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy)
-    frozen = findings.freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    from app.analytics.pipeline import AnalyticsPipeline
-    pipeline = AnalyticsPipeline(f.source, projections=f.stores.projections, enrichment=f.pipeline.enrichment,
-        clock=lambda: f.clock.now, nlp_findings=frozen, nlp_authorize=lambda: None, nlp_admit=lambda: None)
-    pipeline.rebuild_account(ACCOUNT)
-    active = f.stores.database.active_generation(ACCOUNT)
-    stores = create_analytics_stores('sqlite', projections_path=f.stores.database.path,
-        activation=f.repositories.projection_activation, canonical_identity_reader=f.source.read_identity,
-        retention_clock=lambda: f.clock.now, lazy=True)
-    try:
-        with pytest.raises(OriginCheckerUnavailable):
-            stores.projections.ensure_ready()
-        assert not stores.projections._needs_recovery
-        assert not list(f.stores.database.path.parent.glob('*.corrupt*'))
-        with f.stores.database.read() as db:
-            assert len(checked_snapshot(db, frozen)['records']) == 2
-        assert f.stores.database.active_generation(ACCOUNT) == active
-    finally:
-        stores.projections.close()
-
-
-def test_identical_record_keeps_live_exact_origin_and_refuses_unknown_owner(data):
-    from app.analytics.nlp_findings_store import checked_snapshot
-    f, repo, spec, members, profile, frames, policy = data
-    seal(data)
-    selected = [members[1].model_copy(update={'ordinal': 0})]
-    intent = str(uuid4())
-    other = spec.model_copy(update={'request_id': intent, 'job_id': intent, 'contribution_id': str(uuid4()),
-        'input': spec.input.model_copy(update={'source_count': 1, 'inventory_sha256': inventory_digest(selected)})})
-    repo.create_job(other, selected, profile_bytes=profile.model_dump_json().encode(), policy=policy)
-    token = repo.claim_attempt(intent, expected_fence=0, lease_seconds=60, policy=policy)
-    repo.stage_member(token, 0, frames[1], policy=policy)
-    repo.commit(token, policy=policy)
-    findings = FindingsStore(f.stores.database)
-    findings.select(ACCOUNT, profile, mode='paused')
-    replay_contribution(repo, findings, spec.contribution_id, policy=policy)
-    assert replay_contribution(repo, findings, other.contribution_id, policy=policy)['imported'] == 0
-    CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
-    frozen = findings.freeze(ACCOUNT, f.source.read_identity(ACCOUNT))
-    with f.stores.database.read() as db:
-        assert checked_snapshot(db, frozen)['records'] == [hashlib.sha256(frames[1]).hexdigest()]
-    original = repo.origin_is_live
-    f.stores.database.bind_contribution_origins(lambda *args: None, repo.origin_epoch)
-    with f.stores.database.read() as db, pytest.raises(ValueError, match='checker_unavailable'):
-        checked_snapshot(db, frozen)
-    f.stores.database.bind_contribution_origins(original, repo.origin_epoch)
 
 
 class _Rollback(Exception):
@@ -766,17 +487,32 @@ def test_restore_preserves_retirement_without_reusing_a_stale_projection(data, t
     'participant-barrier', 'updated-barrier', 'moved-participant-barrier',
 ])
 def test_live_source_loss_retires_the_entire_job(data, change):
+    from app.persistence import sqlite_api
     from tests.test_history_kind_adoption import synthetic_kind
 
     f, repo, spec, _, _, _, policy = data
     seal(data)
     now = f.clock.now.isoformat()
+    def replace_source(table, where):
+        # A displacing write must roll back. An explicit delete and reinsert
+        # must retire the original result, even if the bytes are identical.
+        query = f'SELECT * FROM {table}{where}'
+        rows = list(map(tuple, db.execute(query)))
+        with pytest.raises(sqlite_api.IntegrityError, match='source_displacing_insert'):
+            db.execute(f'INSERT OR REPLACE INTO {table} {query}')
+        assert list(map(tuple, db.execute(query))) == rows
+        assert db.execute('SELECT job_id FROM knowledge_jobs').fetchone()[0] == spec.job_id
+        db.execute('PRAGMA defer_foreign_keys=ON')
+        db.execute(f'DELETE FROM {table}{where}')
+        marks = ','.join('?' for _ in rows[0])
+        db.executemany(f'INSERT INTO {table} VALUES({marks})', rows)
+
     with repo.database.transaction() as db:
         if change == 'kind':
             db.execute("UPDATE account_messages SET event_kind_json=? WHERE message_id='m-0-0'",
                        (json.dumps(synthetic_kind('non_message_event')),))
         elif change == 'head-replace':
-            db.execute("INSERT OR REPLACE INTO account_heads SELECT * FROM account_heads")
+            replace_source('account_heads', '')
         elif change == 'head-delete':
             db.execute("DELETE FROM account_heads WHERE creator_account_id=?", (ACCOUNT,))
         elif change == 'head-move':
@@ -787,9 +523,9 @@ def test_live_source_loss_retires_the_entire_job(data, change):
             assert not db.execute("SELECT 1 FROM knowledge_jobs").fetchone()
             db.execute("UPDATE account_chats SET chat_id='chat-0' WHERE chat_id='moved'")
         elif change == 'message-replace':
-            db.execute("INSERT OR REPLACE INTO account_messages SELECT * FROM account_messages WHERE message_id='m-0-0'")
+            replace_source('account_messages', " WHERE message_id='m-0-0'")
         elif change == 'chat-replace':
-            db.execute("INSERT OR REPLACE INTO account_chats SELECT * FROM account_chats WHERE chat_id='chat-0'")
+            replace_source('account_chats', " WHERE chat_id='chat-0'")
         elif change.endswith('tombstone'):
             kind, key = ('chat', 'chat-0') if change == 'chat-tombstone' else ('message', 'm-0-0')
             db.execute("INSERT INTO entity_tombstones VALUES (?,?,?,'chat-0',1,1,NULL,?)",

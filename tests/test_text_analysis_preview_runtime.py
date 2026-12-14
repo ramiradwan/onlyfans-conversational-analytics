@@ -89,7 +89,7 @@ async def test_http_preview_shared_runtime_commits_only_shown_output_and_baselin
                     assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
                     assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
                 with service.dependencies.findings.database.read() as db:
-                    assert not db.execute('SELECT 1 FROM nlp_records').fetchone()
+                    assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
                 calls = len(x.analyzed)
                 x.authority.revoke(x.reference.reference_id)
                 with x.auth.database.transaction() as db:
@@ -143,7 +143,15 @@ class MentionTurns:
     def __init__(self, x, findings, service, monkeypatch):
         from tests.test_text_analysis_enrollment_runtime import canonical
         self.x, self.findings, self.service, self.monkeypatch, self.canonical = x, findings, service, monkeypatch, canonical
-        self.ran, self.checks, self.reads, self.sources, self.added, self.notice = [], [], [], 0, 0, None
+        self.ran, self.checks, self.reads, self.sources, self.added = [], [], [], 0, 0
+        self.requests = []
+        scheduler = findings._report_scheduler
+        post = scheduler.post_report_maintenance
+
+        def observe_request(loop, account):
+            self.requests.append(account)
+            return post(loop, account)
+        monkeypatch.setattr(scheduler, 'post_report_maintenance', observe_request)
         preview_turn, pending, read = findings._preview_turn, findings._preview_pending, service.pending_locators
 
         def observed_preview():
@@ -192,16 +200,13 @@ class MentionTurns:
         self.monkeypatch.setattr(self.x.environment.engine, 'open', opened)
 
     async def __call__(self):
-        """Return whether a preview ran, enrollment sources committed and the pending checks.
-
-        The turn's notice stays in `notice`.
-        """
+        """Return whether a preview ran, enrollment sources committed and the pending checks."""
         for record in (self.ran, self.checks, self.reads):
             record.clear()
-        self.notice = None
+        self.requests.clear()
         before = len(self.canonical(self.x))
         try:
-            self.notice = await asyncio.wrap_future(self.findings._executor.submit(self.findings._turn))
+            await asyncio.wrap_future(self.findings._executor.submit(self.findings._turn))
         finally:
             self.sources = len(self.canonical(self.x)) - before
         return True in self.ran, self.sources, list(self.checks)
@@ -351,14 +356,15 @@ async def test_new_enrollment_publishes_after_a_short_call_then_holds_the_reside
         enable_mentions(turn.x, turn.findings._execution_service)
         if not ready_at_first_call:
             assert await turn() == (False, 0, []) and calls == [[2, False]]
+            assert turn.requests == [ACCOUNT]
             # The attempt begun before the readiness check holds its source until its lease ends.
             assert await turn() == (False, 0, []) and calls[-1] == [2, False]
             turn.x.f.clock.now += timedelta(seconds=121)
-        state = turn.findings._service.findings.state
         assert await turn() == (False, 2, [False]) and calls[-1] == [2, True]
-        assert turn.notice is not None and turn.notice[0] == ACCOUNT
-        assert turn.notice[2] == state(ACCOUNT)['notification_revision']
-        assert await turn() == (False, 4, [False, False, False, False]) and calls[-1] == [64, True]
+        # The first inventory completion also posts once, even if preparation is delayed.
+        assert turn.requests == [ACCOUNT] * (2 + int(ready_at_first_call))
+        assert await turn() == (False, 4, [False, False, False, False]) and calls[-1] == [251, True]
+        assert turn.requests == [ACCOUNT] * 4
         assert len(calls) == (2 if ready_at_first_call else 4)
 
 
@@ -384,8 +390,8 @@ def no_full_preview_records(x, findings):
         assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
         assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
     with findings.database.read() as db:
-        assert not db.execute('SELECT 1 FROM nlp_records').fetchone()
-        assert not db.execute('SELECT 1 FROM nlp_record_origins').fetchone()
+        assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
 
 
 def preview_durable_state(x):

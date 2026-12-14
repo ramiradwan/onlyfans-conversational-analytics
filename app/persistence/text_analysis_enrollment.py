@@ -10,6 +10,7 @@ from app.models.text_analysis_enrollment import (
 from app.models.text_analysis_jobs import EnrollmentIntent
 from app.nlp.profiles import artifact_closure_digest, canonical_bytes, read_profile
 from app.persistence.contributions import _load, _typed
+from app.persistence.findings_selection import select_in
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 from app.security.text_analysis_policy import decode_run_context, require_text_analysis_fence
 
@@ -141,7 +142,7 @@ class TextAnalysisEnrollmentStore:
             raise ValueError('text_analysis_capsule_profile_mismatch')
         from app.persistence.text_analysis_jobs import TextAnalysisJobStore
         TextAnalysisJobStore._plan_context(intent.parameters, context)
-        return context
+        return context, profile
 
     def read_command_in(self, db, command_key, *, policy):
         self.repository._owned_connection(db)
@@ -160,7 +161,7 @@ class TextAnalysisEnrollmentStore:
             raise ValueError('text_analysis_command_corrupt')
         return EnrollmentCommandResult(receipt=receipt, current=self.read_current_in(db, policy=policy))
 
-    def apply_command_in(self, db, command, *, policy, intent=None, identity=None, profile_bytes=None):
+    def apply_command_in(self, db, command, *, policy, intent=None, identity=None, profile_bytes=None, presentation=None):
         self.jobs._control_guard(db)
         command = _typed(EnrollmentCommand, command)
         installation, account, principal = self._scope(policy)
@@ -182,7 +183,11 @@ class TextAnalysisEnrollmentStore:
         creating = command.action in ('enable', 'replace')
         if creating:
             intent, identity = _typed(EnrollmentIntent, intent), _typed(EnrollmentIdentity, identity)
-            context = self._validate_capsule(intent, identity, profile_bytes)
+            context, profile = self._validate_capsule(intent, identity, profile_bytes)
+            if (any(a.format_id == 'nlp-presentation.v1' for a in profile.artifacts) != (presentation is not None)
+                    or presentation is not None and (type(presentation) is not bytes
+                        or _sha(presentation) != profile.presentation.sha256)):
+                raise ValueError('text_analysis_presentation_mismatch')
             if (intent.external_key != command.command_key
                     or intent.parameters.algorithm_profile_sha256 != command.expected_profile_sha256
                     or (context.installation_id, context.creator_account_id, context.principal_id) != (installation, account, principal)):
@@ -192,7 +197,7 @@ class TextAnalysisEnrollmentStore:
             if db.execute('SELECT 1 FROM text_analysis_enrollments WHERE installation_id=? AND external_key=?',
                           (installation, intent.external_key)).fetchone():
                 raise ValueError('text_analysis_enrollment_conflict')
-        elif any(value is not None for value in (intent, identity, profile_bytes)):
+        elif any(value is not None for value in (intent, identity, profile_bytes, presentation)):
             raise ValueError('text_analysis_command_payload_unexpected')
         with _atomic(db):
             if creating:
@@ -220,6 +225,11 @@ class TextAnalysisEnrollmentStore:
             if not updated.rowcount:
                 db.execute('INSERT INTO text_analysis_account_current VALUES(?,?,?,?,?)',
                            (installation, account, principal, version, enrollment_id))
+            if creating:
+                # A new enrollment selects its saved view. Pausing, resuming or
+                # retiring execution leaves that decision and its version alone.
+                select_in(db, installation, account, intent.parameters.algorithm_profile_sha256,
+                          enrollment=enrollment_id, binding=presentation)
             receipt = EnrollmentCommandReceipt(command_key=command.command_key, meaning_sha256=_sha(raw),
                 mode_version=version, enrollment_id=enrollment_id, state=state)
             db.execute('INSERT INTO text_analysis_enrollment_commands VALUES(?,?,?,?,?,?,?)',

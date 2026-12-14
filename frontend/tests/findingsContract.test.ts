@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { findingsTaskAvailability, parseFindings, type FindingsResponseV2 } from '../src/analytics/findingsContract';
+import { parseFindings, type FindingsResponse } from '../src/analytics/findingsContract';
 import { parseSourceEvidence } from '../src/analytics/questionContract';
 import { findingsRequest, findingsResponse, findingsFilteredResponse, findingsSource, findingsSubsetResponse } from '../src/story-only/findingsFixtures';
 
@@ -26,10 +26,11 @@ describe('findings contract', () => {
     wrongEvidence.evidence_page.items[0] = findingsResponse().evidence_page.items[2];
     expect(() => parseFindings(wrongEvidence, request)).toThrow();
     const subset = parseFindings(findingsFilteredResponse(request, ['concept_mentions']), request);
-    expect(findingsTaskAvailability(subset)).toContainEqual({ task: 'message_topics', availability: 'not_declared' });
+    expect(subset.task_availability).toContainEqual({ task: 'message_topics', availability: 'not_declared' });
   });
   it('validates both tasks and retains separate coverage and counting units', () => {
     const value = parseFindings(findingsResponse(), findingsRequest);
+    expect(value.tasks[0].rows[0]).toMatchObject({ label_status: 'resolved', display_label: 'Example topic' });
     expect(value.tasks[1].rows[0].occurrences).toBe(2);
     expect(value.tasks[1].rows[0].supporting_messages).toBe(1);
     expect(value.tasks[0].uncertain_messages).toBe(1);
@@ -37,14 +38,14 @@ describe('findings contract', () => {
   it('accepts declared subsets without inventing results for an unavailable task', () => {
     for (const declared of [['concept_mentions'], ['message_topics'], ['message_topics', 'concept_mentions']] as const) {
       const value = parseFindings(findingsSubsetResponse(findingsRequest, [...declared]), findingsRequest);
-      expect(value.schema_version).toBe('analytics-findings.v2');
+      expect(value.schema_version).toBe('analytics-findings.v5');
       expect(value.tasks.map((item) => item.task)).toEqual(declared);
       expect(value.comparison.tasks.map((item) => item.task)).toEqual(declared);
-      expect(findingsTaskAvailability(value).filter((item) => item.availability === 'declared').map((item) => item.task)).toEqual(declared);
+      expect(value.task_availability.filter((item) => item.availability === 'declared').map((item) => item.task)).toEqual(declared);
       expect(value.evidence_page.items.every((item) => value.tasks.some((task) => task.task === item.task))).toBe(true);
     }
   });
-  it('keeps the legacy format strict and requires the explicit new version', () => {
+  it('requires explicit task availability and rejects retired versions', () => {
     const legacy = findingsResponse(); legacy.tasks = legacy.tasks.slice(1);
     expect(() => parseFindings(legacy, findingsRequest)).toThrow();
     const current = findingsSubsetResponse();
@@ -53,10 +54,10 @@ describe('findings contract', () => {
     const { task_availability: ignored, ...missing } = current;
     expect(ignored).toHaveLength(2);
     expect(() => parseFindings(missing, findingsRequest)).toThrow();
-    expect(findingsTaskAvailability(parseFindings(findingsResponse(), findingsRequest)).every((item) => item.availability === 'declared')).toBe(true);
+    expect(parseFindings(findingsResponse(), findingsRequest).task_availability.every((item) => item.availability === 'declared')).toBe(true);
   });
   it('rejects empty or contradictory task declarations and mismatched comparisons', () => {
-    const changes: ((value: FindingsResponseV2) => void)[] = [
+    const changes: ((value: FindingsResponse) => void)[] = [
       (value) => { value.tasks = []; },
       (value) => { value.tasks.push(value.tasks[0]); },
       (value) => { value.task_availability = []; },
@@ -82,9 +83,9 @@ describe('findings contract', () => {
     expect(value.evidence_page).toMatchObject({ offset: 1, limit: 1, total: 2, has_more: false });
     expect(value.evidence_page.items[0].reference.span).toEqual({ start: 14, end: 18 });
   });
-  it.each(['account_ref', 'source_revision', 'projection_generation', 'projection_digest', 'canonical_content_digest', 'graph_digest', 'pipeline_revision', 'pipeline_config_digest', 'pipeline_identity_digest'] as const)('rejects mismatched %s', (field) => {
+  it.each(['account_ref', 'source_revision', 'publication_revision', 'publication_id', 'profile_sha256', 'cut_at'] as const)('rejects mismatched %s', (field) => {
     const value = findingsResponse();
-    Object.assign(value, { [field]: typeof value[field] === 'number' ? 99 : 'mismatched' });
+    Object.assign(value.publication, { [field]: typeof value.publication[field] === 'number' ? 99 : 'mismatched' });
     expect(() => parseFindings(value, findingsRequest)).toThrow();
   });
   it('rejects a changed window direction page taxonomy fallback or duplicate task', () => {

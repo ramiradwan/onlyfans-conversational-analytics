@@ -13,7 +13,7 @@ from app.security.analysis_authorization import require_current_analysis_run
 from tests.continuous_analytics_fixture import ACCOUNT, cleanup, make_fixture
 from tests.test_analysis_authorization import _policy
 from tests.test_nlp_dependencies import Environment
-from tests.test_nlp_processing_publication import runner
+from tests.test_nlp_processing_publication import worker as enrolled_worker
 from tests.test_nlp_read_projection import ready  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
@@ -59,20 +59,20 @@ def test_direct_runtime_construction_is_refused_before_executor_allocation(monke
     constructor.assert_not_called()
 
 
-@pytest.mark.parametrize('entry', ['process_one', '_process_one'])
-def test_direct_processing_cannot_dispatch_with_starter_authority(tmp_path, monkeypatch, entry):
+def test_direct_processing_cannot_dispatch_with_starter_authority(tmp_path, monkeypatch):
     fixture = make_fixture(tmp_path, conversations=1, messages=1)
     try:
         starter = _policy()
         require_current_analysis_run(starter)
-        worker, profile, adapter = runner(fixture,
-            authorize=lambda account: require_current_analysis_run(starter))
-        assert worker.execution_ready(profile)
+        worker = enrolled_worker(fixture)
+        worker.authorize = lambda account: require_current_analysis_run(starter)
+        assert worker.dependencies.ready(worker.dependencies.adapter.profile)
         monkeypatch.setattr(settings, 'environment', 'production')
         with pytest.raises(ValueError, match='^findings_execution_unavailable$'):
-            getattr(worker, entry)(ACCOUNT)
-        assert adapter.requests == []
-        assert worker.findings.state(ACCOUNT)['completion_revision'] == 0
+            worker.process_batch(ACCOUNT)
+        assert worker.dependencies.adapter.requests == []
+        with worker.findings.database.read() as db:
+            assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='done'").fetchone()
     finally:
         cleanup(fixture)
 
@@ -129,9 +129,9 @@ def test_retained_test_executor_cannot_dispatch_after_production_transition(tmp_
 def test_test_composition_keeps_explicit_adapter_execution(tmp_path):
     fixture = make_fixture(tmp_path, conversations=1, messages=1)
     try:
-        worker, _, adapter = runner(fixture)
-        assert worker.process_one(ACCOUNT)
-        assert adapter.requests
+        worker = enrolled_worker(fixture)
+        assert worker.process_batch(ACCOUNT, maximum=1)
+        assert worker.dependencies.adapter.requests
     finally:
         cleanup(fixture)
 
@@ -155,23 +155,19 @@ def test_saved_reads_and_inference_free_publication_work_in_production(ready, mo
     from tests.test_nlp_observation_read import plan as observation_plan
 
     monkeypatch.setattr(settings, 'environment', 'production')
-    before = list(ready.runner.adapter.requests)
+    before = list(ready.runner.dependencies.adapter.requests)
     flat = ready.resources.findings(ready.policy, ready.request)
-    literals = ready.resources.literal_findings(ready.policy,
+    literals = ready.resources.findings(ready.policy,
         LiteralFindingsRequest(**ready.request.model_dump()))
-    observations = ready.resources.observation_links(ready.policy, observation_plan(ready))
+    observations = ready.resources.findings(ready.policy, observation_plan(ready))
     with resources(ready, NavigationRegistry((descriptor(ready.profile),))) as owner:
-        grouped = owner.grouped_findings(ready.policy, grouped_plan(ready))
+        grouped = owner.findings(ready.policy, grouped_plan(ready))
     assert flat.tasks == grouped.tasks == observations.tasks
     assert literals.availability == observations.availability == 'available'
     evidence = literals.evidence_page.items[0].reference
     assert ready.resources.resolve(ready.policy, evidence).text
-    with ready.fixture.stores.database.read() as db:
-        from app.analytics.nlp_findings_store import FrozenFindings
-        from app.analytics.opaque_refs import account_ref
-        snapshot = db.execute('SELECT snapshot_id FROM nlp_generation_refs WHERE generation_id=?',
-            (ready.fixture.stores.database.active_generation(ACCOUNT).generation_id,)).fetchone()[0]
-    binding = FrozenFindings(account_ref(ACCOUNT), snapshot)
-    ready.runner.publish_literals(ACCOUNT, binding)
-    assert ready.runner.backfill_literals(ACCOUNT, binding, maximum=1) == 0
-    assert ready.runner.adapter.requests == before
+    with ready.report.repository.database.transaction() as db:
+        db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-0',2,1)", (ACCOUNT,))
+    assert ready.report.maintenance.run(ACCOUNT).outcome == 'applied'
+    assert ready.report.maintenance.run(ACCOUNT).outcome == 'idle'
+    assert ready.runner.dependencies.adapter.requests == before

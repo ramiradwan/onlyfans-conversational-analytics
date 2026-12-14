@@ -37,9 +37,9 @@ describe('literal findings contract', () => {
     expect(parseLiterals(value, literalsRequest).extraction).toBeNull();
   });
   const mutations: [string, (v: LiteralFindings) => void][] = [
-    ['source revision', (v) => { v.source_revision += 1; }],
-    ['snapshot field', (v) => { v.snapshot_sha256 = 'wrong'; }],
-    ['generation', (v) => { v.projection_generation += 1; }],
+    ['source revision', (v) => { v.publication.source_revision += 1; }],
+    ['report ID', (v) => { v.publication.publication_id = '1123456789ab4def8123456789abcdef'; }],
+    ['publication revision', (v) => { v.publication.publication_revision += 1; }],
     ['direction', (v) => { v.direction = 'outbound'; }],
     ['category', (v) => { v.category_filter = { task: 'message_topics', category_id: 'other' }; }],
     ['node echo', (v) => { v.node_id = v.row_page.items[0].node_id; }],

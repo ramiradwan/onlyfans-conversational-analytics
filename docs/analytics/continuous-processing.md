@@ -1,8 +1,16 @@
-<!-- CODE-VERIFY: Check test_append_materialization_work.py, metrics.py, conversation_graph_units.py, recovered_reuse.py, conversation_append.py, test_recovered_update_reuse.py, test_dominant_append_reuse.py, source_snapshot.py, canonical_source.py, conversation_reuse.py, conversation_sql.py, graph_projection.py, pipeline.py, scheduling.py, runtime.py, both projection stores, and sql/0006_conversation_fragments.sql before changing behavior claims. -->
+<!-- CODE-VERIFY: Check nlp_report_maintenance.py, nlp_report_read.py, test_report_scheduling.py, test_append_materialization_work.py, metrics.py, conversation_graph_units.py, recovered_reuse.py, conversation_append.py, test_recovered_update_reuse.py, test_dominant_append_reuse.py, source_snapshot.py, canonical_source.py, conversation_reuse.py, conversation_sql.py, graph_projection.py, pipeline.py, scheduling.py, runtime.py, both projection stores, and sql/0006_conversation_fragments.sql before changing behavior claims. -->
 
 # Process changed conversations
 
 The production analytics pipeline recomputes changed conversations and reuses unchanged conversation outputs. It then validates and publishes a complete graph and metrics generation. Publication remains complete. The built-in SQLite path also [reuses unchanged stored graph content](shared-graph-storage.md).
+
+## Independent findings
+
+A task result can change a report without changing a conversation. The existing scheduler services the affected account. It can recover missed notifications from durable work and periodically reconcile a store after restart. A findings change alone does not start a graph build.
+
+The canonical transaction records the affected scope and advances the change revision. A separate safety revision invalidates unsafe reads even if maintenance stops. The queue tracks execution work independently of report maintenance. The report writer replaces affected rows and records a cut in one analytics transaction. Only then can it acknowledge captured changes. Concurrent replacements remain outstanding. If the store identity changes, the account needs reconstruction.
+
+The browser reads `/api/v1/insights/findings/publication` and uses the returned publication ID for findings, literals, recurring mentions and evidence. A change event only prompts an authenticated read. Until a complete, eligible report is available, the client cannot substitute a graph result or another account's report. See [ADR 0057](../adr/0057-optional-local-nlp-contracts.md) for admission, retention and recovery.
 
 ## Source reads and change detection
 

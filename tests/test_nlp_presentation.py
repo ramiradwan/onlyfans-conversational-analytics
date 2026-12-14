@@ -6,9 +6,7 @@ import json
 
 import pytest
 
-from app.analytics.nlp_findings_store import FrozenFindings, checked_snapshot
-from app.analytics.nlp_processing import FindingsRunner
-from app.analytics.nlp_read_projection import frozen_labels
+from app.nlp.presentation import frozen_labels
 from app.analytics.nlp_recovery import _resolver as recovery_resolver
 from app.nlp.presentation import catalogue_resolver, load_resolver, MAX_CATALOG_BYTES
 from app.nlp.release_catalog import canonical as canonical_bytes
@@ -72,19 +70,28 @@ def environment(tmp_path, **kwargs):
         cleanup(value.fixture)
 
 
-def publication(value):
-    # No inference is needed to publish the current pending inventory.
-    return FindingsRunner(value.fixture.source, value.fixture.stores.projections,
-        authorize=lambda _: None, execution_ready=value.service.ready, dependencies=value.service, adapter=None,
-        clock=lambda: value.fixture.clock.now, enrichment=value.fixture.pipeline.enrichment)
+def saved_catalogue(profile, labels):
+    # The migration reads the old, digest-bound label inventory exactly once.
+    from contextlib import closing
+    from app.analytics.nlp_report_upgrade import _presentation
+    from app.persistence import sqlite_api
 
-
-def saved(value, result):
-    generation = value.fixture.stores.database.active_generation(ACCOUNT).generation_id
-    with value.fixture.stores.database.read() as db:
-        row = db.execute("SELECT * FROM nlp_generation_refs WHERE generation_id=?", (generation,)).fetchone()
-        binding = FrozenFindings(row["account_ref"], row["snapshot_id"])
-        return binding, checked_snapshot(db, binding)
+    raw = canonical_bytes({'read_inventory': {'labels': labels}})
+    with closing(sqlite_api.connect(':memory:')) as db:
+        db.executescript("""
+            CREATE TABLE nlp_generation_refs(generation_id, account_ref, snapshot_id);
+            CREATE TABLE projection_generations(generation_id, status);
+            CREATE TABLE nlp_snapshots(account_ref, snapshot_id, document);
+            INSERT INTO projection_generations VALUES('generation','active');
+        """)
+        key = hashlib.sha256(raw).hexdigest()
+        db.execute("INSERT INTO nlp_generation_refs VALUES('generation',?,?)", (ACCOUNT, key))
+        db.execute("INSERT INTO nlp_snapshots VALUES(?,?,?)", (ACCOUNT, key, raw))
+        saved = _presentation(db, ACCOUNT, profile)
+        db.execute("UPDATE nlp_snapshots SET document=?", (raw+b' ',))
+        with pytest.raises(ValueError, match='saved_catalogue_missing'):
+            _presentation(db, ACCOUNT, profile)
+        return saved
 
 
 def test_signed_acquisition_freeze_saved_read_and_recovery_need_no_optional_files(tmp_path, monkeypatch):
@@ -106,12 +113,9 @@ def test_signed_acquisition_freeze_saved_read_and_recovery_need_no_optional_file
             reads.append(artifact_id)
             return original(profile, artifact_id, **kwargs)
         monkeypatch.setattr(value.artifacts, "read_configuration", counted)
-        runner = publication(value)
-        result = runner.publish_pending(ACCOUNT)
-        assert result.changed
+        stored, resolver = value.service.presentation(profile)
         assert sorted(reads) == ["config.0", "config.1", "presentation"]
-        binding, snapshot = saved(value, result)
-        labels = snapshot["read_inventory"]["labels"]
+        labels = frozen_labels(profile, resolver)
         assert len(labels) == 2
         assert {row["display_label"] for row in labels} == {"Example caf\u00e9 \U0001f600"}
         assert all(row["label_status"] == "resolved" for row in labels)
@@ -122,8 +126,9 @@ def test_signed_acquisition_freeze_saved_read_and_recovery_need_no_optional_file
         available.directory.rename(held)
         value.objects.clear()
         value.engine.present = False
-        with value.fixture.stores.database.read() as db:
-            assert checked_snapshot(db, binding) == snapshot
+        saved = saved_catalogue(profile, labels)
+        assert saved == stored == canonical_bytes(catalogue(profile))
+        assert frozen_labels(profile, catalogue_resolver(profile, saved)) == labels
         recovered = recovery_resolver(profile, canonical_bytes(labels))
         assert frozen_labels(profile, recovered) == labels
         # A different catalogue cannot mutate previously retained metadata.
@@ -133,8 +138,7 @@ def test_signed_acquisition_freeze_saved_read_and_recovery_need_no_optional_file
             "sha256": hashlib.sha256(canonical_bytes(updated)).hexdigest()}})
         assert {row["display_label"] for row in frozen_labels(updated_profile,
             catalogue_resolver(updated_profile, canonical_bytes(updated)))} == {"Changed name"}
-        with value.fixture.stores.database.read() as db:
-            assert checked_snapshot(db, binding)["read_inventory"]["labels"] == labels
+        assert frozen_labels(profile, catalogue_resolver(profile, stored)) == labels
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -148,7 +152,7 @@ def test_declared_corrupt_catalogue_refuses_publication_without_id_fallback(tmp_
         else:
             member.path.write_bytes(b"x" * member.artifact.size_bytes)
         with pytest.raises((ValueError, OSError, PrivateFileSecurityError)):
-            publication(value).publish_pending(ACCOUNT)
+            value.service.presentation(value.profile)
         assert value.fixture.stores.database.active_generation(ACCOUNT) is None
 
 
@@ -156,7 +160,7 @@ def test_authenticated_incomplete_catalogue_refuses_publication(tmp_path):
     with environment(tmp_path, mutate=lambda value: value["labels"].pop()) as value:
         value.selected()
         with pytest.raises(ValueError, match="nlp_presentation_membership"):
-            publication(value).publish_pending(ACCOUNT)
+            value.service.presentation(value.profile)
         assert value.fixture.stores.database.active_generation(ACCOUNT) is None
 
 
@@ -284,15 +288,3 @@ def test_same_category_id_is_distinct_across_task_contracts():
     assert len(labels) == 2
     assert len({(row["task_contract"], row["category_id"]) for row in labels}) == 2
     assert {row["category_id"] for row in labels} == {"category.shared"}
-
-
-def test_explicit_fixture_resolver_has_priority_over_catalogue_loading(tmp_path, monkeypatch):
-    with environment(tmp_path) as value:
-        value.selected()
-        monkeypatch.setattr(value.service, "presentation_resolver",
-                            lambda _: pytest.fail("explicit fixture resolver owns the labels"))
-        runner = publication(value)
-        runner.label_resolver = lambda identity: {**identity, "display_label": "Fixture name"}
-        result = runner.publish_pending(ACCOUNT)
-        _, snapshot = saved(value, result)
-        assert {row["display_label"] for row in snapshot["read_inventory"]["labels"]} == {"Fixture name"}

@@ -198,27 +198,66 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
         with upgraded.read() as connection:
             schema32 = {(row[0], row[1]): row[2] for row in connection.execute(
                 'SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL')}
+        # A previous build can leave an interrupted findings-bound candidate
+        # alongside the ordinary active graph. Only the former must disappear.
+        with upgraded.transaction() as connection:
+            candidate = dict(connection.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone())
+            candidate.update(generation_id='old-bound', status='building', activation_intent_id=None,
+                             witness_sequence=None, pipeline_revision=candidate['pipeline_revision']+'+nlp.snapshot.v1')
+            connection.execute('INSERT INTO projection_generations VALUES(' + ','.join('?' for _ in candidate) + ')',
+                               tuple(candidate.values()))
+            ref = candidate['creator_account_id']
+            connection.execute("INSERT INTO nlp_snapshots VALUES(?,'legacy',X'7B7D')", (ref,))
+            connection.execute("INSERT INTO nlp_generation_refs VALUES('old-bound',?,'legacy','base')", (ref,))
         upgraded = ProjectionsDatabase(legacy.path)
         assert stored_chunks(upgraded) == before
         with upgraded.read() as connection:
+            assert not connection.execute("SELECT 1 FROM projection_generations WHERE generation_id='old-bound'").fetchone()
             current_schema = {(row[0], row[1]): row[2] for row in connection.execute(
                 'SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL')}
             added = current_schema.keys() - schema32.keys()
-            literal_tables = {'nlp_literal_accounts', 'nlp_literal_derivations', 'nlp_literal_derivation_batches',
-                              'nlp_literal_publications', 'nlp_literal_publication_batches'}
-            origin_tables = {'nlp_record_origins', 'nlp_origin_epochs'}
-            expected_tables = literal_tables | origin_tables | {'nlp_enrollment_reconciliation', 'analytics_capacity'}
+            expected_tables = {'nlp_literal_accounts', 'nlp_enrollment_reconciliation', 'analytics_capacity'}
+            expected_tables.update({'nlp_report_state', 'nlp_report_sources', 'nlp_report_findings',
+                                    'nlp_queue_positions'})
             assert {name for kind, name in added if kind == 'table'} == expected_tables
             assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
-            assert len(added) == 64 and sum(kind == 'trigger' for kind, _ in added) == 54
-            assert {key: current_schema[key] for key in schema32} == schema32
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 64
+            assert len(added) == 51 and sum(kind == 'trigger' for kind, _ in added) == 31
+            assert sum(kind == 'index' for kind, _ in added) == 12
+            removed = schema32.keys() - current_schema.keys()
+            retired = {'nlp_record_bindings', 'nlp_generation_refs', 'nlp_snapshot_source_pages',
+                       'nlp_snapshot_members', 'nlp_records', 'nlp_reclamation_cursor', 'nlp_snapshots',
+                       'nlp_snapshot_expirations', 'nlp_snapshot_inventory'}
+            assert {name for kind, name in removed if kind == 'table'} == retired
+            assert len(removed) == 45 and sum(kind == 'trigger' for kind, _ in removed) == 33
+            assert all(any(table in schema32[key] for table in retired) for key in removed)
+            expected = {key: schema32[key] for key in schema32.keys() - removed}
+            accounts = ('table', 'nlp_accounts')
+            expected[accounts] = expected[accounts].replace(
+                ' completion_revision INTEGER NOT NULL DEFAULT 0,\n availability_revision INTEGER NOT NULL DEFAULT 0,', ''
+            ).replace(" inventory_digest TEXT NOT NULL DEFAULT '', notification_revision", ' queue_epoch').replace(
+                ' acknowledged_revision INTEGER NOT NULL DEFAULT 0,', ''
+            ).replace(" scan_identity TEXT NOT NULL DEFAULT '', scan_cursor TEXT NOT NULL DEFAULT '[]',\n", '')
+            erasure = ('table', 'nlp_erasure_state')
+            expected[erasure] = expected[erasure].replace(" record_cursor TEXT NOT NULL DEFAULT '',\n", '').replace(
+                ' indexed_schema INTEGER NOT NULL DEFAULT 0,\n', '')
+            for table, columns in (
+                ('nlp_sources', 'has_job INTEGER NOT NULL DEFAULT 0 CHECK(has_job IN (0,1)), queue_valid_until REAL'),
+                ('nlp_jobs', "integrity_reason TEXT\n    CHECK(integrity_reason IS NULL OR state='abandoned'), "
+                 "mention_outcome TEXT\n CHECK(mention_outcome IN ('assessed','partly_read','pending','unreadable'))"),
+            ):
+                key = ('table', table)
+                anchor = ',\n PRIMARY KEY(account_ref,source_ref)'
+                expected[key] = expected[key].replace(anchor, ', ' + columns + anchor)
+            assert {key: current_schema[key] for key in expected} == expected
+            # Includes retirement of disposable snapshots and the obsolete erasure cursors.
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 127
             assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
                 'account_rows': 0, 'source_rows': 0, 'record_bytes': 0, 'snapshot_bytes': 0,
+                'literal_bytes': 0, 'report_rows': 0,
             }
             assert connection.execute('SELECT count(*) FROM nlp_enrollment_reconciliation').fetchone()[0] == 0
             after_stamp = content_stamp(connection)
-            assert after_stamp is not None and after_stamp[:2] == stamp[:2] and after_stamp[3] == stamp[3]
+            assert after_stamp is not None and after_stamp[:2] == stamp[:2] and after_stamp[3] > stamp[3]
             assert codec.admitted(connection)
         current = SQLiteAnalyticsProjectionStore(upgraded, **options)
         assert current.get_artifact(ACCOUNT) == first

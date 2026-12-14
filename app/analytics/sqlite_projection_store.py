@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from app.analytics.nlp_contribution_origins import OriginCheckerUnavailable
 
 from app.core.lifecycle_receipts import startup_timed, startup_span, startup_count
 
@@ -136,9 +135,6 @@ class SQLiteAnalyticsProjectionStore:
         startup_file_identity = None
         if isinstance(database, ProjectionsDatabase):
             self.database = database
-            if contributions is not None:
-                self.database.bind_contribution_origins(contributions.origin_is_live, contributions.origin_epoch,
-                                                    contributions.origin_snapshot)
         elif reconcile:
             def read_startup(connection):
                 return self._read_startup_generations(connection), connection._secured_file_identity
@@ -723,32 +719,6 @@ class SQLiteAnalyticsProjectionStore:
 
         return published_pricing(self, account_id, snapshot, references, budget)
 
-    def read_findings_snapshot(self, account_id, snapshot, budget, *, connection=None):
-        """Read only the exact witnessed generation's immutable findings input."""
-        from app.analytics.errors import ProjectionUnavailable
-        from app.analytics.nlp_findings_store import check_generation
-        from app.analytics.query_sql import bounded_sql
-
-        if account_ref(account_id) != snapshot.account_ref:
-            raise ProjectionUnavailable()
-        with (self.database.read() if connection is None else nullcontext(connection)) as db, bounded_sql(db, budget):
-            generation = db.execute('SELECT * FROM projection_generations WHERE generation_id=? '
-                "AND creator_account_id=? AND status='active'", (snapshot.generation_id,snapshot.account_ref)).fetchone()
-            if (generation is None or generation['projection_digest'] != snapshot.projection_digest
-                    or generation['canonical_revision'] != snapshot.source_revision
-                    or generation['canonical_content_digest'] != snapshot.canonical_content_digest):
-                raise ProjectionUnavailable(availability='building')
-            records = {}
-            value = check_generation(db,generation,deadline=time.monotonic()+budget.remaining_seconds(),
-                                     decoded_records=records)
-            if value is None or 'read_inventory' not in value:
-                raise ProjectionUnavailable(reason_code='analytics_findings_metadata_unavailable')
-            from app.analytics.nlp_read_projection import load_source_pages
-            sources = load_source_pages(db,account_id,
-                db.execute('SELECT snapshot_id FROM nlp_generation_refs WHERE generation_id=?',(snapshot.generation_id,)).fetchone()[0],
-                value,budget)
-            return value, records, dict(generation), sources
-
     @contextmanager
     def question_publications(self, account_id, budget, *, lease=None):
         """One bounded autocommit connection; both publication reads remain live."""
@@ -758,10 +728,8 @@ class SQLiteAnalyticsProjectionStore:
         with self._question_connections_lock:
             if self._question_connections_closed:
                 raise ProjectionUnavailable(availability="error")
-        from app.analytics.query_publication import PublicationFence
         with (self.database.read() if lease is None else lease.read()) as connection:
             checks = 0
-            fence = PublicationFence(self.database)
             def read(account, identity, current_budget):
                 nonlocal checks
                 if account != account_id or current_budget is not budget:
@@ -780,11 +748,8 @@ class SQLiteAnalyticsProjectionStore:
                     raise ProjectionUnavailable(availability="error")
                 checks += 1
                 if connection.in_transaction:
-                    from app.analytics.errors import ProjectionUnavailable
                     raise ProjectionUnavailable(availability="error")
-                return self.question_snapshot(account, identity, budget, connection=connection, fence=fence)
-            read.findings = lambda snapshot: self.read_findings_snapshot(account_id,snapshot,budget,connection=connection)
-            read.fence = fence
+                return self.question_snapshot(account, identity, budget, connection=connection)
             yield read
         budget.check()
 
@@ -803,13 +768,12 @@ class SQLiteAnalyticsProjectionStore:
                 raise ProjectionUnavailable(availability="error")
             self._question_connections.add(pool)
 
-    def question_snapshot(self, account_id, canonical_identity, budget, *, connection=None, fence=None):
+    def question_snapshot(self, account_id, canonical_identity, budget, *, connection=None):
         """Return witnessed metadata for a bounded live-source question read."""
 
         from app.analytics.query_publication import published_snapshot
 
-        return published_snapshot(self, account_id, canonical_identity, budget, connection=connection,
-                                  fence=fence)
+        return published_snapshot(self, account_id, canonical_identity, budget, connection=connection)
 
     def prepare_update_reuse(self, account, catalog, build_expected, check, source_current):
         from app.analytics.recovered_reuse import restore
@@ -986,8 +950,6 @@ class SQLiteAnalyticsProjectionStore:
         conversation_pages: tuple = (),
         conversation_graph_units: tuple = (),
         conversation_enrichment_units: tuple = (),
-        nlp_findings=None,
-        nlp_base_config=None,
         _copy_graph: bool = True,
         _trusted_graph_units: bool = False,
     ) -> str:
@@ -1249,11 +1211,6 @@ class SQLiteAnalyticsProjectionStore:
                     _timestamp(now),
                 ),
             )
-            if nlp_findings is not None:
-                from app.analytics.nlp_findings_store import bind_generation, effective_config
-                if effective_config(nlp_base_config, nlp_findings.snapshot_id) != projection.pipeline_config_digest:
-                    raise ProjectionValidationError('nlp_config_mismatch')
-                bind_generation(connection, generation_id, nlp_findings, nlp_base_config, canonical_identity)
             connection.execute(
                 """
                 INSERT INTO analytics_projections (
@@ -1465,8 +1422,6 @@ class SQLiteAnalyticsProjectionStore:
         canonical_identity: CanonicalIdentity,
         cancellation_check: CancellationCheck | None = None,
         source_identity_proof: object | None = None,
-        nlp_authorize=None,
-        nlp_admit=None,
     ) -> bool:
         """Reserve, complete, then locally activate after observing the witness."""
 
@@ -1504,14 +1459,8 @@ class SQLiteAnalyticsProjectionStore:
             ).fetchone()
         if epoch is None:
             raise ProjectionActivationConflict("publication epoch revoked")
-        from app.analytics.nlp_findings_store import check_generation
         if '+nlp.snapshot.v1' in generation['pipeline_revision']:
-            if not callable(nlp_authorize) or not callable(nlp_admit):
-                raise ProjectionActivationConflict('nlp_live_authorization_required')
-            nlp_admit()
-            nlp_authorize()
-        with self.database.read() as connection:
-            check_generation(connection, generation, current=True)
+            raise ProjectionActivationConflict('unsupported_pipeline_revision')
         intent = self.activation.reserve(
             creator_account_id=creator_account_id,
             account_ref=partition_ref,
@@ -1569,12 +1518,6 @@ class SQLiteAnalyticsProjectionStore:
             self.activation.cancel(intent.intent_id)
             self._retire(generation_id)
             raise ProjectionActivationConflict("local activation identity changed")
-        if nlp_admit is not None:
-            nlp_admit()
-        if nlp_authorize is not None:
-            nlp_authorize()
-        with self.database.read() as connection:
-            check_generation(connection, observed_generation, current=True)
         completed = self.activation.complete(
             intent, source_identity_proof=source_identity_proof
         )
@@ -1587,7 +1530,6 @@ class SQLiteAnalyticsProjectionStore:
                 generation_id,
                 creator_account_id=creator_account_id,
                 canonical_identity=canonical_identity,
-                nlp_authorize=nlp_authorize,
             )
         except BaseException:
             try:
@@ -1723,8 +1665,6 @@ class SQLiteAnalyticsProjectionStore:
                 try:
                     self._validate_persisted_generation(generation["generation_id"],
                         materialize_projection=False, capture_startup=(dict(generation), intent))
-                except OriginCheckerUnavailable:
-                    raise
                 except (ProjectionValidationError, GraphReferentialIntegrityError, ValueError):
                     valid = False
             if not valid:
@@ -1846,8 +1786,6 @@ class SQLiteAnalyticsProjectionStore:
                     require_current_owner=current_owner_live,
                 ):
                     counts["activated"] += 1
-            except OriginCheckerUnavailable:
-                raise
             except (
                 ProjectionActivationConflict,
                 ProjectionReconciliationError,
@@ -1896,7 +1834,6 @@ class SQLiteAnalyticsProjectionStore:
                 (partition_ref, self.rollback_retention),
             ).fetchone()
         if eligible is None:
-            self._reclaim_findings_partition(partition_ref)
             return 0
 
         with self.database.transaction() as connection:
@@ -1937,74 +1874,7 @@ class SQLiteAnalyticsProjectionStore:
                     )
                 renewed = finish_transition(connection, transition)
         self._install_enrichment_transition(transition, renewed)
-        self._reclaim_findings_partition(partition_ref)
         return len(rows)
-
-    def _reclaim_findings_partition(self, partition_ref):
-        from app.analytics.nlp_reclamation import reclaim_orphans
-        try:
-            return reclaim_orphans(self.database, partition_ref,
-                proof_candidate=self._enrichment_transition_candidate,
-                install_transition=self._install_enrichment_transition)
-        except Exception:
-            # Optional cleanup cannot revoke an independently validated report
-            # or misreport an already committed generation retirement.
-            LOGGER.warning('analytics_cleanup_event status=incomplete reason_code=findings_reclamation_failed')
-            return 0
-
-    def retire_findings_for_erasure(self, state, generation, stamp):
-        """Revoke an invalid enhanced output under an exact erasure target."""
-        from app.analytics.validation_receipt import content_stamp, generation_binding
-
-        generation_id = generation["generation_id"]
-        if (
-            generation["creator_account_id"] != state["account_ref"]
-            or "+nlp.snapshot.v1" not in generation["pipeline_revision"]
-        ):
-            raise ValueError("nlp_erasure_generation_invalid")
-        intent = self.activation.get(generation_id)
-        if intent is not None and intent.state == "reserved":
-            self.activation.cancel(intent.intent_id)
-        with self.database.transaction() as db:
-            current = db.execute(
-                "SELECT * FROM nlp_erasure_state WHERE account_ref=?",
-                (state["account_ref"],),
-            ).fetchone()
-            live = db.execute(
-                "SELECT * FROM projection_generations WHERE generation_id=?",
-                (generation_id,),
-            ).fetchone()
-            if (
-                current is None
-                or dict(current) != state
-                or current["phase"] != "erase"
-                or live is None
-                or generation_binding(live) != generation_binding(generation)
-                or content_stamp(db) != stamp
-            ):
-                raise ValueError("nlp_erasure_retry")
-            db.execute(
-                "UPDATE projection_generations SET status='retired',retired_at=? WHERE generation_id=?",
-                (_timestamp(_now()), generation_id),
-            )
-            from app.analytics.shared_graph import supported
-
-            tables = (
-                ("graph_owned_edges", "graph_owned_nodes")
-                if supported(db)
-                else ("graph_edges", "graph_nodes")
-            )
-            for table in tables:
-                db.execute(
-                    "DELETE FROM "
-                    + table
-                    + " WHERE generation_id=? AND creator_account_id=?",
-                    (generation_id, state["account_ref"]),
-                )
-            db.execute(
-                "DELETE FROM projection_generations WHERE generation_id=? AND status='retired'",
-                (generation_id,),
-            )
 
     def _validate_and_mark_generation(self, generation_id: str) -> None:
         self._validate_persisted_generation(generation_id, allow_building=True)
@@ -2121,8 +1991,6 @@ class SQLiteAnalyticsProjectionStore:
                      projection_digest=values["projection_digest"],
                      graph_digest=values["graph_digest"])
                 return values
-        except OriginCheckerUnavailable:
-            raise
         except GraphDeadlineExceeded:
             raise
         except (ProjectionValidationError, GraphReferentialIntegrityError):
@@ -2246,7 +2114,6 @@ class SQLiteAnalyticsProjectionStore:
         creator_account_id: str,
         canonical_identity: CanonicalIdentity,
         require_current_owner: bool = True,
-        nlp_authorize=None,
     ) -> bool:
         generation = self._generation(generation_id)
         if generation is None:
@@ -2281,12 +2148,8 @@ class SQLiteAnalyticsProjectionStore:
             ).fetchone()
             if not self._intent_matches(candidate, intent, require_completed=True):
                 raise ProjectionReconciliationError("activation witness CAS differs")
-            from app.analytics.nlp_findings_store import check_generation
             if '+nlp.snapshot.v1' in candidate['pipeline_revision']:
-                if not callable(nlp_authorize):
-                    raise ProjectionActivationConflict('nlp_live_authorization_required')
-                nlp_authorize()
-            check_generation(connection, candidate, current=True, verify_records=False)
+                raise ProjectionActivationConflict('unsupported_pipeline_revision')
             reused = self.reuse_validation_receipts and self._validation_receipts.take(connection, candidate)
             if not reused:
                 self._validate_persisted_generation(generation_id, materialize_projection=False)
@@ -2865,8 +2728,8 @@ def _recompute_generation(
     ).fetchone()
     if generation is None:
         raise KeyError("projection_generation_missing")
-    from app.analytics.nlp_findings_store import check_generation
-    check_generation(connection, generation)
+    if '+nlp.snapshot.v1' in generation['pipeline_revision']:
+        raise ProjectionValidationError('retired projection format')
     run_check()
     account_id = generation["creator_account_id"]
     projection_row = connection.execute(

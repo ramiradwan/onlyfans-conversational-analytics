@@ -4,6 +4,16 @@
 
 The [acceptance manifest](acceptance-manifest.json) defines the workload, Windows profiles, execution budgets and evidence required for qualification. Regression, semantic query and packaged behavior results establish different properties.
 
+## Saved findings
+
+The manifest's `findings_acceptance` section applies in addition to the existing analytics closure checks. The closure verdict alone cannot qualify findings. Use one reviewed signed source and the same installed package, native runtime, approved model, profile, schema and fixed initial data for every trial. Record their hashes, processor assignment, concurrent load and hardware. Keep failed attempts. A developer run or a simulated engine cannot supply installed evidence.
+
+Run at least three fresh reference trials on the same 1,550 messages and verify all 700 eligible messages. Use worker mask `0x30`. Start before enablement and include required preparation, all terminal outcomes, eligible publication, scheduler and queue settlement, cleanup and authenticated reads. Read the report and resolve an exact registered quote at 500, 1,000 and 1,550 messages. Count the whole interaction, including any refusal or refresh. Never replace a failed probe with an easier request or combine different publications.
+
+Every trial must finish within 602.67 seconds. Report each elapsed time, the median and range, and the number of successful and refused probes. Verify the complete output independently, record the verification time separately and check shutdown for retained handles or workers. The matched workload uses the reference host's logical processors 4 and 5 with two inference threads. Keep both four-processor device profiles separate from this host measurement.
+
+Run the existing graph and question checks on both device profiles. On the 16 GiB reference profile, the 95th percentile of warm report reads must be at most one second. Measure filters, paging and exact evidence during processing. Measure visibility from a committed result until the eligible report shows it, with a ten-second limit at the declared steady arrival rate. Freeze that rate and the overload case before comparing builds. Report queue delay, drain time, refusals and cancellation separately. Verify behavior at capacity, after interruption, and during expiry or removal. Report the 8 GiB measurements separately under the existing safety, resource and stability requirements.
+
 ## Regression baseline
 
 Use Python 3.11 with pinned development dependencies, the native Noise module and the required SQLCipher runtime. Windows tests use the pinned Windows wheel. Git must identify the checkout from the selected interpreter. Build frontend assets before tests that import the application, and give each invocation a dedicated temporary directory.

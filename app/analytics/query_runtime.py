@@ -6,11 +6,12 @@ from datetime import datetime, timezone
 import secrets
 from threading import RLock, BoundedSemaphore
 
-from app.analytics.errors import AnalyticsError, ProjectionUnavailable
-from app.analytics.evidence import EvidenceResolver
+from app.analytics.errors import AnalyticsError, ProjectionStorageUnavailable, ProjectionUnavailable
+from app.analytics.evidence import EvidenceResolver, EvidenceUnavailable
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.query_reader import PublishedQuestionReader
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
+from app.models.question_evidence import ReportEvidenceReference, utc_instant
 from app.security.runtime_policy import authorized_account
 
 
@@ -37,11 +38,19 @@ class QuestionResources:
         self._lock = RLock()
         self._slots = BoundedSemaphore(2)
         self._maintenance = None
+        self._report_time = None
         from app.analytics.question_connections import QuestionConnectionPool
         from app.analytics.question_work import QuestionWork
         self._connections = QuestionConnectionPool()
         self._work = getattr(source, '_question_work', None) or QuestionWork()
         self.closed = False
+
+    def report_clock(self):
+        observed = utc_instant(self.clock())
+        with self._lock:
+            if self._report_time is None or observed > self._report_time:
+                self._report_time = observed
+            return self._report_time
 
     @property
     def findings_navigation(self):
@@ -115,8 +124,12 @@ class QuestionResources:
         try:
             with self._work.foreground():
                 account = self._remember(policy)
-                return self.evidence.resolve(policy, reference,
-                    cancellation_check=lambda: self._cancelled(account, cancellation_check))
+                def cancelled():
+                    return self._cancelled(account, cancellation_check)
+                if isinstance(reference, ReportEvidenceReference) or (isinstance(reference, dict) and 'report_publication' in reference):
+                    from app.analytics.nlp_report_read import resolve_report
+                    return resolve_report(self, policy, reference, cancellation_check=cancelled)
+                return self.evidence.resolve(policy, reference, cancellation_check=cancelled)
         finally:
             self._slots.release()
 
@@ -128,13 +141,32 @@ class QuestionResources:
     def findings(self, policy, request, *, cancellation_check=None):
         """Use the existing read slots, cancellation and evidence owner."""
         from app.analytics.errors import ProjectionBackpressure
-        from app.analytics.nlp_read_projection import read
+        from app.analytics import nlp_read_projection, recurring_mentions
+        from app.analytics.nlp_report_read import read_report, readiness
+        from app.analytics.query_execution import QuestionBudget, QuestionLimits
+        from app.models.recurring_mentions import RecurringMentionsRequest
 
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
             with self._work.foreground():
-                return read(self,policy,request,cancellation_check=cancellation_check)
+                account = self._remember(policy)
+                budget = QuestionBudget(QuestionLimits(),
+                    cancellation_check=lambda: self._cancelled(account, cancellation_check))
+                if request is None:
+                    return read_report(self, policy, budget, readiness)
+                if isinstance(request, RecurringMentionsRequest):
+                    return recurring_mentions.read(self, policy, request, budget)
+                return nlp_read_projection.read(self, policy, request, budget)
+        except (ProjectionUnavailable, ProjectionStorageUnavailable, EvidenceUnavailable) as error:
+            # A stale page fails before it binds anything. It must not revoke
+            # evidence or cancel a concurrent read of the current publication.
+            if error.code != 'report_publication_changed':
+                self.discard(authorized_account(policy, None))
+            raise
+        except Exception:
+            self.evidence.clear_account(policy)
+            raise
         finally:
             self._slots.release()
 
@@ -148,47 +180,6 @@ class QuestionResources:
         try:
             with self._work.foreground():
                 return read_context(self, policy, request, cancellation_check=cancellation_check)
-        finally:
-            self._slots.release()
-
-    def literal_findings(self, policy, request, *, cancellation_check=None):
-        """Read saved literal values under the same work and connection limits."""
-        from app.analytics.errors import ProjectionBackpressure
-        from app.analytics import nlp_literal_read, recurring_mentions
-        from app.models.recurring_mentions import RecurringMentionsRequest
-        reader = recurring_mentions if isinstance(request, RecurringMentionsRequest) else nlp_literal_read
-
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
-            with self._work.foreground():
-                return reader.read(self, policy, request, cancellation_check=cancellation_check)
-        finally:
-            self._slots.release()
-
-    def grouped_findings(self, policy, request, *, cancellation_check=None):
-        """Group saved categories within the existing read limits."""
-        from app.analytics.errors import ProjectionBackpressure
-        from app.analytics.nlp_navigation import read_grouped
-
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
-            with self._work.foreground():
-                return read_grouped(self, policy, request, cancellation_check=cancellation_check)
-        finally:
-            self._slots.release()
-
-    def observation_links(self, policy, request, *, cancellation_check=None):
-        """Read saved source links within the existing foreground limits."""
-        from app.analytics.errors import ProjectionBackpressure
-        from app.analytics.nlp_observation_read import read
-
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
-            with self._work.foreground():
-                return read(self, policy, request, cancellation_check=cancellation_check)
         finally:
             self._slots.release()
 

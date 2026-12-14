@@ -1,20 +1,19 @@
-"""Canonical licensed execution and exact origin-bound findings replay."""
+"""Canonical licensed execution and sealed member reuse."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 import hashlib
-import json
-import time
 
-from app.analytics.nlp_contribution_replay import replay_contribution
-from app.analytics.nlp_findings_store import (
-    MAX_LOCATORS, VERIFICATION_SECONDS, check_deadline, require_current_snapshot, source_binding,
+from app.analytics.nlp_findings_store import source_binding
+from app.analytics.query_execution import QuestionLimitExceeded
+from app.models.knowledge_contributions import (
+    AttemptToken, SourceMemberSpec, SourceScopedInput, inventory_digest,
 )
-from app.models.knowledge_contributions import AttemptToken, SourceMemberSpec, SourceScopedInput, inventory_digest, record_digest
 from app.models.text_analysis_jobs import SourceScopedPlan
 from app.nlp.profiles import canonical_bytes
+from app.persistence import sqlite_api
 from app.persistence.contributions import ContributionRepository
+from app.persistence.database import SQLiteConfigurationError
 from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle, TextAnalysisAuthorityStore
 from app.persistence.text_analysis_installed import InstalledTextAnalysisRecords
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
@@ -29,13 +28,7 @@ class CanonicalWork:
     staged_record: bytes | None
     sealed: bool
     terminal_reason: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _RetainedOrigin:
-    record_sha256: str
-    contribution_id: str
-    manifest_sha256: str
+    integrity_reason: str | None = None
 
 
 class CanonicalFindingsExecution:
@@ -65,6 +58,22 @@ class CanonicalFindingsExecution:
         return self.authority_store.transition_fence(self.policy, self.context, kind='license', phase=phase, connections=connections,
             evidence=self.evidence, lifecycle=self.lifecycle, fixture_only=self.fixture_only)
 
+    def _reuse(self, db, receipt, original, policy):
+        location = (original.location.conversation_id, original.location.message_id)
+        try:
+            result, record = self.repository.validate_sealed_execution_in(
+                db, receipt.job_id, policy=policy, context=self.context, location=location)
+        except (sqlite_api.Error, SQLiteConfigurationError, QuestionLimitExceeded):
+            return None
+        if result.outcome == 'valid':
+            return CanonicalWork(receipt.job_id, receipt.contribution_id, None, record, True)
+        if result.outcome == 'invalid':
+            db.execute("INSERT INTO analytics_change_requests VALUES(?,'message',?,2,1)",
+                       (self.context.creator_account_id, location[1]))
+            return CanonicalWork(receipt.job_id, receipt.contribution_id, None, None, False,
+                                 integrity_reason=result.reason)
+        return None
+
     def begin(self, profile, original, *, lease_seconds, connections=None):
         if (original.account_id != self.context.creator_account_id
                 or profile.identity_digest() != self.context.algorithm_profile_sha256):
@@ -76,32 +85,31 @@ class CanonicalFindingsExecution:
             if existing is not None:
                 if existing.state == 'result_deleted':
                     return None
-                if existing.state in ('committed', 'failed'):
-                    retained = self.repository.read_execution_member_in(db, existing.job_id, policy=self.policy)
-                    if existing.state == 'committed':
-                        return CanonicalWork(existing.job_id, existing.contribution_id, None, retained.staged_record, True)
+                if existing.state == 'committed':
+                    return self._reuse(db, existing, original, self.policy)
+                if existing.state == 'failed':
+                    self.repository.read_execution_member_in(db, existing.job_id, policy=self.policy)
                     if existing.terminal_reason not in ('unsupported_input', 'record_limit'):
                         raise ValueError('nlp_canonical_terminal_invalid')
                     return CanonicalWork(existing.job_id, existing.contribution_id, None, None, False, existing.terminal_reason)
+        # Baseline replay above needs no execution authority. For new work reserve
+        # active authority once. Each phase checks it again inside the same writer.
         plan = SourceScopedPlan(**self.parameters.model_dump(mode='python'), input=SourceScopedInput(
             canonical_revision=member.source_revision, inventory_sha256=inventory_digest((member,))))
-        with self._fence('prepare', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
+        with self._fence('start', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             receipt = self.jobs.prepare_child_in(db, self.enrollment_id, plan, (member,),
                 profile_bytes=canonical_bytes(profile), policy=policy)
             if receipt.state == 'failed':
+                self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
                 if receipt.terminal_reason not in ('unsupported_input', 'record_limit'):
                     raise ValueError('nlp_canonical_terminal_invalid')
                 return CanonicalWork(receipt.job_id, receipt.contribution_id, None, None, False, receipt.terminal_reason)
             if receipt.state == 'result_deleted':
                 return None
-            retained = self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
-        if retained.state == 'committed':
-            return CanonicalWork(receipt.job_id, receipt.contribution_id, None, retained.staged_record, True)
-        with self._fence('start', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
+            if receipt.state == 'committed':
+                return self._reuse(db, receipt, original, policy)
             self.jobs.activate_in(db, receipt.job_id, policy=policy)
             retained = self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
-            if retained.state == 'committed':
-                return CanonicalWork(receipt.job_id, receipt.contribution_id, None, retained.staged_record, True)
             if retained.lease_expires_at is not None and retained.lease_expires_at > self.repository.clock():
                 return None
             token = self.repository.claim_attempt_in(db, receipt.job_id, expected_fence=retained.attempt_fence,
@@ -123,64 +131,6 @@ class CanonicalFindingsExecution:
             if frame is not None:
                 self.repository.stage_member_in(db, work.attempt, 0, frame, policy=policy)
             self.repository.commit_in(db, work.attempt, policy=policy)
-
-    def replay(self, work, findings):
-        with self.authority_store.database.dependency_authority_gate:
-            return replay_contribution(self.repository, findings, work.contribution_id, policy=self.policy, limit=1)
-
-    def retained_anchor(self, findings, frozen):
-        """Check live membership of the exact frozen inventory in this enrollment."""
-        with self.authority_store.database.dependency_authority_gate:
-            deadline = time.monotonic() + VERIFICATION_SECONDS
-            with self.repository.origin_snapshot(partial(check_deadline, deadline)):
-                check_deadline(deadline)
-                anchored = self._retained_anchor(findings, frozen, deadline)
-            check_deadline(deadline)
-            return anchored
-
-    def _retained_anchor(self, findings, frozen, deadline):
-        with self.repository.database.read() as db:
-            store_id=db.execute('SELECT store_id FROM knowledge_store_identity WHERE singleton=1').fetchone()[0]
-        candidates=[]
-        with findings.database.read() as db:
-            value=require_current_snapshot(db,frozen,deadline=deadline)
-            if len(value['records']) > MAX_LOCATORS:
-                raise ValueError('nlp_recovery_record_limit')
-            keys = value['records']
-            for start in range(0, len(keys), 64):
-                check_deadline(deadline)
-                page = keys[start:start + 64]
-                rows = db.execute('SELECT o.record_digest,o.contribution_id,o.manifest_sha256 '
-                    'FROM json_each(?) wanted CROSS JOIN nlp_record_origins o WHERE o.account_ref=? '
-                    'AND o.record_digest=wanted.value AND o.canonical_store_id=?',
-                    (json.dumps(page), frozen.account_ref, store_id))
-                for row in rows:
-                    candidates.append(_RetainedOrigin(*row))
-                    if len(candidates) > MAX_LOCATORS:
-                        raise ValueError('nlp_recovery_record_limit')
-        anchored=False
-        for candidate in candidates:
-            check_deadline(deadline)
-            with self.repository.read_committed(candidate.contribution_id,policy=self.policy) as (db,manifest,spec,_):
-                current=db.execute('SELECT c.enrollment_id,e.state FROM text_analysis_account_current c '
-                    'JOIN text_analysis_enrollments e ON e.enrollment_id=c.enrollment_id '
-                    'WHERE c.installation_id=? AND c.creator_account_id=?',
-                    (self.context.installation_id,self.context.creator_account_id)).fetchone()
-                intent=db.execute('SELECT enrollment_id FROM text_analysis_intents WHERE job_id=? AND contribution_id=?',
-                                  (spec.job_id,candidate.contribution_id)).fetchone()
-                if (current is None or current['enrollment_id'] != self.enrollment_id or current['state'] not in ('enabled','paused') or intent is None
-                        or intent['enrollment_id'] != self.enrollment_id
-                        or spec.creator_account_id != self.context.creator_account_id
-                        or spec.algorithm_profile_sha256 != self.context.algorithm_profile_sha256
-                        or record_digest(manifest) != candidate.manifest_sha256):
-                    continue
-                member=self.repository.read_execution_member_in(db,spec.job_id,policy=self.policy)
-                if member.state == 'committed' and member.staged_record is not None and hashlib.sha256(member.staged_record).hexdigest() == candidate.record_sha256:
-                    anchored=True
-                    break
-        with findings.database.read() as db:
-            require_current_snapshot(db,frozen,deadline=deadline,verify_records=False)
-        return anchored
 
     def finish_without_output(self, work, reason):
         if work.attempt is None:

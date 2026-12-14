@@ -1,6 +1,6 @@
 import {
   evidenceContextRequest, parseEvidenceContext, type EvidenceContextRequest, type EvidenceContext,
-  parseQuestionResult, parseSourceEvidence, questionCatalog, questionEvidence, questionPlan,
+  parseQuestionResult, parseSourceEvidence, questionCatalog, evidenceReference, questionPlan,
   QuestionContractError, type QuestionCatalog, type QuestionEvidence, type QuestionPlan,
   type QuestionResult, type SourceEvidence,
 } from '../analytics/questionContract';
@@ -99,7 +99,7 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
       return parseQuestionResult(await request('POST', '', checked.data, signal), checked.data);
     },
     async evidence(reference, signal) {
-      const checked = questionEvidence.safeParse(reference);
+      const checked = evidenceReference.safeParse(reference);
       if (!checked.success) throw new QuestionContractError();
       return parseSourceEvidence(await request('POST', '/evidence', checked.data, signal), checked.data);
     },

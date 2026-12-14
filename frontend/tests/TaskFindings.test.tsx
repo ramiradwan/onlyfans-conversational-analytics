@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { useCallback, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { findingsBaseline, type FindingsBaseline } from '../src/analytics/analyticsReadModel';
+import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
 import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
 import type { LiteralsClient } from '../src/analytics/literalsClient';
@@ -17,7 +17,7 @@ import { analyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
-import { findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSourceText, findingsSubsetResponse, groupedFindingsResponse } from '../src/story-only/findingsFixtures';
+import { identity, findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSourceText, findingsSubsetResponse, groupedFindingsResponse } from '../src/story-only/findingsFixtures';
 import { storyBaselineState, storyDateRange } from '../src/story-only/analyticsFixtures';
 import { literalsResponse } from '../src/story-only/literalsFixtures';
 import { theme } from '../src/theme';
@@ -29,7 +29,7 @@ let literalStore: LiteralsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { cleanup(); store?.actions.dispose(); literalStore?.actions.dispose(); vi.unstubAllGlobals(); });
 function setup(overrides: Partial<FindingsClient> = {}, view: 'grouped' | null = null, onRefreshBaseline?: () => Promise<void>,
-  parentRefresh?: (setBaseline: (value: FindingsBaseline | null) => void) => Promise<void>) {
+  parentRefresh?: (setBaseline: (value: FindingsScope | null) => void) => Promise<void>) {
   const api: FindingsClient = { read: vi.fn(async (request) => parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request)),
     evidence: vi.fn(async (reference) => findingsSource(reference)), ...overrides };
   store = createFindingsStore(api, { view }); let state = context(); const listeners = new Set<() => void>();
@@ -38,17 +38,17 @@ function setup(overrides: Partial<FindingsClient> = {}, view: 'grouped' | null =
   literalStore = createLiteralsStore(literalApi);
   const transport = { getState: () => state, subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } };
   const ownedStore = store;
-  const panel = (nextBaseline: FindingsBaseline | null, nextStore = ownedStore, nextTransport = transport, refresh = onRefreshBaseline) =>
+  const panel = (nextBaseline: FindingsScope | null, nextStore = ownedStore, nextTransport = transport, refresh = onRefreshBaseline) =>
     <ThemeProvider theme={theme}><TaskFindings baseline={nextBaseline} controller={nextStore} literalsController={literalStore}
       transport={nextTransport} onRefreshBaseline={refresh} /></ThemeProvider>;
   function Parent() {
-    const [accepted, setAccepted] = useState<FindingsBaseline | null>(baseline);
+    const [accepted, setAccepted] = useState<FindingsScope | null>(baseline);
     const refresh = useCallback(async () => { await parentRefresh?.(setAccepted); }, [parentRefresh]);
     return panel(accepted, ownedStore, transport, refresh);
   }
   const rendered = render(parentRefresh ? <Parent /> : panel(baseline));
   return { api, literalApi, rendered, transport,
-    rerender: (nextBaseline: FindingsBaseline | null, nextStore = ownedStore, nextTransport = transport) => rendered.rerender(panel(nextBaseline, nextStore, nextTransport)),
+    rerender: (nextBaseline: FindingsScope | null, nextStore = ownedStore, nextTransport = transport) => rendered.rerender(panel(nextBaseline, nextStore, nextTransport)),
     revisit: () => render(panel(baseline)),
     update: (next: typeof state) => { state = next; listeners.forEach((listener) => listener()); } };
 }
@@ -217,14 +217,14 @@ describe('TaskFindings', () => {
     const accepted = { ...storyBaselineState, data: { ...storyBaselineState.data!,
       accountRef: baseline.account_ref, sourceRevision: baseline.source_revision } };
     const request: FindingsRequest = {
-      baseline: findingsBaseline(accepted.data, dateRange), direction: 'all', conversation_ref: null,
+      baseline: findingsScope(identity, dateRange), direction: 'all', conversation_ref: null,
       conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 50, view: 'grouped',
     };
     const response = await groupedFindingsResponse(request);
     const fetcher = vi.fn(async (url: string) => url.startsWith(FINDINGS)
       ? Response.json(response) : Response.json({}, { status: 503 }));
     vi.stubGlobal('fetch', fetcher);
-    analyticsStore.setState({ state: accepted, dateRange });
+    analyticsStore.setState({ state: accepted, dateRange, publication: identity });
     try {
       const firstVisit = render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
       fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
@@ -242,11 +242,10 @@ describe('TaskFindings', () => {
   });
 
   it('displays a newly published saved finding without another message or refresh click', async () => {
-    const nextBaseline = { ...baseline, projection_generation: baseline.projection_generation + 1,
-      projection_digest: `sha256:${'2'.repeat(64)}` };
+    const nextBaseline = { ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
     const refresh = vi.fn(async () => {});
     const read = vi.fn<FindingsClient['read']>(async request => {
-      if (request.baseline.projection_generation === baseline.projection_generation) {
+      if (request.baseline.publication_revision === baseline.publication_revision) {
         throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
       }
       return parseFindings(findingsResponse(request), request);
@@ -264,16 +263,15 @@ describe('TaskFindings', () => {
     const table = await screen.findByRole('table', { name: 'Topics findings' });
     expect(within(table).getByText('Example topic')).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
-    expect(store.getState().result?.projection_generation).toBe(nextBaseline.projection_generation);
+    expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ baseline: nextBaseline }), expect.any(AbortSignal));
     expect(refresh).not.toHaveBeenCalled();
   });
   it('refreshes the accepted baseline before reading a newly published paused generation', async () => {
-    const nextBaseline = { ...baseline, projection_generation: baseline.projection_generation + 1,
-      projection_digest: `sha256:${'2'.repeat(64)}` };
+    const nextBaseline = { ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
-    const refreshBaseline = vi.fn(async (setBaseline: (value: FindingsBaseline | null) => void) => {
+    const refreshBaseline = vi.fn(async (setBaseline: (value: FindingsScope | null) => void) => {
       setBaseline(null);
       await pending;
       setBaseline(nextBaseline);
@@ -288,8 +286,8 @@ describe('TaskFindings', () => {
     expect(read).toHaveBeenCalledTimes(1);
     await act(async () => { release(); await pending; });
     await screen.findByText('Processing state when saved: paused; these saved findings remain visible.');
-    expect(store.getState().result?.projection_generation).toBe(nextBaseline.projection_generation);
-    expect(read.mock.calls.slice(1).every(([request]) => request.baseline.projection_generation === nextBaseline.projection_generation)).toBe(true);
+    expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
+    expect(read.mock.calls.slice(1).every(([request]) => request.baseline.publication_revision === nextBaseline.publication_revision)).toBe(true);
   });
   it('reloads an unchanged baseline after one explicit refresh and blocks repeated clicks', async () => {
     let release!: () => void;
@@ -413,7 +411,7 @@ describe('TaskFindings', () => {
     expect(screen.getByRole('table', { name: 'Previous Topics findings · Subjects' })).toBeTruthy();
     expect(screen.getByText(/Groups and categories can overlap/)).toBeTruthy();
     const first = store.getState().result;
-    if (first?.schema_version !== 'analytics-findings.v4') throw new Error('Grouped view required');
+    if (first?.schema_version !== 'analytics-findings.v5') throw new Error('Grouped view required');
     const pin = `sha256:${first.navigation.policy!.sha256}`;
     fireEvent.click(within(subjects).getByRole('button', { name: 'View sources for Topics: Second category' }));
     await waitFor(() => expect(read).toHaveBeenLastCalledWith(expect.objectContaining({

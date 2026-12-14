@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from app.nlp.presentation import load_presentation
 from app.nlp.execution_release import RELEASE_TYPE
 from app.nlp.preparation import parse_preparation_release
 from app.persistence.auth import InstallationKeyReservation
@@ -336,6 +337,7 @@ def test_first_licensed_command_activates_current_scope_and_rechecks_revocation(
         deps = SimpleNamespace(persistence=DependencyPersistence(identity.auth), source=source,
             gate=owner.authority.database.dependency_authority_gate, execution_owner=None,
             _admit=lambda current: current == profile, ready=lambda current: current == profile,
+            presentation=load_presentation,
             preparation_admission=SimpleNamespace(execution=owner.release),
             findings=SimpleNamespace(reconcile_enrollment=lambda *args, **kwargs: None))
         selection = selections.InstalledLicenseSelection(owner, store)
@@ -444,10 +446,11 @@ def enabled_licence(tmp_path, schemas, monkeypatch):
             db.execute("INSERT INTO nlp_dependency_profiles VALUES(?,?,?,'available')", (profile_digest, canonical_bytes(profile), closure))
         store = TextAnalysisEnrollmentStore(TextAnalysisJobStore(ContributionRepository(owner.pair_owner.canonical_database)))
         source = SimpleNamespace(history=SimpleNamespace(database=owner.pair_owner.canonical_database),
-                                 observed_scan_in=lambda db, account: ('scan', account))
+                                 observed_token_in=lambda db, account: 'scan')
         deps = SimpleNamespace(persistence=DependencyPersistence(identity.auth), source=source,
             gate=owner.authority.database.dependency_authority_gate, execution_owner=None,
             _admit=lambda current: current == profile, ready=lambda current: current == profile,
+            presentation=load_presentation,
             preparation_admission=SimpleNamespace(execution=owner.release),
             findings=SimpleNamespace(reconcile_enrollment=lambda *args, **kwargs: None))
         service = TextAnalysisExecutionService(identity.auth, selections.InstalledLicenseSelection(owner, store), source, deps)

@@ -4,12 +4,12 @@ from typing import Annotated, Generic, Literal, TypeVar
 from pydantic import Field, model_validator
 
 from app.models.analytics import AnalyticsWindow
-from app.models.question_evidence import AccountRef, Count, QuestionEvidence, QuestionRecord, Sha256Digest
+from app.models.question_evidence import (
+    AccountRef, Count, FindingsPublication, PublicationId, QuestionRecord, ReportEvidenceReference, ReportRequest, Sha256Digest,
+)
 
 
-class RecurringMentionsRequest(QuestionRecord):
-    expected_generation: Annotated[int, Field(strict=True, ge=1)]
-    expected_projection_digest: Sha256Digest
+class RecurringMentionsRequest(ReportRequest):
     phrase_id: Sha256Digest | None = None
     expected_normalization_sha256: Sha256Digest | None = None
     row_offset: Annotated[int, Field(strict=True, ge=0, le=100_000)] = 0
@@ -41,7 +41,7 @@ class RecurringMention(QuestionRecord):
 class MentionEvidence(QuestionRecord):
     phrase_id: Sha256Digest
     assessment: Literal["complete", "partial"]
-    reference: QuestionEvidence
+    reference: ReportEvidenceReference
 
     @model_validator(mode="after")
     def exact_span(self):
@@ -66,7 +66,7 @@ ProgressCount = Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991
 
 
 class RecurringMentionsProgress(QuestionRecord):
-    schema_version: Literal["recurring-views-progress.v1"] = "recurring-views-progress.v1"
+    schema_version: Literal["recurring-views-progress.v2"] = "recurring-views-progress.v2"
     account_ref: AccountRef
     enrollment_id: str
     profile_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -79,13 +79,12 @@ class RecurringMentionsProgress(QuestionRecord):
     assessed: ProgressCount
     partly_read: ProgressCount = 0
     unreadable: ProgressCount
-    notification_revision: ProgressCount
-    acknowledged_revision: ProgressCount
+    current_publication_id: PublicationId | None
 
     @model_validator(mode="after")
     def coherent(self):
         if (self.pending + self.running + self.assessed + self.partly_read + self.unreadable != self.discovered
-                or self.acknowledged_revision > self.notification_revision):
+                or (not self.scan_complete and self.current_publication_id is not None)):
             raise ValueError("Invalid recurring mentions progress.")
         return self
 
@@ -102,12 +101,8 @@ class ReportPage(QuestionRecord, Generic[T]):
 
 
 class RecurringMentionsReport(QuestionRecord):
-    schema_version: Literal["analytics-recurring-mentions.v1"] = "analytics-recurring-mentions.v1"
-    account_ref: AccountRef
-    source_revision: Count
-    projection_generation: Annotated[int, Field(ge=1)]
-    projection_digest: Sha256Digest
-    snapshot_sha256: Sha256Digest
+    schema_version: Literal["analytics-recurring-mentions.v2"] = "analytics-recurring-mentions.v2"
+    publication: FindingsPublication
     normalization_sha256: Sha256Digest | None
     phrase_id: Sha256Digest | None
     requested_window: AnalyticsWindow

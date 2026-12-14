@@ -27,15 +27,15 @@ from app.security.local_data_key import (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        24, 'knowledge', ('job_rows', 'storage_units'),
-        "name GLOB 'canonical_capacity_*'",
-        'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03',
+        25, 'knowledge', ('job_rows', 'storage_units'),
+        "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
+        'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        37, 'nlp', ('account_rows', 'record_bytes', 'snapshot_bytes', 'source_rows'),
+        38, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'snapshot_bytes', 'source_rows'),
         "name GLOB 'analytics_capacity_*' OR name IN "
         "('nlp_records_immutable','nlp_snapshots_immutable','nlp_source_page_immutable')",
-        '3dbb8985d48aaca6e6a9dcf4ae562c9bf4c9eef2defa3e58e405cdead62ebdca',
+        '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4',
     ),
 }
 
@@ -48,8 +48,14 @@ def capacity_values(db, table):
     return _checked_capacity_rows(db, table)
 
 
-def _checked_capacity_rows(db, table):
+def _checked_capacity_rows(db, table, *, creating_version=None):
     _, owner, names, predicate, digest = _CAPACITY[table]
+    if table == 'canonical_capacity' and creating_version == 23:
+        predicate = "name GLOB 'canonical_capacity_*'"
+        digest = 'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03'
+    if table == 'analytics_capacity' and creating_version == 37:
+        names = ('account_rows', 'record_bytes', 'snapshot_bytes', 'source_rows')
+        digest = '3dbb8985d48aaca6e6a9dcf4ae562c9bf4c9eef2defa3e58e405cdead62ebdca'
     rules = db.execute(
         "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
         f"WHERE type='trigger' AND ({predicate}) ORDER BY name)"
@@ -61,6 +67,9 @@ def _checked_capacity_rows(db, table):
             or any(type(r[1]) is not int or r[1] < 0 or r[2] != 0 for r in rows)):
         raise ValueError(f'{owner}_capacity_invalid')
     return {r[0]: r[1] for r in rows}
+
+
+_T = TypeVar('_T')
 
 
 class SQLiteConfigurationError(RuntimeError):
@@ -316,7 +325,6 @@ class _ProcessingSlot:
                 else:
                     if self._checked_files() != self.connection._secured_file_identities:
                         raise SQLiteConfigurationError('Processing files changed')
-                    self.database._refresh_connection(self.connection)
                 return self.connection
             except BaseException:
                 self.release(True)
@@ -524,9 +532,6 @@ class LocalSQLite:
         except BaseException:
             connection.close()
             raise
-
-    def _refresh_connection(self, connection: sqlite3.Connection) -> None:
-        """Bind current per-store attributes to a kept connection handed out again."""
 
     def owns_connection(self, connection: sqlite3.Connection) -> bool:
         """Identify a live native connection opened by this exact store owner."""
@@ -777,13 +782,31 @@ class ProjectionsSQLite(LocalSQLite):
     @staticmethod
     def scan_capacity(db):
         """Independent full sums for migration, audit and recovery only."""
-        return {
+        values = {
             'account_rows': db.execute('SELECT count(*) FROM nlp_accounts').fetchone()[0],
             'source_rows': db.execute('SELECT count(*) FROM nlp_sources').fetchone()[0],
-            'record_bytes': db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_records').fetchone()[0],
-            'snapshot_bytes': sum(db.execute(f'SELECT COALESCE(sum(length(document)),0) FROM {table}').fetchone()[0]
-                                  for table in ('nlp_snapshots', 'nlp_snapshot_source_pages')),
         }
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_report_sources'").fetchone():
+            values['record_bytes'] = db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_records').fetchone()[0]
+            values['snapshot_bytes'] = sum(
+                db.execute(f'SELECT COALESCE(sum(length(document)),0) FROM {table}').fetchone()[0]
+                for table in ('nlp_snapshots', 'nlp_snapshot_source_pages'))
+            return values
+
+        def total(table, fields, numeric=0):
+            costs = [f'coalesce(length(CAST({column} AS BLOB)),0)' for column in fields.split()]
+            expression = '+'.join(costs + [str(numeric * 8)])
+            return db.execute(f'SELECT coalesce(sum({expression}),0) FROM {table}').fetchone()[0]
+
+        count, size = db.execute('SELECT count(*),coalesce(sum(record_bytes),0) FROM nlp_report_sources').fetchone()
+        values['report_rows'] = count
+        values['record_bytes'] = size
+        values['literal_bytes'] = total('nlp_report_findings', 'literal_key phrase_id node_id')
+        values['snapshot_bytes'] = total(
+            'nlp_report_sources', 'account_ref message_id conversation_id source_ref source_version speaker_ref '
+            'status coverage contribution_id record_sha256 direction conversation_ref topic_coverage invalid_reason', 6)
+        values['snapshot_bytes'] += total('nlp_report_findings', 'account_ref message_id category_id task reason', 2)
+        return values
 
     @classmethod
     def verify_capacity_in(cls, db):

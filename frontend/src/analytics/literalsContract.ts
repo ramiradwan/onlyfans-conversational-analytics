@@ -1,8 +1,8 @@
 import { z } from 'zod';
 
-import type { FindingsBaseline } from './analyticsReadModel';
 import type { FindingsCategoryFilter, FindingsDirection } from './findingsContract';
-import { evidenceKey, questionEvidence } from './questionContract';
+import { publication, samePublication, type FindingsScope } from './findingsPublication';
+import { evidenceKey, reportEvidence } from './questionContract';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -37,11 +37,8 @@ const extraction = z.object({ task: z.literal('concept_mentions'), task_contract
 const row = z.object({ node_id: digest, type_id: identifier, ...label, ...support,
   literal_key: text.refine((s) => literalKey(s) === s) }).strict();
 const evidence = z.object({ node_id: digest, category_id: identifier, assessment: z.enum(['complete', 'partial']),
-  reference: questionEvidence.refine((r) => r.span != null) }).strict();
-const response = z.object({ schema_version: z.literal('analytics-literals.v1'),
-  account_ref: z.string().regex(/^a1:[0-9a-f]{64}$/), source_revision: count, projection_generation: count.min(1),
-  projection_digest: digest, canonical_content_digest: digest, graph_digest: digest, pipeline_revision: z.string().min(1),
-  pipeline_config_digest: digest, pipeline_identity_digest: digest, snapshot_sha256: digest, profile_sha256: digest,
+  reference: reportEvidence.refine((r) => r.span != null) }).strict();
+const response = z.object({ schema_version: z.literal('analytics-literals.v2'), publication,
   presentation: policy, requested_window: windowSchema, effective_window: windowSchema, direction: z.enum(['all', 'inbound', 'outbound']),
   conversation_ref: z.string().regex(/^c1:[0-9a-f]{64}$/).nullable(), category_filter: category.nullable(), node_id: digest.nullable(),
   availability: z.enum(['available', 'unavailable']), unavailable_reason: z.enum(['task_not_declared', 'not_prepared', 'capacity']).nullable(),
@@ -53,7 +50,7 @@ const response = z.object({ schema_version: z.literal('analytics-literals.v1'),
 export type LiteralFindings = z.infer<typeof response>;
 export type LiteralRow = LiteralFindings['row_page']['items'][number];
 export interface LiteralsRequest {
-  baseline: FindingsBaseline; direction: FindingsDirection; conversation_ref: string | null; category_filter: FindingsCategoryFilter | null;
+  baseline: FindingsScope; direction: FindingsDirection; conversation_ref: string | null; category_filter: FindingsCategoryFilter | null;
   row_offset: number; row_limit: number; evidence_offset: number; evidence_limit: number;
   node_id: string | null; expected_normalization_sha256: string | null;
 }
@@ -79,8 +76,8 @@ export function parseLiterals(value: unknown, request: LiteralsRequest): Literal
   const parsed = response.safeParse(value); if (!parsed.success) throw new LiteralsContractError();
   const r = parsed.data; const fail = () => { throw new LiteralsContractError(); };
   if ((request.node_id !== null || request.row_offset > 0 || request.evidence_offset > 0) && request.expected_normalization_sha256 === null) fail();
-  const { requested_window: window, ...identity } = request.baseline;
-  for (const [key, expected] of Object.entries(identity)) if (r[key as keyof LiteralFindings] !== expected) fail();
+  const { requested_window: window } = request.baseline;
+  if (!samePublication(r.publication, request.baseline)) fail();
   const start = window.start === null ? null : micros(window.start); const end = window.end === null ? null : micros(window.end);
   if (window.scope !== 'requested' || r.requested_window.scope !== window.scope || !sameTime(r.requested_window.start, window.start)
     || !sameTime(r.requested_window.end, window.end) || (start !== null && end !== null && start > end)
@@ -126,7 +123,8 @@ export function parseLiterals(value: unknown, request: LiteralsRequest): Literal
   let previousEvidence: LiteralFindings['evidence_page']['items'][number] | undefined;
   for (const e of r.evidence_page.items) {
     const at = micros(e.reference.sent_at); const key = JSON.stringify([e.node_id, e.category_id, evidenceKey(e.reference)]);
-    if (seen.has(key) || e.reference.account_ref !== r.account_ref || e.reference.source_revision !== r.source_revision
+    if (seen.has(key) || e.reference.account_ref !== r.publication.account_ref || e.reference.source_revision !== r.publication.source_revision
+      || e.reference.report_publication !== r.publication.publication_id
       || (request.conversation_ref !== null && e.reference.conversation_ref !== request.conversation_ref)
       || (request.node_id !== null && e.node_id !== request.node_id)
       || !task?.rows.some((x) => x.category_id === e.category_id && (e.assessment === 'complete' ? x.complete_supporting_messages : x.partial_supporting_messages) > 0)

@@ -396,13 +396,14 @@
     "tests/test_nlp_processing_publication.py": 6,
     "tests/test_nlp_profile_authentication.py": 6,
     "tests/test_nlp_profile_packaging.py": 8,
+    "tests/test_nlp_queue_changes.py": 7,
     "tests/test_nlp_read_erasure.py": 5,
     "tests/test_nlp_read_projection.py": 1,
-    "tests/test_nlp_reclamation.py": 2,
     "tests/test_nlp_record_validation.py": 7,
     "tests/test_nlp_recovery.py": 3,
     "tests/test_nlp_release_signing.py": 7,
     "tests/test_nlp_residence_connections.py": 7,
+    "tests/test_nlp_retired_queue.py": 7,
     "tests/test_nlp_runtime.py": 8,
     "tests/test_nlp_selection_fence.py": 7,
     "tests/test_nlp_shared_residence.py": 4,
@@ -478,6 +479,7 @@
     "tests/test_recurring_mentions.py": 3,
     "tests/test_recurring_mentions_preview.py": 7,
     "tests/test_recurring_mentions_progress.py": 7,
+    "tests/test_recurring_report_route.py": 7,
     "tests/test_redemption_journal_workspace.py": 3,
     "tests/test_reference_sql_component.py": 6,
     "tests/test_registered_continuation_context.py": 4,
@@ -488,6 +490,9 @@
     "tests/test_release_workflow_invocation.py": 3,
     "tests/test_removed_graph_endpoints.py": 5,
     "tests/test_reply_source_selection.py": 1,
+    "tests/test_report_erasure_owner.py": 7,
+    "tests/test_report_maintenance.py": 7,
+    "tests/test_report_scheduling.py": 7,
     "tests/test_resource_paths.py": 3,
     "tests/test_retention_ci_regressions.py": 3,
     "tests/test_retention_ingress_paths.py": 3,
@@ -645,7 +650,9 @@
     "tests/test_nlp_preparation_release.py": 3,
     "tests/test_nlp_preview_execution.py": 3,
     "tests/test_nlp_process_owners.py": 3,
+    "tests/test_nlp_queue_changes.py": 4,
     "tests/test_nlp_recovery.py": 5,
+    "tests/test_nlp_retired_queue.py": 2,
     "tests/test_optional_msix.py": 2,
     "tests/test_packaged_boot_dispatch.py": 3,
     "tests/test_packaged_runtime.py": 4,
@@ -660,8 +667,11 @@
     "tests/test_provisioning_claim_submission.py": 2,
     "tests/test_qualification_host_guard.py": 4,
     "tests/test_recurring_mentions_progress.py": 5,
+    "tests/test_recurring_report_route.py": 2,
     "tests/test_redemption_journal_workspace.py": 5,
     "tests/test_release_signing.py": 3,
+    "tests/test_report_erasure_owner.py": 1,
+    "tests/test_report_maintenance.py": 3,
     "tests/test_resource_paths.py": 1,
     "tests/test_saved_data_access.py": 5,
     "tests/test_source_replacement_reservations.py": 3,
@@ -732,40 +742,46 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "eb41709a43d13b7c17de7443a37b93d04578d5e830ed8cbd34b1b9afd0e8b8db",
+    "inventory_sha256": "9d5ff03c1aae1be25139e26e1a37b7621eac9eab6c526edf9004ba945d78fefc",
     "changes": {
       "full": {
         "added": [
-          "tests/test_nlp_residence_connections.py",
-          "tests/test_processing_file_security.py",
-          "tests/test_processing_replacement.py",
-          "tests/test_sqlite_kept_connections.py"
+          "tests/test_nlp_queue_changes.py",
+          "tests/test_nlp_retired_queue.py",
+          "tests/test_recurring_report_route.py",
+          "tests/test_report_erasure_owner.py",
+          "tests/test_report_maintenance.py",
+          "tests/test_report_scheduling.py"
         ],
-        "removed": [],
+        "removed": [
+          "tests/test_nlp_reclamation.py"
+        ],
         "modeled_load": {
-          "1": 2201,
-          "2": 1511,
-          "3": 1689,
-          "4": 4184,
-          "5": 2204,
-          "6": 2262,
-          "7": 1103,
-          "8": 1244
+          "1": 2186,
+          "2": 1492,
+          "3": 1644,
+          "4": 4159,
+          "5": 2199,
+          "6": 2205,
+          "7": 1050,
+          "8": 1237
         }
       },
       "platform": {
         "added": [
-          "tests/test_processing_file_security.py",
-          "tests/test_processing_replacement.py",
-          "tests/test_sqlite_kept_connections.py"
+          "tests/test_nlp_queue_changes.py",
+          "tests/test_nlp_retired_queue.py",
+          "tests/test_recurring_report_route.py",
+          "tests/test_report_erasure_owner.py",
+          "tests/test_report_maintenance.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 508,
-          "2": 499,
-          "3": 480,
-          "4": 509,
-          "5": 528
+          "1": 526,
+          "2": 536,
+          "3": 591,
+          "4": 531,
+          "5": 531
         }
       },
       "analytics": {

@@ -4,9 +4,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.analytics import nlp_read_projection
 from app.analytics.errors import ProjectionBackpressure, ProjectionStorageUnavailable, ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.query_runtime import QuestionResources
+from app.models.nlp_observations import ObservationLinksRequest
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import AuthContext
 from app.services import insights_service
@@ -20,29 +22,36 @@ def observation_policy():
         platform_creator_id='platform.synthetic', session_id='session.synthetic'))
 
 
-def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(monkeypatch):
-    from app.analytics import nlp_observation_read
+@pytest.fixture
+def observation():
+    return ObservationLinksRequest(request_version='analytics-findings-request.v1',
+        expected_publication_id='123456781234412381234567890abcde',
+        focus={'kind':'category','selection':{'task':'message_topics','category_id':'same'}})
 
+
+def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(
+        observation_policy, observation, monkeypatch):
     owner = QuestionResources(SimpleNamespace(), SimpleNamespace())
-    policy, request, result = object(), object(), object()
-    cancelled = lambda: False
+    policy, request, result = observation_policy, observation, object()
+    cancelled = Mock(return_value=False)
     calls = []
 
-    def read(resources, actual_policy, actual_request, *, cancellation_check):
+    def read(resources, actual_policy, actual_request, budget):
         assert resources is owner and actual_policy is policy and actual_request is request
-        assert cancellation_check is cancelled
+        budget.check()
+        cancelled.assert_called_once_with()
         assert owner._work._active_foreground == 1
         calls.append(True)
         return result
 
-    monkeypatch.setattr(nlp_observation_read, 'read', read)
+    monkeypatch.setattr(nlp_read_projection, 'read', read)
     try:
-        assert owner.observation_links(policy, request, cancellation_check=cancelled) is result
+        assert owner.findings(policy, request, cancellation_check=cancelled) is result
         assert owner._work._active_foreground == 0
         assert owner._slots.acquire(blocking=False) and owner._slots.acquire(blocking=False)
         try:
             with pytest.raises(ProjectionBackpressure):
-                owner.observation_links(policy, request)
+                owner.findings(policy, request)
         finally:
             owner._slots.release()
             owner._slots.release()
@@ -52,9 +61,9 @@ def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(monke
             assert owner._work._active_foreground == 1
             raise ProjectionUnavailable()
 
-        monkeypatch.setattr(nlp_observation_read, 'read', refuse)
+        monkeypatch.setattr(nlp_read_projection, 'read', refuse)
         with pytest.raises(ProjectionUnavailable):
-            owner.observation_links(policy, request)
+            owner.findings(policy, request)
         assert owner._work._active_foreground == 0
         assert owner._slots.acquire(blocking=False) and owner._slots.acquire(blocking=False)
         owner._slots.release()
@@ -68,47 +77,56 @@ def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(monke
 @pytest.mark.parametrize('error', [None, ProjectionUnavailable(building=True),
                                   ProjectionStorageUnavailable(), EvidenceUnavailable()])
 async def test_observation_service_cancellation_and_refusal_never_schedule(
-        observation_policy, monkeypatch, error):
-    callbacks, discarded = [], []
-    result, request = object(), object()
+        observation_policy, observation, monkeypatch, error):
+    result = object()
+    owner = QuestionResources(SimpleNamespace(), SimpleNamespace())
+    read_call = Mock(wraps=owner.findings)
+    discard = Mock(wraps=owner.discard)
+    monkeypatch.setattr(owner, 'findings', read_call)
+    monkeypatch.setattr(owner, 'discard', discard)
 
-    def read(policy, actual_request, *, cancellation_check):
-        assert policy is observation_policy and actual_request is request
-        assert cancellation_check() is False
-        callbacks.append(cancellation_check)
+    def read(resources, policy, actual_request, budget):
+        assert resources is owner and policy is observation_policy and actual_request is observation
+        budget.check()
         if error is not None:
             raise error
         return result
 
     forbidden = Mock(side_effect=AssertionError('unexpected recovery access'))
-    resources = SimpleNamespace(closed=False, observation_links=read,
-        discard=discarded.append, take_refresh=forbidden)
-    runtime = SimpleNamespace(questions=resources,
-        scheduler=SimpleNamespace(state=forbidden, request_recovery=forbidden),
+    monkeypatch.setattr(nlp_read_projection, 'read', read)
+    monkeypatch.setattr(owner, 'take_refresh', forbidden)
+    runtime = SimpleNamespace(questions=owner,
+        scheduler=SimpleNamespace(closed=False, state=forbidden, request_recovery=forbidden,
+                                  request_report_maintenance=forbidden),
         source=SimpleNamespace(account_revision=forbidden))
     monkeypatch.setattr(insights_service, 'analytics_runtime', lambda: runtime)
-    if error is None:
-        assert await insights_service.fetch_observation_links(observation_policy, request) is result
-        assert discarded == []
-    else:
-        with pytest.raises(type(error)) as raised:
-            await insights_service.fetch_observation_links(observation_policy, request)
-        assert raised.value is error
-        assert discarded == ['account.synthetic']
-    assert len(callbacks) == 1 and callbacks[0]() is True
-    forbidden.assert_not_called()
+    try:
+        if error is None:
+            assert await insights_service.fetch_findings(observation_policy, observation) is result
+            discard.assert_not_called()
+        else:
+            with pytest.raises(type(error)) as raised:
+                await insights_service.fetch_findings(observation_policy, observation)
+            assert raised.value is error
+            discard.assert_called_once_with('account.synthetic')
+        read_call.assert_called_once()
+        assert read_call.call_args.kwargs['cancellation_check']() is True
+        forbidden.assert_not_called()
+    finally:
+        owner.close()
+        assert owner.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_observation_service_rejects_closed_owner(observation_policy, monkeypatch):
+async def test_observation_service_rejects_closed_owner(observation_policy, observation, monkeypatch):
     monkeypatch.setattr(insights_service, 'analytics_runtime',
         lambda: SimpleNamespace(questions=SimpleNamespace(closed=True)))
     with pytest.raises(ProjectionUnavailable):
-        await insights_service.fetch_observation_links(observation_policy, object())
+        await insights_service.fetch_findings(observation_policy, observation)
 
 
 @pytest.mark.asyncio
-async def test_cancelled_observation_service_signals_abandoned_read(observation_policy, monkeypatch):
+async def test_cancelled_observation_service_signals_abandoned_read(observation_policy, observation, monkeypatch):
     import asyncio
     from threading import Event
 
@@ -124,9 +142,9 @@ async def test_cancelled_observation_service_signals_abandoned_read(observation_
         finally:
             finished.set()
 
-    resources = SimpleNamespace(closed=False, observation_links=read)
+    resources = SimpleNamespace(closed=False, findings=read)
     monkeypatch.setattr(insights_service, 'analytics_runtime', lambda: SimpleNamespace(questions=resources))
-    task = asyncio.create_task(insights_service.fetch_observation_links(observation_policy, object()))
+    task = asyncio.create_task(insights_service.fetch_findings(observation_policy, observation))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()

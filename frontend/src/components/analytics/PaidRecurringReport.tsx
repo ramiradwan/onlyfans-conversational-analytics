@@ -30,7 +30,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const pending = useRef<AbortController | null>(null);
   const focus = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
-  const currentQuoteKey = page && pageKey ? JSON.stringify([pageKey, page.snapshot_sha256]) : null;
+  const currentQuoteKey = page && pageKey ? JSON.stringify([pageKey, page.publication.publication_id]) : null;
   const showReport = complete || Boolean(current && held === current.enrollment_id);
   const known = data.kind !== undefined;
   useEffect(() => { if (known) onReady?.(); }, [known, onReady]);
@@ -56,7 +56,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       const evidence = await client.report({ baseline, normalization: page.normalization_sha256, phraseId: id,
         rowOffset: 0, evidenceOffset: 0, limit: 20 }, controller.signal);
       const item = evidence.evidence_page.items.find(candidate => candidate.phrase_id === id);
-      if (evidence.snapshot_sha256 !== page.snapshot_sha256 || !item) throw new Error('The saved quote changed.');
+      if (evidence.publication.publication_id !== page.publication.publication_id || !item) throw new Error('The saved quote changed.');
       const source = await resolveRecurringQuote(client, evidence, row, item.reference, controller.signal);
       if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source, error: false });
     } catch {
@@ -66,7 +66,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const visibleQuote = quote?.key === currentQuoteKey ? quote : null;
   const findings = page?.row_page.items.map(row => ({ id: row.phrase_id, phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
   const saved = <RecurringMentionsReport account={account} baseline={showReport && !page ? null : baseline} client={client}
-    onRefreshBaseline={analyticsStoreActions.refresh} initialPage={page} />;
+    onRefreshBaseline={analyticsStoreActions.refreshFindings} initialPage={page} />;
   const partialCount = frame.meter.progress || !frame.meter.value ? frame.meter.label : `${frame.meter.value} ${frame.meter.label}`;
 
   return <Box id="recurring-report" ref={focus} tabIndex={-1} sx={{ width: '100%', maxWidth: 840, mx: 'auto', minWidth: 0 }}>
