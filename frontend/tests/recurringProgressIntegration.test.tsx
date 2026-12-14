@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import resultExample from '../../shared/nlp/application/v1/fixtures/enrollment-result.json';
 import viewExample from '../../shared/nlp/application/v1/fixtures/enrollment-view.json';
-import { reportFixture } from './recurringMentionsFixture';
+import { normalization, phraseId, reportFixture } from './recurringMentionsFixture';
 import { expectedAccountRef } from '../src/analytics/questionContract';
 import { parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseRecurringProgress, type RecurringProgress } from '../src/analytics/recurringProgress';
@@ -121,9 +121,9 @@ describe('saved report progress', () => {
     const { client } = open(progress);
     // The click lands after the commit that shows the button and before that commit's passive effects run.
     await waitFor(() => fireEvent.click(screen.getByRole('button', { name: /item.*2 fans/ })));
-    const quote = client.report.mock.calls.find(([request]) => request.phraseId !== null);
-    expect(quote?.[1].aborted).toBe(false);
+    expect(client.evidence.mock.calls[0]?.[1].aborted).toBe(false);
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect(client.report).toHaveBeenCalledTimes(1);
   });
 
   it('opens the saved report automatically after publication acknowledges matching coverage', async () => {
@@ -416,22 +416,29 @@ describe('an opened full report', () => {
 
 describe('an early quote', () => {
   type Client = ReturnType<typeof open>['client'];
-  // The quote request is the report read for one phrase.
-  const quoteSignal = (client: Client) => client.report.mock.calls.find(([request]) => request.phraseId !== null)?.[1];
+  // The first evidence page can contain references only for other phrases.
+  function omitReference(client: Client) {
+    client.report.mockImplementationOnce(async request => {
+      const report = reportFixture(request);
+      for (const item of report.evidence_page.items) item.phrase_id = `sha256:${'7'.repeat(64)}`;
+      return parseRecurringReport(report, request);
+    });
+  }
   // A new publication replaces the saved report. The next page comes from a later snapshot once `page` resolves.
   function changeSnapshot(client: Client, page: Promise<void> = Promise.resolve()) {
     client.report.mockImplementation(async request => { await page; return finishedReport(request, 'gift'); });
     act(() => analyticsStore.setState({ publication: later }));
   }
-  // Quote requests wait for the returned answer. Page reads answer at once.
-  function holdQuote(client: Client) {
-    const answer = deferred<void>();
-    client.report.mockImplementation(async request => {
-      if (request.phraseId !== null) await answer.promise;
-      return parseRecurringReport(reportFixture(request), request);
-    });
-    return answer;
-  }
+
+  it('fetches a pinned phrase page only when the displayed page lacks its reference', async () => {
+    const { client } = open(progress);
+    omitReference(client);
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect(client.report).toHaveBeenCalledTimes(2);
+    expect(client.report.mock.calls[1][0]).toMatchObject({ phraseId, normalization, baseline: { publication_id: identity.publication_id } });
+    expect(client.evidence).toHaveBeenCalledTimes(1);
+  });
 
   it('closes at once when the saved snapshot changes and stays closed after the new page loads', async () => {
     const { client } = open(progress);
@@ -452,12 +459,14 @@ describe('an early quote', () => {
 
   it('cancels its pending request when the saved snapshot changes', async () => {
     const { client } = open(progress);
-    const answer = holdQuote(client);
+    const answer = deferred<void>();
+    client.evidence.mockImplementationOnce(async ref => { await answer.promise; return findingsSource(ref); });
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
     expect(screen.getByRole('dialog')).toBeTruthy();
-    expect(quoteSignal(client)?.aborted).toBe(false);
+    const signal = client.evidence.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
     changeSnapshot(client);
-    expect(quoteSignal(client)?.aborted).toBe(true);
+    expect(signal.aborted).toBe(true);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await act(async () => { answer.resolve(); });
     await waitFor(() => expect(client.evidence).toHaveBeenCalledTimes(1));
@@ -465,13 +474,22 @@ describe('an early quote', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('cancels its pending request on unmount', async () => {
+  it('cancels a pending phrase page on unmount before requesting the source', async () => {
     const { client } = open(progress);
-    holdQuote(client);
-    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    expect(quoteSignal(client)?.aborted).toBe(false);
+    omitReference(client);
+    const button = await screen.findByRole('button', { name: /item.*2 fans/ });
+    const answer = deferred<void>();
+    client.report.mockImplementationOnce(async request => {
+      await answer.promise;
+      return parseRecurringReport(reportFixture(request), request);
+    });
+    fireEvent.click(button);
+    const signal = client.report.mock.calls[1][1];
+    expect(signal.aborted).toBe(false);
     cleanup();
-    expect(quoteSignal(client)?.aborted).toBe(true);
+    expect(signal.aborted).toBe(true);
+    await act(async () => { answer.resolve(); });
+    expect(client.evidence).not.toHaveBeenCalled();
   });
 });
 

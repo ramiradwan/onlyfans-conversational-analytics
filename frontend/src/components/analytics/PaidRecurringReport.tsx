@@ -30,7 +30,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const pending = useRef<AbortController | null>(null);
   const focus = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
-  const currentQuoteKey = page && pageKey ? JSON.stringify([pageKey, page.publication.publication_id]) : null;
+  const currentQuoteKey = page ? pageKey : null;
   const showReport = complete || Boolean(current && held === current.enrollment_id);
   const known = data.kind !== undefined;
   useEffect(() => { if (known) onReady?.(); }, [known, onReady]);
@@ -53,8 +53,10 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
     pending.current = controller;
     setQuote({ key: currentQuoteKey, source: null, error: false });
     try {
-      const evidence = await client.report({ baseline, normalization: page.normalization_sha256, phraseId: id,
-        rowOffset: 0, evidenceOffset: 0, limit: 20 }, controller.signal);
+      const evidence = page.evidence_page.items.some(item => item.phrase_id === id) ? page
+        : await client.report({ baseline, normalization: page.normalization_sha256, phraseId: id,
+          rowOffset: 0, evidenceOffset: 0, limit: 20 }, controller.signal);
+      if (controller.signal.aborted) return;
       const item = evidence.evidence_page.items.find(candidate => candidate.phrase_id === id);
       if (evidence.publication.publication_id !== page.publication.publication_id || !item) throw new Error('The saved quote changed.');
       const source = await resolveRecurringQuote(client, evidence, row, item.reference, controller.signal);
