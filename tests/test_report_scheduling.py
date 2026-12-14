@@ -142,7 +142,10 @@ async def test_completion_spacing_includes_requests_during_a_continuation():
         await _eventually(lambda: len(work.runs) >= 3 and scheduler._reports.future is None)
         assert work.runs == ['first','second','first']
         assert scheduler.report_pending == 1
-        clock.advance(scheduler, .99)
+        # More commits during a read must neither publish immediately nor reset the deadline.
+        clock.advance(scheduler, 1)
+        scheduler.request_report_maintenance('first')
+        clock.advance(scheduler, 1.99)
         await asyncio.sleep(.03)
         assert len(work.runs) == 3
         clock.advance(scheduler, .02)
@@ -213,7 +216,7 @@ async def test_retry_delay_survives_ticks_and_resets_after_progress(fault):
         await quiet(scheduler)
         recovered = False
         scheduler.request_report_maintenance('bad')
-        clock.advance(scheduler, 1)
+        clock.advance(scheduler, scheduling.REPORT_SPACING_SECONDS)
         await _eventually(lambda: work.runs.count('bad') == 10 and scheduler._reports.future is None)
         assert scheduler._reports.entries['bad'].due == clock()+1
     finally:
