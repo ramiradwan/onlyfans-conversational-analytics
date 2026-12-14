@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import LocalSQLite
+from app.persistence.database import LocalSQLite, ProjectionsSQLite
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -567,6 +567,11 @@ class MigrationRunner:
                     ContributionRepository.verify_capacity_in(connection)
                 except ValueError as error:
                     raise MigrationError("canonical capacity verification failed") from error
+            elif migration.name == "findings_capacity":
+                try:
+                    ProjectionsSQLite.verify_capacity_in(connection)
+                except ValueError as error:
+                    raise MigrationError("findings capacity verification failed") from error
             connection.commit()
         except BaseException:
             if connection.in_transaction:

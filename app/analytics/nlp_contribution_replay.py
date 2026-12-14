@@ -13,6 +13,7 @@ from app.models.knowledge_contributions import SourceMemberSpec
 from app.models.knowledge_contributions import record_digest
 from app.nlp.profiles import read_profile
 from app.persistence.contributions import _load
+from app.persistence.database import capacity_values
 
 
 def replay_contribution(repository, findings, contribution_id, *, policy, after_ordinal=-1, limit=PAGE_SIZE):
@@ -40,6 +41,8 @@ def replay_contribution(repository, findings, contribution_id, *, policy, after_
                     or read_profile(state['profile_json']).identity_digest() != profile.identity_digest()):
                 raise ValueError('knowledge_replay_profile_unavailable')
             changed = captured = 0
+            inventory_changed = False
+            capacity = None
             cursor = after_ordinal
             for row in rows:
                 budget.check()
@@ -80,21 +83,33 @@ def replay_contribution(repository, findings, contribution_id, *, policy, after_
                 existing = db.execute('SELECT document FROM nlp_records WHERE account_ref=? AND record_digest=?', (ref, key)).fetchone()
                 if existing and bytes(existing[0]) != raw:
                     raise ValueError('knowledge_replay_record_corrupt')
-                if not existing:
-                    used = db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_records').fetchone()[0]
-                    if used + len(raw) > MAX_RECORD_STORAGE:
+                identity = (ref, member.source.source_ref)
+                source = db.execute('SELECT source_version,speaker_ref,conversation_id,message_id FROM nlp_sources '
+                                    'WHERE account_ref=? AND source_ref=?', identity).fetchone()
+                if capacity is None and (existing is None or source is None):
+                    capacity = capacity_values(db, 'analytics_capacity')
+                if existing is None:
+                    capacity['record_bytes'] += len(raw)
+                    if capacity['record_bytes'] > MAX_RECORD_STORAGE:
                         raise ValueError('nlp_record_storage_limit')
-                if (not db.execute('SELECT 1 FROM nlp_sources WHERE account_ref=? AND source_ref=?', (ref, member.source.source_ref)).fetchone()
-                        and db.execute('SELECT count(*) FROM nlp_sources').fetchone()[0] >= MAX_LOCATORS):
-                    raise ValueError('nlp_locator_storage_limit')
-                db.execute('INSERT OR IGNORE INTO nlp_records VALUES(?,?,?)', (ref, key, raw))
+                    db.execute('INSERT INTO nlp_records VALUES(?,?,?)', (ref, key, raw))
+                if source is None:
+                    capacity['source_rows'] += 1
+                    if capacity['source_rows'] > MAX_LOCATORS:
+                        raise ValueError('nlp_locator_storage_limit')
                 bind_origin()
                 captured += bool(capture_literals())
-                db.execute("INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,conversation_id,message_id,lane) "
-                    "VALUES(?,?,?,?,?,?,'backfill') ON CONFLICT(account_ref,source_ref) DO UPDATE SET "
-                    'source_version=excluded.source_version,speaker_ref=excluded.speaker_ref,conversation_id=excluded.conversation_id,message_id=excluded.message_id',
-                    (ref, member.source.source_ref, member.source.source_version, member.source.speaker_ref,
-                     member.location.conversation_id, member.location.message_id))
+                values = (member.source.source_version, member.source.speaker_ref,
+                          member.location.conversation_id, member.location.message_id)
+                if source is None:
+                    inventory_changed = True
+                    db.execute("INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,"
+                               "conversation_id,message_id,lane) VALUES(?,?,?,?,?,?,'backfill')", identity + values)
+                elif tuple(source) != values:
+                    # Only the version and speaker contribute to a registered source's digest.
+                    inventory_changed |= tuple(source)[:2] != values[:2]
+                    db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,conversation_id=?,message_id=? '
+                               'WHERE account_ref=? AND source_ref=?', values + identity)
                 db.execute("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,state,lane,record_digest) "
                     "VALUES(?,?,?,?,?,'done','backfill',?) ON CONFLICT(account_ref,source_ref) DO UPDATE SET "
                     "source_version=excluded.source_version,selection_epoch=excluded.selection_epoch,admission_epoch=excluded.admission_epoch,"
@@ -102,8 +117,9 @@ def replay_contribution(repository, findings, contribution_id, *, policy, after_
                     (ref, member.source.source_ref, member.source.source_version, state['selection_epoch'], state['admission_epoch'], key))
                 changed += 1
             if changed:
+                inventory = inventory_digest(db, ref) if inventory_changed else state['inventory_digest']
                 db.execute('UPDATE nlp_accounts SET completion_revision=completion_revision+1,availability_revision=availability_revision+1,'
-                    'notification_revision=notification_revision+1,inventory_digest=? WHERE account_ref=?', (inventory_digest(db, ref), ref))
+                    'notification_revision=notification_revision+1,inventory_digest=? WHERE account_ref=?', (inventory, ref))
             elif captured:
                 db.execute('UPDATE nlp_accounts SET availability_revision=availability_revision+1,'
                     'notification_revision=notification_revision+1 WHERE account_ref=?', (ref,))

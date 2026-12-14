@@ -285,6 +285,7 @@
     "tests/test_exclusive_resource.py": 3,
     "tests/test_extension_storage.py": 5,
     "tests/test_final_visibility_runtime.py": 6,
+    "tests/test_findings_capacity.py": 7,
     "tests/test_findings_erasure.py": 1,
     "tests/test_first_run_configuration.py": 3,
     "tests/test_focused_insertion_diagnostic.py": 4,
@@ -618,6 +619,7 @@
     "tests/test_desktop_shutdown.py": 2,
     "tests/test_engineering_attestation.py": 3,
     "tests/test_exclusive_resource.py": 5,
+    "tests/test_findings_capacity.py": 1,
     "tests/test_first_run_configuration.py": 1,
     "tests/test_grant_verifier.py": 1,
     "tests/test_hosted_origin_resolution.py": 2,
@@ -723,11 +725,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "e1cdf809284b04dcf47541a5d928be8f7e4f7e3443f5912ff98a3c315ff5fd18",
+    "inventory_sha256": "da25bb7f9e314c8831c88f15e5f297473313f4ca1fe25f83f064b90e0fca7f84",
     "changes": {
       "full": {
         "added": [
-          "tests/test_knowledge_capacity.py"
+          "tests/test_findings_capacity.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -743,11 +745,11 @@
       },
       "platform": {
         "added": [
-          "tests/test_knowledge_capacity.py"
+          "tests/test_findings_capacity.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 450,
+          "1": 464,
           "2": 499,
           "3": 478,
           "4": 509,

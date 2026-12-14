@@ -845,7 +845,12 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
             return [dict(row) for row in rows], content_stamp(db)
 
     before, stamp = read(prior_erasure_store)
-    current = ProjectionsDatabase(prior_erasure_store.path)
+    # Check the data-only upgrade first, before later schema changes.
+    import shutil
+    catalog = prior_erasure_store.path.parent / "prior"
+    source = Path(__file__).resolve().parents[1] / "app/analytics/sql/0036_completed_erasure_positions.sql"
+    shutil.copyfile(source, catalog / source.name)
+    current = ProjectionsDatabase(prior_erasure_store.path, migrations_dir=catalog)
     rows, updated = read(current)
     assert rows == [
         dict(row, cursor="[]", record_cursor="") if row["phase"] == "complete" else row
@@ -853,14 +858,17 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     ]
     assert updated[:3] == stamp[:3]
     assert updated[3] == stamp[3] + 3
-    assert read(ProjectionsDatabase(current.path)) == (rows, updated)
+    assert read(ProjectionsDatabase(current.path, migrations_dir=catalog)) == (rows, updated)
+    latest, stamp = read(ProjectionsDatabase(current.path))
+    assert latest == rows and stamp[:2] == updated[:2]
+    assert stamp[2] != updated[2] and stamp[3] == updated[3]
 
 
 @pytest.mark.parametrize("whole, restart", [
     (False, None), (False, "index"), (False, "scan"), (False, "erase"),
     (True, None), (True, "index"), (True, "erase"),
 ])
-def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_store, whole, restart):
+def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_store, whole, restart, monkeypatch):
     from copy import copy
     from dataclasses import replace
     from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
@@ -879,8 +887,13 @@ def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_sto
     store = open_store(prior_erasure_store if restart else fixture.stores.database)
     try:
         f.stores = replace(fixture.stores, projections=store, database=store.database)
-        analysis, _, _ = runner(f)
-        assert analysis.process_one(ACCOUNT) and analysis.process_one(ACCOUNT)
+        with monkeypatch.context() as prior:
+            if restart:
+                # The pre-upgrade writer used full sums on catalog 35.
+                prior.setattr("app.analytics.nlp_findings_store.capacity_values",
+                              lambda db, table: prior_erasure_store.scan_capacity(db))
+            analysis, _, _ = runner(f)
+            assert analysis.process_one(ACCOUNT) and analysis.process_one(ACCOUNT)
         if whole:
             delete_all(f)
         else:

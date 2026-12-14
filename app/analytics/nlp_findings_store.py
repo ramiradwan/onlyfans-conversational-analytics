@@ -15,6 +15,7 @@ from app.analytics.evidence_contracts import EvidenceMessage
 from app.analytics.opaque_refs import account_ref, participant_ref
 from app.analytics.nlp_record_validation import validate_source_bound_record
 from app.nlp import v2
+from app.persistence.database import capacity_values
 from app.nlp.contracts import SourceBinding
 from app.nlp.profiles import TASK_CONTRACTS, read_profile
 
@@ -381,7 +382,7 @@ class FindingsStore:
             (ref, epoch),
         )
         if state is None:
-            if db.execute('SELECT count(*) FROM nlp_accounts').fetchone()[0] >= MAX_ACCOUNTS:
+            if capacity_values(db, 'analytics_capacity')['account_rows'] >= MAX_ACCOUNTS:
                 raise ValueError('nlp_account_limit')
             db.execute(
                 "INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,?,?,?)",
@@ -573,7 +574,7 @@ class FindingsStore:
                 old = db.execute('SELECT source_version,speaker_ref FROM nlp_sources WHERE account_ref=? AND source_ref=?',(ref,binding.source_ref)).fetchone()
                 if not old:
                     if source_count is None:
-                        source_count = db.execute('SELECT count(*) FROM nlp_sources').fetchone()[0]
+                        source_count = capacity_values(db, 'analytics_capacity')['source_rows']
                     if source_count >= MAX_LOCATORS:
                         raise ValueError('nlp_locator_storage_limit')
                     source_count += 1
@@ -581,20 +582,14 @@ class FindingsStore:
                 inventory_changed = inventory_changed or changed
                 if old and changed:
                     db.execute('DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?',(ref,binding.source_ref))
-                db.execute(
-                    "INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,conversation_id,message_id,seen_epoch,lane) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_ref,source_ref) "
-                    "DO UPDATE SET source_version=excluded.source_version,speaker_ref=excluded.speaker_ref,"
-                    "conversation_id=excluded.conversation_id,message_id=excluded.message_id,seen_epoch=excluded.seen_epoch,lane=excluded.lane",
-                    (
-                        ref,
-                        binding.source_ref,
-                        binding.source_version,
-                        binding.speaker_ref,
-                        *location,
-                        state["scan_epoch"],
-                        lane,
-                    ),
-                )
+                values = (binding.source_version, binding.speaker_ref, *location, state['scan_epoch'], lane,
+                          ref, binding.source_ref)
+                if old:
+                    db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,conversation_id=?,message_id=?,'
+                               'seen_epoch=?,lane=? WHERE account_ref=? AND source_ref=?', values)
+                else:
+                    db.execute('INSERT INTO nlp_sources(source_version,speaker_ref,conversation_id,message_id,'
+                               'seen_epoch,lane,account_ref,source_ref) VALUES(?,?,?,?,?,?,?,?)', values)
                 if db.execute('PRAGMA user_version').fetchone()[0] >= 30:
                     metadata = encoded({'reference': source.reference().model_dump(mode='json'),
                         'direction': source.direction, 'location': source.location.model_dump(mode='json')})
@@ -745,9 +740,14 @@ class FindingsStore:
             state = db.execute('SELECT profile_json FROM nlp_accounts WHERE account_ref=?',(claim.account_ref,)).fetchone()
             if read_profile(state[0]).identity_digest()!=profile.identity_digest():
                 raise ValueError('nlp_profile_stale')
-            if db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_records').fetchone()[0] + len(raw) > MAX_RECORD_STORAGE:
+            if capacity_values(db, 'analytics_capacity')['record_bytes'] + len(raw) > MAX_RECORD_STORAGE:
                 raise ValueError('nlp_record_storage_limit')
-            db.execute('INSERT OR IGNORE INTO nlp_records VALUES(?,?,?)',(claim.account_ref,key,raw))
+            previous = db.execute('SELECT document FROM nlp_records WHERE account_ref=? AND record_digest=?',
+                                  (claim.account_ref, key)).fetchone()
+            if previous is None:
+                db.execute('INSERT INTO nlp_records VALUES(?,?,?)', (claim.account_ref, key, raw))
+            elif bytes(previous[0]) != raw:
+                raise ValueError('nlp_record_corrupt')
             from app.analytics.nlp_literals import capture_record, LiteralUnavailable, LiteralIntegrityError
             try:
                 capture_record(db, profile, source, record, key)
@@ -876,10 +876,7 @@ class FindingsStore:
             if current is None or current['mode'] in ('withdrawn','removed') or any(current[k]!=state[k] for k in fields):
                 raise ValueError('nlp_snapshot_stale')
             exists=db.execute('SELECT 1 FROM nlp_snapshots WHERE account_ref=? AND snapshot_id=?',(ref,key)).fetchone()
-            used = db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_snapshots').fetchone()[0]
-            supports_pages = db.execute('PRAGMA user_version').fetchone()[0] >= 30
-            if supports_pages:
-                used += db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_snapshot_source_pages').fetchone()[0]
+            used = capacity_values(db, 'analytics_capacity')['snapshot_bytes']
             if not exists and used + len(document) + sum(map(len,source_pages)) > MAX_SNAPSHOT_STORAGE and 'read_inventory' in value:
                 # Optional read metadata cannot make otherwise admissible core input fail.
                 value.pop('read_inventory')
@@ -889,11 +886,11 @@ class FindingsStore:
                 exists = db.execute('SELECT 1 FROM nlp_snapshots WHERE account_ref=? AND snapshot_id=?',(ref,key)).fetchone()
             if not exists and used + len(document) > MAX_SNAPSHOT_STORAGE:
                 raise ValueError('nlp_snapshot_storage_limit')
-            db.execute('INSERT OR IGNORE INTO nlp_snapshots VALUES(?,?,?)',(ref,key,document))
-            if supports_pages and not exists:
+            if not exists:
+                db.execute('INSERT INTO nlp_snapshots VALUES(?,?,?)', (ref,key,document))
                 db.executemany('INSERT INTO nlp_snapshot_source_pages(account_ref,snapshot_id,ordinal,document) VALUES(?,?,?,?)',
                     [(ref,key,index,page) for index,page in enumerate(source_pages)])
-            elif supports_pages and source_pages:
+            elif source_pages:
                 stored = db.execute('SELECT ordinal,document FROM nlp_snapshot_source_pages WHERE account_ref=? AND snapshot_id=? ORDER BY ordinal',(ref,key)).fetchall()
                 if [(r[0],bytes(r[1])) for r in stored] != list(enumerate(source_pages)):
                     raise ValueError('nlp_read_page_invalid')
