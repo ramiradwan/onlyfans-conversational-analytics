@@ -558,10 +558,16 @@ class MigrationRunner:
         INSERT INTO schema_migrations(version, name, checksum, applied_at)
         VALUES ({migration.version}, '{name}', '{checksum}', '{applied_at}');
         PRAGMA user_version = {migration.version};
-        COMMIT;
         """
         try:
             connection.executescript(script)
+            if migration.name == "knowledge_capacity_accounting":
+                from app.persistence.contributions import ContributionRepository
+                try:
+                    ContributionRepository.verify_capacity_in(connection)
+                except ValueError as error:
+                    raise MigrationError("canonical capacity verification failed") from error
+            connection.commit()
         except BaseException:
             if connection.in_transaction:
                 connection.rollback()

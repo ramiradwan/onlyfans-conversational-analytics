@@ -535,6 +535,7 @@
     "tests/test_integrity_upgrade_lifecycle.py": 4,
     "tests/test_integrity_verification_bounds.py": 3,
     "tests/test_json_validation_header.py": 1,
+    "tests/test_knowledge_capacity.py": 2,
     "tests/test_knowledge_contributions.py": 4,
     "tests/test_licensed_analytics_pipeline.py": 1,
     "tests/test_live_socket_capture_policy.py": 3,
@@ -936,6 +937,10 @@
       {
         "selector": "tests/test_private_file_memory.py",
         "reason": "Mandatory Windows native private-file ACL memory regression; intentionally also covered by production boot."
+      },
+      {
+        "selector": "tests/test_knowledge_capacity.py",
+        "reason": "Encrypted SQLite keeps canonical storage and job limits exact across competing writes, migrations, cascades and recovery on Windows."
       },
       {
         "selector": "tests/test_knowledge_contributions.py",
@@ -1460,6 +1465,7 @@
     "tests/test_installed_text_analysis_pair.py": 1,
     "tests/test_installed_text_analysis_reissue.py": 3,
     "tests/test_knowledge_contributions.py": 2,
+    "tests/test_knowledge_capacity.py": 2,
     "tests/test_local_database_encryption.py": 3,
     "tests/test_lost_enrollment_evidence.py": 1,
     "tests/test_msix_nlp_preparation.py": 1,

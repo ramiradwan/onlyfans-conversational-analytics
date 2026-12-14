@@ -182,7 +182,7 @@ class TextAnalysisPreviewStore:
                        (receipt.job_id, request_raw, _sha(request_raw)))
             db.execute('INSERT INTO text_analysis_preview_capsules VALUES(?,?,?)',
                        (receipt.job_id, raw, _sha(raw)))
-            if self.repository._storage(db) > self.repository.max_storage_bytes:
+            if self.repository._capacity(db)[1] > self.repository.max_storage_bytes:
                 raise ValueError('knowledge_storage_full')
             return self.read_in(db, receipt.job_id, policy=policy)
 

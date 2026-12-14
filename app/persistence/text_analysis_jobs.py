@@ -288,7 +288,7 @@ class TextAnalysisJobStore:
                 raise ValueError('text_analysis_enrollment_conflict')
             self._read_scope(old, policy)
             return EnrollmentReceipt(enrollment_id=old['enrollment_id'], state=old['state'])
-        if self.repository._storage(db) + len(raw) + len(intent.run_context) > self.repository.max_storage_bytes:
+        if self.repository._capacity(db)[1] + len(raw) + len(intent.run_context) > self.repository.max_storage_bytes:
             raise ValueError('knowledge_storage_full')
         enrollment_id = str(uuid4())
         db.execute('INSERT INTO text_analysis_enrollments VALUES(?,?,?,?,?,?,?,?,?,?)',
@@ -384,7 +384,7 @@ class TextAnalysisJobStore:
             return output
         self.repository._attempt(row, token)
         self.repository._write_scope(db, spec, policy, 'commit')
-        if self.repository._storage(db) + len(frame) > self.repository.max_storage_bytes:
+        if self.repository._capacity(db)[1] + len(frame) > self.repository.max_storage_bytes:
             raise ValueError('knowledge_storage_full')
         db.execute('INSERT INTO text_analysis_preview_outputs VALUES(?,?,?,?,?,?)',
                    (spec.contribution_id, token.job_id, frame, hashlib.sha256(frame).hexdigest(),
