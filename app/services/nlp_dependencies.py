@@ -208,9 +208,9 @@ class DependencyService:
         self.clock_floor = int(now)
         return int(now)
 
-    def _authority(self, *, fresh=False):
+    def _authority(self, *, fresh=False, connections=None):
         require(not self.blocked, 'nlp_dependency_unavailable')
-        return self._validate_authority(self.persistence.authority(), fresh=fresh)
+        return self._validate_authority(self.persistence.authority(connections=connections), fresh=fresh)
 
     def _validate_authority(self, state, *, fresh=False):
         require(not self.blocked, 'nlp_dependency_unavailable')
@@ -260,9 +260,9 @@ class DependencyService:
         require(matches[0].profile_sha256 not in state['withdrawals'], 'nlp_profile_withdrawn')
         return matches[0]
 
-    def _admit_release(self, profile, *, fresh=False):
+    def _admit_release(self, profile, *, fresh=False, connections=None):
         self._running()
-        state, _ = self._authority(fresh=fresh)
+        state, _ = self._authority(fresh=fresh, connections=connections)
         digest = profile.identity_digest()
         require(digest not in state['withdrawals'], 'nlp_profile_withdrawn')
         require(self.approvals is not None and self.engine is not None
@@ -274,8 +274,8 @@ class DependencyService:
             self.persistence.update(lambda current: {**current, 'clock_high_water': self._now(current)})
         return state['epoch']
 
-    def _admit(self, profile, *, fresh=False):
-        epoch = self._admit_release(profile, fresh=fresh)
+    def _admit(self, profile, *, fresh=False, connections=None):
+        epoch = self._admit_release(profile, fresh=fresh, connections=connections)
         require(self.engine.current(profile.components[0].engine), 'nlp_engine_unavailable')
         return epoch
 
@@ -296,10 +296,10 @@ class DependencyService:
             self._admit(profile, fresh=fresh)
             self._require_preparation(profile)
 
-    def ready(self, profile):
+    def ready(self, profile, *, connections=None):
         with self.gate:
             try:
-                self._admit(profile)
+                self._admit(profile, connections=connections)
                 return profile.identity_digest() in self.available
             except (ValueError, OSError, TypeError):
                 return False
@@ -342,7 +342,7 @@ class DependencyService:
             yield
 
     @contextmanager
-    def retain(self, profile, *, binding=None, attempt=None, allowance=None):
+    def retain(self, profile, *, binding=None, attempt=None, allowance=None, connections=None):
         """Keep one lazy worker and at most one prepared component in this scope."""
         self._require_execution_owner(profile)
         require_findings_execution()
@@ -353,8 +353,8 @@ class DependencyService:
             from app.services.text_analysis_execution import LicensedFindingsBinding
             if type(binding) is LicensedFindingsBinding:
                 require(binding.profile == profile and attempt is None, 'nlp_execution_scope_invalid')
-                self.execution_owner.authorize_binding(binding, binding.locator.creator_account_id)
-                with binding.execution._fence('resume'):
+                self.execution_owner.authorize_binding(binding, binding.locator.creator_account_id, connections=connections)
+                with binding.execution._fence('resume', connections=connections):
                     pass
             elif type(binding) is PreviewFindingsBinding:
                 from app.services.text_analysis_preview import preview_service
@@ -380,7 +380,8 @@ class DependencyService:
                 if current_cancelled is not None and full_form()():
                     return True
                 with self.gate:
-                    self._admit(profile)
+                    local = connections if connections and connections.thread is threading.current_thread() else None
+                    self._admit(profile, connections=local)
                 return False
 
             def stopped(capped):

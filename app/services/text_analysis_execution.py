@@ -204,7 +204,7 @@ class TextAnalysisExecutionService:
                 locator.principal_id, locator.enrollment_id, locator.mode_version):
             raise EnrollmentBindingSuperseded()
 
-    def authorize_binding(self, binding, account):
+    def authorize_binding(self, binding, account, *, connections=None):
         if type(binding) is not LicensedFindingsBinding or account != binding.locator.creator_account_id:
             raise ValueError('text_analysis_binding_invalid')
         with self.dependencies.gate:
@@ -216,7 +216,7 @@ class TextAnalysisExecutionService:
                 raise ValueError('text_analysis_binding_invalid')
             baseline, original = binding.identity_policy, binding.capsule.identity
             authorized_account(baseline, account)
-            with self.authentication.database.read() as auth_db:
+            with self.authentication.database.read(connections=connections) as auth_db:
                 if (not self.authentication.runtime_policy_is_current_in(auth_db, baseline, now=self.authentication._clock())
                         or any(self.authentication._scope_is_revoked(auth_db, RevocationKey(kind, value)) for kind, value in (
                             (RevocationScopeType.PRINCIPAL, original.principal_id),
@@ -224,7 +224,7 @@ class TextAnalysisExecutionService:
                             (RevocationScopeType.INSTALLATION, original.installation_id)))):
                     raise RuntimeAuthorizationDenied('text_analysis_identity_unavailable')
             locator = binding.locator
-            with self.repository.database.read() as db:
+            with self.repository.database.read(connections=connections) as db:
                 self.repository._owned_connection(db)
                 # Bodies are immutable and were validated when this binding was created.
                 row = db.execute('SELECT c.principal_id,c.enrollment_id,c.mode_version,'

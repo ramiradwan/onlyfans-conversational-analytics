@@ -402,6 +402,7 @@
     "tests/test_nlp_record_validation.py": 7,
     "tests/test_nlp_recovery.py": 3,
     "tests/test_nlp_release_signing.py": 7,
+    "tests/test_nlp_residence_connections.py": 7,
     "tests/test_nlp_runtime.py": 8,
     "tests/test_nlp_selection_fence.py": 7,
     "tests/test_nlp_shared_residence.py": 4,
@@ -432,6 +433,8 @@
     "tests/test_prefix_update_attribution.py": 3,
     "tests/test_private_file_memory.py": 3,
     "tests/test_process_lifetime.py": 3,
+    "tests/test_processing_file_security.py": 7,
+    "tests/test_processing_replacement.py": 7,
     "tests/test_projection_activation.py": 4,
     "tests/test_projection_backup_restore_retention.py": 4,
     "tests/test_projection_currentness.py": 3,
@@ -519,6 +522,7 @@
     "tests/test_sqlite_canonical_persistence.py": 3,
     "tests/test_sqlite_connection_lifecycle.py": 3,
     "tests/test_sqlite_graph_store.py": 3,
+    "tests/test_sqlite_kept_connections.py": 7,
     "tests/test_sqlite_projection_store.py": 3,
     "tests/test_stale_reference_revision.py": 6,
     "tests/test_startup_maintenance.py": 3,
@@ -648,6 +652,8 @@
     "tests/test_packaging_build_mode.py": 4,
     "tests/test_packaging_smoke.py": 2,
     "tests/test_private_file_memory.py": 3,
+    "tests/test_processing_file_security.py": 1,
+    "tests/test_processing_replacement.py": 3,
     "tests/test_protected_authority_setup.py": 4,
     "tests/test_protected_browser_recovery_owner.py": 1,
     "tests/test_provisioning_binding_acquisition.py": 3,
@@ -663,6 +669,7 @@
     "tests/test_sqlite_backup.py": 4,
     "tests/test_sqlite_canonical_persistence.py": 1,
     "tests/test_sqlite_connection_lifecycle.py": 2,
+    "tests/test_sqlite_kept_connections.py": 5,
     "tests/test_startup_maintenance.py": 2,
     "tests/test_targeted_visibility_benchmark.py": 1,
     "tests/test_text_analysis_client.py": 3,
@@ -725,11 +732,14 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "da25bb7f9e314c8831c88f15e5f297473313f4ca1fe25f83f064b90e0fca7f84",
+    "inventory_sha256": "eb41709a43d13b7c17de7443a37b93d04578d5e830ed8cbd34b1b9afd0e8b8db",
     "changes": {
       "full": {
         "added": [
-          "tests/test_findings_capacity.py"
+          "tests/test_nlp_residence_connections.py",
+          "tests/test_processing_file_security.py",
+          "tests/test_processing_replacement.py",
+          "tests/test_sqlite_kept_connections.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -739,21 +749,23 @@
           "4": 4184,
           "5": 2204,
           "6": 2262,
-          "7": 1099,
+          "7": 1103,
           "8": 1244
         }
       },
       "platform": {
         "added": [
-          "tests/test_findings_capacity.py"
+          "tests/test_processing_file_security.py",
+          "tests/test_processing_replacement.py",
+          "tests/test_sqlite_kept_connections.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 464,
+          "1": 508,
           "2": 499,
-          "3": 478,
+          "3": 480,
           "4": 509,
-          "5": 462
+          "5": 528
         }
       },
       "analytics": {

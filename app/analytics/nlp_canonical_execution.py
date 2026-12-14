@@ -61,17 +61,17 @@ class CanonicalFindingsExecution:
                 or lifecycle.canonical_database is not repository.database):
             raise ValueError('nlp_canonical_owner_invalid')
 
-    def _fence(self, phase):
-        return self.authority_store.transition_fence(self.policy, self.context, kind='license', phase=phase,
+    def _fence(self, phase, *, connections=None):
+        return self.authority_store.transition_fence(self.policy, self.context, kind='license', phase=phase, connections=connections,
             evidence=self.evidence, lifecycle=self.lifecycle, fixture_only=self.fixture_only)
 
-    def begin(self, profile, original, *, lease_seconds):
+    def begin(self, profile, original, *, lease_seconds, connections=None):
         if (original.account_id != self.context.creator_account_id
                 or profile.identity_digest() != self.context.algorithm_profile_sha256):
             raise ValueError('nlp_canonical_selection_mismatch')
         member = SourceMemberSpec(ordinal=0, location=original.location.model_dump(), source=source_binding(original),
             source_revision=original.source_revision, text_sha256=hashlib.sha256(original.text.encode('utf-8')).hexdigest())
-        with self.repository.database.transaction() as db:
+        with self.repository.database.transaction(connections=connections) as db:
             existing = self.jobs.find_child_in(db, self.enrollment_id, member, policy=self.policy)
             if existing is not None:
                 if existing.state == 'result_deleted':
@@ -85,7 +85,7 @@ class CanonicalFindingsExecution:
                     return CanonicalWork(existing.job_id, existing.contribution_id, None, None, False, existing.terminal_reason)
         plan = SourceScopedPlan(**self.parameters.model_dump(mode='python'), input=SourceScopedInput(
             canonical_revision=member.source_revision, inventory_sha256=inventory_digest((member,))))
-        with self._fence('prepare') as policy, self.repository.database.transaction() as db:
+        with self._fence('prepare', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             receipt = self.jobs.prepare_child_in(db, self.enrollment_id, plan, (member,),
                 profile_bytes=canonical_bytes(profile), policy=policy)
             if receipt.state == 'failed':
@@ -97,7 +97,7 @@ class CanonicalFindingsExecution:
             retained = self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
         if retained.state == 'committed':
             return CanonicalWork(receipt.job_id, receipt.contribution_id, None, retained.staged_record, True)
-        with self._fence('start') as policy, self.repository.database.transaction() as db:
+        with self._fence('start', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             self.jobs.activate_in(db, receipt.job_id, policy=policy)
             retained = self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
             if retained.state == 'committed':
@@ -108,18 +108,18 @@ class CanonicalFindingsExecution:
                 lease_seconds=lease_seconds, policy=policy)
             return CanonicalWork(receipt.job_id, receipt.contribution_id, token, retained.staged_record, False)
 
-    def check(self, work):
+    def check(self, work, *, connections=None):
         if work.sealed or work.attempt is None:
             raise ValueError('nlp_canonical_attempt_missing')
-        with self._fence('resume') as policy, self.repository.database.transaction() as db:
+        with self._fence('resume', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             return self.repository.read_execution_member_in(db, work.job_id, policy=policy, attempt=work.attempt)
 
-    def seal(self, work, frame=None):
+    def seal(self, work, frame=None, *, connections=None):
         if work.sealed:
             return
         if work.attempt is None:
             raise ValueError('nlp_canonical_attempt_missing')
-        with self._fence('commit') as policy, self.repository.database.transaction() as db:
+        with self._fence('commit', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             if frame is not None:
                 self.repository.stage_member_in(db, work.attempt, 0, frame, policy=policy)
             self.repository.commit_in(db, work.attempt, policy=policy)

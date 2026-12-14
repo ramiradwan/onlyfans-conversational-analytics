@@ -194,7 +194,8 @@ def test_superseded_binding_cancels_held_pipeline_without_hiding_other_failures(
     def lease():
         leases.append(True)
         yield
-    def authorize(binding, account):
+    def authorize(binding, account, *, connections=None):
+        assert connections is None
         assert binding is entry.binding and account == ACCOUNT
         raise error
     runner = SimpleNamespace(dependencies=SimpleNamespace(gate=gate),

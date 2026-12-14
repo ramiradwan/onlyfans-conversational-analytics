@@ -369,13 +369,30 @@ def test_live_windows_permission_change_is_repaired_without_rewriting_good_acl(t
 
 
 
+def expected_file_identity(path):
+    metadata = path.stat()
+    if os.name != 'nt':
+        return metadata.st_dev, metadata.st_ino
+    # The Windows handle contract uses the volume serial DWORD. On newer
+    # Python versions st_dev can contain a wider serial on this same volume.
+    import ctypes
+    serial = ctypes.c_uint32()
+    get_volume = ctypes.WinDLL('kernel32', use_last_error=True).GetVolumeInformationW
+    get_volume.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                           ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                           ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p, ctypes.c_uint32]
+    get_volume.restype = ctypes.c_int
+    if not get_volume(path.anchor, None, 0, ctypes.byref(serial), None, None, None, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return serial.value, metadata.st_ino
+
+
 def test_private_file_identity_matches_live_file_and_detects_replacement(tmp_path):
     from app.persistence import private_files as files
     target=tmp_path/'current.bin';target.write_bytes(b'original')
     files.apply_private_file_security(target)
     initial=files.private_file_identity(target)
-    metadata=target.stat()
-    assert initial==(metadata.st_dev,metadata.st_ino)
+    assert initial == expected_file_identity(target)
     replacement=tmp_path/'replacement.bin';replacement.write_bytes(b'replacement')
     files.apply_private_file_security(replacement)
     os.replace(replacement,target)
@@ -403,7 +420,7 @@ def test_private_identity_observes_DACL_through_one_live_handle(tmp_path,monkeyp
         return original(path,handle=handle)
     monkeypatch.setattr(files,'_windows_acl_is_owner_only',observe)
     initial=files.private_file_identity(target)
-    assert len(handles)==1 and initial==(target.stat().st_dev,target.stat().st_ino)
+    assert len(handles) == 1 and initial == expected_file_identity(target)
     # A later, real ACL change is observed and repaired; no cached authorization.
     subprocess.run(['icacls',str(target),'/inheritance:e'],check=True,capture_output=True,timeout=10)
     assert not original(target)

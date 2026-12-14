@@ -328,7 +328,7 @@ class TextAnalysisAuthorityStore:
     @contextmanager
     def transition_fence(self, identity_policy: RuntimePolicy, context: TextAnalysisRunContext, *, kind: str,
                          phase: str, evidence: TextAnalysisCurrentEvidence | None = None,
-                         lifecycle: FixtureTextAnalysisLifecycle | None = None, fixture_only: bool = False):
+                         lifecycle: FixtureTextAnalysisLifecycle | None = None, fixture_only: bool = False, connections=None):
         from app.core.optional_execution import installed_execution_release, require_optional_execution
         from app.persistence.text_analysis_installed import InstalledTextAnalysisRecords
         installed = installed_execution_release()
@@ -347,7 +347,7 @@ class TextAnalysisAuthorityStore:
         with self.database.dependency_authority_gate:
             if self._schemas is None:
                 self._schemas = TextAnalysisSchemas()
-            with self.database.transaction() as db:
+            with self.database.transaction(connections=connections) as db:
                 if lifecycle.pair_owner is not None:
                     from app.persistence.authoritative_pair import AuthoritativePairOwner
                     pair = lifecycle.pair_owner

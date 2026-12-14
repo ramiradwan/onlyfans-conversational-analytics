@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import os
 from pathlib import Path
-from threading import RLock, get_ident, local
+from threading import RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
 from app.persistence import sqlite_api as sqlite3
@@ -24,13 +24,10 @@ from app.security.local_data_key import (
 )
 
 
-_T = TypeVar('_T')
-
-
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        23, 'knowledge', ('job_rows', 'storage_units'),
+        24, 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*'",
         'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03',
     ),
@@ -45,9 +42,14 @@ _CAPACITY = {
 
 def capacity_values(db, table):
     """Check all rules and budgets on the connection that owns admission."""
-    version, owner, names, predicate, digest = _CAPACITY[table]
+    version, owner, *_ = _CAPACITY[table]
     if db.execute('PRAGMA user_version').fetchone()[0] != version:
         raise ValueError(f'{owner}_capacity_catalog')
+    return _checked_capacity_rows(db, table)
+
+
+def _checked_capacity_rows(db, table):
+    _, owner, names, predicate, digest = _CAPACITY[table]
     rules = db.execute(
         "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
         f"WHERE type='trigger' AND ({predicate}) ORDER BY name)"
@@ -141,6 +143,8 @@ _CONNECTION_COUNTS_LOCK = RLock()
 _LIFECYCLE_LOCKS: dict[Path, RLock] = {}
 _CONNECTION_TRANSITION_LOCKS: dict[Path, RLock] = {}
 _DEPENDENCY_AUTHORITY_LOCKS: dict[Path, RLock] = {}
+# Processing slots under the counts lock. None seals checkout during exclusive work.
+_PROCESSING: dict[Path, set | None] = {}
 
 
 def _connection_locks(path: Path) -> tuple[RLock, RLock]:
@@ -183,6 +187,245 @@ class _TrackedConnection(sqlite3.Connection):
                 else:
                     _CONNECTION_COUNTS.pop(path, None)
             self._tracking_closed = True
+
+
+class _Rows:
+    """Only materialized values from bounded processing statements may escape."""
+
+    __slots__ = ('_rows', 'rowcount')
+
+    def __init__(self, cursor):
+        self._rows = iter(cursor.fetchall())
+        self.rowcount = cursor.rowcount
+
+    def __iter__(self):
+        return self._rows
+
+    def fetchone(self):
+        return next(self._rows, None)
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+def _processing_read(action, first, second, database, source):
+    # SQLite's authorizer sees compiled operations, including trigger bodies.
+    if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, 33):  # RECURSIVE
+        return 0
+    if action == sqlite3.SQLITE_FUNCTION and (source or second not in (
+            'last_insert_rowid', 'total_changes', 'changes', 'load_extension', 'sqlcipher_export')):
+        return 0
+    if action == 19 and second is None and first in ('user_version', 'schema_version'):
+        return 0
+    return 1
+
+
+def _processing_write(action, *args):
+    # DELETE, INSERT and UPDATE in the caller's transaction.
+    return sqlite3.SQLITE_OK if action in (9, 18, 23) else _processing_read(action, *args)
+
+
+class _ProcessingLease:
+    __slots__ = ('__handle', '__thread')
+
+    def __init__(self, connection):
+        self.__handle = connection
+        self.__thread = current_thread()
+
+    def _expire(self):
+        self.__handle = None
+
+    def _owned_by(self, database):
+        return (self.__thread is current_thread() and self.__handle is not None
+                and database.owns_connection(self.__handle))
+
+    def __check(self):
+        if self.__thread is not current_thread() or self.__handle is None:
+            raise SQLiteConfigurationError('Inactive processing operation')
+
+    @property
+    def in_transaction(self):
+        self.__check()
+        return self.__handle.in_transaction
+
+    def execute(self, sql, parameters=(), /):
+        self.__check()
+        with closing(self.__handle.execute(sql, parameters)) as cursor:
+            return _Rows(cursor)
+
+    def executemany(self, sql, parameters, /):
+        self.__check()
+        with closing(self.__handle.executemany(sql, parameters)) as cursor:
+            return _Rows(cursor)
+
+
+_HISTORY = {
+    'auth': 'SELECT s.store_id AS processing_identity,NULL,',
+    'canonical': 'SELECT s.store_id AS processing_identity,s.restore_incarnation,',
+}
+for _name, _table in (('auth', 'auth_store_identity'), ('canonical', 'knowledge_store_identity')):
+    _HISTORY[_name] += (
+        'p.auth_store_id,p.canonical_store_id,p.installation_id,p.incarnation,p.valid '
+        f'FROM {_table} s LEFT JOIN authoritative_pair p ON p.singleton=1 WHERE s.singleton=1'
+    )
+_HISTORY['projections'] = ('SELECT store_id AS processing_identity,schema_identity '
+                            'FROM projection_store_identity WHERE singleton=1')
+
+
+class _ProcessingSlot:
+    def __init__(self, database):
+        self.database = database
+        self.path = database.path
+        self.connection = None
+        self.history = None
+        self.busy = False
+        self.retire = False
+
+    def _checked_files(self):
+        if self.database.path != self.path:
+            raise SQLiteConfigurationError('Processing store retired')
+        try:
+            if reject_path_aliases(self.path) != self.path:
+                raise SQLiteConfigurationError('Processing store path changed')
+            return tuple(private_file_identity(
+                Path(f'{self.path}{suffix}'), missing_ok=bool(suffix),
+                repair_permissions=False, require_single_link=True,
+            ) for suffix in ('', '-wal', '-shm'))
+        except PrivateFileSecurityError as error:
+            raise SQLiteConfigurationError('Unsafe processing files') from error
+
+    def open_fresh(self):
+        lifecycle, _ = _connection_locks(self.path)
+        with lifecycle:
+            self._checked_files()
+            return self.database.connect()
+
+    def take(self):
+        lifecycle, _ = _connection_locks(self.path)
+        with lifecycle:
+            with _CONNECTION_COUNTS_LOCK:
+                if self.busy or _PROCESSING.get(self.path, ()) is None:
+                    return None
+                self.busy = True
+                _PROCESSING.setdefault(self.path, set()).add(self)
+            try:
+                if self.retire:
+                    raise SQLiteConfigurationError('Processing store retired')
+                if self.connection is None:
+                    self.connection = self.open_fresh()
+                else:
+                    if self._checked_files() != self.connection._secured_file_identities:
+                        raise SQLiteConfigurationError('Processing files changed')
+                    self.database._refresh_connection(self.connection)
+                return self.connection
+            except BaseException:
+                self.release(True)
+                raise
+
+    def release(self, failed):
+        with _CONNECTION_COUNTS_LOCK:
+            if not failed and not self.retire:
+                self.busy = False
+                return
+            self.retire = True
+        try:
+            if self.connection is not None:
+                self.connection.close()
+        except BaseException:
+            with _CONNECTION_COUNTS_LOCK:
+                self.busy = False
+            raise
+        with _CONNECTION_COUNTS_LOCK:
+            self.busy = False
+            self.connection = None
+            self.retire = False
+            slots = _PROCESSING[self.path]
+            slots.remove(self)
+            if not slots:
+                del _PROCESSING[self.path]
+
+    def drain(self):
+        with _CONNECTION_COUNTS_LOCK:
+            if self.busy:
+                self.retire = True
+                return
+            if self.connection is None:
+                return
+            self.busy = True
+        self.release(True)
+
+    def observe(self, handle):
+        name = self.database.store_name
+        if not self.database.owns_connection(handle):
+            raise SQLiteConfigurationError('Foreign processing handle')
+        with closing(handle.execute(_HISTORY[name])) as cursor:  # Existing transaction or autocommit.
+            row = cursor.fetchone()
+        if row is None or not row[0] or (self.history is not None and tuple(row) != self.history):
+            raise SQLiteConfigurationError('Processing store history changed')
+        if name == 'canonical' and row[6] is None and (not row[1] or row[1] == '0' * 32):
+            raise SQLiteConfigurationError('Invalid processing restore identity')
+        if name != 'projections' and row[6] is not None:
+            if (row[6] != 1 or row[2 if name == 'auth' else 3] != row[0]
+                    or not all(isinstance(row[i], str) and len(row[i]) == 32
+                               and all(ch in '0123456789abcdef' for ch in row[i]) for i in (2, 3, 5))):
+                raise SQLiteConfigurationError('Invalid processing store pair')
+        self.history = tuple(row)
+
+
+class ProcessingConnections:
+    """One bounded batch on its owning thread. No implicit participants."""
+
+    def __init__(self, *databases):
+        if not 1 <= len(databases) <= 3:
+            raise SQLiteConfigurationError('Invalid processing residence')
+        self._slots = tuple(_ProcessingSlot(db) for db in dict.fromkeys(databases))
+        self.thread = current_thread()
+
+    def __enter__(self):
+        self._check()
+        return self
+
+    def _check(self):
+        if self.thread is not current_thread():
+            raise SQLiteConfigurationError('Inactive processing owner')
+
+    def __exit__(self, *exc):
+        self._check()
+        self.thread = None
+        with ExitStack() as stack:
+            for slot in self._slots:
+                stack.callback(slot.drain)
+
+    @contextmanager
+    def operation(self, database, *, write=False, immediate=True):
+        self._check()
+        slot = next((s for s in self._slots if s.database is database), None)
+        if slot is None:
+            raise SQLiteConfigurationError('Wrong processing store')
+        kept = slot.take()
+        failed = True
+        try:
+            with (nullcontext(kept) if kept is not None else closing(slot.open_fresh())) as db:
+                with database._transaction(db, immediate=immediate) if write else nullcontext():
+                    slot.observe(db)
+                    if database.store_name != 'projections':
+                        for other in self._slots:
+                            if (other.database.store_name not in (database.store_name, 'projections')
+                                    and other.history and slot.history[2:] != other.history[2:]):
+                                raise SQLiteConfigurationError('Processing stores disagree')
+                    lease = _ProcessingLease(db)
+                    db.set_authorizer(_processing_write if write else _processing_read)
+                    try:
+                        yield lease
+                    finally:
+                        lease._expire()
+                        db.set_authorizer(None)
+                if db.in_transaction:
+                    raise SQLiteConfigurationError('Unfinished processing transaction')
+            failed = False
+        finally:
+            if kept is not None:
+                slot.release(failed)
 
 
 class LocalSQLite:
@@ -282,8 +525,13 @@ class LocalSQLite:
             connection.close()
             raise
 
+    def _refresh_connection(self, connection: sqlite3.Connection) -> None:
+        """Bind current per-store attributes to a kept connection handed out again."""
+
     def owns_connection(self, connection: sqlite3.Connection) -> bool:
         """Identify a live native connection opened by this exact store owner."""
+        if type(connection) is _ProcessingLease:
+            return connection._owned_by(self)
         return (type(connection) is _TrackedConnection
                 and connection._owner_token is self._connection_owner_token
                 and connection._tracked_path == self.path
@@ -357,38 +605,37 @@ class LocalSQLite:
             connection.close()
 
     @contextmanager
-    def read(self) -> Iterator[sqlite3.Connection]:
+    def read(self, *, connections=None) -> Iterator[sqlite3.Connection]:
+        if connections is not None:
+            with connections.operation(self) as operation:
+                yield operation
+            return
         holder = self._shared_read.get()
         if holder is not None and holder[0] is not None and holder[1] == get_ident():
             yield holder[0]
             return
-        connection = self.connect()
-        try:
+        with closing(self.connect()) as connection:
             yield connection
-        finally:
-            connection.close()
 
     @contextmanager
     def read_snapshot(self) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
-        connection = self.connect()
-        try:
+        with closing(self.connect()) as connection:
             connection.execute("PRAGMA query_only=ON")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
                 raise SQLiteConfigurationError("SQLite query-only mode was refused")
             connection.execute("BEGIN")
             yield connection
-        finally:
-            connection.close()
 
     @contextmanager
-    def transaction(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
-        connection = self.connect()
-        try:
+    def transaction(self, *, immediate: bool = True, connections=None) -> Iterator[sqlite3.Connection]:
+        if connections is not None:
+            with connections.operation(self, write=True, immediate=immediate) as operation:
+                yield operation
+            return
+        with closing(self.connect()) as connection:
             with self._transaction(connection, immediate=immediate):
                 yield connection
-        finally:
-            connection.close()
 
     @contextmanager
     def _transaction(self, connection: sqlite3.Connection, *, immediate: bool) -> Iterator[sqlite3.Connection]:
@@ -415,8 +662,7 @@ class LocalSQLite:
         snapshot and re-evaluate under the ordinary write transaction on the
         same native connection; never promote a stale snapshot to a writer.
         """
-        connection = self.connect()
-        try:
+        with closing(self.connect()) as connection:
             connection.execute("PRAGMA query_only = ON")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
                 raise SQLiteConfigurationError("SQLite query-only mode was refused")
@@ -432,8 +678,6 @@ class LocalSQLite:
                 raise SQLiteConfigurationError("SQLite query-only mode could not be cleared")
             with self._transaction(connection, immediate=True):
                 return write(connection)
-        finally:
-            connection.close()
 
     def validate_integrity(self) -> None:
         with self.read() as connection:
@@ -488,11 +732,23 @@ class LocalSQLite:
         lifecycle, _ = _connection_locks(target)
         with lifecycle:
             with _CONNECTION_COUNTS_LOCK:
-                if _CONNECTION_COUNTS.get(target, 0):
+                slots = tuple(_PROCESSING.get(target) or ())
+            for slot in slots:
+                slot.drain()
+            with _CONNECTION_COUNTS_LOCK:
+                # A returning slot can still own its registration after native close.
+                if _CONNECTION_COUNTS.get(target, 0) or _PROCESSING.get(target):
                     raise StartupValidationUnavailable(
                         "SQLite lifecycle operation requires closed connections"
                     )
-            yield target
+                nested = _PROCESSING.get(target, ()) is None
+                _PROCESSING[target] = None
+            try:
+                yield target
+            finally:
+                if not nested:
+                    with _CONNECTION_COUNTS_LOCK:
+                        del _PROCESSING[target]
 
 
 class CanonicalSQLite(LocalSQLite):

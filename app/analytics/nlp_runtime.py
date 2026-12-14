@@ -439,14 +439,14 @@ class FindingsRuntime:
             return account, source_identity(self.source, account).revision, state['notification_revision']
         return None
 
-    def _authorize_enrollment(self, entry, account):
+    def _authorize_enrollment(self, entry, account, *, connections=None):
         if self._stop.is_set():
             raise QuestionCancelled()
         try:
-            self._execution_service.authorize_binding(entry.binding, account)
+            self._execution_service.authorize_binding(entry.binding, account, connections=connections)
         except EnrollmentBindingSuperseded:
             raise ProjectionBuildCancelled() from None
-        with entry.runner.projections.database.lease():
+        with entry.runner.projections.database.lease(connections=connections):
             pass
 
     def _enrollment_turn(self):
@@ -478,7 +478,7 @@ class FindingsRuntime:
                 label_resolver=self.configuration.label_resolver, cancellation_check=self._stop.is_set,
                 canonical_execution=binding.execution, execution_service=service, execution_binding=binding)
             entry = _EnrollmentRunner(key, binding, runner)
-            runner.authorize = lambda account: self._authorize_enrollment(entry, account)
+            runner.authorize = lambda account, connections=None: self._authorize_enrollment(entry, account, connections=connections)
             self._enrollments[account] = entry
         else:
             entry.binding = binding

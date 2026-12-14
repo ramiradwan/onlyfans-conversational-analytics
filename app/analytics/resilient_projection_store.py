@@ -97,7 +97,7 @@ class LazySQLiteAnalyticsProjectionStore:
             self._failure_callback = callback
 
     @contextmanager
-    def lifecycle_store(self):
+    def lifecycle_store(self, *, connections=None):
         """Open existing state strictly; erasure cannot replace or quarantine it."""
         with self._lock:
             if self._closed or self._needs_recovery:
@@ -117,7 +117,7 @@ class LazySQLiteAnalyticsProjectionStore:
                     file_identity,
                     store_identity,
                 )
-            if not self._identity_matches_unlocked(self._store):
+            if not self._identity_matches_unlocked(self._store, connections=connections):
                 raise ProjectionStorageUnavailable()
             yield self._store
 
@@ -517,14 +517,18 @@ class LazySQLiteAnalyticsProjectionStore:
         return self._failure_callback
 
     def _identity_matches_unlocked(
-        self, store: SQLiteAnalyticsProjectionStore, *, connection=None,
+        self, store: SQLiteAnalyticsProjectionStore, *, connection=None, connections=None,
         file_identity=_UNOBSERVED_FILE_IDENTITY,
     ) -> bool:
         try:
             if file_identity is _UNOBSERVED_FILE_IDENTITY:
                 file_identity = self._file_identity_for_path()
-            observed = (store.database.store_identity() if connection is None
-                        else store.database.store_identity(connection=connection))
+            if connections is not None:
+                with store.database.read(connections=connections) as lease:
+                    observed = store.database.store_identity(connection=lease)
+            else:
+                observed = (store.database.store_identity() if connection is None
+                            else store.database.store_identity(connection=connection))
         except Exception as error:
             from app.analytics.query_execution import QuestionLimitExceeded
             if isinstance(error, QuestionLimitExceeded) or (

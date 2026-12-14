@@ -311,7 +311,7 @@ def test_wrong_catalog_corrupt_value_and_missing_counter_refuse(data):
     _, repo, *_ = data
     with repo.database.transaction() as db:
         db.execute('SAVEPOINT fault')
-        db.execute('PRAGMA user_version=24')
+        db.execute('PRAGMA user_version=9999')
         with pytest.raises(ValueError, match='knowledge_capacity_catalog'):
             repo._capacity(db)
         db.execute('ROLLBACK TO fault')

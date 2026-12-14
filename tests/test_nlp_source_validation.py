@@ -81,7 +81,8 @@ def test_inventory_admission_reuses_one_canonical_connection_and_bounded_pages(f
             cursor = self.connection.execute(sql, *args)
             return Cursor(cursor) if sql.startswith('SELECT * FROM nlp_sources ') else cursor
     @contextmanager
-    def derived():
+    def derived(*, connections=None):
+        assert connections is None
         with derived_read() as connection:
             yield Connection(connection)
     monkeypatch.setattr(fixture.stores.database, 'read', derived)
@@ -680,7 +681,8 @@ def test_queue_claim_and_refill_work_stays_bounded_as_one_lane_inventory_grows(f
             steps[0] += 100
             return int(steps[0] > 100_000)
         @contextmanager
-        def measured_transaction():
+        def measured_transaction(*, connections=None):
+            assert connections is None
             with transaction() as db:
                 db.set_progress_handler(progress, 100)
                 try:

@@ -18,16 +18,20 @@ class _BoundDatabase:
         self.owner, self.store = owner, store
         self.gate = None
 
+    @property
+    def processing_owner(self):
+        return self.store.database
+
     @contextmanager
-    def lease(self):
-        with (self.gate if self.gate is not None else nullcontext()), self.owner.lifecycle_store() as current:
+    def lease(self, *, connections=None):
+        with (self.gate if self.gate is not None else nullcontext()), self.owner.lifecycle_store(connections=connections) as current:
             if current is not self.store:
                 raise ProjectionStorageUnavailable()
             yield current
 
     @contextmanager
-    def read(self):
-        with self.lease() as current, current.database.read() as connection:
+    def read(self, *, connections=None):
+        with self.lease(connections=connections) as current, current.database.read(connections=connections) as connection:
             yield connection
 
     @contextmanager
@@ -49,7 +53,7 @@ class _BoundDatabase:
 
     @contextmanager
     def transaction(self, **kwargs):
-        with self.lease() as current, current.database.transaction(**kwargs) as connection:
+        with self.lease(connections=kwargs.get('connections')) as current, current.database.transaction(**kwargs) as connection:
             yield connection
 
     def bind_contribution_origins(self, *args):

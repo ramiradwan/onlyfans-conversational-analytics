@@ -240,11 +240,14 @@ class ProjectionsDatabase(ProjectionsSQLite):
             migrations_dir=self.migrations_dir,
         )
 
+    def _refresh_connection(self, connection):
+        connection.origin_snapshot = getattr(self, '_origin_snapshot', nullcontext)
+        connection.record_checks = self._record_checks
+
     def connect(self):
         connection = super().connect()
         try:
-            connection.origin_snapshot = getattr(self, '_origin_snapshot', nullcontext)
-            connection.record_checks = self._record_checks
+            self._refresh_connection(connection)
             connection.create_function('nlp_origin_live', 5, self._contribution_origin_live)
             connection.create_function('nlp_origin_epoch', 2, self._contribution_origin_epoch)
             connection.execute("PRAGMA wal_autocheckpoint=0")

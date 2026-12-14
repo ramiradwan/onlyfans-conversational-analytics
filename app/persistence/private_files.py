@@ -430,7 +430,7 @@ def _windows_acl_is_owner_only(path: Path, *, handle=None) -> bool:
 
 
 def private_file_identity(path: str | Path, *, missing_ok: bool = False,
-                          repair_permissions: bool = True) -> tuple[int, int] | None:
+                          repair_permissions: bool = True, require_single_link: bool = False) -> tuple[int, int] | None:
     """Observe current owner-only permissions and identity on the same open file.
 
     Each call opens the path anew. No handle or authorization result is cached.
@@ -439,7 +439,7 @@ def private_file_identity(path: str | Path, *, missing_ok: bool = False,
     target = Path(path)
     try:
         if os.name == 'nt':
-            first = _windows_private_file_observation(target, missing_ok=missing_ok)
+            first = _windows_private_file_observation(target, missing_ok=missing_ok, require_single_link=require_single_link)
             if first is None:
                 return None
             identity, private = first
@@ -450,7 +450,7 @@ def private_file_identity(path: str | Path, *, missing_ok: bool = False,
                 # verify both security and identity afterward. Replacement or a
                 # failed repair cannot inherit the first observation.
                 _set_windows_owner_only_acl(target)
-                checked = _windows_private_file_observation(target)
+                checked = _windows_private_file_observation(target, require_single_link=require_single_link)
                 if checked != (identity, True):
                     raise OSError('file changed or private DACL repair not verified')
             return identity
@@ -470,6 +470,8 @@ def private_file_identity(path: str | Path, *, missing_ok: bool = False,
             metadata = os.fstat(handle)
             if not stat.S_ISREG(metadata.st_mode):
                 raise OSError('private file must be a regular file')
+            if require_single_link and metadata.st_nlink != 1:
+                raise OSError('Multiple names for private file')
             # Unlike O_RDONLY, O_PATH does not require access to file data.
             # Do not let a foreign-owned 0600 inode pass as our private file.
             if metadata_only and metadata.st_uid != os.geteuid():
@@ -506,7 +508,7 @@ class _WindowsFileInformation(ctypes.Structure):
                 ('index_high', ctypes.c_uint32), ('index_low', ctypes.c_uint32)]
 
 
-def _windows_private_file_observation(path: Path, *, missing_ok: bool = False):
+def _windows_private_file_observation(path: Path, *, missing_ok: bool = False, require_single_link: bool = False):
     import ctypes
 
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -536,6 +538,8 @@ def _windows_private_file_observation(path: Path, *, missing_ok: bool = False):
         if metadata.attributes & (0x400 | 0x10):
             raise OSError('private file cannot be a reparse point or directory')
         identity = (int(metadata.volume), (int(metadata.index_high) << 32) | int(metadata.index_low))
+        if require_single_link and metadata.links != 1:
+            raise OSError('Multiple names for private file')
         return identity, _windows_acl_is_owner_only(path, handle=handle)
     finally:
         if not close(handle):
