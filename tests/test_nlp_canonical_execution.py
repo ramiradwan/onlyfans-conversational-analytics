@@ -658,7 +658,8 @@ def test_identity_only_enrollment_replays_without_module_or_dependency_providers
     x = execution()
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     calls = len(x.adapter.requests)
-    original_job = rows(x,'knowledge_jobs')[0]['job_id']
+    original_jobs = rows(x, 'knowledge_jobs')
+    original_attempts = rows(x, 'knowledge_attempts')
     original_record = bytes(rows(x,'knowledge_members')[0]['document'])
     original_manifest = bytes(rows(x,'knowledge_contributions')[0]['manifest'])
     with x.repository.database.transaction() as db:
@@ -677,11 +678,13 @@ def test_identity_only_enrollment_replays_without_module_or_dependency_providers
     x.runner.dependencies = AbsentDependencies()
     source_ref = rows(x,'knowledge_sources')[0]['source_ref']
     assert x.runner.findings.retry(ACCOUNT,source_ref)
-    # The account sweep for a changed enrollment state restores the receipt.
-    assert not x.runner.process_batch(ACCOUNT, maximum=1)
+    # Pause leaves the explicit retry to replay the seal. Retirement restores
+    # the receipt during reconciliation, before a batch can claim it.
+    assert x.runner.process_batch(ACCOUNT, maximum=1) is (mode == 'paused')
     assert_done(x.runner, original_record)
     assert len(x.adapter.requests) == calls
-    assert rows(x,'knowledge_jobs')[0]['job_id'] == original_job
+    assert rows(x, 'knowledge_jobs') == original_jobs
+    assert rows(x, 'knowledge_attempts') == original_attempts
     assert bytes(rows(x,'knowledge_members')[0]['document']) == original_record
     assert bytes(rows(x,'knowledge_contributions')[0]['manifest']) == original_manifest
 
