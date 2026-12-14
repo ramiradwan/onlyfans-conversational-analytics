@@ -17,9 +17,9 @@ from app.models.knowledge_contributions import (
 from app.nlp import v2
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
 from app.persistence import sqlite_api
+from app.persistence.database import capacity_values
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
-CAPACITY_TRIGGERS = 'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03'
 MAX_MEMBERS = 4096
 PAGE_SIZE = 64
 
@@ -134,20 +134,8 @@ class ContributionRepository:
 
     @staticmethod
     def _capacity(db):
-        """Check the installed tracking rules on the connection that owns admission."""
-        if db.execute('PRAGMA user_version').fetchone()[0] != 23:
-            raise ValueError('knowledge_capacity_catalog')
-        rules = db.execute(
-            "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
-            "WHERE type='trigger' AND name GLOB 'canonical_capacity_*' ORDER BY name)"
-        ).fetchone()[0]
-        if not rules or _sha(rules.encode()) != CAPACITY_TRIGGERS:
-            raise ValueError('knowledge_capacity_tracking')
-        rows = db.execute('SELECT name,value,audit_failed FROM canonical_capacity ORDER BY name').fetchall()
-        if ([r[0] for r in rows] != ['job_rows', 'storage_units']
-                or any(type(r[1]) is not int or r[1] < 0 or r[2] != 0 for r in rows)):
-            raise ValueError('knowledge_capacity_invalid')
-        return rows[0][1], rows[1][1]
+        values = capacity_values(db, 'canonical_capacity')
+        return values['job_rows'], values['storage_units']
 
     @staticmethod
     def _scan_capacity(db):

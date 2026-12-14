@@ -496,6 +496,7 @@
     "tests/test_enrichment_staging.py": 3,
     "tests/test_evidence_context.py": 1,
     "tests/test_final_visibility_runtime.py": 4,
+    "tests/test_findings_capacity.py": 3,
     "tests/test_findings_erasure.py": 2,
     "tests/test_focused_insertion_diagnostic.py": 3,
     "tests/test_forced_rebuild_preparation.py": 3,
@@ -961,6 +962,10 @@
       {
         "selector": "tests/test_text_analysis_jobs.py",
         "reason": "Encrypted SQLite preserves prepared jobs, exact store ownership and atomic preview output and spend transitions on Windows."
+      },
+      {
+        "selector": "tests/test_findings_capacity.py",
+        "reason": "Encrypted SQLite keeps findings counts and storage limits exact through replay, migrations, cascades and recovery on Windows."
       },
       {
         "selector": "tests/test_nlp_canonical_execution.py",
@@ -1471,6 +1476,7 @@
     "tests/test_msix_nlp_preparation.py": 1,
     "tests/test_msix_packaging.py": 2,
     "tests/test_nlp_canonical_execution.py": 2,
+    "tests/test_findings_capacity.py": 2,
     "tests/test_nlp_dispatch_fencing.py": 3,
     "tests/test_nlp_enrollment_reconciliation.py": 1,
     "tests/test_nlp_frozen_execution_gate.py": 2,

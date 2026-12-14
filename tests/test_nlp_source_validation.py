@@ -761,7 +761,7 @@ def test_backfill_refills_after_terminal_work_with_a_sustained_live_backlog(fixt
         assert after[field] == state[field]
 
 
-def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture, tmp_path):
+def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture, tmp_path, monkeypatch):
     import hashlib
     import json
     import shutil
@@ -780,7 +780,10 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     path = tmp_path / 'upgrade.sqlite3'
     database = ProjectionsDatabase(path, migrations_dir=previous)
     store = FindingsStore(database)
-    store.select(ACCOUNT, profile)
+    # Catalog 30 used the direct count before maintained totals existed.
+    with monkeypatch.context() as old:
+        old.setattr(nlp_findings_store, 'capacity_values', lambda db, table: database.scan_capacity(db))
+        store.select(ACCOUNT, profile)
     state = store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 512, 'backfill')
     claim = store.claim(ACCOUNT)
@@ -815,7 +818,16 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     origin_tracking = {f'generation_content_nlp_origins_{event}' for event in ('insert', 'delete')}
     origin_tracking |= {f'generation_content_nlp_origin_epoch_{event}' for event in ('insert', 'update', 'delete')}
     origin_guards = {'nlp_record_origins_delete', 'nlp_record_origins_immutable'}
-    assert signatures.keys() - before_signatures.keys() == literal_tracking | literal_guards | origin_tracking | origin_guards
+    capacity = {'analytics_capacity_' + name for name in ('no_delete', 'no_replace', 'no_rename', 'apply',
+                'nlp_sources_key_immutable', 'nlp_accounts_no_displacing_update')}
+    capacity |= {f'analytics_capacity_nlp_{table}_{event}' for table in
+                 ('accounts', 'sources', 'records', 'snapshots', 'snapshot_source_pages')
+                 for event in ('insert', 'delete', 'no_displacing_insert')}
+    assert signatures.keys() - before_signatures.keys() == (
+        literal_tracking | literal_guards | origin_tracking | origin_guards | capacity)
+    with upgraded.read() as db:
+        upgraded.verify_capacity_in(db)
+        assert upgraded.scan_capacity(db)['source_rows'] == 512
     assert {name: signatures[name] for name in before_signatures} == before_signatures
     assert signature_digest(before_signatures) == GUARD_DIGESTS[30]
     assert signature_digest(signatures) == GUARD_DIGESTS[CURRENT_SCHEMA_VERSION]

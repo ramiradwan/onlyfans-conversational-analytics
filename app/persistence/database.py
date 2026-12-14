@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import hashlib
 import os
 from pathlib import Path
 from threading import RLock, get_ident, local
@@ -24,6 +25,40 @@ from app.security.local_data_key import (
 
 
 _T = TypeVar('_T')
+
+
+# Only installed schemas with the complete set of contributing rules may admit work.
+_CAPACITY = {
+    'canonical_capacity': (
+        23, 'knowledge', ('job_rows', 'storage_units'),
+        "name GLOB 'canonical_capacity_*'",
+        'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03',
+    ),
+    'analytics_capacity': (
+        37, 'nlp', ('account_rows', 'record_bytes', 'snapshot_bytes', 'source_rows'),
+        "name GLOB 'analytics_capacity_*' OR name IN "
+        "('nlp_records_immutable','nlp_snapshots_immutable','nlp_source_page_immutable')",
+        '3dbb8985d48aaca6e6a9dcf4ae562c9bf4c9eef2defa3e58e405cdead62ebdca',
+    ),
+}
+
+
+def capacity_values(db, table):
+    """Check all rules and budgets on the connection that owns admission."""
+    version, owner, names, predicate, digest = _CAPACITY[table]
+    if db.execute('PRAGMA user_version').fetchone()[0] != version:
+        raise ValueError(f'{owner}_capacity_catalog')
+    rules = db.execute(
+        "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
+        f"WHERE type='trigger' AND ({predicate}) ORDER BY name)"
+    ).fetchone()[0]
+    if not rules or hashlib.sha256(rules.encode()).hexdigest() != digest:
+        raise ValueError(f'{owner}_capacity_tracking')
+    rows = db.execute(f'SELECT name,value,audit_failed FROM {table} ORDER BY name').fetchall()
+    if (tuple(r[0] for r in rows) != names
+            or any(type(r[1]) is not int or r[1] < 0 or r[2] != 0 for r in rows)):
+        raise ValueError(f'{owner}_capacity_invalid')
+    return {r[0]: r[1] for r in rows}
 
 
 class SQLiteConfigurationError(RuntimeError):
@@ -482,6 +517,37 @@ class ProjectionsSQLite(LocalSQLite):
     """Disposable projections database using the accepted full-sync topology."""
 
     store_name = "projections"
+
+    @staticmethod
+    def scan_capacity(db):
+        """Independent full sums for migration, audit and recovery only."""
+        return {
+            'account_rows': db.execute('SELECT count(*) FROM nlp_accounts').fetchone()[0],
+            'source_rows': db.execute('SELECT count(*) FROM nlp_sources').fetchone()[0],
+            'record_bytes': db.execute('SELECT COALESCE(sum(length(document)),0) FROM nlp_records').fetchone()[0],
+            'snapshot_bytes': sum(db.execute(f'SELECT COALESCE(sum(length(document)),0) FROM {table}').fetchone()[0]
+                                  for table in ('nlp_snapshots', 'nlp_snapshot_source_pages')),
+        }
+
+    @classmethod
+    def verify_capacity_in(cls, db):
+        if capacity_values(db, 'analytics_capacity') != cls.scan_capacity(db):
+            raise ValueError('nlp_capacity_mismatch')
+
+    def audit_capacity(self):
+        with self.transaction() as db:
+            if capacity_values(db, 'analytics_capacity') == self.scan_capacity(db):
+                return True
+            db.execute('UPDATE analytics_capacity SET audit_failed=1')
+            return False
+
+    def recompute_capacity(self):
+        with self.transaction() as db:
+            values = self.scan_capacity(db)
+            db.executemany('UPDATE analytics_capacity SET value=?,audit_failed=0 WHERE name=?',
+                           ((value, name) for name, value in values.items()))
+            self.verify_capacity_in(db)
+            return values
 
 
 # One class serves two derivation scopes, so its callers name the scope

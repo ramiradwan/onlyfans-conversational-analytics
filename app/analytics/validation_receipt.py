@@ -36,7 +36,9 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     33: 'e077dd7e8af550a789acf1fd1d69fce0177d166284046e1f8d60be5054e8ce1b',
     34: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',
     35: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',
-    36: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',}
+    36: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',
+    37: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',
+}
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
 _VOLATILE = frozenset({'status', 'activation_intent_id', 'witness_sequence',

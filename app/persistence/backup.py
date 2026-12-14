@@ -716,6 +716,10 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             raise SQLiteBackupError("backup capacity verification failed") from error
     if store_name == "projections":
         try:
+            ProjectionsSQLite.verify_capacity_in(connection)
+        except (ValueError, sqlite3.Error) as error:
+            raise SQLiteBackupError("backup capacity verification failed") from error
+        try:
             for row in connection.execute(
                 "SELECT * FROM projection_generations ORDER BY generation_id"
             ):
