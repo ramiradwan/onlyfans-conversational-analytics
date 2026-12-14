@@ -214,6 +214,7 @@ def classify_architecture_impact(
     manifest: dict[str, Any],
     *,
     base_manifest: dict[str, Any] | None = None,
+    deleted: frozenset[str] = frozenset(),
 ) -> ArchitectureImpact:
     """Classify paths through the manifest without inferring semantic certainty."""
 
@@ -226,7 +227,10 @@ def classify_architecture_impact(
 
     for path in paths:
         try:
-            classification = classify_path(path, manifest)
+            # A removed module still needs its previous owner's review. New
+            # and surviving files must always have a current declaration.
+            owner = base_manifest if path in deleted and base_manifest is not None else manifest
+            classification = classify_path(path, owner)
         except UnclassifiedProductionPathError:
             unclassified.append(path)
             continue
@@ -522,11 +526,12 @@ def validate_gate(
     base_manifest: dict[str, Any] | None = None,
     reference_date: dt.date | None = None,
     require_declaration: bool = True,
+    deleted: frozenset[str] = frozenset(),
 ) -> tuple[ArchitectureImpact, list[str]]:
     """Run deterministic manifest, classifier, and declaration validation."""
 
     errors = validate_manifest_schema(manifest, repo_root=ROOT, reference_date=reference_date)
-    impact = classify_architecture_impact(changed_paths, manifest, base_manifest=base_manifest)
+    impact = classify_architecture_impact(changed_paths, manifest, base_manifest=base_manifest, deleted=deleted)
     for path in impact.unclassified_paths:
         errors.append(
             f"unclassified production path {path!r}; add it to docs/architecture-boundaries.json before merging"
@@ -545,21 +550,24 @@ def _read_changed_files_file(path: Path) -> list[str]:
     return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _git_changed_files(base_ref: str, head_ref: str) -> list[str]:
+def _git_changed_files(base_ref: str, head_ref: str | None) -> dict[str, str]:
+    """Read both sides of renames as separate ownership decisions in one diff."""
     try:
         completed = subprocess.run(
-            ["git", "diff", "--name-only", base_ref, head_ref],
+            ["git", "diff", "--no-renames", "--name-status", "-z", base_ref,
+             *([head_ref] if head_ref else []), "--"],
             cwd=ROOT,
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             check=True,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+        fields = iter(completed.stdout.rstrip("\0").split("\0") if completed.stdout else ())
+        return {path: status for status, path in zip(fields, fields, strict=True)}
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
         raise BoundaryDeclarationError(
             f"cannot determine changed files from git diff {base_ref!r}..{head_ref!r}: {detail}"
         ) from exc
-    return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
 
 
 def _git_manifest_at(base_ref: str) -> dict[str, Any]:
@@ -624,7 +632,7 @@ def _argument_parser() -> argparse.ArgumentParser:
         help="UTF-8 newline-separated repository-relative changed paths.",
     )
     parser.add_argument("--base-ref", help="Git ref/SHA used as the diff and base-manifest side.")
-    parser.add_argument("--head-ref", default="HEAD", help="Git ref/SHA for the changed side (default: HEAD).")
+    parser.add_argument("--head-ref", help="Changed side of the diff. Defaults to HEAD, or the checkout for explicit paths.")
     body_group = parser.add_mutually_exclusive_group()
     body_group.add_argument("--pr-body", help="PR body text for local deterministic use.")
     body_group.add_argument("--pr-body-file", type=Path, help="UTF-8 file containing the PR body.")
@@ -646,13 +654,17 @@ def _argument_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
     try:
-        if args.changed_files is not None:
-            changed_paths = args.changed_files
-        elif args.changed_files_file is not None:
+        changed_paths = args.changed_files
+        if args.changed_files_file is not None:
             changed_paths = _read_changed_files_file(args.changed_files_file)
-        elif args.base_ref:
-            changed_paths = _git_changed_files(args.base_ref, args.head_ref)
-        else:
+        deleted = frozenset()
+        if args.base_ref:
+            head = args.head_ref or ("HEAD" if changed_paths is None else None)
+            changes = _git_changed_files(args.base_ref, head)
+            deleted = frozenset(path for path, status in changes.items() if status == "D")
+            if changed_paths is None:
+                changed_paths = list(changes)
+        if changed_paths is None:
             raise BoundaryDeclarationError(
                 "changed-file input is required; pass --changed-file(s), --changed-files-file, or --base-ref"
             )
@@ -687,6 +699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_manifest=base_manifest,
             reference_date=args.reference_date,
             require_declaration=not args.report_only,
+            deleted=deleted,
         )
     except (ArchitectureBoundaryError, BoundaryDeclarationError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)

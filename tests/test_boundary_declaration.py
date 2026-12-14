@@ -310,6 +310,19 @@ def test_permanent_invalid_declaration_fixtures_are_rejected(fixture_name: str) 
     assert any(fixture["expected_diagnostic"].lower() in error.lower() for error in errors), errors
 
 
+def test_deleted_module_keeps_previous_ownership_without_excusing_a_surviving_file() -> None:
+    path = "app/analytics/source_snapshot.py"
+    previous = classify_architecture_impact([path], MANIFEST)
+    current = copy.deepcopy(MANIFEST)
+    owner = next(module for module in current["modules"] if path in module["path_patterns"])
+    owner["path_patterns"].remove(path)
+    impact = classify_architecture_impact([path], current, base_manifest=MANIFEST, deleted=frozenset({path}))
+    assert impact == previous
+    assert impact.affected_modules == ("analytics-semantic-foundation",)
+    assert "derived-state-determinism" in impact.potentially_affected_invariants
+    assert classify_architecture_impact([path], current, base_manifest=MANIFEST).unclassified_paths == (path,)
+
+
 def test_unclassified_path_is_reported_deterministically_even_with_other_paths() -> None:
     impact = classify_architecture_impact(
         ["frontend/src/components/ConversationCard.tsx", "app/new_runtime/worker.py"], MANIFEST
@@ -355,6 +368,23 @@ def base_repository(tmp_path: Path) -> Path:
         capture_output=True,
     )
     return tmp_path
+
+
+def test_git_diff_classifies_both_sides_of_a_rename(
+    base_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(check_boundary_declaration, "ROOT", base_repository)
+    old = base_repository / "old.py"
+    old.write_text("value = 1", encoding="utf-8")
+    subprocess.run(["git", "add", "old.py"], cwd=base_repository, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Boundary test", "-c", "user.email=boundary@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-m", "Original module"],
+        cwd=base_repository, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "mv", "old.py", "new module.py"], cwd=base_repository, check=True)
+    assert check_boundary_declaration._git_changed_files("HEAD", None) == {"old.py": "D", "new module.py": "A"}
+    assert check_boundary_declaration._git_changed_files("HEAD", "HEAD") == {}
 
 
 def test_first_manifest_introduction_requires_all_governance_disclosures(
