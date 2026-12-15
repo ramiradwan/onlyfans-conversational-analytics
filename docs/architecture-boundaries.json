@@ -403,6 +403,7 @@
         "app/persistence/signing_parameters.py",
         "app/persistence/nlp_dependencies.py",
         "app/persistence/contributions.py",
+        "app/persistence/seal_integrity.py",
         "app/persistence/findings_selection.py",
         "app/persistence/text_analysis_authority.py",
         "app/persistence/text_analysis_delivery_audit.py",

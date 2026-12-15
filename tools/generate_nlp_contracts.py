@@ -40,6 +40,10 @@ def documents_v3():
         ('EnrichmentSnapshot', v2.SubsetEnrichmentSnapshot))}
 
 
+def documents_v4():
+    return {'EnrichmentRecord.schema.json': v2.ReferencedEnrichmentRecord.model_json_schema()}
+
+
 def fixtures_v3():
     """Versioned task selections over the same invented original source."""
     import copy
@@ -206,6 +210,10 @@ if __name__ == "__main__":
     (target / 'fixtures').mkdir(exist_ok=True)
     for name, value in fixtures_v3().items():
         (target / 'fixtures' / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    target = ROOT / 'shared/nlp/v4'
+    target.mkdir(parents=True, exist_ok=True)
+    for name, schema in documents_v4().items():
+        (target / name).write_text(json.dumps(schema, indent=2) + '\n', encoding='utf-8')
     target = ROOT / 'shared/nlp/releases/v1'
     target.mkdir(parents=True, exist_ok=True)
     for name, schema in documents_releases().items():

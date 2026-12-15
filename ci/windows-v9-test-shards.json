@@ -403,6 +403,7 @@
     "tests/test_nlp_recovery.py": 3,
     "tests/test_nlp_release_signing.py": 7,
     "tests/test_nlp_residence_connections.py": 7,
+    "tests/test_nlp_result_v4.py": 7,
     "tests/test_nlp_retired_queue.py": 7,
     "tests/test_nlp_runtime.py": 8,
     "tests/test_nlp_selection_fence.py": 7,
