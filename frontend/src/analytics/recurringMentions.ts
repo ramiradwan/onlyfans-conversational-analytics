@@ -106,6 +106,10 @@ export function parseRecurringReport(value: unknown, request: RecurringReportReq
   return report;
 }
 
+export class ReportPublicationChanged extends Error {}
+
+const changedPublication = z.object({ detail: z.object({ code: z.literal('report_publication_changed') }) });
+
 export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(globalThis)) {
   const sources = createQuestionApi({ fetcher });
   const get = (url: string, signal: AbortSignal) => fetcher(url, {
@@ -129,6 +133,9 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
       if (request.phraseId !== null) params.set('phrase_id', request.phraseId);
       if (request.normalization !== null) params.set('expected_normalization_sha256', request.normalization);
       const response = await get(`${FINDINGS}/recurring-mentions?${params}`, signal);
+      if (response.status === 503 && changedPublication.safeParse(await readBoundedFindingsJson(response, 4096)).success) {
+        throw new ReportPublicationChanged();
+      }
       check(response.ok);
       return parseRecurringReport(await readBoundedFindingsJson(response), request);
     },
