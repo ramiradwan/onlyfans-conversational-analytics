@@ -316,6 +316,7 @@
     "tests/test_nlp_record_validation.py": 2,
     "tests/test_nlp_recovery.py": 2,
     "tests/test_nlp_release_signing.py": 1,
+    "tests/test_nlp_result_v4.py": 1,
     "tests/test_nlp_runtime.py": 2,
     "tests/test_nlp_shared_residence.py": 2,
     "tests/test_nlp_source_validation.py": 1,
@@ -997,7 +998,7 @@
       "tests/test_webauthn_access_events.py": 0.6223025999993297
     },
     "expected_shard_seconds": {
-      "1": 1344.1,
+      "1": 1345.5,
       "2": 1348.4,
       "3": 1344.2
     },
@@ -1014,6 +1015,7 @@
       "tests/test_installation_authority_recovery_client.py",
       "tests/test_installation_authority_recovery_owner.py",
       "tests/test_lost_enrollment_evidence.py",
+      "tests/test_nlp_result_v4.py",
       "tests/test_protected_authority_setup.py",
       "tests/test_protected_browser_recovery_client.py",
       "tests/test_protected_browser_recovery_owner.py",

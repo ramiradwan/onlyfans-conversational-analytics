@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from app.nlp import contracts as v1
 from app.nlp.contracts import Contract, Coverage, Digest, Identifier, NlpBoundaryError, SourceBinding, Span
 from app.nlp.profiles import (AnalysisProfile, SubsetAnalysisProfile, ComponentDescriptor, Descriptor,
-                              TASK_CONTRACTS, TaskName, canonical_bytes)
+                              TASK_CONTRACTS, TaskName, canonical_bytes, read_profile)
 
 MAX_FRAME_BYTES = v1.MAX_FRAME_BYTES
 MAX_RECORD_BYTES = 65_536
@@ -259,12 +259,15 @@ class StoredTask(Contract):
     result: BoundTaskResult
 
 
+AnalyzedAt = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")]
+
+
 class EnrichmentRecord(Contract):
     """A serialization contract; no storage writer is installed here."""
     schema_version: Literal["nlp-result.v2"] = "nlp-result.v2"
     source: SourceBinding
     profile: AnalysisProfile
-    analyzed_at: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")]
+    analyzed_at: AnalyzedAt
     tasks: Annotated[tuple[StoredTask, ...], Field(min_length=2, max_length=2)]
 
     @model_validator(mode="after")
@@ -294,6 +297,15 @@ class EnrichmentRecord(Contract):
 class SubsetEnrichmentRecord(EnrichmentRecord):
     schema_version: Literal["nlp-result.v3"] = "nlp-result.v3"
     profile: SubsetAnalysisProfile
+    tasks: Annotated[tuple[StoredTask, ...], Field(min_length=1, max_length=2)]
+
+
+class ReferencedEnrichmentRecord(Contract):
+    """Resolve the profile reference before using the record."""
+    schema_version: Literal["nlp-result.v4"]
+    source: SourceBinding
+    profile_sha256: Digest
+    analyzed_at: AnalyzedAt
     tasks: Annotated[tuple[StoredTask, ...], Field(min_length=1, max_length=2)]
 
 
@@ -354,8 +366,28 @@ def decode_snapshot(frame: bytes) -> EnrichmentSnapshot | SubsetEnrichmentSnapsh
     return _decode(model, frame, "snapshot", MAX_RECORD_BYTES)
 
 
-def read_record(frame: bytes) -> v1.EnrichmentRecord | EnrichmentRecord:
-    """Read each family with its original semantics, without relabelling v1."""
+def _validated_record_profile(profile: AnalysisProfile) -> AnalysisProfile:
+    if type(profile) not in (AnalysisProfile, SubsetAnalysisProfile):
+        raise NlpBoundaryError("nlp_invalid_profile")
+    try:
+        return read_profile(canonical_bytes(profile))
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise NlpBoundaryError("nlp_invalid_profile") from None
+
+
+def _read_referenced_record(frame: bytes, profile: AnalysisProfile) -> EnrichmentRecord:
+    reference = _decode(ReferencedEnrichmentRecord, frame, "record", MAX_RECORD_BYTES)
+    if profile.identity_digest() != reference.profile_sha256:
+        raise NlpBoundaryError("nlp_profile_mismatch")
+    model = SubsetEnrichmentRecord if isinstance(profile, SubsetAnalysisProfile) else EnrichmentRecord
+    try:
+        return model(profile=profile, source=reference.source, analyzed_at=reference.analyzed_at, tasks=reference.tasks)
+    except ValueError:
+        raise NlpBoundaryError("nlp_invalid_record") from None
+
+
+def read_record(frame: bytes, *, profile: AnalysisProfile | None = None) -> v1.EnrichmentRecord | EnrichmentRecord:
+    """Read a record in its family, resolving a v4 profile reference when present."""
     if len(frame) > MAX_RECORD_BYTES:
         raise NlpBoundaryError("nlp_frame_too_large")
     try:
@@ -368,10 +400,23 @@ def read_record(frame: bytes) -> v1.EnrichmentRecord | EnrichmentRecord:
         return _decode(EnrichmentRecord, frame, "record", MAX_RECORD_BYTES)
     if family == "nlp-result.v3":
         return _decode(SubsetEnrichmentRecord, frame, "record", MAX_RECORD_BYTES)
+    if family == "nlp-result.v4":
+        if profile is None:
+            raise NlpBoundaryError("nlp_profile_required")
+        return _read_referenced_record(frame, _validated_record_profile(profile))
     raise NlpBoundaryError("nlp_invalid_record")
 
 
-def encode_record(record: EnrichmentRecord) -> bytes:
+def encode_record(record: EnrichmentRecord, *, reference_profile: bool = False) -> bytes:
+    if reference_profile:
+        profile = _validated_record_profile(record.profile)
+        reference = ReferencedEnrichmentRecord(
+            schema_version="nlp-result.v4", source=record.source, profile_sha256=profile.identity_digest(),
+            analyzed_at=record.analyzed_at, tasks=record.tasks,
+        )
+        frame = canonical_bytes(reference)
+        _read_referenced_record(frame, profile)
+        return frame
     frame = canonical_bytes(record)
     read_record(frame)
     return frame

@@ -7,6 +7,7 @@
 - Amended: 2026-10-28, 2026-11-28 (private Windows qualification of recurring mentions, a one-use preview and TEST purchase).
 - Amended: 2026-12-14 (preserve retired requests, define single-source jobs and bind processing connections to a store history).
 - Amended: 2026-12-14 (independent publication and authenticated report reads).
+- Amended: 2026-12-16 (profile references for full-analysis records).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -127,6 +128,12 @@ A licensed batch may keep one idle connection to each of its authentication, can
 Durable store identities and a mirrored pairing incarnation bind that authoritative set. Pair coherence grants no execution authority. Supported replacement uses the process root lease; a single-store restore invalidates the pair. Matched restore verifies encrypted files, protected key sidecars, schemas, high-water values and current security compatibility before publication, preserving deletion barriers. A durable restore journal precedes either file replacement. Normal startup refuses an incomplete restore; exact recovery uses nonmigrating, noncreating store handles before normal constructors, validates both files, then establishes a fresh pair and clears the journal. Restoration refuses security-state differences rather than undoing newer denials or merging authority. This permits compatible earlier local preview admission without providing filesystem rollback protection.
 
 Saved reads remain independent of execution authority and installed models. Saved-preview discovery exposes bounded contribution identifiers under current account scope. Opening a saved preview verifies its entire frozen source inventory and returns only retained output with its original scope, task and language disclosure. It exposes no original caller receipt or authority references. Enrollment management and client-intent recovery retain original-principal ownership; an ownership refusal does not establish that no enrollment exists. Shipping frozen builds retain refusal at worker execution and canonical commitment regardless of mutable environment settings until qualified release composition is approved.
+
+### Profile references for full-analysis records
+
+`nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile from its canonical bytes before checking its identity. Records then follow the existing v2 or v3 validation rules for their profile family.
+
+Stored profiles have a 1,048,576-byte limit, matching contribution admission. Verification requires canonical bytes and a matching digest. The separate seal digest uses SHA-256 over the versioned `knowledge-seal.v1` tag, a zero byte, and canonical JSON for the seal metadata and ordered members. Seal timestamps use positive zero so the digest stays stable through a SQLite REAL round trip. The record digest for each member binds its stored bytes. The v4 contract and digest functions are available for later storage integration. Saved previews keep their existing formats.
 
 ## Consequences
 
