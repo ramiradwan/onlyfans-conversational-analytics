@@ -131,7 +131,7 @@ Saved reads remain independent of execution authority and installed models. Save
 
 ### Profile references for full-analysis records
 
-`nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile from its canonical bytes before checking its identity. Records then follow the existing v2 or v3 validation rules for their profile family.
+`nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile through its class serializer with warnings disabled. The re-validated profile supplies the canonical identity digest. Records then follow the existing v2 or v3 validation rules for their profile family.
 
 Stored profiles have a 1,048,576-byte limit, matching contribution admission. Verification requires canonical bytes and a matching digest. The separate seal digest uses SHA-256 over the versioned `knowledge-seal.v1` tag, a zero byte, and canonical JSON for the seal metadata and ordered members. Seal timestamps use positive zero so the digest stays stable through a SQLite REAL round trip. The record digest for each member binds its stored bytes. The v4 contract and digest functions are available for later storage integration. Saved previews keep their existing formats.
 

@@ -370,7 +370,7 @@ def _validated_record_profile(profile: AnalysisProfile) -> AnalysisProfile:
     if type(profile) not in (AnalysisProfile, SubsetAnalysisProfile):
         raise NlpBoundaryError("nlp_invalid_profile")
     try:
-        return read_profile(canonical_bytes(profile))
+        return read_profile(type(profile).model_dump_json(profile, warnings=False))
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise NlpBoundaryError("nlp_invalid_profile") from None
 

@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import warnings
 from contextlib import closing
 from pathlib import Path
 
@@ -53,14 +54,16 @@ def test_v4_schema_matches_published_snapshot():
 @pytest.mark.parametrize("version,family", [("v2", "joint"), ("v3", "mentions"), ("v3", "joint")])
 def test_v4_round_trip(version, family):
     record = legacy_record(version, family)
+    profile_bytes = profiles.canonical_bytes(record.profile)
     encoded = v2.encode_record(record, reference_profile=True)
     document = json.loads(encoded)
     assert document.keys() == {"schema_version", "source", "profile_sha256", "analyzed_at", "tasks"}
     assert document["schema_version"] == "nlp-result.v4"
-    assert document["profile_sha256"] == record.profile.identity_digest()
+    assert document["profile_sha256"] == hashlib.sha256(profile_bytes).hexdigest()
     assert encoded == json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     resolved = v2.read_record(encoded, profile=record.profile)
     assert resolved == v2.read_record(v2.encode_record(record)) == record
+    assert profiles.canonical_bytes(resolved.profile) == profile_bytes
     assert v2.encode_record(resolved, reference_profile=True) == encoded
 
 
@@ -129,6 +132,42 @@ def test_v4_refuses_digest_overriding_profile(changed, operation):
             v2.read_record(frame, profile=spoofed)
         else:
             v2.encode_record(record.model_copy(update={"profile": spoofed}), reference_profile=True)
+
+
+@pytest.mark.parametrize(("operation", "error"), [
+    ("read", "nlp_profile_mismatch"),
+    ("encode", "nlp_invalid_record"),
+])
+def test_v4_refuses_instance_serializer_override(operation, error):
+    record = legacy_record("v3", "mentions")
+    frame = v2.encode_record(record, reference_profile=True)
+    substitute = record.profile.model_copy(update={
+        "revision": "substitute",
+        "model_dump": record.profile.model_dump,
+        "model_dump_json": record.profile.model_dump_json,
+    })
+    with pytest.raises(NlpBoundaryError, match=error):
+        if operation == "read":
+            v2.read_record(frame, profile=substitute)
+        else:
+            v2.encode_record(record.model_copy(update={"profile": substitute}), reference_profile=True)
+
+
+@pytest.mark.parametrize("operation", ["read", "encode"])
+def test_v4_refuses_nested_profile_without_serializer_warning(operation):
+    record = legacy_record("v3", "mentions")
+    frame = v2.encode_record(record, reference_profile=True)
+    component = record.profile.components[0].model_copy(update={"tasks": ("synthetic.invalid.task",)})
+    invalid = record.profile.model_copy(update={"components": (component,)})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(NlpBoundaryError, match="nlp_invalid_profile"):
+            if operation == "read":
+                v2.read_record(frame, profile=invalid)
+            else:
+                v2.encode_record(record.model_copy(update={"profile": invalid}), reference_profile=True)
+    warning_count = len(caught)
+    assert warning_count == 0
 
 
 @pytest.mark.parametrize("version,family", [("v2", "joint"), ("v3", "joint")])
