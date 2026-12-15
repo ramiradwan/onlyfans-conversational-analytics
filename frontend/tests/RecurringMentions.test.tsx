@@ -2,6 +2,7 @@ import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { normalization, phraseId, recurringSavedFixture, reportFixture, reportRequest } from './recurringMentionsFixture';
@@ -24,6 +25,39 @@ beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('Recurring mentions', () => {
+  it.each([
+    ['report_publication_changed', 503, true],
+    ['report_expired', 503, false],
+    ['report_publication_changed', 404, false],
+  ] as const)('refreshes only a stale publication (%s, %i)', async (code, status, shouldRefresh) => {
+    const updated = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ detail: { code } }, { status }))
+      .mockResolvedValueOnce(Response.json(reportFixture({ ...reportRequest, baseline: updated })));
+    const client = createRecurringMentionsClient(fetcher);
+    function Report() {
+      const [baseline, setBaseline] = useState(findingsBaselineFixture);
+      return <RecurringMentionsReport account={findingsAccount} baseline={baseline} client={client}
+        onRefreshBaseline={() => { if (fetcher.mock.calls.length) setBaseline(updated); }} />;
+    }
+    render(<ThemeProvider theme={theme}><Report /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    if (shouldRefresh) await screen.findByText('2 senders · 2 messages');
+    else await screen.findByText(/saved report could not be verified/);
+    const pins = fetcher.mock.calls.map(([url]) => new URL(String(url), location.origin).searchParams.get('expected_publication_id'));
+    expect(pins).toEqual(shouldRefresh ? [findingsBaselineFixture.publication_id, updated.publication_id] : [findingsBaselineFixture.publication_id]);
+  });
+  it('stops after one automatic refresh if the publication changes again', async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ detail: { code: 'report_publication_changed' } }, { status: 503 }));
+    const client = createRecurringMentionsClient(fetcher);
+    const refresh = vi.fn();
+    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    await screen.findByText(/saved report could not be verified/);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
   it('verifies the two distinct senders in the actual saved preview shape and keeps generic previews separate', async () => {
     const value = recurringSavedFixture(), id = value.output.contribution_id;
     await expect(parseSavedPreview(value, id)).resolves.toMatchObject({ schema_version: 'text-analysis-preview-saved.v2' });

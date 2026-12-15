@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { samePublication, type FindingsScope } from '../../analytics/findingsPublication';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
-import { exportRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
+import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { Panel, SectionHeader } from '../ui';
 
@@ -16,7 +16,7 @@ type Page = typeof firstPage;
 type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; error: boolean };
 type Props = {
   account: string; baseline: FindingsScope | null; client: RecurringMentionsClient;
-  onRefreshBaseline: () => void; selection?: { current: string | null }; initialPage?: RecurringReport | null;
+  onRefreshBaseline: () => void | Promise<void>; selection?: { current: string | null }; initialPage?: RecurringReport | null;
 };
 
 function Coverage({ report }: { report: RecurringReport }) {
@@ -53,6 +53,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   const remembered = selection ?? localSelection;
   const snapshotKey = baseline && JSON.stringify([baseline.account_ref, baseline.publication_id]);
   const previousSnapshot = useRef<string | null>(null);
+  const retried = useRef(false);
   const key = JSON.stringify([snapshotKey, page, revision]);
   const report = read?.key === key ? read.report : null;
   const readError = read?.key === key ? read.error : null;
@@ -99,15 +100,29 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
         }
         remembered.current = null;
       }
+      retried.current = false;
       setRead({ key, report: result });
-    })().catch(() => {
+    })().catch(async (error) => {
+      if (controller.signal.aborted) return;
+      if (error instanceof ReportPublicationChanged && !retried.current) {
+        retried.current = true;
+        try {
+          await onRefreshBaseline();
+          // A new baseline starts its own read and aborts this effect.
+          if (!controller.signal.aborted) setRevision((value) => value + 1);
+          return;
+        } catch {
+          // A failed refresh uses the same manual recovery as a failed read.
+        }
+      }
       if (!controller.signal.aborted) setRead({ key, report: null, error: 'The saved report could not be verified. Check for updates to try again.' });
     });
     return () => controller.abort();
-  }, [account, baseline, client, initialPage, key, page, remembered, requested, revision, snapshotKey]);
+  }, [account, baseline, client, initialPage, key, onRefreshBaseline, page, remembered, requested, revision, snapshotKey]);
   useEffect(() => () => { sourceController.current?.abort(); exportController.current?.abort(); }, []);
 
   function refresh() {
+    retried.current = false;
     remembered.current = report?.phrase_id ?? remembered.current;
     setPage(firstPage);
     setRequested(true);
