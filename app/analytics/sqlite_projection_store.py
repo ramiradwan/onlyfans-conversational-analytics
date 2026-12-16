@@ -950,6 +950,7 @@ class SQLiteAnalyticsProjectionStore:
         conversation_pages: tuple = (),
         conversation_graph_units: tuple = (),
         conversation_enrichment_units: tuple = (),
+        analysis_facts: tuple | None = None,
         _copy_graph: bool = True,
         _trusted_graph_units: bool = False,
     ) -> str:
@@ -984,6 +985,9 @@ class SQLiteAnalyticsProjectionStore:
                     > MAX_ENRICHMENT_UNIT_TOTAL_BYTES):
             raise ValueError('conversation_enrichment_unit_budget_invalid')
         check = lambda: check_cancelled(cancellation_check)
+        analysis = analysis_facts is not None
+        if analysis and (_copy_graph or not isinstance(artifact, CompactArtifact)):
+            raise ProjectionValidationError("analysis_requires_deterministic_build")
         fragments = iter_validated_fragments(artifact, conversation_fragments)
         cached = storage_entries(artifact, enrichment_entries, check=check)
         check_cancelled(cancellation_check)
@@ -1170,8 +1174,10 @@ class SQLiteAnalyticsProjectionStore:
             expected_revision = (
                 None if active is None else int(active["canonical_revision"])
             )
+            layout_column = ", graph_layout" if analysis else ""
+            layout_value = ", 'analysis'" if analysis else ""
             connection.execute(
-                """
+                f"""
                 INSERT INTO projection_generations (
                     generation_id, creator_account_id, status, schema_version,
                     build_version, canonical_revision, canonical_content_digest,
@@ -1181,8 +1187,8 @@ class SQLiteAnalyticsProjectionStore:
                     publication_epoch, owner_id, owner_pid,
                     owner_process_started_at, owner_instance_nonce,
                     owner_capability_digest,
-                    lease_expires_at, started_at
-                ) VALUES (?, ?, 'building', 3, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    lease_expires_at, started_at{layout_column}
+                ) VALUES (?, ?, 'building', 3, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{layout_value})
                 """,
                 (
                     generation_id,
@@ -1228,7 +1234,7 @@ class SQLiteAnalyticsProjectionStore:
                     projection.projection_digest,
                     projection_storage_document(
                         projection,
-                        compact_enrichments=enrichment_validation is not None,
+                        compact_enrichments=analysis or enrichment_validation is not None,
                         check=lambda: check_cancelled(cancellation_check),
                     ),
                 ),
@@ -1265,7 +1271,11 @@ class SQLiteAnalyticsProjectionStore:
         writer.enrichment_validation = enrichment_validation
         writer.conversation_graph_validation = predecessor_graph_unit_proof
         with writer.lease_session():
-            if compact:
+            if analysis:
+                from app.analytics.graph_analysis_facts import write_analysis
+
+                write_analysis(writer, analysis_facts, projection.pipeline_config_digest, check)
+            elif compact:
                 write_compact_graph(writer, artifact.graph,
                     check=lambda: check_cancelled(cancellation_check), store=self,
                     graph_digest=graph_digest)
@@ -1279,7 +1289,10 @@ class SQLiteAnalyticsProjectionStore:
             )
             self._checkpoint("built", generation_id)
             check_cancelled(cancellation_check)
-            writer.validate()
+            if analysis:
+                writer.validate(cancellation_check=cancellation_check)
+            else:
+                writer.validate()
             receipt = getattr(writer, "validation_receipt", None)
             self._remember_graph_segment_proof(
                 receipt, getattr(writer, "validated_graph_segments", ())
@@ -2746,6 +2759,11 @@ def _recompute_generation(
 
     from app.analytics.projection_verification import verify_projection_document
     schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+        from app.analytics.graph_analysis_verification import verify_analysis
+
+        return verify_analysis(connection, generation, projection_row, run_check,
+                               materialize_graph=materialize_graph, materialize_projection=materialize_projection)
     unit_exists = (
         connection.execute(
             """SELECT 1 FROM conversation_enrichment_refs

@@ -162,7 +162,7 @@ def test_every_tracking_trigger_is_required(fixture):
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
             f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 89
+        assert len(names) == 101
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)

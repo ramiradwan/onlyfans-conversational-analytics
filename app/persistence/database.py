@@ -24,6 +24,7 @@ from app.security.local_data_key import (
 )
 
 
+ANALYTICS_BACKUP_SCHEMA_VERSIONS = (38, 39)
 _LEGACY_ANALYTICS_CAPACITY_RULES = (
     "name GLOB 'analytics_capacity_*' OR name IN "
     "('nlp_records_immutable','nlp_snapshots_immutable','nlp_source_page_immutable')"
@@ -43,7 +44,7 @@ _CAPACITY = {
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        39, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        40, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -850,8 +851,13 @@ class ProjectionsSQLite(LocalSQLite):
         return values
 
     @classmethod
-    def verify_capacity_in(cls, db):
-        if capacity_values(db, 'analytics_capacity') != cls.scan_capacity(db):
+    def verify_capacity_in(cls, db, *, allow_legacy_backup=False):
+        version = db.execute('PRAGMA user_version').fetchone()[0] if allow_legacy_backup else None
+        if allow_legacy_backup and version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
+            values = _checked_capacity_rows(db, 'analytics_capacity', creating_version=version)
+        else:
+            values = capacity_values(db, 'analytics_capacity')
+        if values != cls.scan_capacity(db):
             raise ValueError('nlp_capacity_mismatch')
 
     def audit_capacity(self):

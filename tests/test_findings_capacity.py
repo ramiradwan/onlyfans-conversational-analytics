@@ -145,13 +145,14 @@ def test_all_tracking_and_immutable_guards_required_on_writer(tmp_path):
             db.execute('ROLLBACK TO rule')
             db.execute('RELEASE rule')
         equal(db)
+        current_version = db.execute('PRAGMA user_version').fetchone()[0]
         db.execute('PRAGMA user_version=9999')
         with pytest.raises(ValueError, match='nlp_capacity_catalog'):
             capacity_values(db, 'analytics_capacity')
         db.execute('PRAGMA user_version=37')
         with pytest.raises(ValueError, match='nlp_capacity_catalog'):
             capacity_values(db, 'analytics_capacity')
-        db.execute('PRAGMA user_version=39')
+        db.execute(f'PRAGMA user_version={current_version}')
         equal(db)
 
 
@@ -399,5 +400,5 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 39
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 40
         assert equal(db)['account_rows'] == 0
