@@ -62,8 +62,8 @@ describe('Recurring mentions', () => {
     const value = recurringSavedFixture(), id = value.output.contribution_id;
     await expect(parseSavedPreview(value, id)).resolves.toMatchObject({ schema_version: 'text-analysis-preview-saved.v2' });
     const revised = structuredClone(value);
-    const policy = { policy_id: 'text-analysis-recurring-mentions-preview-selection.v2', revision: '2',
-      sha256: '7f5e085d04b26022040ea19b2a3ddb0b55bf47ef972fdf35db222eaf962d0caf' };
+    const policy = { policy_id: 'text-analysis-recurring-mentions-preview-selection.v1', revision: '1',
+      sha256: 'b4b7db4c4ff91fa0971b5d5a2f0b1bf523b657a09b197952ab7987a684580630' };
     revised.disclosure.selection_policy = revised.output.selection_policy = policy;
     await expect(parseSavedPreview(revised, id)).resolves.toMatchObject({ disclosure: { selection_policy: policy } });
     revised.disclosure.selection_policy = revised.output.selection_policy = { ...policy, sha256: '0'.repeat(64) };
@@ -72,7 +72,7 @@ describe('Recurring mentions', () => {
     for (const entry of duplicate.output.summaries[0].evidence) entry.source.speaker_ref = duplicate.output.summaries[0].evidence[0].source.speaker_ref;
     await expect(parseSavedPreview(duplicate, id)).rejects.toThrow();
     await expect(parseSavedPreview({ ...value, scope: { ...value.scope, message_cap: 32 } }, id)).rejects.toThrow();
-    await expect(parseSavedPreview({ ...value, disclosure: { ...value.disclosure, selection_policy: { ...value.disclosure.selection_policy, revision: '2' } } }, id)).rejects.toThrow();
+    await expect(parseSavedPreview({ ...value, disclosure: { ...value.disclosure, selection_policy: { ...value.disclosure.selection_policy, revision: '1' } } }, id)).rejects.toThrow();
   });
   it('checks published totals, tied Unicode spellings, source versions and the exact lower date bound', () => {
     const value = reportFixture();
