@@ -1,6 +1,7 @@
 """Invented typed results against real canonical and disposable SQLite stores."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 import hashlib
@@ -1661,3 +1662,222 @@ def test_live_source_retirement_does_not_scan_unrelated_sources(data):
         ))
         for kind in kinds:
             assert work(db, kind) <= before[kind] + 100
+
+
+def insert_readable_compact(db, staged, *, damage=None):
+    from app.models.knowledge_contributions import ContributionManifest, record_digest
+    from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest
+
+    header = compact_header(db, staged)
+    header['source_valid_until'] = staged[0][1]._source_valid_until(db, header['job_id'])
+    if damage == 'expiry':
+        header['source_valid_until'] += 1
+    members = [compact_member(db, staged, ordinal) for ordinal in range(header['member_count'])]
+    if damage == 'record_bytes':
+        members[0]['payload'] += b' '
+    identities = [SealMember.model_validate({key: member[key] for key in SealMember.model_fields})
+                  for member in members]
+    manifest = ContributionManifest(
+        contribution_id=header['contribution_id'], job_id=header['job_id'],
+        attempt_fence=header['sealing_attempt_fence'], job_attempt_id=header['sealing_job_attempt_id'],
+        scope_sha256=header['spec_sha256'], member_count=header['member_count'],
+        ordered_members_sha256=members_digest(identities), profile_sha256=header['profile_sha256'],
+        authorization_epoch=header['authorization_epoch'], source_valid_until=header['source_valid_until'])
+    header['manifest_sha256'] = record_digest(manifest)
+    fields = {key: header[key] for key in SealDigestInput.model_fields.keys() - {'members'}}
+    header['seal_sha256'] = seal_digest(SealDigestInput(**fields, members=tuple(identities)))
+    if damage == 'unchecked':
+        header['seal_sha256'] = 'f' * 64
+    compact_profile(db, staged)
+    insert_compact_row(db, 'knowledge_seals', header)
+    for member in members:
+        insert_compact_row(db, 'knowledge_results', member)
+    db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (header['job_id'],))
+    return manifest
+
+
+def test_readable_compact_export(compact):
+    (_, repo, spec, members, profile, _, policy), _ = compact
+    with repo.database.transaction() as db:
+        manifest = insert_readable_compact(db, compact)
+    exported = repo.export_document(spec.contribution_id, policy=policy)
+    assert exported['manifest'] == manifest.model_dump(mode='json')
+    assert exported['profile'] == profile.model_dump(mode='json')
+    assert [row['source'] for row in exported['members']] == [m.model_dump(mode='json') for m in members]
+    for item in exported['members']:
+        raw = item['record_utf8'].encode()
+        assert json.loads(raw)['schema_version'] == 'nlp-result.v4'
+        assert v2.read_record(raw, profile=profile).profile == profile
+        assert item['identity']['record_sha256'] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize(('damage', 'reason'), [
+    ('record_bytes', 'knowledge_member_corrupt'),
+    ('source_content', 'knowledge_source_digest_mismatch'),
+    ('source_version', 'knowledge_source_changed'),
+    ('profile', 'knowledge_profile_corrupt'),
+    ('scope', 'knowledge_scope_invalid'),
+    ('member', 'knowledge_inventory_invalid'),
+    ('expiry', 'knowledge_manifest_corrupt'),
+    ('unchecked', 'knowledge_seal_corrupt'),
+])
+def test_compact_reader_refuses_damage(compact, monkeypatch, damage, reason):
+    (f, repo, spec, _, _, _, policy), _ = compact
+    guard = repo.source_guard
+    read_source = guard.read_source
+
+    def damaged_source(*args):
+        source = read_source(*args)
+        if damage == 'source_content':
+            return source.model_copy(update={'text': 'different text'})
+        return source.model_copy(update={'content_hash': 'different-version'})
+
+    if damage in ('source_content', 'source_version'):
+        if damage == 'source_content':
+            original = guard.binding
+            monkeypatch.setattr(guard, 'binding', lambda source: original(source.model_copy(update={'text': 'Thanks pricing'})))
+        monkeypatch.setattr(guard, 'read_source', damaged_source)
+    with repo.database.transaction() as db:
+        insert_readable_compact(db, compact, damage=damage)
+        if damage == 'member':
+            db.execute('CREATE TEMP VIEW knowledge_results AS SELECT * FROM main.knowledge_results WHERE ordinal=0')
+        if damage == 'profile':
+            db.execute("CREATE TEMP VIEW knowledge_result_profiles AS SELECT digest,CAST(document||' ' AS BLOB) AS document "
+                       'FROM main.knowledge_result_profiles')
+        if damage == 'scope':
+            policy = replace(policy, identity_authority=replace(policy.identity_authority, organization_id='other'))
+
+        @contextmanager
+        def snapshot(*args, **kwargs):
+            yield db
+
+        monkeypatch.setattr(repo.database, 'transaction', snapshot)
+        with pytest.raises(ValueError, match=f'^{reason}$'):
+            repo.export_document(spec.contribution_id, policy=policy)
+        for table in ('knowledge_results', 'knowledge_result_profiles'):
+            db.execute(f'DROP VIEW IF EXISTS temp.{table}')
+
+
+def test_compact_lookup_refuses_duplicate_origin(compact, monkeypatch):
+    (_, repo, spec, _, _, _, policy), _ = compact
+    with repo.database.transaction() as db:
+        insert_readable_compact(db, compact)
+        db.execute('CREATE TEMP VIEW knowledge_contributions AS SELECT job_id,contribution_id,manifest_sha256 '
+                   'FROM main.knowledge_seals')
+
+        @contextmanager
+        def snapshot(*args, **kwargs):
+            yield db
+
+        monkeypatch.setattr(repo.database, 'transaction', snapshot)
+        with pytest.raises(ValueError, match='knowledge_origin_conflict'):
+            repo.export_document(spec.contribution_id, policy=policy)
+        db.execute('DROP VIEW temp.knowledge_contributions')
+
+
+def test_saved_result_page_merges_legacy_and_compact(current_data):
+    from types import SimpleNamespace
+    from app.services.saved_results import saved_result_page
+
+    _, repo, spec, _, _, _, _ = current_data
+    expected = []
+    _, _, _, members, profile, frames, policy = current_data
+    with repo.database.transaction() as db:
+        for index in range(53):
+            job = str(uuid4())
+            contribution = f'00000000-0000-4000-8000-{index:012x}'
+            item = list(current_data)
+            item[2] = spec.model_copy(update={'job_id': job, 'request_id': job, 'contribution_id': contribution})
+            repo.create_job_in(db, item[2], members, profile_bytes=canonical_bytes(profile), policy=policy)
+            token = repo.claim_attempt_in(db, job, expected_fence=0, lease_seconds=60, policy=policy)
+            for ordinal, frame in enumerate(frames):
+                repo.stage_member_in(db, token, ordinal, frame, policy=policy)
+            if index % 2:
+                insert_readable_compact(db, (item, token))
+            else:
+                repo.commit_in(db, token, policy=policy)
+            expected.append({'contribution_id': contribution, 'kind': 'Full'})
+    owner = SimpleNamespace(creator_account_id=spec.creator_account_id, installation_id=spec.installation_id,
+                            organization_id=spec.organization_id)
+    first = saved_result_page(repo.database, owner)
+    assert first == {'items': expected[:50], 'next': expected[49]['contribution_id']}
+    assert saved_result_page(repo.database, owner, first['next']) == {'items': expected[50:], 'next': None}
+
+
+@pytest.mark.parametrize('path', ['saved-page', 'erasure', 'pin-selection', 'source-lookup', 'incremental-skip'])
+def test_compact_proof_precedes_reader_decisions(compact, monkeypatch, path):
+    from types import SimpleNamespace
+    from app.analytics.nlp_erasure import FindingsErasure
+    from app.models.knowledge_contributions import record_digest
+    from app.analytics.nlp_report_maintenance import ReportMaintenance, ReportMaintenanceRefused, selected_profile
+    from app.analytics.nlp_recovery import _binding
+    from app.services.saved_results import saved_result_page
+
+    (f, repo, spec, members, profile, _, policy), _ = compact
+    with repo.database.transaction() as db:
+        manifest = insert_readable_compact(db, compact, damage='record_bytes' if path == 'source-lookup' else 'unchecked')
+        refs = ((manifest.contribution_id, record_digest(manifest)),)
+        selection = (1, 'selected', None, profile.identity_digest(), spec.installation_id)
+        binding = _binding(refs, None, None, spec.organization_id)
+        selection_row = {'selection_binding': binding, 'profile_sha256': profile.identity_digest()}
+        member = members[0]
+
+        @contextmanager
+        def snapshot(*args, **kwargs):
+            yield db
+
+        monkeypatch.setattr(repo.database, 'transaction', snapshot)
+        if path == 'saved-page':
+            with pytest.raises(ValueError, match='knowledge_seal_corrupt'):
+                saved_result_page(repo.database, spec)
+        elif path == 'erasure':
+            message = member.location.message_id
+
+            @contextmanager
+            def reports():
+                yield SimpleNamespace(execute=lambda *_: [(message, spec.contribution_id)])
+
+            erasure = SimpleNamespace(database=SimpleNamespace(read=reports), clock=lambda: f.clock.now,
+                                      source=SimpleNamespace(history=SimpleNamespace(database=repo.database)))
+            monkeypatch.setattr(repo.database, 'read_snapshot', snapshot)
+            assert FindingsErasure._retired_members(erasure, ACCOUNT, member.source.account_scope, [(message,)]) == {message}
+        elif path == 'pin-selection':
+            fields = db.execute('PRAGMA main.table_info(knowledge_seals)').fetchall()
+            columns = ','.join("'9' AS manifest_sha256" if field['name'] == 'manifest_sha256' else field['name']
+                               for field in fields)
+            db.execute(f'CREATE TEMP VIEW knowledge_seals AS SELECT {columns} FROM main.knowledge_seals')
+            with pytest.raises(ReportMaintenanceRefused, match='report_selection_unavailable'):
+                selected_profile(db, ACCOUNT, selection, selection_row, {})
+            db.execute('DROP VIEW temp.knowledge_seals')
+        elif path == 'source-lookup':
+            monkeypatch.setattr(repo.source_guard, 'read_source', lambda *_: pytest.fail('unverified source lookup'))
+            with pytest.raises(ValueError, match='knowledge_member_corrupt'):
+                repo.get_committed(spec.contribution_id, policy=policy)
+        else:
+            with pytest.raises(ReportMaintenanceRefused, match='report_recovery_invalid'):
+                ReportMaintenance._recovery_children(db, ACCOUNT, json.loads(binding), {'unrelated': None},
+                                                     repo.source_guard.budget(), False)
+
+
+@pytest.mark.parametrize(('fault', 'expected'), [('scope', 'invalid'), ('source_version', 'superseded')])
+def test_compact_adapter_verdict(compact, fault, expected):
+    from app.persistence.committed_results import ResultReader, validate_committed
+
+    (_, repo, spec, _, _, _, _), _ = compact
+    guard = repo.source_guard
+    with repo.database.transaction() as db:
+        insert_readable_compact(db, compact)
+        reader = ResultReader(db)
+        rows = reader.capture(reader.locate(spec.contribution_id))
+        budget = guard.budget()
+        live = {location: guard.read_source(db, spec, location, budget) for location in rows.locations}
+        scope = ACCOUNT, spec.installation_id, spec.organization_id
+        if fault == 'scope':
+            scope = (*scope[:2], 'other')
+        else:
+            first = next(iter(live))
+            live[first] = live[first].model_copy(update={'content_hash': 'different-version'})
+        result = validate_committed(rows, live, scope=scope, now=repo.clock(), source_guard=guard)
+        assert result.outcome == expected
+        reason = 'knowledge_scope_invalid' if fault == 'scope' else 'knowledge_source_changed'
+        assert result.reason == reason

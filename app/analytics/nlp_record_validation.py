@@ -23,7 +23,7 @@ def _check_unicode(value):
 
 
 def validate_source_bound_record(profile: AnalysisProfile, source: EvidenceMessage,
-                                 frame: bytes) -> v2.EnrichmentRecord:
+                                 frame: bytes, *, resolved: v2.EnrichmentRecord | None = None) -> v2.EnrichmentRecord:
     """Validate declared tasks against unchanged original text and source identity.
 
     The caller supplies the trusted canonical snapshot. This performs no live
@@ -49,7 +49,12 @@ def validate_source_bound_record(profile: AnalysisProfile, source: EvidenceMessa
             source_version=reference.source_version_digest.removeprefix("sha256:"),
             speaker_ref=participant_ref(source.account_id, source.sender_id),
         )
-        record = v2.validate_record(profile, binding, frame)
+        if resolved is None:
+            record = v2.validate_record(profile, binding, frame)
+        else:
+            record = v2.read_record(frame, profile=profile)
+            if record != resolved or record.profile != profile or record.source != binding:
+                raise ValueError()
         text_digest = hashlib.sha256(source.text.encode("utf-8")).hexdigest()
         for task in record.tasks:
             if (task.result.text_sha256 != text_digest

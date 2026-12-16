@@ -29,6 +29,7 @@ class CanonicalWork:
     sealed: bool
     terminal_reason: str | None = None
     integrity_reason: str | None = None
+    validated_record: object | None = None
 
 
 class CanonicalFindingsExecution:
@@ -66,7 +67,8 @@ class CanonicalFindingsExecution:
         except (sqlite_api.Error, SQLiteConfigurationError, QuestionLimitExceeded):
             return None
         if result.outcome == 'valid':
-            return CanonicalWork(receipt.job_id, receipt.contribution_id, None, record, True)
+            return CanonicalWork(receipt.job_id, receipt.contribution_id, None, record, True,
+                                 validated_record=result.records[0][0])
         if result.outcome == 'invalid':
             db.execute("INSERT INTO analytics_change_requests VALUES(?,'message',?,2,1)",
                        (self.context.creator_account_id, location[1]))

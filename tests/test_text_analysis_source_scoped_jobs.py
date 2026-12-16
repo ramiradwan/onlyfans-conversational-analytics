@@ -227,10 +227,17 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
     old = prepare_child(x, enrollment, x.plan)
     seal_child(x, old)
     identity = stored_spec(x, old.job_id)
-    original = x.repo.export_document(old.contribution_id, policy=x.policy)
+    # Result reads expect the migrated catalog, so the stored row is compared across the upgrade.
+    query = 'SELECT * FROM knowledge_contributions WHERE contribution_id=?'
+    with x.repo.database.read() as db:
+        stored = dict(db.execute(query, (old.contribution_id,)).fetchone())
 
     monkeypatch.delattr(x.repo, '_capacity')
     assert migrations.MigrationRunner(x.repo.database).run()[0] == 22
+    with x.repo.database.read() as db:
+        row = db.execute(query, (old.contribution_id,)).fetchone()
+        assert {key: row[key] for key in stored} == stored
+    original = x.repo.export_document(old.contribution_id, policy=x.policy)
     monkeypatch.setattr(canonical_source, '_LIVE_EVIDENCE', live)
     assert prepare_child(x, enrollment, scoped_plan(x)).job_id == old.job_id
     assert stored_spec(x, old.job_id) == identity

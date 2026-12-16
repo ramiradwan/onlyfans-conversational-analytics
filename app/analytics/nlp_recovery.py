@@ -17,6 +17,8 @@ from app.nlp.presentation import frozen_labels
 from app.analytics.opaque_refs import account_ref
 from app.nlp.profiles import read_profile
 from app.persistence.contributions import ContributionRepository
+from app.persistence.committed_results import RecoveryMember
+from app.models.knowledge_contributions import record_digest
 from app.persistence.findings_selection import select_in
 from app.persistence.nlp_dependencies import DependencyPersistence
 from app.security.runtime_policy import RuntimePolicy, authorized_account
@@ -121,25 +123,26 @@ class RecoveryCoordinator:
                 or len({r[0] for r in references}) != len(references)):
             raise ValueError('nlp_recovery_references_invalid')
         records = {}
-        for contribution, expected in references:
+        for contribution, expected in sorted(references):
             self.authorize(account)
-            value = self.repository.export_document(contribution, policy=self.policy)
-            manifest = value['manifest']
-            if (hashlib.sha256(encoded(manifest)).hexdigest() != expected
-                    or manifest['profile_sha256'] != profile.identity_digest()):
-                raise ValueError('nlp_recovery_manifest_changed')
-            for item in value['members']:
-                self.check()
-                raw = item['record_utf8'].encode('utf8')
-                record = json.loads(raw)
-                if record['source']['account_scope'] != account_ref(account):
-                    raise ValueError('nlp_recovery_account_mismatch')
-                key = record['source']['source_ref']
-                if key in records and records[key] != raw:
-                    raise ValueError('nlp_recovery_result_conflict')
-                records[key] = raw
-                if len(records) > 100000:
-                    raise ValueError('nlp_recovery_record_limit')
+            with self.repository.read_validated(contribution, policy=self.policy) as (_, result):
+                seal = result.capture.seal
+                if (record_digest(seal.manifest) != expected
+                        or seal.manifest.profile_sha256 != profile.identity_digest()):
+                    raise ValueError('nlp_recovery_manifest_changed')
+                for member, (record, _) in zip(seal.members, result.records, strict=True):
+                    self.check()
+                    if record.source.account_scope != account_ref(account):
+                        raise ValueError('nlp_recovery_account_mismatch')
+                    key = record.source.source_ref
+                    candidate = RecoveryMember(seal, member, record)
+                    if key in records:
+                        if not records[key].matches(candidate):
+                            raise ValueError('nlp_recovery_result_conflict')
+                        continue
+                    records[key] = candidate
+                    if len(records) > 100000:
+                        raise ValueError('nlp_recovery_record_limit')
         return records
 
     def _selection(self, account):
@@ -304,7 +307,7 @@ class RecoveryCoordinator:
         with self.visibility(ticket):
             profile = read_profile(ticket.profile)
             records = self._records(ticket.account, profile, ticket.references)
-        expected = {key: hashlib.sha256(raw).hexdigest() for key, raw in records.items()}
+        expected = {key: value.member.identity.record_sha256 for key, value in records.items()}
         ref = account_ref(ticket.account)
         with self.commit_guard(ticket):
             with self.repository.database.read_snapshot() as c:

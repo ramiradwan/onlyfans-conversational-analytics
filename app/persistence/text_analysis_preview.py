@@ -4,6 +4,7 @@ import hashlib
 from uuid import uuid4
 
 from app.models.knowledge_contributions import record_digest
+from app.persistence.committed_results import ResultReader
 from app.models.text_analysis_jobs import PreviewConfirmation
 from app.models.text_analysis_preview_execution import (
     MAX_PREVIEW_CAPSULE_BYTES, MAX_PREVIEW_REQUEST_BYTES, PreviewExecutionCapsule,
@@ -201,17 +202,17 @@ class TextAnalysisPreviewStore:
 
     def read_shown_in(self, db, contribution_id, *, policy, validation_wall_clock_ms=30000):
         self.repository._transaction(db)
-        row = db.execute('SELECT o.*,j.state AS job_state FROM text_analysis_preview_outputs o '
-            'JOIN knowledge_jobs j USING(job_id) WHERE o.contribution_id=?', (contribution_id,)).fetchone()
+        row = db.execute('SELECT * FROM text_analysis_preview_outputs WHERE contribution_id=?', (contribution_id,)).fetchone()
         if row is None:
             raise ValueError('preview_output_unavailable')
+        try:
+            ResultReader(db).require_preview_only(row['job_id'], contribution_id)
+        except ValueError:
+            raise ValueError('preview_output_corrupt') from None
         capsule, spec, profile, sources = self._bound_capsule_in(db, row['job_id'], policy=policy)
         intent = self.repository._module_intent(db, spec.job_id)
         frame = bytes(row['document'])
-        if (row['job_state'] != 'committed' or intent is None or intent['authority_kind'] != 'preview'
-                or intent['state'] != 'committed' or intent['contribution_id'] != contribution_id
-                or spec.contribution_id != contribution_id or intent['spec_sha256'] != record_digest(spec)
-                or _sha(frame) != row['document_sha256']
+        if (_sha(frame) != row['document_sha256']
                 or intent['confirmed_sha256'] != _sha(bytes(intent['confirmation'] or b''))):
             raise ValueError('preview_output_corrupt')
         confirmation = _load(PreviewConfirmation, bytes(intent['confirmation']))
@@ -248,8 +249,7 @@ class TextAnalysisPreviewStore:
             (spec.job_id, row['sealing_attempt_fence'], row['sealing_job_attempt_id'])).fetchone()
         job = db.execute('SELECT attempt_fence,job_attempt_id FROM knowledge_jobs WHERE job_id=?', (spec.job_id,)).fetchone()
         if (attempt is None or tuple(job) != (row['sealing_attempt_fence'], row['sealing_job_attempt_id'])
-                or db.execute('SELECT 1 FROM knowledge_members WHERE job_id=?', (spec.job_id,)).fetchone()
-                or db.execute('SELECT 1 FROM knowledge_contributions WHERE job_id=?', (spec.job_id,)).fetchone()):
+                or db.execute('SELECT 1 FROM knowledge_members WHERE job_id=?', (spec.job_id,)).fetchone()):
             raise ValueError('preview_output_corrupt')
         output = self.repository.source_guard.preview_output(spec, profile, sources, frame)
         if (output.selection_policy != confirmation.preview_selection_policy
@@ -329,7 +329,9 @@ class TextAnalysisPreviewStore:
                 limit + 1,
             ),
         ).fetchall()
+        reader = ResultReader(db)
         for row in rows:
+            reader.require_preview_only(row['job_id'], row['contribution_id'])
             self.repository._job(db, row['job_id'], policy)
         items = tuple(
             PreviewSavedId(contribution_id=row['contribution_id'])

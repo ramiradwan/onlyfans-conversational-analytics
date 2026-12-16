@@ -1087,6 +1087,8 @@ def _isolated_writes(x):
                           "AND participant_scope_key='fixture-reimport' AND chat_id='chat-reimport'", (ACCOUNT,)).fetchone()[0] == 1
 
     return {**WRITES,
+        'receipt state': (lambda db: db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?",
+            (_job(db, 'a1'),)), {(M, 'a1')}, True),
         'terminal reason': (lambda db: db.execute("UPDATE text_analysis_intents SET terminal_reason='unsupported_input' "
             "WHERE job_id=?", (_job(db, 'c4', 'failed'),)), {(M, 'c4')}, False),
         'terminal gap removed': (lambda db: db.execute('DELETE FROM knowledge_jobs WHERE job_id=?',
@@ -1127,12 +1129,19 @@ def _isolated_writes(x):
 def _tracking_differences(x, recursive, drop=None):
     failures = []
     writes = _isolated_writes(x)
+    isolate_job = drop in ('analytics_change_jobs_delete', 'analytics_change_jobs_failed')
     for name, (write, scopes, safety) in writes.items():
+        if isolate_job and name == 'receipt state':
+            continue
+
         def isolated(db):
             assert not _scopes(db)
             db.execute(f'PRAGMA recursive_triggers={recursive}')
             if drop:
                 db.execute(f'DROP TRIGGER {drop}')
+                if isolate_job:
+                    # Isolate the job trigger from the receipt update it normally causes.
+                    db.execute('DROP TRIGGER analytics_change_receipt_state')
             write(db)
             assert db.execute("SELECT count(*) FROM analytics_change_heads h WHERE dirty_count<>("
                 "SELECT count(*) FROM analytics_dirty_scopes s WHERE s.creator_account_id=h.creator_account_id "
@@ -1170,7 +1179,7 @@ _TRACKING_TRIGGERS = tuple(
     for event in ('insert', 'update', 'delete')
 ) + tuple('analytics_change_' + name for name in (
     'barriers_participant_insert', 'collapse', 'contributions_delete', 'contributions_insert',
-    'enrollment_state', 'jobs_delete', 'jobs_failed', 'record', 'scope_added', 'scope_removed', 'terminal_reason',
+    'enrollment_state', 'jobs_delete', 'jobs_failed', 'receipt_state', 'record', 'scope_added', 'scope_removed', 'terminal_reason',
 ))
 
 
@@ -1189,6 +1198,7 @@ def test_a_cascade_fires_the_child_trigger(env):
     drain(x)
     maintained(x, x.now.timestamp())
     seen = observe(x, _many(lambda db: db.execute('DROP TRIGGER analytics_change_jobs_delete'),
+                            lambda db: db.execute('DROP TRIGGER analytics_change_receipt_state'),
                             lambda db: db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (_job(db, 'b1'),))))
     assert seen['safety'] and seen['scopes'][(ACCOUNT, M, 'b1')][1] == 2 | 8
     with x.repository.database.read() as db:
@@ -1336,8 +1346,10 @@ def recorded(database, reads):
     def snapshot(*args, **kwargs):
         with original(*args, **kwargs) as connection:
             def authorize(action, table, column, schema, source):
-                if action == sqlite_api.SQLITE_READ and table and column:
-                    reads.setdefault(table, set()).add(column)
+                if action == sqlite_api.SQLITE_READ and table:
+                    columns = reads.setdefault(table, set())
+                    if column:
+                        columns.add(column)
                 return sqlite_api.SQLITE_OK
             connection.set_authorizer(authorize)
             try:
@@ -1352,13 +1364,13 @@ def recorded(database, reads):
         del database.read_snapshot
 
 
-def _tracked_columns(db, table):
+def _tracked_columns(db, table, request='analytics_change_source_requests'):
     """The columns whose update fires a change trigger, from the migrated trigger definitions."""
     columns = [row[1] for row in db.execute(f'PRAGMA table_info({table})')]
     tracked = set()
     for sql, in db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? "
                            "AND name LIKE 'analytics\\_change\\_%' ESCAPE '\\'", (table,)):
-        if 'INSERT INTO analytics_change_source_requests' not in sql:
+        if f'INSERT INTO {request}' not in sql:
             continue
         head = sql.split('BEGIN', 1)[0]
         event = re.search(r'\b(?:AFTER|BEFORE)\s+UPDATE(?:\s+OF\s+([\w,\s]+?))?\s+ON\b', head)
@@ -1375,9 +1387,10 @@ TRACKED = {'account_messages', 'account_chats', 'account_heads', 'entity_tombsto
            'text_analysis_enrollments', 'text_analysis_intents'}
 # Never updated after the row is visible to the report, and never deleted except with a tracked job.
 IMMUTABLE = {'knowledge_sources', 'knowledge_members', 'knowledge_contributions', 'text_analysis_enrollment_capsules',
-             'knowledge_attempts'}
+             'knowledge_attempts', 'knowledge_result_profiles', 'knowledge_results', 'knowledge_seals'}
 IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', 'sqlite_schema',
             'analytics_change_heads', 'analytics_dirty_scopes', 'analytics_change_limits', 'analytics_change_selection_order'}
+READ_GUARDS = {'knowledge_meter', 'knowledge_retiring'}
 NO_INPUT = {
     'account_coverage_heads', 'analytics_insert_notes', 'analytics_projection_activation_intents',
     'analytics_projection_publication_epochs', 'analytics_projection_witness_sequences',
@@ -1389,7 +1402,6 @@ NO_INPUT = {
     'history_settings', 'ingest_checkpoints', 'ingest_streams', 'knowledge_retired_intents',
     'knowledge_retirement_epochs', 'launcher_bootstrap_consumptions', 'launcher_session_handoffs',
     'live_ingest_state', 'managed_deletion_operations', 'message_catchup', 'message_check_chats',
-    'knowledge_meter', 'knowledge_result_profiles', 'knowledge_results', 'knowledge_retiring', 'knowledge_seals',
     'message_checks', 'projection_activation_intents', 'projection_work', 'raw_ingest_events',
     'schema_migrations', 'snapshot_chat_records', 'snapshot_chunks', 'snapshot_coverage_records',
     'snapshot_message_records', 'snapshot_uploads', 'sqlite_sequence', 'stream_chat_membership',
@@ -1402,8 +1414,9 @@ COVERAGE_TOKENS = {'account_coverage_heads', 'coverage_generations', 'coverage_m
 # Read columns of tracked tables whose triggers fire on any update or on the row's own state.
 COVERED_BY = {
     'knowledge_jobs': {'job_id', 'state', 'committed_at', 'spec', 'spec_sha256', 'profile',
-                       'installation_id', 'creator_account_id', 'contribution_id'},
-    'text_analysis_intents': {'job_id', 'enrollment_id', 'authority_kind', 'terminal_reason', 'slot_sha256'},
+                       'installation_id', 'creator_account_id', 'contribution_id', 'created_at'},
+    'text_analysis_intents': {'job_id', 'enrollment_id', 'authority_kind', 'terminal_reason', 'slot_sha256',
+                              'contribution_id', 'state', 'installation_id', 'creator_account_id', 'spec_sha256'},
     'text_analysis_enrollments': {'enrollment_id', 'state', 'context', 'meaning'},
     'account_heads': {'creator_account_id', 'canonical_revision'},
 }
@@ -1437,12 +1450,14 @@ def test_inventory_of_report_inputs_is_closed(env):
         tokens = {row[0] for row in db.execute("SELECT DISTINCT tbl_name FROM sqlite_master WHERE type='trigger' "
                                                "AND name LIKE 'analytics\\_source\\_token\\_%' ESCAPE '\\'")}
         catalog = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        assert catalog == TRACKED | IMMUTABLE | (IDENTITY & catalog) | NO_INPUT
-        assert len(triggers) == 62 and tracking_digest(db) == TRACKING_SHA256
+        assert catalog == TRACKED | IMMUTABLE | (IDENTITY & catalog) | READ_GUARDS | NO_INPUT
+        assert len(triggers) == 63 and tracking_digest(db) == TRACKING_SHA256
+        _, receipt_columns = _tracked_columns(db, 'text_analysis_intents', 'analytics_change_requests')
+        assert {'state', 'terminal_reason'} <= receipt_columns
         assert set(triggers.values()) - {'analytics_change_requests', 'analytics_change_source_requests', 'analytics_dirty_scopes',
                                          'analytics_change_heads'} == TRACKED
         read = {table for table in reads if table in tables or table.startswith('sqlite_')}
-        assert read <= TRACKED | IMMUTABLE | IDENTITY, sorted(read - TRACKED - IMMUTABLE - IDENTITY)
+        assert read <= TRACKED | IMMUTABLE | IDENTITY | READ_GUARDS, sorted(read - TRACKED - IMMUTABLE - IDENTITY - READ_GUARDS)
         assert TRACKED <= read
         # Every source-token table is tracked, except the coverage tables, which are not read.
         assert tokens - COVERAGE_TOKENS <= TRACKED and not COVERAGE_TOKENS & read
@@ -2861,3 +2876,76 @@ def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_da
         assert len(first) == len(last) == limit
         assert [tuple(entry) for entry in last] == [tuple(entry) for entry in reversed(tail[:-1])]
         assert first[-1]['last_seen'] > last[0]['last_seen']
+
+
+@pytest.mark.parametrize('fault', ['missing-receipt', 'receipt-digest', 'job-contribution'])
+def test_legacy_origin_requires_matching_receipt_and_job(env, fault):
+    from app.persistence.committed_results import ResultReader
+
+    x = env(messages=(MESSAGES[0],))
+    drain(x)
+    with x.repository.database.transaction() as db:
+        job, contribution = db.execute('SELECT job_id,contribution_id FROM knowledge_contributions').fetchone()
+        table = 'knowledge_jobs' if fault == 'job-contribution' else 'text_analysis_intents'
+        changed = {'receipt-digest': ('spec_sha256', 'f' * 64), 'job-contribution': ('contribution_id', str(uuid4()))}
+        replacement = changed.get(fault)
+        columns = ','.join(f"'{replacement[1]}' AS {row['name']}" if replacement and row['name'] == replacement[0]
+                           else row['name'] for row in db.execute(f'PRAGMA main.table_info({table})'))
+        where = ' WHERE 0' if fault == 'missing-receipt' else ''
+        db.execute(f'CREATE TEMP VIEW {table} AS SELECT {columns} FROM main.{table}{where}')
+        origin = ResultReader(db).locate(contribution)
+        reason = 'knowledge_job_corrupt' if fault == 'job-contribution' else 'knowledge_receipt_invalid'
+        assert origin.error == reason
+        db.execute(f'DROP VIEW temp.{table}')
+
+
+def test_cleaned_compact_child_with_invalid_receipt_is_reported(env, monkeypatch):
+    from tests.test_knowledge_contributions import insert_readable_compact
+
+    x = env(messages=(MESSAGES[0],))
+    owner = x.runner.canonical_execution
+
+    def seal_compact(work, frame=None, *, connections=None):
+        with owner._fence('commit', connections=connections) as policy:
+            with x.repository.database.transaction(connections=connections) as db:
+                x.repository.stage_member_in(db, work.attempt, 0, frame, policy=policy)
+                _, spec, profile = x.repository._job(db, work.job_id, policy)
+                sources = tuple(x.repository._sources(db, work.job_id))
+                db.execute("UPDATE text_analysis_intents SET state='committed' WHERE job_id=?", (work.job_id,))
+                fixture = x.f, x.repository, spec, sources, profile, (frame,), policy
+                insert_readable_compact(db, (fixture, work.attempt))
+
+    monkeypatch.setattr(owner, 'seal', seal_compact)
+    drain(x)
+    with x.repository.database.transaction() as db:
+        job_id = db.execute('SELECT job_id FROM knowledge_seals').fetchone()[0]
+        assert db.execute('SELECT 1 FROM knowledge_jobs WHERE job_id=?', (job_id,)).fetchone() is None
+        db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?", (job_id,))
+    result = x.maintenance.run(ACCOUNT)
+    assert result.outcome == 'applied'
+    with x.f.stores.projections.database.read() as db:
+        assert tuple(db.execute('SELECT status,invalid_reason FROM nlp_report_sources').fetchone()) == (
+            'invalid', 'knowledge_receipt_invalid')
+
+
+def test_receipt_state_alone_invalidates_published_report(env):
+    from app.analytics.nlp_report_read import ReportReadUnavailable, _canonical, _report_state
+
+    x = env(messages=(MESSAGES[0],))
+    drain(x)
+    maintained(x, x.cut)
+    assert not dirty(x)
+    with x.repository.database.transaction() as db:
+        receipt = db.execute("SELECT job_id,state,terminal_reason FROM text_analysis_intents WHERE state='committed'").fetchone()
+        before = _safety(db)
+        db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?", (receipt['job_id'],))
+        assert db.execute('SELECT terminal_reason FROM text_analysis_intents WHERE job_id=?',
+                          (receipt['job_id'],)).fetchone()[0] == receipt['terminal_reason']
+        assert _safety(db)[ACCOUNT] == before[ACCOUNT] + 1
+    assert [(kind, key) for kind, key, *_ in dirty(x)] == [('message', MESSAGES[0][1])]
+    with x.repository.database.read_snapshot() as db:
+        canonical = _canonical(db, ACCOUNT, {})
+    with x.f.stores.projections.database.read_snapshot() as db:
+        with pytest.raises(ReportReadUnavailable) as unavailable:
+            _report_state(db, account_ref(ACCOUNT), canonical, x.now)
+        assert unavailable.value.code == 'report_waiting_for_capture'

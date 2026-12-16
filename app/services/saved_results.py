@@ -1,5 +1,6 @@
 """Read committed local analysis through its ordinary source and retention checks."""
 from app.analytics.factory import create_contribution_reader
+from app.persistence.committed_results import ResultReader
 from app.persistence.text_analysis_authority import TextAnalysisAuthorityStore
 from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.security.runtime_policy import AuthContext, IdentityAccountAuthority, RuntimePolicy
@@ -7,17 +8,10 @@ from app.security.runtime_policy import AuthContext, IdentityAccountAuthority, R
 
 def saved_result_page(database, owner, after=""):
     with database.transaction(immediate=False) as db:
-        rows = db.execute("""
-            SELECT j.contribution_id, CASE WHEN p.job_id IS NULL THEN 'Full' ELSE 'Preview' END AS kind
-            FROM knowledge_jobs j
-            LEFT JOIN knowledge_contributions f ON f.job_id=j.job_id
-            LEFT JOIN text_analysis_preview_outputs p ON p.job_id=j.job_id
-            WHERE j.state='committed' AND (f.job_id IS NOT NULL OR p.job_id IS NOT NULL)
-              AND j.creator_account_id=? AND j.installation_id=? AND json_extract(j.spec,'$.organization_id')=?
-              AND j.contribution_id>? ORDER BY j.contribution_id LIMIT 51
-        """, (owner.creator_account_id, owner.installation_id, owner.organization_id, after)).fetchall()
-        return {"items": [dict(row) for row in rows[:50]],
+        rows = ResultReader(db).saved_page(owner, after)
+        return {"items": [{"contribution_id": row["contribution_id"], "kind": row["kind"]} for row in rows[:50]],
                 "next": rows[49]["contribution_id"] if len(rows) > 50 else None}
+
 
 
 def saved_result_document(database, authentication, auth_db, owner, identifier, kind):
