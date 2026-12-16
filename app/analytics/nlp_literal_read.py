@@ -5,18 +5,10 @@ from app.analytics.nlp_report_read import ReportReadUnavailable, _page
 
 
 def literal_unavailable(db, account, recovery=None):
-    from app.analytics import nlp_literals
-
     if recovery is not None and recovery.get('normalization') != POLICY.sha256:
         return 'not_prepared'
-    if db.execute(
-        "SELECT EXISTS(SELECT 1 FROM nlp_report_sources WHERE account_ref=? AND status='record' LIMIT 1 OFFSET ?) "
-        "OR EXISTS(SELECT 1 FROM nlp_report_findings WHERE account_ref=? AND task='concept_mentions' LIMIT 1 OFFSET ?)",
-        (account, nlp_literals.MAX_RECORDS, account, nlp_literals.MAX_OCCURRENCES)
-    ).fetchone()[0]:
-        return 'capacity'
     reason = db.execute("SELECT reason FROM nlp_report_findings WHERE account_ref=? "
-                        "AND task='concept_mentions' AND reason IN ('capacity','policy_unavailable') LIMIT 1",
+                        "AND reason IN ('capacity','policy_unavailable') ORDER BY reason LIMIT 1",
                         (account,)).fetchone()
     if reason:
         return 'capacity' if reason[0] == 'capacity' else 'not_prepared'
@@ -29,20 +21,19 @@ def normalization_coverage(db, window, category=None):
         where += ' AND f.category_id=:focus'
         params = dict(params, focus=category)
     total, mapped, messages = db.execute(
-        'SELECT count(*),count(f.node_id),count(DISTINCT s.message_id) FROM nlp_report_findings f '
+        'SELECT count(*),count(f.subject_id),count(DISTINCT s.message_id) FROM nlp_report_findings f '
         "JOIN nlp_report_sources s USING(account_ref,message_id) WHERE f.task='concept_mentions' AND " + where,
         params).fetchone()
     return dict(eligible_occurrences=total, mapped_occurrences=mapped,
                 unrepresentable_occurrences=total - mapped, supporting_messages=messages)
 
 
-def node_category(db, account, node):
-    row = db.execute('SELECT category_id FROM nlp_report_findings WHERE account_ref=? AND node_id=? LIMIT 1',
-                     (account, node)).fetchone()
+def require_subject_category(db, account, subject, category):
+    row = db.execute('SELECT 1 FROM nlp_report_findings WHERE account_ref=? AND subject_id=? '
+                     'AND category_id=? LIMIT 1', (account, subject, category)).fetchone()
     if row is None:
         raise InvalidAnalyticsRequest('analytics_findings_request_invalid',
                                       'The selected literal value is unavailable for this saved analysis.')
-    return row[0]
 
 
 def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=None):
@@ -64,42 +55,41 @@ def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=
 
     # A category selects messages. It does not discard other mentions from a matching message.
     where, params = window
-    where += ' AND f.node_id IS NOT NULL'
+    where += ' AND f.subject_id IS NOT NULL'
     if category is not None:
         where += (' AND EXISTS(SELECT 1 FROM nlp_report_findings m WHERE m.account_ref=s.account_ref '
                   'AND m.message_id=s.message_id AND m.task=:task AND m.category_id=:category)')
         params = dict(params, task=category.task, category=category.category_id)
-    order = 'conversations DESC,messages DESC,occurrences DESC,node_id'
+    order = 'conversations DESC,messages DESC,occurrences DESC,subject_id,category_id'
     rows = db.execute(f"""
         WITH groups AS MATERIALIZED (
-            SELECT f.node_id,f.category_id,f.literal_key,count(*) AS occurrences,
+            SELECT f.subject_id,f.category_id,min(f.literal_key) AS literal_key,count(*) AS occurrences,
                    count(DISTINCT s.conversation_ref) AS conversations,count(DISTINCT s.message_id) AS messages,
                    count(DISTINCT CASE WHEN s.coverage='complete' THEN s.message_id END) AS complete,
                    count(DISTINCT CASE WHEN s.coverage='partial' THEN s.message_id END) AS partial
             FROM nlp_report_findings f JOIN nlp_report_sources s USING(account_ref,message_id)
-            WHERE {where} GROUP BY f.node_id
+            WHERE {where} GROUP BY f.subject_id,f.category_id
         ), page AS (SELECT * FROM groups ORDER BY {order} LIMIT :limit OFFSET :offset)
         SELECT page.*,total FROM (SELECT count(*) AS total FROM groups) LEFT JOIN page ON 1=1 ORDER BY {order}
         """, dict(params, limit=request.row_limit, offset=request.row_offset)).fetchall()
     items = []
     for row in rows:
         budget.check()
-        if row['node_id'] is None:
+        if row['subject_id'] is None:
             continue
         category_id = row['category_id']
         label = labels[task['task_contract'], category_id]
-        items.append(dict(node_id='sha256:' + row['node_id'], category_id=category_id,
+        items.append(dict(subject_id=row['subject_id'], category_id=category_id,
                           type_id=literal_type_id(task['task_contract'], task['taxonomy'], category_id),
                           display_label=label['display_label'], label_status=label['label_status'],
                           label_identity_sha256=label['label_identity_sha256'], literal_key=row['literal_key'],
                           supporting_messages=row['messages'], supporting_conversations=row['conversations'],
                           occurrences=row['occurrences'], complete_supporting_messages=row['complete'],
                           partial_supporting_messages=row['partial']))
-    if request.node_id is not None:
-        node = request.node_id.removeprefix('sha256:')
-        node_category(db, account, node)
-        where += ' AND f.node_id=:node'
-        params = dict(params, node=node)
+    if request.subject_id is not None:
+        require_subject_category(db, account, request.subject_id, request.category_id)
+        where += ' AND f.subject_id=:subject AND f.category_id=:subject_category'
+        params = dict(params, subject=request.subject_id, subject_category=request.category_id)
     page = finding_page(db, (where, params), request, literal=True)
     if request.evidence_offset > page['evidence_total']:
         raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The selected page is unavailable.')
@@ -122,4 +112,5 @@ def literals(common, recovery, db, state, profile, labels, request, budget):
     if reason:
         page.update(evidence=[], evidence_total=0, normalization_coverage=None,
                     row_page=_page([], 0, request.row_offset, request.row_limit))
-    return dict(common, **page, node_id=request.node_id, **normalization(request, reason))
+    return dict(common, **page, subject_id=request.subject_id,
+                category_id=request.category_id, **normalization(request, reason))

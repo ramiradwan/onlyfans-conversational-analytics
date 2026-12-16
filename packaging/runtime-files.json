@@ -216,7 +216,8 @@
         "0035_nlp_enrollment_reconciliation.sql": "fe8ebaf6929b7ceead3c803ff3cbde1a5d78c3e28fbd764b3ed3aa549ab4b009",
         "0036_completed_erasure_positions.sql": "7607b8907a70e611a09ee8cf6b1f6bb2bf422a8ece6f9bf91b43e18170e0ff05",
         "0037_findings_capacity.sql": "6c95484665aa56d7ad93475831c683400912febad01cb858ffed62139f316e24",
-        "0038_findings_reports.sql": "940927d69164b4ec4b353540232cf5d931f4b03b9cc3349f7030cb424abee594"
+        "0038_findings_reports.sql": "940927d69164b4ec4b353540232cf5d931f4b03b9cc3349f7030cb424abee594",
+        "0039_report_subjects.sql": "d795305cff7b9a5faba29e00f0e34abd2061ec9f7f37adbbb8d270d12b5e509e"
       }
     }
   ],

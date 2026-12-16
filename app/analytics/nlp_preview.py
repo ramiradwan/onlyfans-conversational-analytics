@@ -16,8 +16,11 @@ from app.models.text_analysis_preview import (
     PreviewLabel, PreviewSummary, PreviewTaskCoverage, RecurringMentionPreview, RecurringMentionSummary, ShownPreview,
 )
 from app.nlp.contracts import SourceBinding
-from app.nlp.normalization import normalize_literal_key
-from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICY, RECURRENCE_SOURCE_DIGEST, SELECTION_POLICY
+from app.nlp.normalization import normalize_literal_key, subject_key
+from app.nlp.preview_parameters import (
+    LEGACY_RECURRENCE_SELECTION_POLICY, RECURRENCE_SELECTION_POLICY, RECURRENCE_SOURCE_DIGEST, SELECTION_POLICY,
+    PreviewRecipe,
+)
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
 
 
@@ -59,11 +62,22 @@ def _profile(profile):
     return read_profile(profile.model_dump_json(warnings=False))
 
 
+def _selection_policy(spec):
+    if spec.policy_identity_sha256 != RECURRENCE_SOURCE_DIGEST:
+        return SELECTION_POLICY
+    legacy = PreviewRecipe(algorithm_profile_sha256=spec.algorithm_profile_sha256,
+        algorithm_artifacts_sha256=spec.algorithm_artifacts_sha256, policy_identity_sha256=spec.policy_identity_sha256,
+        model_or_rules_identity_sha256=spec.model_or_rules_identity_sha256,
+        selection_policy_sha256=LEGACY_RECURRENCE_SELECTION_POLICY.sha256)
+    if spec.parameter_sha256 == legacy.identity_digest():
+        return LEGACY_RECURRENCE_SELECTION_POLICY
+    return RECURRENCE_SELECTION_POLICY
+
+
 def _identity(spec, profile):
     return dict(job_id=spec.job_id, contribution_id=spec.contribution_id, spec_sha256=record_digest(spec),
         input_inventory_sha256=spec.input.inventory_sha256, profile_sha256=profile.identity_digest(),
-        selection_policy=RECURRENCE_SELECTION_POLICY if spec.policy_identity_sha256 == RECURRENCE_SOURCE_DIGEST
-        else SELECTION_POLICY)
+        selection_policy=_selection_policy(spec))
 
 
 def _descriptors(profile):
@@ -221,8 +235,10 @@ def validate_preview_source(output: ShownPreview, profile, member: SourceMemberS
             _need(evidence.source == member.source and evidence.reference == reference
                   and (span is None or span.end <= len(source.text)), "preview_evidence_source")
             if isinstance(summary, RecurringMentionSummary):
-                _need(normalize_literal_key(source.text[span.start:span.end]) == summary.literal_key,
-                      'preview_literal_mismatch')
+                exact = normalize_literal_key(source.text[span.start:span.end])
+                matches = (exact == summary.literal_key if output.selection_policy == LEGACY_RECURRENCE_SELECTION_POLICY
+                           else subject_key(exact) == subject_key(summary.literal_key))
+                _need(matches, 'preview_literal_mismatch')
 
 
 def validate_preview_no_output(spec, profile, sources, outcome: NoPreviewOutput) -> NoPreviewOutput:
@@ -240,11 +256,13 @@ class PreviewAccumulator:
         self.spec, self.profile, self.sources = _context(spec, profile, sources)
         self._descriptors = _descriptors(self.profile)
         self._recurring = self.spec.policy_identity_sha256 == RECURRENCE_SOURCE_DIGEST
+        self._folded = self._recurring and _selection_policy(self.spec) == RECURRENCE_SELECTION_POLICY
         self._tasks = tuple(task for task in TASKS if task in self._descriptors)
         self._labels = {} if self._recurring else _labels(self.profile, labels)
         self._unrepresentable = False
         self._exams = {}
         self._candidates = {}
+        self._spellings = {}
         self._seen = set()
         self._candidate_count = 0
         self._metadata_bytes = 0
@@ -303,10 +321,14 @@ class PreviewAccumulator:
                     if coordinates in seen_spans:
                         continue
                     seen_spans.add(coordinates)
-                    category = normalize_literal_key(source.text[span.start:span.end])
-                    if not 1 <= len(category) <= 256:
+                    exact = normalize_literal_key(source.text[span.start:span.end])
+                    if not 1 <= len(exact) <= 256:
                         self._unrepresentable = True
                         continue
+                    category = subject_key(exact) if self._folded else exact
+                    newest = (source.sent_at, -ordinal, -coordinates[0], exact)
+                    if category not in self._spellings or newest > self._spellings[category]:
+                        self._spellings[category] = newest
                 reference = source.reference(span).model_copy(update={"source_revision": member.source_revision})
                 evidence = PreviewEvidence(ordinal=ordinal, source=member.source, reference=reference,
                     assessment="complete" if assessment == "assessed" else "partial")
@@ -319,6 +341,7 @@ class PreviewAccumulator:
 
     def _discard(self):
         self._candidates.clear()
+        self._spellings.clear()
         self._exams.clear()
 
     def _recurring_winner(self, candidates, coverage):
@@ -332,7 +355,7 @@ class PreviewAccumulator:
             return None
         sender_count, message_count, phrase, evidence = min(ranked, key=lambda row: (-row[0], -row[1], row[2]))
         complete = {entry.ordinal for entry in evidence if entry.assessment == 'complete'}
-        return RecurringMentionSummary(literal_key=phrase, supporting_senders=sender_count,
+        return RecurringMentionSummary(literal_key=self._spellings[phrase][-1], supporting_senders=sender_count,
             supporting_messages=message_count, occurrences=len(evidence), complete_supporting_messages=len(complete),
             partial_supporting_messages=message_count - len(complete),
             ranking_scope='frozen_scope' if coverage.resolved else 'assessed_portion',

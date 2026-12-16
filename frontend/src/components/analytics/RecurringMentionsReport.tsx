@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { samePublication, type FindingsScope } from '../../analytics/findingsPublication';
+import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { exportSavedJson } from '../../services/savedDataExport';
@@ -11,8 +12,11 @@ import { Panel, SectionHeader } from '../ui';
 const pageSize = 20;
 const number = new Intl.NumberFormat();
 const date = (value: string) => new Date(value).toLocaleString();
-const firstPage = { phraseId: null as string | null, normalization: null as string | null, rowOffset: 0, evidenceOffset: 0 };
-type Page = typeof firstPage;
+type Page = {
+  subjectId: number | null; normalization: string | null;
+  rows: (string | null)[]; evidence: (string | null)[];
+};
+const firstPage: Page = { subjectId: null, normalization: null, rows: [null], evidence: [null] };
 type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; error: boolean };
 type Props = {
   account: string; baseline: FindingsScope | null; client: RecurringMentionsClient;
@@ -68,35 +72,23 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     const changed = snapshotKey !== previousSnapshot.current;
     previousSnapshot.current = snapshotKey;
     if (!requested || !baseline || !snapshotKey) return;
-    if (changed && (page.normalization !== null || page.rowOffset || page.evidenceOffset)) {
+    if (changed && (page.normalization !== null || page.rows.length > 1 || page.evidence.length > 1)) {
       setPage(firstPage);
       return;
     }
-    const request: RecurringReportRequest = { ...page, baseline, limit: pageSize };
+    const request: RecurringReportRequest = { baseline, limit: pageSize, subjectId: page.subjectId,
+      normalization: page.normalization, rowCursor: page.rows.at(-1) ?? null, evidenceCursor: page.evidence.at(-1) ?? null };
     void (async () => {
       if (await expectedAccountRef(account) !== baseline.account_ref) throw new Error('The account changed.');
       if (controller.signal.aborted) return;
       const reuseFirst = revision === 0 && page === firstPage && initialPage && samePublication(initialPage.publication, baseline);
       const result = reuseFirst ? initialPage : await client.report(request, controller.signal);
       if (controller.signal.aborted) return;
-      const priorId = remembered.current;
-      if (page.normalization === null && priorId !== null && result.normalization_sha256 !== null) {
-        let rows = result.row_page;
-        while (true) {
-          const index = rows.items.findIndex((row) => row.phrase_id === priorId);
-          if (index !== -1) {
-            const rowOffset = Math.floor((rows.offset + index) / pageSize) * pageSize;
-            setPage({ ...firstPage, rowOffset, phraseId: priorId, normalization: result.normalization_sha256 });
-            return;
-          }
-          if (!rows.has_more) break;
-          const next = await client.report({ ...request, normalization: result.normalization_sha256,
-            rowOffset: rows.offset + rows.items.length, limit: 100 }, controller.signal);
-          if (controller.signal.aborted) return;
-          if (!samePublication(next.publication, result.publication) || next.row_page.total !== result.row_page.total) {
-            throw new Error('The saved report changed.');
-          }
-          rows = next.row_page;
+      if (page.normalization === null && remembered.current !== null) {
+        const match = result.row_page.items.find((row) => subjectKey(row.literal_key) === remembered.current);
+        if (match && result.normalization_sha256 !== null) {
+          setPage({ ...firstPage, subjectId: match.subject_id, normalization: result.normalization_sha256 });
+          return;
         }
         remembered.current = null;
       }
@@ -123,7 +115,6 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
 
   function refresh() {
     retried.current = false;
-    remembered.current = report?.phrase_id ?? remembered.current;
     setPage(firstPage);
     setRequested(true);
     setRevision((value) => value + 1);
@@ -131,11 +122,11 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   }
   function select(row: RecurringRow) {
     if (!report?.normalization_sha256) return;
-    remembered.current = row.phrase_id;
-    setPage({ ...page, phraseId: row.phrase_id, normalization: report.normalization_sha256, evidenceOffset: 0 });
+    remembered.current = subjectKey(row.literal_key);
+    setPage({ ...page, subjectId: row.subject_id, normalization: report.normalization_sha256, evidence: [null] });
   }
   async function openQuote(reference: ReportEvidence, row: RecurringRow) {
-    if (!report?.evidence_page.items.some((item) => item.phrase_id === row.phrase_id && evidenceKey(item.reference) === evidenceKey(reference))) return;
+    if (!report?.evidence_page.items.some((item) => item.subject_id === row.subject_id && evidenceKey(item.reference) === evidenceKey(reference))) return;
     sourceController.current?.abort();
     const controller = new AbortController();
     sourceController.current = controller;
@@ -147,7 +138,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
       if (!controller.signal.aborted) setSource({ reference, source: null, error: true });
     }
   }
-  const selected = report?.row_page.items.find((row) => row.phrase_id === report.phrase_id);
+  const selected = report?.row_page.items.find((row) => row.subject_id === report.subject_id);
   const activeSource = report && source && report.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(source.reference)) ? source : null;
   async function exportReport() {
     if (!baseline || report?.availability !== 'available' || exportController.current) return;
@@ -164,7 +155,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     finally { if (exportController.current === controller) exportController.current = null; }
   }
   return <Panel component="section" aria-label="Saved recurring mentions">
-    <SectionHeader title="Saved report" summary="Exact phrases used by at least two senders in the last 90 days of the report." />
+    <SectionHeader title="Saved report" summary="Phrases used by at least two senders in the saved report. Capitalization can vary." />
     <Stack spacing={2}>
       <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}><Button variant="outlined" disabled={loading} onClick={refresh}>
         {requested ? 'Check for report updates' : 'Open saved report'}
@@ -180,19 +171,19 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
         <Coverage report={report} />
         {report.availability === 'unavailable' ? <Typography>No saved phrase grouping is available for this report.</Typography> :
           report.row_page.total === 0 ? <Typography>No recurring phrase was found in the assessed messages.</Typography> : <>
-            {report.row_page.items.map((row) => <Stack key={row.phrase_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+            {report.row_page.items.map((row) => <Stack key={row.subject_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
               <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>
               <Typography variant="body2">{number.format(row.supporting_senders)} senders · {number.format(row.supporting_messages)} messages</Typography>
-              <Button size="small" aria-label={`Show quotes for ${row.literal_key}`} aria-pressed={report.phrase_id === row.phrase_id} onClick={() => select(row)}>Show quotes</Button>
+              <Button size="small" aria-label={`Show quotes for ${row.literal_key}`} aria-pressed={report.subject_id === row.subject_id} onClick={() => select(row)}>Show quotes</Button>
             </Stack>)}
             {report.row_page.total > pageSize && <Stack direction="row" spacing={1}>
-              <Button size="small" disabled={page.rowOffset === 0} onClick={() => {
+              <Button size="small" disabled={page.rows.length === 1} onClick={() => {
                 remembered.current = null;
-                setPage({ ...firstPage, normalization: report.normalization_sha256, rowOffset: Math.max(0, page.rowOffset - pageSize) });
+                setPage({ ...firstPage, normalization: report.normalization_sha256, rows: page.rows.slice(0, -1) });
               }}>Previous phrases</Button>
               <Button size="small" disabled={!report.row_page.has_more} onClick={() => {
                 remembered.current = null;
-                setPage({ ...firstPage, normalization: report.normalization_sha256, rowOffset: page.rowOffset + pageSize });
+                setPage({ ...firstPage, normalization: report.normalization_sha256, rows: [...page.rows, report.row_page.next_cursor] });
               }}>Next phrases</Button>
             </Stack>}
           </>}
@@ -200,11 +191,11 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           <Typography component="h3" variant="subtitle2">Quotes for “{selected.literal_key}”</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
-              onClick={() => void openQuote(item.reference, selected)}>Open quote {page.evidenceOffset + index + 1} · {date(item.reference.sent_at)}</Button>)}
+              onClick={() => void openQuote(item.reference, selected)}>Open quote {(page.evidence.length - 1) * pageSize + index + 1} · {date(item.reference.sent_at)}</Button>)}
           </Stack>
           {report.evidence_page.total > pageSize && <Stack direction="row" spacing={1}>
-            <Button size="small" disabled={page.evidenceOffset === 0} onClick={() => setPage({ ...page, evidenceOffset: Math.max(0, page.evidenceOffset - pageSize) })}>Previous quotes</Button>
-            <Button size="small" disabled={!report.evidence_page.has_more} onClick={() => setPage({ ...page, evidenceOffset: page.evidenceOffset + pageSize })}>Next quotes</Button>
+            <Button size="small" disabled={page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
+            <Button size="small" disabled={!report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
           </Stack>}
         </Stack>}
       </>}

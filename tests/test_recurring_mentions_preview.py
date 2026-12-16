@@ -33,9 +33,13 @@ def mentions_only(joint):
     return read_profile(json.dumps(document))
 
 
-def ranked_case(rows):
-    messages = [source(i, f'chat-{i}', text).model_copy(update={'sender_id': sender})
-                for i, (sender, text) in enumerate(rows)]
+def ranked_case(rows, *, newest=None):
+    messages = []
+    for i, (sender, text) in enumerate(rows):
+        message = source(i, f'chat-{i}', text)
+        messages.append(message.model_copy(update={
+            'sender_id': sender, 'sent_at': message.sent_at + timedelta(seconds=int(i == newest)),
+        }))
     spec, joint, members, messages = case(messages)
     profile = mentions_only(joint)
     spec = spec.model_copy(update={'algorithm_profile_sha256': profile.identity_digest(),
@@ -43,9 +47,9 @@ def ranked_case(rows):
     return spec, profile, members, messages
 
 
-def test_ranking_uses_people_then_messages_then_exact_normalized_phrase():
+def test_ranking_folds_case_and_displays_the_newest_spelling():
     data = ranked_case([('a', 'Café reed reed solo'), ('b', 'Cafe\u0301 reed'),
-                        ('a', 'Café REED solo'), ('b', 'reed')])
+                        ('a', 'Café REED solo'), ('b', 'reed')], newest=2)
     spans = [
         [('concept.a', 0, 4), ('concept.b', 0, 4), ('concept.a', 5, 9), ('concept.a', 10, 14),
          ('concept.a', 15, 19)],
@@ -61,7 +65,7 @@ def test_ranking_uses_people_then_messages_then_exact_normalized_phrase():
         assert isinstance(result, RecurringMentionPreview)
         summary, = result.summaries
         assert (summary.literal_key, summary.supporting_senders, summary.supporting_messages,
-                summary.occurrences, summary.additional_phrases) == ('Café', 2, 3, 3, 1)
+                summary.occurrences, summary.additional_phrases) == ('REED', 2, 4, 5, 1)
         assert summary.ranking_scope == 'frozen_scope'
         encoded = preview.encode_preview(result)
         assert b'reed' not in encoded and b'solo' not in encoded and b'concept.a' not in encoded
@@ -71,6 +75,37 @@ def test_ranking_uses_people_then_messages_then_exact_normalized_phrase():
         forged = result.model_copy(update={'summaries': (summary.model_copy(update={'literal_key': 'CAFE'}),)})
         with pytest.raises(ValueError, match='literal_mismatch'):
             preview.validate_preview_source(forged, data[1], data[2][0], data[3][0])
+
+
+
+def test_legacy_recurrence_policy_keeps_exact_groups_and_validates_original_output():
+    from app.nlp.preview_parameters import LEGACY_RECURRENCE_SELECTION_POLICY, PreviewRecipe
+
+    data = ranked_case([('a', 'reed'), ('b', 'REED'), ('c', 'reed')])
+    spec, profile, members, messages = data
+    recipe = PreviewRecipe(algorithm_profile_sha256=spec.algorithm_profile_sha256,
+        algorithm_artifacts_sha256=spec.algorithm_artifacts_sha256, policy_identity_sha256=spec.policy_identity_sha256,
+        model_or_rules_identity_sha256=spec.model_or_rules_identity_sha256,
+        selection_policy_sha256=LEGACY_RECURRENCE_SELECTION_POLICY.sha256)
+    legacy_spec = spec.model_copy(update={'parameter_sha256': recipe.identity_digest()})
+    legacy = preview.PreviewAccumulator(legacy_spec, profile, members)
+    current = preview.PreviewAccumulator(*data[:3])
+    for index, message in enumerate(messages):
+        raw = frame(data, index, mentions=[('concept.a', 0, 4)])
+        legacy.add(index, message, raw)
+        current.add(index, message, raw)
+    original, folded = legacy.finish(), current.finish()
+    assert original.selection_policy == LEGACY_RECURRENCE_SELECTION_POLICY
+    assert folded.selection_policy == RECURRENCE_SELECTION_POLICY
+    assert original.summaries[0].supporting_senders == 2
+    assert folded.summaries[0].supporting_senders == 3
+    assert preview.validate_preview_output(legacy_spec, profile, members, preview.encode_preview(original)) == original
+    with pytest.raises(ValueError, match='preview_intent_mismatch'):
+        preview.validate_preview_output(spec, profile, members, preview.encode_preview(original))
+    original_summary = original.summaries[0].model_copy(update={'literal_key': 'REED'})
+    forged = original.model_copy(update={'summaries': (original_summary,)})
+    with pytest.raises(ValueError, match='preview_literal_mismatch'):
+        preview.validate_preview_source(forged, profile, members[0], messages[0])
 
 
 def test_extra_sender_outranks_message_frequency_and_incomplete_scope_hides_additional_phrases():

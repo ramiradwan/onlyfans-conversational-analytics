@@ -11,7 +11,7 @@ import pytest
 from app.analytics.factory import create_analytics_stores
 from app.analytics.nlp_report_read import _canonical
 from app.analytics.nlp_read_projection import _labels
-from app.analytics.nlp_literals import _POLICY_BYTES
+from app.analytics.nlp_literals import POLICY, _POLICY_BYTES
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.nlp_recovery import RecoveryCoordinator
 from app.models.knowledge_contributions import record_digest
@@ -69,6 +69,14 @@ def test_current_enrollment_guard_fences_replacement_without_narrowing_saved_sco
                     pass
 
 
+def literal_report_rows(db):
+    return tuple(db.execute(
+        'SELECT f.category_id,f.literal_key,u.key,f.subject_id FROM nlp_report_findings f '
+        'JOIN nlp_subjects u ON (u.id,u.account_ref)=(f.subject_id,f.account_ref) '
+        'ORDER BY f.message_id,f.span_start,f.span_end,f.category_id'
+    ))
+
+
 def prepare(data, *, loss=False):
     f, repo, spec, members, profile, frames, policy = data
     frames[:] = [_positive(profile, raw) for raw in frames]
@@ -87,9 +95,7 @@ def prepare(data, *, loss=False):
         original = coordinator.finish(complete(coordinator, coordinator.begin(ACCOUNT, profile, refs,
             intent=str(uuid4()), normalization=_POLICY_BYTES)))
         with f.stores.database.read() as db:
-            f.previous_recovery = original['publication'], tuple(db.execute(
-                "SELECT category_id,literal_key,node_id FROM nlp_report_findings WHERE literal_key IS NOT NULL "
-                "ORDER BY message_id"))
+            f.previous_recovery = original['publication'], literal_report_rows(db)
             old_store = db.execute('SELECT store_id FROM projection_store_identity').fetchone()[0]
             assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
         path = f.stores.database.path
@@ -214,13 +220,20 @@ def test_full_projection_loss_recovers_paused_current_population_and_literals(da
             hashlib.sha256(raw).hexdigest() for raw in frames}
         assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] == 3
         assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
-        literals = list(db.execute("SELECT category_id,literal_key,node_id FROM nlp_report_findings "
-                                   "WHERE literal_key IS NOT NULL ORDER BY message_id"))
+        from app.nlp.normalization import subject_key
+
+        literals = literal_report_rows(db)
         previous, rows = f.previous_recovery
         assert previous.publication_id != output['publication'].publication_id
         assert len(literals) == len(rows) == 2
-        assert [row[:2] for row in literals] == [row[:2] for row in rows]
-        assert all(a[2] != b[2] for a, b in zip(literals, rows, strict=True))
+        assert [row[:3] for row in literals] == [row[:3] for row in rows]
+        for publication_rows in (rows, literals):
+            ids_by_key = {}
+            keys_by_id = {}
+            for _, spelling, key, identifier in publication_rows:
+                assert key == subject_key(spelling)
+                assert ids_by_key.setdefault(key, identifier) == identifier
+                assert keys_by_id.setdefault(identifier, key) == key
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert record_digest(repo.get_committed(spec.contribution_id, policy=policy)) == refs[0][1]
     assert [m['record_utf8'].encode() for m in repo.export_document(spec.contribution_id, policy=policy)['members']] == frames
@@ -238,6 +251,14 @@ def test_full_projection_loss_recovers_paused_current_population_and_literals(da
     monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     resources = QuestionResources(f.source, AnalyticsPipeline(f.source, projections=c.projections), clock=lambda: f.clock.now)
     try:
+        from app.analytics.errors import ProjectionUnavailable
+        from app.models.nlp_literals import LiteralFindingsRequest
+
+        stale = LiteralFindingsRequest(request_version='analytics-findings-request.v1',
+            expected_publication_id=previous.publication_id, subject_id=rows[0][3], category_id=rows[0][0],
+            expected_normalization_sha256='sha256:' + POLICY.sha256)
+        with pytest.raises(ProjectionUnavailable):
+            resources.findings(reader.policy, stale)
         request = FindingsRequest(request_version='analytics-findings-request.v1',
             expected_publication_id=output['publication'].publication_id,
             category_filter=FindingsCategoryFilter(task='message_topics', category_id='topic.synthetic'))
@@ -431,11 +452,11 @@ def test_recovery_refuses_damaged_captured_members_before_publication(data, dama
     f, repo, _, _, profile, frames, _ = data
     c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
     maintenance = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
-    capture = maintenance._capture
+    recovery_children = maintenance._recovery_children
 
     def damaged(*args):
-        batch = capture(*args)
-        child, = batch.children.values()
+        children, related = recovery_children(*args)
+        child, = children.values()
         row = dict(child.sources[0])
         if damage == 'malformed':
             row['record'] = b'{'
@@ -446,10 +467,10 @@ def test_recovery_refuses_damaged_captured_members_before_publication(data, dama
         else:
             row['message_id'] = child.sources[1]['message_id']
         child.sources[0] = row
-        return batch
+        return children, related
 
     with monkeypatch.context() as patch:
-        patch.setattr(maintenance, '_capture', damaged)
+        patch.setattr(maintenance, '_recovery_children', damaged)
         assert maintenance.run(ACCOUNT).reason == 'report_recovery_invalid'
     with f.stores.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()

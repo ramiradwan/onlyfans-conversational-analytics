@@ -716,7 +716,10 @@ def read_incoming_participant_evidence(connection, account_id, locations, budget
             read_report_evidence(connection, account_id, locations, budget, incoming_only=True).items()}
 
 
-def read_report_evidence(connection, account_id, locations, budget, *, incoming_only=False):
+REPORT_EVIDENCE_RECORD_COST = 2
+
+
+def read_report_evidence(connection, account_id, locations, budget, *, incoming_only=False, after=None):
     """Return live non-system messages and their recurring-mention eligibility for one page."""
     if len(locations) > 64:
         raise ValueError("incoming_evidence_page_limit")
@@ -727,12 +730,18 @@ def read_report_evidence(connection, account_id, locations, budget, *, incoming_
     budget.check()
     if not requested:
         return {}
-    budget.consume(2 * len(requested))
+    if after is None:
+        budget.consume(REPORT_EVIDENCE_RECORD_COST * len(requested))
     result = {}
     for row in _evidence_page(connection, account_id, requested, incoming_only=incoming_only):
         budget.check()
         key = row["chat_id"], row["message_id"]
-        result[key] = _transaction_message(account_id, requested[key], row), bool(row['participant'] and row['sender_platform_user_id'].strip())
+        message = _transaction_message(account_id, requested[key], row)
+        if after is not None:
+            if message.sent_at.timestamp() <= after:
+                continue
+            budget.consume(REPORT_EVIDENCE_RECORD_COST)
+        result[key] = message, bool(row['participant'] and row['sender_platform_user_id'].strip())
     budget.check()
     return result
 

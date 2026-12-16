@@ -10,13 +10,14 @@ from app.models.question_evidence import FindingsPublication, PublicationId, Rep
 from app.models.analytics import AnalyticsWindow, ConversationRef, Sha256Digest
 from app.models.insights import FindingsCategoryFilter, FindingsTask, FindingsTaskAvailability
 from app.models.nlp_literals import LiteralCoverage
+from app.models.recurring_mentions import SubjectId
 from app.nlp.contracts import Digest, Identifier, SourceBinding
 from app.nlp.normalization import literal_type_id
 from app.nlp.profiles import PolicyIdentity, canonical_bytes
 
 
-PROJECTION_POLICY = PolicyIdentity(policy_id='nlp-observation-links.v2', revision='2',
-    sha256=hashlib.sha256(b'nlp-observation-links.v2\0source-incidence;complete-or-partial;'
+PROJECTION_POLICY = PolicyIdentity(policy_id='nlp-observation-links.v3', revision='3',
+    sha256=hashlib.sha256(b'nlp-observation-links.v3\0source-incidence;complete-or-partial;'
                           b'topic-per-message;literal-per-span;original-population;mapped-support;report-publication').hexdigest())
 
 
@@ -27,7 +28,8 @@ class CategoryObservationFocus(QuestionRecord):
 
 class LiteralObservationFocus(QuestionRecord):
     kind: Literal['literal'] = 'literal'
-    node_id: Sha256Digest
+    subject_id: SubjectId
+    category_id: Identifier
 
 
 ObservationFocus = Annotated[CategoryObservationFocus | LiteralObservationFocus, Field(discriminator='kind')]
@@ -71,7 +73,7 @@ class CategoryRef(QuestionRecord):
 class LiteralRef(CategoryRef):
     task: Literal['concept_mentions'] = 'concept_mentions'
     task_contract: Literal['concept_mentions.v1'] = 'concept_mentions.v1'
-    node_id: Sha256Digest
+    subject_id: SubjectId
     type_id: Identifier
     literal_key: Annotated[str, Field(min_length=1, max_length=256)]
     resolution: Literal['provisional'] = 'provisional'
@@ -160,7 +162,7 @@ class ObservationLinkPage(QuestionRecord):
 
 
 class ObservationContext(QuestionRecord):
-    schema_version: Literal['analytics-observation-links.v2'] = 'analytics-observation-links.v2'
+    schema_version: Literal['analytics-observation-links.v3'] = 'analytics-observation-links.v3'
     publication: FindingsPublication
     presentation: PolicyIdentity
     requested_window: AnalyticsWindow
@@ -180,7 +182,7 @@ def view_identity(value):
     """Page size and offset do not change the selected observation view."""
     body = value.model_dump(mode='json') if isinstance(value, QuestionRecord) else value
     context = ObservationContext.model_validate({key: body[key] for key in ObservationContext.model_fields if key in body})
-    return 'sha256:' + hashlib.sha256(b'analytics-observation-links.v2\0' + canonical_bytes(context)).hexdigest()
+    return 'sha256:' + hashlib.sha256(b'analytics-observation-links.v3\0' + canonical_bytes(context)).hexdigest()
 
 
 class ObservationLinksResponse(ObservationContext):
@@ -272,7 +274,7 @@ class ObservationLinksResponse(ObservationContext):
             if self.focus.kind == 'category':
                 if (target.task, target.category_id) != (self.focus.selection.task, self.focus.selection.category_id):
                     raise ValueError('observation category focus mismatch')
-            elif link.kind != 'literal_occurrence' or target.node_id != self.focus.node_id:
+            elif link.kind != 'literal_occurrence' or (target.subject_id, target.category_id) != (self.focus.subject_id, self.focus.category_id):
                 raise ValueError('observation literal focus mismatch')
             span = reference.span
             key = (reference.message_ref, target.task, target.category_id, None if span is None else (span.start, span.end))

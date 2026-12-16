@@ -117,8 +117,8 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     const controller = new AbortController();
     void (async () => {
       if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;
-      const page = await client.report({ baseline: source, phraseId: null, normalization: null,
-        rowOffset: 0, evidenceOffset: 0, limit: 20 }, controller.signal);
+      const page = await client.report({ baseline: source, subjectId: null, normalization: null,
+        rowCursor: null, evidenceCursor: null, limit: 20 }, controller.signal);
       if (!controller.signal.aborted && page.availability === 'available') setFirst({ key: pageKey, page });
     })().catch(() => { if (!controller.signal.aborted) setFirst(null); });
     return () => controller.abort();

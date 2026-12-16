@@ -75,16 +75,20 @@ def test_literal_links_exact_unicode_spans_counts_and_pinned_pages(ready):
         expected_view_sha256=first.view_sha256, expected_normalization_sha256=first.normalization_sha256)
     assert first.view_sha256 == second.view_sha256 and first.support == second.support
     assert first.link_page.items[0] != second.link_page.items[0]
-    literal = fetch(ready, focus={'kind':'literal','node_id':first.link_page.items[0].target.node_id},
-        expected_normalization_sha256=first.normalization_sha256)
+    target = first.link_page.items[0].target
+    focus = dict(kind='literal', subject_id=target.subject_id, category_id=target.category_id)
+    literal = fetch(ready, focus=focus, expected_normalization_sha256=first.normalization_sha256)
+    assert all((link.target.subject_id, link.target.category_id) == (target.subject_id, target.category_id)
+               for link in literal.link_page.items)
     assert literal.support == first.support and literal.focus_coverage == first.focus_coverage
     assert len({(link.reference.message_ref,link.reference.span.start,link.reference.span.end)
                 for link in literal.link_page.items}) == 5
     link = next(link for link in literal.link_page.items if link.reference.span.start == 7)
     resolved = ready.resources.resolve(ready.policy,link.reference)
     assert resolved.text[7:11] == 'echo' and (resolved.browser_span.start,resolved.browser_span.end) == (8,12)
-    with pytest.raises(InvalidAnalyticsRequest):
-        fetch(ready,focus={'kind':'literal','node_id':'sha256:'+'f'*64},expected_normalization_sha256=first.normalization_sha256)
+    for change in (dict(subject_id=2**53-1), dict(category_id='concept.disabled')):
+        with pytest.raises(InvalidAnalyticsRequest):
+            fetch(ready, focus=focus | change, expected_normalization_sha256=first.normalization_sha256)
     for changes in ({'direction':'inbound'},{'conversation_ref':conversation_ref(ACCOUNT,'chat-1')},
                     {'start_date':first.link_page.items[0].reference.sent_at}):
         with pytest.raises(ProjectionUnavailable):
@@ -113,7 +117,15 @@ def test_category_focus_never_emits_other_types_from_the_same_message(ready):
     assert first.focus_coverage.eligible_occurrences == 2
     assert {first.link_page.items[0].target.category_id,second.link_page.items[0].target.category_id} == {'concept.synthetic'}
     assert first.link_page.items[0].target.type_id != other.link_page.items[0].target.type_id
-    assert first.link_page.items[0].target.node_id != other.link_page.items[0].target.node_id
+    subject = first.link_page.items[0].target.subject_id
+    assert subject == other.link_page.items[0].target.subject_id
+    for page, category in ((first, 'concept.synthetic'), (other, 'concept.other')):
+        literal = fetch(ready, focus=dict(kind='literal', subject_id=subject, category_id=category),
+                        expected_normalization_sha256=page.normalization_sha256)
+        assert literal.support == page.support
+        assert {(item.target.subject_id, item.target.category_id) for item in literal.link_page.items} == {
+            (subject, category)
+        }
     assert fetch(ready,task='concept_mentions',category='concept.zero').support.occurrences == 0
 
 

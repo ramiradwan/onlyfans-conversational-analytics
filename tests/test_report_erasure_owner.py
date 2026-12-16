@@ -43,6 +43,9 @@ def test_report_only_payload_must_be_erased_before_a_receipt(env):
     assert owner(x).step(ACCOUNT, 1, account_wide=1) is None
     assert finish(x, whole=True)['account_revision'] == 1
     assert counts(x) == (0, 0, 0)
+    with x.f.stores.projections.database.read_snapshot() as db:
+        for table in ('nlp_subjects', 'nlp_subject_senders', 'nlp_report_findings'):
+            assert db.execute(f'SELECT 1 FROM {table} WHERE account_ref=?', (REF,)).fetchone() is None
     assert owner(x).step(ACCOUNT, 1, account_wide=1)['account_revision'] == 1
 
 
@@ -79,7 +82,7 @@ def test_scoped_erasure_removes_only_unmatched_report_bindings(env):
         expected = [tuple(row) for row in db.execute(
             "SELECT * FROM nlp_report_sources WHERE account_ref=? AND message_id!='b1' ORDER BY message_id", (REF,))]
         literals = [tuple(row) for row in db.execute(
-            "SELECT * FROM nlp_report_findings WHERE account_ref=? AND message_id!='b1' ORDER BY message_id,phrase_id,span_start,span_end,category_id", (REF,))]
+            "SELECT * FROM nlp_report_findings WHERE account_ref=? AND message_id!='b1' ORDER BY message_id,subject_id,span_start,span_end,category_id", (REF,))]
         assert literals
         assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE account_ref=? AND message_id='b1'", (REF,)).fetchone()[0]
     assert finish(x, whole=False)
@@ -88,7 +91,7 @@ def test_scoped_erasure_removes_only_unmatched_report_bindings(env):
             'SELECT * FROM nlp_report_sources WHERE account_ref=? ORDER BY message_id', (REF,))] == expected
         assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE account_ref=? AND message_id='b1'", (REF,)).fetchone()[0] == 0
         assert [tuple(row) for row in db.execute(
-            'SELECT * FROM nlp_report_findings WHERE account_ref=? ORDER BY message_id,phrase_id,span_start,span_end,category_id', (REF,))] == literals
+            'SELECT * FROM nlp_report_findings WHERE account_ref=? ORDER BY message_id,subject_id,span_start,span_end,category_id', (REF,))] == literals
         assert tuple(db.execute('SELECT phase,cursor FROM nlp_erasure_state WHERE account_ref=?',
                                 (REF,)).fetchone()) == ('complete','[]')
 

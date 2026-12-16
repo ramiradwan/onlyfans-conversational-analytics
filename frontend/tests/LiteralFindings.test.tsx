@@ -26,6 +26,7 @@ function setup(overrides: Partial<LiteralsClient> = {}) {
 describe('LiteralFindings', () => {
   it('loads on demand, preserves spelling safely and separates normalization coverage', async () => {
     const api = setup(); expect(api.read).not.toHaveBeenCalled();
+    expect(screen.getByText(/Capitalization can vary, and quotes keep the original spelling/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Show recurring literal values' }));
     const table = await screen.findByRole('table', { name: 'Recurring literal values' });
     expect(within(table).getByText('item')).toBeTruthy(); expect(within(table).getByText('<img>')).toBeTruthy();
@@ -39,14 +40,14 @@ describe('LiteralFindings', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'View sources for literal item (synthetic-mention)' }));
     await screen.findByRole('button', { name: 'Clear literal selection' });
     expect(screen.getByRole('table', { name: 'Recurring literal values' }).textContent).toContain('<img>');
-    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ node_id: `sha256:${'2'.repeat(64)}`, evidence_offset: 0, expected_normalization_sha256: `sha256:${'4'.repeat(64)}` }), expect.any(AbortSignal));
+    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ subject_id: 2, category_id: 'synthetic-mention', evidence_offset: 0, expected_normalization_sha256: `sha256:${'4'.repeat(64)}` }), expect.any(AbortSignal));
     fireEvent.click(screen.getByRole('button', { name: 'Literal source 1: synthetic-mention (complete)' }));
     const dialog = await screen.findByRole('dialog', { name: 'Finding source' });
     expect(dialog.querySelector('mark')?.textContent).toBe('item'); expect(dialog.querySelector('img')).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'Clear literal selection' }));
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ node_id: null, evidence_offset: 0 }), expect.any(AbortSignal)));
+    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ subject_id: null, category_id: null, evidence_offset: 0 }), expect.any(AbortSignal)));
     expect(await screen.findByRole('button', { name: 'Literal source 3: synthetic-mention (complete)' })).toBeTruthy();
   });
   it('shows retained extraction coverage when normalization is not prepared', async () => {

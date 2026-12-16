@@ -6,12 +6,12 @@ import { literalsRequest, literalsResponse } from '../src/story-only/literalsFix
 describe('literal findings client', () => {
   it('uses the authenticated read and only supported query parameters', async () => {
     const request = { ...literalsRequest, category_filter: { task: 'concept_mentions' as const, category_id: 'synthetic-mention' },
-      node_id: `sha256:${'2'.repeat(64)}`, expected_normalization_sha256: literalsResponse().normalization_sha256 };
+      subject_id: 2, category_id: 'synthetic-mention', expected_normalization_sha256: literalsResponse().normalization_sha256 };
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(literalsResponse(request))));
     await createLiteralsClient({ fetcher }).read(request);
     const url = new URL(buildLiteralsUrl(request), 'https://example.invalid');
     expect(url.pathname).toBe('/api/v1/insights/findings/literals');
-    expect(url.searchParams.get('node_id')).toBe(request.node_id);
+    expect(url.searchParams.get('subject_id')).toBe(String(request.subject_id));
     expect(url.searchParams.get('category_task')).toBe('concept_mentions');
     expect(url.searchParams.get('expected_normalization_sha256')).toBe(request.expected_normalization_sha256);
     expect(url.searchParams.has('conversation_offset')).toBe(false);

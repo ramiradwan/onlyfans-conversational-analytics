@@ -8,9 +8,9 @@ describe('literal findings contract', () => {
     const request = { ...literalsRequest, row_limit: 1 };
     const value = parseLiterals(literalsResponse(request), request);
     expect(value.row_page.items).toHaveLength(1);
-    expect(value.evidence_page.items.some((e) => e.node_id !== value.row_page.items[0].node_id)).toBe(true);
+    expect(value.evidence_page.items.some((e) => e.subject_id !== value.row_page.items[0].subject_id)).toBe(true);
     expect(value.normalization_coverage).toEqual({ eligible_occurrences: 4, mapped_occurrences: 3, unrepresentable_occurrences: 1, supporting_messages: 2 });
-    const selected = { ...request, node_id: value.row_page.items[0].node_id, expected_normalization_sha256: value.normalization_sha256 };
+    const selected = { ...request, subject_id: value.row_page.items[0].subject_id, category_id: value.row_page.items[0].category_id, expected_normalization_sha256: value.normalization_sha256 };
     expect(parseLiterals(literalsResponse(selected), selected).evidence_page.total).toBe(2);
     expect(parseLiterals(literalsResponse(selected), selected).row_page.total).toBe(2);
   });
@@ -42,7 +42,7 @@ describe('literal findings contract', () => {
     ['publication revision', (v) => { v.publication.publication_revision += 1; }],
     ['direction', (v) => { v.direction = 'outbound'; }],
     ['category', (v) => { v.category_filter = { task: 'message_topics', category_id: 'other' }; }],
-    ['node echo', (v) => { v.node_id = v.row_page.items[0].node_id; }],
+    ['node echo', (v) => { v.subject_id = v.row_page.items[0].subject_id; }],
     ['window', (v) => { v.requested_window.end = '2026-09-20T00:00:00Z'; }],
     ['effective window', (v) => { v.effective_window.start = '2026-09-17T00:00:00Z'; }],
     ['coverage', (v) => { v.normalization_coverage!.mapped_occurrences += 1; }],
@@ -84,8 +84,9 @@ describe('literal findings contract', () => {
     const result = parseLiterals(value, request);
     expect(result.row_page.items.map((r) => r.category_id)).toEqual(['synthetic-mention', 'synthetic-other']);
     expect(result.evidence_page.items[2].category_id).toBe('synthetic-other');
-    const selected = { ...request, node_id: result.row_page.items[1].node_id, expected_normalization_sha256: result.normalization_sha256 };
-    value.node_id = selected.node_id;
+    const selected = { ...request, subject_id: result.row_page.items[1].subject_id, category_id: result.row_page.items[1].category_id, expected_normalization_sha256: result.normalization_sha256 };
+    value.subject_id = selected.subject_id;
+    value.category_id = selected.category_id;
     value.evidence_page = { ...value.evidence_page, total: 1, items: [value.evidence_page.items[2]] };
     expect(parseLiterals(value, selected).evidence_page.total).toBe(1);
   });

@@ -7,7 +7,7 @@ from app.nlp.normalization import literal_type_id
 
 
 def aggregate_observations(db, state, profile, labels, request, budget, *, recovery=None):
-    from app.analytics.nlp_literal_read import literal_unavailable, node_category, normalization_coverage
+    from app.analytics.nlp_literal_read import literal_unavailable, require_subject_category, normalization_coverage
     from app.analytics.nlp_read_projection import finding_page, report_summary, source_window
 
     account = state['account_ref']
@@ -25,8 +25,9 @@ def aggregate_observations(db, state, profile, labels, request, budget, *, recov
     if reason:
         return result
 
-    node = request.focus.node_id.removeprefix('sha256:') if literal else None
-    category = node_category(db, account, node) if literal else request.focus.selection.category_id
+    category = request.focus.category_id if literal else request.focus.selection.category_id
+    if literal:
+        require_subject_category(db, account, request.focus.subject_id, category)
     label = next((row for row in task['rows'] if row['category_id'] == category), None)
     if label is None:
         _invalid()
@@ -37,10 +38,10 @@ def aggregate_observations(db, state, profile, labels, request, budget, *, recov
         result.update(normalization_coverage=normalization_coverage(db, window),
                       focus_coverage=normalization_coverage(db, window, category))
         if literal:
-            where += ' AND f.node_id=:node'
-            params.update(node=node)
+            where += ' AND f.subject_id=:subject'
+            params.update(subject=request.focus.subject_id)
         else:
-            where += ' AND f.node_id IS NOT NULL'
+            where += ' AND f.subject_id IS NOT NULL'
     return dict(result, target=_target(task, label),
                 **finding_page(db, (where, params), request, literal=not topic, support=True))
 
@@ -92,7 +93,7 @@ def links(page, hits, refs):
             kind, value = 'message_topic', target
         else:
             kind = 'literal_occurrence'
-            value = dict(target, node_id='sha256:' + hit['node_id'], literal_key=hit['literal_key'],
+            value = dict(target, subject_id=hit['subject_id'], literal_key=hit['literal_key'],
                          type_id=literal_type_id(contract, task['taxonomy'], hit['category_id']))
         items.append(dict(kind=kind, source=source, target=value, reference=ref, provenance=provenance,
                           assessment=hit['assessment']))

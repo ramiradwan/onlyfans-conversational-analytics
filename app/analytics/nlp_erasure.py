@@ -22,7 +22,7 @@ _REPORT_TABLES = ("nlp_report_findings", "nlp_report_sources", "nlp_report_state
 
 def _has_payload(db, ref):
     return any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? LIMIT 1', (ref,)).fetchone()
-               for table in ('nlp_accounts', 'nlp_jobs', 'nlp_sources', 'nlp_literal_accounts',
+               for table in ('nlp_accounts', 'nlp_jobs', 'nlp_sources', 'nlp_subjects',
                              'nlp_queue_positions', *_REPORT_TABLES))
 
 
@@ -286,7 +286,6 @@ class FindingsErasure:
                     "ON CONFLICT(account_ref) DO UPDATE SET selection_epoch=max(selection_epoch,excluded.selection_epoch)",
                     (ref,),
                 )
-                db.execute("DELETE FROM nlp_literal_accounts WHERE account_ref=?", (ref,))
                 db.execute("DELETE FROM nlp_accounts WHERE account_ref=?", (ref,))
                 if _has_payload(db, ref):
                     return None

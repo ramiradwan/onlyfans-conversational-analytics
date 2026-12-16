@@ -46,18 +46,18 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   }, [showReport]);
 
   async function openEarlyQuote(id: string) {
-    const row = page?.row_page.items.find(item => item.phrase_id === id);
+    const row = page?.row_page.items.find(item => item.subject_id === Number(id));
     if (!page || !baseline || !currentQuoteKey || !row) return;
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     setQuote({ key: currentQuoteKey, source: null, error: false });
     try {
-      const evidence = page.evidence_page.items.some(item => item.phrase_id === id) ? page
-        : await client.report({ baseline, normalization: page.normalization_sha256, phraseId: id,
-          rowOffset: 0, evidenceOffset: 0, limit: 20 }, controller.signal);
+      const evidence = page.evidence_page.items.some(item => item.subject_id === Number(id)) ? page
+        : await client.report({ baseline, normalization: page.normalization_sha256, subjectId: Number(id),
+          rowCursor: null, evidenceCursor: null, limit: 20 }, controller.signal);
       if (controller.signal.aborted) return;
-      const item = evidence.evidence_page.items.find(candidate => candidate.phrase_id === id);
+      const item = evidence.evidence_page.items.find(candidate => candidate.subject_id === Number(id));
       if (evidence.publication.publication_id !== page.publication.publication_id || !item) throw new Error('The saved quote changed.');
       const source = await resolveRecurringQuote(client, evidence, row, item.reference, controller.signal);
       if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source, error: false });
@@ -66,7 +66,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
     }
   }
   const visibleQuote = quote?.key === currentQuoteKey ? quote : null;
-  const findings = page?.row_page.items.map(row => ({ id: row.phrase_id, phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
+  const findings = page?.row_page.items.map(row => ({ id: String(row.subject_id), phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
   const saved = <RecurringMentionsReport account={account} baseline={showReport && !page ? null : baseline} client={client}
     onRefreshBaseline={analyticsStoreActions.refreshFindings} initialPage={page} />;
   const partialCount = frame.meter.progress || !frame.meter.value ? frame.meter.label : `${frame.meter.value} ${frame.meter.label}`;

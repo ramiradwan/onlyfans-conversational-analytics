@@ -77,10 +77,10 @@ function Summary({ item, offset, onPage, onSource }: { item: PreviewSummary; off
     }}
   >
     <Typography component="h3" variant="subtitle2">{mentions ? 'Exact mentions' : 'Topics'}: {item.label.display_label}</Typography>
-    {item.label.label_status === 'id_only' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Display label unavailable; the original category ID is shown.</Typography>}
+    {item.label.label_status === 'id_only' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Display label unavailable. Showing the original category ID.</Typography>}
     <Typography variant="body2">{number.format(item.supporting_conversations)} supporting conversations · {number.format(item.supporting_messages)} distinct messages{mentions && ` · ${number.format(item.occurrences)} exact occurrences`}.</Typography>
     <Typography variant="body2" sx={{ color: 'text.secondary' }}>Complete / partial supporting messages: {item.complete_supporting_messages} / {item.partial_supporting_messages}.</Typography>
-    <Typography variant="caption" sx={{ color: 'text.secondary' }}>{item.ranking_scope === 'frozen_scope' ? 'Ranked across the entire frozen scope.' : 'Ranked by observed support in the assessed portion; the full ranking is unavailable.'}</Typography>
+    <Typography variant="caption" sx={{ color: 'text.secondary' }}>{item.ranking_scope === 'frozen_scope' ? 'Ranked across the entire frozen scope.' : 'The ranking uses observed support in the assessed messages. A full ranking is unavailable.'}</Typography>
     {item.additional_categories !== null && <Typography variant="caption" sx={{ color: 'text.secondary' }}>+{item.additional_categories} additional {mentions ? 'mention' : 'topic'} categories in the fully assessed frozen scope.</Typography>}
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Share of completely assessed messages: {item.share_of_complete_messages === null ? 'Unavailable' : `${number.format(item.share_of_complete_messages * 100)}%`}. This is support, not model accuracy.</Typography>
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Shown evidence {offset + 1}–{end} of {item.evidence.length}. All retained references belong to this shown category.</Typography>
@@ -135,7 +135,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
     <Panel component="section" aria-label="Text analysis previews">
       <SectionHeader
         title={recurringProfile ? 'Preview recurring mentions' : 'Text analysis previews'}
-        summary={recurringProfile ? 'See one exact phrase used by at least two senders. Review the message sample before starting.' : 'Review a frozen message sample before confirming one preview. Saved preview reads do not run analysis or acquire files.'}
+        summary={recurringProfile ? 'See a phrase used by at least two senders. Capitalization can vary, and quotes keep the original spelling. Review the message sample before starting.' : 'Review a frozen message sample before confirming one preview. Saved preview reads do not run analysis or acquire files.'}
       />
       <Stack spacing={1.75} data-journey-state="textanalysis.preview_controls">
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
@@ -155,7 +155,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
             {recurringProfile ? 'Review preview sample' : 'Prepare preview scope'}
           </Button>
         </Stack>
-        {(!profile?.installed || !profile.prepared) && <Typography variant="caption" sx={{ color: 'text.secondary' }}>A prepared approved profile and compatible Engine are required for a new preview. File setup is separate; saved reads remain available.</Typography>}
+        {(!profile?.installed || !profile.prepared) && <Typography variant="caption" sx={{ color: 'text.secondary' }}>A prepared approved profile and compatible Engine are required for a new preview. File setup is separate. Saved reads remain available.</Typography>}
         {outcome && <Stack spacing={1} aria-label="Original preview request" sx={{ bgcolor: 'surface.subtle', border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 2 }}>
           <Typography variant="subtitle2">Original preview: {({ prepared: 'ready for confirmation', pending: 'pending', running: 'running', committed: 'saved', failed: 'completed without shown output', result_deleted: 'result erased' })[outcome.receipt.state]}.</Typography>
           {outcome.scope && outcome.disclosure && <Scope scope={outcome.scope} disclosure={outcome.disclosure} />}
@@ -166,10 +166,10 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
               <Button size="small" variant="contained" disabled={state.busy || unresolved || Boolean(state.message) || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !outcome.confirmation} onClick={() => void store.actions.confirm()}>Confirm original preview</Button>
             </Stack>
           </>}
-          {['pending', 'running'].includes(outcome.receipt.state) && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_pending">The original request is pending or running. Check its status; do not prepare a replacement.</Typography>}
-          {outcome.receipt.state === 'failed' && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_terminal">{outcome.receipt.terminal_reason === 'empty' ? 'The complete assessment produced no showable output; the preview was not spent.'
-            : outcome.receipt.terminal_reason === 'incomplete' ? 'Examination was incomplete and produced no showable output; the preview was not spent.'
-              : outcome.receipt.terminal_reason === 'overflow' ? 'The selected output exceeded its limit; no output was retained and the preview was not spent.'
+          {['pending', 'running'].includes(outcome.receipt.state) && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_pending">The original request is pending or running. Check its status before trying again.</Typography>}
+          {outcome.receipt.state === 'failed' && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_terminal">{outcome.receipt.terminal_reason === 'empty' ? 'The completed assessment found nothing to show. The preview is still available.'
+            : outcome.receipt.terminal_reason === 'incomplete' ? 'The assessment was incomplete and found nothing to show. The preview is still available.'
+              : outcome.receipt.terminal_reason === 'overflow' ? 'The selected output exceeded its limit. The app discarded the output. The preview is still available.'
                 : 'This request has no showable result. Its original terminal status is retained.'}</Typography>}
           {outcome.receipt.state === 'result_deleted' && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_terminal">The saved result was erased. Deletion does not replenish a spent preview.</Typography>}
         </Stack>}

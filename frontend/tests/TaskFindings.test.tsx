@@ -453,7 +453,7 @@ describe('TaskFindings', () => {
     await screen.findByRole('button', { name: 'Clear literal selection' });
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
     fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
-    await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound', node_id: null,
+    await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound', subject_id: null, category_id: null,
       row_offset: 0, evidence_offset: 0, expected_normalization_sha256: null }), expect.any(AbortSignal)));
     expect(await screen.findByRole('table', { name: 'Recurring literal values' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Show recurring literal values' })).toBeNull();

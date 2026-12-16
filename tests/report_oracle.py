@@ -26,12 +26,6 @@ def ref(domain, *parts):
     return f'{_PREFIXES[domain]}:{h.hexdigest()}'
 
 
-def phrase_id(account_ref, key):
-    body = json.dumps(['recurring-mention.v1', account_ref, key], ensure_ascii=True, sort_keys=True,
-                      separators=(',', ':'))
-    return 'sha256:' + hashlib.sha256(body.encode('ascii')).hexdigest()
-
-
 def instant(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
 
@@ -136,13 +130,12 @@ def _mentions(record):
 def incoming_inventory(connection, account_id, cut):
     for row in connection.execute(_POPULATION, {'account': account_id}):
         sent = instant(row[3]).timestamp()
-        if row[5].strip() and not _system(row[10], row[0]) and cut-WINDOW_SECONDS < sent <= cut:
+        if row[5].strip() and not _system(row[10], row[0]) and cut-WINDOW_SECONDS < sent:
             yield row, sent, binding(account_id, row)
 
 
 def report(connection, account_id, cut, *, scan_complete=True):
     """The report at a cut in epoch seconds, in the shape the report tables are read in."""
-    account = ref('account', account_id)
     selection = connection.execute(_SELECTION, (account_id,)).fetchone()
     if selection is None or selection[2] != 'selected' or selection[3] not in ('enabled', 'paused', 'retired') or selection[1] is None:
         return {'availability': 'unavailable', 'reason': 'not_prepared'}
@@ -175,8 +168,8 @@ def report(connection, account_id, cut, *, scan_complete=True):
                     unrepresentable += 1
                     continue
                 event = (bound['source_ref'], start, end)
-                group = events.setdefault(key, {})
-                group.setdefault(event, (bound['speaker_ref'], assessment))
+                group = events.setdefault(unicodedata.normalize('NFC', key.casefold()), {})
+                group.setdefault(event, (bound['speaker_ref'], assessment, sent, row[1], key))
         elif failed:
             coverage = 'unsupported' if failed[0][3] == 'unsupported_input' else 'failed'
         else:
@@ -186,17 +179,18 @@ def report(connection, account_id, cut, *, scan_complete=True):
         high = sent if high is None else max(high, sent)
     ranked = []
     for key, group in events.items():
-        senders = {speaker for speaker, _ in group.values()}
+        senders = {value[0] for value in group.values()}
         messages = {source for source, _, _ in group}
         if len(senders) >= 2:
             ranked.append((-len(senders), -len(messages), key, len(senders), len(messages), len(group)))
     ranked.sort()
     rows, evidence = [], []
     for _, _, key, senders, messages, occurrences in ranked:
-        identifier = phrase_id(account, key)
-        rows.append((identifier, key, senders, messages, occurrences))
-        for event in sorted(events[key]):
-            evidence.append((identifier, events[key][event][1], *event))
+        group = events[key]
+        ordered = sorted(group, key=lambda event: (-group[event][2], group[event][3], *event[1:]))
+        rows.append((key, group[ordered[0]][4], senders, messages, occurrences))
+        for event in ordered:
+            evidence.append((key, group[event][1], *event))
     coverage = {f'{name}_messages': counts[name] for name in COVERAGE}
     coverage.update(eligible_messages=sum(counts.values()), scan_complete=scan_complete,
                     unrepresentable_occurrences=unrepresentable)

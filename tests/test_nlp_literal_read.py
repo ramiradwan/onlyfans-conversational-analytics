@@ -21,7 +21,7 @@ def plan(ready, **overrides):
 
 def test_repeated_literals_have_distinct_counts_partial_support_and_unicode_evidence(ready):
     response = ready.resources.findings(ready.policy, plan(ready))
-    assert response.schema_version == 'analytics-literals.v2'
+    assert response.schema_version == 'analytics-literals.v3'
     assert response.availability == 'available'
     assert response.normalization_coverage.model_dump() == {
         'eligible_occurrences': 5, 'mapped_occurrences': 5,
@@ -42,9 +42,30 @@ def test_repeated_literals_have_distinct_counts_partial_support_and_unicode_evid
     assert (resolved.browser_span.start, resolved.browser_span.end) == (8, 12)
 
 
+@pytest.mark.parametrize('field', ['row_offset', 'evidence_offset'])
+def test_literal_http_and_model_share_the_supported_offset_ceiling(ready, api, field):
+    client, _ = api
+    route = '/api/v1/insights/findings/literals'
+    query = ready.request.model_dump(mode='json', include={'expected_publication_id', 'request_version'})
+    first = client.get(route, params=query)
+    assert first.status_code == 200
+    options = dict(expected_normalization_sha256=first.json()['normalization_sha256'])
+    query.update(options)
+    limit = 51_200_000
+    assert getattr(plan(ready, **options, **{field: limit}), field) == limit
+    with pytest.raises(ValidationError):
+        plan(ready, **options, **{field: limit + 1})
+    admitted = client.get(route, params={**query, field: limit})
+    assert admitted.status_code == 422 and admitted.json()['detail']['message'] == 'The selected page is unavailable.'
+    refused = client.get(route, params={**query, field: limit + 1})
+    assert refused.status_code == 422
+    assert refused.json()['detail']['message'] == 'The findings request is invalid.'
+
+
 def test_literal_pages_selection_and_pin_keep_population_counts(ready):
     first = ready.resources.findings(ready.policy, plan(ready, evidence_limit=2))
-    pinned = dict(expected_normalization_sha256=first.normalization_sha256, node_id=first.row_page.items[0].node_id)
+    pinned = dict(expected_normalization_sha256=first.normalization_sha256, subject_id=first.row_page.items[0].subject_id,
+                  category_id=first.row_page.items[0].category_id)
     second = ready.resources.findings(ready.policy, plan(ready, evidence_limit=2, evidence_offset=2, **pinned))
     assert first.row_page == second.row_page
     assert first.normalization_coverage == second.normalization_coverage
@@ -55,10 +76,10 @@ def test_literal_pages_selection_and_pin_keep_population_counts(ready):
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, plan(ready, expected_normalization_sha256='sha256:' + 'f' * 64))
     with pytest.raises(InvalidAnalyticsRequest):
-        ready.resources.findings(ready.policy, plan(ready, **{**pinned, 'node_id': 'sha256:' + 'f' * 64}))
+        ready.resources.findings(ready.policy, plan(ready, **{**pinned, 'subject_id': 999_999}))
     with pytest.raises(InvalidAnalyticsRequest):
         ready.resources.findings(ready.policy, plan(ready, row_offset=2, expected_normalization_sha256=first.normalization_sha256))
-    for change in ({'evidence_offset': 1}, {'row_offset': 1}, {'node_id': first.row_page.items[0].node_id},
+    for change in ({'evidence_offset': 1}, {'row_offset': 1}, {'subject_id': first.row_page.items[0].subject_id},
                    {'conversation_offset': 1}, {'conversation_limit': 1}):
         with pytest.raises(ValidationError):
             plan(ready, **change)
@@ -124,7 +145,7 @@ def test_concept_filter_keeps_other_types_from_matching_messages_only(ready):
     assert filtered.evidence_page.total == 3
     selected = ready.resources.findings(ready.policy, plan(ready,
         category_filter=FindingsCategoryFilter(task='concept_mentions', category_id='concept.synthetic'),
-        node_id=rows['concept.other'].node_id, expected_normalization_sha256=filtered.normalization_sha256))
+        subject_id=rows['concept.other'].subject_id, category_id='concept.other', expected_normalization_sha256=filtered.normalization_sha256))
     assert selected.row_page == filtered.row_page
     assert selected.evidence_page.total == 1
     assert selected.evidence_page.items[0].reference.span.start == 7
@@ -150,10 +171,15 @@ def test_direction_conversation_and_exact_date_window_select_original_support(re
 
 
 def test_expected_unavailability_retains_canonical_findings_and_cannot_replace_a_pin(ready, monkeypatch):
-    from app.analytics import nlp_literals
     original = ready.resources.findings(ready.policy, ready.request)
     current = ready.resources.findings(ready.policy, plan(ready))
-    monkeypatch.setattr(nlp_literals, 'MAX_OCCURRENCES', 4)
+    with ready.fixture.stores.database.transaction() as db:
+        row = dict(db.execute('SELECT * FROM nlp_report_findings WHERE literal_key IS NOT NULL LIMIT 1').fetchone())
+        db.execute('DELETE FROM nlp_report_findings WHERE account_ref=? AND message_id=? AND span_start=? '
+                   'AND span_end=? AND category_id=?',
+                   tuple(row[k] for k in ('account_ref', 'message_id', 'span_start', 'span_end', 'category_id')))
+        row.update(literal_key=None, subject_id=None, reason='capacity')
+        db.execute('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', tuple(row.values()))
     unavailable = ready.resources.findings(ready.policy, plan(ready))
     assert unavailable.availability == 'unavailable' and unavailable.unavailable_reason == 'capacity'
     assert unavailable.extraction.complete_messages == 3
@@ -245,7 +271,7 @@ def test_http_literal_reads_are_closed_no_store_pinned_and_do_not_schedule_analy
     resolved = client.post('/api/v1/insights/questions/evidence', json=reference)
     assert resolved.status_code == 200 and resolved.json()['text'][7:11] == 'echo'
     for extra in ({'account_id': 'other'}, {'category_task': 'message_topics'},
-                  {'row_limit': 101}, {'row_offset': 1}, {'node_id': 'bad'},
+                  {'row_limit': 101}, {'row_offset': 1}, {'subject_id': 'bad'},
                   {'conversation_offset': 1}, {'direction': 'sideways'}):
         assert client.get(path, params={**query, **extra}).status_code == 422
     duplicate = list(query.items()) + [('direction', 'all'), ('direction', 'all')]

@@ -158,12 +158,11 @@ def test_every_tracking_trigger_is_required(fixture):
     with fixture.stores.database.read() as db:
         names = [row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'generation_content_*'")]
-        # Only the namespace and erasure state still affect the graph content stamp.
+        # Erasure state still affects the graph content stamp.
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
-            f'generation_content_nlp_{table}_{event}'
-            for table in ('literal_accounts', 'erasure') for event in ('insert', 'update', 'delete')
+            f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 92
+        assert len(names) == 89
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)

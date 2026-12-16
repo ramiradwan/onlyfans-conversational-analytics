@@ -218,9 +218,9 @@ describe('Text analysis preview controls', () => {
   });
 
   it.each([
-    ['empty', 'The complete assessment produced no showable output; the preview was not spent.'],
-    ['incomplete', 'Examination was incomplete and produced no showable output; the preview was not spent.'],
-    ['overflow', 'The selected output exceeded its limit; no output was retained and the preview was not spent.'],
+    ['empty', 'The completed assessment found nothing to show. The preview is still available.'],
+    ['incomplete', 'The assessment was incomplete and found nothing to show. The preview is still available.'],
+    ['overflow', 'The selected output exceeded its limit. The app discarded the output. The preview is still available.'],
     ['result_deleted', 'The saved result was erased. Deletion does not replenish a spent preview.'],
   ] as const)('shows the original %s terminal result without preparing a replacement', async (reason, message) => {
     const x = fixture(), intent = clientIntent.parse(prepareIntentExample);
@@ -246,7 +246,7 @@ describe('Text analysis preview controls', () => {
     expect(within(mention).getByText('1 supporting conversations · 1 distinct messages · 2 exact occurrences.')).toBeTruthy();
     expect(within(topic).getByText('+0 additional topic categories in the fully assessed frozen scope.')).toBeTruthy();
     expect(within(mention).getByText('+0 additional mention categories in the fully assessed frozen scope.')).toBeTruthy();
-    expect(result.getAllByText('Display label unavailable; the original category ID is shown.')).toHaveLength(2);
+    expect(result.getAllByText('Display label unavailable. Showing the original category ID.')).toHaveLength(2);
     expect(result.getAllByText(/Eligible: 1 · Completely assessed: 1 · Partial: 0/)).toHaveLength(2);
     expect(result.getByText(/Topics and literal mentions do not establish requests/)).toBeTruthy();
     expect(document.querySelector('[data-journey-state="textanalysis.preview_results"]')).toBeTruthy();
@@ -262,7 +262,7 @@ describe('Text analysis preview controls', () => {
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
     expect(mention.getByText('1 supporting conversations · 1 distinct messages · 1 exact occurrences.')).toBeTruthy();
     expect(mention.getByText('Complete / partial supporting messages: 0 / 1.')).toBeTruthy();
-    expect(mention.getByText('Ranked by observed support in the assessed portion; the full ranking is unavailable.')).toBeTruthy();
+    expect(mention.getByText('The ranking uses observed support in the assessed messages. A full ranking is unavailable.')).toBeTruthy();
     expect(mention.getByText('Share of completely assessed messages: Unavailable. This is support, not model accuracy.')).toBeTruthy();
     expect(mention.queryByText(/additional mention categories/)).toBeNull();
     expect(result.getByText('+0 additional topic categories in the fully assessed frozen scope.')).toBeTruthy();
@@ -293,6 +293,7 @@ describe('Text analysis preview controls', () => {
     const x = fixture();
     x.api.saved.mockImplementation(async (id) => parseSavedPreview(recurringExample, id));
     render(x.view(ACCOUNT, { recurringProfile: recurringExample.disclosure.profile_sha256, canPrepare: false }));
+    expect(screen.getByText(/Capitalization can vary, and quotes keep the original spelling/)).toBeTruthy();
     const result = within(await openSaved());
     const summary = within(result.getByRole('region', { name: 'Recurring mention preview' }));
     expect(summary.getByRole('heading', { name: 'echo' })).toBeTruthy();

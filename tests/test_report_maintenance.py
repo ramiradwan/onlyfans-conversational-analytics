@@ -18,7 +18,6 @@ from app.analytics.nlp_processing import FindingsRunner
 from app.analytics.nlp_report_maintenance import (
     CONTRACT, COVERAGE, RETENTION_SECONDS, ReportMaintenance, TRACKING_SHA256, tracking_digest,
 )
-from app.analytics.nlp_findings_store import digest
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionLimitExceeded
 from app.models.knowledge_contributions import ContributionManifest, record_digest
@@ -35,6 +34,7 @@ from app.security.text_analysis_policy import encode_run_context
 from tests import report_oracle
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
 from tests.test_history_kind_adoption import synthetic_kind
+from tests.test_knowledge_contributions import data as contribution_data
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
 from tests.test_text_analysis_execution_authority import basis as authority_basis
 
@@ -247,42 +247,36 @@ def maintained(x, cut):
 def read_report(connection, account_id, cut):
     """Rows, coverage, evidence and the effective window at a cut, from the report tables alone."""
     ref = account_ref(account_id)
-    window = (ref, cut - RETENTION_SECONDS, cut)
     state = connection.execute('SELECT availability,unavailable_reason,complete FROM nlp_report_state '
                                'WHERE account_ref=?', (ref,)).fetchone()
     if state is None or state[0] != 'available':
         return {'availability': 'unavailable', 'reason': None if state is None else state[1]}
     counts, eligible, low, high = dict.fromkeys(COVERAGE, 0), 0, None, None
-    for coverage, count, first, last in connection.execute(
-            'SELECT coverage,count(*),min(sent_at),max(sent_at) FROM nlp_report_sources '
-            'WHERE account_ref=? AND participant=1 AND sent_at>? AND sent_at<=? GROUP BY coverage', window):
+    unrepresentable = 0
+    for coverage, count, first, last, skipped in connection.execute(
+            'SELECT coverage,count(*),min(sent_at),max(sent_at),sum(unrepresentable) FROM nlp_report_sources '
+            'WHERE account_ref=? AND participant=1 AND coverage IS NOT NULL GROUP BY coverage', (ref,)):
         counts[coverage] = count
         eligible += count
         low = first if low is None else min(low, first)
         high = last if high is None else max(high, last)
-    unrepresentable = connection.execute(
-        "SELECT coalesce(sum(unrepresentable),0) FROM nlp_report_sources "
-        "WHERE account_ref=? AND participant=1 AND sent_at>? AND sent_at<=? AND status='record'", window).fetchone()[0]
-    ranked = connection.execute(
-        'SELECT literal_key,count(DISTINCT speaker_ref),count(DISTINCT message_id),count(*) FROM '
-        '(SELECT DISTINCT literal_key,message_id,span_start,span_end,speaker_ref FROM nlp_report_findings '
-        ' JOIN nlp_report_sources USING(account_ref,message_id) '
-        ' WHERE account_ref=? AND phrase_id IS NOT NULL AND sent_at>? AND sent_at<=?) '
-        'GROUP BY literal_key HAVING count(DISTINCT speaker_ref)>=2 '
-        'ORDER BY count(DISTINCT speaker_ref) DESC,count(DISTINCT message_id) DESC,literal_key', window).fetchall()
+        unrepresentable += skipped
     events = {}
-    for key, source, start, end, assessment in connection.execute(
-            'SELECT literal_key,source_ref,span_start,span_end,min(coverage) FROM nlp_report_findings '
-            'JOIN nlp_report_sources USING(account_ref,message_id) '
-            'WHERE account_ref=? AND phrase_id IS NOT NULL AND sent_at>? AND sent_at<=? '
-            'GROUP BY literal_key,source_ref,span_start,span_end ORDER BY literal_key,source_ref,span_start,span_end',
-            window):
-        events.setdefault(key, []).append((source, start, end, assessment))
+    for key, source, start, end, assessment, exact, speaker in connection.execute(
+            'SELECT u.key,s.source_ref,f.span_start,f.span_end,s.coverage,f.literal_key,f.speaker_ref '
+            'FROM nlp_report_findings f JOIN nlp_report_sources s USING(account_ref,message_id) '
+            'JOIN nlp_subjects u ON u.id=f.subject_id '
+            'WHERE f.account_ref=? AND f.participant=1 ORDER BY f.sent_at DESC,f.message_id,f.span_start,f.span_end',
+            (ref,)):
+        events.setdefault(key, {}).setdefault((source, start, end), (assessment, exact, speaker))
     rows, evidence = [], []
-    for key, senders, messages, occurrences in ranked:
-        phrase_id = 'sha256:' + digest(['recurring-mention.v1', ref, key])
-        rows.append((phrase_id, key, senders, messages, occurrences))
-        evidence.extend((phrase_id, assessment, source, start, end) for source, start, end, assessment in events[key])
+    for key, group in events.items():
+        senders = len({entry[2] for entry in group.values()})
+        if senders >= 2:
+            rows.append((key, next(iter(group.values()))[1], senders, len({event[0] for event in group}), len(group)))
+    rows.sort(key=lambda row: (-row[2], -row[3], row[0]))
+    for key, *_ in rows:
+        evidence.extend((key, entry[0], *event) for event, entry in events[key].items())
     coverage = {f'{name}_messages': counts[name] for name in COVERAGE}
     coverage.update(eligible_messages=eligible, scan_complete=bool(state[2]),
                     unrepresentable_occurrences=unrepresentable)
@@ -366,7 +360,7 @@ def test_all_task_rows_match_sealed_results_and_retract_together(env):
             assert {row[0]: tuple(row)[1:] for row in db.execute(
                 'SELECT message_id,direction,participant,coverage,topic_coverage FROM nlp_report_sources')} == states
             actual = [tuple(row) for row in db.execute(
-                'SELECT message_id,task,category_id,span_start,span_end,literal_key,reason,phrase_id IS NOT NULL '
+                'SELECT message_id,task,category_id,span_start,span_end,literal_key,reason,subject_id IS NOT NULL AND participant=1 '
                 'FROM nlp_report_findings')]
             assert len(actual) == len(expected) and set(actual) == expected
             assert not db.execute('PRAGMA foreign_key_check').fetchall()
@@ -403,9 +397,7 @@ def test_literal_and_observation_pages_match_sealed_occurrences(env, monkeypatch
     pins = dict(request_version='analytics-findings-request.v1', expected_publication_id=uuid4().hex)
     with x.f.stores.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state').fetchone()
-        namespace = state['literal_namespace']
-        descriptor = next(t for b in x.profile.bindings for t in x.profile.component(b.component_id).tasks
-                          if t.task == b.task == 'concept_mentions')
+        subjects = dict(db.execute('SELECT key,id FROM nlp_subjects WHERE account_ref=?', (ref,)))
         expected, topics, skipped, topic_sources = [], [], [], set()
         for record in records:
             source = record.source.source_ref
@@ -423,38 +415,38 @@ def test_literal_and_observation_pages_match_sealed_occurrences(env, monkeypatch
                     if not 0 < len(key) <= 256:
                         skipped.append((source, category))
                         continue
-                    type_id = normalization.literal_type_id(descriptor.task_contract, descriptor.taxonomy, category)
-                    node = normalization.provisional_literal_node(namespace, type_id, key)
-                    expected.append((source, node.node_id, category, start, end))
+                    subject = subjects[normalization.subject_key(key)]
+                    expected.append((source, subject, category, start, end))
         expected.sort()
         assert skipped and expected and topics
         for category in (None, dict(task='message_topics', category_id='topic.synthetic')):
             request = LiteralFindingsRequest(**pins, category_filter=category, row_limit=100, evidence_limit=100)
             result = literals.aggregate_literals(db, state, x.profile, labels, request, budget)
             wanted = [r for r in expected if not category or r[0] in topic_sources]
-            assert [(r['source_ref'], r['node_id'], r['category_id'], r['span_start'], r['span_end'])
+            assert [(r['source_ref'], r['subject_id'], r['category_id'], r['span_start'], r['span_end'])
                     for r in result['evidence']] == wanted
             assert result['evidence_total'] == len(wanted)
             assert result['normalization_coverage']['mapped_occurrences'] == len(expected)
             assert result['normalization_coverage']['unrepresentable_occurrences'] == len(skipped)
             for row in result['row_page']['items']:
-                selected = [r for r in wanted if 'sha256:' + r[1] == row['node_id']]
+                selected = [r for r in wanted if (r[1], r[2]) == (row['subject_id'], row['category_id'])]
                 assert row['occurrences'] == len(selected)
                 assert row['supporting_messages'] == len({r[0] for r in selected})
-            assert result['row_page']['total'] == len({r[1] for r in wanted})
+            assert result['row_page']['total'] == len({(r[1], r[2]) for r in wanted})
 
         ordered = sorted(result['row_page']['items'], key=lambda row: (
-            -row['supporting_conversations'], -row['supporting_messages'], -row['occurrences'], row['node_id']))
+            -row['supporting_conversations'], -row['supporting_messages'], -row['occurrences'], row['subject_id'], row['category_id']))
         assert ordered == result['row_page']['items']
-        node = ordered[0]['node_id']
-        request = LiteralFindingsRequest(**pins, row_limit=1, row_offset=1, evidence_limit=1, node_id=node,
+        subject = ordered[0]['subject_id']
+        label = ordered[0]['category_id']
+        request = LiteralFindingsRequest(**pins, row_limit=1, row_offset=1, evidence_limit=1, subject_id=subject, category_id=label,
                                          expected_normalization_sha256='sha256:' + nlp_literals.POLICY.sha256)
         page = literals.aggregate_literals(db, state, x.profile, labels, request, budget)
-        assert page['row_page']['total'] == len({r[1] for r in expected})
-        assert page['evidence_total'] == sum('sha256:' + r[1] == node for r in expected)
-        assert len(page['evidence']) == 1 and 'sha256:' + page['evidence'][0]['node_id'] == node
+        assert page['row_page']['total'] == len({(r[1], r[2]) for r in expected})
+        assert page['evidence_total'] == sum((r[1], r[2]) == (subject, label) for r in expected)
+        assert len(page['evidence']) == 1 and page['evidence'][0]['subject_id'] == subject
         from app.analytics.errors import InvalidAnalyticsRequest
-        for changes in (dict(node_id='sha256:' + '0' * 64), dict(evidence_offset=1000), dict(row_offset=1000)):
+        for changes in (dict(subject_id=999_999), dict(evidence_offset=1000), dict(row_offset=1000)):
             with pytest.raises(InvalidAnalyticsRequest):
                 literals.aggregate_literals(db, state, x.profile, labels, request.model_copy(update=changes), budget)
 
@@ -470,55 +462,36 @@ def test_literal_and_observation_pages_match_sealed_occurrences(env, monkeypatch
         assert category['support']['occurrences'] == sum(r[2] == 'concept.synthetic' for r in expected)
         assert category['focus_coverage']['unrepresentable_occurrences'] == sum(
             r[1] == 'concept.synthetic' for r in skipped)
-        for node in {r[1] for r in expected}:
-            result = observe(dict(kind='literal', node_id='sha256:' + node))
-            selected = [r for r in expected if r[1] == node]
-            assert [(r['source_ref'], r['node_id'], r['category_id'], r['span_start'], r['span_end'])
+        for subject, label in {(r[1], r[2]) for r in expected}:
+            result = observe(dict(kind='literal', subject_id=subject, category_id=label))
+            selected = [r for r in expected if (r[1], r[2]) == (subject, label)]
+            assert [(r['source_ref'], r['subject_id'], r['category_id'], r['span_start'], r['span_end'])
                     for r in result['evidence']] == selected
             assert result['support']['occurrences'] == len(selected)
             assert result['focus_coverage']['mapped_occurrences'] == sum(r[2] == selected[0][2] for r in expected)
-        monkeypatch.setattr(nlp_literals, 'MAX_OCCURRENCES', len(expected)+len(skipped)-1)
-        assert literals.literal_unavailable(db, ref) == 'capacity'
-        monkeypatch.setattr(nlp_literals, 'MAX_OCCURRENCES', len(expected)+len(skipped))
         assert literals.literal_unavailable(db, ref) is None
-        monkeypatch.setattr(nlp_literals, 'MAX_RECORDS', len(records)-1)
-        assert literals.literal_unavailable(db, ref) == 'capacity'
 
 
-def test_literal_nodes_use_saved_namespace_and_typed_category_across_rebuilds(env):
-    from app.nlp import normalization
-
+def test_subject_groups_are_shared_across_categories_and_ids_are_not_reused(env):
     x = env()
     drain(x)
-    descriptor = next(t for b in x.profile.bindings for t in x.profile.component(b.component_id).tasks
-                      if t.task == b.task == 'concept_mentions')
-    ref = account_ref(ACCOUNT)
-    with x.f.stores.database.read() as db:
-        namespace = db.execute('SELECT namespace FROM nlp_literal_accounts WHERE account_ref=?', (ref,)).fetchone()[0]
-
-    def nodes():
-        result = {}
-        with x.f.stores.database.read() as db:
-            state = db.execute('SELECT literal_namespace FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
-            assert state[0] == namespace
-            for row in db.execute('SELECT task,category_id,literal_key,node_id FROM nlp_report_findings'):
-                task, category, key, node = row
-                if key is None:
-                    assert node is None
-                    continue
-                assert task == 'concept_mentions'
-                type_id = normalization.literal_type_id(descriptor.task_contract, descriptor.taxonomy, category)
-                assert node == normalization.provisional_literal_node(namespace, type_id, key).node_id
-                result[category, key] = node
-        return result
-
     assert x.maintenance.run(ACCOUNT).complete
-    before = nodes()
-    assert before['concept.synthetic', 'echo'] != before['concept.second', 'echo']
+
+    def keys():
+        with x.f.stores.database.read() as db:
+            return dict(db.execute('SELECT key,id FROM nlp_subjects'))
+
+    before = keys()
+    assert before
+    with x.f.stores.database.read() as db:
+        assert db.execute("SELECT count(DISTINCT subject_id) FROM nlp_report_findings "
+                          "WHERE literal_key='echo'").fetchone()[0] == 1
     with x.repository.database.transaction() as db:
         db.execute("INSERT INTO analytics_change_requests VALUES(?,'account','*',1,0)", (ACCOUNT,))
     assert x.maintenance.run(ACCOUNT).reconstructed
-    assert nodes() == before
+    rebuilt = keys()
+    assert rebuilt.keys() == before.keys()
+    assert min(rebuilt.values()) > max(before.values())
 
 
 def test_category_pages_match_sealed_reference_across_windows_and_groups(env):
@@ -606,7 +579,7 @@ def test_category_pages_match_sealed_reference_across_windows_and_groups(env):
             reports.aggregate_categories(db, state, x.profile, labels, invalid, budget)
 
 
-def test_ranked_pages_match_independent_population_and_spans(env, monkeypatch):
+def test_ranked_pages_match_independent_population_and_spans(env):
     from app.analytics import nlp_report_read as read
     from app.analytics.errors import InvalidAnalyticsRequest
 
@@ -616,51 +589,33 @@ def test_ranked_pages_match_independent_population_and_spans(env, monkeypatch):
     maintained(x, cut)
     expected = oracle(x, cut)
     ref = account_ref(ACCOUNT)
-    window = (ref, cut - RETENTION_SECONDS, cut)
-
-    with x.f.stores.projections.database.read_snapshot() as db:
+    with x.f.stores.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
-        coverage, effective = read._coverage(db, window, state)
+        coverage, effective = read._coverage(db, ref, state)
         assert coverage == expected['coverage']
         assert (effective.start.timestamp(), effective.end.timestamp()) == expected['effective']
-        limit = db.execute('SELECT count(*) FROM nlp_report_findings WHERE phrase_id IS NOT NULL').fetchone()[0]
-        monkeypatch.setattr(read, 'MAX_REPORT_LITERALS', limit)
-        read._require_literal_capacity(db, ref)
-
-        class IndexedPages:
-            def execute(self, sql, params):
-                plan = [step[-1] for step in db.execute('EXPLAIN QUERY PLAN ' + sql, params)]
-                # Avoid joining every source to every phrase before planner statistics exist.
-                assert any('SEARCH f USING' in step and 'nlp_report_phrase' in step for step in plan)
-                assert all('message_id=?' in step for step in plan if step.startswith('SEARCH s '))
-                if 'exact AS' in sql:
-                    assert any('nlp_report_phrase (account_ref=? AND phrase_id=?)' in step for step in plan)
-                return db.execute(sql, params)
-
-        def check_pages(offset, phrase=None):
-            request = SimpleNamespace(row_offset=offset, row_limit=1, phrase_id=phrase,
-                                      evidence_offset=offset, evidence_limit=1)
-            rows, total, evidence, count = read._read_pages(IndexedPages(), window, request)
-            assert total == len(expected['rows'])
-            assert [tuple(row.values()) for row in rows] == expected['rows'][offset:offset+1]
-            hits = [e for e in expected['evidence'] if not phrase or e[0] == phrase]
-            assert count == len(hits)
-            assert [(e['phrase_id'], e['assessment'], e['source_ref'], e['span_start'], e['span_end'])
-                    for e in evidence] == hits[offset:offset+1]
-            return count
-
-        assert check_pages(0) > len(expected['rows']) >= 2
-        for offset in range(1, len(expected['evidence']) + 1):
-            check_pages(offset)
-        for phrase, *_ in expected['rows']:
-            count = check_pages(0, phrase)
-            check_pages(count - 1, phrase)
+        keys = dict(db.execute('SELECT id,key FROM nlp_subjects'))
+        for subject in (None, *(i for i, key in keys.items() if any(r[0] == key for r in expected['rows']))):
+            request = _subject_page_request(subject_id=subject, row_limit=1, evidence_limit=1)
+            rows, hits = [], []
+            wanted = [r for r in expected['evidence'] if subject is None or r[0] == keys[subject]]
+            rank_done = evidence_done = False
+            while not (rank_done and evidence_done):
+                ranking, evidence = read._read_pages(db, ref, request)
+                assert ranking['total'] == len(expected['rows']) and evidence['total'] == len(wanted)
+                if not rank_done:
+                    rows.extend(ranking['items'])
+                    rank_done = not ranking['has_more']
+                if not evidence_done:
+                    hits.extend(evidence['items'])
+                    evidence_done = not evidence['has_more']
+                request.row_cursor, request.evidence_cursor = ranking['next_cursor'], evidence['next_cursor']
+            assert [(keys[r['subject_id']], r['literal_key'], r['supporting_senders'],
+                     r['supporting_messages'], r['occurrences']) for r in rows] == expected['rows']
+            assert [(keys[r['subject_id']], r['assessment'], r['source_ref'], r['span_start'], r['span_end'])
+                    for r in hits] == wanted
         with pytest.raises(InvalidAnalyticsRequest):
-            check_pages(0, 'sha256:' + '0' * 64)
-        monkeypatch.setattr(read, 'MAX_REPORT_LITERALS', limit - 1)
-        with pytest.raises(read.ReportReadUnavailable) as failure:
-            read._require_literal_capacity(db, ref)
-        assert failure.value.code == 'report_capacity_exceeded'
+            read._read_pages(db, ref, _subject_page_request(subject_id=999_999))
 
 
 def test_report_store_wait_is_bounded_and_cannot_start_recovery(env, monkeypatch):
@@ -1776,10 +1731,10 @@ def test_literal_storage_counts_codepoints_across_nul(env):
     ]
     with x.f.stores.projections.database.transaction() as db:
         row = list(db.execute('SELECT * FROM nlp_report_findings WHERE literal_key IS NOT NULL LIMIT 1').fetchone())
-        db.execute('DELETE FROM nlp_report_findings')
+        row[4] += '.malformed'
         row[6] = '\0' + 'é' * 256
         with pytest.raises(sqlite_api.IntegrityError, match='CHECK'):
-            db.execute('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?)', row)
+            db.execute('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', row)
 
 
 @pytest.mark.parametrize('recursive', [0, 1])
@@ -2033,3 +1988,876 @@ def test_retaining_a_saved_report_is_independent_of_execution(env, state):
         x.jobs.set_enrollment_mode_in(db, x.enrollment.enrollment_id, state, policy=x.policy)
     assert maintained(x, x.cut) == before == oracle(x, x.cut)
     assert len(x.adapter.requests) == count
+
+
+def _subject_counts_from_findings(db):
+    from collections import Counter, defaultdict
+
+    mentions = Counter()
+    senders = defaultdict(lambda: defaultdict(set))
+    for subject_id, speaker, message, start, end, sent in db.execute(
+        'SELECT f.subject_id,s.speaker_ref,s.message_id,f.span_start,f.span_end,s.sent_at '
+        'FROM nlp_report_findings f JOIN nlp_report_sources s USING(account_ref,message_id) '
+        'WHERE f.subject_id IS NOT NULL AND s.participant=1'
+    ):
+        senders[subject_id][speaker].add((message, start, end, sent))
+    for (subject_id,) in db.execute('SELECT subject_id FROM nlp_report_findings WHERE subject_id IS NOT NULL'):
+        mentions[subject_id] += 1
+    expected = []
+    rollups = []
+    for subject_id, count in sorted(mentions.items()):
+        spans = set().union(*senders[subject_id].values())
+        expected.append((subject_id, count, len(senders[subject_id]), len({s[0] for s in spans}), len(spans)))
+        for speaker, occurrences in senders[subject_id].items():
+            rollups.append((subject_id, speaker, len({s[0] for s in occurrences}), len(occurrences),
+                            max(s[3] for s in occurrences)))
+    return expected, sorted(rollups)
+
+
+def _assert_subject_counts(x):
+    with x.f.stores.database.read_snapshot() as db:
+        expected, rollups = _subject_counts_from_findings(db)
+        assert [tuple(row) for row in db.execute(
+            'SELECT id,mentions,senders,messages,occurrences FROM nlp_subjects ORDER BY id'
+        )] == expected
+        assert [tuple(row) for row in db.execute(
+            'SELECT subject_id,speaker_ref,messages,occurrences,last_seen FROM nlp_subject_senders '
+            'ORDER BY subject_id,speaker_ref'
+        )] == rollups
+        total = db.execute('SELECT recurring,occurrences FROM nlp_subject_totals WHERE account_ref=?',
+                           (account_ref(ACCOUNT),)).fetchone()
+        recurring = [row for row in expected if row[2] >= 2]
+        assert (tuple(total) if total else (0, 0)) == (len(recurring), sum(row[4] for row in recurring))
+        expected_coverage = db.execute(
+            'SELECT coverage,count(*),sum(unrepresentable) FROM nlp_report_sources '
+            'WHERE participant=1 AND coverage IS NOT NULL GROUP BY coverage ORDER BY coverage')
+        assert [tuple(row) for row in db.execute(
+            'SELECT coverage,messages,unrepresentable FROM nlp_report_fan_coverage ORDER BY coverage'
+        )] == [tuple(row) for row in expected_coverage]
+        assert x.f.stores.database.scan_capacity(db)['literal_bytes'] == db.execute(
+            "SELECT value FROM analytics_capacity WHERE name='literal_bytes'").fetchone()[0]
+
+
+def test_subject_counts_follow_seeded_maintenance_batches(env):
+    import random
+
+    rng = random.Random(389)
+    x = env()
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    _assert_subject_counts(x)
+    for batch in range(5):
+        with x.repository.database.transaction() as db:
+            for index in range(4):
+                chat = rng.choice(tuple(CHATS)[:4])
+                direction = rng.choice(('inbound', 'outbound'))
+                sender = CHATS[chat] if direction == 'inbound' else 'creator'
+                _insert_message(db, x.now, index, chat, f'batch-{batch}-{index}', sender,
+                                rng.choice(('echo echo', 'echo wave', 'Café echo')), rng.choice((3, 10, 89)),
+                                direction, False)
+            advance(db)
+        drain(x)
+        x.cut += 86400
+        assert x.maintenance.run(ACCOUNT).outcome == 'applied'
+        _assert_subject_counts(x)
+    from app.persistence.retention import CreatorVaultRetention
+
+    CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now).delete_conversation(ACCOUNT, 'chat-c')
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    _assert_subject_counts(x)
+    with x.f.stores.database.transaction() as db:
+        db.execute("UPDATE nlp_report_state SET contract='needs-reconstruction'")
+    assert x.maintenance.run(ACCOUNT).reconstructed
+    _assert_subject_counts(x)
+
+
+def test_subject_key_leaves_with_last_mention_and_account_erasure(env):
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env(messages=(('chat-a', 'first', 'fan-1', 'wave', 89, 'inbound', False),
+                      ('chat-b', 'second', 'fan-2', 'echo', 1, 'inbound', False)))
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    with x.f.stores.database.read() as db:
+        assert db.execute("SELECT id FROM nlp_subjects WHERE key='wave'").fetchone()
+    x.cut += 2 * 86400
+    assert x.maintenance.run(ACCOUNT).outcome == 'applied'
+    with x.f.stores.database.read() as db:
+        assert db.execute("SELECT id FROM nlp_subjects WHERE key='wave'").fetchone() is None
+        assert db.execute("SELECT id FROM nlp_subjects WHERE key='echo'").fetchone()
+    CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now).delete_all(ACCOUNT)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    with x.f.stores.database.read() as db:
+        for table in ('nlp_subjects', 'nlp_subject_senders', 'nlp_report_findings'):
+            assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+
+
+@pytest.mark.parametrize('column,value', [('sent_at', 0), ('speaker_ref', 'different'), ('participant', 0)])
+def test_subject_finding_copies_are_checked(env, column, value):
+    x = env()
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    with x.f.stores.database.transaction() as db:
+        first = dict(db.execute('SELECT * FROM nlp_report_findings WHERE participant=1 LIMIT 1').fetchone())
+        first[column] = value
+        first['category_id'] += '.copy'
+        with pytest.raises(sqlite_api.IntegrityError, match='report_finding_source_mismatch'):
+            db.execute(f"INSERT INTO nlp_report_findings({','.join(first)}) VALUES({','.join('?' for _ in first)})",
+                       tuple(first.values()))
+
+
+
+def _measured_sqlite(db, call):
+    steps = 0
+
+    def tick():
+        nonlocal steps
+        steps += 1
+        return 0
+
+    db.set_progress_handler(tick, 1)
+    try:
+        result = call()
+    finally:
+        db.set_progress_handler(None, 0)
+    return result, steps
+
+
+def test_last_reference_delete_does_not_scan_other_findings(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+
+    measured = []
+    for size in (1_000, 5_000):
+        with ProjectionsDatabase(tmp_path / f'delete-{size}.sqlite3').transaction() as db:
+            ref = _synthetic_subjects(db, size)
+            message = f'm-{size - 1:06d}'
+            target = db.execute('SELECT subject_id FROM nlp_report_findings WHERE account_ref=? AND message_id=?',
+                                (ref, message)).fetchone()[0]
+            db.execute('DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id<>? '
+                       'AND message_id IN (SELECT message_id FROM nlp_report_findings WHERE subject_id=?)',
+                       (ref, message, target))
+            _, steps = _measured_sqlite(db, lambda: db.execute(
+                'DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=?', (ref, message)))
+            assert db.execute('SELECT 1 FROM nlp_subjects WHERE id=?', (target,)).fetchone() is None
+            measured.append(steps)
+    assert max(measured) <= 1.25 * min(measured), measured
+
+
+def test_readiness_uses_maintained_task_coverage(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_report_read import readiness
+
+    measured = []
+    for size in (1_000, 5_000):
+        with ProjectionsDatabase(tmp_path / f'ready-{size}.sqlite3').transaction() as db:
+            ref = _synthetic_subjects(db, size)
+            selected = SimpleNamespace(profile=_profile(), mode='paused')
+            state = dict(account_ref=ref, publication_id=uuid4().hex, publication_revision=1,
+                         source_revision=1, cut_at=12_000, profile_sha256=selected.profile.identity_digest(),
+                         availability='available', scan_complete=1)
+            for source in ('m-000000', 'm-000001'):
+                db.execute('DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=?', (ref, source))
+            value, steps = _measured_sqlite(db, lambda: readiness(db, state, selected))
+            assert {item.task: item.complete_messages for item in value.coverage} == {
+                'concept_mentions': size - 2, 'message_topics': size - 2,
+            }
+            measured.append(steps)
+    assert max(measured) <= 1.25 * min(measured), measured
+
+
+@pytest.mark.parametrize('selected', [None, 1])
+def test_evidence_cursor_identifies_an_eligible_subject_span(tmp_path, selected):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.errors import InvalidAnalyticsRequest
+    from app.analytics.nlp_report_read import _cursor, _read_pages
+
+    with ProjectionsDatabase(tmp_path / 'cursor.sqlite3').transaction() as db:
+        ref = _synthetic_subjects(db, 600)
+        _, evidence = _read_pages(db, ref, _subject_page_request(subject_id=selected))
+        assert len(evidence['items']) == 5
+        _, next_evidence = _read_pages(db, ref, _subject_page_request(
+            subject_id=selected, evidence_cursor=evidence['next_cursor']))
+        assert len(next_evidence['items']) == 5
+        for token in (_cursor([1, 'source-599', 0, 1]), _cursor([1, 'source-20', 1, 2])):
+            with pytest.raises(InvalidAnalyticsRequest):
+                _read_pages(db, ref, _subject_page_request(subject_id=selected, evidence_cursor=token))
+
+
+def test_subject_deduplication_uses_only_the_ordered_evidence_index(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+
+    with ProjectionsDatabase(tmp_path / 'evidence-index.sqlite3').transaction() as db:
+        ref = _synthetic_subjects(db, 600)
+        indexes = {row[1] for row in db.execute('PRAGMA index_list(nlp_report_findings)')}
+        assert 'nlp_report_subject_message' not in indexes
+        for name in ('nlp_subject_count_insert', 'nlp_subject_count_delete'):
+            sql = db.execute('SELECT sql FROM sqlite_master WHERE name=?', (name,)).fetchone()[0]
+            assert 'INDEXED BY nlp_report_subject_evidence' in sql
+        plan = list(db.execute('EXPLAIN QUERY PLAN SELECT 1 FROM nlp_report_findings '
+            'INDEXED BY nlp_report_subject_evidence WHERE account_ref=? AND subject_id=? AND sent_at=? '
+            'AND message_id=? AND span_start=? AND span_end=? AND participant=1 AND subject_id IS NOT NULL',
+            (ref, 1, 25.0, 'm-000025', 0, 1)))
+        assert 'SEARCH' in plan[0][-1] and 'TEMP B-TREE' not in plan[0][-1]
+
+
+def test_sender_rollup_rejects_replacement_and_identity_changes(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+
+    with ProjectionsDatabase(tmp_path / 'rollup.sqlite3').transaction() as db:
+        _synthetic_subjects(db, 300)
+        db.execute('PRAGMA recursive_triggers=0')
+        with pytest.raises(sqlite_api.IntegrityError, match='capacity_contributor_conflict'):
+            db.execute('INSERT OR REPLACE INTO nlp_subject_senders SELECT * FROM nlp_subject_senders LIMIT 1')
+        for column in ('subject_id', 'speaker_ref', 'account_ref'):
+            with pytest.raises(sqlite_api.IntegrityError, match='capacity_contributor_immutable'):
+                db.execute(f'UPDATE nlp_subject_senders SET {column}={column}')
+
+
+def _synthetic_subjects(db, size):
+    account = account_ref(ACCOUNT)
+    db.executemany('INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?)',
+                   ((account, f'key-{index:06d}') for index in range(1, 2 + (size - 300 + 2) // 3)))
+    db.executemany(
+        "INSERT INTO nlp_report_sources VALUES(?,?,'chat',?,'version',?,?,'record','complete',0,'result','digest',"
+        "10000000,'inbound','conversation',1,'complete',1,NULL,NULL)",
+        ((account, f'm-{index:06d}', f'source-{index}', f'fan-{index % 2}', float(index)) for index in range(size)),
+    )
+    db.execute(
+        'INSERT INTO nlp_report_findings(account_ref,message_id,span_start,span_end,category_id,task,literal_key,'
+        'reason,subject_id,sent_at,speaker_ref,participant) '
+        "SELECT account_ref,message_id,0,1,'concept.synthetic','concept_mentions',"
+        "printf('key-%06d', CASE WHEN substr(message_id,3)+0 < 300 THEN 1 ELSE 2+(substr(message_id,3)+0-300) / 3 END),"
+        'NULL,CASE WHEN substr(message_id,3)+0 < 300 THEN 1 ELSE 2+(substr(message_id,3)+0-300) / 3 END,'
+        'sent_at,speaker_ref,participant FROM nlp_report_sources WHERE account_ref=?', (account,)
+    )
+    return account
+
+
+def _subject_page_request(**changes):
+    return SimpleNamespace(**(dict(subject_id=1, row_limit=5, row_cursor=None, evidence_limit=5,
+                                   evidence_cursor=None) | changes))
+
+
+def test_subject_keyset_pages_have_bounded_steps(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_report_read import _read_pages
+
+    steps = {}
+    for size in (1_000, 100_000):
+        database = ProjectionsDatabase(tmp_path / f'subjects-{size}.sqlite3')
+        with database.transaction() as db:
+            account = _synthetic_subjects(db, size)
+            class MeasuredRows(list):
+                def fetchone(self):
+                    return self[0] if self else None
+
+            class MeasuredRead:
+                def __init__(self):
+                    self.steps = dict(ranking=0, evidence=0, other=0)
+
+                def execute(self, sql, params):
+                    kind = ('ranking' if 'nlp_subject_ranking' in sql or sql.startswith('SELECT literal_key')
+                            else 'evidence' if 'recurring_subject' in sql or 'nlp_report_source_ref' in sql else 'other')
+                    plans = [row[-1] for row in db.execute('EXPLAIN QUERY PLAN ' + sql, params)]
+                    assert all('SCAN ' not in plan and 'TEMP B-TREE' not in plan for plan in plans), plans
+
+                    def tick():
+                        self.steps[kind] += 1
+                        return 0
+
+                    db.set_progress_handler(tick, 1)
+                    try:
+                        return MeasuredRows(db.execute(sql, params))
+                    finally:
+                        db.set_progress_handler(None, 0)
+
+            request = _subject_page_request()
+            for page in range(1, 41):
+                reader = MeasuredRead()
+                ranking, evidence = _read_pages(reader, account, request)
+                assert len(ranking['items']) == len(evidence['items']) == 5
+                steps[size, page] = reader.steps
+                request = _subject_page_request(row_cursor=ranking['next_cursor'],
+                                                evidence_cursor=evidence['next_cursor'])
+    for size in (1_000, 100_000):
+        for kind in ('ranking', 'evidence'):
+            first, last = (steps[size, page][kind] for page in (1, 40))
+            assert max(first, last) <= 1.25 * min(first, last), (size, kind, first, last)
+    for page in (1, 40):
+        for kind in ('ranking', 'evidence', 'other'):
+            small, large = (steps[size, page][kind] for size in (1_000, 100_000))
+            assert max(small, large) <= 1.25 * min(small, large), (page, kind, small, large)
+
+
+def test_subject_reads_have_no_store_count_refusal(tmp_path, env, monkeypatch):
+    from app.analytics.nlp_literal_read import aggregate_literals, literal_unavailable
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+    from app.analytics.query_runtime import QuestionResources
+    from app.models.nlp_literals import LiteralFindingsRequest
+    from app.models.recurring_mentions import RecurringMentionsRequest
+    from app.nlp.presentation import frozen_labels
+
+    x = env(messages=(('chat-a', 'first', 'fan-1', 'echo', 2, 'inbound', False),
+                      ('chat-b', 'second', 'fan-2', 'echo', 1, 'inbound', False)))
+    drain(x)
+    maintained(x, x.cut)
+    labels = {(r['task_contract'], r['category_id']): r for r in frozen_labels(x.profile)}
+    account = account_ref(ACCOUNT)
+    with x.f.stores.database.transaction() as db:
+        db.executemany('INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?)',
+                       ((account, f'key-{index:06d}') for index in range(34_000)))
+        db.executemany(
+            "INSERT INTO nlp_report_sources VALUES(?,?,'filler',?,'version','fan-filler',?,'record','complete',0,"
+            "'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
+            ((account, key, key, x.cut - 10, x.cut + 86400) for index in range(34_000) for key in (f'key-{index:06d}',)))
+        db.execute(
+            'INSERT INTO nlp_report_findings SELECT s.account_ref,s.message_id,span.n,span.n+1,'
+            "'concept.synthetic','concept_mentions',t.key,NULL,t.id,s.sent_at,s.speaker_ref,s.participant "
+            'FROM nlp_report_sources s JOIN nlp_subjects t ON t.account_ref=s.account_ref AND t.key=s.message_id '
+            'CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2) span WHERE s.account_ref=?', (account,))
+        assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions>0').fetchone()[0] > 32768
+        assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE task='concept_mentions'").fetchone()[0] > 100000
+        assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] < 100000
+        assert literal_unavailable(db, account) is None
+        budget = QuestionBudget(QuestionLimits(), monotonic=lambda: 0)
+        publication_id = db.execute('SELECT publication_id FROM nlp_report_state WHERE account_ref=?', (account,)).fetchone()[0]
+        literal = aggregate_literals(db, dict(account_ref=account, scan_complete=True), x.profile, labels,
+            LiteralFindingsRequest(request_version='analytics-findings-request.v1', expected_publication_id=publication_id), budget)
+        assert literal['unavailable_reason'] is None and literal['row_page']['items']
+    _, identity = _reader(x, tmp_path, monkeypatch)
+    resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda: x.f.clock.now)
+    try:
+        report = resources.findings(identity.policy, RecurringMentionsRequest(
+            request_version='analytics-findings-request.v1', expected_publication_id=publication_id))
+        assert report.availability == 'available'
+        assert report.row_page.items[0].literal_key == 'echo'
+        assert report.evidence_page.total == 2
+    finally:
+        resources.close()
+        assert resources.wait_closed()
+
+
+def test_subject_case_variants_share_ranking_and_preserve_evidence(env, monkeypatch):
+    from app.analytics.nlp_report_read import _read_pages
+
+    monkeypatch.setattr(__import__(__name__, fromlist=['WORDS']), 'WORDS',
+                        ('Custom video', 'custom video', 'CUSTOM VIDEO'))
+    x = env(messages=(('chat-a', 'earliest', 'fan-1', 'Custom video', 5, 'inbound', False),
+                      ('chat-a', 'newest', 'fan-1', 'custom video', 1, 'inbound', False),
+                      ('chat-b', 'middle', 'fan-2', 'CUSTOM VIDEO', 3, 'inbound', False)))
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    with x.f.stores.database.read_snapshot() as db:
+        ref = account_ref(ACCOUNT)
+        ranking, evidence = _read_pages(db, ref, _subject_page_request(subject_id=None))
+        row, = ranking['items']
+        assert (row['literal_key'], row['supporting_senders'], row['supporting_messages'], row['occurrences']) == (
+            'custom video', 2, 3, 3)
+        assert [h['literal_key'] for h in evidence['items']] == ['custom video', 'CUSTOM VIDEO', 'Custom video']
+
+
+def test_subject_contract_rebuilds_an_invalidated_publication(env, tmp_path):
+    import shutil
+
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_report_read import ReportReadUnavailable, _canonical, _read_pages, _report_state
+
+    x = env(messages=(('chat-a', 'earliest', 'fan-1', 'café', 5, 'inbound', False),
+                      ('chat-a', 'newest', 'fan-1', 'Café', 1, 'inbound', False),
+                      ('chat-b', 'middle', 'fan-2', 'café', 3, 'inbound', False)))
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).complete
+    requests = len(x.adapter.requests)
+    sources, findings, state = report_rows(x)
+    ref = account_ref(ACCOUNT)
+    catalog = tmp_path / 'legacy-catalog'
+    catalog.mkdir()
+    for migration in (ROOT / 'app/analytics/sql').glob('*.sql'):
+        if int(migration.name[:4]) <= 38:
+            shutil.copyfile(migration, catalog / migration.name)
+    path = tmp_path / 'legacy.sqlite3'
+    legacy = ProjectionsDatabase(path, migrations_dir=catalog)
+    with legacy.transaction() as db:
+        store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
+        state.update(contract='nlp-report.findings.v1', literal_namespace='a' * 32)
+        db.execute(f"INSERT INTO nlp_report_state({','.join(state)}) VALUES({','.join('?' for _ in state)})",
+                   tuple(state.values()))
+        db.executemany('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sources)
+        db.executemany('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       ((*row[:8], 'sha256:' + 'b' * 64 if row[6] and row[-1] else None,
+                         'a' * 64 if row[6] else None) for row in findings))
+    with x.repository.database.transaction() as canonical:
+        canonical.execute('UPDATE analytics_change_heads SET findings_store_id=? WHERE creator_account_id=?',
+                          (store, ACCOUNT))
+        fence = _canonical(canonical, ACCOUNT, {})
+    upgraded = ProjectionsDatabase(path)
+    with upgraded.read_snapshot() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+        with pytest.raises(ReportReadUnavailable) as failure:
+            _report_state(db, ref, fence, x.now)
+        assert failure.value.maintain
+    maintenance = ReportMaintenance(x.repository.database, Lifecycle(SimpleNamespace(database=upgraded)), clock=lambda: x.cut)
+    assert maintenance.run(ACCOUNT).reconstructed
+    assert len(x.adapter.requests) == requests
+    with upgraded.read_snapshot() as db:
+        ranking, evidence = _read_pages(db, ref, _subject_page_request(subject_id=None))
+        row, = ranking['items']
+        assert (row['literal_key'], row['supporting_senders'], row['supporting_messages'], row['occurrences']) == (
+            'Café', 2, 3, 3)
+        assert [hit['literal_key'] for hit in evidence['items']] == ['Café', 'café', 'café']
+
+
+def test_subject_after_cut_stays_in_the_saved_publication(env, tmp_path, monkeypatch):
+    from tests.test_recurring_report_route import _pin, report_client
+
+    x = env(messages=(('chat-a', 'first', 'fan-1', 'echo', 1, 'inbound', False),
+                      ('chat-b', 'future', 'fan-2', 'echo', -1, 'inbound', False)))
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, _):
+        params = _pin(client)
+        response = client.get('/api/v1/insights/findings/recurring-mentions', params=params)
+        assert response.status_code == 200
+        report = response.json()
+        row, = report['row_page']['items']
+        assert row['supporting_senders'] == 2
+        newest, oldest = report['evidence_page']['items']
+        end = datetime.fromisoformat(report['requested_window']['end'])
+        assert end == datetime.fromisoformat(newest['reference']['sent_at'])
+        assert end.timestamp() > x.cut > datetime.fromisoformat(oldest['reference']['sent_at']).timestamp()
+        x.cut = end.timestamp()
+        assert x.maintenance.run(ACCOUNT).outcome == 'idle'
+        assert client.get('/api/v1/insights/findings/recurring-mentions', params=params).json() == report
+
+
+def test_reconstruction_source_chunks_do_not_eagerly_read_the_snapshot():
+    from app.analytics.nlp_report_maintenance import _chunks
+
+    consumed = []
+
+    def sources():
+        for value in range(1000):
+            consumed.append(value)
+            yield value
+
+    chunks = _chunks(sources(), size=64)
+    assert next(chunks) == list(range(64))
+    assert len(consumed) == 64
+    assert next(chunks) == list(range(64, 128))
+    assert len(consumed) == 128
+
+
+def test_report_reconstruction_budget_covers_the_admitted_locator_limit():
+    from app.analytics import nlp_findings_store as limits
+    from app.analytics.nlp_report_maintenance import ReconstructionBudget, reconstruction_record_limit
+
+    assert limits.MAX_COMMITTED_CHILDREN_PER_MESSAGE == 1
+    assert reconstruction_record_limit() == 300_000
+    budget = ReconstructionBudget(lambda: None)
+    budget.consume(2 * limits.MAX_LOCATORS)
+    budget.consume(limits.MAX_LOCATORS * limits.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
+    with pytest.raises(QuestionLimitExceeded):
+        budget.consume()
+    assert limits.MAX_LOCATORS * v2.MAX_RECORD_BYTES > limits.MAX_RECORD_STORAGE
+    assert limits.MAX_RECORD_STORAGE // v2.MAX_RECORD_BYTES == 4_096
+
+
+def test_report_adr_amendment_uses_plain_sentences():
+    document = (ROOT / 'docs/adr/0057-optional-local-nlp-contracts.md').read_text(encoding='utf-8')
+    assert 'Account subjects and cursor-based recurring mentions reads' in document
+    assert ';' not in document
+
+
+def test_report_admission_rejects_an_extra_locator(tmp_path, monkeypatch):
+    from app.analytics import nlp_findings_store as storage
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
+
+    monkeypatch.setattr(storage, 'MAX_LOCATORS', 1)
+    ref = account_ref(ACCOUNT)
+    first = (ref, 'one', 'chat', 'source', 'version', 'fan', 1.0, 'pending', 'pending',
+             0, None, None, 2.0, 'inbound', 'conversation', 1, None, 0, None, None)
+    with ProjectionsDatabase(tmp_path / 'locator.sqlite3').transaction() as db:
+        ReportMaintenance._insert(db, [first], [])
+        with pytest.raises(ReportMaintenanceRefused, match='report_locator_storage_limit'):
+            ReportMaintenance._insert(db, [(ref, 'two', *first[2:])], [])
+        assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] == 1
+
+
+def test_report_admission_rejects_an_extra_committed_child_or_record_byte(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
+
+    ref = account_ref(ACCOUNT)
+    source_row = (ref, 'message', 'chat', 'source', 'version', 'fan', 1.0, 'record', 'complete',
+                  0, 'result', 'digest', 2.0, 'inbound', 'conversation', 1, None, v2.MAX_RECORD_BYTES, None, None)
+    database = ProjectionsDatabase(tmp_path / 'bound.sqlite3')
+    with database.transaction() as db:
+        with pytest.raises(ReportMaintenanceRefused, match='report_committed_child_limit'):
+            ReportMaintenance._insert(db, [source_row, source_row], [])
+        with pytest.raises(sqlite_api.IntegrityError, match='record_bytes'):
+            ReportMaintenance._insert(db, [(*source_row[:17], v2.MAX_RECORD_BYTES + 1, None, None)], [])
+        ReportMaintenance._insert(db, [source_row], [])
+        assert db.execute('SELECT value FROM analytics_capacity WHERE name=?', ('record_bytes',)).fetchone()[0] == v2.MAX_RECORD_BYTES
+
+
+def _scale_seal(repository, template, profile, policy, source, sources, *, mentions_per_result=1):
+    from app.analytics.nlp_findings_store import source_binding
+    from app.models.knowledge_contributions import SourceMemberSpec, inventory_digest
+
+    refs, frames = [], {}
+    component = profile.components[0]
+    profile_bytes = canonical_bytes(profile)
+    profile_digest, component_digest = profile.identity_digest(), component.identity_digest()
+    identity = source.read_identity(ACCOUNT)
+    for chunk in range(0, len(sources), 2_000):
+        with repository.database.transaction() as db:
+            messages = []
+            for page in range(chunk, min(chunk + 2_000, len(sources)), 64):
+                locations = sources[page:min(page + 64, chunk + 2_000)]
+                live, _ = ReportMaintenance._live_sources(db, ACCOUNT, locations, _scale_seed_budget())
+                messages.extend(live[message] for message, _ in locations)
+            members = [SourceMemberSpec(ordinal=i, location=message.location.model_dump(), source=source_binding(message),
+                        source_revision=message.source_revision, text_sha256=_sha(message.text.encode()))
+                       for i, message in enumerate(messages)]
+            job = str(uuid4())
+            spec = template.model_copy(update={'request_id': job, 'job_id': job, 'contribution_id': str(uuid4()),
+                'input': template.input.model_copy(update={'canonical_revision': identity.revision,
+                    'canonical_content_sha256': identity.content_digest.removeprefix('sha256:'),
+                    'inventory_sha256': inventory_digest(members), 'source_count': len(members)})})
+            repository.create_job_in(db, spec, members, profile_bytes=profile_bytes, policy=policy)
+            token = repository.claim_attempt_in(db, job, expected_fence=0, lease_seconds=120, policy=policy)
+            for member, message in zip(members, messages, strict=True):
+                spans = [(0, len(message.text))] if mentions_per_result == 1 else [
+                    match.span() for match in re.finditer(r'\S+', message.text)
+                ]
+                assert len(spans) == mentions_per_result
+                mentions = tuple(dict(concept_id='concept.synthetic', span=dict(start=low, end=high))
+                                 for low, high in spans)
+                tasks = [v2.StoredTask.model_validate(dict(source=member.source, profile_sha256=profile_digest,
+                    result=dict(component_id=component.component_id, component_sha256=component_digest,
+                        text_sha256=member.text_sha256, payload=dict(task=binding.task,
+                            outcome='assessed_no_match' if binding.task == 'message_topics' else 'assessed_findings',
+                            coverage=dict(source_codepoints=len(message.text), examined=(dict(start=0,end=len(message.text)),), excluded=(), limits_reached=()),
+                            reason='none', findings=() if binding.task == 'message_topics' else mentions))))
+                         for binding in profile.bindings]
+                frame = v2.encode_record(v2.SubsetEnrichmentRecord.model_validate(dict(source=member.source, profile=profile,
+                    analyzed_at=message.sent_at.strftime('%Y-%m-%dT%H:%M:%SZ'), tasks=tuple(tasks))))
+                repository.stage_member_in(db, token, member.ordinal, frame, policy=policy)
+                frames[member.location.message_id] = (member.source, spec.contribution_id, _sha(frame), len(frame))
+            manifest = repository.commit_in(db, token, policy=policy)
+        refs.append((manifest.contribution_id, record_digest(manifest)))
+        if (chunk + len(members)) % 10_000 == 0:
+            print(f'sealed_members={chunk + len(members)}', flush=True)
+    return tuple(refs), frames
+
+
+def _scale_seed_budget():
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+
+    return QuestionBudget(QuestionLimits())
+
+
+def _scale_peak_memory(*, current=False):
+    import sys
+
+    if current and sys.platform == 'linux':
+        import os
+
+        return int(Path('/proc/self/statm').read_text(encoding='ascii').split()[1]) * os.sysconf('SC_PAGE_SIZE')
+    if sys.platform != 'win32':
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemory(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('faults', wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in ('peak', 'working', 'quota_peak_paged', 'quota_paged',
+                'quota_peak_nonpaged', 'quota_nonpaged', 'pagefile', 'peak_pagefile')]
+
+    counters = ProcessMemory()
+    counters.size = ctypes.sizeof(counters)
+    if not ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(counters), counters.size):
+        raise ctypes.WinError()
+    return counters.working if current else counters.peak
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_path):
+    import shutil
+    import time
+
+    from app.analytics import nlp_findings_store as storage, nlp_literals
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_recovery import _binding
+    from app.analytics.nlp_report_maintenance import effective_selection
+    from app.analytics.nlp_report_read import ReportReadUnavailable, _canonical, _report_state
+    from app.analytics.opaque_refs import conversation_ref, message_ref, participant_ref
+    from app.persistence.findings_selection import select_in
+    from tests.test_recurring_mentions_preview import mentions_only
+
+    f, repository, template, _, joint, _, policy = contribution_data
+    profile = mentions_only(joint)
+    template = template.model_copy(update={'algorithm_profile_sha256': profile.identity_digest()})
+    now = f.clock.now
+    count = storage.MAX_LOCATORS
+    records = 40_000
+    chats = ('a' * 64, 'b' * 64)
+    messages = [f'm{index:076d}' for index in range(count)]
+    phrases = [f'phrase-{index:0249d}' for index in range(records)]
+    with repository.database.transaction() as db:
+        db.execute('DELETE FROM account_messages WHERE creator_account_id=?', (ACCOUNT,))
+        for chat, sender in zip(chats, ('fan-a', 'fan-b'), strict=True):
+            _insert_chat(db, now, chat, sender)
+        for i in range(records):
+            _insert_message(db, now, 0, chats[i % 2], messages[i], ('fan-a', 'fan-b')[i % 2], phrases[i], 1, 'inbound', False)
+        advance(db)
+    refs, frames = _scale_seal(repository, template, profile, policy, f.source,
+                              [(message, chats[i % 2]) for i, message in enumerate(messages[:records])])
+    with repository.database.transaction() as db:
+        for i in range(records, count):
+            _insert_message(db, now, 0, chats[i % 2], messages[i], ('fan-a', 'fan-b')[i % 2], 'pending', 1, 'inbound', False)
+        select_in(db, template.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
+                  binding=_binding(refs, None, nlp_literals._POLICY_BYTES, template.organization_id))
+        advance(db)
+        fence = _canonical(db, ACCOUNT, {})
+        pair = ReportMaintenance._pair(db)
+        selection, _ = effective_selection(db, ACCOUNT, pair.installation)
+        contribution_revision = db.execute('SELECT contribution_revision FROM analytics_change_heads WHERE creator_account_id=?',
+                                           (ACCOUNT,)).fetchone()[0]
+        source_revision = db.execute('SELECT canonical_revision FROM account_heads WHERE creator_account_id=?',
+                                     (ACCOUNT,)).fetchone()[0]
+    catalog = tmp_path / 'legacy-catalog'
+    catalog.mkdir()
+    for migration in (ROOT / 'app/analytics/sql').glob('*.sql'):
+        if int(migration.name[:4]) <= 38:
+            shutil.copyfile(migration, catalog / migration.name)
+    path = tmp_path / 'envelope.sqlite3'
+    legacy = ProjectionsDatabase(path, migrations_dir=catalog)
+    ref, sent, cut = account_ref(ACCOUNT), (now - timedelta(days=1)).timestamp(), now.timestamp()
+    expiry = sent + RETENTION_SECONDS
+    with legacy.transaction() as db:
+        store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
+        state = dict(account_ref=ref, publication_id=uuid4().hex, publication_revision=1,
+            canonical_store_id=pair.store_id, pair_incarnation=pair.incarnation, selection_version=selection[0],
+            selection_state='selected', profile_sha256=profile.identity_digest(), cut_at=cut,
+            applied_change_revision=fence.change, applied_safety_revision=fence.safety,
+            applied_contribution_revision=contribution_revision, contract='nlp-report.findings.v1', availability='available',
+            complete=1, earliest_expiry=expiry, invalid_count=0, selection_installation_id=template.installation_id,
+            source_revision=source_revision, scan_complete=1, literal_namespace='a' * 32)
+        db.execute(f"INSERT INTO nlp_report_state({','.join(state)}) VALUES({','.join('?' for _ in state)})", tuple(state.values()))
+        for i, message in enumerate(messages):
+            chat, speaker = chats[i % 2], ('fan-a', 'fan-b')[i % 2]
+            binding, contribution, digest, used = frames.get(message, (None, None, None, 0))
+            status, assessment = ('record','complete') if used else ('pending','pending')
+            db.execute('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (ref, message, chat, message_ref(ACCOUNT, chat, message), binding.source_version if binding else '0' * 64,
+                 participant_ref(ACCOUNT, speaker), sent, status, assessment, 0, contribution, digest, expiry,
+                 'inbound', conversation_ref(ACCOUNT, chat), 1, None, used, None, None))
+            if used:
+                phrase = phrases[i]
+                db.execute('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?)',
+                    (ref, message, 0, len(phrase), 'concept.synthetic', 'concept_mentions', phrase, None,
+                     'sha256:' + _sha(phrase.encode()) if i < 30_000 else None, _sha(phrase.encode())))
+        snapshot = db.execute("SELECT value FROM analytics_capacity WHERE name='snapshot_bytes'").fetchone()[0]
+        assert 60 * 1024**2 <= snapshot <= 64 * 1024**2, snapshot
+    with repository.database.transaction() as db:
+        db.execute('UPDATE analytics_change_heads SET findings_store_id=? WHERE creator_account_id=?', (store, ACCOUNT))
+
+    started = time.monotonic()
+    with _sample_scale_phase('locator_schema_upgrade', path):
+        upgraded = ProjectionsDatabase(path)
+    upgraded.retain_wal_anchor()
+    try:
+        with upgraded.read_snapshot() as db:
+            with pytest.raises(ReportReadUnavailable) as failure:
+                _report_state(db, ref, fence, now)
+            assert failure.value.maintain
+        maintenance = ReportMaintenance(repository.database, Lifecycle(SimpleNamespace(database=upgraded)), clock=lambda: cut)
+        for phase in ('upgrade', 'reconstruction'):
+            with _sample_scale_phase(f'locator_{phase}', path):
+                result = maintenance.run(ACCOUNT)
+            assert result.outcome == 'applied' and result.reconstructed and (result.sources, result.findings) == (count, records), result
+            with upgraded.read_snapshot() as db:
+                for table in ('nlp_subjects', 'nlp_subject_senders'):
+                    assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == records
+                assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions=1 AND senders=1').fetchone()[0] == records
+            print(f'{phase} wall_s={time.monotonic()-started:.3f} database_bytes={path.stat().st_size} '
+                  f'wal_bytes={path.with_name(path.name+"-wal").stat().st_size} peak_process_bytes={_scale_peak_memory()}')
+            started = time.monotonic()
+            if phase == 'upgrade':
+                with upgraded.transaction() as db:
+                    db.execute("UPDATE nlp_report_state SET contract='needs-reconstruction'")
+    finally:
+        upgraded.release_wal_anchor()
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_oversized_conversation_scope_rebuilds_and_publishes_atomically(env, tmp_path, monkeypatch):
+    from tests.test_recurring_report_route import PUBLICATION, report_client
+
+    x = env(messages=())
+    size = 50_001
+    with x.repository.database.transaction() as db:
+        for index in range(size):
+            _insert_message(db, x.now, 0, 'chat-a', f'm-{index:06d}', 'fan-1', 'echo', 1, 'inbound', False)
+        advance(db)
+    initial = x.maintenance.run(ACCOUNT)
+    assert (initial.outcome, initial.sources) == ('applied', size)
+    with report_client(x, tmp_path / 'large-read', monkeypatch) as (client, _, __):
+        def current():
+            result = client.get(PUBLICATION)
+            assert result.status_code == 200
+            return result.json()['publication']['publication_id']
+
+        prior = current()
+        with x.repository.database.transaction() as db:
+            db.execute("INSERT INTO analytics_change_requests VALUES(?,'conversation','chat-a',2,0)", (ACCOUNT,))
+        assert current() == prior
+        apply = x.maintenance._apply
+
+        def publish(*args):
+            assert current() == prior
+            return apply(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(x.maintenance, '_apply', publish)
+            replacement = x.maintenance.run(ACCOUNT)
+        assert (replacement.outcome, replacement.reconstructed, replacement.sources) == ('applied', True, size)
+        assert current() != prior
+        with x.repository.database.transaction() as db:
+            db.execute("UPDATE account_chats SET platform_user_id='replacement' WHERE creator_account_id=? AND chat_id='chat-a'", (ACCOUNT,))
+        assert client.get(PUBLICATION).status_code == 503
+        replacement = x.maintenance.run(ACCOUNT)
+        assert (replacement.outcome, replacement.reconstructed, replacement.sources) == ('applied', True, size)
+        assert current()
+        with x.f.stores.database.read() as db:
+            assert tuple(db.execute('SELECT count(*),sum(participant) FROM nlp_report_sources').fetchone()) == (size, 0)
+
+
+def test_reviewed_findings_and_preview_copy_uses_plain_sentences():
+    components = ROOT / 'frontend/src/components/analytics'
+    literal = (components / 'LiteralFindings.tsx').read_text(encoding='utf-8')
+    preview = (components / 'TextAnalysisPreviews.tsx').read_text(encoding='utf-8')
+    assert 'Display name unavailable. Showing the category ID.' in literal
+    for sentence in (
+        'Display label unavailable. Showing the original category ID.',
+        'The ranking uses observed support in the assessed messages. A full ranking is unavailable.',
+        'File setup is separate. Saved reads remain available.',
+        'The original request is pending or running. Check its status before trying again.',
+        'The completed assessment found nothing to show. The preview is still available.',
+        'The assessment was incomplete and found nothing to show. The preview is still available.',
+        'The selected output exceeded its limit. The app discarded the output. The preview is still available.',
+    ):
+        assert sentence in preview
+
+
+@contextmanager
+def _sample_scale_phase(phase, path):
+    from threading import Event, Thread
+    import time
+
+    wal = path.with_name(path.name + '-wal')
+    start_bytes = _scale_peak_memory(current=True)
+    peak_memory, peak_wal = start_bytes, 0
+    stop = Event()
+
+    def sample():
+        nonlocal peak_memory, peak_wal
+        peak_memory = max(peak_memory, _scale_peak_memory(current=True))
+        try:
+            peak_wal = max(peak_wal, wal.stat().st_size)
+        except FileNotFoundError:
+            pass
+
+    def watch():
+        while not stop.wait(.01):
+            sample()
+
+    sample()
+    worker = Thread(target=watch)
+    started = time.monotonic()
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+        sample()
+        print(f'{phase} wall_s={time.monotonic()-started:.3f} start_resident_bytes={start_bytes} '
+              f'peak_resident_bytes={peak_memory} peak_wal_bytes={peak_wal}')
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_data, monkeypatch):
+    from app.analytics import nlp_literals
+    from app.analytics.nlp_recovery import _binding
+    from app.analytics.nlp_report_read import _seek
+    from app.analytics.opaque_refs import participant_ref
+    from app.persistence.findings_selection import select_in
+    from tests.test_recurring_mentions_preview import mentions_only
+
+    f, repository, template, _, joint, _, policy = contribution_data
+    profile = mentions_only(joint)
+    template = template.model_copy(update={'algorithm_profile_sha256': profile.identity_digest()})
+    account, fan, chat = account_ref(ACCOUNT), 'scale-correspondent', 'scale-conversation'
+    now = f.clock.now
+    records, per_result = 64, 512
+    sources = [(f'wide-{position:03d}', chat) for position in range(records)]
+    with _sample_scale_phase('seed_sources', repository.database.path), repository.database.transaction() as db:
+        db.execute('DELETE FROM account_messages WHERE creator_account_id=?', (ACCOUNT,))
+        _insert_chat(db, now, chat, fan)
+        for index, (message, _) in enumerate(sources):
+            text = ' '.join(f'w{index:02x}{slot:03x}' for slot in range(per_result))
+            _insert_message(db, now, index, chat, message, fan, text, 1, 'inbound', False)
+        advance(db)
+    with _sample_scale_phase('seal_records', repository.database.path):
+        refs, _ = _scale_seal(repository, template, profile, policy, f.source, sources,
+                              mentions_per_result=per_result)
+    with repository.database.transaction() as db:
+        select_in(db, template.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
+                  binding=_binding(refs, None, nlp_literals._POLICY_BYTES, template.organization_id))
+    maintenance = ReportMaintenance(repository.database, Lifecycle(f.stores.projections), clock=lambda: now.timestamp())
+    for method, phase, path in (('_rebuild_rows', 'derive_publication', repository.database.path),
+                                ('_apply', 'write_publication', f.stores.database.path)):
+        original = getattr(maintenance, method)
+
+        def measured(*args, original=original, phase=phase, path=path):
+            with _sample_scale_phase(phase, path):
+                return original(*args)
+
+        monkeypatch.setattr(maintenance, method, measured)
+    f.stores.database.retain_wal_anchor()
+    try:
+        result = maintenance.run(ACCOUNT)
+    finally:
+        f.stores.database.release_wal_anchor()
+    assert (result.outcome, result.sources, result.findings) == ('applied', records, records * per_result)
+    with f.stores.database.read_snapshot() as db:
+        assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions=1 AND senders=1').fetchone()[0] == records * per_result
+        exact = db.execute('SELECT message_id,count(DISTINCT subject_id) FROM nlp_report_findings GROUP BY message_id')
+        assert dict(exact) == {message: per_result for message, _ in sources}
+        bound = (account, participant_ref(ACCOUNT, fan))
+        query = ('SELECT last_seen,subject_id FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
+                 'WHERE account_ref=? AND speaker_ref=?')
+        fields = (('last_seen', True), ('subject_id', False))
+
+        class OrderedRead:
+            def execute(self, sql, params):
+                plans = [row[-1] for row in db.execute('EXPLAIN QUERY PLAN ' + sql, params)]
+                assert plans and all('SEARCH' in plan and 'nlp_subjects_by_sender' in plan
+                                     and 'TEMP B-TREE' not in plan for plan in plans), plans
+                return db.execute(sql, params)
+
+        limit = 5
+        tail = list(db.execute(query + ' ORDER BY last_seen ASC,subject_id DESC LIMIT ?', (*bound, limit+1)))
+        first = list(_seek(OrderedRead(), query, bound, fields, None, limit))
+        last = list(_seek(OrderedRead(), query, bound, fields, tuple(tail[-1]), limit))
+        assert len(first) == len(last) == limit
+        assert [tuple(entry) for entry in last] == [tuple(entry) for entry in reversed(tail[:-1])]
+        assert first[-1]['last_seen'] > last[0]['last_seen']

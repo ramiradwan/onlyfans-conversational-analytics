@@ -85,6 +85,18 @@ def report_coverage(db, window, profile, scan_complete):
     effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE,
                                 start=datetime.fromtimestamp(min(first), timezone.utc) if first else None,
                                 end=datetime.fromtimestamp(max(last), timezone.utc) if last else None)
+    return _task_coverage(coverage, profile, scan_complete), effective
+
+
+def report_readiness_coverage(db, account, profile, scan_complete):
+    coverage = {'message_topics': Counter(), 'concept_mentions': Counter()}
+    for task, assessment, size in db.execute(
+            'SELECT task,coverage,messages FROM nlp_report_task_coverage WHERE account_ref=?', (account,)):
+        coverage[task][assessment or None] = size
+    return _task_coverage(coverage, profile, scan_complete)
+
+
+def _task_coverage(coverage, profile, scan_complete):
     tasks = {}
     for binding in profile.bindings:
         counts = coverage[binding.task]
@@ -98,7 +110,7 @@ def report_coverage(db, window, profile, scan_complete):
                           pending_messages=counts['pending'], failed_messages=counts['failed'],
                           unsupported_messages=counts['unsupported'], uncertain_messages=counts['uncertain'],
                           scan_complete=scan_complete)
-    return tasks, effective
+    return tasks
 
 
 def report_summary(db, window, profile, labels, scan_complete, budget):
@@ -151,14 +163,14 @@ def _conversations(db, account, request):
 def finding_page(db, window, request, *, literal=False, support=False):
     """Fetch exact locators only for the requested page, retaining the full support counts."""
     where, params = window
-    order = ('source_ref,node_id,category_id,span_start,span_end' if literal else
+    order = ('source_ref,subject_id,category_id,span_start,span_end' if literal else
              'task,category_id,source_ref,span_start,span_end')
     counts = ',' + _SUPPORT if support else ''
     page = db.execute(f"""
         WITH page AS (
             SELECT f.task,f.category_id,s.source_ref,f.span_start,f.span_end,{_ASSESSMENT} AS assessment,
                    s.message_id,s.conversation_id,s.source_version,s.valid_until,s.record_sha256,s.speaker_ref,
-                   f.node_id,f.literal_key
+                   f.subject_id,f.literal_key
             FROM {_JOIN} WHERE {where} ORDER BY {order} LIMIT :limit OFFSET :offset
         )
         SELECT totals.*,page.* FROM (SELECT count(*) AS total{counts} FROM {_JOIN} WHERE {where}) totals
@@ -278,7 +290,7 @@ def read(resources, policy, request, budget):
                 link_page=_page(items, total, request.evidence_offset, request.evidence_limit))
         items = []
         for hit, ref in zip(hits, refs, strict=True):
-            key = dict(node_id='sha256:' + hit['node_id']) if literals else dict(task=hit['task'])
+            key = dict(subject_id=hit['subject_id']) if literals else dict(task=hit['task'])
             items.append(dict(key, category_id=hit['category_id'], assessment=hit['assessment'], reference=ref))
         model = LiteralFindingsResponse if literals else FindingsResponse
         return model(**page, evidence_page=_page(items, total, request.evidence_offset, request.evidence_limit))

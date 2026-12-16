@@ -54,10 +54,10 @@ describe('literal findings store', () => {
 
   it('is lazy, pins pagination/selection and retains ranked rows when selecting sources', async () => {
     const api = setup(); expect(api.read).not.toHaveBeenCalled(); await store.actions.load();
-    const initial = store.getState().result!; await store.actions.selectValue(initial.row_page.items[0].node_id);
+    const initial = store.getState().result!; await store.actions.selectValue(initial.row_page.items[0].subject_id, initial.row_page.items[0].category_id);
     expect(store.getState().result?.row_page).toEqual(initial.row_page);
     expect(store.getState().result?.evidence_page.total).toBe(2);
-    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ node_id: initial.row_page.items[0].node_id, expected_normalization_sha256: initial.normalization_sha256, evidence_offset: 0 }), expect.any(AbortSignal));
+    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ subject_id: initial.row_page.items[0].subject_id, expected_normalization_sha256: initial.normalization_sha256, evidence_offset: 0 }), expect.any(AbortSignal));
     await store.actions.pageRows(1);
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ row_offset: 1, expected_normalization_sha256: initial.normalization_sha256 }), expect.any(AbortSignal));
     await store.actions.selectValue(null); expect(store.getState().result?.evidence_page.total).toBe(3);

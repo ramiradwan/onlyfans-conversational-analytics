@@ -545,7 +545,9 @@ def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, c
             assert saved_selection(x) is None
     upgraded = ProjectionsDatabase(prior.path, contributions=x.repo)
     with upgraded.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 38
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 39
+        assert not db.execute('SELECT 1 FROM nlp_subjects').fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_subject_senders').fetchone()
         assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
     choice = saved_selection(x)
     if case in ('enabled', 'paused', 'retired', 'over_budget', 'damaged_counter', 'missing_owner'):

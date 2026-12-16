@@ -28,7 +28,7 @@ def test_requests_reject_unused_fields_unpinned_pages_and_topic_normalization(ch
 
 
 def test_both_focus_types_have_distinct_pin_requirements():
-    for focus in ({'kind':'literal','node_id':'sha256:'+'2'*64},
+    for focus in ({'kind':'literal','subject_id':2,'category_id':'same'},
                   {'kind':'category','selection':{'task':'concept_mentions','category_id':'same'}}):
         body = {**PIN, 'focus':focus}
         if focus['kind'] == 'literal':
@@ -36,12 +36,18 @@ def test_both_focus_types_have_distinct_pin_requirements():
         body.update(expected_normalization_sha256='sha256:'+'3'*64)
         plan = ObservationLinksRequest.model_validate(body)
         assert plan.focus.kind == focus['kind']
+        if plan.focus.kind == 'literal':
+            assert (plan.focus.subject_id, plan.focus.category_id) == (2, 'same')
         with pytest.raises(ValidationError):
             ObservationLinksRequest.model_validate({**body,'evidence_offset':1})
         assert ObservationLinksRequest.model_validate({**body,'evidence_offset':1,
             'expected_view_sha256':'sha256:'+'4'*64}).evidence_offset == 1
     for focus in ({'kind':'category','selection':{'task':'message_topics','category_id':'x'},'node_id':'sha256:'+'2'*64},
-                  {'kind':'category'}, {'kind':'literal'}, {'kind':'other'}):
+                  {'kind':'category'}, {'kind':'literal'}, {'kind':'other'},
+                  {'kind':'literal','subject_id':2}, {'kind':'literal','category_id':'same'},
+                  {'kind':'literal','subject_id':'2','category_id':'same'},
+                  {'kind':'literal','subject_id':0,'category_id':'same'},
+                  {'kind':'literal','subject_id':2,'category_id':'same','node_id':'sha256:'+'2'*64}):
         with pytest.raises(ValidationError):
             request(focus=focus)
 

@@ -9,23 +9,27 @@ from app.models.question_evidence import (
 )
 
 
+SubjectId = Annotated[int, Field(strict=True, ge=1, le=9_007_199_254_740_991)]
+Cursor = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[a-zA-Z0-9_-]+$")]
+
+
 class RecurringMentionsRequest(ReportRequest):
-    phrase_id: Sha256Digest | None = None
+    subject_id: SubjectId | None = None
     expected_normalization_sha256: Sha256Digest | None = None
-    row_offset: Annotated[int, Field(strict=True, ge=0, le=100_000)] = 0
+    row_cursor: Cursor | None = None
     row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
-    evidence_offset: Annotated[int, Field(strict=True, ge=0, le=1_000_000)] = 0
+    evidence_cursor: Cursor | None = None
     evidence_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
 
     @model_validator(mode="after")
     def pinned_selection(self):
-        if (self.phrase_id or self.row_offset or self.evidence_offset) and not self.expected_normalization_sha256:
+        if (self.subject_id or self.row_cursor or self.evidence_cursor) and not self.expected_normalization_sha256:
             raise ValueError("A selected or paged report needs its original publication.")
         return self
 
 
 class RecurringMention(QuestionRecord):
-    phrase_id: Sha256Digest
+    subject_id: SubjectId
     literal_key: Annotated[str, Field(min_length=1, max_length=256)]
     supporting_senders: Annotated[int, Field(strict=True, ge=2)]
     supporting_messages: Count
@@ -39,7 +43,8 @@ class RecurringMention(QuestionRecord):
 
 
 class MentionEvidence(QuestionRecord):
-    phrase_id: Sha256Digest
+    subject_id: SubjectId
+    literal_key: Annotated[str, Field(min_length=1, max_length=256)]
     assessment: Literal["complete", "partial"]
     reference: ReportEvidenceReference
 
@@ -93,7 +98,8 @@ T = TypeVar("T")
 
 
 class ReportPage(QuestionRecord, Generic[T]):
-    offset: Count
+    cursor: Cursor | None
+    next_cursor: Cursor | None
     limit: Annotated[int, Field(ge=1, le=100)]
     total: Count
     has_more: bool
@@ -101,10 +107,10 @@ class ReportPage(QuestionRecord, Generic[T]):
 
 
 class RecurringMentionsReport(QuestionRecord):
-    schema_version: Literal["analytics-recurring-mentions.v2"] = "analytics-recurring-mentions.v2"
+    schema_version: Literal["analytics-recurring-mentions.v3"] = "analytics-recurring-mentions.v3"
     publication: FindingsPublication
     normalization_sha256: Sha256Digest | None
-    phrase_id: Sha256Digest | None
+    subject_id: SubjectId | None
     requested_window: AnalyticsWindow
     effective_window: AnalyticsWindow
     availability: Literal["available", "unavailable"]

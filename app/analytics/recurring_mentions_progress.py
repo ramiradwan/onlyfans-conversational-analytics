@@ -63,7 +63,7 @@ def observe(findings, canonical_db, account, token, enrollment, profile_sha256, 
                 tuple((item["conversation_id"], item["message_id"]) for item in batch))
             for item in batch:
                 date = times.get((item["conversation_id"], item["message_id"]))
-                if date is None or not start < date <= cutoff:
+                if date is None or date <= start:
                     continue
                 state = item["state"]
                 if state == "done":

@@ -219,9 +219,12 @@ export function parseSavedPreviewPage(value: unknown, after?: string) {
 }
 function matchesPreviewPolicy(disclosure: z.infer<typeof savedDisclosure>, recurring: boolean) {
   const policy = disclosure.selection_policy;
-  if (!recurring) return policy.policy_id !== 'text-analysis-recurring-mentions-preview-selection.v1';
-  return policy.policy_id === 'text-analysis-recurring-mentions-preview-selection.v1' && policy.revision === '1'
-    && disclosure.tasks.length === 1 && disclosure.tasks[0].task === 'concept_mentions';
+  const known = (policy.policy_id === 'text-analysis-recurring-mentions-preview-selection.v1' && policy.revision === '1'
+    && policy.sha256 === 'b4b7db4c4ff91fa0971b5d5a2f0b1bf523b657a09b197952ab7987a684580630')
+    || (policy.policy_id === 'text-analysis-recurring-mentions-preview-selection.v2' && policy.revision === '2'
+      && policy.sha256 === '7f5e085d04b26022040ea19b2a3ddb0b55bf47ef972fdf35db222eaf962d0caf');
+  if (!recurring) return !policy.policy_id.startsWith('text-analysis-recurring-mentions-preview-selection.');
+  return known && disclosure.tasks.length === 1 && disclosure.tasks[0].task === 'concept_mentions';
 }
 export async function parseSavedPreview(value: unknown, id: string) {
   const result = checked(savedPreview, value); const { output, scope, disclosure } = result;

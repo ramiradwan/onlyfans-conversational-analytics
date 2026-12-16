@@ -105,7 +105,7 @@ async def test_account_erasure_requires_both_receipts_and_preserves_baseline(fix
             "nlp_report_sources",
             "nlp_report_findings",
             "nlp_queue_positions",
-            "nlp_literal_accounts",
+            "nlp_subjects", "nlp_subject_senders", "nlp_subject_totals", "nlp_report_fan_coverage",
         ):
             assert db.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
         assert (
