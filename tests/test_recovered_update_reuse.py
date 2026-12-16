@@ -71,7 +71,9 @@ def reopened(tmp_path, maker=make_fixture, *, startup_handoff=False):
     pipeline = AnalyticsPipeline(source, projections=stores.projections,
         enrichment=f.pipeline.enrichment, clock=lambda: NOW)
     if not startup_handoff:
-        stores.projections._startup_verifications.clear()  # Exercise the existing post-open fallback explicitly.
+        # Exercise recovery when neither startup result is available.
+        stores.projections._startup_verifications.clear()
+        stores.projections._startup_projections.clear()
     return f, source, stores, pipeline
 
 
@@ -281,6 +283,8 @@ def test_startup_handoff_rechecks_live_state(tmp_path, monkeypatch, fault):
             store._startup_verifications[key] = replace(candidate, receipt=replace(candidate.receipt, expires_at=0.0))
         elif fault == 'replacement':
             store._startup_verifications[key] = replace(candidate, database_identity=(-1,-1))
+            proof, first = store._startup_projections[candidate.account_ref]
+            store._startup_projections[candidate.account_ref] = (replace(proof, database_identity=(-1, -1)), first)
         elif fault == 'source':
             with f.repositories.database.transaction() as db:db.execute("UPDATE account_messages SET text='changed without revision'")
         elif fault == 'retention':monkeypatch.setattr(pipeline, '_retention_clock', lambda: NOW+timedelta(days=91))
@@ -292,7 +296,7 @@ def test_startup_handoff_rechecks_live_state(tmp_path, monkeypatch, fault):
         if fault in ('source','retention','pipeline'):
             assert not ready and not store._verification_envelopes
         else:
-            assert ready and len(calls)==1
+            assert ready and len(calls) == (0 if fault == "expired" else 1)
         assert key not in store._startup_verifications or not ready
     finally:
         stores.projections.close_retention_scheduler()

@@ -266,6 +266,7 @@ def _build_pipeline(
         source,
         projections=stores.projections,
         graph=stores.graph,
+        _generation_layout="analysis",
         **({'clock': configuration.findings.clock} if configuration.findings is not None else {}),
     )
 

@@ -7,7 +7,7 @@ from weakref import WeakSet, ref
 
 from app.analytics.errors import ProjectionBackpressure, ProjectionUnavailable
 from app.persistence import sqlite_api
-from app.persistence.database import SQLiteConfigurationError
+from app.persistence.database import SQLiteConfigurationError, SQLiteFileChangedError
 
 
 def _read_authorizer(action, first, second, _database, _trigger):
@@ -209,7 +209,7 @@ class QuestionReadLease:
                 or any(actual != original and not (initial and original is None)
                        for actual, original in zip(files, expected))):
             self._pair.poisoned = True
-            raise SQLiteConfigurationError('question_connection_file_replaced')
+            raise SQLiteFileChangedError('question_connection_file_replaced')
         if initial:
             self._native._question_file_identities = files
         self._observation = files[0]

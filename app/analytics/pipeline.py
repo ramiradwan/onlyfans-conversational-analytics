@@ -64,6 +64,7 @@ from app.analytics.projection_store import (
     AnalyticsProjectionStore,
     AtomicAnalyticsProjectionStore,
     InMemoryAnalyticsProjectionStore,
+    ProjectionRevisionConflict,
 )
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
@@ -344,6 +345,9 @@ class AnalyticsPipeline:
         if not self.account_exists(creator_account_id):
             raise CanonicalAccountNotFound()
         with self._account_lock(creator_account_id):
+            predecessor_reader = getattr(self.projections, "predecessor_update_reuse_prepared", None)
+            layout_predecessor = self._layout_upgrade_predecessor(creator_account_id)
+            full_rebuild = full_rebuild or layout_predecessor is not None
             force = force or full_rebuild or self._requires_integrity_upgrade(creator_account_id)
             for attempt in range(1, self.max_revision_retries + 1):
                 check_cancelled(cancellation_check)
@@ -351,15 +355,23 @@ class AnalyticsPipeline:
                 account_identity = snapshot_identity(account)
                 source_proof = getattr(account, "identity_proof", None)
                 check_cancelled(cancellation_check)
-                current = self.projections.get(
-                    creator_account_id,
-                    canonical_identity=account_identity,
+                verified_predecessor = (
+                    not force and callable(predecessor_reader)
+                    and predecessor_reader(creator_account_id, account_identity, self.pipeline_revision,
+                                           self.pipeline_config_digest, self._retention_clock)
                 )
+                current = None
+                if not verified_predecessor:
+                    current = self.projections.get(
+                        creator_account_id,
+                        canonical_identity=account_identity,
+                    )
                 if current is not None and self._expired(current):
                     self.projections.clear(creator_account_id)
                     current = None
-                # The matching read has already verified the full active generation.
-                existing = current if current is not None else self.projections.get(creator_account_id)
+                existing = current
+                if existing is None and not verified_predecessor and self._generation_layout != "analysis":
+                    existing = self.projections.get(creator_account_id)
                 graph_revision = (None if force else self.graph.partition_revision(
                     account_ref(creator_account_id)
                 ))
@@ -408,6 +420,7 @@ class AnalyticsPipeline:
                                 compact=self.compact_graph,
                                 reuse=not full_rebuild and self._generation_layout == "graph",
                             ) as conversation_state:
+                        conversation_state.reuse_analysis = not full_rebuild
                         if cancellation_check is None:
                             artifact = self._build(
                                 creator_account_id,
@@ -429,6 +442,13 @@ class AnalyticsPipeline:
                 ):
                     continue
                 check_cancelled(cancellation_check)
+                if layout_predecessor is not None and current is not None and (
+                    current.pipeline_revision == self.pipeline_revision
+                    and current.pipeline_config_digest == self.pipeline_config_digest
+                    and (current.graph_digest != artifact.projection.graph_digest
+                         or current.projection_digest != artifact.projection.projection_digest)
+                ):
+                    raise ProjectionRevisionConflict("analysis layout rebuild differs from its verified predecessor")
                 if publication_epoch is None:
                     publication_epoch = self.open_publication_epoch(
                         f"direct-pipeline-{id(self):x}"
@@ -452,6 +472,7 @@ class AnalyticsPipeline:
                     cancellation_check=cancellation_check,
                     **({"analysis_facts": conversation_state.analysis_facts}
                        if self._generation_layout == "analysis" else {}),
+                    **({"layout_predecessor": layout_predecessor} if layout_predecessor is not None else {}),
                     **({"enrichment_entries": tuple(reuse.entries.values())}
                        if reuse and not enrichment_units_complete else {}),
                     **({"conversation_pages": tuple(conversation_state.page_sets)}
@@ -661,6 +682,13 @@ class AnalyticsPipeline:
             and type(self.enrichment) is EnrichmentStage
             and callable(required) and required(creator_account_id))
 
+    def _layout_upgrade_predecessor(self, account_id):
+        if self._generation_layout == "analysis":
+            return self.projections.layout_upgrade_predecessor(
+                account_id, self.pipeline_revision, self.pipeline_config_digest,
+            )
+        return None
+
     def prepare_questions(self, creator_account_id: str, requested_revision: int,
                           *, cancellation_check=None) -> bool:
         """Share preparation for an account without holding a request open."""
@@ -674,6 +702,8 @@ class AnalyticsPipeline:
         """Prepare identity before reporting readiness, without a question budget."""
         prepare = getattr(self.source, "prepare_question_identity", None)
         check_cancelled(cancellation_check)
+        if self._layout_upgrade_predecessor(creator_account_id) is not None:
+            return False
         if not callable(prepare):
             return self.projection_is_current(creator_account_id, requested_revision)
         def read():
@@ -689,7 +719,7 @@ class AnalyticsPipeline:
         snapshot = getattr(self.source, "analytics_snapshot", None)
         from app.analytics.graph_projection import RelationshipGraphProjector
         reuse_capable = bool(
-            self.reuse_conversations and self.reuse_enrichment
+            self._generation_layout == "graph" and self.reuse_conversations and self.reuse_enrichment
             and type(self.graph_projector) is RelationshipGraphProjector
             and callable(prepared_reader) and callable(restore) and callable(snapshot)
         )
@@ -861,11 +891,12 @@ class AnalyticsPipeline:
         if selected_facts:
             from app.analytics.graph_analysis_facts import build_analysis
 
+            state = ACTIVE_CONVERSATIONS.get()
             facts, enrichments, conversation_metrics, nodes = build_analysis(
-                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check,
+                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check, state.reuse_analysis,
             )
-            ACTIVE_CONVERSATIONS.get().analysis_facts = facts
-            edges = nodes.edges
+            state.analysis_facts = facts
+            edges = None
             graph_summary = nodes.summary(account.view_revision)
         elif isinstance(account, SourceCatalog):
             enrichments, conversation_metrics, nodes, edges, graph_summary = assemble(
@@ -945,7 +976,7 @@ class AnalyticsPipeline:
                 check=lambda: check_cancelled(cancellation_check))
         })
         check_cancelled(cancellation_check)
-        if isinstance(nodes, CompactGraph) or getattr(nodes, "compact_graph", False):
+        if selected_facts or isinstance(nodes, CompactGraph) or getattr(nodes, "compact_graph", False):
             return CompactArtifact(projection, nodes)
         return RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
 
@@ -1054,9 +1085,10 @@ def rebuild_projection(
 ) -> RebuildArtifact:
     """Functional rebuild entry point for jobs and tests."""
 
-    pipeline = AnalyticsPipeline(
-        source,
-        projections=projections,
-        graph=graph,
-    )
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
+
+    sqlite_stores = (SQLiteAnalyticsProjectionStore, LazySQLiteAnalyticsProjectionStore)
+    layout = "analysis" if isinstance(projections, sqlite_stores) else "graph"
+    pipeline = AnalyticsPipeline(source, projections=projections, graph=graph, _generation_layout=layout)
     return pipeline.rebuild_account(creator_account_id).artifact

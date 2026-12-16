@@ -136,7 +136,8 @@ def test_new_content_is_rolled_back_when_reference_insertion_fails(fixture, monk
         assert db.execute('SELECT COUNT(*) FROM projection_generations').fetchone()[0] == 1
 
 
-def test_legacy_owned_records_remain_readable_and_convert(fixture, tmp_path):
+@pytest.mark.parametrize("layout", ("graph", "analysis"))
+def test_legacy_owned_records_remain_readable_and_convert(fixture, tmp_path, layout):
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.pipeline import AnalyticsPipeline
     from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
@@ -157,17 +158,25 @@ def test_legacy_owned_records_remain_readable_and_convert(fixture, tmp_path):
         assert db.execute('SELECT COUNT(*) FROM enrichment_owned_records').fetchone()[0] == 27
         assert content_stamp(db) is not None
     store = SQLiteAnalyticsProjectionStore(upgraded, **options)
-    pipeline = AnalyticsPipeline(fixture.source, projections=store,
+    pipeline = AnalyticsPipeline(fixture.source, projections=store, _generation_layout=layout,
                                  enrichment=fixture.pipeline.enrichment, clock=lambda: NOW)
     fixture.source.loaded.clear()
     assert pipeline.rebuild_account(ACCOUNT).artifact == first
-    assert fixture.source.loaded == []
     with upgraded.read() as db:
-        assert db.execute('SELECT COUNT(*) FROM enrichment_refs').fetchone()[0] == 0
-        assert db.execute('SELECT COUNT(*) FROM enrichment_owned_records').fetchone()[0] == 0
-        assert db.execute(
-            'SELECT COUNT(*) FROM conversation_enrichment_refs'
-        ).fetchone()[0] == len(first.projection.conversation_metrics)
+        row = db.execute("SELECT generation_id,graph_layout FROM projection_generations WHERE status='active'").fetchone()
+        assert row["graph_layout"] == layout
+        if layout == "graph":
+            assert fixture.source.loaded == []
+            assert db.execute('SELECT COUNT(*) FROM enrichment_refs').fetchone()[0] == 0
+            assert db.execute('SELECT COUNT(*) FROM enrichment_owned_records').fetchone()[0] == 0
+            assert db.execute(
+                'SELECT COUNT(*) FROM conversation_enrichment_refs'
+            ).fetchone()[0] == len(first.projection.conversation_metrics)
+        else:
+            assert db.execute("SELECT 1 FROM generation_analysis_blocks WHERE generation_id=?",
+                              (row["generation_id"],)).fetchone()
+            assert not db.execute("SELECT 1 FROM conversation_enrichment_refs WHERE generation_id=?",
+                                  (row["generation_id"],)).fetchone()
 
 
 def test_missing_shared_content_fails_independent_generation_validation(fixture):

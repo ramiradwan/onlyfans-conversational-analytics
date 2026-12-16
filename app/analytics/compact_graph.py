@@ -10,9 +10,12 @@ import hashlib
 from itertools import islice
 import json
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from app.models.analytics import AnalyticsProjection, GraphNode, GraphEdge, GraphProjectionSummary
+
+if TYPE_CHECKING:
+    from app.analytics.graph_analysis_facts import AnalysisGraph
 
 
 def _json(value: object) -> str:
@@ -103,7 +106,7 @@ class CompactGraph:
 @dataclass(frozen=True, slots=True)
 class CompactArtifact:
     projection: AnalyticsProjection
-    graph: CompactGraph
+    graph: CompactGraph | AnalysisGraph
 
 
 def write_compact_graph(writer, graph: CompactGraph, *, check=lambda: None, store=None,

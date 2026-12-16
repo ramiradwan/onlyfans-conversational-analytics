@@ -115,6 +115,8 @@ def restore(store, account, catalog, build_expected, check, source_current):
             return None
         candidate = store._take_startup_verification(db, row, intent)
         from app.analytics.sqlite_projection_store import verify_generation_values
+        if candidate is None and account_ref(account) in store._startup_projections:
+            return None  # Currentness can use the shared startup check or verify its changed bindings.
         if candidate is None:
             startup_count('startup_fallback_verifications')
             values = recompute_generation(db, row['generation_id'], check=check,

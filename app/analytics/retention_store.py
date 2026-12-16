@@ -19,7 +19,7 @@ from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 BOUNDED_PIPELINE_PREFIX = "analytics.pipeline.v3+"
 from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
 from app.analytics.sqlite_projection_store import (
-    ProjectionValidationError, SQLiteAnalyticsProjectionStore,
+    ProjectionValidationError, SQLiteAnalyticsProjectionStore, VerifiedProjectionOpenError,
 )
 from app.models.analytics import AnalyticsProjection, RebuildArtifact
 from app.persistence.projection_activation import (
@@ -70,8 +70,10 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         )
         try:
             self._arm_existing_retention()
-        except BaseException:
+        except BaseException as error:
             self.close()
+            if isinstance(error, Exception):
+                raise VerifiedProjectionOpenError("projection retention setup failed") from error
             raise
 
     def close(self) -> None:
@@ -438,10 +440,10 @@ class RetentionBoundLazySQLiteAnalyticsProjectionStore(
             store.close_retention_scheduler()
         super().close()
 
-    def _mark_failed_unlocked(self, failed_store):
+    def _mark_failed_unlocked(self, failed_store, *, quarantine):
         if isinstance(failed_store, RetentionBoundSQLiteAnalyticsProjectionStore):
             failed_store.close_retention_scheduler()
-        return super()._mark_failed_unlocked(failed_store)
+        return super()._mark_failed_unlocked(failed_store, quarantine=quarantine)
 
     def _open_store(self) -> RetentionBoundSQLiteAnalyticsProjectionStore:
         return RetentionBoundSQLiteAnalyticsProjectionStore(

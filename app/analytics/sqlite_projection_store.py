@@ -109,8 +109,14 @@ class ProjectionReconciliationError(RuntimeError):
     """Raised when durable activation records contradict each other."""
 
 
+class VerifiedProjectionOpenError(RuntimeError):
+    """The database passed SQLite checks but startup could not finish."""
+
+
 class SQLiteAnalyticsProjectionStore:
     """Only exposes generations backed by an exact completed canonical witness."""
+
+    _STARTUP_PROJECTION_BYTES = 64 * 1024 * 1024
 
     def __init__(
         self,
@@ -137,7 +143,10 @@ class SQLiteAnalyticsProjectionStore:
             self.database = database
         elif reconcile:
             def read_startup(connection):
-                return self._read_startup_generations(connection), connection._secured_file_identity
+                try:
+                    return self._read_startup_generations(connection), connection._secured_file_identity
+                except Exception as error:
+                    raise VerifiedProjectionOpenError("verified startup rows unavailable") from error
 
             try:
                 self.database, (startup_rows, startup_file_identity) = (
@@ -169,6 +178,9 @@ class SQLiteAnalyticsProjectionStore:
         self._graph_segment_proofs = OrderedDict()
         self._graph_segment_proof_lock = RLock()
         self._startup_verifications = OrderedDict()
+        self._startup_projections = {}
+        self._startup_payloads = OrderedDict()
+        self._startup_payload_bytes = 0
         self._conversation_graph_proofs = OrderedDict()
         self._conversation_graph_proof_lock = self._graph_segment_proof_lock
         self._conversation_enrichment_proofs = OrderedDict()
@@ -188,14 +200,14 @@ class SQLiteAnalyticsProjectionStore:
                 if startup_rows is None:
                     self.reconcile_startup()
                 else:
-                    self._reconcile_startup_rows(startup_rows)
+                    self._reconcile_checked_startup(startup_rows)
                 if self.database._restrict_permissions() != startup_file_identity:
                     raise ProjectionValidationError("projection_file_changed_during_startup")
             except BaseException:
                 self.close()
                 raise
 
-    def _retain_startup_verification(self, generation, witness, stamp, values):
+    def _retain_startup_verification(self, generation, witness, stamp, values, *, legacy_handoff=True):
         from app.analytics.generation_verification import StartupVerification, envelope_from_values
         from app.analytics.validation_receipt import ValidationReceipt, generation_binding, RECEIPT_SECONDS, MAX_RECEIPTS
         if stamp is None or len(stamp) != 4 or generation['status'] != 'active':
@@ -204,11 +216,7 @@ class SQLiteAnalyticsProjectionStore:
             return
         receipt = ValidationReceipt(generation['generation_id'], tuple(stamp), generation_binding(generation),
                                     time.monotonic() + RECEIPT_SECONDS)
-        envelope = envelope_from_values(receipt, values)
-        if envelope is None:
-            startup_count('startup_handoff_unavailable')
-            return
-        # Only small header fields and existing bounded proof metadata survive.
+        envelope = envelope_from_values(receipt, values) if legacy_handoff else None
         stat = Path(self.database.path).stat()
         if not stat.st_ino:
             return  # No reliable physical file identity: use full readiness verification.
@@ -217,6 +225,15 @@ class SQLiteAnalyticsProjectionStore:
             generation['creator_account_id'], int(generation['canonical_revision']),
             generation['canonical_content_digest'], generation['pipeline_revision'], generation['pipeline_config_digest'])
         with self._verification_envelope_lock:
+            projection = values.get("projection")
+            if projection is not None:
+                self._forget_startup_payload(saved.account_ref)
+                shared = replace(saved, envelope=None)
+                self._startup_projections[saved.account_ref] = (shared, values["first_source_at"])
+                values["startup_verification"] = shared
+            if envelope is None:
+                startup_count('startup_handoff_unavailable')
+                return
             key = receipt.generation_id
             if key in self._verification_envelopes:
                 return
@@ -227,7 +244,6 @@ class SQLiteAnalyticsProjectionStore:
         startup_count('startup_handoffs_retained')
 
     def _take_startup_verification(self, connection, generation, witness):
-        from app.analytics.validation_receipt import content_stamp
         with self._verification_envelope_lock:
             candidate = self._startup_verifications.pop(generation['generation_id'], None)
         if candidate is None:
@@ -236,14 +252,187 @@ class SQLiteAnalyticsProjectionStore:
         if time.monotonic() >= candidate.receipt.expires_at:
             startup_count('startup_handoff_expired')
             return None
-        stat = Path(self.database.path).stat()
-        if (candidate.database_identity != (stat.st_dev, stat.st_ino)
-                or candidate.row != tuple(sorted(dict(generation).items()))
-                or candidate.witness != witness or candidate.receipt.stamp != content_stamp(connection)):
+        if not self._startup_verification_matches(connection, generation, witness, candidate):
             startup_count('startup_handoff_changed')
             return None
         startup_count('startup_handoff_hits')
         return candidate
+
+    def _startup_verification_matches(self, connection, generation, witness, candidate):
+        from app.analytics.validation_receipt import content_stamp
+
+        stat = Path(self.database.path).stat()
+        return (candidate.database_identity == (stat.st_dev, stat.st_ino)
+                and candidate.row == tuple(sorted(dict(generation).items()))
+                and candidate.witness == witness and candidate.receipt.stamp == content_stamp(connection))
+
+    def _remember_startup_payload(self, partition, entry, projection):
+        if not isinstance(projection, AnalyticsProjection):
+            return
+        from app.analytics.projection_encoding import projection_chunks
+
+        payload = bytearray()
+        for chunk in projection_chunks(projection):
+            payload.extend(chunk.encode("utf-8"))
+            if len(payload) > self._STARTUP_PROJECTION_BYTES:
+                return
+        with self._verification_envelope_lock:
+            if self._startup_projections.get(partition) is not entry or len(payload) > self._STARTUP_PROJECTION_BYTES:
+                return
+            self._forget_startup_payload(partition)
+            self._startup_payloads[partition] = bytes(payload)
+            self._startup_payload_bytes += len(payload)
+            while self._startup_payload_bytes > self._STARTUP_PROJECTION_BYTES:
+                _, removed = self._startup_payloads.popitem(last=False)
+                self._startup_payload_bytes -= len(removed)
+
+    def _forget_startup_payload(self, partition):
+        self._startup_payload_bytes -= len(self._startup_payloads.pop(partition, b""))
+
+    @staticmethod
+    def _startup_retention_valid(first, clock):
+        from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+
+        return clock is None or first is None or first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) > clock()
+
+    def _startup_live(self, connection, account, identity, clock, row, witness, candidate, first):
+        return (
+            row is not None
+            and identity is not None
+            and identity == CanonicalIdentity(row["canonical_revision"], row["canonical_content_digest"])
+            and self._intent_matches(row, witness, require_completed=True)
+            and witness.creator_account_id == account
+            and self._startup_verification_matches(connection, row, witness, candidate)
+            and self.canonical_identity_reader(account) == identity
+            and self._startup_retention_valid(first, clock)
+            and self.activation.get(row["generation_id"]) == witness
+        )
+
+    def _verified_publication_is_live(self, publication, account, identity):
+        from app.analytics.validation_receipt import content_stamp
+
+        checked_row, witness, file_identity, stamp = publication
+        with self.database.read() as connection:
+            connection.execute("BEGIN")
+            row = self._startup_active_row(connection, account_ref(account))
+            return (
+                row is not None
+                and dict(row) == checked_row
+                and connection._secured_file_identity == file_identity
+                and content_stamp(connection) == stamp
+                and self._intent_matches(row, witness, require_completed=True)
+                and witness.creator_account_id == account
+                and identity == CanonicalIdentity(row["canonical_revision"], row["canonical_content_digest"])
+                and self.canonical_identity_reader(account) == identity
+                and self.activation.get(row["generation_id"]) == witness
+            )
+
+    def _startup_active_row(self, connection, partition):
+        return connection.execute(
+            "SELECT * FROM projection_generations WHERE creator_account_id=? AND status='active'", (partition,),
+        ).fetchone()
+
+    def _startup_projection(self, account, identity, clock, *, materialize, cancellation_check=None):
+        """Share checked startup content while publication and storage bindings agree."""
+        partition = account_ref(account)
+        with self._verification_envelope_lock:
+            entry = self._startup_projections.get(partition)
+            payload = self._startup_payloads.get(partition)
+            if payload is not None:
+                self._startup_payloads.move_to_end(partition)
+        if entry is None:
+            return None
+        candidate, first = entry
+        identity = identity or self.canonical_identity_reader(account)
+        check = lambda: check_cancelled(cancellation_check)
+        check()
+        current = None
+        with self.database.read() as connection:
+            connection.execute("BEGIN")
+            row = self._startup_active_row(connection, partition)
+            witness = self.activation.get(row["generation_id"]) if row is not None else None
+            if self._startup_live(connection, account, identity, clock, row, witness, candidate, first):
+                current = candidate
+                if materialize:
+                    projection = (AnalyticsProjection.model_validate_json(payload) if payload is not None
+                                  else _materialize_verified_projection(connection, row, check))
+                else:
+                    projection = None
+        if row is None:
+            return None, None
+        if current is None:
+            values = self._validate_persisted_generation(
+                row["generation_id"], materialize_projection=materialize, cancellation_check=cancellation_check,
+                capture_startup=(dict(row), witness), legacy_startup_handoff=False,
+            )
+            current = values.get("startup_verification")
+            projection = values["projection"]
+            first = values["first_source_at"]
+        if materialize and payload is None:
+            with self._verification_envelope_lock:
+                entry = self._startup_projections.get(partition)
+            if entry is not None and entry[0] is current:
+                try:
+                    self._remember_startup_payload(partition, entry, projection)
+                except Exception:
+                    startup_count("startup_handoff_unavailable")
+        check()
+        with self.database.read() as connection:
+            connection.execute("BEGIN")
+            live = self._startup_active_row(connection, partition)
+            live_witness = self.activation.get(live["generation_id"]) if live is not None else None
+            if current is None or not self._startup_live(connection, account, identity, clock, live, live_witness,
+                                                        current, first):
+                return None, None
+        startup_count("startup_materialization_hits")
+        return current.receipt.generation_id, projection
+
+    @contextmanager
+    def open_analysis_predecessor(self, account, pipeline_revision, config_digest, check):
+        from app.analytics.graph_analysis_facts import descriptor_values, read_verified_conversation
+        from app.analytics.projection_verification import read_projection_model
+        from app.analytics.validation_receipt import content_stamp
+
+        partition = account_ref(account)
+        with self.database.read() as connection:
+            connection.execute("BEGIN")
+            row = self._startup_active_row(connection, partition)
+            if (row is None or row["graph_layout"] != "analysis" or row["pipeline_revision"] != pipeline_revision
+                    or row["pipeline_config_digest"] != config_digest):
+                yield None
+                return
+            generation = row["generation_id"]
+            witness = self.activation.get(generation)
+            if not self._intent_matches(row, witness, require_completed=True) or witness.creator_account_id != account:
+                yield None
+                return
+            with self._verification_envelope_lock:
+                entry = self._startup_projections.get(partition)
+            if entry is None or not self._startup_verification_matches(connection, row, witness, entry[0]):
+                if content_stamp(connection) is None:
+                    yield None
+                    return
+                try:
+                    values = recompute_generation(connection, generation, check=check, materialize_projection=False)
+                    verify_generation_values(row, values)
+                except (ProjectionValidationError, GraphReferentialIntegrityError, ValueError):
+                    yield None
+                    return
+            if self.activation.get(generation) != witness:
+                yield None
+                return
+            raw = connection.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? "
+                                     "AND creator_account_id=?", (generation, partition)).fetchone()
+            model = read_projection_model(raw["document_json"])
+            metrics = {item.conversation_ref: item for item in model.conversation_metrics}
+            descriptors = descriptor_values(item.model_dump(mode="json") for item in model.analyzers)
+
+            def read(reference):
+                item = metrics.get(reference)
+                return (read_verified_conversation(connection, generation, item, descriptors, check)
+                        if item is not None else None)
+
+            yield read
 
     def _install_recovery_envelope(self, envelope, check, *, expires_at):
         from app.analytics.validation_receipt import MAX_RECEIPTS
@@ -536,6 +725,15 @@ class SQLiteAnalyticsProjectionStore:
             check()
             if content_stamp(connection) != snapshot[2]:
                 return False, None
+            if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+                from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+
+                publication = (dict(generation), intent, connection._secured_file_identity, snapshot[2])
+                identity = CanonicalIdentity(generation["canonical_revision"], generation["canonical_content_digest"])
+                first = values["first_source_at"]
+                due = first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) if first is not None else None
+                connection.rollback()
+                return self._verified_publication_is_live(publication, intent.creator_account_id, identity), due
             enrichment = tuple(values.get('enrichment_units', ()))
             integrity = values.get('conversation_integrity')
             expected = {item.conversation_ref for item in enrichment}
@@ -584,7 +782,7 @@ class SQLiteAnalyticsProjectionStore:
 
         This is deliberately not a currentness predicate.  It is true only when
         the active generation is older than the live canonical identity and its
-        exact process-local verification envelope is still bound to the active
+        process-local verification is still bound to the active
         generation, current pipeline, completed activation witness and source
         retention window.  Missing or ambiguous state falls back to recovery.
         """
@@ -595,7 +793,7 @@ class SQLiteAnalyticsProjectionStore:
                 "SELECT * FROM projection_generations WHERE creator_account_id=? "
                 "AND status='active' AND activated_at IS NOT NULL", (partition,)
             ).fetchone()
-            if generation is None:
+            if generation is None or connection._secured_file_identity != self._opening_file_identity:
                 return False
             canonical_revision = int(generation['canonical_revision'])
             if (canonical_revision >= identity.revision
@@ -606,10 +804,17 @@ class SQLiteAnalyticsProjectionStore:
             if (not self._intent_matches(generation, witness, require_completed=True)
                     or witness.creator_account_id != account_id):
                 return False
+            with self._verification_envelope_lock:
+                entry = self._startup_projections.get(partition)
+            if entry is not None:
+                candidate, first = entry
+                if (not self._startup_verification_matches(connection, generation, witness, candidate)
+                        or not self._startup_retention_valid(first, retention_clock)):
+                    return False
+            if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+                return entry is not None
             envelope = self._trusted_verification_envelope(connection, generation)
-            if envelope is None:
-                return False
-            return envelope.source_due_at is None or envelope.source_due_at > retention_clock()
+            return envelope is not None and (envelope.source_due_at is None or envelope.source_due_at > retention_clock())
 
     def _enrichment_transition_candidate(self, generation):
         """Return a bound proof candidate; capture_transition remains authority."""
@@ -812,6 +1017,15 @@ class SQLiteAnalyticsProjectionStore:
                 (generation['generation_id'], generation['creator_account_id'])
             ).fetchone() is not None
 
+    def layout_upgrade_predecessor(self, account_id, revision, config):
+        with self.database.read() as connection:
+            generation = connection.execute(
+                "SELECT generation_id FROM projection_generations WHERE creator_account_id=? AND status='active' "
+                "AND graph_layout='graph' AND pipeline_revision=? AND pipeline_config_digest=?",
+                (account_ref(account_id), revision, config),
+            ).fetchone()
+        return None if generation is None else generation[0]
+
     def projection_currentness(self, account_id, identity, revision, config, retention_clock,
                                cancellation_check=None):
         return self._currentness.matches(
@@ -826,14 +1040,23 @@ class SQLiteAnalyticsProjectionStore:
         canonical_identity: CanonicalIdentity | None = None,
     ) -> AnalyticsProjection | None:
         partition_ref = account_ref(creator_account_id)
+        identity = canonical_identity or self.canonical_identity_reader(creator_account_id)
         generation_id = self._matching_active_generation(
             creator_account_id,
             partition_ref,
-            canonical_identity=canonical_identity,
+            canonical_identity=identity,
         )
+        clock = getattr(self, "_retention_clock", None)
+        startup = self._startup_projection(creator_account_id, identity, clock, materialize=True)
+        if startup is not None:
+            return startup[1] if startup[0] == generation_id else None
         if generation_id is None:
             return None
-        values = self._validate_persisted_generation(generation_id)
+        values = self._validate_persisted_generation(generation_id, capture_publication=True)
+        if not self._verified_publication_is_live(values["publication"], creator_account_id, identity):
+            return None
+        if clock is not None and not self._startup_retention_valid(values["first_source_at"], clock):
+            return None
         return values["projection"]
 
     def get_artifact(
@@ -951,6 +1174,7 @@ class SQLiteAnalyticsProjectionStore:
         conversation_graph_units: tuple = (),
         conversation_enrichment_units: tuple = (),
         analysis_facts: tuple | None = None,
+        layout_predecessor: str | None = None,
         _copy_graph: bool = True,
         _trusted_graph_units: bool = False,
     ) -> str:
@@ -988,6 +1212,9 @@ class SQLiteAnalyticsProjectionStore:
         analysis = analysis_facts is not None
         if analysis and (_copy_graph or not isinstance(artifact, CompactArtifact)):
             raise ProjectionValidationError("analysis_requires_deterministic_build")
+        if analysis and any((enrichment_entries, conversation_fragments, conversation_pages,
+                             conversation_graph_units, conversation_enrichment_units)):
+            raise ProjectionValidationError("analysis_layout_mixed")
         fragments = iter_validated_fragments(artifact, conversation_fragments)
         cached = storage_entries(artifact, enrichment_entries, check=check)
         check_cancelled(cancellation_check)
@@ -1007,7 +1234,8 @@ class SQLiteAnalyticsProjectionStore:
             if _copy_graph:
                 raise ProjectionValidationError("compact_graph_requires_owned_build")
             safe_artifact = artifact
-            safe_nodes, safe_edges = artifact.graph.nodes, artifact.graph.edges
+            if not analysis:
+                safe_nodes, safe_edges = artifact.graph.nodes, artifact.graph.edges
             if (artifact.graph.account_ref != partition_ref
                     or artifact.graph.summary(projection.source_revision) != projection.graph
                     or projection_graph_digest(
@@ -1092,6 +1320,8 @@ class SQLiteAnalyticsProjectionStore:
                 """,
                 (partition_ref,),
             ).fetchone()
+            if layout_predecessor is not None and (active is None or active['generation_id'] != layout_predecessor):
+                raise ProjectionActivationConflict("layout predecessor changed")
             predecessor_graph_unit_proof = (
                 self._trusted_conversation_graph_proof(connection, active)
                 if _trusted_graph_units else None
@@ -1245,22 +1475,23 @@ class SQLiteAnalyticsProjectionStore:
                 insert_units as insert_enrichment_units,
             )
             enrichment_units_inserted = 0
-            with generation_verification_cache(connection):
-                insert_units(connection, generation_id, conversation_graph_units, check=check)
-                enrichment_units_inserted = insert_enrichment_units(
-                    connection, generation_id, conversation_enrichment_units, check=check
-                )
-                insert_entries(connection, generation_id, cached, check=check,
-                    shared=getattr(self, "reuse_enrichment_content", True) and shared_entries_supported(connection))
-                insert_fragments(connection, generation_id, fragments, conversation_fragments)
-                from contextlib import nullcontext
+            if not analysis:
+                with generation_verification_cache(connection):
+                    insert_units(connection, generation_id, conversation_graph_units, check=check)
+                    enrichment_units_inserted = insert_enrichment_units(
+                        connection, generation_id, conversation_enrichment_units, check=check
+                    )
+                    insert_entries(connection, generation_id, cached, check=check,
+                        shared=getattr(self, "reuse_enrichment_content", True) and shared_entries_supported(connection))
+                    insert_fragments(connection, generation_id, fragments, conversation_fragments)
+                    from contextlib import nullcontext
 
-                read_scope = getattr(self.activation, 'read_scope', None)
-                with read_scope() if callable(read_scope) else nullcontext():
-                    resolved_pages = resolve_page_sets(connection, self, creator_account_id,
-                        conversation_pages, check=check, source_stamp=graph_source_stamp)
-                    insert_page_sets(connection, generation_id,
-                        checked_page_sets(artifact, resolved_pages, check=check), check=check)
+                    read_scope = getattr(self.activation, 'read_scope', None)
+                    with read_scope() if callable(read_scope) else nullcontext():
+                        resolved_pages = resolve_page_sets(connection, self, creator_account_id,
+                            conversation_pages, check=check, source_stamp=graph_source_stamp)
+                        insert_page_sets(connection, generation_id,
+                            checked_page_sets(artifact, resolved_pages, check=check), check=check)
         writer = SQLiteGraphGenerationWriter(
             self.database,
             generation_id=generation_id,
@@ -1283,8 +1514,8 @@ class SQLiteAnalyticsProjectionStore:
                 writer._replace_validated_records(safe_nodes, safe_edges)
             writer.write_stats(
                 source_revision=projection.source_revision,
-                node_count=len(safe_nodes),
-                edge_count=len(safe_edges),
+                node_count=projection.graph.node_count if analysis else len(safe_nodes),
+                edge_count=projection.graph.edge_count if analysis else len(safe_edges),
                 graph_digest=graph_digest,
             )
             self._checkpoint("built", generation_id)
@@ -1417,6 +1648,9 @@ class SQLiteAnalyticsProjectionStore:
                 error = error or failure
         with self._verification_envelope_lock:
             self._startup_verifications.clear()
+            self._startup_projections.clear()
+            self._startup_payloads.clear()
+            self._startup_payload_bytes = 0
         try:
             self.database.release_wal_anchor()
         except BaseException as failure:
@@ -1632,6 +1866,9 @@ class SQLiteAnalyticsProjectionStore:
 
         with self._verification_envelope_lock:
             self._startup_verifications.clear()
+            self._startup_projections.clear()
+            self._startup_payloads.clear()
+            self._startup_payload_bytes = 0
         with self.database.read() as connection:
             with startup_validation_cache(connection):
                 with startup_span("startup.sqlite_integrity"):
@@ -1642,7 +1879,13 @@ class SQLiteAnalyticsProjectionStore:
                     if connection.execute("PRAGMA foreign_key_check").fetchall():
                         raise GraphReferentialIntegrityError("projection_foreign_key_invalid")
             rows = self._read_startup_generations(connection)
-        return self._reconcile_startup_rows(rows)
+        return self._reconcile_checked_startup(rows)
+
+    def _reconcile_checked_startup(self, rows):
+        try:
+            return self._reconcile_startup_rows(rows)
+        except Exception as error:
+            raise VerifiedProjectionOpenError("projection reconciliation did not finish") from error
 
     @staticmethod
     def _read_startup_generations(connection):
@@ -1658,6 +1901,9 @@ class SQLiteAnalyticsProjectionStore:
     def _reconcile_startup_rows(self, rows) -> dict[str, int]:
         with self._verification_envelope_lock:
             self._startup_verifications.clear()
+            self._startup_projections.clear()
+            self._startup_payloads.clear()
+            self._startup_payload_bytes = 0
         counts = {"retired": 0, "activated": 0, "completed": 0, "cancelled": 0}
         now = _now()
 
@@ -1931,6 +2177,8 @@ class SQLiteAnalyticsProjectionStore:
         deadline: float | None = None,
         cancellation_check: CancellationCheck | None = None,
         capture_startup=None,
+        legacy_startup_handoff=True,
+        capture_publication=False,
     ) -> dict[str, object]:
         def check() -> None:
             _check_operation_budget(deadline, cancellation_check)
@@ -1962,8 +2210,15 @@ class SQLiteAnalyticsProjectionStore:
                 if generation["status"] == "active" and materialize_projection and not materialize_graph:
                     with self._conversation_enrichment_proof_lock:
                         previous = self._conversation_enrichment_proofs.get(generation_id)
-                initial_stamp = (content_stamp(connection)
-                    if capture_startup is not None or previous is not None else None)
+                initial_stamp = content_stamp(connection) if previous is not None else None
+                if capture_startup is not None:
+                    try:
+                        initial_stamp = content_stamp(connection)
+                    except Exception:
+                        startup_count("startup_handoff_unavailable")
+                if capture_publication:
+                    publication = (dict(generation), self.activation.get(generation_id),
+                                   connection._secured_file_identity, content_stamp(connection))
                 values = recompute_generation(
                     connection,
                     generation_id,
@@ -1973,6 +2228,8 @@ class SQLiteAnalyticsProjectionStore:
                         if not materialize_projection and not materialize_graph
                         else GENERATION_VERIFICATION_CACHE_KIB),
                 )
+                if capture_publication:
+                    values["publication"] = publication
                 verify_generation_values(generation, values)
                 check()
                 # An unrelated findings write invalidates the predecessor's full
@@ -1992,11 +2249,14 @@ class SQLiteAnalyticsProjectionStore:
                             if self._conversation_enrichment_proofs.get(generation_id) is previous:
                                 self._conversation_enrichment_proofs[generation_id] = replace(previous, stamp=initial_stamp)
                 if capture_startup is not None:
-                    expected_row, witness = capture_startup
-                    after = connection.execute('SELECT * FROM projection_generations WHERE generation_id=?', (generation_id,)).fetchone()
-                    if (after is not None and dict(generation) == expected_row == dict(after)
-                            and initial_stamp is not None and content_stamp(connection) == initial_stamp):
-                        self._retain_startup_verification(generation, witness, initial_stamp, values)
+                    try:
+                        expected_row, witness = capture_startup
+                        if dict(generation) == expected_row and initial_stamp is not None:
+                            self._retain_startup_verification(
+                                generation, witness, initial_stamp, values, legacy_handoff=legacy_startup_handoff,
+                            )
+                    except Exception:
+                        startup_count("startup_handoff_unavailable")
                 from app.core.lifecycle_receipts import emit
                 emit("persisted_validation", generation_id=generation_id,
                      canonical_revision=int(generation["canonical_revision"]),
@@ -2012,8 +2272,8 @@ class SQLiteAnalyticsProjectionStore:
             if "interrupted" in str(error).lower():
                 check()
                 raise GraphDeadlineExceeded("graph_deadline_exceeded") from None
-            raise ProjectionValidationError("projection_generation_invalid") from None
-        except (sqlite3.DatabaseError, ValueError, TypeError, KeyError) as error:
+            raise
+        except (ValueError, TypeError, KeyError):
             raise ProjectionValidationError("projection_generation_invalid") from None
 
     @staticmethod
@@ -2272,6 +2532,8 @@ class SQLiteAnalyticsProjectionStore:
                   projection_digest=candidate["projection_digest"],
                   graph_digest=candidate["graph_digest"])
         self._install_enrichment_transition(transition, renewed)
+        if expected_id is not None:
+            self._forget_startup_projection(expected_id, generation['creator_account_id'])
         return True
 
     def _attach_intent(
@@ -2516,7 +2778,9 @@ class SQLiteAnalyticsProjectionStore:
             self._startup_verifications.pop(generation_id, None)
         with self.database.transaction() as connection:
             statuses = "('building','validated','activation_pending','active')" if allow_active else "('building','validated','activation_pending')"
-            connection.execute(
+            account = connection.execute("SELECT creator_account_id FROM projection_generations WHERE generation_id=?",
+                                         (generation_id,)).fetchone()
+            updated = connection.execute(
                 f"""
                 UPDATE projection_generations
                 SET status='retired', retired_at=?
@@ -2524,6 +2788,15 @@ class SQLiteAnalyticsProjectionStore:
                 """,
                 (_timestamp(_now()), generation_id),
             )
+        if updated.rowcount:
+            self._forget_startup_projection(generation_id, account[0])
+
+    def _forget_startup_projection(self, generation_id, account):
+        with self._verification_envelope_lock:
+            entry = self._startup_projections.get(account)
+            if entry is not None and entry[0].receipt.generation_id == generation_id:
+                self._startup_projections.pop(account)
+                self._forget_startup_payload(account)
 
     @staticmethod
     def _validate_artifact_shape(artifact: RebuildArtifact, *, owned_graph: bool = False) -> None:
@@ -2693,6 +2966,33 @@ def verify_generation_values(generation, values):
         raise ProjectionValidationError("projection_digest_invalid")
 
 
+def _materialize_verified_projection(db, generation, check):
+    """Read projection data from an independently checked snapshot."""
+    from app.analytics.graph_analysis_facts import descriptor_values, read_verified_conversation
+    from app.analytics.projection_verification import read_projection_model
+
+    generation_id = generation["generation_id"]
+    account = generation["creator_account_id"]
+    raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? AND creator_account_id=?",
+                     (generation_id, account)).fetchone()
+    projection = read_projection_model(raw["document_json"])
+    if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+        descriptors = descriptor_values(item.model_dump(mode="json") for item in projection.analyzers)
+        messages = []
+        for metrics in projection.conversation_metrics:
+            conversation = read_verified_conversation(db, generation_id, metrics, descriptors, check)
+            messages.extend(item.enrichment for item, _ in conversation.rows)
+    elif db.execute("SELECT 1 FROM conversation_enrichment_refs WHERE generation_id=? AND creator_account_id=?",
+                    (generation_id, account)).fetchone():
+        from app.analytics.conversation_enrichment_unit_sql import verify_generation_units
+
+        _, _, messages = verify_generation_units(db, generation_id, account, check=check, materialize=True)
+    else:
+        return projection
+    check()
+    return projection.model_copy(update={"message_enrichments": messages})
+
+
 def recompute_generation(
     connection: sqlite3.Connection,
     generation_id: str,
@@ -2700,6 +3000,7 @@ def recompute_generation(
     check: Callable[[], None] | None = None,
     materialize_graph: bool = False,
     materialize_projection: bool = True,
+    retain_projection: bool = False,
     graph_validation=None,
     enrichment_validation=None,
     conversation_validation=None,
@@ -2715,6 +3016,7 @@ def recompute_generation(
         return _recompute_generation(connection, generation_id, check=check,
                                      materialize_graph=materialize_graph,
                                      materialize_projection=materialize_projection,
+                                     retain_projection=retain_projection,
                                      graph_validation=graph_validation,
                                      enrichment_validation=enrichment_validation,
                                      conversation_validation=conversation_validation)
@@ -2727,6 +3029,7 @@ def _recompute_generation(
     check: Callable[[], None] | None = None,
     materialize_graph: bool = False,
     materialize_projection: bool = True,
+    retain_projection: bool = False,
     graph_validation=None,
     enrichment_validation=None,
     conversation_validation=None,
@@ -2763,7 +3066,9 @@ def _recompute_generation(
         from app.analytics.graph_analysis_verification import verify_analysis
 
         return verify_analysis(connection, generation, projection_row, run_check,
-                               materialize_graph=materialize_graph, materialize_projection=materialize_projection)
+                               materialize_graph=materialize_graph,
+                               materialize_projection=materialize_projection or retain_projection)
+    want_projection = materialize_projection or retain_projection
     unit_exists = (
         connection.execute(
             """SELECT 1 FROM conversation_enrichment_refs
@@ -2779,11 +3084,11 @@ def _recompute_generation(
 
         enrichment_headers, components, messages = verify_generation_units(
             connection, generation_id, account_id, enrichment_validation,
-            check=run_check, materialize=materialize_projection,
+            check=run_check, materialize=want_projection,
         )
         verified_document = verify_projection_document(
             projection_row["document_json"], check=run_check,
-            enrichment_components=components,
+            enrichment_components=components, materialize=want_projection,
         )
         if (
             ENRICHMENT_UNIT_PIPELINE_REVISION
@@ -2809,27 +3114,18 @@ def _recompute_generation(
             raise ProjectionValidationError(
                 "conversation enrichment source time differs"
             )
+        first_source_at = verified_document.header.creator_metrics.active_from
         projection_digest = verified_document.digest
-        if materialize_projection:
-            compact_projection = AnalyticsProjection.model_validate_json(
-                projection_row["document_json"]
-            )
-            projection = compact_projection.model_copy(
-                update={"message_enrichments": messages}
-            )
+        if want_projection:
+            projection = verified_document.projection.model_copy(update={"message_enrichments": messages})
         else:
             projection = verified_document.header
-    elif materialize_projection:
-        projection = AnalyticsProjection.model_validate_json(
-            projection_row["document_json"]
-        )
-        run_check()
-        projection_digest = _projection_digest(projection)
     else:
         verified_document = verify_projection_document(
-            projection_row["document_json"], check=run_check
+            projection_row["document_json"], check=run_check, materialize=want_projection,
         )
-        projection = verified_document.header
+        projection = verified_document.projection if want_projection else verified_document.header
+        first_source_at = verified_document.first_source_at
         projection_digest = verified_document.digest
     run_check()
     if (
@@ -2982,6 +3278,7 @@ def _recompute_generation(
             startup_count('startup.cold_selection.peak_bytes', cold_selection.peak_bytes)
         return {
             "projection": projection,
+            "first_source_at": first_source_at,
             "nodes": nodes,
             "edges": edges,
             "projection_digest": projection_digest,

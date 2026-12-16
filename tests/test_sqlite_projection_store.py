@@ -1240,59 +1240,124 @@ async def _wait_for_lazy_projection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_open", [False, True])
-async def test_failed_report_upgrade_reports_error_and_requests_recovery(
+async def test_failed_report_upgrade_reports_error_and_retries_original_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_open: bool,
 ) -> None:
     from app.analytics.database import ReportUpgradeError
     from app.analytics.errors import ProjectionUnavailable
     from app.analytics.runtime import AnalyticsRuntime
     from app.services import insights_service
+    from app.analytics.retention_store import RetentionBoundLazySQLiteAnalyticsProjectionStore
+    from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture
 
-    repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
-    store = LazySQLiteAnalyticsProjectionStore(
-        tmp_path / "analytics.sqlite3", activation=repositories.projection_activation,
-        canonical_identity_reader=identity_reader(repositories),
+    fixture = make_fixture(tmp_path)
+    expected = fixture.pipeline.project_account(ACCOUNT).artifact.projection
+    original_identity = fixture.stores.database.store_identity()[:3]
+    fixture.stores.projections.close()
+    path = tmp_path / "analytics.sqlite3"
+    original_file = path.stat().st_ino
+    store = RetentionBoundLazySQLiteAnalyticsProjectionStore(
+        path, activation=fixture.repositories.projection_activation,
+        canonical_identity_reader=fixture.source.read_identity, clock=lambda: NOW,
     )
-    pipeline = AnalyticsPipeline(history_source_for(repositories), projections=store)
+    pipeline = AnalyticsPipeline(fixture.source, projections=store, clock=lambda: NOW)
     scheduler = InProcessProjectionScheduler(pipeline)
     runtime = AnalyticsRuntime(pipeline.source, pipeline, scheduler)
     loop = asyncio.get_running_loop()
     recovery_attempts: asyncio.Queue[bool] = asyncio.Queue()
-    initial_opens = 1 + int(fallback_open)
-    opens = quarantines = 0
-    quarantined = False
-
-    def quarantine():
-        nonlocal quarantines, quarantined
-        quarantines += 1
-        quarantined = True
+    opens = 0
+    failing = True
+    real_open = store._open_store
 
     def open_store():
-        nonlocal opens, quarantined
+        nonlocal opens
         opens += 1
-        if opens > initial_opens:
-            loop.call_soon_threadsafe(recovery_attempts.put_nowait, quarantined)
-        quarantined = False
+        if not failing:
+            return real_open()
+        if opens > 1:
+            loop.call_soon_threadsafe(recovery_attempts.put_nowait, path.stat().st_ino == original_file
+                                      if path.exists() else False)
         if fallback_open and opens == 1:
-            raise OSError("initial open failed")
+            raise OSError("fixture initial open failed")
         raise ReportUpgradeError("saved report migration incomplete")
 
     monkeypatch.setattr(store, "_open_store", open_store)
-    monkeypatch.setattr(store, "_quarantine_unlocked", quarantine)
     monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: runtime)
     try:
         with pytest.raises(ProjectionStorageUnavailable):
             await scheduler._ensure_projection_storage()
-        assert quarantines == int(fallback_open)
-        observed = []
+        assert path.stat().st_ino == original_file
         for _ in range(3):
             with pytest.raises(ProjectionUnavailable) as read:
-                await insights_service.active_projection("account-a")
-            did_quarantine = await asyncio.wait_for(recovery_attempts.get(), timeout=10)
-            observed.append((read.value.availability, did_quarantine))
-        assert observed == [("error", True)] * 3
+                await insights_service.active_projection(ACCOUNT)
+            assert read.value.availability == "error"
+            assert await asyncio.wait_for(recovery_attempts.get(), timeout=10)
+        failing = False
+        await scheduler._ensure_projection_storage()
+        assert store.database.store_identity()[:3] == original_identity
+        assert store.get(ACCOUNT) == expected
+        assert path.stat().st_ino == original_file
+        assert not list(tmp_path.glob(".*.quarantine*"))
     finally:
         assert await scheduler.close(timeout=5)
+
+
+@pytest.mark.parametrize("fault", ("file_identity", "validated_reader", "live_identity"))
+def test_operational_projection_open_retries_original_store(tmp_path, monkeypatch, fault):
+    from app.analytics.database import _AnalyticsMigrationRunner
+    from app.analytics.retention_store import RetentionBoundLazySQLiteAnalyticsProjectionStore
+    from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture
+
+    fixture = make_fixture(tmp_path)
+    expected = fixture.pipeline.project_account(ACCOUNT).artifact.projection
+    original_identity = fixture.stores.database.store_identity()[:3]
+    fixture.stores.projections.close()
+    path = tmp_path / "analytics.sqlite3"
+    original_file = path.stat().st_ino
+    store = RetentionBoundLazySQLiteAnalyticsProjectionStore(
+        path, activation=fixture.repositories.projection_activation,
+        canonical_identity_reader=fixture.source.read_identity, clock=lambda: NOW,
+    )
+    try:
+        with monkeypatch.context() as inject:
+            def fail(*args):
+                raise OSError("fixture storage observation failed")
+
+            if fault == "validated_reader":
+                validate = _AnalyticsMigrationRunner._validate_database
+                checked = False
+
+                def observe(connection):
+                    nonlocal checked
+                    validate(connection)
+                    checked = True
+
+                def fail_reader(connection):
+                    assert checked
+                    fail()
+
+                inject.setattr(_AnalyticsMigrationRunner, "_validate_database", staticmethod(observe))
+                inject.setattr(SQLiteAnalyticsProjectionStore, "_read_startup_generations", staticmethod(fail_reader))
+            else:
+                if fault == "live_identity":
+                    store.ensure_ready()
+                inject.setattr(store, "_file_identity_for_path", fail)
+
+            with pytest.raises(ProjectionStorageUnavailable):
+                if fault == "live_identity":
+                    store.get(ACCOUNT)
+                else:
+                    store.ensure_ready()
+            assert path.stat().st_ino == original_file
+            with pytest.raises(ProjectionStorageUnavailable):
+                store.get(ACCOUNT)
+        store.ensure_ready()
+        assert store.database.store_identity()[:3] == original_identity
+        assert store.get(ACCOUNT) == expected
+        assert path.stat().st_ino == original_file
+        assert not list(tmp_path.glob(".*.quarantine*"))
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

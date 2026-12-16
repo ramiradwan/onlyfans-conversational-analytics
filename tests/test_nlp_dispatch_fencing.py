@@ -418,7 +418,7 @@ def store_quarantined(m, p):
 
     def mark():
         try:
-            projections._mark_failed(projections._store, ACCOUNT)
+            projections._mark_failed(projections._store, ACCOUNT, quarantine=True)
         finally:
             done.set()
     threading.Thread(target=mark, daemon=True).start()
