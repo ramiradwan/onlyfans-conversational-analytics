@@ -1,5 +1,6 @@
 """Published SQLite findings, immutable filters and live source evidence."""
 
+from contextlib import contextmanager
 from uuid import uuid4
 from datetime import timedelta
 import json
@@ -131,6 +132,37 @@ def make_ready(tmp_path, request, now=NOW):
 @pytest.fixture
 def ready(tmp_path, request):
     yield from make_ready(tmp_path, request)
+
+
+@pytest.mark.parametrize("elapsed_ms", [
+    pytest.param(5_000 - 1, id="under-five-seconds"),
+    pytest.param(5_000 + 1, id="over-five-seconds"),
+])
+def test_findings_report_read_time_budget(ready, monkeypatch, elapsed_ms):
+    from app.analytics import query_execution
+
+    tick = 0.0
+    budget_type = query_execution.QuestionBudget
+    snapshots = ready.resources.source.history.database
+    read_snapshot = snapshots.read_snapshot
+
+    def timed_budget(limits, *, cancellation_check):
+        return budget_type(limits, cancellation_check=cancellation_check, monotonic=lambda: tick)
+
+    @contextmanager
+    def delayed_snapshot():
+        nonlocal tick
+        with read_snapshot() as db:
+            tick = elapsed_ms / 1_000
+            yield db
+
+    monkeypatch.setattr(query_execution, "QuestionBudget", timed_budget)
+    monkeypatch.setattr(snapshots, "read_snapshot", delayed_snapshot)
+    if elapsed_ms > 5_000:
+        with pytest.raises(query_execution.QuestionLimitExceeded):
+            ready.resources.findings(ready.policy, ready.request)
+    else:
+        assert ready.resources.findings(ready.policy, ready.request).publication == ready.publication
 
 
 def test_system_event_reclassification_invalidates_counts_until_maintenance(ready):
