@@ -38,7 +38,7 @@ _CAPACITY = {
         '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4',
     ),
 }
-_DURABLE_CATALOG_SHA256 = 'cc350a5a34379e86b7b094e5e7e6f004fe9a8db1fc42f92b6c4c15b1c604fcdb'
+_DURABLE_CATALOG_SHA256 = 'ff2e7fbce52c738aadf6b4b20a15172587f59242bb13782cc94988f042473309'
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
 

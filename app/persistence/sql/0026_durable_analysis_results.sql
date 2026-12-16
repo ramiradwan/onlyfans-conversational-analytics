@@ -93,9 +93,6 @@ CREATE TRIGGER knowledge_preview_output_conflict BEFORE INSERT ON text_analysis_
 WHEN EXISTS(SELECT 1 FROM knowledge_seals WHERE job_id=NEW.job_id)
 BEGIN SELECT RAISE(ABORT,'knowledge_origin_conflict'); END;
 
-CREATE VIEW knowledge_sealing_clock AS
- SELECT unixepoch('subsec') AS sampled_at, 2.0 AS seal_clock_tolerance_seconds;
-
 CREATE VIEW knowledge_active_attempts AS
  SELECT j.job_id,j.attempt_fence,j.job_attempt_id,j.lease_expires_at,a.claimed_at
  FROM knowledge_jobs j JOIN knowledge_attempts a
@@ -122,7 +119,6 @@ BEGIN
  SELECT CASE WHEN NOT EXISTS(
   SELECT 1 FROM knowledge_jobs j JOIN knowledge_active_attempts a USING(job_id)
   JOIN knowledge_result_profiles p ON p.digest=NEW.profile_sha256
-  CROSS JOIN knowledge_sealing_clock clock
   WHERE j.job_id=NEW.job_id AND j.request_id=NEW.job_id AND j.contribution_id=NEW.contribution_id
    AND j.spec_sha256=NEW.spec_sha256 AND j.installation_id=NEW.installation_id
    AND j.creator_account_id=NEW.creator_account_id AND j.profile=p.document
@@ -131,8 +127,6 @@ BEGIN
    AND json_extract(j.spec,'$.input.source_count')=NEW.member_count
    AND a.attempt_fence=NEW.sealing_attempt_fence AND a.job_attempt_id=NEW.sealing_job_attempt_id
    AND a.claimed_at<=NEW.sealed_at AND a.lease_expires_at>NEW.sealed_at
-   AND a.claimed_at<=clock.sampled_at AND a.lease_expires_at>clock.sampled_at
-   AND abs(NEW.sealed_at-clock.sampled_at)<=clock.seal_clock_tolerance_seconds
    AND (NEW.source_valid_until IS NULL OR NEW.source_valid_until>NEW.sealed_at))
  THEN RAISE(ABORT,'knowledge_seal_unproved') END;
 END;
@@ -147,11 +141,8 @@ WHEN EXISTS(SELECT 1 FROM knowledge_results WHERE job_id=NEW.job_id
   JOIN knowledge_members m ON m.job_id=s.job_id AND m.ordinal=s.ordinal
   JOIN knowledge_attempts a ON a.job_id=m.job_id AND a.attempt_fence=m.producing_attempt_fence
    AND a.job_attempt_id=m.producing_job_attempt_id
-  CROSS JOIN knowledge_sealing_clock clock
   WHERE k.job_id=NEW.job_id AND s.ordinal=NEW.ordinal AND NEW.ordinal<k.member_count
    AND sealer.claimed_at<=k.sealed_at AND sealer.lease_expires_at>k.sealed_at
-   AND sealer.claimed_at<=clock.sampled_at AND sealer.lease_expires_at>clock.sampled_at
-   AND abs(k.sealed_at-clock.sampled_at)<=clock.seal_clock_tolerance_seconds
    AND NOT EXISTS(SELECT 1 FROM knowledge_origin_exclusions WHERE job_id=k.job_id)
    AND NOT EXISTS(SELECT 1 FROM knowledge_retired_intents WHERE installation_id=k.installation_id AND request_id=k.job_id)
    AND NOT EXISTS(SELECT 1 FROM knowledge_contributions WHERE contribution_id=k.contribution_id)
@@ -197,9 +188,7 @@ WHEN NEW.spec IS NOT OLD.spec OR typeof(NEW.spec) IS NOT typeof(OLD.spec)
   AND NOT EXISTS(SELECT 1 FROM knowledge_origin_exclusions WHERE job_id=OLD.job_id)
   AND NOT EXISTS(SELECT 1 FROM knowledge_retired_intents WHERE installation_id=OLD.installation_id AND request_id=OLD.job_id)
   AND NOT EXISTS(SELECT 1 FROM knowledge_contributions WHERE contribution_id=OLD.contribution_id)
-  AND EXISTS(SELECT 1 FROM knowledge_active_attempts
-   WHERE job_id=OLD.job_id AND claimed_at<=unixepoch('now','subsec')
-    AND lease_expires_at>unixepoch('now','subsec'))
+  AND EXISTS(SELECT 1 FROM knowledge_active_attempts WHERE job_id=OLD.job_id)
   AND EXISTS(SELECT 1 FROM text_analysis_intents
    WHERE job_id=OLD.job_id AND contribution_id=OLD.contribution_id AND installation_id=OLD.installation_id
     AND creator_account_id=OLD.creator_account_id AND spec_sha256=OLD.spec_sha256

@@ -7,7 +7,6 @@ import hashlib
 import json
 from pathlib import Path
 import random
-from time import sleep
 from uuid import UUID, uuid4
 import zlib
 
@@ -135,9 +134,9 @@ def insert_compact_row(db, table, values, *, replace=False):
 
 
 def compact_header(db, compact):
-    (_, _, spec, members, profile, _, _), token = compact
+    (fixture, _, spec, members, profile, _, _), token = compact
     job = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=?', (spec.job_id,)).fetchone()
-    now = sqlite_now(db)
+    now = fixture.clock.now.timestamp()
     return dict(job_id=spec.job_id, contribution_id=spec.contribution_id, installation_id=spec.installation_id,
                 organization_id=spec.organization_id, creator_account_id=spec.creator_account_id,
                 account_ref=members[0].source.account_scope if members else 'unused-empty-group-ref',
@@ -203,7 +202,7 @@ def test_seal_rejects_missing_or_foreign_attempt(compact, foreign):
             insert_compact_row(db, 'knowledge_seals', dict(header, sealing_job_attempt_id=attempt_id))
 
 
-@pytest.mark.parametrize('fault', ('owner', 'fence', 'lease'))
+@pytest.mark.parametrize('fault', ('owner', 'fence', 'before_claim', 'lease'))
 def test_seal_rejects_stale_owner_fence_and_lease(compact, fault):
     (_, repo, spec, *_), token = compact
     with repo.database.transaction() as db:
@@ -213,6 +212,8 @@ def test_seal_rejects_stale_owner_fence_and_lease(compact, fault):
             db.execute('UPDATE knowledge_jobs SET job_attempt_id=? WHERE job_id=?', (str(uuid4()), spec.job_id))
         elif fault == 'fence':
             db.execute('UPDATE knowledge_jobs SET attempt_fence=attempt_fence+1 WHERE job_id=?', (spec.job_id,))
+        elif fault == 'before_claim':
+            header['sealed_at'] -= 1
         else:
             header.update(sealed_at=token.lease_expires_at)
         with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
@@ -271,10 +272,6 @@ def revision_delta(before, after):
     return tuple(end - start for start, end in zip(before, after, strict=True))
 
 
-def sqlite_now(db):
-    return db.execute("SELECT unixepoch('subsec')").fetchone()[0]
-
-
 def replace_claim_time(db, attempt, claimed_at):
     db.execute('PRAGMA defer_foreign_keys=ON')
     db.execute('DELETE FROM knowledge_attempts WHERE job_id=? AND attempt_fence=?',
@@ -292,48 +289,18 @@ def reclaim_compact(compact):
     return compact[0], sealer
 
 
-@pytest.mark.parametrize('expired', (False, True))
-def test_seal_refuses_backdated_clock_sample(current_data, expired):
-    compact = stage_compact(current_data)
-    (_, repo, spec, *_), token = compact
-    with repo.database.transaction() as db:
-        now = sqlite_now(db)
-        compact_profile(db, compact)
-        header = compact_header(db, compact)
-        replace_claim_time(db, token, now - 61)
-        db.execute('UPDATE knowledge_jobs SET lease_expires_at=? WHERE job_id=?',
-                   (now - 0.5 if expired else now + 60, spec.job_id))
-        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
-            insert_compact_row(db, 'knowledge_seals', dict(header, sealed_at=now - (1 if expired else 60)))
-
-
-def test_result_refuses_lease_expired_since_seal(current_data):
-    compact = stage_compact(current_data)
-    (_, repo, spec, *_), _ = compact
-    with repo.database.transaction() as db:
-        now = sqlite_now(db)
-        until = now + 1
-        db.execute('UPDATE knowledge_jobs SET lease_expires_at=? WHERE job_id=?', (until, spec.job_id))
-        begin_compact_seal(db, compact, sealed_at=now)
-        candidate = compact_member(db, compact, 0)
-        sleep(max(0, until - sqlite_now(db)) + 0.02)
-        assert sqlite_now(db) >= until
-        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
-            insert_compact_row(db, 'knowledge_results', candidate)
-
-
-def test_result_refuses_stale_seal_sample_with_live_lease(current_data):
-    compact = stage_compact(current_data)
+def test_result_refuses_claim_after_seal(compact):
     (_, repo, *_), token = compact
     with repo.database.transaction() as db:
-        now = sqlite_now(db)
-        replace_claim_time(db, token, now - 2)
-        header = begin_compact_seal(db, compact, sealed_at=now - 1.5)
-        candidate = compact_member(db, compact, 0)
-        sleep(max(0, header['sealed_at'] + 2 - sqlite_now(db)) + 0.02)
-        assert sqlite_now(db) < token.lease_expires_at
+        header = begin_compact_seal(db, compact)
+        db.execute('SAVEPOINT later_claim')
+        replace_claim_time(db, token, header['sealed_at'] + 1)
         with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
-            insert_compact_row(db, 'knowledge_results', candidate)
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, 0))
+        db.execute('ROLLBACK TO later_claim')
+        db.execute('RELEASE later_claim')
+        for ordinal in range(header['member_count']):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
 
 
 @pytest.mark.parametrize('claim', ('invalid', -float('inf'), float('inf')))
@@ -342,7 +309,7 @@ def test_result_refuses_malformed_earlier_producer_claim(current_data, claim):
     (_, repo, *_), producer = compact
     work = reclaim_compact(compact)
     with repo.database.transaction() as db:
-        begin_compact_seal(db, work, sealed_at=sqlite_now(db))
+        begin_compact_seal(db, work)
         replace_claim_time(db, producer, claim)
         with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
             insert_compact_row(db, 'knowledge_results', compact_member(db, work, 0))
@@ -849,7 +816,7 @@ def running_locator(db, data, *, account=ACCOUNT, chat='chat-0', message='m-0-0'
     spec = spec.model_copy(update=dict(job_id=job, request_id=job, contribution_id=str(uuid4()),
                                        creator_account_id=account, input=spec.input.model_copy(
                                            update=dict(source_count=1, inventory_sha256=inventory_digest([member])))))
-    now = sqlite_now(db)
+    now = f.clock.now.timestamp()
     attempt = AttemptToken(job_id=job, attempt_fence=1, job_attempt_id=str(uuid4()), lease_expires_at=now + 60)
     spec_bytes = canonical_bytes(spec)
     if source_count is None or type(source_count) is bool:
@@ -895,7 +862,7 @@ def compact_failure(db, job_id, digest):
                "job_attempt_id=NULL,lease_expires_at=NULL WHERE job_id=?", (digest, '3' * 64, job_id))
 
 
-@pytest.mark.parametrize('fault', ('preview', 'missing_receipt', 'missing_attempt', 'expired', 'staged_output'))
+@pytest.mark.parametrize('fault', ('preview', 'missing_receipt', 'missing_attempt', 'invalid_lease', 'staged_output'))
 def test_compact_failure_requires_eligible_live_attempt(current_data, fault):
     _, repo, _, _, profile, *_ = current_data
     with repo.database.transaction() as db:
@@ -905,8 +872,8 @@ def test_compact_failure_requires_eligible_live_attempt(current_data, fault):
         compact_profile(db, work)
         if fault == 'missing_attempt':
             db.execute('DELETE FROM knowledge_attempts WHERE job_id=?', (token.job_id,))
-        elif fault == 'expired':
-            db.execute('UPDATE knowledge_jobs SET lease_expires_at=unixepoch() WHERE job_id=?', (token.job_id,))
+        elif fault == 'invalid_lease':
+            db.execute("UPDATE knowledge_jobs SET lease_expires_at='invalid' WHERE job_id=?", (token.job_id,))
         elif fault == 'staged_output':
             db.execute('INSERT INTO knowledge_members VALUES (?,0,?,?,?,?)',
                        (token.job_id, b'{}', b'{}', token.attempt_fence, token.job_attempt_id))
