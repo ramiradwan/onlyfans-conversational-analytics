@@ -127,7 +127,7 @@ def rows(database, table):
 def contribution_bytes(x):
     with x.repository.database.read() as db:
         return tuple(tuple(row) for row in db.execute(
-            'SELECT job_id,ordinal,document FROM knowledge_members ORDER BY job_id,ordinal'
+            'SELECT job_id,ordinal,payload FROM knowledge_results ORDER BY job_id,ordinal'
         ))
 
 
@@ -230,7 +230,7 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
                 assert saved.profile_sha256 == x.profile.identity_digest()
                 assert saved.job_id == job and saved.contribution_id == contribution
                 assert b'Hidden source' not in frame
-                assert not rows(x.repository.database, 'knowledge_contributions')
+                assert not rows(x.repository.database, 'knowledge_seals')
                 with service.dependencies.findings.database.read() as db:
                     assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
                     assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
@@ -238,7 +238,7 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
                 enable = command(x, current=execution_service().read_current(x.http_policy()))
                 await retain(client, 'enrollment_command', enable.command_key, enable)
                 enabled = await post(client, EXECUTION, enable.model_dump(mode='json'))
-                await eventually(lambda: len(rows(x.repository.database, 'knowledge_contributions')) == 2)
+                await eventually(lambda: len(rows(x.repository.database, 'knowledge_seals')) == 2)
                 pause = command(x, 'pause', current=execution_service().read_current(x.http_policy()))
                 await retain(client, 'enrollment_command', pause.command_key, pause)
                 paused = await post(client, EXECUTION, pause.model_dump(mode='json'))

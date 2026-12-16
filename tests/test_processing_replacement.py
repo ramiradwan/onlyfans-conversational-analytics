@@ -73,7 +73,7 @@ def test_busy_worker_leaves_no_reader_or_writer_and_stops_cleanly(turn_sources):
     # The fixture worker asserts that the callback is clear before delivering a reply.
     assert len(results) == 1 and results[0].endswith('test_nlp_processing_publication.py')
     with x.repository.database.read() as db:
-        assert db.execute("SELECT COUNT(*) FROM knowledge_jobs WHERE state='committed'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM knowledge_seals").fetchone()[0] == 0
     # The unsealed attempt retains its lease across the worker stop.
     x.f.clock.now += timedelta(seconds=121)
     stop.clear()

@@ -19,7 +19,7 @@ from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.nlp_dependencies import DependencyPersistence
 from app.persistence.retention import CreatorVaultRetention
 from tests.continuous_analytics_fixture import ACCOUNT, insert_message, advance
-from tests.test_knowledge_contributions import data, seal, _positive
+from tests.test_knowledge_contributions import data, durable_frame, seal, seal_legacy, _positive
 from tests.test_nlp_canonical_execution import execution as licensed_execution, authority_basis
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
@@ -32,7 +32,7 @@ def test_current_enrollment_guard_fences_replacement_without_narrowing_saved_sco
     x=licensed_execution()
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     with x.repository.database.read() as db:
-        manifest=x.repository.get_committed(db.execute('SELECT contribution_id FROM knowledge_contributions').fetchone()[0],policy=x.policy)
+        manifest=x.repository.get_committed(db.execute('SELECT contribution_id FROM knowledge_seals').fetchone()[0],policy=x.policy)
     refs=((manifest.contribution_id,record_digest(manifest)),)
     x.runner.findings.mode(ACCOUNT,'paused')
     coordinator=RecoveryCoordinator(x.repository,DependencyPersistence(x.auth),x.f.source,x.f.stores.projections,
@@ -162,7 +162,7 @@ def test_recover_pinned_members_after_loss_without_dispatch_or_graph(data, polic
     assert bool(selected.recovery['normalization']) is policy_supported
     with f.stores.database.read_snapshot() as db:
         assert _report_state(db, account_ref(ACCOUNT), selected, f.clock.now)['scan_complete']
-    expected = {member.location.message_id: hashlib.sha256(raw).hexdigest() for member, raw in zip(members, frames)}
+    expected = {member.location.message_id: hashlib.sha256(durable_frame(raw)).hexdigest() for member, raw in zip(members, frames)}
     with f.stores.database.read() as db:
         assert dict(db.execute("SELECT message_id,record_sha256 FROM nlp_report_sources WHERE status='record'")) == expected
         assert {r[0] for r in db.execute("SELECT contribution_id FROM nlp_report_sources WHERE status='record'")} == {
@@ -217,7 +217,7 @@ def test_full_projection_loss_recovers_paused_current_population_and_literals(da
     assert output['literal_availability'] == 'current'
     with f.stores.database.read() as db:
         assert {r[0] for r in db.execute("SELECT record_sha256 FROM nlp_report_sources WHERE status='record'")} == {
-            hashlib.sha256(raw).hexdigest() for raw in frames}
+            hashlib.sha256(durable_frame(raw)).hexdigest() for raw in frames}
         assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] == 3
         assert not db.execute('SELECT 1 FROM projection_generations').fetchone()
         from app.nlp.normalization import subject_key
@@ -236,7 +236,7 @@ def test_full_projection_loss_recovers_paused_current_population_and_literals(da
                 assert keys_by_id.setdefault(identifier, key) == key
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert record_digest(repo.get_committed(spec.contribution_id, policy=policy)) == refs[0][1]
-    assert [m['record_utf8'].encode() for m in repo.export_document(spec.contribution_id, policy=policy)['members']] == frames
+    assert [m['record_utf8'].encode() for m in repo.export_document(spec.contribution_id, policy=policy)['members']] == [durable_frame(raw) for raw in frames]
     from app.analytics.pipeline import AnalyticsPipeline
     from app.analytics.query_runtime import QuestionResources
     from app.models.insights import FindingsRequest, FindingsCategoryFilter
@@ -377,7 +377,7 @@ def test_whole_pinned_selection_conflicts_or_keeps_every_exact_origin(data, iden
         c.finish(ticket)
         with repo.database.read() as db:
             assert len(_canonical(db, ACCOUNT, {}).recovery['references']) == 2
-            assert db.execute('SELECT count(*) FROM knowledge_members').fetchone()[0] == 4
+            assert db.execute('SELECT count(*) FROM knowledge_results').fetchone()[0] == 4
         with c.projections.database.read() as db:
             assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='record'").fetchone()[0] == 2
 
@@ -446,36 +446,85 @@ def test_real_dependency_mutations_share_visibility_gate_across_facades(data, li
 @pytest.mark.parametrize('damage', ['malformed', 'extra', 'digest', 'source'])
 def test_recovery_refuses_damaged_captured_members_before_publication(data, damage, monkeypatch):
     from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from app.nlp import v2
     from tests.test_report_maintenance import Lifecycle
 
     c, refs = prepare(data)
-    f, repo, _, _, profile, frames, _ = data
+    f, repo, _, _, profile, _, _ = data
     c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
     maintenance = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
     recovery_children = maintenance._recovery_children
+    read_record = v2.read_record
+    decode_attempts = []
 
     def damaged(*args):
         children, related = recovery_children(*args)
-        child, = children.values()
-        row = dict(child.result.sources[0])
+        key, = children
+        child = children[key]
+        first, second = child.result.sources
+        row = dict(first)
         if damage == 'malformed':
-            row['record'] = b'{'
+            row['payload'] = b'{'
         elif damage == 'extra':
-            row['record'] = json.dumps(dict(json.loads(frames[0]), extra=True)).encode()
+            row['payload'] = json.dumps(dict(json.loads(row['payload']), extra=True)).encode()
         elif damage == 'digest':
-            row['record'] += b' '
+            row['payload'] += b' '
         else:
-            row['message_id'] = child.result.sources[1]['message_id']
-        children[child.result.origin.header['contribution_id']] = replace(
-            child, result=replace(child.result, sources=(row, *child.result.sources[1:])))
+            row['message_id'] = second['message_id']
+        children[key] = replace(child, result=replace(child.result, sources=(row, second)))
+
+        def watch_decode(frame, **kwargs):
+            if frame == row['payload']:
+                decode_attempts.append(None)
+            return read_record(frame, **kwargs)
+
+        patch.setattr(v2, 'read_record', watch_decode)
         return children, related
 
     with monkeypatch.context() as patch:
         patch.setattr(maintenance, '_recovery_children', damaged)
-        assert maintenance.run(ACCOUNT).reason == 'report_recovery_invalid'
+        result = maintenance.run(ACCOUNT)
+        assert not decode_attempts
+        assert result.reason == 'report_recovery_invalid'
     with f.stores.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+    assert maintenance.run(ACCOUNT).findings == 4
+
+
+@pytest.mark.parametrize('damage', ['malformed', 'extra', 'digest', 'source'])
+def test_recovery_refuses_damaged_stored_members_before_publication(data, damage):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance, ReportMaintenanceRefused
+    from tests.test_report_maintenance import Lifecycle
+
+    c, refs = prepare(data)
+    f, repo, _, _, profile, _, _ = data
+    c.begin(ACCOUNT, profile, refs, intent=str(uuid4()), normalization=_POLICY_BYTES)
+    maintenance = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    with repo.database.read() as db:
+        first, second = db.execute('SELECT payload,message_id FROM knowledge_results ORDER BY ordinal').fetchall()
+    column, original, untrusted = {
+        'malformed': ('payload', first['payload'], b'{'),
+        'extra': ('payload', first['payload'], json.dumps(dict(json.loads(first['payload']), extra=True)).encode()),
+        'digest': ('payload', first['payload'], first['payload'] + b' '),
+        'source': ('message_id', first['message_id'], second['message_id']),
+    }[damage]
+
+    def replace_evidence(value):
+        with repo.database.transaction() as db:
+            trigger = db.execute("SELECT sql FROM sqlite_master WHERE name='knowledge_result_fixed'").fetchone()[0]
+            db.execute('DROP TRIGGER knowledge_result_fixed')
+            db.execute(f'UPDATE knowledge_results SET {column}=? WHERE ordinal=0', (value,))
+            db.execute(trigger)
+
+    replace_evidence(untrusted)
+    with repo.database.read() as db, pytest.raises(ReportMaintenanceRefused, match='report_recovery_invalid'):
+        maintenance._recovery_children(db, ACCOUNT, {'references': refs}, {}, repo._budget(), True)
+    assert maintenance.run(ACCOUNT).reason == 'report_selection_unavailable'
+    with f.stores.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+    replace_evidence(original)
     assert maintenance.run(ACCOUNT).findings == 4
 
 
@@ -655,7 +704,7 @@ def test_compact_recovery_rebuild_matches_legacy(tmp_path, monkeypatch):
             with repo.database.transaction() as db:
                 manifest = insert_readable_compact(db, staged)
         else:
-            _, manifest = seal(data)
+            _, manifest = seal_legacy(data)
         export = repo.export_document(spec.contribution_id, policy=policy)
         refs = ((manifest.contribution_id, record_digest(manifest)),)
         with repo.database.transaction() as db:

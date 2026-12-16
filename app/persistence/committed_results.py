@@ -209,8 +209,7 @@ class ResultReader:
             if budget is not None:
                 budget.check()
             frame = row['payload']
-            _check(type(frame) is bytes and 0 < len(frame) <= v2.MAX_RECORD_BYTES and sha(frame) == identity.record_sha256,
-                   'knowledge_member_corrupt')
+            _check(_compact_payload_matches(frame, identity), 'knowledge_member_corrupt')
         stored = self.db.execute('SELECT document FROM knowledge_result_profiles WHERE digest=?',
                                  (seal.profile_sha256,)).fetchone()
         try:
@@ -239,6 +238,14 @@ class ResultReader:
         if origin.proof is not None:
             return OriginRows(origin, tuple(rows), None, origin.spec)
         return OriginRows(origin, tuple(rows), origin.job['profile'], origin.spec)
+
+    def capture_promotion(self, job_id, budget):
+        """Read back a new group while its execution rows still prove it."""
+        header = self.db.execute('SELECT * FROM knowledge_seals WHERE job_id=?', (job_id,)).fetchone()
+        _check(header is not None, 'knowledge_contribution_unavailable')
+        proof = self._verify_compact(header, budget)
+        origin = Origin(header, None, True, spec=proof.spec, proof=proof)
+        return self.capture(origin)
 
     def capture(self, origin, *, budget=None, limit=MAX_MEMBERS):
         if origin is None or origin.error is not None:
@@ -423,13 +430,20 @@ def _legacy_members(rows, spec):
         yield SealedMember(member, identity, frame, row['participant_id'])
 
 
+def _compact_payload_matches(frame, identity):
+    return type(frame) is bytes and 0 < len(frame) <= v2.MAX_RECORD_BYTES and sha(frame) == identity.record_sha256
+
+
 def _compact_members(rows, seal, profile, source_guard):
     for row, identity in zip(rows, seal.members, strict=True):
-        frame = row['payload']
         try:
+            frame = row['payload']
+            _check(row['job_id'] == seal.job_id
+                   and all(row[name] == getattr(identity, name) for name in SealMember.model_fields)
+                   and _compact_payload_matches(frame, identity), 'knowledge_member_corrupt')
             record = v2.read_record(frame, profile=profile)
             _check(json.loads(frame)['schema_version'] == 'nlp-result.v4', 'knowledge_member_corrupt')
-        except (TypeError, ValueError):
+        except (IndexError, KeyError, TypeError, ValueError):
             raise ValueError('knowledge_member_corrupt') from None
         location = (identity.conversation_id, identity.message_id)
         binding = source_guard.stored_binding(seal.creator_account_id, location, identity.participant_id,

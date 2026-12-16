@@ -190,10 +190,10 @@ class FindingsRunner:
             self.findings.abandon(claim, work.terminal_reason)
             return None, True, False
         if work.sealed or work.staged_record is not None:
+            frame, record = self.canonical_execution.seal(work, connections=connections)
             if not work.sealed:
-                self.canonical_execution.seal(work, connections=connections)
                 self._notify_source_committed(account_id)
-            return None, True, self._finish_claim(claim, work.staged_record, work.validated_record, connections=connections)
+            return None, True, self._finish_claim(claim, frame, record, connections=connections)
         if any(len(original.text)>component.max_source_codepoints for component in profile.components):
             self.canonical_execution.finish_without_output(work, 'unsupported_input')
             self._notify_source_committed(account_id)
@@ -276,7 +276,7 @@ class FindingsRunner:
             self._notify_source_committed(account_id)
             self.findings.abandon(pending.claim,'record_limit')
             return True
-        self.canonical_execution.seal(pending.work, frame, connections=pending.connections)
+        frame, record = self.canonical_execution.seal(pending.work, frame, connections=pending.connections)
         self._notify_source_committed(account_id)
         pending.done = self._finish_claim(pending.claim, frame, record, connections=pending.connections)
         return True

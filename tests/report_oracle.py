@@ -108,7 +108,7 @@ SELECT s.enrollment_id,p.profile,s.state,e.state FROM findings_selections AS s
 """
 
 _CHILDREN = """
-SELECT s.message_id,s.document,j.state,t.terminal_reason,m.document,j.committed_at,j.job_id
+SELECT s.message_id,s.document,j.state,t.terminal_reason,m.document,j.committed_at,j.job_id,NULL
   FROM knowledge_sources AS s
   JOIN knowledge_jobs AS j ON j.job_id=s.job_id
   JOIN text_analysis_intents AS t ON t.job_id=j.job_id
@@ -116,6 +116,14 @@ SELECT s.message_id,s.document,j.state,t.terminal_reason,m.document,j.committed_
  WHERE s.creator_account_id=? AND t.enrollment_id=? AND t.authority_kind='license'
    AND (j.state='failed' OR (j.state='committed' AND EXISTS (SELECT 1 FROM knowledge_contributions AS k
         WHERE k.job_id=j.job_id)))
+UNION ALL
+SELECT r.message_id,json_object('source',json_extract(r.payload,'$.source')),t.state,t.terminal_reason,
+       r.payload,k.sealed_at,k.job_id,p.document
+  FROM knowledge_results AS r
+  JOIN knowledge_seals AS k USING(job_id)
+  JOIN text_analysis_intents AS t USING(job_id)
+  JOIN knowledge_result_profiles AS p ON p.digest=k.profile_sha256
+ WHERE r.creator_account_id=? AND t.enrollment_id=? AND t.authority_kind='license' AND t.state='committed'
 """
 
 
@@ -143,18 +151,21 @@ def report(connection, account_id, cut, *, scan_complete=True):
     if not any(item['task'] == 'concept_mentions' for item in profile['bindings']):
         return {'availability': 'unavailable', 'reason': 'task_not_declared'}
     children = {}
-    for row in connection.execute(_CHILDREN, (account_id, enrollment_id)):
+    for row in connection.execute(_CHILDREN, (account_id, enrollment_id, account_id, enrollment_id)):
         children.setdefault(row[0], []).append(tuple(row))
     counts, low, high, unrepresentable = dict.fromkeys(COVERAGE, 0), None, None, 0
     events = {}
     for row, sent, bound in incoming_inventory(connection, account_id, cut):
-        current = sorted((child for child in children.get(row[1], ()) if json.loads(bytes(child[1]))['source'] == bound),
+        current = sorted((child for child in children.get(row[1], ()) if json.loads(child[1])['source'] == bound),
                          key=lambda child: (child[5] is None, child[5] or 0, child[6]))
         committed = [child for child in current if child[2] == 'committed']
         failed = [child for child in current if child[2] == 'failed']
         if committed:
             record = json.loads(bytes(committed[0][4]))
-            if record['source'] != bound or record['profile'] != profile:
+            profile_bytes = committed[0][7]
+            saved_profile = json.loads(profile_bytes) if profile_bytes is not None else record['profile']
+            if (record['source'] != bound or saved_profile != profile or
+                    (profile_bytes is not None and record['profile_sha256'] != hashlib.sha256(profile_bytes).hexdigest())):
                 raise ValueError('record not bound to the live message')
             payload = _mentions(record)
             outcome = payload['outcome']

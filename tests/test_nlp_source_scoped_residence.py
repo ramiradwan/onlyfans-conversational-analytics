@@ -1,8 +1,8 @@
 """A residence's registered children with every account scan refused."""
 import pytest
 
-from app.models.knowledge_contributions import JobSpec, SourceScopedJobSpec
-from app.persistence.contributions import _load
+from app.models.knowledge_contributions import SourceScopedJobSpec
+from app.persistence.committed_results import ResultReader
 from tests.continuous_analytics_fixture import ACCOUNT
 from tests.test_nlp_canonical_execution import authority_basis, execution, rows  # noqa: F401
 from tests.test_nlp_shared_residence import retained, saved_records, turn_sources  # noqa: F401
@@ -18,9 +18,11 @@ def test_a_residence_prepares_commits_and_replays_children_without_an_account_sc
     before = x.runner.findings.state(ACCOUNT)
     assert x.runner.process_batch(ACCOUNT)
     assert len(saved_records(x)) == 2
-    jobs = rows(x, 'knowledge_jobs')
-    assert len(jobs) == 2 and all(job['state'] == 'committed' for job in jobs)
-    assert all(type(_load(JobSpec, bytes(job['spec']))) is SourceScopedJobSpec for job in jobs)
+    seals = rows(x, 'knowledge_seals')
+    assert len(seals) == 2 and not rows(x, 'knowledge_jobs')
+    with x.repository.database.read() as db:
+        reader = ResultReader(db)
+        assert all(type(reader.locate(seal['job_id'], by_job=True).spec) is SourceScopedJobSpec for seal in seals)
     with x.f.stores.database.read() as db:
         assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state='done'").fetchone()[0] == 2
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()

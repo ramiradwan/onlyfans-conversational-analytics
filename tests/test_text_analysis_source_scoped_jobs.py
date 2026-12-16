@@ -9,7 +9,9 @@ from app.models.knowledge_contributions import (
     JobSpec, SourceScopedInput, SourceScopedJobSpec, inventory_digest, record_digest,
 )
 from app.models.text_analysis_jobs import EnrollmentIntent, ExecutionParameters, SourceScopedPlan
+from app.nlp import v2
 from app.nlp.profiles import canonical_bytes
+from app.persistence.committed_results import ResultReader
 from app.persistence.contributions import _load
 from tests.continuous_analytics_fixture import ACCOUNT, advance, insert_message
 from tests.test_text_analysis_jobs import (  # noqa: F401
@@ -54,6 +56,10 @@ def stored_spec(x, job_id):
     with x.repo.database.read() as db:
         row = db.execute('SELECT spec,spec_sha256 FROM knowledge_jobs WHERE job_id=?', (job_id,)).fetchone()
         intent = db.execute('SELECT spec_sha256 FROM text_analysis_intents WHERE job_id=?', (job_id,)).fetchone()
+        if row is None:
+            origin = ResultReader(db).locate(job_id, by_job=True)
+            assert origin.error is None
+            return canonical_bytes(origin.spec), origin.header['spec_sha256'], intent[0]
     return bytes(row[0]), row[1], intent[0]
 
 
@@ -74,7 +80,8 @@ def test_a_registered_child_prepares_commits_and_exports_without_an_account_scan
     assert canonical_bytes(spec) == raw and record_digest(spec) == digest == intent_digest == manifest.scope_sha256
     baseline = replace(x.policy, text_analysis_authority=None, text_analysis_fence=None)
     saved = x.repo.export_document(child.contribution_id, policy=baseline)
-    assert saved['members'][0]['record_utf8'].encode() == x.frames[0]
+    assert saved['members'][0]['record_utf8'].encode() == v2.encode_record(
+        v2.read_record(x.frames[0]), reference_profile=True)
     assert calls == []
 
 
@@ -224,8 +231,31 @@ def test_upgrade_preserves_a_v1_child_and_enables_v2(tmp_path, monkeypatch, requ
     with x.repo.database.read() as db:
         assert db.execute('SELECT count(*) FROM text_analysis_intents').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] == 0
-    old = prepare_child(x, enrollment, x.plan)
-    seal_child(x, old)
+    from app.persistence import contributions
+    from tests.test_knowledge_contributions import write_legacy_fixture
+
+    def old_capacity(db, table):
+        jobs, used = x.repo._scan_capacity(db)
+        return dict(live_jobs=jobs, live_bytes=used, storage_units=used, exempt_bytes=0)
+
+    def old_job(db, job_id, policy):
+        row = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=?', (job_id,)).fetchone()
+        spec = _load(JobSpec, row['spec'])
+        x.repo._scope(policy, spec)
+        return row, spec, x.profile
+
+    with monkeypatch.context() as patch:
+        patch.setattr(contributions, 'capacity_values', old_capacity)
+        patch.setattr(ResultReader, 'locate', lambda *args, **kwargs: None)
+        patch.setattr(x.repo, '_job', old_job)
+        old = prepare_child(x, enrollment, x.plan)
+        from tests.test_text_analysis_jobs import activate
+
+        activate(x, old)
+        with x.held() as current, x.repo.database.transaction() as db:
+            token = x.repo.claim_attempt_in(db, old.job_id, expected_fence=0, lease_seconds=60, policy=current)
+            x.repo.stage_member_in(db, token, 0, x.frames[0], policy=current)
+            write_legacy_fixture(db, x.repo, token, current)
     identity = stored_spec(x, old.job_id)
     # Result reads expect the migrated catalog, so the stored row is compared across the upgrade.
     query = 'SELECT * FROM knowledge_contributions WHERE contribution_id=?'

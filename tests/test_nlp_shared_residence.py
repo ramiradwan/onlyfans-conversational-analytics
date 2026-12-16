@@ -257,18 +257,18 @@ def test_canonical_runner_without_adapter_override_and_replay_no_open(retained,e
         x.f.clock.now += timedelta(seconds=121)
     else:
         assert x.runner.process_batch(ACCOUNT, maximum=1)
-        assert rows(x,'knowledge_jobs')[0]['state']=='committed'
-        raw = bytes(rows(x,'knowledge_members')[0]['document'])
+        assert rows(x,'text_analysis_intents')[0]['state']=='committed'
+        raw = bytes(rows(x,'knowledge_results')[0]['payload'])
         with x.f.stores.database.read() as db:
             assert db.execute("SELECT record_digest FROM nlp_jobs WHERE state='done'").fetchone()[0] == hashlib.sha256(raw).hexdigest()
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
-        x.runner.findings.retry(ACCOUNT,rows(x,'knowledge_sources')[0]['source_ref'])
+        x.runner.findings.retry(ACCOUNT,rows(x,'knowledge_results')[0]['source_ref'])
     opened = names(e).count('open')
     assert opened == 1
     monkeypatch.setattr(e.service, 'ready', lambda *args, **kwargs: False)
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     assert names(e).count('open') == opened
-    assert rows(x,'knowledge_jobs')[0]['state']=='committed'
+    assert rows(x,'text_analysis_intents')[0]['state']=='committed'
 
 
 def test_scope_exit_waits_for_admitted_dispatch_and_preserves_source_check(retained):
@@ -369,9 +369,7 @@ def turn_sources(retained,execution):
 
 def saved_records(x):
     with x.repository.database.read() as db:
-        return [v2.read_record(bytes(row[0])) for row in db.execute(
-            "SELECT m.document FROM knowledge_members m JOIN knowledge_contributions c USING(job_id) "
-            "JOIN knowledge_jobs j USING(job_id) WHERE j.state='committed'")]
+        return [v2.read_record(row[0], profile=x.profile) for row in db.execute('SELECT payload FROM knowledge_results')]
 
 
 def observe_claims(x,monkeypatch):
@@ -405,11 +403,11 @@ def test_turn_reuses_boundary_component_and_commits_before_second_claim(turn_sou
     assert {record.tasks[0].result.text_sha256 for record in records}=={call.items[0].text_sha256 for call in calls}
     assert all(len({task.result.text_sha256 for task in record.tasks})==1 for record in records)
     assert all([task.result.payload.task for task in record.tasks]==[b.task for b in x.profile.bindings] for record in records)
-    assert all(row['state']=='committed' for row in rows(x,'knowledge_jobs'))
-    assert all(row['ordinal']==0 for row in rows(x,'knowledge_sources'))
+    assert not rows(x,'knowledge_jobs')
+    assert all(row['ordinal']==0 for row in rows(x,'knowledge_results'))
     with x.f.stores.database.read() as db:
         assert dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'")) == {
-            r.source.source_ref: hashlib.sha256(v2.encode_record(r)).hexdigest() for r in records}
+            r.source.source_ref: hashlib.sha256(v2.encode_record(r, reference_profile=True)).hexdigest() for r in records}
 
 
 @pytest.mark.parametrize('failure_at',[2,3,4])
@@ -431,7 +429,7 @@ def test_turn_transport_failure_preserves_only_complete_source(turn_sources,monk
     assert len(records)==(0 if failure_at==2 else 1)
     assert len(claims)==(1 if failure_at==2 else 2)
     assert len(calls)==failure_at and names(e).count('open')==1 and names(e)[-1]=='close'
-    assert sum(row['state']=='committed' for row in rows(x,'knowledge_jobs'))==len(records)
+    assert len(rows(x,'knowledge_seals'))==len(records)
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     if records:
@@ -544,7 +542,7 @@ def test_fact_lost_during_record_encoding_stops_the_seal(turn_sources, monkeypat
     monkeypatch.setattr(v2, 'encode_record', encoding)
     outcome = first_source(x)
     # The guard follows the encoding, so nothing is sealed after the fact was lost.
-    assert not any(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs'))
+    assert not rows(x, 'knowledge_seals')
     assert outcome is False and encoded == [True] and not saved_records(x)
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
@@ -610,7 +608,7 @@ def test_fact_lost_during_the_guards_claim_read_stops_the_seal(turn_sources, mon
     outcome = first_source(x)
     # The guard reads memory again after the claim's validity, so nothing is sealed.
     assert lost == [fact] and encoded == [True]
-    assert not any(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs'))
+    assert not rows(x, 'knowledge_seals')
     assert outcome is False and not saved_records(x)
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
@@ -872,7 +870,7 @@ def test_extended_turn_keeps_each_source_independent(turn_sources, expected):
     assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES)
     records = saved_records(x)
     assert len({record.source.source_ref for record in records}) == expected
-    assert len(rows(x, 'knowledge_jobs')) == expected
+    assert len(rows(x, 'knowledge_seals')) == expected
     assert names(e).count('open') == names(e).count('close') == 1
 
 
@@ -925,15 +923,15 @@ def test_admission_callback_cannot_extend_claim_window(turn_sources, monkeypatch
     assert names(e).count('analyze') == expected
     if expected == 2:
         assert claims[0].expires_at - claims[1].expires_at == age
-    members = rows(x, 'knowledge_members')
-    assert len(members) == len(rows(x, 'knowledge_contributions')) == expected
+    members = rows(x, 'knowledge_results')
+    assert len(members) == len(rows(x, 'knowledge_seals')) == expected
     with x.f.stores.database.read() as db:
         done = dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'"))
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert len(done) == expected
     for member in members:
-        frame = bytes(member['document'])
-        assert done[v2.read_record(frame).source.source_ref] == hashlib.sha256(frame).hexdigest()
+        frame = bytes(member['payload'])
+        assert done[v2.read_record(frame, profile=x.profile).source.source_ref] == hashlib.sha256(frame).hexdigest()
 
 
 @pytest.mark.parametrize('missing,blocked', [(False, False), (True, False), (True, True)])
@@ -1084,7 +1082,7 @@ def test_mention_residence_ends_before_next_claim(turn_sources, monkeypatch, con
     # A fourth claim may be taken. It reaches no worker, commits nothing and is released.
     assert changed and len(calls) in (3, 4)
     assert names(e).count('analyze') == len(saved_records(x)) == 3
-    assert sum(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs')) == 3
+    assert len(rows(x, 'knowledge_seals')) == 3
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
@@ -1120,8 +1118,9 @@ def test_failed_later_source_leaves_earlier_sources_sealed(turn_sources, monkeyp
     assert len(calls) == len(claims) == 4 and len(records) == 3
     assert {record.source.source_ref for record in records} == {claim.source_ref for claim in claims[:3]}
     assert all(len(record.tasks) == len(x.profile.bindings) for record in records)
-    assert sum(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs')) == 3
-    assert len(rows(x, 'knowledge_members')) == 3
+    assert len(rows(x, 'knowledge_seals')) == 3
+    assert len(rows(x, 'knowledge_results')) == 3
+    assert not rows(x, 'knowledge_members')
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
@@ -1140,7 +1139,7 @@ def test_waiting_turn_ends_mention_residence_before_next_claim(turn_sources, mon
         return len(checks) == 2
     assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES, yield_check=waiting)
     assert checks == [1, 2] and len(calls) == len(claims) == len(saved_records(x)) == 2
-    assert len(rows(x, 'knowledge_jobs')) == 2
+    assert len(rows(x, 'knowledge_seals')) == 2
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
 
 
@@ -1154,7 +1153,7 @@ def test_mention_residence_without_waiting_turn_runs_as_before(turn_sources, mon
     options = {'yield_check': lambda: checks.append(len(calls)) or False} if checked else {}
     assert x.runner.process_batch(ACCOUNT, maximum=MENTION_RESIDENCE_SOURCES, **options)
     # Five sources, then a claim that finds none.
-    assert len(calls) == 6 and len(claims) == len(saved_records(x)) == len(rows(x, 'knowledge_jobs')) == 5
+    assert len(calls) == 6 and len(claims) == len(saved_records(x)) == len(rows(x, 'knowledge_seals')) == 5
     assert names(e).count('open') == names(e).count('close') == 1
     assert checks == ([1, 2, 3, 4, 5] if checked else [])
 
@@ -1516,7 +1515,7 @@ def test_reply_after_withdrawal_during_wait_is_refused_and_nothing_sealed(channe
         x.runner.process_batch(ACCOUNT)
     assert (held.cancelled_at is not None) is (withdrawal == 'readiness')
     assert not saved_records(x)
-    assert not any(row['state'] == 'committed' for row in rows(x, 'knowledge_jobs'))
+    assert not rows(x, 'knowledge_seals')
     with x.f.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 

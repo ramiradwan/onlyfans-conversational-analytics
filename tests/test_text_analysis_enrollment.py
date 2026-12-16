@@ -459,7 +459,7 @@ def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, c
         with x.held() as policy, x.repo.database.transaction() as db:
             child = x.store.prepare_child_in(db, first.enrollment_id, x.plan, x.members,
                                              profile_bytes=x.profile_raw, policy=policy)
-        seal_child(x, child)
+        seal_child(x, child, legacy=True)
         with x.repo.database.read() as db:
             source = db.execute('SELECT j.spec,m.document,k.contribution_id,k.manifest_sha256 FROM knowledge_jobs j '
                                 'JOIN knowledge_members m USING(job_id) JOIN knowledge_contributions k USING(job_id) '

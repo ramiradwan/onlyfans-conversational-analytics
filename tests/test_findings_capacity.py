@@ -247,7 +247,7 @@ def test_replay_record_limit_rolls_back_then_accepts_exact_size(execution, monke
     x = execution()
     reports = maintenance(x)
     assert x.runner.process_batch(ACCOUNT, maximum=1)
-    size = len(rows(x, 'knowledge_members')[0]['document'])
+    size = len(rows(x, 'knowledge_results')[0]['payload'])
     store = x.runner.findings
     monkeypatch.setattr(findings, 'MAX_RECORD_STORAGE', size - 1)
     assert reports.run(ACCOUNT).reason == 'report_record_storage_limit'

@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from app.analytics.nlp_preview import SELECTION_POLICY
+from app.nlp import v2
 from app.models.knowledge_contributions import AttemptToken, inventory_digest
 from app.models.text_analysis_jobs import EnrollmentIntent, ExecutionIntent, ExecutionParameters, JobPlan
 from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle, TextAnalysisCurrentEvidence, trust_digest
@@ -140,7 +141,7 @@ def test_unrelated_additions_do_not_recreate_or_enlarge_prepared_job(execution):
             x.repo.commit_in(db, token, policy=current)
             raise RuntimeError('rollback')
         with x.repo.database.read() as db:
-            assert db.execute('SELECT count(*) FROM knowledge_contributions').fetchone()[0] == 0
+            assert db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0] == 0
         manifest = x.repo.commit(token, policy=current)
     assert manifest.member_count == 2
     assert x.repo.get_committed(first.contribution_id, policy=x.policy) == manifest
@@ -180,7 +181,7 @@ def test_lease_expiry_during_record_validation_cannot_write_output(execution, mo
             else:
                 x.repo.commit(token, policy=current)
         with x.repo.database.read() as db:
-            assert db.execute('SELECT count(*) FROM knowledge_contributions').fetchone()[0] == 0
+            assert db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0] == 0
             if phase == 'stage':
                 assert db.execute('SELECT count(*) FROM knowledge_members').fetchone()[0] == 0
 
@@ -274,7 +275,7 @@ def test_preview_output_spend_and_job_completion_are_one_transaction(execution):
             assert x.store.import_preview_in(db, x.intent.run_context, policy=current) == 'spent'
         with x.repo.database.read() as db:
             assert db.execute('SELECT count(*) FROM knowledge_members').fetchone()[0] == 0
-            assert db.execute('SELECT count(*) FROM knowledge_contributions').fetchone()[0] == 0
+            assert db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0] == 0
             saved = bytes(db.execute('SELECT document FROM text_analysis_preview_outputs').fetchone()[0])
             assert saved == frame and b'nlp-result.v2' not in saved and b'analyzed_at' not in saved
             assert x.store.read_in(db, first.job_id, policy=x.policy).state == 'committed'
@@ -382,12 +383,17 @@ def enrolled_child(x):
     return intent, parent, child
 
 
-def seal_child(x, child):
+def seal_child(x, child, *, legacy=False):
     activate(x, child)
     with x.held() as current:
         token = x.repo.claim_attempt(child.job_id, expected_fence=0, lease_seconds=60, policy=current)
         for ordinal, frame in enumerate(x.frames[:len(x.members)]):
             x.repo.stage_member(token, ordinal, frame, policy=current)
+        if legacy:
+            from tests.test_knowledge_contributions import write_legacy_fixture
+
+            with x.repo.database.transaction() as db:
+                return write_legacy_fixture(db, x.repo, token, current)
         return x.repo.commit(token, policy=current)
 
 
@@ -412,7 +418,8 @@ def test_retirement_preserves_sealed_bytes_baseline_export_and_distinct_enrollme
         with x.repo.database.read() as db:
             assert x.store.read_in(db, child.job_id, policy=baseline).state == 'committed'
             assert x.store.list_children_in(db, parent.enrollment_id, policy=baseline)[0].job_id == child.job_id
-        assert original['members'][0]['record_utf8'].encode() == x.frames[0]
+        assert original['members'][0]['record_utf8'].encode() == v2.encode_record(
+            v2.read_record(x.frames[0]), reference_profile=True)
     with x.repo.database.transaction() as db:
         replacement = x.store.enroll_in(db, intent.model_copy(update={'external_key':str(uuid4())}), policy=x.policy)
         new_child = x.store.prepare_child_in(db, replacement.enrollment_id, x.plan, x.members,
@@ -576,8 +583,8 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     from app.persistence.database import CanonicalSQLite
     from app.persistence.contributions import storage_high_water
     from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner, load_migration_catalog
-    from tests.test_knowledge_contributions import seal
-    seal(contribution_data)
+    from tests.test_knowledge_contributions import seal_legacy
+    seal_legacy(contribution_data)
     f = contribution_data[0]
     catalog = tmp_path/'v14'
     catalog.mkdir()
@@ -635,9 +642,9 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == [24, 25, 26, 27]
+    assert MigrationRunner(database).run() == [24, 25, 26, 27, 28]
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 27
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 28
         assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE terminal_profile IS NOT NULL '
                               'OR retry_sha256 IS NOT NULL').fetchone()
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):
