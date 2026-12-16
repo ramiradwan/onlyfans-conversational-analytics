@@ -83,6 +83,7 @@ class ConversationBuild:
         self.graph_unit_bytes = 0
         self.enrichment_units = []
         self.enrichment_unit_bytes = 0
+        self.analysis_facts = None
 
     def retain_graph_unit(self, unit) -> None:
         from app.analytics.conversation_graph_units import ConversationGraphReference

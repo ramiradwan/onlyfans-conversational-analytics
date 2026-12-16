@@ -40,6 +40,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     37: 'd3a8dff0c5d999fc481ed4cbc3118dfb89f22d5753343f325d17181abefb3356',
     38: '34e1fadc8a9557b3ac9dcd7e3c6c8ad82bd6a0f1b8a94ed4a0020a8c832991dc',
     39: '659c8bedd087fce6204e5eadf89b5492fa3a9f58ddc2fb0df74a8fdc5fc4d0d9',
+    40: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
@@ -72,7 +73,7 @@ def content_stamp(connection):
 
 def generation_binding(row):
     values = {key: row[key] for key in row.keys() if key not in _VOLATILE}
-    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':'), default=bytes.hex).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

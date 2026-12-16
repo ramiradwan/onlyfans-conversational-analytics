@@ -58,18 +58,34 @@ def published_pricing(store, account, snapshot, references, budget):
     nodes = {stable_node_id(partition, GraphNodeKind.MESSAGE, ref): ref for ref in references}
     result = {}
     with store.database.read() as db, bounded_sql(db, budget):
+        layout = db.execute(
+            "SELECT * FROM projection_generations WHERE generation_id=? AND creator_account_id=?",
+            (snapshot.generation_id, partition),
+        ).fetchone()
+        analysis = layout is not None and "graph_layout" in layout.keys() and layout["graph_layout"] == "analysis"
+        if analysis and not db.in_transaction:
+            db.execute("BEGIN")
         ids = list(nodes)
         for offset in range(0, len(ids), 64):
             batch = ids[offset:offset+64]
             budget.consume(len(batch))
             placeholders = ",".join("?" for _ in batch)
-            rows = db.execute("""SELECT n.node_id, EXISTS (
+            prefix, parameters = "", ()
+            if analysis:
+                from app.analytics.graph_analysis_reader import AnalysisGraphRecords
+
+                records = AnalysisGraphRecords(db, snapshot.generation_id, partition, None)
+                records.check = budget.check
+                prefix, parameters = records.read_prefix(
+                    batch, "outgoing", node_ids=None, edge_ids=None, induced_nodes=None,
+                )
+            rows = db.execute(prefix + """SELECT n.node_id, EXISTS (
                 SELECT 1 FROM graph_edges AS e
                 WHERE e.creator_account_id=n.creator_account_id AND e.generation_id=n.generation_id
                   AND e.source_id=n.node_id AND e.relation='mentions_topic' AND e.target_id=?) AS pricing
                 FROM graph_nodes AS n WHERE n.creator_account_id=? AND n.generation_id=?
                   AND n.kind='message' AND n.node_id IN (""" + placeholders + ")",
-                (topic, partition, snapshot.generation_id, *batch)).fetchall()
+                (*parameters, topic, partition, snapshot.generation_id, *batch)).fetchall()
             for row in rows:
                 result[nodes[row["node_id"]]] = "positive" if row["pricing"] else "negative"
     return result

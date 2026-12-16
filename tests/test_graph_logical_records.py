@@ -84,9 +84,13 @@ def source_rows():
 
 @pytest.fixture(scope="module")
 def reference(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("graph-reference")
+    yield from build_reference(tmp_path_factory.mktemp("graph-reference"))
+
+
+def build_reference(directory, *, rows=None, **pipeline_options):
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
-    rows = source_rows()
+    if rows is None:
+        rows = source_rows()
     now = NOW.isoformat()
     with repositories.database.transaction() as db:
         for account, conversations in rows.items():
@@ -112,13 +116,14 @@ def reference(tmp_path_factory):
         retention_clock=lambda: NOW,
     )
     try:
-        pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: NOW)
+        pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
         artifacts = {}
         for account in rows:
             pipeline.project_account(account)
             artifacts[account] = stores.projections.get_artifact(account)
             assert artifacts[account].projection.projection_generation == SEQUENCE
-        yield SimpleNamespace(directory=directory, source=source, stores=stores, artifacts=artifacts, rows=rows)
+        yield SimpleNamespace(directory=directory, source=source, stores=stores, artifacts=artifacts,
+                              rows=rows, pipeline=pipeline)
     finally:
         stores.projections.close_retention_scheduler()
 

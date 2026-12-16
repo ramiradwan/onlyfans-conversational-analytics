@@ -22,6 +22,7 @@ from app.models.analytics import GraphCentralityResult, GraphCommunityResult
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import (
     ANALYTICS_PROJECTION_KEY_SCOPE,
+    ANALYTICS_BACKUP_SCHEMA_VERSIONS,
     CanonicalSQLite,
     AuthSQLite,
     LocalSQLite,
@@ -570,6 +571,9 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
     ledger = connection.execute(
         "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
     ).fetchall()
+    schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if store_name == "projections" and schema_version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
+        catalog = catalog[:schema_version]
     if len(ledger) != len(catalog):
         raise SQLiteBackupError("backup migration catalog differs")
     for row, expected in zip(ledger, catalog, strict=True):
@@ -580,7 +584,7 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             or row[2] != expected.checksum
         ):
             raise SQLiteBackupError("backup migration checksum differs")
-    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != len(catalog):
+    if schema_version != len(catalog):
         raise SQLiteBackupError("backup migration version differs")
     if store_name == "canonical":
         from app.persistence.contributions import ContributionRepository
@@ -597,7 +601,7 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             raise SQLiteBackupError("backup uncommitted knowledge receipt")
     if store_name == "projections":
         try:
-            ProjectionsSQLite.verify_capacity_in(connection)
+            ProjectionsSQLite.verify_capacity_in(connection, allow_legacy_backup=True)
         except (ValueError, sqlite3.Error) as error:
             raise SQLiteBackupError("backup capacity verification failed") from error
         try:

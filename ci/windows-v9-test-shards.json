@@ -100,6 +100,7 @@
     "tests/test_agent_qualification_evidence.py": 4,
     "tests/test_agent_quick_reconnect.py": 6,
     "tests/test_analysis_authorization.py": 2,
+    "tests/test_analysis_facts.py": 7,
     "tests/test_analysis_restart_offline.py": 3,
     "tests/test_analysis_runtime_gate.py": 1,
     "tests/test_analytics_analyzers.py": 1,
@@ -705,6 +706,7 @@
     "tests/test_webauthn_access_events.py": 1
   },
   "analytics": {
+    "tests/test_analysis_facts.py": 2,
     "tests/test_analytics_backend_rework.py": 1,
     "tests/test_analytics_closure_process.py": 1,
     "tests/test_analytics_evidence.py": 2,
@@ -726,6 +728,7 @@
     "tests/test_graph_batch_checkpoint.py": 2,
     "tests/test_graph_chunk_encoding.py": 2,
     "tests/test_graph_component_diagnostic.py": 2,
+    "tests/test_graph_logical_records.py": 1,
     "tests/test_graph_reclamation.py": 1,
     "tests/test_graph_reference_sql.py": 2,
     "tests/test_integrity_upgrade_lifecycle.py": 2,

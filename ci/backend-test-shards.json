@@ -416,6 +416,7 @@
     "tests/test_activation_reconciliation_owner.py": 4,
     "tests/test_activation_review_replacement_owner.py": 4,
     "tests/test_analysis_authorization.py": 2,
+    "tests/test_analysis_facts.py": 2,
     "tests/test_analysis_restart_offline.py": 4,
     "tests/test_analysis_runtime_gate.py": 4,
     "tests/test_analytics_backend_rework.py": 1,
@@ -1151,6 +1152,14 @@
       }
     ],
     "analytics": [
+      {
+        "selector": "tests/test_analysis_facts.py",
+        "reason": "Persisted analysis facts require Windows coverage for encrypted storage, generation ownership, and backup verification."
+      },
+      {
+        "selector": "tests/test_graph_logical_records.py",
+        "reason": "The fixed graph fixture verifies canonical records, publication and backup in the Windows storage runtime."
+      },
       {
         "selector": "tests/test_text_analysis_retention_lifecycle.py",
         "reason": "Composed findings retirement, retained client receipts and matched encrypted restore require Windows lifecycle coverage."

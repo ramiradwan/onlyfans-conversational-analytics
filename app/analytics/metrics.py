@@ -356,6 +356,10 @@ def build_creator_metrics(
 ) -> CreatorMetrics:
     """Aggregate all conversation metrics for one creator account."""
 
+    return build_creator_metrics_from_bound_values(account_ref(creator_account_id), conversations)
+
+
+def build_creator_metrics_from_bound_values(account, conversations):
     ordered = sorted(conversations, key=lambda item: item.conversation_ref)
     message_count = sum(item.message_count for item in ordered)
     inbound = sum(item.inbound_message_count for item in ordered)
@@ -391,7 +395,7 @@ def build_creator_metrics(
     if not message_count:
         unavailable_reasons["average_sentiment_score"] = "no_messages"
     return CreatorMetrics(
-        account_ref=account_ref(creator_account_id),
+        account_ref=account,
         conversation_count=len(ordered),
         participant_count=len({item.participant_ref for item in ordered}),
         message_count=message_count,

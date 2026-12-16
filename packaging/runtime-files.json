@@ -217,7 +217,8 @@
         "0036_completed_erasure_positions.sql": "7607b8907a70e611a09ee8cf6b1f6bb2bf422a8ece6f9bf91b43e18170e0ff05",
         "0037_findings_capacity.sql": "6c95484665aa56d7ad93475831c683400912febad01cb858ffed62139f316e24",
         "0038_findings_reports.sql": "940927d69164b4ec4b353540232cf5d931f4b03b9cc3349f7030cb424abee594",
-        "0039_report_subjects.sql": "d795305cff7b9a5faba29e00f0e34abd2061ec9f7f37adbbb8d270d12b5e509e"
+        "0039_report_subjects.sql": "d795305cff7b9a5faba29e00f0e34abd2061ec9f7f37adbbb8d270d12b5e509e",
+        "0040_analysis_facts.sql": "068063b5c217eb420eae4d65dfd74a3fd0297fde4e3fe277aad65a12713f301e"
       }
     }
   ],

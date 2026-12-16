@@ -220,10 +220,12 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                                'nlp_subject_totals', 'nlp_report_fan_coverage', 'nlp_report_task_coverage', 'sqlite_sequence'}
             expected_tables.update({'nlp_report_state', 'nlp_report_sources', 'nlp_report_findings',
                                     'nlp_queue_positions'})
+            expected_tables.update({'analysis_blocks', 'generation_analysis_blocks', 'analysis_messages',
+                                    'analysis_mentions', 'analysis_concepts', 'analysis_lookup'})
             assert {name for kind, name in added if kind == 'table'} == expected_tables
             assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
-            assert len(added) == 72 and sum(kind == 'trigger' for kind, _ in added) == 41
-            assert sum(kind == 'index' for kind, _ in added) == 18
+            assert len(added) == 130 and sum(kind == 'trigger' for kind, _ in added) == 83
+            assert sum(kind == 'index' for kind, _ in added) == 28
             removed = schema32.keys() - current_schema.keys()
             retired = {'nlp_record_bindings', 'nlp_generation_refs', 'nlp_snapshot_source_pages',
                        'nlp_snapshot_members', 'nlp_records', 'nlp_reclamation_cursor', 'nlp_snapshots',
@@ -249,9 +251,16 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                 key = ('table', table)
                 anchor = ',\n PRIMARY KEY(account_ref,source_ref)'
                 expected[key] = expected[key].replace(anchor, ', ' + columns + anchor)
+            generations = ('table', 'projection_generations')
+            retired_check = 'AND datetime(retired_at) IS NOT NULL\n        )\n    ),'
+            assert expected[generations].count(retired_check) == 1
+            expected[generations] = expected[generations].replace(retired_check, retired_check + (
+                " graph_layout TEXT NOT NULL DEFAULT 'graph'\n CHECK(graph_layout IN ('graph','analysis')),"
+                " analysis_selection_digest BLOB\n CHECK(analysis_selection_digest IS NULL OR (graph_layout='analysis'\n"
+                "    AND typeof(analysis_selection_digest)='blob' AND length(analysis_selection_digest)=32)),"))
             assert {key: current_schema[key] for key in expected} == expected
-            # Includes retirement of disposable snapshots and the obsolete erasure cursors.
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 175
+            # Includes retirement of disposable snapshots, the obsolete erasure cursors and the analysis facts.
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 235
             assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
                 'account_rows': 0, 'source_rows': 0, 'record_bytes': 0,
                 'literal_bytes': 0, 'report_rows': 0,

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 from app.analytics.graph_constructors import (
     _OrderedAnalysisInput,
@@ -22,7 +22,10 @@ from app.analytics.graph_constructors import (
     participant_timelines,
 )
 from app.analytics.graph_store import GraphDirection, GraphStoreError
-from app.models.analytics import ConversationMetrics, GraphEdge, GraphNode, GraphProjectionSummary, MessageEnrichment
+from app.models.analytics import (
+    ConversationMetrics, GraphAlgorithmBounds, GraphEdge, GraphNode, GraphProjectionSummary, GraphTraversalBounds,
+    MessageEnrichment,
+)
 from app.persistence.sqlite_api import Connection
 
 
@@ -32,6 +35,7 @@ class _LogicalRecordSource(Protocol):
         roots: Collection[str] | None = None, direction: GraphDirection = "both", *,
         node_ids: Collection[str] | None = None, edge_ids: Collection[str] | None = None,
         induced_nodes: set[str] | None = None, indexed_nodes: bool = False,
+        limit: _RecordLimit | None = None,
     ) -> tuple[str, tuple[object, ...]]:
         """Bind graph_nodes and graph_edges to a selection on this read connection.
 
@@ -39,6 +43,17 @@ class _LogicalRecordSource(Protocol):
         The reader still applies its own filters, ordering and limits.
         """
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordLimit:
+    count: int
+    bounds: GraphTraversalBounds | GraphAlgorithmBounds
+    check: Callable[[], None]
+    relations: Collection[str] = ()
+    seen_edges: Collection[str] = ()
+    seen_nodes: Collection[str] | None = None
+    julian_time: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +151,7 @@ class _FactGraphRecords:
         roots: Collection[str] | None = None, direction: GraphDirection = "both", *,
         node_ids: Collection[str] | None = None, edge_ids: Collection[str] | None = None,
         induced_nodes: set[str] | None = None, indexed_nodes: bool = False,
+        limit: _RecordLimit | None = None,
     ) -> tuple[str, tuple[object, ...]]:
         from app.analytics.sqlite_graph_store import _json, _trusted_edge_parameters, _trusted_node_parameters
 

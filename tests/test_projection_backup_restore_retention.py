@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -9,8 +10,10 @@ from app.analytics.factory import create_analytics_stores
 from app.analytics.identity import canonical_identity
 from app.analytics.opaque_refs import message_ref
 from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.database import ProjectionsDatabase
 from app.analytics.pipeline import AnalyticsPipeline
-from app.persistence.backup import backup_canonical_database, backup_projections_database
+from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+from app.persistence.backup import backup_canonical_database, backup_projections_database, verify_backup
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
@@ -154,3 +157,79 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         assert restored_stores.projections.get(ACCOUNT) == expected
     finally:
         _close(restored_stores)
+
+
+@pytest.mark.parametrize("schema_version", (38, 39))
+def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int) -> None:
+    catalog = Path(__file__).parents[1] / "app" / "analytics" / "sql"
+    prior_catalog = tmp_path / "prior-catalog"
+    prior_catalog.mkdir()
+    for migration in catalog.glob("*.sql"):
+        if int(migration.name[:4]) <= schema_version:
+            copyfile(migration, prior_catalog / migration.name)
+
+    repositories = _seed_account(tmp_path / "source" / "canonical.sqlite3")
+    legacy = ProjectionsDatabase(tmp_path / "source" / "analytics.sqlite3", migrations_dir=prior_catalog)
+    projections = RetentionBoundSQLiteAnalyticsProjectionStore(
+        legacy, activation=repositories.projection_activation,
+        canonical_identity_reader=_identity_reader(repositories), clock=lambda: NOW,
+    )
+    canonical_backup = tmp_path / "canonical.backup"
+    analytics_backup = tmp_path / "analytics.backup"
+    try:
+        pipeline = AnalyticsPipeline(_history_source(repositories), projections=projections, clock=lambda: NOW)
+        artifact = pipeline.project_account(ACCOUNT).artifact
+        assert artifact.projection.creator_metrics.message_count == 2
+        with legacy.transaction() as db:
+            account = artifact.projection.account_ref
+            db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
+                       (account,))
+            if schema_version == 39:
+                subject_id = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'example')", (account,)).lastrowid
+                db.execute(
+                    "INSERT INTO nlp_report_sources VALUES(?,?,'chat','source','version','speaker',?,'record',"
+                    "'complete',0,'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
+                    (account, TARGET_MESSAGE, NOW.timestamp(), (NOW + timedelta(days=1)).timestamp()),
+                )
+                db.execute(
+                    "INSERT INTO nlp_report_findings SELECT account_ref,message_id,0,1,'concept.example',"
+                    "'concept_mentions','example',NULL,?,sent_at,speaker_ref,participant FROM nlp_report_sources",
+                    (subject_id,),
+                )
+            totals = legacy.scan_capacity(db)
+            assert totals["account_rows"] == 1
+            assert totals["report_rows"] == (1 if schema_version == 39 else 0)
+        backup_canonical_database(repositories.database, canonical_backup)
+        manifest = backup_projections_database(legacy, analytics_backup)
+        assert manifest.schema_version == schema_version
+        assert verify_backup(analytics_backup, expected_store="projections") == manifest
+    finally:
+        projections.close()
+
+    canonical_path = tmp_path / "restored" / "canonical.sqlite3"
+    analytics_path = tmp_path / "restored" / "analytics.sqlite3"
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical_backup, canonical_path, projections_backup=analytics_backup,
+        projections_destination=analytics_path, now=NOW,
+    )
+    assert restored == manifest
+    prior = ProjectionsDatabase(analytics_path, migrations_dir=prior_catalog)
+    with prior.read() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == manifest.schema_version
+        assert prior.scan_capacity(db) == totals
+
+    restored_repositories = create_canonical_repositories("sqlite", canonical_path=canonical_path)
+    stores, _ = _analytics(restored_repositories, analytics_path)
+    try:
+        assert stores.projections.get_artifact(ACCOUNT) == artifact
+        with stores.database.read() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 40
+            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "graph"
+            stores.database.verify_capacity_in(db)
+            if schema_version == 38:
+                assert totals.pop("snapshot_bytes") == 0
+            else:
+                assert tuple(db.execute("SELECT key,mentions,senders,messages,occurrences FROM nlp_subjects").fetchone()) == ("example", 1, 1, 1, 1)
+            assert stores.database.scan_capacity(db) == totals
+    finally:
+        _close(stores)

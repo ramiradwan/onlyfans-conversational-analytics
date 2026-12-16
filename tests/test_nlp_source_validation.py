@@ -227,8 +227,18 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
                  for event in ('insert', 'delete', 'immutable', 'no_displacing_insert')}
     queue = {'nlp_sources_attach_existing_job', 'nlp_jobs_attach_source', 'nlp_jobs_detach_source',
              'nlp_jobs_move_source', 'nlp_jobs_no_displacing_insert', 'nlp_jobs_no_displacing_update'}
+    fact_tables = {'analysis_blocks', 'generation_analysis_blocks', 'analysis_messages',
+                   'analysis_concepts', 'analysis_mentions', 'analysis_lookup'}
+    analysis_tracking = {f'{table}_{guard}' for table in fact_tables
+                         for guard in ('insert_guard', 'immutable', 'delete_guard')}
+    analysis_tracking |= {f'generation_content_{table}_{event}' for table in fact_tables
+                          for event in ('insert', 'delete')}
+    analysis_tracking |= {f'analysis_{kind}_reclaim' for kind in ('selection', 'block', 'message', 'concept', 'generation')}
+    analysis_tracking |= {f'analysis_layout_{guard}' for guard in ('immutable', 'insert', 'graph_owned_nodes',
+                          'graph_owned_edges', 'generation_graph_segments')}
+    analysis_tracking |= {'analysis_generation_binding_immutable', 'analysis_selection_digest_seal'}
     assert signatures.keys() - before_signatures.keys() == (
-        subject_tracking | capacity | queue)
+        subject_tracking | capacity | queue | analysis_tracking)
     with upgraded.read() as db:
         upgraded.verify_capacity_in(db)
         assert upgraded.scan_capacity(db)['source_rows'] == 512

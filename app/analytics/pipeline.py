@@ -35,7 +35,7 @@ from app.analytics.enrichment import EnrichmentStage
 from app.analytics.generation_reference import GenerationReference
 from app.analytics.enrichment_cache import reuse_build
 from app.analytics.compact_graph import CompactArtifact, CompactGraph
-from app.analytics.conversation_reuse import assemble, conversation_build
+from app.analytics.conversation_reuse import ACTIVE_CONVERSATIONS, assemble, conversation_build
 from app.analytics.source_snapshot import SourceCatalog
 from app.analytics.errors import (
     CanonicalAccountNotFound,
@@ -148,6 +148,7 @@ class AnalyticsPipeline:
         reuse_enrichment: bool = True,
         reuse_conversations: bool = True,
         compact_graph: bool = True,
+        _generation_layout: str = "graph",
     ) -> None:
         if max_revision_retries <= 0:
             raise ValueError("max_revision_retries must be positive")
@@ -190,6 +191,9 @@ class AnalyticsPipeline:
         self.reuse_enrichment = reuse_enrichment
         self.reuse_conversations = reuse_conversations
         self.compact_graph = compact_graph
+        if _generation_layout not in {"graph", "analysis"}:
+            raise ValueError("projection_graph_layout_invalid")
+        self._generation_layout = _generation_layout
         self.pipeline_revision = (
             f"analytics.pipeline.v3+{self.enrichment.revision}"
             "+graph.relationship.v1+enrichment.units.v1"
@@ -398,10 +402,11 @@ class AnalyticsPipeline:
                 try:
                     with reuse_build(self.projections, creator_account_id,
                             self._retention_clock, cancellation_check,
-                            enabled=self.reuse_enrichment and not full_rebuild) as reuse, conversation_build(
+                            enabled=self.reuse_enrichment and not full_rebuild
+                            and self._generation_layout == "graph") as reuse, conversation_build(
                                 self.projections, creator_account_id,
                                 compact=self.compact_graph,
-                                reuse=not full_rebuild,
+                                reuse=not full_rebuild and self._generation_layout == "graph",
                             ) as conversation_state:
                         if cancellation_check is None:
                             artifact = self._build(
@@ -445,6 +450,8 @@ class AnalyticsPipeline:
                     canonical_identity=account_identity,
                     publication_epoch=publication_epoch,
                     cancellation_check=cancellation_check,
+                    **({"analysis_facts": conversation_state.analysis_facts}
+                       if self._generation_layout == "analysis" else {}),
                     **({"enrichment_entries": tuple(reuse.entries.values())}
                        if reuse and not enrichment_units_complete else {}),
                     **({"conversation_pages": tuple(conversation_state.page_sets)}
@@ -850,7 +857,17 @@ class AnalyticsPipeline:
         cancellation_check: CancellationCheck | None = None,
     ) -> RebuildArtifact:
         check_cancelled(cancellation_check)
-        if isinstance(account, SourceCatalog):
+        selected_facts = self._generation_layout == "analysis"
+        if selected_facts:
+            from app.analytics.graph_analysis_facts import build_analysis
+
+            facts, enrichments, conversation_metrics, nodes = build_analysis(
+                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check,
+            )
+            ACTIVE_CONVERSATIONS.get().analysis_facts = facts
+            edges = nodes.edges
+            graph_summary = nodes.summary(account.view_revision)
+        elif isinstance(account, SourceCatalog):
             enrichments, conversation_metrics, nodes, edges, graph_summary = assemble(
                 self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check)
         else:
@@ -881,7 +898,7 @@ class AnalyticsPipeline:
             creator_account_id, conversation_metrics
         )
         check_cancelled(cancellation_check)
-        if not isinstance(account, SourceCatalog):
+        if not selected_facts and not isinstance(account, SourceCatalog):
             nodes, edges, graph_summary = self.graph_projector.project(
                 creator_account_id,
                 account.view_revision,
