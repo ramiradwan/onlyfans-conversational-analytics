@@ -1,11 +1,54 @@
-"""Saved incoming mentions from one eligible report cut."""
+
+"""Read source-backed mentions and subjects from a saved publication."""
+from datetime import timedelta
+from hashlib import sha256
+from math import isfinite
+from time import monotonic
+
+from app.analytics.canonical_source import UnreadableEvidence, read_transaction_evidence
 from app.analytics.errors import InvalidAnalyticsRequest
-from app.analytics.historical_derivation import historical_retention_cutoff
+from app.analytics.evidence_contracts import EvidenceLocation
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.nlp_literal_read import literal_unavailable
 from app.analytics.nlp_literals import POLICY
-from app.analytics.nlp_report_read import _coverage, _cursor_page, _fan_time, _publication, _read_pages, read_page
+from app.analytics.nlp_report_read import (
+    ReportReadUnavailable, _coverage, _cursor, _cursor_page, _fan_time, _instant, _invalid_cursor,
+    _position, _publication, _read_pages, _seek, read_page, read_report,
+)
+from app.analytics.opaque_refs import participant_ref
+from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.models.analytics import AnalyticsWindow, WindowScope
-from app.models.recurring_mentions import RecurringMentionsReport
+from app.models.question_evidence import ReportEvidenceReference, SourceSpan
+from app.models.recurring_mentions import ConversationSubjectsReport, RecurringMentionsReport
+from app.nlp.normalization import normalize_literal_key
+
+CONVERSATION_SUBJECTS_WALL_CLOCK_MS = 12_000
+CONVERSATION_SUBJECTS_RECORD_LIMIT = 70_000
+NEXT_MESSAGE_LIMIT = 20
+MENTIONS_PER_SUBJECT = 3
+
+_ROLLUP = (
+    'SELECT subject_id,last_seen,occurrences,messages FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
+    'WHERE account_ref=? AND speaker_ref=?'
+)
+_MENTIONS = (
+    'SELECT f.sent_at,f.message_id,f.span_start,f.span_end,f.literal_key,'
+    's.conversation_id,s.source_ref,s.source_version,s.valid_until '
+    'FROM nlp_report_findings f INDEXED BY nlp_report_subject_fan '
+    'CROSS JOIN nlp_report_sources s USING(account_ref,message_id) '
+    'WHERE f.account_ref=? AND f.speaker_ref=? AND f.subject_id=? AND f.participant=1 AND f.subject_id IS NOT NULL'
+)
+_MENTION_ORDER = (('f.sent_at', True), ('f.message_id', False), ('f.span_start', False), ('f.span_end', False))
+
+
+def _literal_status(db, account, selected):
+    if selected.profile is None:
+        unavailable = 'not_prepared'
+    elif not any(binding.task == 'concept_mentions' for binding in selected.profile.bindings):
+        unavailable = 'task_not_declared'
+    else:
+        unavailable = literal_unavailable(db, account, selected.recovery)
+    return unavailable, None if unavailable else 'sha256:' + POLICY.sha256
 
 
 def read(resources, policy, request, budget):
@@ -13,14 +56,7 @@ def read(resources, policy, request, budget):
         publication = _publication(state)
         cut = publication.cut_at
         ref = publication.account_ref
-        unavailable = None
-        if selected.profile is None:
-            unavailable = 'not_prepared'
-        elif not any(b.task == 'concept_mentions' for b in selected.profile.bindings):
-            unavailable = 'task_not_declared'
-        else:
-            unavailable = literal_unavailable(db, ref, selected.recovery)
-        normalization = None if unavailable else 'sha256:' + POLICY.sha256
+        unavailable, normalization = _literal_status(db, ref, selected)
         if request.expected_normalization_sha256 not in (None, normalization):
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'This selection is unavailable.')
         if unavailable:
@@ -46,3 +82,170 @@ def read(resources, policy, request, budget):
         return RecurringMentionsReport(**(page | {'evidence_page': page['evidence_page'] | {'items': items}}))
 
     return read_page(resources, policy, request, budget, query, present)
+
+
+def _mentions(db, account, fan, subject):
+    position = None
+    for _ in range(MENTIONS_PER_SUBJECT):
+        hit = next(_seek(db, _MENTIONS, (account, fan, subject), _MENTION_ORDER, position, 1), None)
+        if hit is None:
+            return
+        yield hit
+        position = (hit['sent_at'], hit['message_id'], hit['span_start'], hit['span_end'])
+
+
+def _read_subjects(db, account, fan, cursor, limit):
+    ranked = list(_seek(db, _ROLLUP, (account, fan), (('last_seen', True), ('subject_id', False)), cursor, limit + 1))
+    items = [(row, list(_mentions(db, account, fan, row['subject_id']))) for row in ranked[:limit]]
+    boundary = None
+    if len(ranked) > limit:
+        last = ranked[limit - 1]
+        boundary = last['last_seen'], last['subject_id']
+    return items, boundary
+
+
+def _subject_position(token, conversation_key, publication_id):
+    conversation, publication, stamp, subject = _position(token, (str, str, str, int))
+    try:
+        last_seen = float.fromhex(stamp)
+    except (ValueError, OverflowError):
+        raise _invalid_cursor() from None
+    if (conversation != conversation_key or publication != publication_id or not isfinite(last_seen)
+            or last_seen.hex() != stamp or not 1 <= subject <= 9_007_199_254_740_991):
+        raise _invalid_cursor()
+    return last_seen, subject
+
+
+def _empty_reason(db, account, fan, state):
+    for order in ('ASC', 'DESC'):
+        row = db.execute(
+            'SELECT coverage,unrepresentable FROM nlp_report_sources INDEXED BY nlp_report_sources_fan_coverage '
+            'WHERE account_ref=? AND speaker_ref=? AND participant=1 '
+            f'ORDER BY coverage {order},unrepresentable {order} LIMIT 1',
+            (account, fan),
+        ).fetchone()
+        if row is None:
+            return 'assessment_incomplete'
+        if tuple(row) != ('complete', 0) or not state['scan_complete']:
+            return 'assessment_incomplete'
+    return None
+
+
+def _reference(message, state, span=None):
+    original = message.reference(span)
+    return ReportEvidenceReference(**original.model_dump(exclude={'source_revision'}),
+        source_revision=state['source_revision'], report_publication=state['publication_id'])
+
+
+def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, through):
+    location = EvidenceLocation(conversation_id=hit['conversation_id'], message_id=hit['message_id'])
+    locations, anchor, _, _ = source.evidence_context_locations(
+        db, account, location, 0, NEXT_MESSAGE_LIMIT, budget, cutoff=historical_retention_cutoff(now), now=through)
+    if anchor != 0 or not 1 <= len(locations) <= NEXT_MESSAGE_LIMIT + 1 or locations[0] != location:
+        raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+    message = read_transaction_evidence(db, account, location, budget, incoming_participant=True)
+    span = SourceSpan(start=hit['span_start'], end=hit['span_end'])
+    if (message is None or message.direction != 'inbound' or participant_ref(account, message.sender_id) != fan
+            or span.end > len(message.text) or message.sent_at != _instant(hit['sent_at'])
+            or normalize_literal_key(message.text[span.start:span.end]) != hit['literal_key']):
+        raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+    reference = _reference(message, state, span)
+    if reference.message_ref != hit['source_ref'] or reference.source_version_digest != 'sha256:' + hit['source_version']:
+        raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+    expiry = _instant(hit['valid_until'])
+    bindings.append((reference, location, expiry))
+
+    following = {'state': 'not_within' if len(locations) > NEXT_MESSAGE_LIMIT else 'none_yet', 'reference': None}
+    for next_location in locations[1:]:
+        candidate = read_transaction_evidence(
+            db, account, next_location, budget, exclude_system=True, distinguish_unreadable=True)
+        if candidate is not None and candidate.direction == 'outbound' and candidate.sender_id == account:
+            if isinstance(candidate, UnreadableEvidence):
+                following = {'state': 'unreadable', 'reference': None}
+                break
+            next_reference = _reference(candidate, state)
+            bindings.append((next_reference, next_location,
+                             candidate.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)))
+            following = {'state': 'found', 'reference': next_reference}
+            break
+    return dict(reference=reference, sent_at=message.sent_at, literal_key=hit['literal_key'], next=following)
+
+
+def read_conversation_subjects(resources, policy, request, *, cancellation_check):
+    # Five fresh snapshots and up to 300 bounded source neighborhoods share one budget.
+    budget = QuestionBudget(QuestionLimits(max_records=CONVERSATION_SUBJECTS_RECORD_LIMIT,
+                                           wall_clock_ms=CONVERSATION_SUBJECTS_WALL_CLOCK_MS),
+                            monotonic=monotonic, cancellation_check=cancellation_check)
+    fan = None
+    epoch = resources.evidence.binding_epoch()
+    conversation_key = sha256(request.conversation_id.encode()).hexdigest()
+
+    def prepare(db, account):
+        nonlocal fan
+        row = db.execute('SELECT platform_user_id FROM account_chats '
+                         'WHERE creator_account_id=? AND chat_id=? AND is_deleted=0',
+                         (account, request.conversation_id)).fetchone()
+        if row is not None and row[0] and row[0].strip() and row[0] != account:
+            fan = participant_ref(account, row[0])
+
+    def query(db, state, selected):
+        if request.expected_publication_id != state['publication_id']:
+            raise ReportReadUnavailable('report_publication_changed')
+        account = state['account_ref']
+        unavailable, normalization = _literal_status(db, account, selected)
+        if request.expected_normalization_sha256 not in (None, normalization):
+            raise _invalid_cursor()
+
+        cursor = None if request.row_cursor is None else _subject_position(
+            request.row_cursor, conversation_key, state['publication_id'])
+        if unavailable is None:
+            if fan is None:
+                unavailable = 'participant_unavailable'
+            elif db.execute('SELECT 1 FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
+                            'WHERE account_ref=? AND conversation_id=? LIMIT 1',
+                            (account, request.conversation_id)).fetchone() is None:
+                unavailable = 'no_saved_sources'
+        rows, boundary = [], None
+        if unavailable is None:
+            rows, boundary = _read_subjects(db, account, fan, cursor, request.row_limit)
+            if cursor is None and not rows:
+                unavailable = _empty_reason(db, account, fan, state)
+        if unavailable and cursor is not None:
+            raise _invalid_cursor()
+
+        effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE)
+        expires, through, next_cursor = None, None, None
+        if unavailable is None:
+            effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=_fan_time(db, account, newest=False),
+                                        end=_fan_time(db, account))
+            latest = db.execute('SELECT sent_at FROM nlp_report_sources INDEXED BY nlp_report_sources_time '
+                                'WHERE account_ref=? ORDER BY sent_at DESC LIMIT 1', (account,)).fetchone()
+            if latest is not None:
+                through = _instant(latest[0])
+            if state['earliest_expiry'] is not None:
+                expires = _instant(state['earliest_expiry'])
+            if boundary is not None:
+                next_cursor = _cursor([conversation_key, state['publication_id'], boundary[0].hex(), boundary[1]])
+        return (dict(publication=_publication(state), normalization_sha256=None if unavailable else normalization,
+                     effective_window=effective, expires_at=expires,
+                     availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable),
+                rows, next_cursor, through)
+
+    def verify(db, account, state, result):
+        page, rows, cursor, admitted = result
+        now = resources.report_clock()
+        through = max(now, admitted) if admitted is not None else now
+        bindings, items = [], []
+        for row, hits in rows:
+            if not hits or row['last_seen'] != hits[0]['sent_at']:
+                raise ReportReadUnavailable('report_invalid', maintain=True)
+            mentions = [_mention(db, resources.source, account, fan, state, hit, now, budget, bindings,
+                                 through=through) for hit in hits]
+            items.append(dict(subject_id=row['subject_id'], label=mentions[0]['literal_key'],
+                              occurrences=row['occurrences'], messages=row['messages'], last_seen=mentions[0]['sent_at'],
+                              mentions=mentions))
+        return ConversationSubjectsReport(**page, row_page=dict(items=items, next_cursor=cursor, has_more=cursor is not None)), bindings
+
+    report, bindings = read_report(resources, policy, budget, query, prepare=prepare, verify=verify)
+    resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch)
+    return report

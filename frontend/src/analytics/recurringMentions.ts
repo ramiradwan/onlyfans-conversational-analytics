@@ -120,6 +120,9 @@ export function parseRecurringReport(value: unknown, request: RecurringReportReq
 
 export class ReportPublicationChanged extends Error {}
 
+export const savedPhraseGroupingUnavailable = 'No saved phrase grouping is available for this report.';
+export const savedReportReadError = 'The saved report could not be verified. Check for updates to try again.';
+
 const changedPublication = z.object({ detail: z.object({ code: z.literal('report_publication_changed') }) });
 
 export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(globalThis)) {

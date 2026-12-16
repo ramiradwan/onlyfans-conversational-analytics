@@ -359,7 +359,8 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, identity):
         params = _pin(client)
         pages = [('', {}), ('', dict(view='grouped')), ('/literals', {}), ('/recurring-mentions', {}),
-                 ('/observations', dict(category_task='message_topics', category_id='topic.synthetic'))]
+                 ('/observations', dict(category_task='message_topics', category_id='topic.synthetic')),
+                 ('/conversation-subjects', dict(conversation_id='chat-a'))]
         for suffix, options in pages:
             assert client.get(FINDINGS + suffix, params=params | options).status_code == 200
         evidence = client.get(REPORT, params=params).json()['evidence_page']['items'][0]['reference']
@@ -391,3 +392,353 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
             assert current != params
             assert client.get(REPORT, params=current).status_code == 200
             assert client.post(EVIDENCE, json=evidence).status_code == 404
+
+
+
+CONVERSATION_SUBJECTS = '/api/v1/insights/findings/conversation-subjects'
+
+
+def test_conversation_subjects_single_fan_and_expiry(env, tmp_path, monkeypatch):
+    from app.analytics.opaque_refs import message_ref
+    from tests import test_report_maintenance as fixtures
+
+    monkeypatch.setattr(fixtures, 'WORDS', ('Custom video', 'custom video'))
+    messages = [
+        ('chat-a', 'monday', 'fan-1', 'Custom video', 88, 'inbound', False),
+        ('chat-a', 'interlude', 'fan-1', 'synthetic', 87, 'inbound', False),
+        ('chat-a', 'monday-next', ACCOUNT, 'Synthetic first message', 86, 'outbound', False),
+        ('chat-a', 'friday', 'fan-1', 'custom video', 84, 'inbound', False),
+        ('chat-a', 'friday-next', ACCOUNT, 'Synthetic second message', 83, 'outbound', False),
+    ]
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+        result = client.get(CONVERSATION_SUBJECTS, params=params)
+        assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+        report = result.json()
+        assert report['schema_version'] == 'analytics-conversation-subjects.v1'
+        assert datetime.fromisoformat(report['effective_window']['start']) == x.now - timedelta(days=88)
+        page = report['row_page']
+        assert set(page) == {'items', 'has_more', 'next_cursor'}
+        assert not page['has_more'] and page['next_cursor'] is None
+        subject, = page['items']
+        assert (subject['label'], subject['occurrences'], subject['messages']) == ('custom video', 2, 2)
+        assert [m['literal_key'] for m in subject['mentions']] == ['custom video', 'Custom video']
+        for mention, following in zip(subject['mentions'], ('friday-next', 'monday-next'), strict=True):
+            assert mention['reference']['span'] == {'start': 0, 'end': 12}
+            assert mention['sent_at'] == mention['reference']['sent_at']
+            assert mention['next']['state'] == 'found'
+            assert mention['next']['reference']['message_ref'] == message_ref(ACCOUNT, 'chat-a', following)
+            assert client.post(EVIDENCE, json=mention['reference']).status_code == 200
+            assert client.post(EVIDENCE, json=mention['next']['reference']).status_code == 200
+
+    x.f.clock.now += timedelta(days=3)
+    maintained(x, x.f.clock.now.timestamp())
+    with report_client(x, tmp_path / 'new-session', monkeypatch) as (client, _, __):
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        assert datetime.fromisoformat(report['effective_window']['start']) == x.now - timedelta(days=84, minutes=3)
+        subject = next(row for row in report['row_page']['items'] if row['label'] == 'custom video')
+        assert subject['occurrences'] == subject['messages'] == 1
+        assert [m['literal_key'] for m in subject['mentions']] == ['custom video']
+
+
+def test_conversation_subjects_keyset_pins(env, tmp_path, monkeypatch):
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+        report = client.get(CONVERSATION_SUBJECTS, params=params).json()
+        first = report['row_page']
+        assert first['has_more']
+        more = dict(params, row_cursor=first['next_cursor'])
+        assert client.get(CONVERSATION_SUBJECTS, params=more).status_code == 422
+        more['expected_normalization_sha256'] = report['normalization_sha256']
+        second = client.get(CONVERSATION_SUBJECTS, params=more).json()['row_page']
+        assert second['items'][0]['subject_id'] != first['items'][0]['subject_id']
+        assert second['items'][0]['last_seen'] <= first['items'][0]['last_seen']
+        assert client.get(CONVERSATION_SUBJECTS, params=dict(more, conversation_id='chat-b')).status_code == 422
+
+
+@pytest.mark.parametrize(('position', 'expected'), [(6, 'found'), (20, 'found'), (21, 'not_within'), (None, 'none_yet')])
+def test_conversation_subjects_next_message_bound(env, tmp_path, monkeypatch, position, expected):
+    from app.analytics import recurring_mentions
+    from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+
+    messages = [('chat-a', 'anchor', 'fan-1', 'ping', 60, 'inbound', False)]
+    for index in range(1, 38 if position else 8):
+        creator = index == position
+        messages.append(('chat-a', f'm-{index}', ACCOUNT if creator else 'fan-1', 'synthetic',
+                         60 - index, 'outbound' if creator or index == 2 else 'inbound', False))
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+
+    observed = []
+    context = x.f.source.evidence_context_locations
+
+    def track_context(db, account, location, before, after, budget, **kwargs):
+        assert (before, after) == (0, 20)
+        start = budget.records_examined
+        result = context(db, account, location, before, after, budget, **kwargs)
+        assert budget.records_examined - start <= EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+        return result
+
+    read = recurring_mentions.read_transaction_evidence
+
+    def track_full(*args, **kwargs):
+        observed.append(args[2])
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(x.f.source, 'evidence_context_locations', track_context)
+    monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', track_full)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        mention, = report['row_page']['items'][0]['mentions']
+        assert mention['next']['state'] == expected
+        assert len(observed) == (position + 1 if position is not None and position < 21 else 21 if position else 8)
+
+
+@pytest.mark.parametrize('expires', [False, True])
+def test_conversation_subjects_deadline(env, tmp_path, monkeypatch, expires):
+    from app.analytics import recurring_mentions
+    from app.analytics.query_execution import QuestionLimitExceeded
+    from app.models.recurring_mentions import ConversationSubjectsRequest
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    tick = [0.0]
+    monkeypatch.setattr(recurring_mentions, 'monotonic', lambda: tick[0])
+    read = recurring_mentions.read_transaction_evidence
+
+    def delayed(*args, **kwargs):
+        message = read(*args, **kwargs)
+        tick[0] = 12.01 if expires else 11.99
+        return message
+
+    monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', delayed)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, identity):
+        resources = insights_service.analytics_runtime().questions
+        request = ConversationSubjectsRequest(**_pin(client), conversation_id='chat-a')
+        if expires:
+            with pytest.raises(QuestionLimitExceeded):
+                resources.findings(identity.policy, request)
+        else:
+            assert resources.findings(identity.policy, request).row_page.items
+
+
+
+def test_conversation_subjects_fan_scope_and_unmapped_chat(env, tmp_path, monkeypatch):
+    from app.analytics.opaque_refs import conversation_ref, message_ref, participant_ref
+
+    x = env(messages=[
+        ('chat-a', 'first', 'fan-1', 'ping', 8, 'inbound', False),
+        ('chat-c', 'second', 'fan-1', 'ping', 6, 'inbound', False),
+        ('chat-a', 'first-next', ACCOUNT, 'Synthetic outbound', 5, 'outbound', False),
+        ('chat-c', 'second-next', ACCOUNT, 'Synthetic outbound', 4, 'outbound', False),
+        ('chat-b', 'unrelated', 'fan-2', 'wave', 3, 'inbound', False),
+    ])
+    drain(x)
+    maintained(x, x.cut)
+    other_account = account_ref('fixture-other-account')
+    with x.f.stores.projections.database.transaction() as db:
+        source = db.execute("SELECT * FROM nlp_report_sources WHERE message_id='first'").fetchone()
+        db.execute('INSERT INTO nlp_report_sources VALUES(' + ','.join('?' for _ in source) + ')',
+                   (other_account, *tuple(source)[1:]))
+        subject_id = db.execute('INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?)',
+                                (other_account, 'foreign')).lastrowid
+        db.execute("""INSERT INTO nlp_report_findings
+            SELECT ?,message_id,span_start,span_end,category_id,task,'foreign',reason,?,sent_at,speaker_ref,participant
+            FROM nlp_report_findings WHERE account_ref=? AND message_id='first'""",
+            (other_account, subject_id, account_ref(ACCOUNT)))
+        assert db.execute('SELECT speaker_ref FROM nlp_subject_senders WHERE account_ref=?',
+                          (other_account,)).fetchone()[0] == participant_ref(ACCOUNT, 'fan-1')
+
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id='chat-a')
+        report = client.get(CONVERSATION_SUBJECTS, params=params).json()
+        row, = report['row_page']['items']
+        assert row['label'] == 'ping' and row['occurrences'] == row['messages'] == 2
+        for mention, chat, anchor, next_id in zip(row['mentions'], ('chat-c', 'chat-a'),
+                                                 ('second', 'first'), ('second-next', 'first-next'), strict=True):
+            current = mention['reference']
+            next_ref = mention['next']['reference']
+            assert current['account_ref'] == next_ref['account_ref'] == account_ref(ACCOUNT)
+            assert current['conversation_ref'] == next_ref['conversation_ref'] == conversation_ref(ACCOUNT, chat)
+            assert current['message_ref'] == message_ref(ACCOUNT, chat, anchor)
+            assert next_ref['message_ref'] == message_ref(ACCOUNT, chat, next_id)
+            for ref in (current, next_ref):
+                evidence = client.post(EVIDENCE, json=ref)
+                assert evidence.status_code == 200 and evidence.json()['location']['conversation_id'] == chat
+        for conversation in ('chat-e', 'missing-chat'):
+            unavailable = client.get(CONVERSATION_SUBJECTS, params=dict(params, conversation_id=conversation)).json()
+            assert unavailable['availability'] == 'unavailable'
+            assert unavailable['unavailable_reason'] == 'participant_unavailable'
+            assert not unavailable['row_page']['items']
+
+
+@pytest.mark.parametrize(('first', 'has_later', 'expected'), [
+    ('oversized', False, 'unreadable'), ('oversized', True, 'unreadable'),
+    ('invalid', True, 'unreadable'), ('system', True, 'found'),
+])
+def test_conversation_subjects_first_creator_message(env, tmp_path, monkeypatch, first, has_later, expected):
+    from app.analytics.opaque_refs import message_ref
+
+    messages = [
+        ('chat-a', 'anchor', 'fan-1', 'ping', 8, 'inbound', False),
+        ('chat-a', 'first', ACCOUNT, 'x' * 65_537 if first in ('oversized', 'system') else 'Synthetic outbound',
+         6, 'outbound', first == 'system'),
+    ]
+    if has_later:
+        messages.append(('chat-a', 'later', ACCOUNT, 'Synthetic outbound', 4, 'outbound', False))
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+    if first == 'invalid':
+        from app.analytics import canonical_source
+
+        materialize = canonical_source._transaction_message
+
+        def invalid_source(account, location, row):
+            if location.message_id == 'first':
+                row = (*tuple(row)[:6], 'x' * 129, *tuple(row)[7:])
+            return materialize(account, location, row)
+
+        monkeypatch.setattr(canonical_source, '_transaction_message', invalid_source)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        assert result.status_code == 200
+        following = result.json()['row_page']['items'][0]['mentions'][0]['next']
+        assert following['state'] == expected
+        if expected == 'found':
+            assert following['reference']['message_ref'] == message_ref(ACCOUNT, 'chat-a', 'later')
+        else:
+            assert following['reference'] is None
+
+
+@pytest.mark.parametrize('mention_ahead', [True, False])
+def test_conversation_subjects_admitted_clock_ahead(env, tmp_path, monkeypatch, mention_ahead):
+    from app.analytics.opaque_refs import message_ref
+
+    x = env(messages=[
+        ('chat-a', 'anchor', 'fan-1', 'ping', -1 if mention_ahead else 1, 'inbound', False),
+        ('chat-a', 'later', ACCOUNT, 'Synthetic outbound', -2, 'outbound', False),
+    ])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        assert result.status_code == 200
+        report = result.json()
+        mention = report['row_page']['items'][0]['mentions'][0]
+        assert (datetime.fromisoformat(mention['sent_at']) > x.now) == mention_ahead
+        assert datetime.fromisoformat(report['expires_at']) > x.now
+        following = mention['next']['reference']
+        assert datetime.fromisoformat(following['sent_at']) > x.now
+        assert following['message_ref'] == message_ref(ACCOUNT, 'chat-a', 'later')
+        assert client.post(EVIDENCE, json=following).status_code == 200
+
+
+def test_conversation_subjects_opens_creator_append_after_publication(env, tmp_path, monkeypatch):
+    from tests.test_report_maintenance import _insert_message
+    from tests.continuous_analytics_fixture import advance
+
+    x = env(messages=[('chat-a', 'anchor', 'fan-1', 'ping', 1, 'inbound', False)])
+    drain(x)
+    maintained(x, x.cut)
+    x.f.clock.now += timedelta(minutes=5)
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.f.clock.now, 0, 'chat-a', 'appended', ACCOUNT, 'Synthetic outbound', 0, 'outbound', False)
+        advance(db)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        ref = result['row_page']['items'][0]['mentions'][0]['next']['reference']
+        assert datetime.fromisoformat(ref['sent_at']) > datetime.fromisoformat(result['publication']['cut_at'])
+        evidence = client.post(EVIDENCE, json=ref)
+        assert evidence.status_code == 200 and evidence.json()['direction'] == 'outbound'
+
+
+@pytest.mark.parametrize(('kind', 'reason'), [
+    ('missing', 'no_saved_sources'), ('pending', 'assessment_incomplete'), ('assessed', None),
+])
+def test_conversation_subjects_empty_requires_assessment(env, tmp_path, monkeypatch, kind, reason):
+    x = env(messages=[('chat-a', 'target', 'fan-1', 'Synthetic text', 6, 'inbound', False)]
+            if kind != 'missing' else [('chat-b', 'other-fan', 'fan-2', 'Synthetic text', 6, 'inbound', False)])
+    if kind != 'pending':
+        drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        assert report['row_page']['items'] == []
+        assert report['unavailable_reason'] == reason
+        assert report['availability'] == ('unavailable' if reason else 'available')
+        if reason is None:
+            assert report['effective_window']['start'] and report['expires_at']
+
+
+
+@pytest.mark.parametrize('length', [257, 512, 513])
+def test_conversation_subjects_uses_evidence_id_limit(env, tmp_path, monkeypatch, length):
+    from app.models.recurring_mentions import ConversationSubjectsRequest
+    from pydantic import ValidationError
+    from tests import test_report_maintenance as fixtures
+
+    conversation_id = 'c' * length
+    if length <= 512:
+        monkeypatch.setitem(fixtures.CHATS, conversation_id, 'fan-1')
+    chat = conversation_id if length <= 512 else 'chat-a'
+    x = env(messages=[(chat, 'target', 'fan-1', 'ping', 1, 'inbound', False)])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id=conversation_id)
+        result = client.get(CONVERSATION_SUBJECTS, params=params)
+        if length == 513:
+            assert result.status_code == 422
+            with pytest.raises(ValidationError):
+                ConversationSubjectsRequest(**params)
+        else:
+            assert result.status_code == 200
+            assert ConversationSubjectsRequest(**params).conversation_id == conversation_id
+            assert [row['label'] for row in result.json()['row_page']['items']] == ['ping']
+
+
+@pytest.mark.parametrize('direction', ['outbound', 'inbound'])
+def test_conversation_subjects_has_messages_without_fan_assessment(env, tmp_path, monkeypatch, direction):
+    sender = ACCOUNT if direction == 'outbound' else 'unrelated'
+    x = env(messages=[('chat-a', 'target', sender, 'Synthetic text', 6, direction, False)])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        assert result.status_code == 200
+        report = result.json()
+        assert report['availability'] == 'unavailable'
+        assert report['unavailable_reason'] == 'assessment_incomplete'
+        assert report['row_page']['items'] == []
+
+
+def test_conversation_subjects_read_uses_time_index_for_window(env, tmp_path, monkeypatch):
+    from app.analytics import recurring_mentions
+
+    x = env(messages=[('chat-a', 'target', 'fan-1', 'ping', 1, 'inbound', False)])
+    drain(x)
+    maintained(x, x.cut)
+
+    coverage_calls = []
+    coverage = recurring_mentions._coverage
+
+    def track_coverage(*args):
+        coverage_calls.append(True)
+        return coverage(*args)
+
+    monkeypatch.setattr(recurring_mentions, '_coverage', track_coverage)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        assert result.status_code == 200
+        assert datetime.fromisoformat(result.json()['effective_window']['start']) == x.now - timedelta(days=1)
+        assert not coverage_calls

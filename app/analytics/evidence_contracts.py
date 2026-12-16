@@ -13,9 +13,7 @@ from app.analytics.query_contracts import (
     Count, Instant, QuestionEvidence, QuestionRecord, SourceSpan,
 )
 from app.analytics.query_execution import QuestionBudget
-from app.models.question_evidence import ReportEvidenceReference, ReportRequest
-
-SourceId = Annotated[StrictStr, Field(min_length=1, max_length=512)]
+from app.models.question_evidence import ReportEvidenceReference, ReportRequest, SourceId
 MAX_EVIDENCE_TEXT_CHARS = 65_536
 MAX_EVIDENCE_CONTEXT_BYTES = 1_048_576
 

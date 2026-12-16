@@ -224,8 +224,9 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                                     'analysis_mentions', 'analysis_concepts', 'analysis_lookup'})
             assert {name for kind, name in added if kind == 'table'} == expected_tables
             assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
-            assert len(added) == 130 and sum(kind == 'trigger' for kind, _ in added) == 83
-            assert sum(kind == 'index' for kind, _ in added) == 28
+            assert len(added) == 131 and sum(kind == 'trigger' for kind, _ in added) == 83
+            assert sum(kind == 'index' for kind, _ in added) == 29
+            assert ('index', 'nlp_report_sources_fan_coverage') in added
             removed = schema32.keys() - current_schema.keys()
             retired = {'nlp_record_bindings', 'nlp_generation_refs', 'nlp_snapshot_source_pages',
                        'nlp_snapshot_members', 'nlp_records', 'nlp_reclamation_cursor', 'nlp_snapshots',
@@ -259,8 +260,8 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                 " analysis_selection_digest BLOB\n CHECK(analysis_selection_digest IS NULL OR (graph_layout='analysis'\n"
                 "    AND typeof(analysis_selection_digest)='blob' AND length(analysis_selection_digest)=32)),"))
             assert {key: current_schema[key] for key in expected} == expected
-            # Includes retirement of disposable snapshots, the obsolete erasure cursors and the analysis facts.
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 235
+            # Includes the legacy retirements, the analysis facts and the fan coverage index.
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 236
             assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
                 'account_rows': 0, 'source_rows': 0, 'record_bytes': 0,
                 'literal_bytes': 0, 'report_rows': 0,

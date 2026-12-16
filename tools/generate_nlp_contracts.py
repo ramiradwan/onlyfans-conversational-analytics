@@ -78,6 +78,7 @@ def documents_releases():
 
 
 def documents_application():
+    from app.models.recurring_mentions import ConversationSubjectsReport, ConversationSubjectsRequest
     from app.models.text_analysis_client import (
         ClientIntentPut, ClientIntentRecord, ClientIntentCursor, ClientIntentPage, PreviewConfirmIntent,
     )
@@ -97,7 +98,8 @@ def documents_application():
         EnrollmentProfileDisclosure, EnrollmentView, PreviewConfirmation, PreviewContribution,
         PreviewPrepareRequest, PreviewScope, PreviewDisclosure, PreviewReceipt, PreviewOutcome,
         SavedPreviewDisclosure, PreviewSavedEnvelope, PreviewSavedId, PreviewSavedPage,
-        RecurringMentionScope, RecurringMentionPreview, RecurringMentionSavedEnvelope)
+        RecurringMentionScope, RecurringMentionPreview, RecurringMentionSavedEnvelope,
+        ConversationSubjectsRequest, ConversationSubjectsReport)
     return {model.__name__ + '.schema.json': model.model_json_schema() for model in models}
 
 

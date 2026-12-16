@@ -1,0 +1,426 @@
+{
+  "$defs": {
+    "AnalyticsWindow": {
+      "additionalProperties": false,
+      "description": "Explicit time basis for a returned analytics slice.",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/WindowScope"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start"
+        },
+        "end": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "title": "AnalyticsWindow",
+      "type": "object"
+    },
+    "ConversationSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "subject_id": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Subject Id",
+          "type": "integer"
+        },
+        "label": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "occurrences": {
+          "minimum": 0,
+          "title": "Occurrences",
+          "type": "integer"
+        },
+        "messages": {
+          "minimum": 0,
+          "title": "Messages",
+          "type": "integer"
+        },
+        "last_seen": {
+          "format": "date-time",
+          "title": "Last Seen",
+          "type": "string"
+        },
+        "mentions": {
+          "items": {
+            "$ref": "#/$defs/ConversationSubjectMention"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "title": "Mentions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "subject_id",
+        "label",
+        "occurrences",
+        "messages",
+        "last_seen",
+        "mentions"
+      ],
+      "title": "ConversationSubject",
+      "type": "object"
+    },
+    "ConversationSubjectMention": {
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/ReportEvidenceReference"
+        },
+        "sent_at": {
+          "format": "date-time",
+          "title": "Sent At",
+          "type": "string"
+        },
+        "literal_key": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Literal Key",
+          "type": "string"
+        },
+        "next": {
+          "$ref": "#/$defs/ConversationSubjectNext"
+        }
+      },
+      "required": [
+        "reference",
+        "sent_at",
+        "literal_key",
+        "next"
+      ],
+      "title": "ConversationSubjectMention",
+      "type": "object"
+    },
+    "ConversationSubjectNext": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "enum": [
+            "found",
+            "none_yet",
+            "not_within",
+            "unreadable"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportEvidenceReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "reference"
+      ],
+      "title": "ConversationSubjectNext",
+      "type": "object"
+    },
+    "FindingsPublication": {
+      "additionalProperties": false,
+      "description": "The cut offered by the saved report, independent of graph activation.",
+      "properties": {
+        "schema_version": {
+          "const": "analytics-findings-publication.v1",
+          "default": "analytics-findings-publication.v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "publication_id": {
+          "pattern": "^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$",
+          "title": "Publication Id",
+          "type": "string"
+        },
+        "publication_revision": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Publication Revision",
+          "type": "integer"
+        },
+        "account_ref": {
+          "pattern": "^a1:[0-9a-f]{64}$",
+          "title": "Account Ref",
+          "type": "string"
+        },
+        "profile_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Profile Sha256"
+        },
+        "source_revision": {
+          "minimum": 0,
+          "title": "Source Revision",
+          "type": "integer"
+        },
+        "cut_at": {
+          "format": "date-time",
+          "title": "Cut At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "publication_id",
+        "publication_revision",
+        "account_ref",
+        "profile_sha256",
+        "source_revision",
+        "cut_at"
+      ],
+      "title": "FindingsPublication",
+      "type": "object"
+    },
+    "ReportEvidenceReference": {
+      "additionalProperties": false,
+      "properties": {
+        "account_ref": {
+          "pattern": "^a1:[0-9a-f]{64}$",
+          "title": "Account Ref",
+          "type": "string"
+        },
+        "conversation_ref": {
+          "pattern": "^c1:[0-9a-f]{64}$",
+          "title": "Conversation Ref",
+          "type": "string"
+        },
+        "message_ref": {
+          "pattern": "^m1:[0-9a-f]{64}$",
+          "title": "Message Ref",
+          "type": "string"
+        },
+        "source_revision": {
+          "minimum": 0,
+          "title": "Source Revision",
+          "type": "integer"
+        },
+        "source_version_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Source Version Digest",
+          "type": "string"
+        },
+        "sent_at": {
+          "format": "date-time",
+          "title": "Sent At",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceSpan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "report_publication": {
+          "pattern": "^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$",
+          "title": "Report Publication",
+          "type": "string"
+        }
+      },
+      "required": [
+        "account_ref",
+        "conversation_ref",
+        "message_ref",
+        "source_revision",
+        "source_version_digest",
+        "sent_at",
+        "report_publication"
+      ],
+      "title": "ReportEvidenceReference",
+      "type": "object"
+    },
+    "ReportPageWithoutTotal_ConversationSubject_": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ConversationSubject"
+          },
+          "maxItems": 100,
+          "title": "Items",
+          "type": "array"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Next Cursor"
+        },
+        "has_more": {
+          "title": "Has More",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "next_cursor",
+        "has_more"
+      ],
+      "title": "ReportPageWithoutTotal[ConversationSubject]",
+      "type": "object"
+    },
+    "SourceSpan": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "minimum": 0,
+          "title": "Start",
+          "type": "integer"
+        },
+        "end": {
+          "minimum": 0,
+          "title": "End",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "SourceSpan",
+      "type": "object"
+    },
+    "WindowScope": {
+      "enum": [
+        "all_time",
+        "requested",
+        "effective"
+      ],
+      "title": "WindowScope",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "analytics-conversation-subjects.v1",
+      "default": "analytics-conversation-subjects.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "publication": {
+      "$ref": "#/$defs/FindingsPublication"
+    },
+    "normalization_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Normalization Sha256"
+    },
+    "effective_window": {
+      "$ref": "#/$defs/AnalyticsWindow"
+    },
+    "expires_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expires At"
+    },
+    "availability": {
+      "enum": [
+        "available",
+        "unavailable"
+      ],
+      "title": "Availability",
+      "type": "string"
+    },
+    "unavailable_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "task_not_declared",
+            "not_prepared",
+            "capacity",
+            "participant_unavailable",
+            "no_saved_sources",
+            "assessment_incomplete"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Unavailable Reason"
+    },
+    "row_page": {
+      "$ref": "#/$defs/ReportPageWithoutTotal_ConversationSubject_"
+    }
+  },
+  "required": [
+    "publication",
+    "normalization_sha256",
+    "effective_window",
+    "expires_at",
+    "availability",
+    "unavailable_reason",
+    "row_page"
+  ],
+  "title": "ConversationSubjectsReport",
+  "type": "object"
+}

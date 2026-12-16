@@ -159,7 +159,7 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         _close(restored_stores)
 
 
-@pytest.mark.parametrize("schema_version", (38, 39))
+@pytest.mark.parametrize("schema_version", (38, 39, 40))
 def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int) -> None:
     catalog = Path(__file__).parents[1] / "app" / "analytics" / "sql"
     prior_catalog = tmp_path / "prior-catalog"
@@ -184,7 +184,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
             account = artifact.projection.account_ref
             db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
                        (account,))
-            if schema_version == 39:
+            if schema_version >= 39:
                 subject_id = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'example')", (account,)).lastrowid
                 db.execute(
                     "INSERT INTO nlp_report_sources VALUES(?,?,'chat','source','version','speaker',?,'record',"
@@ -198,7 +198,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
                 )
             totals = legacy.scan_capacity(db)
             assert totals["account_rows"] == 1
-            assert totals["report_rows"] == (1 if schema_version == 39 else 0)
+            assert totals["report_rows"] == (1 if schema_version >= 39 else 0)
         backup_canonical_database(repositories.database, canonical_backup)
         manifest = backup_projections_database(legacy, analytics_backup)
         assert manifest.schema_version == schema_version
@@ -223,7 +223,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
     try:
         assert stores.projections.get_artifact(ACCOUNT) == artifact
         with stores.database.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 40
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 41
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "graph"
             stores.database.verify_capacity_in(db)
             if schema_version == 38:

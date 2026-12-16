@@ -177,10 +177,11 @@ function apiFor(
 function renderInbox(
   store: ReturnType<typeof createBridgeTransportStore>,
   messageApi: MessageApi,
+  recurringWorkspace?: boolean,
 ) {
   return render(
     <ThemeProvider theme={theme} defaultMode="light">
-      <OperatorInboxView messageApi={messageApi} store={store} />
+      <OperatorInboxView messageApi={messageApi} store={store} recurringWorkspace={recurringWorkspace} />
     </ThemeProvider>,
   );
 }
@@ -546,5 +547,408 @@ describe('OperatorInboxView confirmed history phase', () => {
     expect(alert.textContent).not.toMatch(/still syncing|Turn on|will/iu);
     expect(alert.textContent?.includes('Resume history sync in Settings.')).toBe(canResume);
     expect(messageApi.getPage).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+
+it('shows saved subjects without graph insights and advances by the returned cursor', async () => {
+  const { useUserStore } = await import('../src/store/userStore');
+  useUserStore.getState().actions.setUserRole('creator-ceo');
+  const { analyticsStore } = await import('../src/store/analyticsStore');
+  const { expectedAccountRef } = await import('../src/analytics/questionContract');
+  const { findingsBaselineFixture } = await import('../src/story-only/findingsFixtures');
+  const account_ref = await expectedAccountRef(ACCOUNT_ID);
+  const { requested_window: _, ...baseline } = findingsBaselineFixture;
+  const publication = { ...baseline, account_ref };
+  const following = { account_ref, conversation_ref: 'c1:' + 'a'.repeat(64), message_ref: 'm1:' + 'f'.repeat(64),
+    source_revision: publication.source_revision, source_version_digest: 'sha256:' + 'd'.repeat(64),
+    sent_at: '2026-09-20T10:00:00Z', span: null, report_publication: publication.publication_id };
+  const makeReport = (label: string, subject_id: number, more: boolean) => ({
+    schema_version: 'analytics-conversation-subjects.v1', publication,
+    normalization_sha256: 'sha256:' + 'a'.repeat(64), availability: 'available', unavailable_reason: null, expires_at: null,
+    effective_window: { scope: 'effective', start: AS_OF, end: AS_OF },
+    row_page: { next_cursor: more ? 'next' : null, has_more: more, items: [{
+      subject_id, label, occurrences: 1, messages: 1, last_seen: AS_OF,
+      mentions: [{ literal_key: label, sent_at: AS_OF, next: more ? { state: 'found', reference: following } : { state: 'none_yet', reference: null },
+        reference: { account_ref, conversation_ref: 'c1:' + 'a'.repeat(64), message_ref: 'm1:' + (more ? 'b' : 'e').repeat(64),
+          source_revision: publication.source_revision, source_version_digest: 'sha256:' + 'c'.repeat(64),
+          sent_at: AS_OF, span: { start: 0, end: label.length }, report_publication: publication.publication_id } }],
+    }] },
+  });
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      const reference = JSON.parse(String(init.body));
+      return Response.json({ reference, text: reference.span ? 'Custom video' : 'The next saved message.',
+        direction: reference.span ? 'inbound' : 'outbound', checked_at: AS_OF,
+        location: { conversation_id: 'alice', message_id: 'synthetic' }, browser_span: reference.span });
+    }
+    const params = new URL(url, 'http://localhost').searchParams;
+    return Response.json(params.has('row_cursor') ? makeReport('Another subject', 2, false) : makeReport('Custom video', 1, true));
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const csrf = document.createElement('meta');
+  csrf.name = 'csrf-token';
+  csrf.content = 'test';
+  document.head.append(csrf);
+  analyticsStore.setState({ publication });
+  try {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
+    renderInbox(store, apiFor({ alice: page('alice', []) }), true);
+    const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
+    expect(await within(subjects).findByRole('heading', { name: 'Custom video' })).toBeTruthy();
+    expect(within(subjects).getByRole('button', { name: 'Next from you' })).toBeTruthy();
+    expect(await within(subjects).findByText('The next saved message.')).toBeTruthy();
+    fireEvent.click(within(subjects).getByRole('button', { name: 'Next from you' }));
+    const nextDialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    expect(await within(nextDialog).findByText('The next saved message.')).toBeTruthy();
+    fireEvent.click(within(nextDialog).getByRole('button', { name: 'Close' }));
+    fireEvent.click(await within(subjects).findByRole('button', { name: /^Custom video ·/u }));
+    const dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    expect((await within(dialog).findByText('Custom video')).tagName).toBe('MARK');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+    expect(within(subjects).getByText(/^Covers messages since /u)).toBeTruthy();
+    fireEvent.click(await within(subjects).findByRole('button', { name: 'Show more' }));
+    expect(await within(subjects).findByRole('heading', { name: 'Another subject' })).toBeTruthy();
+    expect(within(subjects).getByRole('heading', { name: 'Custom video' })).toBeTruthy();
+    expect(within(subjects).queryByRole('button', { name: 'Show more' })).toBeNull();
+    expect(within(subjects).getByText('Nothing from you after this yet')).toBeTruthy();
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method !== 'POST').map(([url]) => url)).toEqual([
+      expect.stringContaining('conversation_id=alice'),
+      expect.stringMatching(/row_cursor=next&expected_normalization_sha256=sha256%3A[a]{64}/u),
+    ]);
+  } finally {
+    cleanup();
+    csrf.remove();
+    analyticsStore.setState({ publication: null, publicationStatus: 'pending' });
+    useUserStore.setState({ role: null, roleResolved: false });
+    vi.unstubAllGlobals();
+  }
+});
+
+
+
+async function reviewedSubjectsFixture() {
+  const { useUserStore } = await import('../src/store/userStore');
+  useUserStore.getState().actions.setUserRole('creator-ceo');
+  const { analyticsStore, analyticsStoreActions } = await import('../src/store/analyticsStore');
+  const { expectedAccountRef } = await import('../src/analytics/questionContract');
+  const { findingsBaselineFixture } = await import('../src/story-only/findingsFixtures');
+  const { requested_window: _, ...baseline } = findingsBaselineFixture;
+  const account_ref = await expectedAccountRef(ACCOUNT_ID);
+  const publication = { ...baseline, account_ref };
+  const mention = { account_ref, conversation_ref: 'c1:' + 'a'.repeat(64), message_ref: 'm1:' + 'b'.repeat(64),
+    source_revision: publication.source_revision, source_version_digest: 'sha256:' + 'c'.repeat(64),
+    sent_at: AS_OF, span: { start: 0, end: 4 }, report_publication: publication.publication_id };
+  const following = { ...mention, message_ref: 'm1:' + 'd'.repeat(64), span: null,
+    sent_at: '2026-09-20T10:00:00Z' };
+  const saved = {
+    schema_version: 'analytics-conversation-subjects.v1', publication, expires_at: null,
+    normalization_sha256: 'sha256:' + 'a'.repeat(64), availability: 'available', unavailable_reason: null,
+    effective_window: { scope: 'effective', start: AS_OF, end: AS_OF },
+    row_page: { next_cursor: 'next', has_more: true, items: [{
+      subject_id: 1, label: 'Ping', occurrences: 1, messages: 1, last_seen: AS_OF,
+      mentions: [{ literal_key: 'Ping', sent_at: AS_OF, reference: mention,
+        next: { state: 'found', reference: following } }],
+    }] },
+  };
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
+  const refresh = vi.spyOn(analyticsStoreActions, 'refreshFindings').mockResolvedValue(undefined);
+  const csrf = document.createElement('meta');
+  csrf.name = 'csrf-token';
+  csrf.content = 'test';
+  document.head.append(csrf);
+  const evidence = (init?: RequestInit) => {
+    const reference = JSON.parse(String(init?.body));
+    return Response.json({ reference, text: reference.span ? 'Ping' : 'The later message.',
+      direction: reference.span ? 'inbound' : 'outbound', checked_at: following.sent_at,
+      location: { conversation_id: 'alice', message_id: 'synthetic' }, browser_span: reference.span });
+  };
+  return { analyticsStore, publication, saved, refresh, evidence,
+    render: (recurringWorkspace = true) => renderInbox(store, apiFor({ alice: page('alice', []) }), recurringWorkspace),
+    renderCheckingAccess: () => renderInbox(store, apiFor({ alice: page('alice', []) })),
+    dispose: () => {
+      cleanup();
+      csrf.remove();
+      analyticsStore.setState({ publication: null, publicationStatus: 'pending' });
+      useUserStore.setState({ role: null, roleResolved: false });
+      refresh.mockRestore();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it.each([
+  ['refused continuation', 422],
+  ['expiry', 503],
+  ['withdrawn access', 403],
+  ['invalidated publication', 0],
+])('clears saved subjects and previews after %s', async (_case, status) => {
+  const fixture = await reviewedSubjectsFixture();
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return fixture.evidence(init);
+    if (url.includes('row_cursor=')) return Response.json({ detail: { code: status === 503 ? 'report_expired' : 'refused' } }, { status });
+    return Response.json(fixture.saved);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    fixture.render();
+    const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
+    expect(await within(subjects).findByText('The later message.')).toBeTruthy();
+    if (status) fireEvent.click(within(subjects).getByRole('button', { name: 'Show more' }));
+    else act(() => fixture.analyticsStore.setState({ publication: null }));
+    await waitFor(() => {
+      expect(screen.queryByText('The later message.')).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Ping' })).toBeNull();
+      expect(fixture.refresh).toHaveBeenCalled();
+    });
+    if (status) {
+      fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+      expect(await screen.findByRole('heading', { name: 'Ping' })).toBeTruthy();
+    }
+  } finally { fixture.dispose(); }
+});
+
+it('reserves the subjects column and scrolling height across loading, empty and results', async () => {
+  const fixture = await reviewedSubjectsFixture();
+  const empty = { ...fixture.saved, row_page: { next_cursor: null, has_more: false, items: [] } };
+  const updated = { ...fixture.publication, publication_revision: fixture.publication.publication_revision + 1,
+    publication_id: '11111111111141118111111111111111' };
+  let releaseEmpty: (response: Response) => void = () => undefined;
+  const first = new Promise<Response>(resolve => { releaseEmpty = resolve; });
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return fixture.evidence(init);
+    return url.includes(updated.publication_id) ? Response.json({ ...fixture.saved, publication: updated,
+      row_page: { ...fixture.saved.row_page, items: fixture.saved.row_page.items.map(row => ({ ...row,
+        mentions: row.mentions.map(mention => ({ ...mention,
+          reference: { ...mention.reference, report_publication: updated.publication_id },
+          next: { state: 'unreadable', reference: null },
+        })),
+      })) } }) : first;
+  }));
+  try {
+    const { container } = fixture.render();
+    const column = () => container.querySelector('[data-reserved-region="inbox-insights"]');
+    const scroll = () => container.querySelector('[data-reserved-region="conversation-subjects-content"]');
+    const grid = column()?.parentElement;
+    expect(grid?.children.length).toBe(3);
+    const gridClass = grid?.className;
+    const expectFixedArea = () => {
+      expect(column()?.parentElement?.className).toBe(gridClass);
+      expect(getComputedStyle(scroll()!).height).toBe('18rem');
+      expect(getComputedStyle(scroll()!).overflowY).toBe('auto');
+    };
+    expectFixedArea();
+    act(() => fixture.analyticsStore.setState({ publication: fixture.publication }));
+    expect(await screen.findByText('Checking saved findings…')).toBeTruthy();
+    expectFixedArea();
+    releaseEmpty(Response.json(empty));
+    expect(await screen.findByText(/^Nothing raised since /u)).toBeTruthy();
+    expectFixedArea();
+    act(() => fixture.analyticsStore.setState({ publication: updated }));
+    expect(await screen.findByText(/^1 time · last /u)).toBeTruthy();
+    expect(screen.getByText('The next message from you could not be opened.')).toBeTruthy();
+    expectFixedArea();
+  } finally { fixture.dispose(); }
+});
+
+it.each([
+  ['participant_unavailable', 'The fan for this conversation could not be identified.'],
+  ['no_saved_sources', 'No saved messages are available for this conversation.'],
+  ['assessment_incomplete', 'There isn’t enough analysed history to tell what this fan raised.'],
+])('shows coverage for %s instead of an empty result', async (unavailable_reason, copy) => {
+  const fixture = await reviewedSubjectsFixture();
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...fixture.saved, availability: 'unavailable', unavailable_reason, normalization_sha256: null,
+    effective_window: { scope: 'effective', start: null, end: null },
+    row_page: { next_cursor: null, has_more: false, items: [] },
+  })));
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    fixture.render();
+    expect(await screen.findByText(copy)).toBeTruthy();
+    expect(screen.queryByText(/^Nothing raised since /u)).toBeNull();
+  } finally { fixture.dispose(); }
+});
+
+
+
+it('clears displayed subjects and previews when the saved report expires without paging', async () => {
+  const fixture = await reviewedSubjectsFixture();
+  const expires_at = new Date(Date.now() + 1_500).toISOString();
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) =>
+    init?.method === 'POST' ? fixture.evidence(init) : Response.json({ ...fixture.saved, expires_at })));
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    fixture.render();
+    expect(await screen.findByText('The later message.')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByText('The later message.')).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Ping' })).toBeNull();
+      expect(fixture.refresh).toHaveBeenCalledOnce();
+    }, { timeout: 4_000 });
+  } finally { fixture.dispose(); }
+});
+
+
+
+it.each([
+  ['operator', true],
+  ['creator-ceo', false],
+] as const)('keeps the regular inbox for %s without a report status', async (role, recurringWorkspace) => {
+  const { useUserStore } = await import('../src/store/userStore');
+  const fixture = await reviewedSubjectsFixture();
+  const fetcher = vi.fn(async () => Response.json(fixture.saved));
+  vi.stubGlobal('fetch', fetcher);
+  useUserStore.getState().actions.setUserRole(role);
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    const { container } = fixture.render(recurringWorkspace);
+    const stream = await screen.findByRole('region', { name: 'Alice' });
+    expect(stream.parentElement?.children).toHaveLength(2);
+    expect(container.querySelector('[data-reserved-region="inbox-insights"]')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'What this fan raised' })).toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
+  } finally { fixture.dispose(); }
+});
+
+it('shows unavailable readiness in the reserved report workspace without loading copy', async () => {
+  const { useUserStore } = await import('../src/store/userStore');
+  const fixture = await reviewedSubjectsFixture();
+  useUserStore.getState().actions.setUserRole('creator-ceo');
+  fixture.analyticsStore.setState({ publication: null, publicationStatus: 'unavailable' });
+  try {
+    const { container } = fixture.render(true);
+    expect(await screen.findByText('No saved phrase grouping is available for this report.')).toBeTruthy();
+    expect(screen.queryByText('Waiting for a saved report for this account.')).toBeNull();
+    expect(container.querySelector('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
+  } finally { fixture.dispose(); }
+});
+
+it('preserves the spaces in saved spellings', async () => {
+  const { useUserStore } = await import('../src/store/userStore');
+  const fixture = await reviewedSubjectsFixture();
+  useUserStore.getState().actions.setUserRole('creator-ceo');
+  const [subject] = fixture.saved.row_page.items;
+  const [mention] = subject.mentions;
+  const label = 'Ping  pong';
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) =>
+    init?.method === 'POST' ? fixture.evidence(init) : Response.json({ ...fixture.saved,
+      row_page: { ...fixture.saved.row_page, items: [{ ...subject, label,
+        mentions: [{ ...mention, literal_key: label, reference: { ...mention.reference, span: { start: 0, end: label.length } } }],
+      }] },
+    })));
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    fixture.render(true);
+    const heading = await screen.findByRole('heading', { name: 'Ping pong' });
+    const button = screen.getByRole('button', { name: /^Ping pong ·/u });
+    expect(heading.textContent).toBe(label);
+    expect(getComputedStyle(heading).whiteSpace).toBe('pre-wrap');
+    expect(getComputedStyle(button).whiteSpace).toBe('pre-wrap');
+  } finally { fixture.dispose(); }
+});
+
+const workspaceHintKey = (account: string) => 'conversation-subjects-workspace-v1:' + account;
+
+function pendingWorkspaceAccess() {
+  let resolveAccess: (value: Response) => void = () => undefined;
+  const access = new Promise<Response>(resolve => { resolveAccess = resolve; });
+  const fetcher = vi.fn(async () => access);
+  vi.stubGlobal('fetch', fetcher);
+  return {
+    fetcher,
+    answer: (available: boolean) => resolveAccess(available ? Response.json({
+      schema_version: 'paid-insights-pilot.v1', profile_sha256: 'a'.repeat(64),
+      can_acquire_preview: false, can_preview: false, can_purchase: false, can_process: false,
+    }) : new Response(null, { status: 404 })),
+  };
+}
+
+describe('inbox workspace hint', () => {
+  const hint = workspaceHintKey(ACCOUNT_ID);
+  const otherHint = workspaceHintKey('other-creator');
+  const column = () => screen.queryByRole('region', { name: 'What this fan raised' });
+  const inboxList = () => within(screen.getByRole('list', { name: 'Conversation list' }))
+    .getByRole('button', { name: /Conversation with Alice/u });
+
+  afterEach(() => {
+    localStorage.removeItem(hint);
+    localStorage.removeItem(otherHint);
+  });
+
+  it('immediately renders the inbox and the remembered subjects column before capability answers', async () => {
+    const fixture = await reviewedSubjectsFixture();
+    localStorage.setItem(hint, 'true');
+    const { fetcher, answer } = pendingWorkspaceAccess();
+    try {
+      fixture.renderCheckingAccess();
+      const listItem = inboxList();
+      const pane = column();
+      expect(pane).not.toBeNull();
+      expect(within(pane!).getByText('Waiting for a saved report for this account.')).toBeTruthy();
+      expect(pane?.closest('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/paid-insights'), expect.anything());
+      await act(async () => answer(true));
+      expect(column()).toBe(pane);
+      expect(inboxList()).toBe(listItem);
+    } finally { fixture.dispose(); }
+  });
+
+  it('immediately renders the inbox without this account’s hint and adds the column after a yes', async () => {
+    const fixture = await reviewedSubjectsFixture();
+    localStorage.setItem(otherHint, 'true');
+    const { answer } = pendingWorkspaceAccess();
+    try {
+      fixture.renderCheckingAccess();
+      const listItem = inboxList();
+      expect(column()).toBeNull();
+      await act(async () => answer(true));
+      expect(column()).not.toBeNull();
+      expect(inboxList()).toBe(listItem);
+      expect(localStorage.getItem(hint)).toBe('true');
+    } finally { fixture.dispose(); }
+  });
+
+  it('removes a remembered subjects column after a no and remembers the result', async () => {
+    const fixture = await reviewedSubjectsFixture();
+    localStorage.setItem(hint, 'true');
+    const { answer } = pendingWorkspaceAccess();
+    try {
+      fixture.renderCheckingAccess();
+      const listItem = inboxList();
+      expect(column()).not.toBeNull();
+      await act(async () => answer(false));
+      expect(column()).toBeNull();
+      expect(inboxList()).toBe(listItem);
+      expect(localStorage.getItem(hint)).toBe('false');
+    } finally { fixture.dispose(); }
+  });
+
+  it('neither reads the workspace hint nor checks capability without analytics permission', async () => {
+    const { useUserStore } = await import('../src/store/userStore');
+    const fixture = await reviewedSubjectsFixture();
+    useUserStore.getState().actions.setUserRole('operator');
+    localStorage.setItem(hint, 'true');
+    const readHint = vi.spyOn(Storage.prototype, 'getItem');
+    const writeHint = vi.spyOn(Storage.prototype, 'setItem');
+    const { fetcher } = pendingWorkspaceAccess();
+    try {
+      fixture.renderCheckingAccess();
+      expect(inboxList()).toBeTruthy();
+      expect(column()).toBeNull();
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(readHint).not.toHaveBeenCalledWith(hint);
+      expect(writeHint).not.toHaveBeenCalledWith(hint, expect.anything());
+    } finally {
+      readHint.mockRestore();
+      writeHint.mockRestore();
+      fixture.dispose();
+    }
   });
 });

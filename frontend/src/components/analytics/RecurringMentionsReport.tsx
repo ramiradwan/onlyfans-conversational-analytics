@@ -5,7 +5,7 @@ import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { samePublication, type FindingsScope } from '../../analytics/findingsPublication';
 import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
-import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
+import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { Panel, SectionHeader } from '../ui';
 
@@ -107,7 +107,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           // A failed refresh uses the same manual recovery as a failed read.
         }
       }
-      if (!controller.signal.aborted) setRead({ key, report: null, error: 'The saved report could not be verified. Check for updates to try again.' });
+      if (!controller.signal.aborted) setRead({ key, report: null, error: savedReportReadError });
     });
     return () => controller.abort();
   }, [account, baseline, client, initialPage, key, onRefreshBaseline, page, remembered, requested, revision, snapshotKey]);
@@ -169,7 +169,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
       {report && <>
         <Typography variant="body2">Report period · {date(report.requested_window.start!)} – {date(report.requested_window.end!)}</Typography>
         <Coverage report={report} />
-        {report.availability === 'unavailable' ? <Typography>No saved phrase grouping is available for this report.</Typography> :
+        {report.availability === 'unavailable' ? <Typography>{savedPhraseGroupingUnavailable}</Typography> :
           report.row_page.total === 0 ? <Typography>No recurring phrase was found in the assessed messages.</Typography> : <>
             {report.row_page.items.map((row) => <Stack key={row.subject_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
               <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>

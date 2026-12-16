@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import json
 from app.persistence import sqlite_api as sqlite3
 from datetime import datetime
 from threading import Lock, local
 
+from pydantic import ValidationError
+
 from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, MAX_EVIDENCE_TEXT_CHARS,
 )
-from app.analytics.query_execution import QuestionBudget
+from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded
 from app.canonical.read_models import AccountReadModel
 from app.persistence.history import HistoryRepository
+
+
+EVIDENCE_CONTEXT_MAX_SIDE = 20
+EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT = 128
 
 
 _LIVE_EVIDENCE = """
@@ -438,13 +445,21 @@ class HistoryAnalyticsSource:
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
 
-        if any(type(n) is not int or not 0 <= n <= 5 for n in (before, after)):
+        if any(type(n) is not int or not 0 <= n <= EVIDENCE_CONTEXT_MAX_SIDE for n in (before, after)):
             raise ValueError('evidence_context_limit_invalid')
         if (self.connection is not None or not self.history.database.owns_connection(db)
                 or not db.in_transaction):
             raise EvidenceUnavailable()
         location = EvidenceLocation.model_validate(location)
-        budget.consume(2)
+        record_limit = min(budget.limits.max_records,
+                           budget.records_examined + EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT)
+
+        def consume(count=1):
+            if budget.records_examined + count > record_limit:
+                raise QuestionLimitExceeded()
+            budget.consume(count)
+
+        consume(2)
         anchor = db.execute("""SELECT julianday(sent_at),sent_at,winning_stream_epoch,
             winning_source_seq,message_id FROM account_messages
             WHERE creator_account_id=? AND chat_id=? AND message_id=? AND is_deleted=0""",
@@ -453,7 +468,7 @@ class HistoryAnalyticsSource:
             raise EvidenceUnavailable()
         limits = db.execute('SELECT julianday(?),julianday(?)',
             (cutoff.isoformat(), now.isoformat())).fetchone()
-        budget.consume()
+        consume()
         if db.execute("""SELECT 1 FROM account_messages INDEXED BY account_messages_context
                 WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
                 AND julianday(sent_at) IS NULL LIMIT 1""",
@@ -467,15 +482,15 @@ class HistoryAnalyticsSource:
         def load_bucket(at):
             if at in buckets:
                 return buckets[at]
-            budget.consume()
-            remaining = (budget.limits.max_records - budget.records_examined) // 2
+            consume()
+            remaining = (record_limit - budget.records_examined) // 2
             rows = db.execute("""SELECT sent_at,winning_stream_epoch,winning_source_seq,message_id
                 FROM account_messages INDEXED BY account_messages_context
                 WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
                   AND julianday(sent_at)=?
                 ORDER BY winning_stream_epoch,winning_source_seq,message_id LIMIT ?""",
                 (account_id, location.conversation_id, at, max(1, remaining + 1))).fetchall()
-            budget.consume(len(rows) * 2)
+            consume(len(rows) * 2)
             found = []
             for row in rows:
                 budget.check()
@@ -501,15 +516,14 @@ class HistoryAnalyticsSource:
             at = anchor[0]
             relation, order = ('<', 'DESC') if older else ('>', 'ASC')
             while len(found) <= count:
-                budget.consume()
+                consume()
                 next_row = db.execute(f"""SELECT julianday(sent_at) FROM account_messages
                     INDEXED BY account_messages_context
                     WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
-                      AND julianday(sent_at)>=? AND julianday(sent_at)<=?
                       AND julianday(sent_at) {relation} ?
                     ORDER BY julianday(sent_at) {order} LIMIT 1""",
-                    (account_id, location.conversation_id, limits[0], limits[1], at)).fetchone()
-                if next_row is None:
+                    (account_id, location.conversation_id, at)).fetchone()
+                if next_row is None or not limits[0] <= next_row[0] <= limits[1]:
                     break
                 at = next_row[0]
                 found.extend(load_bucket(at))
@@ -684,15 +698,29 @@ class HistoryAnalyticsSource:
         return parsed.isoformat()
 
 
-def read_transaction_evidence(connection, account_id, location, budget, *, exclude_system=False, incoming_participant=False):
+@dataclass(frozen=True, slots=True)
+class UnreadableEvidence:
+    direction: str
+    sender_id: str = field(repr=False)
+
+
+def read_transaction_evidence(connection, account_id, location, budget, *, exclude_system=False,
+                              incoming_participant=False, distinguish_unreadable=False):
     """Resolve live evidence on the caller's existing canonical transaction."""
     location = EvidenceLocation.model_validate(location)
     budget.consume(2)
     row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
-                             incoming_participant=incoming_participant)
+                             incoming_participant=incoming_participant, distinguish_unreadable=distinguish_unreadable)
     budget.check()
     if row is None:
         return None
+    if distinguish_unreadable:
+        if row[1] is not None:
+            try:
+                return _transaction_message(account_id, location, row)
+            except ValidationError:
+                pass
+        return UnreadableEvidence(direction=row[3], sender_id=row[4])
     return _transaction_message(account_id, location, row)
 
 
@@ -778,22 +806,24 @@ def _evidence_page(connection, account_id, requested, *, times_only=False, incom
             yield row
 
 
-def _read_evidence_row(connection, account_id, location, *, exclude_system, incoming_participant=False):
+def _read_evidence_row(connection, account_id, location, *, exclude_system, incoming_participant=False,
+                       distinguish_unreadable=False):
     if incoming_participant:
         return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)]), None)
     kind_column = ",m.event_kind_json" if exclude_system else ""
+    columns = _EVIDENCE_COLUMNS
+    restriction = f'AND {_EVIDENCE_TEXT_BOUNDS}'
+    if distinguish_unreadable:
+        columns = columns.replace('m.text', f'CASE WHEN {_EVIDENCE_TEXT_BOUNDS} THEN m.text END')
+        restriction = ''
+    text_bounds = (MAX_EVIDENCE_TEXT_CHARS, MAX_EVIDENCE_TEXT_CHARS * 4)
+    location_params = (account_id, location.message_id, location.conversation_id)
+    params = (*text_bounds, *location_params) if distinguish_unreadable else (*location_params, *text_bounds)
     row = connection.execute(
-        f"""SELECT {_EVIDENCE_COLUMNS}{kind_column} FROM {_EVIDENCE_TABLES}
+        f"""SELECT {columns}{kind_column} FROM {_EVIDENCE_TABLES}
             WHERE m.creator_account_id=? AND m.message_id=? AND m.chat_id=?
-              AND {_EVIDENCE_TEXT_BOUNDS} {_LIVE_EVIDENCE}
-            LIMIT 1""",
-        (
-            account_id,
-            location.message_id,
-            location.conversation_id,
-            MAX_EVIDENCE_TEXT_CHARS,
-            MAX_EVIDENCE_TEXT_CHARS * 4,
-        ),
+              {restriction} {_LIVE_EVIDENCE}
+            LIMIT 1""", params,
     ).fetchone()
     if exclude_system and row is not None:
         from app.analytics.query_facts import imported_history_kind

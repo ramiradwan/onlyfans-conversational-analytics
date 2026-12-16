@@ -13,6 +13,7 @@ import {
   type AnalyticsReadModel,
   type AnalyticsReadState,
 } from '../analytics';
+import { FindingsClientError } from '../analytics/findingsClient';
 import { subscribeAnalyticsPublications, type SubscribePublications } from '../analytics/publicationEvents';
 
 
@@ -27,6 +28,7 @@ interface AnalyticsStoreActions {
 export interface AnalyticsStoreState {
   state: AnalyticsReadState;
   publication: FindingsPublication | null;
+  publicationStatus: 'pending' | 'unavailable' | 'available';
   dateRange: AnalyticsDateRange;
   actions: AnalyticsStoreActions;
 }
@@ -231,12 +233,19 @@ export function createAnalyticsStore(
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
         const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
-        if (reportRead !== controller || controller.signal.aborted) return;
-        initialFindingsRetry = false;
-        const previous = get().publication;
-        if (!publication || !previous || !samePublication(publication, previous)) set({ publication });
-      } catch {
-        if (reportRead === controller) set({ publication: null });
+        if (reportRead !== controller) return;
+        if (!controller.signal.aborted) initialFindingsRetry = false;
+        if (controller.signal.aborted || !publication) {
+          set({ publication: null, publicationStatus: 'unavailable' });
+        } else {
+          const previous = get().publication;
+          if (!previous || !samePublication(publication, previous)) set({ publication, publicationStatus: 'available' });
+        }
+      } catch (error) {
+        if (reportRead === controller) {
+          set({ publication: null,
+            publicationStatus: error instanceof FindingsClientError && error.state === 'building' ? 'pending' : 'unavailable' });
+        }
       } finally {
         clearTimeout(timer);
         if (reportRead === controller) {
@@ -252,7 +261,7 @@ export function createAnalyticsStore(
       reportRead = null;
       metricsReady = false;
       initialFindingsRetry = true;
-      set({ publication: null });
+      set({ publication: null, publicationStatus: 'pending' });
       publicationSequence += 1;
       closePublications?.();
       closePublications = null;
@@ -350,6 +359,7 @@ export function createAnalyticsStore(
     return {
       state: loadingState(),
       publication: null,
+      publicationStatus: 'pending',
       dateRange: { startDate: '', endDate: '' },
       actions,
     };

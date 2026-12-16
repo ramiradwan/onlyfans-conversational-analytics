@@ -85,7 +85,8 @@ def test_observation_validation_wrapper_preserves_typed_openapi_and_other_routes
     recurring_path = '/api/v1/insights/findings/recurring-mentions'
     assert set(paths) == {'/api/v1/insights/' + suffix for suffix in (
         'findings', 'findings/publication', 'findings/literals', 'findings/observations',
-        'findings/recurring-mentions', 'questions/evidence', 'questions/evidence/context')}
+        'findings/recurring-mentions', 'findings/conversation-subjects', 'questions/evidence',
+        'questions/evidence/context')}
     published = client.app.openapi()['paths']
     recurring = published[recurring_path]['get']
     assert recurring['operationId'] == 'fetchRecurringMentions'
