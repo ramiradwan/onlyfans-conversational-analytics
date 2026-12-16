@@ -1239,6 +1239,63 @@ async def _wait_for_lazy_projection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_open", [False, True])
+async def test_failed_report_upgrade_reports_error_and_requests_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_open: bool,
+) -> None:
+    from app.analytics.database import ReportUpgradeError
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.runtime import AnalyticsRuntime
+    from app.services import insights_service
+
+    repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
+    store = LazySQLiteAnalyticsProjectionStore(
+        tmp_path / "analytics.sqlite3", activation=repositories.projection_activation,
+        canonical_identity_reader=identity_reader(repositories),
+    )
+    pipeline = AnalyticsPipeline(history_source_for(repositories), projections=store)
+    scheduler = InProcessProjectionScheduler(pipeline)
+    runtime = AnalyticsRuntime(pipeline.source, pipeline, scheduler)
+    loop = asyncio.get_running_loop()
+    recovery_attempts: asyncio.Queue[bool] = asyncio.Queue()
+    initial_opens = 1 + int(fallback_open)
+    opens = quarantines = 0
+    quarantined = False
+
+    def quarantine():
+        nonlocal quarantines, quarantined
+        quarantines += 1
+        quarantined = True
+
+    def open_store():
+        nonlocal opens, quarantined
+        opens += 1
+        if opens > initial_opens:
+            loop.call_soon_threadsafe(recovery_attempts.put_nowait, quarantined)
+        quarantined = False
+        if fallback_open and opens == 1:
+            raise OSError("initial open failed")
+        raise ReportUpgradeError("saved report migration incomplete")
+
+    monkeypatch.setattr(store, "_open_store", open_store)
+    monkeypatch.setattr(store, "_quarantine_unlocked", quarantine)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: runtime)
+    try:
+        with pytest.raises(ProjectionStorageUnavailable):
+            await scheduler._ensure_projection_storage()
+        assert quarantines == int(fallback_open)
+        observed = []
+        for _ in range(3):
+            with pytest.raises(ProjectionUnavailable) as read:
+                await insights_service.active_projection("account-a")
+            did_quarantine = await asyncio.wait_for(recovery_attempts.get(), timeout=10)
+            observed.append((read.value.availability, did_quarantine))
+        assert observed == [("error", True)] * 3
+    finally:
+        assert await scheduler.close(timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_deleted_projection_file_returns_unavailable_then_rebuilds_once(
     tmp_path: Path,
 ) -> None:

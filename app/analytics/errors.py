@@ -64,6 +64,10 @@ class ProjectionStorageUnavailable(AnalyticsError):
     public_message = "Analytics storage is being recovered."
 
 
+class ProjectionStorageNotOpen(ProjectionStorageUnavailable):
+    public_message = "Analytics storage is being prepared."
+
+
 class InvalidAnalyticsRequest(AnalyticsError):
     code = "analytics_request_invalid"
     public_message = "The analytics request is invalid."

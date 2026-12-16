@@ -642,6 +642,64 @@ def test_report_store_wait_is_bounded_and_cannot_start_recovery(env, monkeypatch
     owner.close()
 
 
+@pytest.mark.asyncio
+async def test_read_before_startup_preserves_store_and_findings_publication(env, monkeypatch):
+    import asyncio
+
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+    from app.analytics.runtime import AnalyticsRuntime
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from app.persistence.private_files import private_file_identity
+    from app.services import insights_service
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    _, findings, state = report_rows(x)
+    assert findings and state['publication_id']
+    pipeline = x.f.pipeline
+    original = pipeline.project_account(ACCOUNT).artifact.projection
+    path = x.f.stores.database.path
+    x.f.stores.projections.close()
+    file_identity = private_file_identity(path, repair_permissions=False)
+    store = LazySQLiteAnalyticsProjectionStore(
+        path, activation=x.f.repositories.projection_activation,
+        canonical_identity_reader=x.f.source.read_identity,
+    )
+    pipeline.projections, pipeline.graph = store, store.graph
+    scheduler = InProcessProjectionScheduler(pipeline)
+    runtime = AnalyticsRuntime(x.f.source, pipeline, scheduler)
+    monkeypatch.setattr(insights_service, 'analytics_runtime', lambda source=None: runtime)
+    try:
+        assert store.database is None
+        with pytest.raises(ProjectionUnavailable) as early:
+            await insights_service.active_projection(ACCOUNT)
+        demand_recovery = scheduler._recovery_task
+        assert demand_recovery is not None
+        await asyncio.wait_for(demand_recovery, timeout=15)
+        assert store.recovery_count == 1
+        assert store.database is not None
+        await scheduler.start(recover=True)
+        await asyncio.wait_for(scheduler.wait(ACCOUNT), timeout=15)
+        projection = await insights_service.active_projection(ACCOUNT)
+        assert projection.content_digest == original.content_digest
+
+        x.maintenance = ReportMaintenance(x.repository.database, store, clock=lambda: x.cut)
+        maintained(x, x.cut)
+        _, current_findings, current_state = report_rows(x)
+        assert {
+            'quarantines': len(list(path.parent.glob(f'.{path.name}.*.quarantine'))),
+            'same_file': private_file_identity(path, repair_permissions=False) == file_identity,
+            'same_publication': current_state['publication_id'] == state['publication_id'],
+            'same_findings': current_findings == findings,
+        } == {'quarantines': 0, 'same_file': True, 'same_publication': True, 'same_findings': True}
+        assert early.value.availability in {'building', 'unavailable'}
+        assert store.recovery_count == 1
+    finally:
+        assert await scheduler.close(timeout=5)
+
+
 def _reader(x, tmp_path, monkeypatch, *, authentication=None):
     from app.analytics import licensed_pipeline
     from app.analytics.nlp_report_read import read_report as read

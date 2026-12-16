@@ -164,6 +164,36 @@ it('coalesces report notices independently and rejects a late response from a cl
   store.getState().actions.deactivate();
 });
 
+it.each([false, true])('accepts a not-prepared lookup without a metrics-triggered retry (later notice: %s)', async (laterNotice) => {
+  vi.useFakeTimers();
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1'); source.setConnection('connected');
+  let reportChanged: (() => void) | undefined;
+  const subscribePublications = (_graph: () => void, _reconnect?: () => void, report?: () => void) => {
+    reportChanged = report;
+    return () => undefined;
+  };
+  const metrics = deferred<AnalyticsUpdateDocument>();
+  const fetchUpdate = vi.fn().mockReturnValue(metrics.promise);
+  const readPublication = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('notice read failed'))
+    .mockResolvedValue(identity);
+  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications, readPublication });
+  try {
+    const activated = store.getState().actions.activate();
+    await vi.advanceTimersByTimeAsync(0);
+    if (laterNotice) {
+      reportChanged?.();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    metrics.resolve(analyticsUpdateFixture());
+    await activated;
+    expect(readPublication).toHaveBeenCalledTimes(laterNotice ? 2 : 1);
+    expect(store.getState().publication).toBeNull();
+  } finally {
+    store.getState().actions.deactivate();
+  }
+});
+
 function baseline(document: AnalyticsUpdateDocument): AnalyticsUpdateDocument {
   const result = structuredClone(document);
   result.analyzer_provenance.forEach((item) => {
