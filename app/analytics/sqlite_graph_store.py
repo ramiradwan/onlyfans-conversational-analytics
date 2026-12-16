@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from app.persistence import sqlite_api as sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.database import ProjectionsDatabase
@@ -46,6 +47,9 @@ from app.models.analytics import (
     GraphRelation,
     GraphTraversalBounds,
 )
+
+if TYPE_CHECKING:
+    from app.analytics.graph_logical_records import _LogicalRecordSource
 
 
 ActiveGenerationResolver = Callable[..., str | None]
@@ -99,6 +103,18 @@ def _selected_read_prefix(connection, generation_id, account_id, roots=None,
     return "WITH " + ",".join(parts) + " ", tuple(arguments)
 
 
+class _SQLiteLogicalRecords:
+    def read_prefix(
+        self, connection: sqlite3.Connection, generation_id: str, partition: str,
+        roots: Collection[str] | None = None, direction: GraphDirection = "both", *,
+        node_ids: Collection[str] | None = None, edge_ids: Collection[str] | None = None,
+        induced_nodes: set[str] | None = None, indexed_nodes: bool = False,
+    ) -> tuple[str, tuple[object, ...]]:
+        if roots is not None or indexed_nodes:
+            return _selected_read_prefix(connection, generation_id, partition, roots, direction)
+        return "", ()
+
+
 class SQLiteGraphReader:
     """Hard-bounded, account-scoped reads from witnessed active generations."""
 
@@ -107,6 +123,7 @@ class SQLiteGraphReader:
         database: ProjectionsDatabase | str | Path,
         *,
         active_generation_resolver: ActiveGenerationResolver,
+        _logical_records: _LogicalRecordSource | None = None,
     ) -> None:
         self.database = (
             database
@@ -114,6 +131,8 @@ class SQLiteGraphReader:
             else ProjectionsDatabase(database)
         )
         self._active_resolver = active_generation_resolver
+        self._logical_records = _SQLiteLogicalRecords() if _logical_records is None else _logical_records
+        self._cache_algorithms = _logical_records is None
         self._last_materialized_rows = 0
 
     @property
@@ -148,12 +167,14 @@ class SQLiteGraphReader:
         if generation_id is None:
             return None
         with self.database.read() as connection:
+            prefix, prefix_args = self._logical_records.read_prefix(
+                connection, generation_id, partition_key, node_ids={node_id}, edge_ids=())
             row = connection.execute(
-                """
+                prefix + """
                 SELECT * FROM graph_nodes
                 WHERE generation_id=? AND creator_account_id=? AND node_id=?
                 """,
-                (generation_id, partition_key, node_id),
+                (*prefix_args, generation_id, partition_key, node_id),
             ).fetchone()
         result = None if row is None else _node(row)
         if self._active_generation_id(
@@ -168,12 +189,14 @@ class SQLiteGraphReader:
         if generation_id is None:
             return None
         with self.database.read() as connection:
+            prefix, prefix_args = self._logical_records.read_prefix(
+                connection, generation_id, partition_key, node_ids=(), edge_ids={edge_id})
             row = connection.execute(
-                """
+                prefix + """
                 SELECT * FROM graph_edges
                 WHERE generation_id=? AND creator_account_id=? AND edge_id=?
                 """,
-                (generation_id, partition_key, edge_id),
+                (*prefix_args, generation_id, partition_key, edge_id),
             ).fetchone()
         result = None if row is None else _edge(row)
         if self._active_generation_id(
@@ -188,15 +211,17 @@ class SQLiteGraphReader:
         if generation_id is None:
             return []
         with self.database.read() as connection:
+            prefix, prefix_args = self._logical_records.read_prefix(
+                connection, generation_id, partition_key, edge_ids=())
             result = [
                 _node(row)
                 for row in connection.execute(
-                    """
+                    prefix + """
                     SELECT * FROM graph_nodes
                     WHERE generation_id = ? AND creator_account_id = ?
                     ORDER BY node_id
                     """,
-                    (generation_id, partition_key),
+                    (*prefix_args, generation_id, partition_key),
                 )
             ]
         if self._active_generation_id(
@@ -211,15 +236,17 @@ class SQLiteGraphReader:
         if generation_id is None:
             return []
         with self.database.read() as connection:
+            prefix, prefix_args = self._logical_records.read_prefix(
+                connection, generation_id, partition_key, node_ids=())
             result = [
                 _edge(row)
                 for row in connection.execute(
-                    """
+                    prefix + """
                     SELECT * FROM graph_edges
                     WHERE generation_id = ? AND creator_account_id = ?
                     ORDER BY edge_id
                     """,
-                    (generation_id, partition_key),
+                    (*prefix_args, generation_id, partition_key),
                 )
             ]
         if self._active_generation_id(
@@ -378,12 +405,14 @@ class SQLiteGraphReader:
         try:
             with self.database.read() as connection:
                 self._install_progress_handler(connection, deadline, cancellation_check)
+                prefix, prefix_args = self._logical_records.read_prefix(
+                    connection, generation_id, partition_key, node_ids={node_id}, edge_ids=())
                 root = connection.execute(
-                    """
+                    prefix + """
                     SELECT * FROM graph_nodes
                     WHERE generation_id=? AND creator_account_id=? AND node_id=?
                     """,
-                    (generation_id, partition_key, node_id),
+                    (*prefix_args, generation_id, partition_key, node_id),
                 ).fetchone()
                 if root is None:
                     raise KeyError("graph_node_unavailable")
@@ -416,7 +445,7 @@ class SQLiteGraphReader:
                 timeless_source = "OR s.occurred_at IS NULL" if bounds.include_timeless else ""
                 timeless_target = "OR t.occurred_at IS NULL" if bounds.include_timeless else ""
                 timeless_edge = "OR e.occurred_at IS NULL" if bounds.include_timeless else ""
-                prefix, prefix_args = _selected_read_prefix(
+                prefix, prefix_args = self._logical_records.read_prefix(
                     connection, generation_id, partition_key, {node_id}, direction)
                 rows = connection.execute(
                     prefix + f"""
@@ -808,7 +837,7 @@ class SQLiteGraphReader:
                 # Fetch only the remaining examination budget plus one sentinel;
                 # queue/visited caps are applied while expanding distinct nodes.
                 row_limit = max(1, remaining + 1)
-                prefix, prefix_args = _selected_read_prefix(
+                prefix, prefix_args = self._logical_records.read_prefix(
                     connection, generation_id, partition_key, frontier, direction)
                 rows = connection.execute(
                     prefix + f"""
@@ -960,7 +989,7 @@ class SQLiteGraphReader:
         timeless_source = "OR s.occurred_at IS NULL" if bounds.include_timeless else ""
         timeless_target = "OR t.occurred_at IS NULL" if bounds.include_timeless else ""
         timeless_edge = "OR e.occurred_at IS NULL" if bounds.include_timeless else ""
-        prefix, prefix_args = _selected_read_prefix(
+        prefix, prefix_args = self._logical_records.read_prefix(
             connection, generation_id, partition_key, frontier, direction)
         row = connection.execute(
             prefix + f"""
@@ -1045,8 +1074,10 @@ class SQLiteGraphReader:
         try:
             with self.database.read() as connection:
                 self._install_progress_handler(connection, deadline, cancellation_check)
+                prefix, prefix_args = self._logical_records.read_prefix(
+                    connection, generation_id, partition_key, edge_ids=())
                 rows = connection.execute(
-                f"""
+                prefix + f"""
                 SELECT * FROM graph_nodes
                 WHERE generation_id=? AND creator_account_id=?
                   AND kind IN ({marks})
@@ -1054,6 +1085,7 @@ class SQLiteGraphReader:
                 ORDER BY node_id LIMIT ?
                 """,
                 (
+                    *prefix_args,
                     generation_id,
                     partition_key,
                     *kinds,
@@ -1111,8 +1143,10 @@ class SQLiteGraphReader:
                     relation_marks = ",".join("?" for _ in relation_values)
                     node_id_json = _json(sorted(node_ids))
                     timeless_edge = "OR e.occurred_at IS NULL" if bounds.include_timeless else ""
+                    prefix, prefix_args = self._logical_records.read_prefix(
+                        connection, generation_id, partition_key, node_ids=(), induced_nodes=node_ids)
                     edge_rows = connection.execute(
-                    f"""
+                    prefix + f"""
                 SELECT * FROM graph_edges
                 AS e
                 WHERE e.generation_id=? AND e.creator_account_id=?
@@ -1123,6 +1157,7 @@ class SQLiteGraphReader:
                 ORDER BY e.edge_id LIMIT ?
                     """,
                     (
+                        *prefix_args,
                         generation_id,
                         partition_key,
                         node_id_json,
@@ -1179,7 +1214,7 @@ class SQLiteGraphReader:
         timeless_edge = "OR e.occurred_at IS NULL" if bounds.include_timeless else ""
         frontier_json = _json(sorted(frontier))
         selected_edge_json = _json(sorted(selected_edges))
-        prefix, prefix_args = _selected_read_prefix(
+        prefix, prefix_args = self._logical_records.read_prefix(
             connection, generation_id, partition_key, frontier, "both")
         row = connection.execute(
             prefix + f"""
@@ -1242,12 +1277,14 @@ class SQLiteGraphReader:
         relations = sorted(item.value for item in bounds.edge_kinds)
         with self.database.read() as connection:
             self._install_progress_handler(connection, deadline, cancellation_check)
+            prefix, prefix_args = self._logical_records.read_prefix(
+                connection, generation_id, partition_key, node_ids={bounds.root_node_id}, edge_ids=())
             root_row = connection.execute(
-                """
+                prefix + """
                 SELECT * FROM graph_nodes
                 WHERE generation_id=? AND creator_account_id=? AND node_id=?
                 """,
-                (generation_id, partition_key, bounds.root_node_id),
+                (*prefix_args, generation_id, partition_key, bounds.root_node_id),
             ).fetchone()
             if root_row is None:
                 raise KeyError("graph_root_unavailable")
@@ -1311,7 +1348,7 @@ class SQLiteGraphReader:
                     break
                 frontier_json = _json(sorted(frontier))
                 selected_edge_json = _json(sorted(selected_edges))
-                prefix, prefix_args = _selected_read_prefix(
+                prefix, prefix_args = self._logical_records.read_prefix(
                     connection, generation_id, partition_key, frontier, "both")
                 edge_rows = connection.execute(
                     prefix + f"""
@@ -1492,6 +1529,8 @@ class SQLiteGraphReader:
         deadline: float,
         cancellation_check: CancellationCheck | None,
     ) -> str | None:
+        if not self._cache_algorithms:
+            return None
         self._check_budget(deadline, cancellation_check)
         try:
             with self.database.read() as connection:
@@ -1527,6 +1566,8 @@ class SQLiteGraphReader:
         cancellation_check: CancellationCheck | None = None,
         deadline: float,
     ) -> None:
+        if not self._cache_algorithms:
+            return
         self._check_budget(deadline, cancellation_check)
         try:
             with self.database.transaction() as connection:
@@ -1577,6 +1618,8 @@ class SQLiteGraphReader:
         algorithm: str,
         parameter_hash: str,
     ) -> None:
+        if not self._cache_algorithms:
+            return
         try:
             with self.database.transaction() as connection:
                 connection.execute(
@@ -1598,9 +1641,8 @@ class SQLiteGraphReader:
             # cache cleanup failure must not mask it.
             pass
 
-    @classmethod
     def _nodes_by_ids(
-        cls,
+        self,
         connection: sqlite3.Connection,
         generation_id: str,
         partition_key: str,
@@ -1613,7 +1655,8 @@ class SQLiteGraphReader:
             return []
         node_id_json = _json(sorted(node_ids))
         nodes: list[GraphNode] = []
-        prefix, prefix_args = _selected_read_prefix(connection, generation_id, partition_key)
+        prefix, prefix_args = self._logical_records.read_prefix(
+            connection, generation_id, partition_key, node_ids=node_ids, edge_ids=(), indexed_nodes=True)
         for row in connection.execute(
             prefix + """
             SELECT * FROM graph_nodes
@@ -1623,7 +1666,7 @@ class SQLiteGraphReader:
             """,
             (*prefix_args, generation_id, partition_key, node_id_json),
         ):
-            cls._check_budget(deadline, cancellation_check)
+            self._check_budget(deadline, cancellation_check)
             nodes.append(_node(row))
         return nodes
 

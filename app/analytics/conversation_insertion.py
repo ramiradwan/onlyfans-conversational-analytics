@@ -13,7 +13,7 @@ from app.analytics.metrics import ConversationMetricInput, build_conversation_me
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
 from app.analytics.query_facts import imported_history_kind
 from app.analytics.source_snapshot import conversation_digest
-from app.models.analytics import CanonicalConversation, GraphEdge
+from app.models.analytics import CanonicalConversation
 
 
 @dataclass(frozen=True)
@@ -123,13 +123,8 @@ def suffix_graph(pipeline, account, revision, raw, rows, metrics, start, check, 
     findings = [MessageEnrichment.model_validate_json(row) for row in rows[start:]]
     graph = CompactGraph(account_ref(account))
     for nodes, edges in pipeline.graph_projector.batches(account, revision, [conversation], findings,
-                                                       [metrics], cancellation_check=cancellation):
-        adjusted = []
-        for edge in edges:
-            check()
-            adjusted.append(edge if edge.sequence is None else GraphEdge.model_validate(
-                {**edge.model_dump(), 'sequence': edge.sequence + start}))
-        graph.add(nodes, adjusted, check=check)
+            [metrics], cancellation_check=cancellation, _sequence_start=start):
+        graph.add(nodes, edges, check=check)
     return graph
 
 def try_insert(pipeline, account, revision, raw, input_digest, loader, reuse, config, cutoff, check, cancellation):
