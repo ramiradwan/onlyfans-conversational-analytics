@@ -219,7 +219,7 @@ class Matrix:
         with self.x.repository.database.read() as db:
             return {row[0]: (row[1], row[2], row[3]) for row in db.execute(
                 'SELECT c.contribution_id,s.message_id,c.sealing_attempt_fence,c.sealing_job_attempt_id '
-                'FROM knowledge_contributions c JOIN knowledge_sources s ON s.job_id=c.job_id')}
+                'FROM knowledge_seals c JOIN knowledge_results s ON s.job_id=c.job_id')}
 
     def attempts(self):
         with self.x.repository.database.read() as db:

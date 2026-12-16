@@ -6,7 +6,7 @@ import pytest
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.backup import SQLiteBackupError, backup_canonical_database
 from app.persistence.contributions import ContributionRepository
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, capacity_values
 from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
 from tests.continuous_analytics_fixture import ACCOUNT
 from tests.test_knowledge_contributions import create, data, seal  # noqa: F401
@@ -16,7 +16,9 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 def equal(db):
     expected = ContributionRepository._scan_capacity(db)
-    assert ContributionRepository._capacity(db) == expected
+    values = capacity_values(db, 'canonical_capacity')
+    assert (values['job_rows'], values['storage_units']) == expected
+    assert ContributionRepository._capacity(db) == (expected[0], expected[1] - values['exempt_bytes'])
     return expected
 
 
@@ -48,12 +50,12 @@ def test_admission_at_the_job_limit(data, monkeypatch):
     _, repo, spec, members, profile, _, policy = data
     with repo.database.transaction() as db:
         seed_jobs(db, 4095)
-        assert db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] == 4095
     with monkeypatch.context() as patch:
         def no_scan(*args):
             raise AssertionError('full scan on admission')
+
         patch.setattr(ContributionRepository, '_storage', no_scan)
-        seal(data)
+        create(data)
         from uuid import uuid4
         job_id = str(uuid4())
         extra = spec.model_copy(update={'job_id': job_id, 'request_id': job_id, 'contribution_id': str(uuid4())})
@@ -61,6 +63,7 @@ def test_admission_at_the_job_limit(data, monkeypatch):
             repo.create_job(extra, members, profile_bytes=profile.model_dump_json().encode(), policy=policy)
     with repo.database.read() as db:
         assert equal(db)[0] == 4096
+        assert db.execute('SELECT live_jobs FROM knowledge_meter').fetchone()[0] == 4096
 
 
 @pytest.mark.parametrize('recursive', (0, 1))
@@ -69,15 +72,17 @@ def test_retirement_and_rollback_keep_the_exact_storage_total(data, recursive):
     seal(data)
     with repo.database.transaction() as db:
         db.execute(f'PRAGMA recursive_triggers={recursive}')
-        before = equal(db)
+        before = capacity_values(db, 'canonical_capacity')
         db.execute('SAVEPOINT deletion')
-        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
-        after = equal(db)
-        assert after[0] == 0 and after[1] < before[1]
+        db.execute('INSERT INTO knowledge_retiring VALUES(?)', (spec.job_id,))
+        after = capacity_values(db, 'canonical_capacity')
+        assert after['job_rows'] == 0 and after['compact_bytes'] < before['compact_bytes']
+        repo.verify_capacity_in(db)
         db.execute('ROLLBACK TO deletion')
-        assert equal(db) == before
+        assert capacity_values(db, 'canonical_capacity') == before
         db.execute("DELETE FROM account_messages WHERE message_id='m-0-0'")
-        assert equal(db) == after
+        assert capacity_values(db, 'canonical_capacity') == after
+        repo.verify_capacity_in(db)
 
 
 @pytest.mark.parametrize('recursive', (0, 1))

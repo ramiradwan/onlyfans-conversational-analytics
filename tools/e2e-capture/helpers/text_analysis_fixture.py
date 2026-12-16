@@ -576,8 +576,8 @@ class FixtureOwner:
                 value = db.execute('SELECT count(*) FROM ' + table + where).fetchone()[0]
                 _require(type(value) is int and 0 <= value <= 1_000_000)
                 return value
-            canonical = {'committed_jobs': count('knowledge_jobs', " WHERE state='committed'"),
-                'members': count('knowledge_members'), 'preview_outputs': count('text_analysis_preview_outputs'),
+            canonical = {'sealed_results': count('knowledge_seals'),
+                'result_members': count('knowledge_results'), 'preview_outputs': count('text_analysis_preview_outputs'),
                 'preview_spent': count('text_analysis_preview_admissions', " WHERE state='spent'"),
                 'client_intents': count('text_analysis_client_intents')}
             source_count = db.execute('SELECT count(*) FROM account_messages WHERE creator_account_id=? AND is_deleted=0',
@@ -587,7 +587,7 @@ class FixtureOwner:
             # Engine counters cover this process, including no calls on saved-only restart.
             _require(0 <= self.prepare_count <= 1_000_000 and 0 <= self.analyze_count <= 1_000_000)
             engine = {'prepare_count': self.prepare_count, 'analyze_count': self.analyze_count}
-        return {'schema': 'e2e-text-analysis.v1', 'scenario': self.scenario, 'account_id': self.account,
+        return {'schema': 'e2e-text-analysis.v2', 'scenario': self.scenario, 'account_id': self.account,
             'profile_id': self.profile.profile_id, 'profile_sha256': self.profile.identity_digest(),
             'source_count': source_count, 'engine': engine, 'canonical': canonical,
             'owners': {'canonical': owned.source.history.database is self.canonical,

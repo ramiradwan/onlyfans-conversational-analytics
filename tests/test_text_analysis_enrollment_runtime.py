@@ -113,7 +113,7 @@ def published(owned,service):
 
 def canonical(x):
     with x.repository.database.read() as db:
-        return [tuple(row) for row in db.execute('SELECT job_id,contribution_id FROM knowledge_contributions ORDER BY job_id')]
+        return [tuple(row) for row in db.execute('SELECT job_id,contribution_id FROM knowledge_seals ORDER BY job_id')]
 
 
 def verified_grants(monkeypatch,x):
@@ -342,7 +342,7 @@ async def test_paused_projection_loss_replays_without_profile_cache_engine_or_mo
             service.command(x.http_policy(),command(x,'pause',current=current))
             saved=canonical(x)
             with x.repository.database.read() as db:
-                originals=[hashlib.sha256(bytes(r[0])).hexdigest() for r in db.execute('SELECT document FROM knowledge_members ORDER BY job_id')]
+                originals=[hashlib.sha256(bytes(r[0])).hexdigest() for r in db.execute('SELECT payload FROM knowledge_results ORDER BY job_id')]
         x.authority.revoke(x.reference.reference_id)
         with x.auth.database.transaction() as db:
             db.execute('DELETE FROM nlp_dependency_profiles')

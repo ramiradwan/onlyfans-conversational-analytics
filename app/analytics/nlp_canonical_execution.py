@@ -76,6 +76,12 @@ class CanonicalFindingsExecution:
                                  integrity_reason=result.reason)
         return None
 
+    def _reuse_terminal(self, db, receipt, policy):
+        retained = self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
+        if retained.state != 'failed' or receipt.terminal_reason not in ('unsupported_input', 'record_limit'):
+            raise ValueError('nlp_canonical_terminal_invalid')
+        return CanonicalWork(receipt.job_id, receipt.contribution_id, None, None, False, receipt.terminal_reason)
+
     def begin(self, profile, original, *, lease_seconds, connections=None):
         if (original.account_id != self.context.creator_account_id
                 or profile.identity_digest() != self.context.algorithm_profile_sha256):
@@ -90,10 +96,7 @@ class CanonicalFindingsExecution:
                 if existing.state == 'committed':
                     return self._reuse(db, existing, original, self.policy)
                 if existing.state == 'failed':
-                    self.repository.read_execution_member_in(db, existing.job_id, policy=self.policy)
-                    if existing.terminal_reason not in ('unsupported_input', 'record_limit'):
-                        raise ValueError('nlp_canonical_terminal_invalid')
-                    return CanonicalWork(existing.job_id, existing.contribution_id, None, None, False, existing.terminal_reason)
+                    return self._reuse_terminal(db, existing, self.policy)
         # Baseline replay above needs no execution authority. For new work reserve
         # active authority once. Each phase checks it again inside the same writer.
         plan = SourceScopedPlan(**self.parameters.model_dump(mode='python'), input=SourceScopedInput(
@@ -102,10 +105,7 @@ class CanonicalFindingsExecution:
             receipt = self.jobs.prepare_child_in(db, self.enrollment_id, plan, (member,),
                 profile_bytes=canonical_bytes(profile), policy=policy)
             if receipt.state == 'failed':
-                self.repository.read_execution_member_in(db, receipt.job_id, policy=policy)
-                if receipt.terminal_reason not in ('unsupported_input', 'record_limit'):
-                    raise ValueError('nlp_canonical_terminal_invalid')
-                return CanonicalWork(receipt.job_id, receipt.contribution_id, None, None, False, receipt.terminal_reason)
+                return self._reuse_terminal(db, receipt, policy)
             if receipt.state == 'result_deleted':
                 return None
             if receipt.state == 'committed':
@@ -126,13 +126,14 @@ class CanonicalFindingsExecution:
 
     def seal(self, work, frame=None, *, connections=None):
         if work.sealed:
-            return
+            return work.staged_record, work.validated_record
         if work.attempt is None:
             raise ValueError('nlp_canonical_attempt_missing')
         with self._fence('commit', connections=connections) as policy, self.repository.database.transaction(connections=connections) as db:
             if frame is not None:
                 self.repository.stage_member_in(db, work.attempt, 0, frame, policy=policy)
-            self.repository.commit_in(db, work.attempt, policy=policy)
+            result = self.repository.commit_in(db, work.attempt, policy=policy, return_capture=True)
+            return result.capture.seal.members[0].frame, result.records[0][0]
 
     def finish_without_output(self, work, reason):
         if work.attempt is None:

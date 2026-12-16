@@ -9,7 +9,7 @@ test('first saved finding is visible after explicit processing enablement', asyn
     await prepareProfile(x);
     await selectProfile(x.page, 'Profile', 'joint');
     const before = await stats(x.page);
-    check(before.canonical.committed_jobs === 0 && before.engine.analyze_count === 0, 'no_early_processing');
+    check(before.canonical.sealed_results === 0 && before.engine.analyze_count === 0, 'no_early_processing');
     const started = performance.now();
     let confirmed = null;
     await processingCommand(x.page, 'enable', { beforeConfirm: () => { confirmed = performance.now(); } });
@@ -26,7 +26,7 @@ test('first saved finding is visible after explicit processing enablement', asyn
     const visible = performance.now();
 
     const after = await stats(x.page);
-    check(after.canonical.committed_jobs > 0 && after.source_count === before.source_count
+    check(after.canonical.sealed_results > 0 && after.source_count === before.source_count
       && after.canonical.preview_spent === 0, 'first_saved_finding');
     check(x.log.projections.every(item => item.canonical_revision === 1), 'unchanged_conversation_data');
     const execution = x.log.requests.filter(item => item.path === '/api/v1/nlp/execution');
@@ -52,7 +52,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
   await withTextAnalysis('joint', async (x) => {
     const navigate = (route = '/settings') => ready(x.page, x.log, route, x.conversationCount);
     const before = await stats(x.page);
-    check(before.canonical.committed_jobs === 0 && before.canonical.client_intents === 0, 'passive_processing');
+    check(before.canonical.sealed_results === 0 && before.canonical.client_intents === 0, 'passive_processing');
     await prepareProfile(x);
     await selectProfile(x.page, 'Profile', 'joint');
     const lostEnable = await dropNextReply(x.page, '/api/v1/nlp/execution');
@@ -71,10 +71,10 @@ test('processing commands preserve durable enrollment and canonical findings', a
     await expect(firstRecovery).toHaveCount(1);
     await firstRecovery.getByRole('button', { name: 'Check original command', exact: true }).click();
     await expect(x.page.getByText('Processing: enabled.', { exact: true })).toBeVisible();
-    await expect.poll(async () => (await stats(x.page)).canonical.committed_jobs,
+    await expect.poll(async () => (await stats(x.page)).canonical.sealed_results,
       { message: 'The licensed worker must seal every frozen source.' }).toBe(fixture.messages.length);
     const computed = await stats(x.page);
-    check(computed.engine.analyze_count > 0 && computed.canonical.members === fixture.messages.length && computed.canonical.preview_spent === 0
+    check(computed.engine.analyze_count > 0 && computed.canonical.result_members === fixture.messages.length && computed.canonical.preview_spent === 0
       && computed.canonical.preview_outputs === 0, 'processing_result');
     const original = x.log.requests.find((item) => item.path === '/api/v1/nlp/execution');
     const firstReceipt = await readJson(x.page, `/api/v1/nlp/execution/commands/${original.body.command_key}`);
@@ -104,8 +104,8 @@ test('processing commands preserve durable enrollment and canonical findings', a
     const unchanged = async () => {
       const current = await stats(x.page);
       check(current.engine.analyze_count === paused.engine.analyze_count
-        && current.canonical.committed_jobs === paused.canonical.committed_jobs
-        && current.canonical.members === paused.canonical.members, 'saved_read_reanalysis');
+        && current.canonical.sealed_results === paused.canonical.sealed_results
+        && current.canonical.result_members === paused.canonical.result_members, 'saved_read_reanalysis');
     };
     const readFromUi = async (pathname, action, accept = () => true) => {
       const result = await observeSavedRead(x.page, pathname, action, accept);
@@ -208,7 +208,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       && retired.value.receipt.mode_version === retainedReceipt.value.current.mode_version
       && sameMeaning(retired.value.current, retainedReceipt.value.current), 'retirement_receipt');
     const final = await stats(x.page);
-    check(final.canonical.committed_jobs === computed.canonical.committed_jobs && final.canonical.members === computed.canonical.members
+    check(final.canonical.sealed_results === computed.canonical.sealed_results && final.canonical.result_members === computed.canonical.result_members
       && final.engine.analyze_count === paused.engine.analyze_count && final.canonical.client_intents === 4, 'processing_retention');
     check(!x.log.requests.some((item) => item.path.startsWith('/api/v1/nlp/previews')
       || item.path === '/api/v1/nlp/dependencies' && item.body.action !== 'prepare'), 'processing_side_effect');

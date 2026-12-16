@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from dataclasses import dataclass
@@ -16,13 +17,15 @@ from app.models.knowledge_contributions import (
 from app.nlp import v2
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
 from app.persistence.committed_results import (
-    MAX_MEMBERS, CommittedValidation, ResultReader, load as _load, sha as _sha, validate_committed,
+    MAX_MEMBERS, CommittedValidation, ResultReader, load as _load, origin_scope, sha as _sha, validate_committed,
 )
 from app.persistence.database import capacity_values
 from app.persistence.findings_selection import remove_in
+from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest, verify_profile
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
 PAGE_SIZE = 64
+MAX_SEAL_SAMPLE_AGE = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +101,7 @@ class ContributionRepository:
     @staticmethod
     def _capacity(db):
         values = capacity_values(db, 'canonical_capacity')
-        return values['job_rows'], values['storage_units']
+        return values['job_rows'], values['storage_units'] - values['exempt_bytes']
 
     @staticmethod
     def _scan_capacity(db):
@@ -205,10 +208,30 @@ class ContributionRepository:
         if record_digest(spec) != row['spec_sha256']:
             raise ValueError('knowledge_job_corrupt')
         self._scope(policy, spec)
-        profile = read_profile(bytes(row['profile']))
+        if (row['job_id'], row['contribution_id'], row['creator_account_id'], row['installation_id']) != (
+                spec.job_id, spec.contribution_id, spec.creator_account_id, spec.installation_id):
+            raise ValueError('knowledge_job_corrupt')
+        profile = (self._stored_profile(db, row['terminal_profile']) if row['terminal_profile'] is not None
+                   else read_profile(bytes(row['profile'])))
         if profile.identity_digest() != spec.algorithm_profile_sha256:
             raise ValueError('knowledge_profile_corrupt')
         return row, spec, profile
+
+    @staticmethod
+    def _stored_profile(db, digest):
+        row = db.execute('SELECT document FROM knowledge_result_profiles WHERE digest=?', (digest,)).fetchone()
+        if row is None:
+            raise ValueError('knowledge_profile_corrupt')
+        return verify_profile(row[0], digest)
+
+    def _intern_profile(self, db, profile):
+        digest, raw = profile.identity_digest(), canonical_bytes(profile)
+        row = db.execute('SELECT document FROM knowledge_result_profiles WHERE digest=?', (digest,)).fetchone()
+        if row is None:
+            db.execute('INSERT INTO knowledge_result_profiles VALUES(?,?)', (digest, raw))
+        elif verify_profile(row[0], digest) != profile:
+            raise ValueError('knowledge_profile_corrupt')
+        return digest
 
     def _sources(self, db, job_id):
         self._owned_connection(db)
@@ -219,6 +242,24 @@ class ContributionRepository:
         self._owned_connection(db)
         self._budget()
         return self.source_guard.source(db, spec, member, budget, self.clock())
+
+    def _terminal_source(self, db, spec, budget):
+        self._owned_connection(db)
+        rows = db.execute('SELECT * FROM knowledge_sources WHERE job_id=? ORDER BY ordinal LIMIT 2',
+                          (spec.job_id,)).fetchall()
+        if len(rows) != 1 or spec.input.source_count != 1:
+            raise ValueError('text_analysis_licensed_child_required')
+        row = rows[0]
+        member = _load(SourceMemberSpec, row['document'])
+        if member.ordinal != 0 or inventory_digest((member,)) != spec.input.inventory_sha256:
+            raise ValueError('knowledge_inventory_invalid')
+        source = self._source(db, spec, member, budget)
+        if (row['ordinal'] != member.ordinal or row['creator_account_id'] != source.account_id
+                or row['conversation_id'] != source.location.conversation_id
+                or row['message_id'] != source.location.message_id or row['participant_id'] != source.sender_id
+                or row['source_ref'] != member.source.source_ref):
+            raise ValueError('knowledge_inventory_invalid')
+        return member, source
 
     def read_execution_member_in(self, db, job_id, ordinal=0, *, policy, attempt=None):
         """Read and validate one retained member without changing execution state."""
@@ -232,13 +273,16 @@ class ContributionRepository:
                 raise ValueError('knowledge_attempt_stale')
             self._write_scope(db, spec, policy, 'resume')
             self._attempt(row, attempt)
-        stored = db.execute('SELECT document FROM knowledge_sources WHERE job_id=? AND ordinal=?',
-                            (job_id, ordinal)).fetchone()
-        if stored is None:
-            raise ValueError('knowledge_member_missing')
-        member = _load(SourceMemberSpec, stored[0])
         budget = self._budget()
-        source = self._source(db, spec, member, budget)
+        if row['state'] == 'failed' and ordinal == 0:
+            member, source = self._terminal_source(db, spec, budget)
+        else:
+            stored = db.execute('SELECT document FROM knowledge_sources WHERE job_id=? AND ordinal=?',
+                                (job_id, ordinal)).fetchone()
+            if stored is None:
+                raise ValueError('knowledge_member_missing')
+            member = _load(SourceMemberSpec, stored[0])
+            source = self._source(db, spec, member, budget)
         staged = db.execute('SELECT * FROM knowledge_members WHERE job_id=? AND ordinal=?', (job_id, ordinal)).fetchone()
         raw = None
         if staged is not None:
@@ -269,6 +313,11 @@ class ContributionRepository:
         self._owned_connection(db)
         if not db.in_transaction:
             raise ValueError('knowledge_transaction_required')
+
+    def _immediate_transaction(self, db):
+        self._transaction(db)
+        if not db._immediate_writer:
+            raise ValueError('knowledge_immediate_transaction_required')
 
     def _module_intent(self, db, job_id):
         self._owned_connection(db)
@@ -354,10 +403,23 @@ class ContributionRepository:
                              (spec.installation_id, spec.request_id)).fetchone()
         if retired:
             raise ValueError('knowledge_intent_retired')
+        reader = ResultReader(db)
+        existing = reader.locate(spec.job_id, by_job=True, budget=budget)
+        if existing is None:
+            existing = reader.locate(spec.contribution_id, budget=budget)
+        if existing is not None:
+            seal = self._verify_result(db, reader, existing, policy).capture.seal
+            if (seal.spec != spec or seal.profile != profile
+                    or tuple(member.source for member in seal.members) != tuple(members)):
+                raise ValueError('knowledge_intent_conflict')
+            self._write_scope(db, spec, policy, 'prepare')
+            if seal.compact:
+                return dict(existing.header, state='committed')
         old = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=? OR (installation_id=? AND request_id=?)',
                          (spec.job_id, spec.installation_id, spec.request_id)).fetchone()
         if old:
-            if (bytes(old['spec']) != raw or bytes(old['profile']) != profile_raw
+            _, old_spec, old_profile = self._job(db, old['job_id'], policy)
+            if (old_spec != spec or old_profile != profile
                     or list(self._sources(db, spec.job_id)) != members):
                 raise ValueError('knowledge_intent_conflict')
             self._write_scope(db, spec, policy, 'prepare')
@@ -367,9 +429,14 @@ class ContributionRepository:
             raise ValueError('knowledge_prepared_context_required')
         if not scoped:
             self._current_input(db, spec, budget)
-        jobs, used = self._capacity(db)
-        if (jobs >= 4096
-                or used + len(raw) + len(profile_raw) + sum(len(canonical_bytes(m)) for m in members) > self.max_storage_bytes):
+        proposed = len(raw) + len(profile_raw) + sum(len(canonical_bytes(member)) for member in members)
+        values = capacity_values(db, 'canonical_capacity')
+        if intent and intent['authority_kind'] == 'preview':
+            within_budget = values['storage_units'] - values['exempt_bytes'] + proposed <= self.max_storage_bytes
+        else:
+            context_bytes = len(intent['context']) if intent else 0
+            within_budget = values['live_bytes'] + proposed + context_bytes <= self.max_storage_bytes
+        if values['live_jobs'] >= 4096 or not within_budget:
             raise ValueError('knowledge_storage_full')
         checked = [(m, self._source(db, spec, m, budget)) for m in members]
         if scoped and checked[0][1].source_revision < spec.input.canonical_revision:
@@ -419,6 +486,20 @@ class ContributionRepository:
                 or token.lease_expires_at <= self.clock()):
             raise ValueError('knowledge_attempt_stale')
 
+    @staticmethod
+    def _active_claim(db, token):
+        row = db.execute('SELECT claimed_at FROM knowledge_active_attempts WHERE job_id=? AND attempt_fence=? '
+                         'AND job_attempt_id=? AND lease_expires_at=?',
+                         (token.job_id, token.attempt_fence, token.job_attempt_id, token.lease_expires_at)).fetchone()
+        if row is None:
+            raise ValueError('knowledge_attempt_stale')
+        return row[0]
+
+    @staticmethod
+    def _claim_time(token, claimed_at, now, reason):
+        if not claimed_at <= now < token.lease_expires_at:
+            raise ValueError(reason)
+
     def _source_valid_until(self, db, job_id):
         self._owned_connection(db)
         from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -453,14 +534,13 @@ class ContributionRepository:
         self.source_guard.record(profile, source, frame)
         budget.check()
         self._attempt(row, token)
-        existing = db.execute('SELECT document,identity FROM knowledge_members WHERE job_id=? AND ordinal=?',
+        existing = db.execute('SELECT * FROM knowledge_members WHERE job_id=? AND ordinal=?',
                               (token.job_id, ordinal)).fetchone()
         if existing:
-            if bytes(existing[0]) != frame:
+            if bytes(existing['document']) != frame:
                 raise ValueError('knowledge_member_conflict')
-            return _load(MemberIdentity, existing[1])
-        _, used = self._capacity(db)
-        if used + len(frame) > self.max_storage_bytes:
+            return self._producer(db, token, member, existing)
+        if capacity_values(db, 'canonical_capacity')['live_bytes'] + len(frame) > self.max_storage_bytes:
             raise ValueError('knowledge_storage_full')
         identity = MemberIdentity(ordinal=ordinal, source_member_sha256=record_digest(member),
             record_sha256=_sha(frame), producing_attempt_fence=token.attempt_fence,
@@ -470,73 +550,164 @@ class ContributionRepository:
                     token.attempt_fence, token.job_attempt_id))
         return identity
 
-    def _members(self, db, job_id, profile, spec, budget):
-        identities = []
-        sources = list(self._sources(db, job_id))
-        if (inventory_digest(sources) != spec.input.inventory_sha256
-                or [s.ordinal for s in sources] != list(range(spec.input.source_count))):
+    @staticmethod
+    def _producer(db, token, member, row):
+        identity = _load(MemberIdentity, row['identity'])
+        if (identity.ordinal != row['ordinal'] or identity.ordinal != member.ordinal
+                or identity.source_member_sha256 != record_digest(member)
+                or identity.record_sha256 != _sha(row['document'])
+                or identity.producing_attempt_fence != row['producing_attempt_fence']
+                or identity.producing_job_attempt_id != row['producing_job_attempt_id']):
+            raise ValueError('knowledge_member_corrupt')
+        if identity.producing_attempt_fence > token.attempt_fence or not db.execute(
+            'SELECT 1 FROM knowledge_attempts WHERE job_id=? AND attempt_fence=? AND job_attempt_id=?',
+            (token.job_id, identity.producing_attempt_fence, identity.producing_job_attempt_id)
+        ).fetchone():
+            raise ValueError('knowledge_producer_invalid')
+        return identity
+
+    def _promotion_members(self, db, token, spec, profile, budget):
+        sources = list(self._sources(db, token.job_id))
+        if ([source.ordinal for source in sources] != list(range(spec.input.source_count))
+                or inventory_digest(sources) != spec.input.inventory_sha256
+                or len({source.source.source_ref for source in sources}) != len(sources)):
             raise ValueError('knowledge_inventory_invalid')
-        for member in sources:
+        staged = db.execute('SELECT * FROM knowledge_members WHERE job_id=? ORDER BY ordinal', (token.job_id,)).fetchall()
+        if len(staged) != len(sources):
+            raise ValueError('knowledge_member_missing')
+        members, frames, live = [], [], {}
+        for member, row in zip(sources, staged, strict=True):
+            identity = self._producer(db, token, member, row)
             source = self._source(db, spec, member, budget)
-            row = db.execute('SELECT * FROM knowledge_members WHERE job_id=? AND ordinal=?', (job_id, member.ordinal)).fetchone()
-            if row is None:
-                raise ValueError('knowledge_member_missing')
-            identity = _load(MemberIdentity, row['identity'])
-            if (identity.ordinal != member.ordinal or identity.source_member_sha256 != record_digest(member)
-                    or identity.record_sha256 != _sha(bytes(row['document']))
-                    or identity.producing_attempt_fence != row['producing_attempt_fence']
-                    or identity.producing_job_attempt_id != row['producing_job_attempt_id']):
-                raise ValueError('knowledge_member_corrupt')
-            if not db.execute('SELECT 1 FROM knowledge_attempts WHERE job_id=? AND attempt_fence=? AND job_attempt_id=?',
-                              (job_id, identity.producing_attempt_fence, identity.producing_job_attempt_id)).fetchone():
-                raise ValueError('knowledge_producer_invalid')
-            self.source_guard.record(profile, source, bytes(row['document']))
-            identities.append(identity)
-        if len(identities) != spec.input.source_count:
-            raise ValueError('knowledge_inventory_invalid')
-        return identities
+            record = self.source_guard.record(profile, source, row['document'])
+            frame = v2.encode_record(record, reference_profile=True)
+            location = (member.location.conversation_id, member.location.message_id)
+            members.append(SealMember(**dict(identity.model_dump(), record_sha256=_sha(frame)),
+                creator_account_id=spec.creator_account_id, conversation_id=location[0], message_id=location[1],
+                participant_id=source.sender_id, source_ref=member.source.source_ref,
+                source_version=member.source.source_version, source_revision=member.source_revision,
+                text_sha256=member.text_sha256))
+            frames.append(frame)
+            live[location] = source
+        return tuple(members), frames, live
+
+    def _require_fresh_seal(self, token, sealed_at):
+        now = self.clock()
+        if not sealed_at <= now < sealed_at + MAX_SEAL_SAMPLE_AGE:
+            raise ValueError('knowledge_sealing_time_invalid')
+        if now >= token.lease_expires_at:
+            raise ValueError('knowledge_sealing_time_invalid')
 
     def commit(self, token, *, policy):
-        """Seal complete members; no projection write occurs in this transaction."""
+        """Seal complete members and return the original manifest."""
         with self.database.transaction() as db:
             return self.commit_in(db, token, policy=policy)
 
-    def commit_in(self, db, token, *, policy):
-        """Seal complete members; no projection write occurs in this transaction."""
-        self._transaction(db)
+    def commit_in(self, db, token, *, policy, return_capture=False):
+        self._immediate_transaction(db)
         _require_dormant_write(policy)
         token = _typed(AttemptToken, token)
+        reader, budget = ResultReader(db), self._budget()
+        existing = reader.locate(token.job_id, by_job=True, budget=budget)
+        if existing is not None:
+            result = self._verify_result(db, reader, existing, policy)
+            seal = result.capture.seal
+            self._write_scope(db, seal.spec, policy, 'commit')
+            if (seal.manifest.attempt_fence != token.attempt_fence
+                    or seal.manifest.job_attempt_id != token.job_attempt_id):
+                raise ValueError('knowledge_attempt_stale')
+            return result if return_capture else result.manifest
         row, spec, profile = self._job(db, token.job_id, policy)
         self._write_scope(db, spec, policy, 'commit')
         intent = self._module_intent(db, spec.job_id)
         if intent and intent['authority_kind'] == 'preview':
             raise ValueError('knowledge_preview_output_required')
-        existing = db.execute('SELECT * FROM knowledge_contributions WHERE job_id=?', (token.job_id,)).fetchone()
-        if existing:
-            if (existing['sealing_attempt_fence'] != token.attempt_fence
-                    or existing['sealing_job_attempt_id'] != token.job_attempt_id):
-                raise ValueError('knowledge_attempt_stale')
-            self._verified(db, existing['contribution_id'], policy)
-            return _load(ContributionManifest, existing['manifest'])
         self._attempt(row, token)
-        budget = self._budget()
-        identities = self._members(db, token.job_id, profile, spec, budget)
-        budget.check()
+        receipts = reader._receipts(spec.job_id, spec.contribution_id)
+        if len(receipts) != int(intent is not None) or (intent is not None and (
+                intent['state'] != 'running' or intent['contribution_id'] != spec.contribution_id
+                or intent['installation_id'] != spec.installation_id
+                or intent['creator_account_id'] != spec.creator_account_id)):
+            raise ValueError('knowledge_receipt_invalid')
+        capacity_values(db, 'canonical_capacity')
+        claimed_at = self._active_claim(db, token)
+        members, frames, live = self._promotion_members(db, token, spec, profile, budget)
         valid_until = self._source_valid_until(db, spec.job_id)
-        self._attempt(row, token)
-        if valid_until is not None and valid_until <= self.clock():
-            raise ValueError('knowledge_source_expired')
         manifest = ContributionManifest(contribution_id=spec.contribution_id, job_id=spec.job_id,
             attempt_fence=token.attempt_fence, job_attempt_id=token.job_attempt_id,
-            scope_sha256=record_digest(spec), member_count=len(identities),
-            ordered_members_sha256=members_digest(identities), profile_sha256=profile.identity_digest(),
+            scope_sha256=record_digest(spec), member_count=len(members),
+            ordered_members_sha256=members_digest(members), profile_sha256=profile.identity_digest(),
             authorization_epoch=policy.authorization_epoch.value, source_valid_until=valid_until)
-        db.execute('INSERT INTO knowledge_contributions VALUES(?,?,?,?,?,?,?)',
-                   (spec.contribution_id, spec.job_id, canonical_bytes(manifest), record_digest(manifest),
-                    token.attempt_fence, token.job_attempt_id, valid_until))
-        db.execute("UPDATE knowledge_jobs SET state='committed',lease_expires_at=NULL,committed_at=? WHERE job_id=?",
-                   (self.clock(), spec.job_id))
-        return manifest
+        self._write_scope(db, spec, policy, 'commit')
+        self._attempt(row, token)
+        spec_z = zlib.compress(row['spec'])
+        budget.check()
+        try:
+            self._intern_profile(db, profile)
+            # Intern the profile before sampling sealed_at, which the digest includes.
+            sealed_at = self.clock()
+            self._claim_time(token, claimed_at, sealed_at, 'knowledge_sealing_time_invalid')
+            if valid_until is not None and valid_until <= sealed_at:
+                raise ValueError('knowledge_source_expired')
+            seal = SealDigestInput(job_id=spec.job_id, contribution_id=spec.contribution_id,
+                installation_id=spec.installation_id, organization_id=spec.organization_id,
+                creator_account_id=spec.creator_account_id, account_ref=self.source_guard.account_ref(spec.creator_account_id),
+                spec_sha256=manifest.scope_sha256, profile_sha256=manifest.profile_sha256,
+                authorization_epoch=manifest.authorization_epoch, sealing_attempt_fence=token.attempt_fence,
+                sealing_job_attempt_id=token.job_attempt_id, member_count=len(members),
+                manifest_sha256=record_digest(manifest), source_valid_until=valid_until,
+                created_at=row['created_at'], sealed_at=sealed_at, members=members)
+            digest = seal_digest(seal)
+            header = dict(seal.model_dump(exclude={'members'}), spec_z=spec_z, seal_sha256=digest)
+            self._require_fresh_seal(token, sealed_at)
+            db.execute(f'INSERT INTO knowledge_seals ({",".join(header)}) VALUES ({",".join("?" for _ in header)})',
+                       tuple(header.values()))
+            for member, frame in zip(members, frames, strict=True):
+                budget.check()
+                self._require_fresh_seal(token, sealed_at)
+                db.execute('INSERT INTO knowledge_results (job_id,ordinal,creator_account_id,conversation_id,message_id,'
+                           'participant_id,source_ref,source_version,source_revision,text_sha256,source_member_sha256,'
+                           'record_sha256,producing_attempt_fence,producing_job_attempt_id,payload) '
+                           'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (spec.job_id, member.ordinal, member.creator_account_id, member.conversation_id,
+                            member.message_id, member.participant_id, member.source_ref, member.source_version,
+                            member.source_revision, member.text_sha256, member.source_member_sha256, member.record_sha256,
+                            member.producing_attempt_fence, member.producing_job_attempt_id, frame))
+            rows = reader.capture_promotion(spec.job_id, budget)
+            result = validate_committed(rows, live, scope=origin_scope(spec), now=self.clock(),
+                                        source_guard=self.source_guard)
+            if (result.outcome != 'valid' or result.manifest != manifest or rows.origin.proof.seal != seal
+                    or any(m.frame != frame for m, frame in zip(result.capture.seal.members, frames, strict=True))):
+                raise ValueError(result.reason or 'knowledge_promotion_mismatch')
+            budget.check()
+            self._finish_promotion(db, row, token, spec, policy, intent, valid_until, digest)
+        except BaseException:
+            db._mark_rollback_only()
+            raise
+        return result if return_capture else result.manifest
+
+    def _finish_promotion(self, db, row, token, spec, policy, intent, valid_until, digest):
+        self._scope(policy, spec)
+        self._write_scope(db, spec, policy, 'commit')
+        self._attempt(row, token)
+        self._claim_time(token, self._active_claim(db, token), self.clock(), 'knowledge_attempt_stale')
+        if valid_until is not None and valid_until <= self.clock():
+            raise ValueError('knowledge_source_expired')
+        if intent is not None and db.execute(
+            "UPDATE text_analysis_intents SET state='committed' WHERE job_id=? AND contribution_id=? "
+            "AND state='running' AND authority_kind='license' AND spec_sha256=?",
+            (token.job_id, spec.contribution_id, row['spec_sha256'])
+        ).rowcount != 1:
+            raise ValueError('knowledge_receipt_invalid')
+        removed = db.execute("DELETE FROM knowledge_jobs WHERE job_id=? AND state='running' AND attempt_fence=? "
+                             "AND job_attempt_id=? AND lease_expires_at=?",
+                             (token.job_id, token.attempt_fence, token.job_attempt_id, token.lease_expires_at))
+        if (removed.rowcount != 1 or any(db.execute(f'SELECT 1 FROM {table} WHERE job_id=? LIMIT 1', (token.job_id,)).fetchone()
+                for table in ('knowledge_jobs', 'knowledge_sources', 'knowledge_members', 'knowledge_attempts'))
+                or not db.execute('SELECT 1 FROM knowledge_seals WHERE job_id=? AND seal_sha256=?',
+                                  (token.job_id, digest)).fetchone()):
+            raise ValueError('knowledge_promotion_cleanup_failed')
+        capacity_values(db, 'canonical_capacity')
 
     def commit_preview_in(self, db, token, frame, *, policy):
         from app.persistence.text_analysis_jobs import TextAnalysisJobStore

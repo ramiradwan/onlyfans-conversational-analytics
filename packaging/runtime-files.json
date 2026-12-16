@@ -103,7 +103,8 @@
         "0024_restore_incarnation.sql": "3d731fe0325c966372f143b103e5522b16a26387548c197e08f0ef44e69e76e8",
         "0025_analytics_change_tracking.sql": "1eea0ffd5959bf9c0f699a3648646b63554d575f7a1ea5fe80e507c8532efcaf",
         "0026_durable_analysis_results.sql": "49f312218fccd571210079d41dee1aae707103de9afc1bbb35108c26bafe7546",
-        "0027_report_receipt_state.sql": "e4a491e66b74fadac9fc545a6d9562b69b38742fe04bfb6681a4adc29a6ca6a8"
+        "0027_report_receipt_state.sql": "e4a491e66b74fadac9fc545a6d9562b69b38742fe04bfb6681a4adc29a6ca6a8",
+        "0028_knowledge_legacy_closed.sql": "f2fc63fd2836c2877b21026950be7d683b653aa49589e3c4d75fa642465f9e9f"
       }
     },
     {

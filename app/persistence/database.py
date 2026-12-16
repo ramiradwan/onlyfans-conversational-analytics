@@ -39,7 +39,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        27, 'knowledge', ('job_rows', 'storage_units'),
+        28, 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -49,7 +49,11 @@ _CAPACITY = {
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
 }
-_DURABLE_CATALOG_SHA256 = 'ff2e7fbce52c738aadf6b4b20a15172587f59242bb13782cc94988f042473309'
+_DURABLE_CATALOG_SHA256 = {
+    26: '22c6c449fca3f2739dd1d5e86a97a70251778bafc04eeacfbb2c6c65d14e6c8c',
+    27: '22c6c449fca3f2739dd1d5e86a97a70251778bafc04eeacfbb2c6c65d14e6c8c',
+    28: '4bc3e843001be1c43a1b19d55e0178c9f9a3819451c49a6d2230485190e72b56',
+}
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
 
@@ -69,10 +73,12 @@ def _checked_durable_capacity(db):
     for kind, name, sql in db.execute(
         "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL "
         "AND (name GLOB 'knowledge_*' OR name IN "
-        "('text_analysis_job_retire','text_analysis_intent_receipt','text_analysis_intent_immutable')) ORDER BY type,name"
+        "('text_analysis_job_retire','text_analysis_intent_receipt','text_analysis_intent_immutable',"
+        "'text_analysis_job_state')) ORDER BY type,name"
     ):
         digest.update((kind + '\0' + name + '\0' + sql.replace('\r\n', '\n') + '\0').encode())
-    if digest.hexdigest() != _DURABLE_CATALOG_SHA256:
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if digest.hexdigest() != _DURABLE_CATALOG_SHA256.get(version):
         raise ValueError('knowledge_durable_catalog')
     rows = db.execute('SELECT singleton,live_jobs,live_bytes,exempt_bytes,compact_bytes FROM knowledge_meter').fetchall()
     if (len(rows) != 1 or rows[0][0] != 1 or any(type(v) is not int or v < 0 for v in rows[0][1:])
@@ -208,8 +214,13 @@ class _TrackedConnection(sqlite3.Connection):
     _owner_token: object | None = None
     _transition_lock: RLock | None = None
     _tracking_closed: bool = False
+    _immediate_writer: bool = False
+    _rollback_only: bool = False
     _secured_file_identity: tuple[int, int] | None = None
     _secured_file_identities: tuple | None = None
+
+    def _mark_rollback_only(self):
+        self._rollback_only = True
 
     def _close_native(self) -> None:
         super().close()
@@ -294,6 +305,15 @@ class _ProcessingLease:
     def in_transaction(self):
         self.__check()
         return self.__handle.in_transaction
+
+    @property
+    def _immediate_writer(self):
+        self.__check()
+        return self.__handle._immediate_writer
+
+    def _mark_rollback_only(self):
+        self.__check()
+        self.__handle._rollback_only = True
 
     def execute(self, sql, parameters=(), /):
         self.__check()
@@ -682,12 +702,15 @@ class LocalSQLite:
 
     @contextmanager
     def _transaction(self, connection: sqlite3.Connection, *, immediate: bool) -> Iterator[sqlite3.Connection]:
+        connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+        connection._immediate_writer = immediate
         try:
-            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             # BEGIN IMMEDIATE forces WAL/SHM creation before caller-controlled
             # values are written, so their DACL/mode can be verified first.
             self._restrict_permissions()
             yield connection
+            if connection._rollback_only:
+                raise SQLiteConfigurationError('Canonical transaction requires rollback')
             connection.commit()
             from app.core.lifecycle_receipts import committed
             committed(connection)
@@ -695,6 +718,9 @@ class LocalSQLite:
         except BaseException:
             connection.rollback()
             raise
+        finally:
+            connection._immediate_writer = False
+            connection._rollback_only = False
 
     def read_or_transaction(
         self, read: Callable[[sqlite3.Connection], _T | None], write: Callable[[sqlite3.Connection], _T],

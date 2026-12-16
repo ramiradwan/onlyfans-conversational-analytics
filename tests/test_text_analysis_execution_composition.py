@@ -85,7 +85,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         with x.repository.database.read() as db:
             return {table: tuple(tuple(row) for row in db.execute(f'SELECT * FROM {table} ORDER BY 1,2'))
                     for table in ('knowledge_jobs', 'knowledge_attempts', 'knowledge_members',
-                                  'knowledge_contributions', 'text_analysis_intents')}
+                                  'knowledge_seals', 'knowledge_results', 'knowledge_result_profiles', 'text_analysis_intents')}
 
     def reopen():
         return create_analytics_stores('sqlite', projections_path=path,
@@ -105,9 +105,8 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
             assert service.read_current(x.http_policy()).state == 'paused'
             with x.repository.database.read() as db:
                 contributions = tuple(tuple(row) for row in db.execute(
-                    'SELECT s.message_id,c.contribution_id,m.document FROM knowledge_contributions c '
-                    'JOIN knowledge_sources s USING(job_id) '
-                    'JOIN knowledge_members m USING(job_id,ordinal) ORDER BY s.message_id'))
+                    'SELECT r.message_id,k.contribution_id,r.payload FROM knowledge_seals k '
+                    'JOIN knowledge_results r USING(job_id) ORDER BY r.message_id'))
             assert [row[0] for row in contributions] == ['m-0-0', 'm-0-1']
             with runtime_projections.database.read() as db:
                 old_store = db.execute('SELECT store_id FROM projection_store_identity').fetchone()[0]
@@ -237,10 +236,12 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
                 resources.findings(reader, selected)
         assert x.repository.export_document(survivor, policy=policy) == exports[survivor]
         assert (len(analyzed), x.environment.engine.prepares, tuple(x.environment.requests)) == before
-        assert canonical_rows()['knowledge_contributions'] == tuple(
-            row for row in originals['knowledge_contributions'] if row[0] == survivor)
-        assert canonical_rows()['knowledge_jobs'] == tuple(
-            row for row in originals['knowledge_jobs'] if row[0] == exports[survivor]['job']['job_id'])
+        surviving_job = exports[survivor]['job']['job_id']
+        assert canonical_rows()['knowledge_seals'] == tuple(
+            row for row in originals['knowledge_seals'] if row[0] == surviving_job)
+        assert canonical_rows()['knowledge_results'] == tuple(
+            row for row in originals['knowledge_results'] if row[0] == surviving_job)
+        assert not canonical_rows()['knowledge_jobs']
     finally:
         try:
             if resources is not None:
@@ -317,10 +318,11 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             await eventually(lambda: published(owned, service))
             with x.repository.database.read() as db:
                 children = db.execute('SELECT enrollment_id FROM text_analysis_intents').fetchall()
-                originals = sorted(bytes(row[0]) for row in db.execute('SELECT document FROM knowledge_members'))
+                originals = sorted(bytes(row[0]) for row in db.execute('SELECT payload FROM knowledge_results'))
                 assert len(children) == len(originals) == 2
                 assert {row[0] for row in children} == {accepted['current']['enrollment_id']}
-                assert {row[0] for row in db.execute('SELECT state FROM knowledge_jobs')} == {'committed'}
+                assert not db.execute('SELECT 1 FROM knowledge_jobs LIMIT 1').fetchone()
+                assert {row[0] for row in db.execute('SELECT state FROM text_analysis_intents')} == {'committed'}
             with service.dependencies.findings.database.read() as db:
                 assert _records(db) == sorted(hashlib.sha256(raw).hexdigest() for raw in originals)
                 assert db.execute('SELECT count(DISTINCT contribution_id) FROM nlp_report_sources').fetchone()[0] == 2
@@ -404,7 +406,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                     await insights_service.active_projection(ACCOUNT)
             if kind == 'joint':
                 with x.repository.database.transaction() as db:
-                    db.execute('DELETE FROM knowledge_jobs WHERE job_id=(SELECT job_id FROM knowledge_contributions LIMIT 1)')
+                    db.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals LIMIT 1')
             else:
                 with service.dependencies.findings.database.transaction() as db:
                     db.execute('UPDATE nlp_report_state SET complete=0')
@@ -455,7 +457,7 @@ async def test_runnable_enrollment_and_fresh_resume_refuse_unavailable_local_aut
     def retained_documents():
         with x.repository.database.read() as db:
             return tuple(tuple(row) for row in db.execute(
-                'SELECT job_id,ordinal,document FROM knowledge_members ORDER BY job_id,ordinal'))
+                'SELECT job_id,ordinal,payload FROM knowledge_results ORDER BY job_id,ordinal'))
 
     async def saved_pending(client, mode):
         async with asyncio.timeout(30):
@@ -554,8 +556,9 @@ async def test_runnable_enrollment_and_fresh_resume_refuse_unavailable_local_aut
                 assert replay.json()['current'] == paused.model_dump(mode='json')
                 await saved_pending(client, 'paused')
             with x.repository.database.read() as db:
-                assert db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] == 2
-                assert {row[0] for row in db.execute('SELECT state FROM knowledge_jobs')} == {'committed'}
+                assert db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0] == 2
+                assert not db.execute('SELECT 1 FROM knowledge_jobs LIMIT 1').fetchone()
+                assert {row[0] for row in db.execute('SELECT state FROM text_analysis_intents')} == {'committed'}
                 assert not db.execute('SELECT 1 FROM text_analysis_enrollment_commands WHERE command_key=?',
                                       (resume.command_key,)).fetchone()
             assert retained_documents() == originals

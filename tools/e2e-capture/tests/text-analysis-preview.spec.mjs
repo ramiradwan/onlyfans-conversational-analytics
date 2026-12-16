@@ -14,7 +14,7 @@ test('joint preview preserves reviewed scope and exact saved evidence', async ()
     await x.log.settle(); assertJournalOrder(x.log);
     const current = await stats(x.page);
     check(current.canonical.preview_outputs === 1 && current.canonical.preview_spent === 1
-      && current.canonical.members === 0 && current.engine.analyze_count > 0, 'shown_only_commit');
+      && current.canonical.result_members === 0 && current.engine.analyze_count > 0, 'shown_only_commit');
     check(!x.log.requests.some((item) => item.path === '/api/v1/nlp/execution'), 'preview_enrollment');
   });
 });
@@ -30,7 +30,7 @@ test('split preview qualifies partial coverage without inventing totals', async 
     await expect(x.page.getByLabel('Verified shown preview', { exact: true }).getByText('Uncertain, unsupported and unprocessed messages do not establish absence.')).toHaveCount(2);
     await x.log.settle(); assertJournalOrder(x.log);
     const current = await stats(x.page);
-    check(current.canonical.preview_outputs === 1 && current.canonical.preview_spent === 1 && current.canonical.members === 0, 'split_shown_only');
+    check(current.canonical.preview_outputs === 1 && current.canonical.preview_spent === 1 && current.canonical.result_members === 0, 'split_shown_only');
   });
 });
 

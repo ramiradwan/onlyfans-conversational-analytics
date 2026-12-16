@@ -2,10 +2,11 @@
 import hashlib
 import json
 import re
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import current_thread
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ from tests import report_oracle
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_knowledge_contributions import data as contribution_data
+from tests.test_knowledge_contributions import historical_insert, write_legacy_fixture
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
 from tests.test_text_analysis_execution_authority import basis as authority_basis
 
@@ -148,7 +150,8 @@ def _insert_message(db, now, index, chat, message, sender, text, days, direction
          json.dumps(synthetic_kind('non_message_event', chat)) if system else None))
 
 
-def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, presentation=None, select_queue=True):
+def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, presentation=None,
+          select_queue=True, legacy=False):
     # Whole seconds keep window and expiry boundaries exact.
     now = fixture.clock.now if fixture else datetime.now(timezone.utc).replace(microsecond=0)
     f = fixture or make_fixture(path, conversations=0, messages=0, now=now)
@@ -167,6 +170,11 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
                        context_sha256=hashlib.sha256(encode_run_context(context)).hexdigest())
     repository = ContributionRepository(f.repositories.database, source_guard=ContributionSourceGuard(),
                                         clock=lambda: f.clock.now.timestamp())
+    if legacy:
+        def seed_legacy(db, token, *, policy, return_capture=False):
+            return write_legacy_fixture(db, repository, token, policy, return_capture=return_capture)
+
+        repository.commit_in = seed_legacy
     jobs = TextAnalysisJobStore(repository)
     parameters = ExecutionParameters(parameter_sha256='1' * 64, algorithm_profile_sha256=profile.identity_digest(),
         policy_identity_sha256=context.policy_identity_sha256, algorithm_artifacts_sha256=closure,
@@ -194,6 +202,12 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
     runner = FindingsRunner(f.source, f.stores.projections, authorize=lambda account: None,
         dependencies=FixtureDependencies(adapter), clock=lambda: f.clock.now,
         lease_clock=lambda: f.clock.now.timestamp(), canonical_execution=owner)
+    if legacy:
+        def historical_operation(database, *, write=False, immediate=True):
+            return database.transaction(immediate=immediate) if write else database.read()
+
+        runner._processing_connections = lambda: nullcontext(
+            SimpleNamespace(thread=current_thread(), operation=historical_operation))
     if select_queue:
         runner.findings.select(ACCOUNT, profile)
     else:
@@ -209,10 +223,10 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
 def env(tmp_path, authority_basis, monkeypatch):
     original = v2.encode_record
 
-    def encode(record):
+    def encode(record, **kwargs):
         if any(task.result.text_sha256 == LIMITED for task in record.tasks):
             raise ValueError('limit')
-        return original(record)
+        return original(record, **kwargs)
 
     monkeypatch.setattr(v2, 'encode_record', encode)
     made = []
@@ -324,8 +338,7 @@ def test_all_task_rows_match_sealed_results_and_retract_together(env):
     assert x.maintenance.run(ACCOUNT).complete
     with x.repository.database.read() as db:
         records = {key: json.loads(raw) for key, raw in db.execute(
-            'SELECT s.message_id,m.document FROM knowledge_members m JOIN knowledge_sources s USING(job_id,ordinal) '
-            'JOIN knowledge_contributions c USING(job_id)')}
+            'SELECT message_id,payload FROM knowledge_results')}
     expected = set()
     states = {}
     for chat, key, sender, text, _, direction, system in MESSAGES:
@@ -392,7 +405,7 @@ def test_literal_and_observation_pages_match_sealed_occurrences(env, monkeypatch
     ref = account_ref(ACCOUNT)
     labels = {(r['task_contract'], r['category_id']): r for r in frozen_labels(x.profile)}
     with x.repository.database.read() as db:
-        records = [v2.read_record(bytes(row[0])) for row in db.execute('SELECT document FROM knowledge_members')]
+        records = [v2.read_record(row[0], profile=x.profile) for row in db.execute('SELECT payload FROM knowledge_results')]
     budget = QuestionBudget(QuestionLimits())
     pins = dict(request_version='analytics-findings-request.v1', expected_publication_id=uuid4().hex)
     with x.f.stores.database.read_snapshot() as db:
@@ -510,9 +523,8 @@ def test_category_pages_match_sealed_reference_across_windows_and_groups(env):
     budget = QuestionBudget(QuestionLimits())
     sources = []
     with x.repository.database.read_snapshot() as db:
-        records = {key: v2.read_record(bytes(raw)) for key, raw in db.execute(
-            'SELECT s.message_id,m.document FROM knowledge_members m JOIN knowledge_sources s USING(job_id,ordinal) '
-            'JOIN knowledge_contributions c USING(job_id)')}
+        records = {key: v2.read_record(raw, profile=x.profile) for key, raw in db.execute(
+            'SELECT message_id,payload FROM knowledge_results')}
         for chat, key, _, _, _, direction, system in MESSAGES:
             if system:
                 continue
@@ -910,8 +922,8 @@ def test_expired_rows_leave_without_a_dirty_entry(env):
         assert tuple(db.execute('SELECT change_revision,dirty_count FROM analytics_change_heads '
                                 'WHERE creator_account_id=?', (ACCOUNT,)).fetchone()) == heads
         # The copied value is the commit's source expiry.
-        expiry = db.execute("SELECT k.source_valid_until FROM knowledge_contributions AS k JOIN knowledge_sources AS s "
-                            "USING(job_id) WHERE s.message_id='a3'").fetchone()[0]
+        expiry = db.execute("SELECT k.source_valid_until FROM knowledge_seals AS k JOIN knowledge_results AS r "
+                            "USING(job_id) WHERE r.message_id='a3'").fetchone()[0]
     assert report_rows(x)[2]['earliest_expiry'] == expiry
 
 
@@ -1144,6 +1156,10 @@ def _isolated_writes(x):
         assert db.execute("SELECT deletion_revision FROM participant_deletion_chat_scopes WHERE creator_account_id=? "
                           "AND participant_scope_key='fixture-reimport' AND chat_id='chat-reimport'", (ACCOUNT,)).fetchone()[0] == 1
 
+    def insert_legacy(db):
+        with historical_insert(db):
+            db.execute('INSERT INTO knowledge_contributions VALUES(?,?,?,?,?,?,?)', seal)
+
     return {**WRITES,
         'receipt state': (lambda db: db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?",
             (_job(db, 'a1'),)), {(M, 'a1')}, True),
@@ -1151,7 +1167,7 @@ def _isolated_writes(x):
             "WHERE job_id=?", (_job(db, 'c4', 'failed'),)), {(M, 'c4')}, False),
         'terminal gap removed': (lambda db: db.execute('DELETE FROM knowledge_jobs WHERE job_id=?',
             (_job(db, 'c4', 'failed'),)), {(M, 'c4')}, False),
-        'seal': (lambda db: db.execute('INSERT INTO knowledge_contributions VALUES(?,?,?,?,?,?,?)', seal),
+        'seal': (insert_legacy,
                  {(M, 'a3')}, False),
         'terminal failure': (lambda db: db.execute("UPDATE knowledge_jobs SET state='failed' WHERE job_id=?", (staged,)),
                              {(M, 'c3')}, False),
@@ -1226,7 +1242,7 @@ def _tracking_differences(x, recursive, drop=None):
 
 @pytest.mark.parametrize('recursive', [0, 1])
 def test_each_tracked_write_leaves_a_covering_scope_in_its_transaction(env, recursive):
-    assert _tracking_differences(env(), recursive) == []
+    assert _tracking_differences(env(legacy=True), recursive) == []
 
 
 # The consolidated migration creates the original 32 report input
@@ -1243,7 +1259,7 @@ _TRACKING_TRIGGERS = tuple(
 
 @pytest.mark.parametrize('trigger', _TRACKING_TRIGGERS)
 def test_each_tracking_trigger_has_an_isolated_write_control(env, trigger):
-    failures = _tracking_differences(env(), 0, drop=trigger)
+    failures = _tracking_differences(env(legacy=True), 0, drop=trigger)
     if trigger == 'analytics_change_barriers_participant_insert':
         assert {failure[0] for failure in failures} == {'participant barrier with an old mapping'}
     else:
@@ -1252,7 +1268,7 @@ def test_each_tracking_trigger_has_an_isolated_write_control(env, trigger):
 
 
 def test_a_cascade_fires_the_child_trigger(env):
-    x = env()
+    x = env(legacy=True)
     drain(x)
     maintained(x, x.now.timestamp())
     seen = observe(x, _many(lambda db: db.execute('DROP TRIGGER analytics_change_jobs_delete'),
@@ -1332,11 +1348,15 @@ def traced(database, statements):
             delattr(database, name)
 
 
-def test_lost_report_store_is_reconstructed_without_inference(env, tmp_path):
-    x = env()
+@pytest.mark.parametrize('representation', ('compact', 'legacy'))
+def test_lost_report_store_is_reconstructed_without_inference(env, tmp_path, representation):
+    x = env(legacy=representation == 'legacy')
     drain(x)
     before = maintained(x, x.now.timestamp())
     requests = len(x.adapter.requests)
+    with x.repository.database.read() as db:
+        compact_origins = db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0]
+    assert bool(compact_origins) == (representation == 'compact')
     stores = create_analytics_stores('sqlite', projections_path=tmp_path / 'replacement.sqlite3',
         activation=x.f.repositories.projection_activation, canonical_database=x.repository.database,
         canonical_identity_reader=x.f.source.read_identity, retention_clock=lambda: x.f.clock.now)
@@ -1349,8 +1369,9 @@ def test_lost_report_store_is_reconstructed_without_inference(env, tmp_path):
         assert result.reconstructed and result.complete and result.sources == 15
         with stores.projections.database.read() as db:
             assert read_report(db, ACCOUNT, x.cut) == before
-        # A fixed number of statements plus two per page of live messages.
-        assert len(statements) <= 20, len(statements)
+        # Compact proof adds three catalog reads and up to seven indexed reads per origin.
+        proof_reads = 3 + 7 * compact_origins if compact_origins else 0
+        assert len(statements) <= 20 + proof_reads, len(statements)
         assert len(x.adapter.requests) == requests
         assert replacement.run(ACCOUNT).outcome == 'idle'
         # The first store is behind the canonical acknowledgement now and reconstructs on its next run.
@@ -1657,7 +1678,7 @@ def test_a_result_for_an_older_source_is_not_used(env):
     ('expiry', 'knowledge_manifest_corrupt'),
 ])
 def test_invalid_committed_source_is_contained(env, caplog, damage, reason):
-    x = env()
+    x = env(legacy=True)
     drain(x)
     before = maintained(x, x.now.timestamp())
     database = x.repository.database
@@ -1749,7 +1770,7 @@ def test_unreadable_capture_leaves_the_report_and_scopes_unchanged(env, monkeypa
 
 
 def test_invalid_status_is_reconstructed_and_clears_after_repair(env):
-    x = env()
+    x = env(legacy=True)
     drain(x)
     request_count = len(x.adapter.requests)
     with x.repository.database.transaction() as db:
@@ -1835,7 +1856,7 @@ def test_canonical_seals_and_terminal_outcomes_request_maintenance_after_commit(
         assert account == ACCOUNT
         with x.repository.database.read() as db:
             observed.append(tuple(db.execute(
-                "SELECT state,count(*) FROM knowledge_jobs WHERE state IN ('committed','failed') "
+                "SELECT state,count(*) FROM text_analysis_intents WHERE state IN ('committed','failed') "
                 "GROUP BY state ORDER BY state").fetchall()))
 
     x.runner.source_committed = notify
@@ -1844,7 +1865,7 @@ def test_canonical_seals_and_terminal_outcomes_request_maintenance_after_commit(
     observed.clear()
     drain(x)
     with x.repository.database.read() as db:
-        count = db.execute("SELECT count(*) FROM knowledge_jobs WHERE state IN ('committed','failed')").fetchone()[0]
+        count = db.execute("SELECT count(*) FROM text_analysis_intents WHERE state IN ('committed','failed')").fetchone()[0]
     assert [sum(row[1] for row in states) for states in observed] == list(range(1, count + 1))
     assert {'committed', 'failed'} == {row[0] for row in observed[-1]}
 
@@ -2617,7 +2638,8 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
                 frame = v2.encode_record(v2.SubsetEnrichmentRecord.model_validate(dict(source=member.source, profile=profile,
                     analyzed_at=message.sent_at.strftime('%Y-%m-%dT%H:%M:%SZ'), tasks=tuple(tasks))))
                 repository.stage_member_in(db, token, member.ordinal, frame, policy=policy)
-                frames[member.location.message_id] = (member.source, spec.contribution_id, _sha(frame), len(frame))
+                raw = v2.encode_record(v2.read_record(frame), reference_profile=True)
+                frames[member.location.message_id] = (member.source, spec.contribution_id, _sha(raw), len(raw))
             manifest = repository.commit_in(db, token, policy=policy)
         refs.append((manifest.contribution_id, record_digest(manifest)))
         if (chunk + len(members)) % 10_000 == 0:
@@ -2940,7 +2962,7 @@ def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_da
 def test_legacy_origin_requires_matching_receipt_and_job(env, fault):
     from app.persistence.committed_results import ResultReader
 
-    x = env(messages=(MESSAGES[0],))
+    x = env(messages=(MESSAGES[0],), legacy=True)
     drain(x)
     with x.repository.database.transaction() as db:
         job, contribution = db.execute('SELECT job_id,contribution_id FROM knowledge_contributions').fetchone()
@@ -2957,23 +2979,8 @@ def test_legacy_origin_requires_matching_receipt_and_job(env, fault):
         db.execute(f'DROP VIEW temp.{table}')
 
 
-def test_cleaned_compact_child_with_invalid_receipt_is_reported(env, monkeypatch):
-    from tests.test_knowledge_contributions import insert_readable_compact
-
+def test_cleaned_compact_child_with_invalid_receipt_is_reported(env):
     x = env(messages=(MESSAGES[0],))
-    owner = x.runner.canonical_execution
-
-    def seal_compact(work, frame=None, *, connections=None):
-        with owner._fence('commit', connections=connections) as policy:
-            with x.repository.database.transaction(connections=connections) as db:
-                x.repository.stage_member_in(db, work.attempt, 0, frame, policy=policy)
-                _, spec, profile = x.repository._job(db, work.job_id, policy)
-                sources = tuple(x.repository._sources(db, work.job_id))
-                db.execute("UPDATE text_analysis_intents SET state='committed' WHERE job_id=?", (work.job_id,))
-                fixture = x.f, x.repository, spec, sources, profile, (frame,), policy
-                insert_readable_compact(db, (fixture, work.attempt))
-
-    monkeypatch.setattr(owner, 'seal', seal_compact)
     drain(x)
     with x.repository.database.transaction() as db:
         job_id = db.execute('SELECT job_id FROM knowledge_seals').fetchone()[0]

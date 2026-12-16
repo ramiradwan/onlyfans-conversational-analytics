@@ -7,7 +7,7 @@ import pytest
 
 from app.core.config import settings
 from tests.continuous_analytics_fixture import ACCOUNT, cleanup, make_fixture
-from tests.test_knowledge_contributions import create, data  # noqa: F401
+from tests.test_knowledge_contributions import create, data, durable_frame  # noqa: F401
 from tests.test_nlp_processing_publication import worker as enrolled_worker
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
@@ -65,5 +65,5 @@ def test_frozen_saved_read_and_replay_need_no_execution(data, monkeypatch, envir
     assert maintenance.run(ACCOUNT).findings == 4
     assert maintenance.run(ACCOUNT).outcome == 'idle'
     assert [row['record_utf8'].encode() for row in repository.export_document(
-        spec.contribution_id, policy=policy)['members']] == frames
+        spec.contribution_id, policy=policy)['members']] == [durable_frame(raw) for raw in frames]
     assert repository.export_document(spec.contribution_id, policy=policy)["manifest"] == manifest.model_dump(mode="json")

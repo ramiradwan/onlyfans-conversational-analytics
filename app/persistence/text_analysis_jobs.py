@@ -423,35 +423,60 @@ class TextAnalysisJobStore:
         return self.read_in(db, token.job_id, policy=policy)
 
     def finish_licensed_without_output_in(self, db, token, *, reason, policy):
-        """Retain an unencodable licensed outcome without staging a result."""
+        """Retain a licensed terminal receipt and its exact retry identity."""
         self._guard(db, policy)
+        self.repository._immediate_transaction(db)
         if type(reason) is not str or reason not in ('unsupported_input', 'record_limit'):
             raise ValueError('text_analysis_terminal_reason_invalid')
         token = _typed(AttemptToken, token)
-        row, spec, _ = self.repository._job(db, token.job_id, policy)
+        row, spec, profile = self.repository._job(db, token.job_id, policy)
         intent = self.repository._module_intent(db, token.job_id)
-        if (intent is None or intent['authority_kind'] != 'license'
-                or intent['enrollment_id'] is None or spec.input.source_count != 1):
+        if (intent is None or intent['authority_kind'] != 'license' or intent['enrollment_id'] is None
+                or intent['contribution_id'] != spec.contribution_id or spec.input.source_count != 1):
             raise ValueError('text_analysis_licensed_child_required')
         self.repository._write_scope(db, spec, policy, 'commit')
-        retry = (row['state'] == 'failed' and intent['terminal_reason'] == reason
-                and row['attempt_fence'] == token.attempt_fence
-                and row['job_attempt_id'] == token.job_attempt_id
-                and row['lease_expires_at'] == token.lease_expires_at)
-        if not retry:
-            self.repository._attempt(row, token)
-        if (db.execute('SELECT 1 FROM knowledge_contributions WHERE job_id=?', (token.job_id,)).fetchone()
-                or db.execute('SELECT 1 FROM knowledge_members WHERE job_id=?', (token.job_id,)).fetchone()):
+        retry = hashlib.sha256(b'knowledge-terminal-retry.v1\0' + canonical_bytes(token)
+                               + b'\0' + reason.encode('ascii')).hexdigest()
+        failed = row['state'] == 'failed'
+        if failed:
+            legacy_retry = row['retry_sha256'] is None and (
+                row['attempt_fence'], row['job_attempt_id'], row['lease_expires_at']
+            ) == (token.attempt_fence, token.job_attempt_id, token.lease_expires_at)
+            if (intent['state'] != 'failed' or intent['terminal_reason'] != reason
+                    or (row['retry_sha256'] != retry and not legacy_retry)):
+                raise ValueError('knowledge_terminal_retry_invalid')
+        else:
+            claimed_at = self.repository._active_claim(db, token)
+        if any(db.execute(f'SELECT 1 FROM {table} WHERE job_id=? LIMIT 1', (token.job_id,)).fetchone()
+               for table in ('knowledge_contributions', 'knowledge_members',
+                             'knowledge_seals', 'text_analysis_preview_outputs')):
             raise ValueError('text_analysis_retained_result_exists')
-        members = tuple(self.repository._sources(db, token.job_id))
-        if len(members) != 1:
-            raise ValueError('text_analysis_licensed_child_required')
         budget = self.repository._budget()
-        self.repository._source(db, spec, members[0], budget)
+        self.repository._terminal_source(db, spec, budget)
         budget.check()
-        if retry:
+        if failed:
             return self.read_in(db, token.job_id, policy=policy)
-        self.repository._attempt(row, token)
-        db.execute('UPDATE text_analysis_intents SET terminal_reason=? WHERE job_id=?', (reason, token.job_id))
-        db.execute("UPDATE knowledge_jobs SET state='failed' WHERE job_id=?", (token.job_id,))
-        return self.read_in(db, token.job_id, policy=policy)
+        self.repository._write_scope(db, spec, policy, 'commit')
+        self.repository._capacity(db)
+        try:
+            digest = self.repository._intern_profile(db, profile)
+            self.repository._claim_time(token, claimed_at, self.repository.clock(), 'knowledge_terminal_time_invalid')
+            updated = db.execute("UPDATE text_analysis_intents SET terminal_reason=? "
+                                 "WHERE job_id=? AND state='running'", (reason, token.job_id))
+            if updated.rowcount != 1:
+                raise ValueError('knowledge_receipt_invalid')
+            updated = db.execute("UPDATE knowledge_jobs SET state='failed',profile=X'',terminal_profile=?,retry_sha256=?,"
+                                 "job_attempt_id=NULL,lease_expires_at=NULL WHERE job_id=? AND state='running' "
+                                 "AND attempt_fence=? AND job_attempt_id=? AND lease_expires_at=?",
+                                 (digest, retry, token.job_id, token.attempt_fence, token.job_attempt_id,
+                                  token.lease_expires_at))
+            if updated.rowcount != 1:
+                raise ValueError('knowledge_attempt_stale')
+            receipt = self.read_in(db, token.job_id, policy=policy)
+            if receipt.state != 'failed' or receipt.terminal_reason != reason:
+                raise ValueError('knowledge_receipt_invalid')
+            db.execute('DELETE FROM knowledge_attempts WHERE job_id=?', (token.job_id,))
+            return receipt
+        except BaseException:
+            db._mark_rollback_only()
+            raise

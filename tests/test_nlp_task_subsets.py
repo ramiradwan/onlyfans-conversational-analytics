@@ -203,8 +203,9 @@ def test_subset_processing_report_read_and_previous_window_use_only_declared_tas
     assert {t.task for t in bounded.comparison.tasks} == declared
     assert TypeAdapter(FindingsResponse).validate_json(response.model_dump_json()) == response
     with fixture.repositories.database.read() as db:
-        records = [v2.read_record(bytes(row[0])) for row in db.execute('SELECT document FROM knowledge_members')]
-    assert len(records) == 2 and all(r.schema_version == 'nlp-result.v3' for r in records)
+        payloads = [row[0] for row in db.execute('SELECT payload FROM knowledge_results')]
+    assert len(payloads) == 2 and all(json.loads(raw)['schema_version'] == 'nlp-result.v4' for raw in payloads)
+    records = [v2.read_record(raw, profile=profile) for raw in payloads]
     assert all({task.result.payload.task for task in record.tasks} == declared for record in records)
     assert response.publication.profile_sha256 == 'sha256:' + profile.identity_digest()
 
@@ -255,7 +256,7 @@ def test_subset_late_changes_never_complete_claim(subset, change):
         assert change == 'source'
     assert adapter.requests
     with fixture.repositories.database.read() as db:
-        assert not db.execute('SELECT 1 FROM knowledge_contributions').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
         assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
     with fixture.stores.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='done'").fetchone()

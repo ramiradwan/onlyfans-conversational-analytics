@@ -61,13 +61,13 @@ export async function stats(page) {
   check(result.status === 200, 'stats_unavailable');
   const value = result.value;
   check(keys(value, ['schema', 'scenario', 'account_id', 'profile_id', 'profile_sha256', 'source_count', 'engine', 'canonical', 'owners'])
-    && value.schema === 'e2e-text-analysis.v1' && kinds.includes(value.scenario)
+    && value.schema === 'e2e-text-analysis.v2' && kinds.includes(value.scenario)
     && value.account_id === fixture.account_id && typeof value.profile_id === 'string'
     && /^[a-f0-9]{64}$/.test(value.profile_sha256) && count(value.source_count), 'stats_invalid');
   check(keys(value.engine, ['prepare_count', 'analyze_count']) && keys(value.owners, ownerKeys)
-    && keys(value.canonical, ['committed_jobs', 'members', 'preview_outputs', 'preview_spent', 'client_intents'])
+    && keys(value.canonical, ['sealed_results', 'result_members', 'preview_outputs', 'preview_spent', 'client_intents'])
     && ['prepare_count', 'analyze_count'].every((key) => count(value.engine?.[key]))
-    && ['committed_jobs', 'members', 'preview_outputs', 'preview_spent', 'client_intents'].every((key) => count(value.canonical?.[key]))
+    && ['sealed_results', 'result_members', 'preview_outputs', 'preview_spent', 'client_intents'].every((key) => count(value.canonical?.[key]))
     && ownerKeys.every((key) => value.owners?.[key] === true), 'stats_invalid');
   return value;
 }
