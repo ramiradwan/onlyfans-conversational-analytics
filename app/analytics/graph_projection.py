@@ -2,55 +2,31 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from datetime import datetime
+from collections import defaultdict
 
 from app.analytics.cancellation import CancellationCheck, check_cancelled
-from app.analytics.graph_identity import graph_id
-from app.analytics.opaque_refs import (
-    account_ref,
-    validated_account_ref,
-    conversation_ref,
-    message_ref,
-    participant_ref,
+from app.analytics.graph_constructors import (
+    _OrderedAnalysisInput,
+    conversation_records,
+    conversation_timeline,
+    counterpart_node,
+    creator_node,
+    graph_summary,
+    message_precedes,
+    message_records,
+    participant_timelines,
+    stable_edge_id as stable_edge_id,
+    stable_node_id as stable_node_id,
 )
+from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
 from app.models.analytics import (
     CanonicalConversation,
     ConversationMetrics,
     GraphEdge,
     GraphNode,
     GraphNodeKind,
-    GraphProperty,
-    GraphProjectionSummary,
-    GraphRelation,
-    MessageDirection,
     MessageEnrichment,
 )
-
-
-def stable_node_id(
-    partition_key: str, kind: GraphNodeKind, external_key: str
-) -> str:
-    """Return a fixed-format graph-node reference."""
-
-    return graph_id(validated_account_ref(partition_key), kind.value, external_key)
-
-
-def stable_edge_id(
-    partition_key: str,
-    relation: GraphRelation,
-    source_id: str,
-    target_id: str,
-    qualifier: str = "",
-) -> str:
-    return graph_id(
-        validated_account_ref(partition_key),
-        "edge",
-        relation.value,
-        source_id,
-        target_id,
-        qualifier,
-    )
 
 
 class RelationshipGraphProjector:
@@ -78,6 +54,7 @@ class RelationshipGraphProjector:
         metrics: list[ConversationMetrics],
         *,
         cancellation_check: CancellationCheck | None = None,
+        _sequence_start: int = 0,
     ):
         from app.core.lifecycle_receipts import startup_count
         startup_count('canonical_graph_batches')
@@ -97,87 +74,21 @@ class RelationshipGraphProjector:
                 enrichment
             )
 
-        creator_node_id = stable_node_id(
-            partition_ref, GraphNodeKind.PARTICIPANT, partition_ref
-        )
-        nodes[creator_node_id] = GraphNode(
-            node_id=creator_node_id,
-            account_ref=partition_ref,
-            kind=GraphNodeKind.PARTICIPANT,
-            properties={"role": "creator"},
-        )
-
-        conversations_by_participant: dict[
-            str, list[tuple[CanonicalConversation, ConversationMetrics]]
-        ] = defaultdict(list)
-        for conversation in sorted(
-            conversations, key=lambda item: item.conversation_id
-        ):
+        creator = creator_node(partition_ref)
+        nodes[creator.node_id] = creator
+        for conversation in sorted(conversations, key=lambda item: item.conversation_id):
             check_cancelled(cancellation_check)
-            conversation_opaque_ref = conversation_ref(
-                creator_account_id, conversation.conversation_id
+            conversation_opaque_ref = conversation_ref(creator_account_id, conversation.conversation_id)
+            participant_opaque_ref = participant_ref(creator_account_id, conversation.platform_user_id)
+            counterpart = counterpart_node(partition_ref, participant_opaque_ref)
+            nodes.setdefault(counterpart.node_id, counterpart)
+            header, participation = conversation_records(
+                partition_ref, metrics_by_conversation[conversation_opaque_ref],
+                creator.node_id, counterpart.node_id,
             )
-            participant_opaque_ref = participant_ref(
-                creator_account_id, conversation.platform_user_id
-            )
-            conversation_metrics = metrics_by_conversation[
-                conversation_opaque_ref
-            ]
-            conversations_by_participant[participant_opaque_ref].append(
-                (conversation, conversation_metrics)
-            )
-            participant_node_id = stable_node_id(
-                partition_ref,
-                GraphNodeKind.PARTICIPANT,
-                participant_opaque_ref,
-            )
-            nodes.setdefault(
-                participant_node_id,
-                GraphNode(
-                    node_id=participant_node_id,
-                    account_ref=partition_ref,
-                    kind=GraphNodeKind.PARTICIPANT,
-                    properties={"role": "counterpart"},
-                ),
-            )
-
-            conversation_node_id = stable_node_id(
-                partition_ref,
-                GraphNodeKind.CONVERSATION,
-                conversation_opaque_ref,
-            )
-            nodes[conversation_node_id] = GraphNode(
-                node_id=conversation_node_id,
-                account_ref=partition_ref,
-                kind=GraphNodeKind.CONVERSATION,
-                occurred_at=conversation_metrics.started_at,
-                properties={
-                    "message_count": conversation_metrics.message_count,
-                    "turn_count": conversation_metrics.turn_count,
-                    "average_sentiment_score": (
-                        conversation_metrics.average_sentiment_score
-                    ),
-                    "response_coverage": conversation_metrics.response_coverage,
-                },
-            )
-            self._edge(
-                edges,
-                partition_ref,
-                GraphRelation.PARTICIPATES_IN,
-                creator_node_id,
-                conversation_node_id,
-                qualifier="creator",
-                properties={"role": "creator"},
-            )
-            self._edge(
-                edges,
-                partition_ref,
-                GraphRelation.PARTICIPATES_IN,
-                participant_node_id,
-                conversation_node_id,
-                qualifier="counterpart",
-                properties={"role": "counterpart"},
-            )
+            nodes[header.node_id] = header
+            for edge in participation:
+                self._add_edge(edges, edge)
 
             message_inputs = {
                 message_ref(
@@ -191,204 +102,27 @@ class RelationshipGraphProjector:
                 enrichments_by_conversation[conversation_opaque_ref],
                 key=lambda item: (item.sent_at, item.source_ordinal),
             )
-            previous_message_node_id: str | None = None
-            previous_sent_at: datetime | None = None
-            for sequence, enrichment in enumerate(ordered_enrichments):
+            previous_message = None
+            for local_position, enrichment in enumerate(ordered_enrichments):
                 check_cancelled(cancellation_check)
                 raw_message = message_inputs[enrichment.message_ref]
-                message_node_id = stable_node_id(
-                    partition_ref,
-                    GraphNodeKind.MESSAGE,
-                    enrichment.message_ref,
+                position = _sequence_start + local_position
+                row = _OrderedAnalysisInput(enrichment, len(raw_message.text), position)
+                message_nodes, message_edges = message_records(
+                    partition_ref, row, header.node_id, creator.node_id, counterpart.node_id,
                 )
-                nodes[message_node_id] = GraphNode(
-                    node_id=message_node_id,
-                    account_ref=partition_ref,
-                    kind=GraphNodeKind.MESSAGE,
-                    occurred_at=enrichment.sent_at,
-                    properties={
-                        "direction": enrichment.direction.value,
-                        "source_ordinal": enrichment.source_ordinal,
-                        "character_count": len(raw_message.text),
-                    },
-                )
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.CONTAINS,
-                    conversation_node_id,
-                    message_node_id,
-                    qualifier=enrichment.message_ref,
-                    occurred_at=enrichment.sent_at,
-                    sequence=sequence,
-                )
-                actor_id = (
-                    participant_node_id
-                    if enrichment.direction == MessageDirection.INBOUND
-                    else creator_node_id
-                )
-                recipient_id = (
-                    creator_node_id
-                    if enrichment.direction == MessageDirection.INBOUND
-                    else participant_node_id
-                )
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.SENT,
-                    actor_id,
-                    message_node_id,
-                    qualifier=enrichment.message_ref,
-                    occurred_at=enrichment.sent_at,
-                    sequence=sequence,
-                )
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.RECEIVED_BY,
-                    message_node_id,
-                    recipient_id,
-                    qualifier=enrichment.message_ref,
-                    occurred_at=enrichment.sent_at,
-                    sequence=sequence,
-                )
-
-                affect_node_id = stable_node_id(
-                    partition_ref,
-                    GraphNodeKind.AFFECT_STATE,
-                    enrichment.message_ref,
-                )
-                nodes[affect_node_id] = GraphNode(
-                    node_id=affect_node_id,
-                    account_ref=partition_ref,
-                    kind=GraphNodeKind.AFFECT_STATE,
-                    occurred_at=enrichment.sent_at,
-                    properties={
-                        "label": enrichment.sentiment.label.value,
-                        "score": enrichment.sentiment.score,
-                        "confidence": enrichment.sentiment.confidence,
-                    },
-                )
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.EXPRESSES_AFFECT,
-                    message_node_id,
-                    affect_node_id,
-                    qualifier=enrichment.message_ref,
-                    occurred_at=enrichment.sent_at,
-                    sequence=sequence,
-                )
-
-                engagement_node_id = stable_node_id(
-                    partition_ref,
-                    GraphNodeKind.ENGAGEMENT_STATE,
-                    enrichment.message_ref,
-                )
-                nodes[engagement_node_id] = GraphNode(
-                    node_id=engagement_node_id,
-                    account_ref=partition_ref,
-                    kind=GraphNodeKind.ENGAGEMENT_STATE,
-                    occurred_at=enrichment.sent_at,
-                    properties={
-                        "state": enrichment.engagement.state.value,
-                        "confidence": enrichment.engagement.confidence,
-                    },
-                )
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.HAS_ENGAGEMENT_STATE,
-                    message_node_id,
-                    engagement_node_id,
-                    qualifier=enrichment.message_ref,
-                    occurred_at=enrichment.sent_at,
-                    sequence=sequence,
-                )
-
-                for topic in enrichment.topic_entities.topics:
-                    topic_node_id = stable_node_id(
-                        partition_ref, GraphNodeKind.TOPIC, topic.topic_ref
-                    )
-                    nodes.setdefault(
-                        topic_node_id,
-                        GraphNode(
-                            node_id=topic_node_id,
-                            account_ref=partition_ref,
-                            kind=GraphNodeKind.TOPIC,
-                            properties={
-                                "taxonomy_id": topic.taxonomy_id,
-                                "label": topic.label,
-                            },
-                        ),
-                    )
-                    self._edge(
-                        edges,
-                        partition_ref,
-                        GraphRelation.MENTIONS_TOPIC,
-                        message_node_id,
-                        topic_node_id,
-                        qualifier=topic.topic_ref,
-                        occurred_at=enrichment.sent_at,
-                        sequence=sequence,
-                        properties={"confidence": topic.confidence},
-                    )
-
-                for entity in enrichment.topic_entities.entities:
-                    entity_node_id = stable_node_id(
-                        partition_ref,
-                        GraphNodeKind.ENTITY,
-                        entity.entity_ref,
-                    )
-                    nodes.setdefault(
-                        entity_node_id,
-                        GraphNode(
-                            node_id=entity_node_id,
-                            account_ref=partition_ref,
-                            kind=GraphNodeKind.ENTITY,
-                            properties={
-                                "entity_type": entity.entity_type.value,
-                                "entity_ref": entity.entity_ref,
-                            },
-                        ),
-                    )
-                    self._edge(
-                        edges,
-                        partition_ref,
-                        GraphRelation.MENTIONS_ENTITY,
-                        message_node_id,
-                        entity_node_id,
-                        qualifier=entity.entity_ref,
-                        occurred_at=enrichment.sent_at,
-                        sequence=sequence,
-                        properties={"confidence": entity.confidence},
-                    )
-
-                if (
-                    previous_message_node_id is not None
-                    and previous_sent_at is not None
-                ):
-                    interval = max(
-                        0.0,
-                        (enrichment.sent_at - previous_sent_at).total_seconds(),
-                    )
-                    self._edge(
-                        edges,
-                        partition_ref,
-                        GraphRelation.PRECEDES,
-                        previous_message_node_id,
-                        message_node_id,
-                        qualifier="message",
-                        occurred_at=enrichment.sent_at,
-                        sequence=sequence - 1,
-                        properties={
-                            "scope": "message",
-                            "interval_seconds": round(interval, 6),
-                        },
-                    )
-                previous_message_node_id = message_node_id
-                previous_sent_at = enrichment.sent_at
-                if (sequence + 1) % 128 == 0:
+                for node in message_nodes:
+                    if node.kind in (GraphNodeKind.TOPIC, GraphNodeKind.ENTITY):
+                        nodes.setdefault(node.node_id, node)
+                    else:
+                        nodes[node.node_id] = node
+                for edge in message_edges:
+                    self._add_edge(edges, edge)
+                message = (message_nodes[0].node_id, enrichment.sent_at)
+                if previous_message is not None:
+                    self._add_edge(edges, message_precedes(partition_ref, previous_message, message, position - 1))
+                previous_message = message
+                if (local_position + 1) % 128 == 0:
                     yield list(nodes.values()), list(edges.values())
                     nodes.clear()
                     edges.clear()
@@ -398,83 +132,25 @@ class RelationshipGraphProjector:
             yield list(nodes.values()), list(edges.values())
 
     def _conversation_edges(self, edges, partition_ref, metrics, cancellation_check):
-        grouped = defaultdict(list)
-        for item in metrics:
-            grouped[item.participant_ref].append(item)
-        for participant_opaque_ref, items in sorted(grouped.items()):
+        for participant, items in participant_timelines(metrics):
             check_cancelled(cancellation_check)
-            ordered_items = sorted(
-                items,
-                key=lambda item: (
-                    item.started_at is None,
-                    item.started_at,
-                    item.conversation_ref,
-                ),
-            )
-            for left, right in zip(ordered_items, ordered_items[1:]):
-                left_metrics, right_metrics = left, right
-                left_id = stable_node_id(
-                    partition_ref,
-                    GraphNodeKind.CONVERSATION,
-                    left_metrics.conversation_ref,
-                )
-                right_id = stable_node_id(
-                    partition_ref,
-                    GraphNodeKind.CONVERSATION,
-                    right_metrics.conversation_ref,
-                )
-                interval = None
-                if left_metrics.ended_at and right_metrics.started_at:
-                    interval = max(
-                        0.0,
-                        (
-                            right_metrics.started_at - left_metrics.ended_at
-                        ).total_seconds(),
-                    )
-                properties: dict[str, GraphProperty] = {
-                    "scope": "conversation"
-                }
-                if interval is not None:
-                    properties["interval_seconds"] = round(interval, 6)
-                self._edge(
-                    edges,
-                    partition_ref,
-                    GraphRelation.PRECEDES,
-                    left_id,
-                    right_id,
-                    qualifier=participant_opaque_ref,
-                    occurred_at=right_metrics.started_at,
-                    properties=properties,
-                )
+            for edge in conversation_timeline(partition_ref, participant, items):
+                self._add_edge(edges, edge)
 
     @staticmethod
     def _summarize(partition_ref, source_revision, nodes, edges, cancellation_check):
         ordered_nodes = [nodes[key] for key in sorted(nodes)]
         ordered_edges = [edges[key] for key in sorted(edges)]
         check_cancelled(cancellation_check)
-        node_counts = Counter(node.kind.value for node in ordered_nodes)
-        edge_counts = Counter(edge.relation.value for edge in ordered_edges)
-        summary = GraphProjectionSummary(
-            account_ref=partition_ref,
-            source_revision=source_revision,
-            node_count=len(ordered_nodes),
-            edge_count=len(ordered_edges),
-            node_counts_by_kind={
-                key: node_counts[key] for key in sorted(node_counts)
-            },
-            edge_counts_by_relation={
-                key: edge_counts[key] for key in sorted(edge_counts)
-            },
-        )
+        summary = graph_summary(partition_ref, source_revision, ordered_nodes, ordered_edges)
         return ordered_nodes, ordered_edges, summary
 
     def compose(self, account_id, source_revision, fragments, metrics, *, cancellation_check=None):
         """Union conversation-local graphs and rebuild participant timelines."""
 
         partition = account_ref(account_id)
-        creator_id = stable_node_id(partition, GraphNodeKind.PARTICIPANT, partition)
-        nodes = {creator_id: GraphNode(node_id=creator_id, account_ref=partition,
-            kind=GraphNodeKind.PARTICIPANT, properties={"role": "creator"})}
+        creator = creator_node(partition)
+        nodes = {creator.node_id: creator}
         edges = {}
         for fragment in fragments:
             check_cancelled(cancellation_check)
@@ -494,31 +170,8 @@ class RelationshipGraphProjector:
         return self._summarize(partition, source_revision, nodes, edges, cancellation_check)
 
     @staticmethod
-    def _edge(
-        edges: dict[str, GraphEdge],
-        partition_key: str,
-        relation: GraphRelation,
-        source_id: str,
-        target_id: str,
-        *,
-        qualifier: str = "",
-        occurred_at: datetime | None = None,
-        sequence: int | None = None,
-        properties: dict[str, GraphProperty] | None = None,
-    ) -> None:
-        edge_id = stable_edge_id(
-            partition_key, relation, source_id, target_id, qualifier
-        )
-        edge = GraphEdge(
-            edge_id=edge_id,
-            account_ref=partition_key,
-            source_id=source_id,
-            target_id=target_id,
-            relation=relation,
-            occurred_at=occurred_at,
-            sequence=sequence,
-            properties=properties or {},
-        )
+    def _add_edge(edges: dict[str, GraphEdge], edge: GraphEdge) -> None:
+        edge_id = edge.edge_id
         existing = edges.get(edge_id)
         if existing is not None and existing != edge:
             raise ValueError("graph_edge_identity_collision")

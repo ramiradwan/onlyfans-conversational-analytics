@@ -305,6 +305,7 @@
     "tests/test_graph_chunk_metadata.py": 6,
     "tests/test_graph_component_diagnostic.py": 4,
     "tests/test_graph_digest_stream.py": 7,
+    "tests/test_graph_logical_records.py": 7,
     "tests/test_graph_frame_block_processing.py": 8,
     "tests/test_graph_membership_transition.py": 7,
     "tests/test_graph_reclamation.py": 3,
