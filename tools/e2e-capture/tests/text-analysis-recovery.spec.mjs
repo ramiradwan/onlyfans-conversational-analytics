@@ -56,7 +56,7 @@ test('original requests recover across lost replies and Bridge reconnection', as
     const after = await stats(x.page);
     check(after.engine.analyze_count === 0 && after.engine.prepare_count === 0 && after.canonical.preview_spent === before.canonical.preview_spent
       && after.canonical.preview_outputs === before.canonical.preview_outputs && after.canonical.client_intents === before.canonical.client_intents
-      && after.canonical.committed_jobs === before.canonical.committed_jobs && after.canonical.members === before.canonical.members, 'saved_only_reexecution');
+      && after.canonical.sealed_results === before.canonical.sealed_results && after.canonical.result_members === before.canonical.result_members, 'saved_only_reexecution');
     await x.log.settle(); assertJournalOrder(x.log);
     const prepares = x.log.requests.filter((item) => item.path === '/api/v1/nlp/previews');
     const confirms = x.log.requests.filter((item) => item.path === confirmationPath);
