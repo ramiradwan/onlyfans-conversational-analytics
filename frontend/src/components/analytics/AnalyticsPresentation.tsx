@@ -175,7 +175,6 @@ export function AnalyticsPresentation({
               <AnalyticsFilterRow
                 value={dateRange}
                 onApply={onDateRangeChange}
-                isRefreshing={state.isRefreshing}
               />
             </Box>
           )}

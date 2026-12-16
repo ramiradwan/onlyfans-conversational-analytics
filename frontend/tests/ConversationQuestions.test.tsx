@@ -10,7 +10,7 @@ import type { QuestionApi } from '../src/services/questionApi';
 import { QuestionApiError } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
 import { theme } from '../src/theme';
-import { answer, catalog, context, evidence, NOW, thread } from './questionFixture';
+import { answer, catalog, context, evidence, NOW, thread, limitedQuestions } from './questionFixture';
 
 let controller: QuestionStore;
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto); vi.setSystemTime(NOW); });
@@ -136,4 +136,28 @@ it('keeps question controls separate from the summary charts', async () => {
   expect(screen.getByText('Isolated question controls')).toBeTruthy();
   fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
   expect(screen.queryByText('Isolated question controls')).toBeNull();
+});
+
+it('keeps question results available for another attempt after a quote timeout', async () => {
+  setup({ evidence: limitedQuestions.evidence });
+  await run();
+  fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
+  expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
+  expect(controller.getState().result).not.toBeNull();
+  expect(controller.getState().source).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+});
+
+it('rechecks the same source and resumes opening the conversation after one retry', async () => {
+  const request = vi.fn<QuestionApi['evidence']>().mockResolvedValueOnce(evidence())
+    .mockImplementationOnce(limitedQuestions.evidence).mockResolvedValueOnce(evidence());
+  setup({ evidence: request });
+  await run();
+  fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('heading', { name: 'Saved messages' })).toBeTruthy();
+  expect(request.mock.calls.map(([ref]) => ref)).toEqual(Array(3).fill(evidence().reference));
 });

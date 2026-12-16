@@ -82,7 +82,7 @@ function ProgressMeter({ meter }: { meter: RecurringReportProgressProps['meter']
       {progress && <div className="recurring-progress__meter-track" role="progressbar"
         aria-label={progress.label} aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.now}
         aria-valuetext={progress.valueText}>
-        <span style={{ width: `${percent}%` }} />
+        <span style={{ transform: `scaleX(${progress.now / progress.total})` }} />
       </div>}
     </div>
     {meter.hint && <p className="recurring-progress__meter-hint">{meter.hint}</p>}
@@ -190,14 +190,12 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
           </button>
         </li>;
       })}
-    </ol> : <div className="recurring-progress__findings recurring-progress__ghost" aria-hidden="true">
-      {[0, 1, 2].map(slot => <div key={slot}><span /><span /></div>)}
+    </ol> : null}
+    {onShowAll && shown.length > 0 && <div className="recurring-progress__more">
+      <button className="recurring-progress__action" type="button" onClick={onShowAll}>
+        {count === 1 ? 'Open report so far' : `Show all ${number.format(count)} so far`}
+      </button>
     </div>}
-    <div className="recurring-progress__more">
-      {onShowAll && shown.length > 0 && <button className="recurring-progress__action" type="button" onClick={onShowAll}>
-        Show all {number.format(count)} so far
-      </button>}
-    </div>
   </section>;
 }
 

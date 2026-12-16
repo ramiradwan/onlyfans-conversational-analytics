@@ -81,7 +81,7 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
           const classification = recoveryClass(findingsRecovery, code);
           if (classification === 'operation_pending') throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
           if (result.status === 401 || result.status === 403) throw new FindingsClientError('unavailable', 'Your session changed. Reload the app to sign in again.');
-          if (classification === 'invariant_failed') throw new FindingsClientError('error', 'The saved text analysis could not be verified.');
+          if (classification === 'invariant_failed') throw new FindingsClientError('error', "We couldn't open the saved results.");
           if (classification === 'owner_unavailable' || result.status === 503 && classification === null) throw new FindingsClientError('unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.');
           throw new FindingsClientError('error', 'Text analysis results could not be loaded.');
         }

@@ -1,20 +1,51 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { ThemeProvider } from '@mui/material/styles';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MentionEvidenceDialog } from '../src/components/analytics/MentionEvidenceDialog';
 import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
+import { theme } from '../src/theme';
+
 afterEach(cleanup);
 it('opens saved context and renders its cited highlight and retained-history indicators', () => {
   const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
   const showContext = vi.fn();
-  render(<MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null, sourceContext: {
-    schema_version: 'analytics-evidence-context.v2', reference: source.reference, checked_at: source.checked_at, anchor_index: 0,
-    items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
-    has_earlier_stored_items: true, has_later_stored_items: false,
-  } }} actions={{ closeSource: vi.fn(), showContext }} />);
-  fireEvent.click(screen.getByRole('button', { name: 'Show surrounding messages' }));
-  expect(showContext).toHaveBeenCalledOnce();
+  const scroll = vi.fn();
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scroll;
+  try {
+    render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null, sourceContext: {
+      schema_version: 'analytics-evidence-context.v2', reference: source.reference, checked_at: source.checked_at, anchor_index: 0,
+      items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
+      has_earlier_stored_items: true, has_later_stored_items: false,
+    } }} actions={{ closeSource: vi.fn(), showContext }} /></ThemeProvider>);
+    expect(scroll).toHaveBeenCalledWith({ block: 'center' });
+  } finally { HTMLElement.prototype.scrollIntoView = original; }
+  expect(screen.queryByRole('button', { name: 'Show surrounding messages' })).toBeNull();
+  expect(screen.getByText(/Checked against the saved message/).textContent).not.toContain(';');
+  expect(screen.getByText(/Some messages may be missing/)).toBeTruthy();
   const neighborhood = screen.getByLabelText('Surrounding saved messages');
   expect(within(neighborhood).getByText('More earlier saved messages exist.')).toBeTruthy();
-  expect(within(neighborhood).getByText(/Cited source/)).toBeTruthy();
+  expect(neighborhood.closest('[tabindex]')?.getAttribute('tabindex')).toBe('0');
+  const label = within(neighborhood).getByText(/^This quote · Received · /);
+  expect(label.textContent).not.toMatch(/\d+:\d+:\d+/);
   expect(neighborhood.querySelector('mark')?.textContent).toBe(source.text.slice(source.browser_span!.start, source.browser_span!.end));
+});
+
+it('keeps the same reading area while a quote opens', () => {
+  const { rerender } = render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source: null, sourceError: null, sourceLoading: true }}
+    actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
+  expect(screen.getByRole('dialog', { name: 'Saved message' })).toBeTruthy();
+  expect(screen.getByRole('status').textContent).toBe('Opening quote…');
+  function bounds() {
+    const style = getComputedStyle(screen.getByRole('dialog'));
+    expect(style.minHeight).toBe('min(13rem, calc(100% - 64px))');
+    expect(style.maxHeight).toBe('min(36rem, calc(100% - 64px))');
+    expect(style.height).toBe('auto');
+  }
+  bounds();
+  const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
+  rerender(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceError: null, sourceLoading: false }}
+    actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
+  expect(screen.getByRole('blockquote')).toBeTruthy();
+  bounds();
 });

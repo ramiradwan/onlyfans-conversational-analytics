@@ -12,11 +12,12 @@ import type { ReactNode } from 'react';
 
 import type { AnalyticsReadState } from '../../analytics';
 import { componentTokens } from '../../theme';
-import { ReservedNotice } from '../ui/ReservedRegion';
+import { ReservedNotice, ReservedRegion } from '../ui/ReservedRegion';
 import { AnalyticsSummarySkeleton } from '../ui/Skeletons';
 
 const StateCard = styled(Paper)(({ theme }) => ({
   alignContent: 'center',
+  overflowWrap: 'anywhere',
   alignSelf: 'center',
   display: 'grid',
   gap: theme.spacing(1),
@@ -40,17 +41,6 @@ const StateIcon = styled(Box)(({ theme }) => ({
   width: 40,
 }));
 
-const Content = styled(Box, {
-  shouldForwardProp: (property) => property !== '$refreshing',
-})<{ $refreshing: boolean }>(({ theme, $refreshing }) => ({
-  opacity: $refreshing ? componentTokens.analytics.refreshOpacity : 1,
-  position: 'relative',
-  transition: `opacity ${theme.transitions.duration.shorter}ms ${theme.transitions.easing.easeInOut}`,
-  '@media (prefers-reduced-motion: reduce)': {
-    transition: 'none',
-  },
-}));
-
 export interface AnalyticsStateFrameProps {
   state: AnalyticsReadState;
   children?: ReactNode;
@@ -66,9 +56,8 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
     return (
       <StateCard data-visual="analytics-empty-state" role="status">
         <Typography component="h2" variant="h6">
-          Updating your analytics
+          Getting your analytics ready…
         </Typography>
-        <Typography sx={{ color: 'text.secondary' }}>{state.message}</Typography>
       </StateCard>
     );
   }
@@ -139,9 +128,15 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
   return (
     <Stack spacing={2} aria-busy={state.isRefreshing}>
       {/* The notice and the progress bar keep their space, so a refresh or a notice moves no results. */}
-      <ReservedNotice id="analytics-notice" notice={notice ? { title: notice.title, body: notice.detail, severity: notice.severity } : null} />
+      {state.isRefreshing ? (
+        <ReservedRegion id="analytics-notice" size={{ xs: componentTokens.reserved.notice.narrow, sm: componentTokens.reserved.notice.wide }}>
+          <Typography role="status" variant="body2">
+            {isBaselineFrame ? 'Your last results are early estimates.' : 'Your last results are shown below.'}
+          </Typography>
+        </ReservedRegion>
+      ) : <ReservedNotice id="analytics-notice" notice={notice ? { title: notice.title, body: notice.detail, severity: notice.severity } : null} />}
       <Box sx={{ height: 4, visibility: state.isRefreshing ? 'visible' : 'hidden' }}><LinearProgress aria-label="Refreshing analytics" /></Box>
-      <Content $refreshing={state.isRefreshing}>{children}</Content>
+      <Box sx={{ position: 'relative' }}>{children}</Box>
     </Stack>
   );
 }

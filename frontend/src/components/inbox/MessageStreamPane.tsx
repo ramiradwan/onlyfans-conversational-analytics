@@ -7,7 +7,7 @@ import {
   styled,
   Typography,
 } from '@mui/material';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   formatMessageDateHeading,
@@ -92,6 +92,8 @@ const LiveStatus = styled('span')({
 });
 
 interface MessageStreamPaneProps {
+  fanControl?: ReactNode;
+  fanView?: ReactNode;
   conversation: ConversationRecord | null;
   isLoading: boolean;
   isOnline: boolean;
@@ -106,6 +108,8 @@ interface PendingAnchor {
 }
 
 export function MessageStreamPane({
+  fanControl,
+  fanView,
   conversation,
   isLoading,
   isOnline,
@@ -237,9 +241,9 @@ export function MessageStreamPane({
 
   return (
     <Pane data-reserved-region="message-stream" data-region-role="scroll" elevation={0} role="region" aria-labelledby="message-stream-title">
-      <PaneHeader>
+      <PaneHeader sx={{ flexShrink: 0, flexWrap: { xs: 'wrap', md: 'nowrap' } }}>
         {/* The first title line is centered. Longer titles run into the lower padding and scroll. */}
-        <Box data-reading-viewport sx={(theme) => ({ minWidth: 0, flex: 1, height: `calc(${componentTokens.inbox.paneTitleHeight} + ${theme.spacing(paneHeaderPaddingY)})`, mb: -paneHeaderPaddingY, overflowY: 'auto', overflowWrap: 'anywhere' })}>
+        <Box data-reading-viewport sx={(theme) => ({ minWidth: 0, flex: '1 1 1ch', height: `calc(${componentTokens.inbox.paneTitleHeight} + ${theme.spacing(paneHeaderPaddingY)})`, mb: -paneHeaderPaddingY, overflowY: 'auto', overflowWrap: 'anywhere' })}>
           <Typography id="message-stream-title" component="h2" variant="subtitle1" sx={{ py: `calc((${componentTokens.inbox.paneTitleHeight} - 1lh) / 2)` }}>
             {isLoading ? 'Messages' : title}
           </Typography>
@@ -258,16 +262,21 @@ export function MessageStreamPane({
             <StatusChip label="Online" tone="success" size="small" />
           )}
         </Stack>
+        {fanControl && <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center',
+          flexBasis: { xs: '100%', md: 'auto' }, mt: { xs: 1, md: 0 }, minHeight: 40 }}>
+          {fanControl}
+        </Box>}
       </PaneHeader>
+      {fanView}
 
-      <LiveStatus aria-atomic="true" aria-live="polite" role="status">
+      <LiveStatus hidden={Boolean(fanView)} aria-atomic="true" aria-live="polite" role="status">
         {messageState?.status === 'loading'
           ? 'Loading message history.'
           : messageState?.status === 'error'
             ? 'Message history is unavailable.'
             : ''}
       </LiveStatus>
-      <Stream data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll}>
+      <Stream hidden={Boolean(fanView)} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll}>
         {loadingMessages ? (
           <MessagesList key="loading" role="status" aria-live="polite" aria-label="Loading messages" sx={{ pt: 2 }}>
             {[

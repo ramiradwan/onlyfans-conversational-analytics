@@ -7,7 +7,7 @@ import type { SourceEvidence } from '../src/analytics/questionContract';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
 import { findingsBaselineFixture as baseline, findingsSource } from '../src/story-only/findingsFixtures';
 import { literalsResponse } from '../src/story-only/literalsFixtures';
-import { context } from './questionFixture';
+import { context, limitedQuestions } from './questionFixture';
 
 let store: LiteralsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
@@ -110,4 +110,25 @@ describe('literal findings store', () => {
     await store.actions.pageEvidence(0);
     expect(store.getState().status).toBe('error'); expect(store.getState().result).toBeNull();
   });
+});
+
+it('distinguishes a quote timeout from a failed verification', async () => {
+  setup({ evidence: limitedQuestions.evidence });
+  await store.actions.load();
+  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
+  expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+  expect(store.getState().source).toBeNull();
+});
+
+it('retries nearby messages in place without asking to refresh the results', async () => {
+  const api = setup();
+  await store.actions.load();
+  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
+  const source = store.getState().source;
+  await store.actions.showContext();
+  expect(store.getState().contextError).toBe('We couldn’t open the nearby messages. Try again.');
+  expect(store.getState().source).toBe(source);
+  await store.actions.showContext();
+  expect(api.context).toHaveBeenCalledTimes(2);
+  expect(api.read).toHaveBeenCalledTimes(1);
 });

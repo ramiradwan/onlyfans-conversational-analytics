@@ -1,3 +1,4 @@
+import { createQuestionApi } from '../src/services/questionApi';
 import type { QuestionCatalog, QuestionPlan, QuestionResult, SourceEvidence } from '../src/analytics/questionContract';
 import type { MessagePageResponse } from '../src/protocol';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -49,4 +50,17 @@ export function thread(): MessagePageResponse {
     conversation_coverage: { status: 'partial', boundary: null, earliest_available_at: null,
       latest_acquired_at: NOW.toISOString(), data_as_of: NOW.toISOString(), reason_code: null },
     projection: context().projection };
+}
+
+export const limitedQuestions = createQuestionApi({
+  csrf: () => 'synthetic',
+  fetcher: async () => Response.json({ detail: { code: 'analytics_question_limit_exceeded' } }, { status: 503 }),
+});
+
+export function stalledBody(status: number): typeof fetch {
+  return async (_url, init) => new Response(new ReadableStream({
+    start(controller) {
+      init!.signal!.addEventListener('abort', () => controller.error(new DOMException('Cancelled', 'AbortError')));
+    },
+  }), { status });
 }

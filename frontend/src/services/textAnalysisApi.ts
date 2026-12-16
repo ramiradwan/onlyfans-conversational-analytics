@@ -1,3 +1,4 @@
+import { QuoteTimeoutError } from './questionApi';
 import { parseSourceEvidence, questionEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import {
   clientIntent, enrollmentCommand, parseClientIntentPage, parseClientIntentRecord, parseEnrollmentCommandResult,
@@ -62,7 +63,10 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
       controller.signal.throwIfAborted();
       const response = await fetcher(`/api/v1/nlp/${path}`, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers, signal: controller.signal, body: method === 'POST' ? JSON.stringify(body) : undefined });
-      const value = await boundedJson(response); controller.signal.throwIfAborted();
+      const value = await boundedJson(response).catch(error => {
+        if (response.ok) throw error;
+        return null;
+      });
       if (!response.ok) {
         const detail = value && typeof value === 'object' && 'detail' in value ? value.detail : null;
         const code = detail && typeof detail === 'object' && 'code' in detail ? detail.code : null;
@@ -70,9 +74,12 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
         throw new TextAnalysisApiError(response.status === 401 || response.status === 403 ? 'unauthorized'
           : response.status === 409 ? 'conflict' : response.status === 503 ? 'unavailable' : 'unknown', response.status);
       }
+      controller.signal.throwIfAborted();
       return value;
     } catch (error) {
       if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (error instanceof TextAnalysisApiError && error.status !== null) throw error;
+      if (controller.signal.aborted && path.endsWith('/evidence')) throw new QuoteTimeoutError();
       if (error instanceof TextAnalysisApiError) throw error;
       throw new TextAnalysisApiError('unknown');
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }

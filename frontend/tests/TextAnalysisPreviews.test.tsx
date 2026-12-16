@@ -273,7 +273,7 @@ describe('Text analysis preview controls', () => {
     const x = fixture(); render(x.view()); const result = within(await openSaved());
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
     fireEvent.click(mention.getByRole('button', { name: /Open occurrence evidence 1/ }));
-    let dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    let dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 ');
     expect(x.api.evidence.mock.calls[0][0]).toBe(savedExample.output.contribution_id);
@@ -281,7 +281,7 @@ describe('Text analysis preview controls', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(mention.getByRole('button', { name: /Open occurrence evidence 2/ }));
-    dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 echo ');
     expect(x.api.evidence.mock.calls[1][0]).toBe(savedExample.output.contribution_id);
@@ -303,7 +303,7 @@ describe('Text analysis preview controls', () => {
     expect((screen.getByRole('button', { name: 'Review preview sample' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole('combobox', { name: 'Approved preview profile' })).toBeNull();
     fireEvent.click(summary.getByRole('button', { name: /^Open quote 2/ }));
-    const dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 echo '));
     expect(x.api.evidence.mock.calls[0][1]).toEqual(recurringExample.output.summaries[0].evidence[1].reference);
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled();
@@ -336,7 +336,7 @@ describe('Text analysis preview controls', () => {
   it.each(['account', 'same_account_session', 'role'] as const)('clears saved output and evidence when %s changes', async (change) => {
     const x = fixture(), rendered = render(x.view()); const result = within(await openSaved());
     fireEvent.click(result.getByRole('button', { name: /Open message evidence 1/ }));
-    await screen.findByRole('dialog', { name: 'Finding source' });
+    await screen.findByRole('dialog', { name: 'Saved message' });
     act(() => {
       if (change === 'account') connect(x.transport, 'other-account', '2');
       if (change === 'same_account_session') connect(x.transport, ACCOUNT, '2');
@@ -344,7 +344,7 @@ describe('Text analysis preview controls', () => {
     });
     if (change === 'account') rendered.rerender(x.view('other-account'));
     await waitFor(() => expect(screen.queryByLabelText('Verified shown preview')).toBeNull());
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Finding source' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Saved message' })).toBeNull());
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled();
   });
 

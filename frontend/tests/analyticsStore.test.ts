@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AnalyticsClientError, type AnalyticsUpdateDocument } from '../src/analytics';
+import { AnalyticsClientError, AnalyticsContractError, type AnalyticsUpdateDocument } from '../src/analytics';
 import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 import { identity } from '../src/story-only/findingsFixtures';
@@ -340,4 +340,45 @@ it('distinguishes pending findings readiness from unavailable and ready', async 
     expect(store.getState().publicationStatus).toBe('pending');
     expect(store.getState().publication).toBeNull();
   } finally { store.getState().actions.deactivate(); }
+});
+
+it('keeps internal verification details out of the analytics failure card', async () => {
+  const fetchUpdate = vi.fn().mockRejectedValue(new AnalyticsContractError());
+  const store = createAnalyticsStore({ fetchUpdate });
+  try {
+    await store.getState().actions.activate();
+    expect(store.getState().state).toMatchObject({ status: 'error', message: "We couldn't open these results. Try again." });
+  } finally { store.getState().actions.deactivate(); }
+});
+
+it('backs off pending publication reads until ready and stops when inactive', async () => {
+  const { FindingsClientError } = await import('../src/analytics/findingsClient');
+  vi.useFakeTimers();
+  const source = createBridgeTransportStore();
+  source.bindAccount('synthetic'); source.setConnection('connected');
+  const readPublication = vi.fn().mockRejectedValue(new FindingsClientError('building', 'Pending'));
+  const store = createAnalyticsStore({ source, fetchUpdate: async () => analyticsUpdateFixture(),
+    subscribePublications: () => vi.fn(), readPublication });
+  const actions = store.getState().actions;
+  try {
+    await actions.activate();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const delay of [2000, 4000, 8000, 16000, 30000, 30000]) {
+      const count = readPublication.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(readPublication).toHaveBeenCalledTimes(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(readPublication).toHaveBeenCalledTimes(count + 1);
+    }
+    readPublication.mockResolvedValueOnce(identity);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(store.getState().publication).toEqual(identity);
+    const count = readPublication.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(readPublication).toHaveBeenCalledTimes(count);
+    await actions.refreshFindings();
+    actions.deactivate();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(readPublication).toHaveBeenCalledTimes(count + 1);
+  } finally { actions.deactivate(); }
 });

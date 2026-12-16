@@ -2838,7 +2838,8 @@ def test_reviewed_findings_and_preview_copy_uses_plain_sentences():
     components = ROOT / 'frontend/src/components/analytics'
     literal = (components / 'LiteralFindings.tsx').read_text(encoding='utf-8')
     preview = (components / 'TextAnalysisPreviews.tsx').read_text(encoding='utf-8')
-    assert 'Display name unavailable. Showing the category ID.' in literal
+    assert "row.label_status === 'id_only' ? 'Unknown type' : row.display_label" in literal
+    assert 'Showing the category ID.' not in literal
     for sentence in (
         'Display label unavailable. Showing the original category ID.',
         'The ranking uses observed support in the assessed messages. A full ranking is unavailable.',

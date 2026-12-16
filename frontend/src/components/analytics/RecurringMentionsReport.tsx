@@ -6,7 +6,9 @@ import { samePublication, type FindingsScope } from '../../analytics/findingsPub
 import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
+import { quoteFailure } from '../../services/questionApi';
 import { exportSavedJson } from '../../services/savedDataExport';
+import { useAnalyticsStore } from '../../store/analyticsStore';
 import { Panel, SectionHeader } from '../ui';
 
 const pageSize = 20;
@@ -17,7 +19,7 @@ type Page = {
   rows: (string | null)[]; evidence: (string | null)[];
 };
 const firstPage: Page = { subjectId: null, normalization: null, rows: [null], evidence: [null] };
-type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; error: boolean };
+type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
 type Props = {
   account: string; baseline: FindingsScope | null; client: RecurringMentionsClient;
   onRefreshBaseline: () => void | Promise<void>; selection?: { current: string | null }; initialPage?: RecurringReport | null;
@@ -38,13 +40,14 @@ function Coverage({ report }: { report: RecurringReport }) {
       </Typography>}
     {(!c.scan_complete || c.unrepresentable_occurrences > 0) && <Typography variant="body2" color="text.secondary">
       {!c.scan_complete && 'The scan covers part of the saved history. '}
-      {c.unrepresentable_occurrences > 0 && `${number.format(c.unrepresentable_occurrences)} extracted occurrences could not be grouped.`}
+      {c.unrepresentable_occurrences > 0 && `${number.format(c.unrepresentable_occurrences)} mentions could not be grouped.`}
     </Typography>}
   </Stack>;
 }
 
 /** Entry is keyed by the authenticated desktop session. The snapshot key also excludes stale report or source reads. */
 export function RecurringMentionsReport({ account, baseline, client, onRefreshBaseline, selection, initialPage }: Props) {
+  const unavailable = useAnalyticsStore(state => state.publicationStatus === 'unavailable');
   const [requested, setRequested] = useState(Boolean(initialPage));
   const [page, setPage] = useState<Page>(firstPage);
   const [revision, setRevision] = useState(0);
@@ -125,17 +128,17 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     remembered.current = subjectKey(row.literal_key);
     setPage({ ...page, subjectId: row.subject_id, normalization: report.normalization_sha256, evidence: [null] });
   }
-  async function openQuote(reference: ReportEvidence, row: RecurringRow) {
+  async function openQuote(reference: ReportEvidence, row: RecurringRow, retried = false) {
     if (!report?.evidence_page.items.some((item) => item.subject_id === row.subject_id && evidenceKey(item.reference) === evidenceKey(reference))) return;
     sourceController.current?.abort();
     const controller = new AbortController();
     sourceController.current = controller;
-    setSource({ reference, source: null, error: false });
+    setSource({ reference, source: null, sourceError: null });
     try {
       const resolved = await resolveRecurringQuote(client, report, row, reference, controller.signal);
-      if (!controller.signal.aborted) setSource({ reference, source: resolved, error: false });
-    } catch {
-      if (!controller.signal.aborted) setSource({ reference, source: null, error: true });
+      if (!controller.signal.aborted) setSource({ reference, source: resolved, sourceError: null });
+    } catch (error) {
+      if (!controller.signal.aborted) setSource({ reference, source: null, ...quoteFailure(error, retried ? undefined : () => { if (!controller.signal.aborted) void openQuote(reference, row, true); }) });
     }
   }
   const selected = report?.row_page.items.find((row) => row.subject_id === report.subject_id);
@@ -156,16 +159,21 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   }
   return <Panel component="section" aria-label="Saved recurring mentions">
     <SectionHeader title="Saved report" summary="Phrases used by at least two senders in the saved report. Capitalization can vary." />
-    <Stack spacing={2}>
-      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}><Button variant="outlined" disabled={loading} onClick={refresh}>
-        {requested ? 'Check for report updates' : 'Open saved report'}
-      </Button>{report?.availability === 'available' && <Button variant="outlined" disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
-        {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
-      </Button>}</Stack>
-      {exportStatus === 'error' && <Alert severity="warning">The complete report could not be exported. Check the report for updates and try again.</Alert>}
-      {loading && <Typography role="status">Checking saved findings…</Typography>}
-      {requested && !baseline && <Typography role="status">Waiting for a saved report for this account. You can check again here.</Typography>}
+    <Stack spacing={2} sx={{ fontVariantNumeric: 'tabular-nums' }}>
+      {exportStatus === 'error' && <Alert severity="warning">The report could not be exported. Try again.</Alert>}
+      {loading && <Typography role="status">Finding mentions…</Typography>}
+      {requested && !baseline && <Typography role="status">
+        {unavailable ? 'The saved report is unavailable right now.' : 'Waiting for a saved report for this account.'}
+      </Typography>}
       {readError && <Alert severity="warning">{readError}</Alert>}
+      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+        {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" onClick={refresh}>
+          {requested ? 'Try again' : 'Open saved report'}
+        </Button>}
+        {report?.availability === 'available' && <Button variant="outlined" disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
+          {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
+        </Button>}
+      </Stack>
       {report && <>
         <Typography variant="body2">Report period · {date(report.requested_window.start!)} – {date(report.requested_window.end!)}</Typography>
         <Coverage report={report} />
@@ -188,7 +196,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
             </Stack>}
           </>}
         {selected && <Stack component="section" spacing={1} aria-label={`Quotes for ${selected.literal_key}`}>
-          <Typography component="h3" variant="subtitle2">Quotes for “{selected.literal_key}”</Typography>
+          <Typography component="h3" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>Quotes for “{selected.literal_key}”</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
               onClick={() => void openQuote(item.reference, selected)}>Open quote {(page.evidence.length - 1) * pageSize + index + 1} · {date(item.reference.sent_at)}</Button>)}
@@ -200,8 +208,8 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
         </Stack>}
       </>}
     </Stack>
-    <MentionEvidenceDialog state={{ source: activeSource?.source ?? null, sourceLoading: Boolean(activeSource && !activeSource.error && !activeSource.source),
-      sourceError: activeSource?.error ? 'This saved quote could not be verified. Check the report for updates.' : null }}
+    <MentionEvidenceDialog state={{ source: activeSource?.source ?? null, sourceLoading: Boolean(activeSource && !activeSource.sourceError && !activeSource.source),
+      sourceError: activeSource?.sourceError ?? null, retrySource: activeSource?.retrySource }}
       actions={{ closeSource: () => { sourceController.current?.abort(); setSource(null); } }} />
   </Panel>;
 }

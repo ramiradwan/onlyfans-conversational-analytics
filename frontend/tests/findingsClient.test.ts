@@ -84,10 +84,10 @@ describe('findings client', () => {
   });
   it('rejects an unsupported legacy result without turning its counts into saved evidence', async () => {
     const fetcher = vi.fn().mockResolvedValue(Response.json({ schema_version: 'legacy', checked: 27, total: 100 }));
-    await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toThrow(/could not be verified/);
+    await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toThrow(/couldn't open/);
   });
   it('rejects oversized response bodies', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(' '.repeat(1_048_577)));
-    await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toThrow(/could not be verified/);
+    await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toThrow(/couldn't open/);
   });
 });

@@ -118,7 +118,7 @@ export function TopicsTable({ topics }: TopicsTableProps) {
   // move nothing below it.
   return (
     <Box sx={{ containerName: 'topics', containerType: 'inline-size' }}>
-    <ReservedRegion id="topics-list" regionRole="scroll" size={{ xs: topicRegionSize.list }} sx={{ [tableFits]: { blockSize: topicRegionSize.table } }}>
+    <ReservedRegion id="topics-list" scrollLabel="Scroll through topics" regionRole="scroll" size={{ xs: topicRegionSize.list }} sx={{ [tableFits]: { blockSize: topicRegionSize.table } }}>
       <NarrowTopics data-region-content aria-label="Topics and trend" style={columnStyle}>
         {topics.map((topic) => (
           <NarrowTopic key={topic.id}>

@@ -127,7 +127,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       const message = fixture.messages.find((entry) => entry.message_id === source.location.message_id);
       check(Boolean(message) && source.location.conversation_id === fixture.messages[0].conversation_id
         && source.text === message.text && source.direction === message.direction, 'source_identity');
-      const dialog = x.page.getByRole('dialog', { name: 'Finding source', exact: true });
+      const dialog = x.page.getByRole('dialog', { name: 'Saved message', exact: true });
       await expect(dialog.locator('blockquote')).toHaveText(message.text);
       if (item.reference.span) {
         const points = Array.from(message.text), { start, end } = item.reference.span;
@@ -160,7 +160,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       const contextView = dialog.getByLabel('Surrounding saved messages', { exact: true });
       await expect(contextView).toBeVisible();
       for (const entry of fixture.messages) await expect(contextView.getByText(entry.text, { exact: true })).toBeVisible();
-      await expect(contextView.getByText(/^Cited source \/ /)).toHaveCount(1);
+      await expect(contextView.getByText(/^This quote · /)).toHaveCount(1);
       await expect(contextView.locator('mark')).toHaveCount(item.reference.span ? 1 : 0);
       await dialog.getByRole('button', { name: 'Close', exact: true }).click(); await expect(dialog).toHaveCount(0);
       await unchanged();
@@ -172,12 +172,12 @@ test('processing commands preserve durable enrollment and canonical findings', a
     check(occurrence >= 0, 'second_occurrence_missing');
     await openSource(mentionSources.evidence_page.items[occurrence], results.getByRole('button', { name: new RegExp(`^Mentions source ${occurrence + 1}:`) }), mentionSources);
     const literals = '/api/v1/insights/findings/literals';
-    const { value: values } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'Show recurring literal values', exact: true }).click());
+    const { value: values } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'Show phrases', exact: true }).click());
     expect(values).toMatchObject({ availability: 'available', unavailable_reason: null });
     expect(values.row_page.items).toContainEqual(expect.objectContaining({ literal_key: 'café', occurrences: 4,
       supporting_messages: 2, supporting_conversations: x.conversationCount }));
     const literal = values.row_page.items.find((item) => item.literal_key === 'café');
-    const { value: literalSources } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'View sources for literal café (concept.synthetic)', exact: true }).click(),
+    const { value: literalSources } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'Show quotes for café · Row ' + (values.row_page.items.indexOf(literal) + 1), exact: true }).click(),
       (request) => { const params = new URL(request.url()).searchParams;
         return params.get('subject_id') === String(literal.subject_id) && params.get('category_id') === literal.category_id; });
     check(literalSources.subject_id === literal.subject_id && literalSources.category_id === literal.category_id
@@ -185,7 +185,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       && sameMeaning(literalSources.category_filter, { task: 'concept_mentions', category_id: 'concept.synthetic' }), 'literal_selection');
     const literalOccurrence = literalSources.evidence_page.items.findIndex((item) => sameMeaning(item.reference, mentionSources.evidence_page.items[occurrence].reference));
     check(literalOccurrence >= 0, 'literal_source_identity');
-    await openSource(literalSources.evidence_page.items[literalOccurrence], x.page.getByRole('button', { name: new RegExp(`^Literal source ${literalOccurrence + 1}:`) }), literalSources);
+    await openSource(literalSources.evidence_page.items[literalOccurrence], x.page.getByRole('button', { name: new RegExp(`^Quote ${literalOccurrence + 1}:`) }), literalSources);
     await navigate();
     await processingCommand(x.page, 'resume');
     await processingCommand(x.page, 'retire');

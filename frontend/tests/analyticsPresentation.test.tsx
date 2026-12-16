@@ -136,7 +136,7 @@ describe('analytics presentation states', () => {
   });
 
   it('keeps the prior frame visible while a filtered refetch is in progress', () => {
-    const { container } = analytics({ ...storyAvailableState, isRefreshing: true });
+    const { container } = analytics({ status: 'model', data: storyAnalyticsModel, message: null, isRefreshing: true });
     expect(container.querySelector('[aria-busy="true"]')).toBeTruthy();
     expect(screen.getByRole('progressbar', { name: 'Refreshing analytics' })).toBeTruthy();
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
@@ -349,4 +349,22 @@ describe('analytics dates, units and accessible trend detail', () => {
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.getByRole('img', { name: /Message tone over time/ })).toBeTruthy();
   });
+});
+
+it('keeps results legible while updating and leaves the date row in place', () => {
+  analytics({ ...storyAvailableState, isRefreshing: true });
+  expect(screen.getByRole('progressbar', { name: 'Refreshing analytics' })).toBeTruthy();
+  expect(screen.queryByText('Updating…')).toBeNull();
+  expect(screen.getByText('Your last results are shown below.').getAttribute('role')).toBe('status');
+  expect(screen.getByText('Your last results are shown below.').closest('[data-reserved-region]')?.getAttribute('data-reserved-region')).toBe('analytics-notice');
+  for (let node: HTMLElement | null = screen.getByText('Your replies'); node; node = node.parentElement) {
+    expect(Number(getComputedStyle(node).opacity || 1)).toBe(1);
+  }
+  expect(screen.getByRole('region', { name: 'Scroll through topics' }).getAttribute('tabindex')).toBe('0');
+});
+
+it('describes a first build without implying there were previous results', () => {
+  analytics({ status: 'building', data: null, isRefreshing: false, previousStatus: null, message: 'Preparing' });
+  expect(screen.queryByText('Updating your analytics')).toBeNull();
+  expect(screen.getByText('Getting your analytics ready…')).toBeTruthy();
 });

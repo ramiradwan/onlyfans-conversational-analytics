@@ -13,11 +13,12 @@ const labelEnter = keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
 type Size = { xs: number; sm?: number; md?: number };
 // Region sizes are px at the default text size, or CSS lengths.
 type RegionSize = { [Key in keyof Size]: Size[Key] | string };
-export function ReservedRegion({ id, size, children, regionRole = 'fixed', grow = false, sx }: {
-  id: string; size: RegionSize; children: ReactNode; regionRole?: 'fixed' | 'scroll'; grow?: boolean; sx?: SxProps<Theme>;
+export function ReservedRegion({ id, size, children, regionRole = 'fixed', grow = false, scrollLabel, sx }: {
+  id: string; size: RegionSize; children: ReactNode; regionRole?: 'fixed' | 'scroll'; grow?: boolean; scrollLabel?: string; sx?: SxProps<Theme>;
 }) {
   const dimensions = Object.fromEntries(Object.entries(size).map(([key, value]) => [key, typeof value === 'number' ? `${value / 16}rem` : value]));
-  return <Box data-reserved-region={id} data-region-role={regionRole} sx={[
+  return <Box data-reserved-region={id} data-region-role={regionRole}
+    role={scrollLabel ? 'region' : undefined} aria-label={scrollLabel} tabIndex={scrollLabel ? 0 : undefined} sx={[
     { blockSize: grow ? 'auto' : dimensions, minInlineSize: 0, minBlockSize: grow ? dimensions : 0, position: 'relative',
       '& [data-surface-emphasis]': { transform: 'none !important' },
       ...(regionRole === 'scroll' ? { overflowY: 'auto', scrollbarGutter: 'stable', overscrollBehavior: 'contain' } : {}) },
