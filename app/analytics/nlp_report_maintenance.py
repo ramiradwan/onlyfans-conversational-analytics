@@ -1,7 +1,7 @@
 """Report maintenance for saved analysis results.
 
 A run applies the dirty canonical scopes of one account to the report tables: one canonical read
-snapshot, derivation outside any transaction, one analytics write transaction and one canonical
+snapshot, bounded derivation, one analytics write transaction and one canonical
 acknowledgement. Ordinary work takes no dependency gate, authority reservation, graph lock or publication epoch.
 It holds the analytics store lifecycle lease around its analytics reads and writes only.
 """
@@ -12,27 +12,29 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import islice
 from typing import NamedTuple
 from uuid import uuid4
 
 from app.analytics import nlp_findings_store as storage, nlp_literals
-from app.analytics.canonical_source import read_report_evidence
+from app.analytics.canonical_source import REPORT_EVIDENCE_RECORD_COST, read_report_evidence
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
-from app.analytics.nlp_findings_store import FindingsStore, digest, encoded, source_binding
+from app.analytics.nlp_findings_store import FindingsStore, encoded, source_binding
 from app.analytics.opaque_refs import account_ref, conversation_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded, QuestionLimits
 from app.models.knowledge_contributions import SourceMemberSpec
 from app.models.text_analysis_jobs import EnrollmentIntent
-from app.nlp.normalization import literal_type_id, normalize_literal_key, provisional_literal_node
+from app.nlp.normalization import normalize_literal_key, subject_key
 from app.nlp.profiles import read_profile
 from app.persistence import sqlite_api
 from app.persistence.contributions import (
-    COMMITTED_SOURCE_FIELDS, COMMITTED_SOURCE_JOINS, _load, decode_committed_spec, validate_committed,
+    COMMITTED_SOURCE_FIELDS, COMMITTED_SOURCE_JOINS, MAX_MEMBERS, _load, decode_committed_spec, validate_committed,
 )
 from app.persistence.database import SQLiteConfigurationError, capacity_values
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
@@ -40,11 +42,13 @@ from app.security.text_analysis_policy import decode_run_context
 
 LOGGER = logging.getLogger(__name__)
 TRACKING_SHA256 = 'b15a6a006486274374461445bee64bc65b1a20890b5d2e487be42c044c403d32'
-CONTRACT = 'nlp-report.findings.v1'
+CONTRACT = 'nlp-report.findings.v2'
 PAGE = 256
 READ_PAGE = 64
+INCREMENTAL_RECORD_LIMIT = 100_000
 RETENTION_SECONDS = PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
 COVERAGE = ('complete', 'partial', 'pending', 'failed', 'unsupported', 'uncertain')
+MAX_RECOVERY_REFERENCES = 64
 
 
 class CanonicalIdentity(NamedTuple):
@@ -76,6 +80,27 @@ def verify_tracking(connection, previous):
     if previous[1] != TRACKING_SHA256 or stored is None or stored[0] != TRACKING_SHA256:
         raise ReportMaintenanceRefused('report_tracking_changed')
     return previous
+
+
+def reconstruction_record_limit(*, recovery=False):
+    sources = storage.MAX_LOCATORS * (REPORT_EVIDENCE_RECORD_COST + storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
+    return sources + (3 * MAX_RECOVERY_REFERENCES * MAX_MEMBERS if recovery else 0)
+
+
+class ReconstructionBudget:
+    # Full reconstruction is bounded by the admitted population and cooperatively cancelled.
+    def __init__(self, check_cancelled, *, recovery=False):
+        self._check_cancelled = check_cancelled
+        self._remaining = reconstruction_record_limit(recovery=recovery)
+
+    def check(self):
+        self._check_cancelled()
+
+    def consume(self, count=1):
+        self.check()
+        self._remaining -= count
+        if self._remaining < 0:
+            raise QuestionLimitExceeded()
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,10 +136,10 @@ class Capture:
     participants: set
     live: dict
     children: dict
-    budget: QuestionBudget
+    budget: QuestionBudget | ReconstructionBudget
     recovery: dict | None
     related: dict
-    namespace: str | None = None
+    prepared: tuple[list, list] | None = None
 
 
 @dataclass(slots=True)
@@ -171,7 +196,7 @@ def selected_profile(c, account_id, selection, row, profiles):
         try:
             recovery = json.loads(row['selection_binding'])
             refs = recovery['references']
-            if (type(refs) is not list or not 1 <= len(refs) <= 64
+            if (type(refs) is not list or not 1 <= len(refs) <= MAX_RECOVERY_REFERENCES
                     or not isinstance(recovery['organization'], str)
                     or any(type(pair) is not list or len(pair) != 2 or not all(isinstance(v, str) for v in pair)
                            for pair in refs) or len(dict(refs)) != len(refs)):
@@ -214,10 +239,6 @@ def selected_profile(c, account_id, selection, row, profiles):
         raise ReportMaintenanceRefused('report_selection_unavailable')
     return profile, (account_id, row['installation_id'], context.organization_id), None, None
 
-def phrase_id(ref, literal_key):
-    return 'sha256:' + digest(['recurring-mention.v1', ref, literal_key])
-
-
 def _scan_complete(connection, ref, queue_revision, pair, selection, store_id):
     position = connection.execute('SELECT initialized,applied_revision,canonical_pair,selection,store_id '
                                   'FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
@@ -227,9 +248,9 @@ def _scan_complete(connection, ref, queue_revision, pair, selection, store_id):
 
 
 def _chunks(values, size=READ_PAGE):
-    values = list(values)
-    for start in range(0, len(values), size):
-        yield values[start:start + size]
+    values = iter(values)
+    while chunk := list(islice(values, size)):
+        yield chunk
 
 
 class Absence(NamedTuple):
@@ -279,11 +300,10 @@ class ReportMaintenance:
         try:
             try:
                 self._check_cancelled()
-                store_id, state, erasure, namespace = self._report_state(ref)
+                store_id, state, erasure = self._report_state(ref)
                 capture = self._capture(account_id, store_id, state, erasure)
                 if capture is None:
                     return MaintenanceResult('idle')
-                capture.namespace = namespace or (uuid4().hex if capture.selection[1] == 'selected' else None)
                 sources, findings = self._derive(ref, capture)
             except (sqlite_api.Error, SQLiteConfigurationError, QuestionLimitExceeded):
                 return MaintenanceResult('refused', reason='report_capture_unavailable')
@@ -462,13 +482,7 @@ class ReportMaintenance:
             with store.database.read_snapshot() as db:
                 store_id, erasure = self._store_and_erasure(db, ref)
                 state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
-                if state is None:
-                    # Preserve the prior account namespace when rebuilding an existing saved analysis.
-                    row = db.execute('SELECT namespace FROM nlp_literal_accounts WHERE account_ref=?', (ref,)).fetchone()
-                    namespace = row[0] if row else None
-                else:
-                    namespace = state['literal_namespace']
-        return store_id, None if state is None else dict(state), erasure, namespace
+        return store_id, None if state is None else dict(state), erasure
 
     @staticmethod
     def _store_and_erasure(db, ref):
@@ -545,44 +559,100 @@ class ReportMaintenance:
                 availability = ('available', None)
             messages = [key for kind, key, _ in dirty if kind == 'message']
             conversations = [key for kind, key, _ in dirty if kind == 'conversation']
-            locations = {}
-            if availability[0] == 'available':
-                if reconstruct:
-                    for row in c.execute('SELECT chat_id,message_id FROM account_messages '
-                                         'WHERE creator_account_id=? AND is_deleted=0', (account_id,)):
-                        self._check_cancelled()
-                        locations[row[1]] = row[0]
-                else:
-                    for chunk in _chunks(messages):
-                        values = ','.join('(?)' for _ in chunk)
-                        # CROSS JOIN keeps the page as the outer loop, whatever the table estimates say.
-                        for row in c.execute(f'WITH wanted(id) AS (VALUES {values}) SELECT m.chat_id,m.message_id '
-                                             'FROM wanted CROSS JOIN account_messages AS m '
-                                             'ON m.creator_account_id=? AND m.message_id=wanted.id', (*chunk, account_id)):
-                            locations[row[1]] = row[0]
-                    for chat in conversations:
-                        for row in c.execute('SELECT chat_id,message_id FROM account_messages '
-                                             'WHERE creator_account_id=? AND chat_id=? AND is_deleted=0', (account_id, chat)):
-                            locations[row[1]] = row[0]
-            budget = QuestionBudget(QuestionLimits(max_records=100_000, wall_clock_ms=30_000),
-                                    cancellation_check=self.cancelled)
             tasks = {b.task: next(t for t in profile.component(b.component_id).tasks if t.task == b.task)
                      for b in profile.bindings} if profile else {}
-            participants = set()
-            live = {}
-            items = [EvidenceLocation(conversation_id=chat, message_id=message) for message, chat in locations.items()]
-            for chunk in _chunks(items):
-                for (_, message_id), (message, participant) in read_report_evidence(c, account_id, chunk, budget).items():
-                    live[message_id] = message
-                    if participant:
-                        participants.add(message_id)
+            locations = {}
+            if not reconstruct and profile is not None:
+                locations = self._incremental_locations(c, account_id, messages, conversations)
+                reconstruct = locations is None
+            if reconstruct:
+                capture = Capture(cut, heads, dirty, True, True, pair, selection, scope, availability,
+                                  set(messages), set(conversations), tasks, set(), {}, {},
+                                  ReconstructionBudget(self._check_cancelled, recovery=recovery is not None), recovery, {})
+                if profile is not None:
+                    capture.prepared = self._rebuild_rows(c, account_id, capture)
+                return capture
+
+            budget = QuestionBudget(QuestionLimits(max_records=INCREMENTAL_RECORD_LIMIT, wall_clock_ms=30_000),
+                                    cancellation_check=self.cancelled)
+            live, participants = {}, set()
+            for chunk in _chunks(locations.items()):
+                batch, fans = self._live_sources(c, account_id, chunk, budget)
+                live.update(batch)
+                participants.update(fans)
             related = {}
             if recovery is not None and live:
-                children, related = self._recovery_children(c, account_id, recovery, live, budget, reconstruct)
+                children, related = self._recovery_children(c, account_id, recovery, live, budget, False)
             else:
                 children = self._children(c, selection[2], live, budget) if live else {}
-        return Capture(cut, heads, dirty, complete or reconstruct, reconstruct, pair, selection, scope, availability,
+        return Capture(cut, heads, dirty, complete, reconstruct, pair, selection, scope, availability,
                        set(messages), set(conversations), tasks, participants, live, children, budget, recovery, related)
+
+    def _incremental_locations(self, c, account, messages, conversations):
+        locations = {}
+        for chunk in _chunks(messages):
+            values = ','.join('(?)' for _ in chunk)
+            # CROSS JOIN keeps the page as the outer loop, whatever the table estimates say.
+            for row in c.execute(f'WITH wanted(id) AS (VALUES {values}) SELECT m.chat_id,m.message_id '
+                                 'FROM wanted CROSS JOIN account_messages AS m '
+                                 'ON m.creator_account_id=? AND m.message_id=wanted.id', (*chunk, account)):
+                locations[row[1]] = row[0]
+        # Reserve enough records for source lookup and the current child of each location.
+        cost = REPORT_EVIDENCE_RECORD_COST + storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE
+        limit = INCREMENTAL_RECORD_LIMIT // cost
+        for chat in conversations:
+            self._check_cancelled()
+            for row in c.execute('SELECT chat_id,message_id FROM account_messages '
+                                 'WHERE creator_account_id=? AND chat_id=? AND is_deleted=0', (account, chat)):
+                locations[row[1]] = row[0]
+                if len(locations) > limit:
+                    return None
+        return locations
+
+    @staticmethod
+    def _live_sources(c, account, chunk, budget, *, after=None):
+        locations = [EvidenceLocation(conversation_id=chat, message_id=message) for message, chat in chunk]
+        results = read_report_evidence(c, account, locations, budget, after=after)
+        return ({message: item for (_, message), (item, _) in results.items()},
+                {message for (_, message), (_, participant) in results.items() if participant})
+
+    def _rebuild_rows(self, c, account, capture):
+        """Keep one page of canonical messages and the derived publication payload."""
+        recovered = self._rebuild_recovered(c, account, capture) if capture.recovery is not None else {}
+        ref = account_ref(account)
+        sources, findings, record_bytes = [], [], 0
+        for chunk in _chunks(c.execute('SELECT message_id,chat_id FROM account_messages '
+                                       'WHERE creator_account_id=? AND is_deleted=0', (account,))):
+            capture.live, capture.participants = self._live_sources(
+                c, account, chunk, capture.budget, after=capture.cut - RETENTION_SECONDS)
+            if not capture.live:
+                continue
+            if capture.recovery is None:
+                capture.children = self._children(c, capture.selection[2], capture.live, capture.budget)
+            batch, hits = self._derive_rows(ref, capture, recovered=recovered)
+            if len(sources) + len(batch) > storage.MAX_LOCATORS:
+                raise ReportMaintenanceRefused('report_locator_storage_limit')
+            record_bytes += sum(row[-3] for row in batch)
+            if record_bytes > storage.MAX_RECORD_STORAGE:
+                raise ReportMaintenanceRefused('report_record_storage_limit')
+            sources.extend(batch)
+            findings.extend(hits)
+        capture.live, capture.children, capture.participants = {}, {}, set()
+        return sources, findings
+
+    def _rebuild_recovered(self, c, account, capture):
+        records, guard = {}, ContributionSourceGuard()
+        for origin in capture.recovery['references']:
+            recovery = dict(capture.recovery, references=(origin,))
+            children, _ = self._recovery_children(c, account, recovery, {}, capture.budget, True)
+            for child in children.values():
+                live = {}
+                locations = ((row['message_id'], row['conversation_id']) for row in child.sources)
+                for chunk in _chunks(locations):
+                    batch, _ = self._live_sources(c, account, chunk, capture.budget)
+                    live.update(((item.location.conversation_id, key), item) for key, item in batch.items())
+                self._read_recovered_child(capture, child, live, guard, records, {message for _, message in live})
+        return records
 
     @staticmethod
     def _children(c, enrollment_id, live, budget, *, include_retired=False):
@@ -621,8 +691,13 @@ class ReportMaintenance:
                 child = jobs.get(key)
                 if child is None:
                     child = jobs[key] = Child.from_row(row)
-                    children.setdefault(key[0], []).append(child)
+                    candidates = children.setdefault(key[0], [])
+                    if len(candidates) >= storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE:
+                        raise ReportMaintenanceRefused('report_committed_child_limit')
+                    candidates.append(child)
                 if row['ordinal'] is not None:
+                    if child.sources:
+                        raise ReportMaintenanceRefused('report_child_source_limit')
                     child.sources.append(row)
         return children
 
@@ -670,41 +745,42 @@ class ReportMaintenance:
         return children, extra
 
     @staticmethod
-    def _recovered_records(capture, live, guard):
-        records = {}
-        for child in capture.children.values():
-            capture.budget.check()
-            validation = validate_committed(
-                child.job, decode_committed_spec(child.job['spec']), child.contribution, child.sources, live,
-                scope=capture.scope, now=capture.cut, source_guard=guard, profile_sha256=capture.selection[3])
-            if validation.outcome == 'superseded':
+    def _read_recovered_child(capture, child, live, guard, records, wanted):
+        capture.budget.check()
+        validation = validate_committed(
+            child.job, decode_committed_spec(child.job['spec']), child.contribution, child.sources, live,
+            scope=capture.scope, now=capture.cut, source_guard=guard, profile_sha256=capture.selection[3])
+        if validation.outcome == 'superseded':
+            return
+        if validation.outcome != 'valid':
+            raise ReportMaintenanceRefused('report_recovery_invalid')
+        for source, (record, digest) in zip(child.sources, validation.records, strict=True):
+            key = source['message_id']
+            if key not in wanted:
                 continue
-            if validation.outcome != 'valid':
-                raise ReportMaintenanceRefused('report_recovery_invalid')
-            for source, (record, digest) in zip(child.sources, validation.records, strict=True):
-                key = source['message_id']
-                if key not in capture.live:
-                    continue
-                if key in records:
-                    if records[key][1] != digest:
-                        raise ReportMaintenanceRefused('report_recovery_conflict')
-                    continue
-                records[key] = record, digest, validation.manifest, len(source['record'])
-        return records
+            if key in records:
+                if records[key][1] != digest:
+                    raise ReportMaintenanceRefused('report_recovery_conflict')
+                continue
+            records[key] = record.tasks, digest, validation.manifest, len(source['record'])
 
     def _derive(self, ref, capture):
-        """Validate each committed result once and derive the rows, outside any transaction."""
+        if capture.prepared is not None:
+            return capture.prepared
+        return self._derive_rows(ref, capture)
+
+    def _derive_rows(self, ref, capture, *, recovered=None):
         sources, findings = [], []
         observed = {(kind, key): revision for kind, key, revision in capture.dirty}
         live = {(message.location.conversation_id, key): message for key, message in capture.live.items()}
         guard = ContributionSourceGuard()
-        type_ids = {}
-        recovered, normalize = {}, True
-        if capture.recovery is not None:
-            from app.analytics.nlp_literals import POLICY
-            normalize = capture.recovery.get('normalization') == POLICY.sha256
-            live.update(capture.related)
-            recovered = self._recovered_records(capture, live, guard)
+        normalize = capture.recovery is None or capture.recovery.get('normalization') == nlp_literals.POLICY.sha256
+        if recovered is None:
+            recovered = {}
+            if capture.recovery is not None:
+                live.update(capture.related)
+                for child in capture.children.values():
+                    self._read_recovered_child(capture, child, live, guard, recovered, capture.live)
         for message_id, message in capture.live.items():
             capture.budget.check()
             conversation = message.location.conversation_id
@@ -729,7 +805,8 @@ class ReportMaintenance:
                 if result.outcome == 'not_readable':
                     raise ReportMaintenanceRefused('report_capture_unavailable')
                 if result.outcome == 'valid':
-                    committed = (*result.records[0], result.manifest, len(child.sources[0]['record']))
+                    record, digest = result.records[0]
+                    committed = (record.tasks, digest, result.manifest, len(child.sources[0]['record']))
                     break
                 revision = (capture.heads['change_revision'] if capture.reconstruct else
                             max(observed.get(('message', message_id), 0),
@@ -737,11 +814,11 @@ class ReportMaintenance:
                 invalid = InvalidResult(result.reason, revision)
                 break
             if committed is not None:
-                record, record_sha, manifest, record_bytes = committed
+                record_tasks, record_sha, manifest, record_bytes = committed
                 status, contribution_id = 'record', manifest.contribution_id
                 valid_until = manifest.source_valid_until
                 coverage = {}
-                for task in record.tasks:
+                for task in record_tasks:
                     payload = task.result.payload
                     outcome = payload.outcome
                     assessment = 'complete' if outcome.startswith('assessed_') else 'pending' if outcome == 'unprocessed' else outcome
@@ -751,24 +828,16 @@ class ReportMaintenance:
                     for finding in payload.findings:
                         capture.budget.check()
                         if payload.task == 'message_topics':
-                            findings.append((ref, message_id, -1, -1, finding.topic_id, payload.task, None, None, None, None))
+                            findings.append((ref, message_id, -1, -1, finding.topic_id, payload.task, None, None, sent, binding.speaker_ref, int(participant)))
                             continue
                         start, end = finding.span.start, finding.span.end
                         key = normalize_literal_key(message.text[start:end]) if normalize else None
                         reason = ('policy_unavailable' if not normalize else 'empty_key' if not key
                                   else 'key_too_long' if len(key) > 256 else None)
-                        node_id = None
                         if reason:
                             unrepresentable += 1
-                        else:
-                            category = finding.concept_id
-                            if category not in type_ids:
-                                descriptor = capture.tasks[payload.task]
-                                type_ids[category] = literal_type_id(descriptor.task_contract, descriptor.taxonomy, category)
-                            node_id = provisional_literal_node(capture.namespace, type_ids[category], key).node_id
                         findings.append((ref, message_id, start, end, finding.concept_id, payload.task,
-                                         None if reason else key, reason,
-                                         phrase_id(ref, key) if participant and not reason else None, node_id))
+                                         None if reason else key, reason, sent, binding.speaker_ref, int(participant)))
                 if coverage.keys() != set(capture.tasks):
                     raise ReportMaintenanceRefused('report_record_invalid')
             else:
@@ -848,7 +917,7 @@ class ReportMaintenance:
                 scan_complete = (int(capture.complete) if capture.recovery is not None else
                                  _scan_complete(f, ref, heads['queue_revision'],
                                                 capture.pair, capture.selection, store_id))
-                f.execute('INSERT INTO nlp_report_state VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?) '
+                f.execute('INSERT INTO nlp_report_state VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) '
                     'ON CONFLICT(account_ref) DO UPDATE SET publication_id=excluded.publication_id,'
                     'publication_revision=publication_revision+1,canonical_store_id=excluded.canonical_store_id,'
                     'pair_incarnation=excluded.pair_incarnation,selection_version=excluded.selection_version,'
@@ -860,12 +929,12 @@ class ReportMaintenance:
                     'availability=excluded.availability,unavailable_reason=excluded.unavailable_reason,'
                     'complete=excluded.complete,earliest_expiry=excluded.earliest_expiry,invalid_count=excluded.invalid_count,'
                     'selection_installation_id=excluded.selection_installation_id,source_revision=excluded.source_revision,'
-                    'literal_namespace=excluded.literal_namespace,scan_complete=excluded.scan_complete,'
+                    'scan_complete=excluded.scan_complete,'
                     'queue_completion_revision=CASE '
                     'WHEN queue_completion_revision>? THEN queue_completion_revision ELSE NULL END',
                     (ref, uuid4().hex, capture.pair[0], capture.pair[1], version, selection_state, enrollment_id,
                      profile_sha256, capture.cut, *applied, CONTRACT, *capture.availability, int(capture.complete),
-                     earliest, invalid_count, installation_id, heads['source_revision'], scan_complete, capture.namespace,
+                     earliest, invalid_count, installation_id, heads['source_revision'], scan_complete,
                      heads['queue_revision']))
                 self._check_cancelled()
 
@@ -877,17 +946,39 @@ class ReportMaintenance:
             raise ReportMaintenanceRefused('report_capacity_unavailable') from error
         if used['report_rows'] + len(sources) > storage.MAX_LOCATORS:
             raise ReportMaintenanceRefused('report_locator_storage_limit')
+        committed = Counter((row[0], row[1]) for row in sources if row[7] == 'record')
+        if any(count > storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE for count in committed.values()):
+            raise ReportMaintenanceRefused('report_committed_child_limit')
         if used['record_bytes'] + sum(row[-3] for row in sources) > storage.MAX_RECORD_STORAGE:
             raise ReportMaintenanceRefused('report_record_storage_limit')
-        size = sum(len(row[6].encode()) + len(row[8] or '') + len(row[9]) for row in findings if row[6])
-        if used['literal_bytes'] + size > nlp_literals.MAX_BYTES:
-            # Keep the ordinary assessment and exact spans even without the optional index.
-            findings = ((*row[:6], None, 'capacity', None, None) if row[6] else row for row in findings)
+        key_by_spelling = {row[6]: subject_key(row[6]) for row in findings if row[6] is not None}
+        subjects = {}
+        for (account, key) in dict.fromkeys((row[0], key_by_spelling[row[6]]) for row in findings if row[6] is not None):
+            existing = db.execute('SELECT id FROM nlp_subjects WHERE account_ref=? AND key=?',
+                                  (account, key)).fetchone()
+            subjects[account, key] = existing[0] if existing else None
+        size = (sum(len(row[6].encode()) for row in findings if row[6] is not None)
+                + sum(len(key.encode()) for (_, key), identifier in subjects.items() if identifier is None))
+        degrade = used['literal_bytes'] + size > nlp_literals.MAX_BYTES
+        if not degrade:
+            for (account, key), identifier in subjects.items():
+                if identifier is None:
+                    subjects[account, key] = db.execute(
+                        'INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?) RETURNING id', (account, key)
+                    ).fetchone()[0]
+
+        def resolved():
+            for row in findings:
+                exact = row[6]
+                if exact is None:
+                    yield (*row[:8], None, *row[8:])
+                elif degrade:
+                    yield (*row[:6], None, 'capacity', None, *row[8:])
+                else:
+                    yield (*row[:8], subjects[row[0], key_by_spelling[exact]], *row[8:])
+
         db.executemany('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sources)
-        db.executemany('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?)', findings)
-        total = db.execute("SELECT value FROM analytics_capacity WHERE name='snapshot_bytes'").fetchone()[0]
-        if total > storage.MAX_SNAPSHOT_STORAGE:
-            raise ReportMaintenanceRefused('report_snapshot_storage_limit')
+        db.executemany('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', resolved())
 
     def _acknowledge(self, account_id, capture, store_id):
         """The conditional canonical acknowledgement."""

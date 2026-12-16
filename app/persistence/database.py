@@ -24,6 +24,17 @@ from app.security.local_data_key import (
 )
 
 
+_LEGACY_ANALYTICS_CAPACITY_RULES = (
+    "name GLOB 'analytics_capacity_*' OR name IN "
+    "('nlp_records_immutable','nlp_snapshots_immutable','nlp_source_page_immutable')"
+)
+_REPORT_CAPACITY_RULES = (
+    "name GLOB 'analytics_capacity_*' OR name GLOB 'nlp_subject_*' "
+    "OR name GLOB 'nlp_report_fan_coverage_*' OR name GLOB 'nlp_report_task_coverage_*' "
+    "OR name GLOB 'nlp_report_finding_check_*'"
+)
+
+
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
@@ -32,10 +43,9 @@ _CAPACITY = {
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        38, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'snapshot_bytes', 'source_rows'),
-        "name GLOB 'analytics_capacity_*' OR name IN "
-        "('nlp_records_immutable','nlp_snapshots_immutable','nlp_source_page_immutable')",
-        '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4',
+        39, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        _REPORT_CAPACITY_RULES,
+        '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
 }
 _DURABLE_CATALOG_SHA256 = 'ff2e7fbce52c738aadf6b4b20a15172587f59242bb13782cc94988f042473309'
@@ -75,9 +85,14 @@ def _checked_capacity_rows(db, table, *, creating_version=None):
     if table == 'canonical_capacity' and creating_version == 23:
         predicate = "name GLOB 'canonical_capacity_*'"
         digest = 'c4330d7deecf6d782f9e734d7092e5ce6c44561ea39633bcc423ead328e4cb03'
+    if table == 'analytics_capacity' and creating_version in (37, 38):
+        predicate = _LEGACY_ANALYTICS_CAPACITY_RULES
     if table == 'analytics_capacity' and creating_version == 37:
         names = ('account_rows', 'record_bytes', 'snapshot_bytes', 'source_rows')
         digest = '3dbb8985d48aaca6e6a9dcf4ae562c9bf4c9eef2defa3e58e405cdead62ebdca'
+    if table == 'analytics_capacity' and creating_version == 38:
+        names = ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'snapshot_bytes', 'source_rows')
+        digest = '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4'
     rules = db.execute(
         "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
         f"WHERE type='trigger' AND ({predicate}) ORDER BY name)"
@@ -823,11 +838,15 @@ class ProjectionsSQLite(LocalSQLite):
         count, size = db.execute('SELECT count(*),coalesce(sum(record_bytes),0) FROM nlp_report_sources').fetchone()
         values['report_rows'] = count
         values['record_bytes'] = size
-        values['literal_bytes'] = total('nlp_report_findings', 'literal_key phrase_id node_id')
-        values['snapshot_bytes'] = total(
-            'nlp_report_sources', 'account_ref message_id conversation_id source_ref source_version speaker_ref '
-            'status coverage contribution_id record_sha256 direction conversation_ref topic_coverage invalid_reason', 6)
-        values['snapshot_bytes'] += total('nlp_report_findings', 'account_ref message_id category_id task reason', 2)
+        subjects = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_subjects'").fetchone()
+        values['literal_bytes'] = (total('nlp_report_findings', 'literal_key') + total('nlp_subjects', 'key')
+                                   if subjects else total('nlp_report_findings', 'literal_key phrase_id node_id'))
+        if not subjects:
+            values['snapshot_bytes'] = total(
+                'nlp_report_sources', 'account_ref message_id conversation_id source_ref source_version speaker_ref '
+                'status coverage contribution_id record_sha256 direction conversation_ref topic_coverage invalid_reason', 6)
+            values['snapshot_bytes'] += total('nlp_report_findings', 'account_ref message_id category_id task reason', 2)
         return values
 
     @classmethod

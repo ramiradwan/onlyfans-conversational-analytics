@@ -10,7 +10,7 @@ from app.models.question_evidence import QuestionEvidence
 from app.models.knowledge_contributions import UUIDRecord
 from app.nlp.contracts import Contract, Coverage, Digest, Identifier, SourceBinding
 from app.nlp.normalization import normalize_literal_key
-from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICY
+from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICIES
 from app.nlp.profiles import PolicyIdentity, TaskName
 
 MAX_PREVIEW_SOURCES = 4096
@@ -254,7 +254,7 @@ class RecurringMentionPreview(_PreviewResult):
 
     @model_validator(mode='after')
     def mention_policy(self):
-        if self.selection_policy != RECURRENCE_SELECTION_POLICY:
+        if self.selection_policy not in RECURRENCE_SELECTION_POLICIES:
             raise ValueError('preview_selection_mismatch')
         return self
 

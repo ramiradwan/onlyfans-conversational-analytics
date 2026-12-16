@@ -24,7 +24,7 @@ def mapping():
         extraction=dict(extraction_record_sha256="c" * 64, extraction_snapshot_sha256="d" * 64,
                         profile_sha256="e" * 64, component_id="component.1", component_sha256="f" * 64,
                         taxonomy=policy("taxonomy")),
-        type_id="type.example", node_id=n.provisional_literal_node("namespace.1", "type.example", "echo").node_id,
+        type_id="type.example", node_id="a" * 64,
         normalization_policy=policy("normalization"), reason="unreviewed_equivalence")))
 
 
@@ -37,21 +37,30 @@ def publication(revision=1):
         mapping_batch_sha256=["e" * 64], membership_batch_sha256=["f" * 64])))
 
 
-def test_literal_identity_is_nfc_provisional_and_separated():
-    node = n.provisional_literal_node("namespace.1", "type.example", " café ")
+def test_subject_identity_folds_exact_nfc_spelling():
+    assert n.normalize_literal_key(" Café ") == "Café"
+    assert n.subject_key("Café") == n.subject_key("café") == "café"
+    assert n.subject_key("Straße") == n.subject_key("STRASSE") == "strasse"
+    assert n.subject_key("ΟΣ") == n.subject_key("ος")
+    assert n.subject_key("ca fé") != n.subject_key("café")
+
+
+def test_legacy_literal_node_validates_its_published_digest():
+    node = n.LiteralNode(account_namespace="namespace.1", type_id="type.example", literal_key="café",
+                         node_id="cf2f834909ac31bf1fe121b3c214867c443a4e4409ebc42100319c87d1801fad")
     assert node.node_id == "cf2f834909ac31bf1fe121b3c214867c443a4e4409ebc42100319c87d1801fad"
-    assert node == n.provisional_literal_node("namespace.1", "type.example", "cafe\u0301")
     assert node.resolution == "provisional"
     for namespace, type_id, surface in (("namespace.2", "type.example", "café"),
                                         ("namespace.1", "type.other", "café"),
                                         ("namespace.1", "type.example", "Café"),
                                         ("namespace.1", "type.example", "ca fé")):
-        assert n.provisional_literal_node(namespace, type_id, surface).node_id != node.node_id
+        with pytest.raises(ValidationError):
+            n.LiteralNode(account_namespace=namespace, type_id=type_id, literal_key=surface, node_id=node.node_id)
     assert n._digest("x", "ab", "c") != n._digest("x", "a", "bc")
     with pytest.raises(ValidationError):
-        n.provisional_literal_node("namespace.1", "type.example", "x" * 257)
+        n.LiteralNode(account_namespace="namespace.1", type_id="type.example", literal_key="x" * 257, node_id=node.node_id)
     with pytest.raises(ValidationError):
-        n.provisional_literal_node("namespace.1", "type.example", "  ")
+        n.LiteralNode(account_namespace="namespace.1", type_id="type.example", literal_key="  ", node_id=node.node_id)
     with pytest.raises(ValidationError):
         node.literal_key = "changed"
 

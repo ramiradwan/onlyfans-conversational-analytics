@@ -139,8 +139,12 @@ def test_canonical_literals_publish_exact_unicode_and_paused_reads_do_not_execut
     assert resources.findings(identity.policy, None).processing_mode == 'paused'
     assert first.availability == 'available'
     assert first.evidence_page.total == 3
-    assert {row.literal_key for row in first.row_page.items} == {'caf\u00e9', 'Caf\u00e9'}
-    assert next(row for row in first.row_page.items if row.literal_key == 'caf\u00e9').occurrences == 2
+    row, = first.row_page.items
+    assert (row.literal_key, row.category_id, row.occurrences, row.supporting_messages) == (
+        'Caf\u00e9', 'concept.synthetic', 3, 1)
+    assert {(item.subject_id, item.category_id) for item in first.evidence_page.items} == {
+        (row.subject_id, row.category_id)
+    }
     spans = set()
     for item in first.evidence_page.items:
         resolved = resources.resolve(identity.policy, item.reference)
@@ -196,16 +200,35 @@ def test_idempotent_canonical_replay_repairs_missing_literals_and_notifies(execu
     assert reports.run(ACCOUNT).findings == 5
     before = x.runner.findings.state(ACCOUNT)
     originals = rows(x, 'knowledge_members')
+    def findings_by_key(db):
+        rows = [dict(row) for row in db.execute(
+            'SELECT f.*,u.key AS subject_key FROM nlp_report_findings f '
+            'LEFT JOIN nlp_subjects u ON (u.id,u.account_ref)=(f.subject_id,f.account_ref) '
+            'ORDER BY f.span_start'
+        )]
+        subject_ids = {}
+        for row in rows:
+            identifier = row.pop('subject_id')
+            if row['literal_key'] is not None:
+                key = row['subject_key']
+                assert subject_ids.setdefault(key, identifier) == identifier
+            else:
+                assert row['subject_key'] is identifier is None
+        return rows, subject_ids
+
     with x.runner.findings.database.transaction() as db:
         publication = tuple(db.execute('SELECT publication_id,publication_revision FROM nlp_report_state').fetchone())
-        expected = [tuple(row) for row in db.execute('SELECT * FROM nlp_report_findings ORDER BY span_start')]
+        expected, original_subjects = findings_by_key(db)
         db.execute('DELETE FROM nlp_report_findings')
     with x.repository.database.transaction() as db:
         db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-0',2,1)", (ACCOUNT,))
     assert reports.run(ACCOUNT).findings == 5
     assert reports.run(ACCOUNT).outcome == 'idle'
     with x.runner.findings.database.read() as db:
-        assert [tuple(row) for row in db.execute('SELECT * FROM nlp_report_findings ORDER BY span_start')] == expected
+        rebuilt, new_subjects = findings_by_key(db)
+        assert rebuilt == expected
+        assert new_subjects.keys() == original_subjects.keys()
+        assert min(new_subjects.values()) > max(original_subjects.values())
         identity, revision = db.execute('SELECT publication_id,publication_revision FROM nlp_report_state').fetchone()
         assert identity != publication[0] and revision == publication[1] + 1
     assert x.runner.findings.state(ACCOUNT)['queue_epoch'] == before['queue_epoch']
@@ -275,7 +298,7 @@ def test_topics_only_replay_skips_literal_source_and_capture_work(execution, mon
                 for component in profile.components)))
     x = execution(modify=topics)
     monkeypatch.setattr(reporting, 'normalize_literal_key', lambda *a: pytest.fail('Undeclared literal task'))
-    monkeypatch.setattr(reporting, 'literal_type_id', lambda *a: pytest.fail('Undeclared literal task'))
+    monkeypatch.setattr(reporting, 'subject_key', lambda *a: pytest.fail('Undeclared literal task'))
     reports = maintenance(x)
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     assert reports.run(ACCOUNT).outcome == 'applied'
@@ -283,6 +306,7 @@ def test_topics_only_replay_skips_literal_source_and_capture_work(execution, mon
         assert tuple(db.execute('SELECT status,coverage,topic_coverage FROM nlp_report_sources').fetchone()) == (
             'record', None, 'complete')
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_subjects').fetchone()
 
 
 @pytest.mark.parametrize('change', ['delete', 'change'])
@@ -400,6 +424,7 @@ def test_terminal_receipt_and_disposable_counter_do_not_create_saved_records(exe
     with x.runner.findings.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+        assert not db.execute('SELECT 1 FROM nlp_subjects').fetchone()
 
 
 @pytest.mark.parametrize('change',['delete','change'])

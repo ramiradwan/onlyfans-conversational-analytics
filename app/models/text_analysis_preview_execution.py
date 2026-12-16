@@ -10,7 +10,7 @@ from app.models.text_analysis_enrollment import EnrollmentIdentity
 from app.models.text_analysis_preview import PreviewContribution, PreviewSummary, RecurringMentionPreview
 from app.models.text_analysis_jobs import ExecutionIntent, ExecutionParameters, ExecutionReceipt, PreviewConfirmation
 from app.nlp.contracts import Contract, Digest
-from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICY, SELECTION_POLICY
+from app.nlp.preview_parameters import RECURRENCE_SELECTION_POLICIES, RECURRENCE_SELECTION_POLICY, SELECTION_POLICY
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, PolicyIdentity, TaskDescriptor
 from app.security.runtime_policy import RuntimePolicy
 from app.security.text_analysis_policy import TextAnalysisRunContext
@@ -83,9 +83,9 @@ class PreviewExecutionCapsule(UUIDRecord):
 
     @model_validator(mode='after')
     def original_policy(self):
-        if self.request.selection_policy != self.selection_policy or (
-            self.selection_policy == RECURRENCE_SELECTION_POLICY
-        ) != isinstance(self.scope, RecurringMentionScope):
+        recurring = self.request.selection_policy == RECURRENCE_SELECTION_POLICY
+        policies = RECURRENCE_SELECTION_POLICIES if recurring else (SELECTION_POLICY,)
+        if self.selection_policy not in policies or recurring != isinstance(self.scope, RecurringMentionScope):
             raise ValueError('preview_capsule_policy_invalid')
         return self
 
@@ -114,7 +114,7 @@ class PreviewDisclosure(Contract):
         names = tuple(task.task for task in self.tasks)
         if names != tuple(task for task in order if task in names):
             raise ValueError('preview_disclosure_tasks_invalid')
-        if self.selection_policy == RECURRENCE_SELECTION_POLICY and names != ('concept_mentions',):
+        if self.selection_policy in RECURRENCE_SELECTION_POLICIES and names != ('concept_mentions',):
             raise ValueError('preview_disclosure_tasks_invalid')
         return self
 
@@ -154,7 +154,7 @@ class PreviewOutcome(Contract):
         if self.disclosure is not None:
             recurring = self.request.selection_policy == RECURRENCE_SELECTION_POLICY
             if isinstance(self.scope, RecurringMentionScope) != recurring or (
-                self.disclosure.selection_policy == RECURRENCE_SELECTION_POLICY
+                self.disclosure.selection_policy in RECURRENCE_SELECTION_POLICIES
             ) != recurring:
                 raise ValueError('preview_outcome_policy_invalid')
         if self.confirmation is not None:

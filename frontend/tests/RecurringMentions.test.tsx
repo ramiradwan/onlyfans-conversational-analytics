@@ -5,8 +5,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { normalization, phraseId, recurringSavedFixture, reportFixture, reportRequest } from './recurringMentionsFixture';
-import { createRecurringMentionsClient, exportRecurringReport, parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
+import { normalization, subjectId, recurringSavedFixture, reportFixture, reportRequest } from './recurringMentionsFixture';
+import { createRecurringMentionsClient, exportRecurringReport, parseRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseSavedPreview } from '../src/analytics/textAnalysisContract';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
 import { findingsAccount, findingsBaselineFixture, findingsSource } from '../src/story-only/findingsFixtures';
@@ -61,11 +61,18 @@ describe('Recurring mentions', () => {
   it('verifies the two distinct senders in the actual saved preview shape and keeps generic previews separate', async () => {
     const value = recurringSavedFixture(), id = value.output.contribution_id;
     await expect(parseSavedPreview(value, id)).resolves.toMatchObject({ schema_version: 'text-analysis-preview-saved.v2' });
+    const revised = structuredClone(value);
+    const policy = { policy_id: 'text-analysis-recurring-mentions-preview-selection.v1', revision: '1',
+      sha256: 'b4b7db4c4ff91fa0971b5d5a2f0b1bf523b657a09b197952ab7987a684580630' };
+    revised.disclosure.selection_policy = revised.output.selection_policy = policy;
+    await expect(parseSavedPreview(revised, id)).resolves.toMatchObject({ disclosure: { selection_policy: policy } });
+    revised.disclosure.selection_policy = revised.output.selection_policy = { ...policy, sha256: '0'.repeat(64) };
+    await expect(parseSavedPreview(revised, id)).rejects.toThrow();
     const duplicate = structuredClone(value);
     for (const entry of duplicate.output.summaries[0].evidence) entry.source.speaker_ref = duplicate.output.summaries[0].evidence[0].source.speaker_ref;
     await expect(parseSavedPreview(duplicate, id)).rejects.toThrow();
     await expect(parseSavedPreview({ ...value, scope: { ...value.scope, message_cap: 32 } }, id)).rejects.toThrow();
-    await expect(parseSavedPreview({ ...value, disclosure: { ...value.disclosure, selection_policy: { ...value.disclosure.selection_policy, revision: '2' } } }, id)).rejects.toThrow();
+    await expect(parseSavedPreview({ ...value, disclosure: { ...value.disclosure, selection_policy: { ...value.disclosure.selection_policy, revision: '1' } } }, id)).rejects.toThrow();
   });
   it('checks published totals, tied Unicode spellings, source versions and the exact lower date bound', () => {
     const value = reportFixture();
@@ -73,19 +80,36 @@ describe('Recurring mentions', () => {
     const next = structuredClone(value);
     next.row_page.total = 2;
     next.row_page.items[0].literal_key = '\ue100';
-    next.row_page.items.push({ ...next.row_page.items[0], phrase_id: `sha256:${'2'.repeat(64)}`, literal_key: '🐟' });
+    next.row_page.items.push({ ...next.row_page.items[0], subject_id: 2, literal_key: '🐟' });
+    next.evidence_page.items.forEach((item) => { item.literal_key = '\ue100'; });
     expect(parseRecurringReport(next, reportRequest).row_page.total).toBe(2);
     next.row_page.items.reverse();
     expect(() => parseRecurringReport(next, reportRequest)).toThrow();
     const ref = value.evidence_page.items[0].reference;
     ref.sent_at = value.requested_window.start!;
     expect(() => parseRecurringReport(value, reportRequest)).toThrow();
-    ref.sent_at = ref.sent_at.replace('00Z', '00.000001Z');
+    ref.sent_at = ref.sent_at.replace(/(?:\.\d+)?Z$/, '.000001Z');
     expect(() => parseRecurringReport(value, reportRequest)).toThrow();
     value.effective_window.start = ref.sent_at;
     expect(parseRecurringReport(value, reportRequest).evidence_page.total).toBe(2);
     ref.source_revision += 1;
     expect(() => parseRecurringReport(value, reportRequest)).toThrow();
+  });
+  it('checks each case variant against the spelling in its own quote', async () => {
+    const client = fixture();
+    const report = reportFixture();
+    const row = report.row_page.items[0];
+    row.literal_key = 'item';
+    const item = report.evidence_page.items[0];
+    for (const exact of ['ITEM', 'Item', 'item']) {
+      item.literal_key = exact;
+      const source = findingsSource(item.reference);
+      client.evidence.mockResolvedValue({ ...source, text: source.text.replace('item', exact) });
+      await expect(resolveRecurringQuote(client, report, row, item.reference, signal())).resolves.toBeDefined();
+      const wrongCase = exact === 'item' ? 'ITEM' : 'item';
+      client.evidence.mockResolvedValue({ ...source, text: source.text.replace('item', wrongCase) });
+      await expect(resolveRecurringQuote(client, report, row, item.reference, signal())).rejects.toThrow();
+    }
   });
   it('exports every page against the same normalization, even with no remaining phrases to page', async () => {
     const client = fixture();
@@ -93,33 +117,52 @@ describe('Recurring mentions', () => {
       const page = reportFixture(request);
       const total = 101, all = Array.from({ length: total }, (_, i) => {
         const reference = { ...reportFixture().evidence_page.items[0].reference, message_ref: `m1:${i.toString(16).padStart(64, '0')}` };
-        return { phrase_id: phraseId, assessment: 'complete' as const, reference };
+        return { subject_id: subjectId, literal_key: 'item', assessment: 'complete' as const, reference };
       });
       page.row_page.items = page.row_page.items.map((item) => ({ ...item, supporting_messages: total, occurrences: total }));
-      page.evidence_page = { ...page.evidence_page, total, has_more: request.evidenceOffset + request.limit < total,
-        items: all.slice(request.evidenceOffset, request.evidenceOffset + request.limit) };
+      const offset = Number(request.evidenceCursor ?? 0), end = offset + request.limit;
+      page.evidence_page = { ...page.evidence_page, total, has_more: end < total,
+        next_cursor: end < total ? String(end) : null, items: all.slice(offset, end) };
       return page;
     });
     const result = await exportRecurringReport(client, reportRequest.baseline, reportFixture(), signal());
     expect(result.phrases).toHaveLength(1);
     expect(result.sources).toHaveLength(101);
-    expect(client.report.mock.calls.map(([r]) => [r.normalization, r.rowOffset, r.evidenceOffset])).toEqual([[normalization, 0, 0], [normalization, 1, 100]]);
+    expect(client.report.mock.calls.map(([r]) => [r.normalization, r.rowCursor, r.evidenceCursor])).toEqual([[normalization, null, null], [normalization, null, '100']]);
   });
-  it('keeps the selected phrase after it moves to a later page in a new ranking', async () => {
-    const client = fixture(), selection = { current: phraseId }, refresh = vi.fn();
+  it('restores a first-page subject by its folded key when its ID and displayed capitalization change', async () => {
+    const client = fixture(), selection = { current: 'item' as string | null };
+    client.report.mockImplementation(async (request) => {
+      const page = reportFixture({ ...request, subjectId: null });
+      page.subject_id = request.subjectId;
+      page.row_page.items[0] = { ...page.row_page.items[0], subject_id: 501, literal_key: 'ITEM' };
+      for (const entry of page.evidence_page.items) entry.subject_id = 501;
+      return parseRecurringReport(page, request);
+    });
+    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      selection={selection} client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    expect(await screen.findByRole('region', { name: 'Quotes for ITEM' })).toBeTruthy();
+    expect(client.report.mock.calls.map(([request]) => request.subjectId)).toEqual([null, 501]);
+  });
+  it('clears a remembered phrase outside the first page even when its old ID was reused', async () => {
+    const client = fixture(), selection = { current: 'item' as string | null }, refresh = vi.fn();
     client.report.mockImplementation(async (request) => {
       const result = reportFixture(request), old = reportFixture().row_page.items[0];
       const rows = Array.from({ length: 20 }, (_, index) => ({ ...old, literal_key: 'a' + String(index).padStart(2, '0'),
-        phrase_id: 'sha256:' + index.toString(16).padStart(64, '0') })).concat(old);
-      result.row_page = { offset: request.rowOffset, limit: request.limit, total: rows.length,
-        has_more: request.rowOffset + request.limit < rows.length, items: rows.slice(request.rowOffset, request.rowOffset + request.limit) };
+        subject_id: index + 1 })).concat(old);
+      const offset = Number(request.rowCursor ?? 0), end = offset + request.limit;
+      result.row_page = { cursor: request.rowCursor, next_cursor: end < rows.length ? String(end) : null,
+        limit: request.limit, total: rows.length, has_more: end < rows.length, items: rows.slice(offset, end) };
       return parseRecurringReport(result, request);
     });
     render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
       selection={selection} client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
-    await screen.findByRole('region', { name: 'Quotes for item' });
-    expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ rowOffset: 20, phraseId, normalization });
+    await screen.findByRole('heading', { name: 'a00' });
+    expect(client.report).toHaveBeenCalledTimes(1);
+    expect(selection.current).toBeNull();
+    expect(screen.queryByRole('region', { name: /^Quotes for/ })).toBeNull();
   });
   it('closes the optional entry on an absent capability and sends only same-origin passive requests', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
@@ -142,7 +185,7 @@ describe('Recurring mentions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Check for report updates' }));
     await screen.findByRole('button', { name: /^Open quote 1/ });
-    expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ phraseId, normalization });
+    expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ subjectId, normalization });
     client.evidence.mockImplementation(async (ref) => ({ ...findingsSource(ref), direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Open quote 2/ }));
     await screen.findByText(/This saved quote could not be verified/);

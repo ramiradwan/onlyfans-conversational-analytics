@@ -13,8 +13,9 @@ export interface LiteralsClient {
 export function buildLiteralsUrl(r: LiteralsRequest): string {
   const params = new URLSearchParams({ ...reportPin(r.baseline), direction: r.direction, row_offset: String(r.row_offset), row_limit: String(r.row_limit), evidence_offset: String(r.evidence_offset), evidence_limit: String(r.evidence_limit) });
   if (r.conversation_ref !== null) params.set('conversation_ref', r.conversation_ref);
-  if (r.category_filter) { params.set('category_task', r.category_filter.task); params.set('category_id', r.category_filter.category_id); }
-  if (r.node_id !== null) params.set('node_id', r.node_id);
+  if (r.category_filter) { params.set('category_task', r.category_filter.task); params.set('filter_category_id', r.category_filter.category_id); }
+  if (r.subject_id !== null) params.set('subject_id', String(r.subject_id));
+  if (r.category_id !== null) params.set('category_id', r.category_id);
   if (r.expected_normalization_sha256 !== null) params.set('expected_normalization_sha256', r.expected_normalization_sha256);
   if (r.baseline.requested_window.start !== null) params.set('start_date', r.baseline.requested_window.start);
   if (r.baseline.requested_window.end !== null) params.set('end_date', r.baseline.requested_window.end);

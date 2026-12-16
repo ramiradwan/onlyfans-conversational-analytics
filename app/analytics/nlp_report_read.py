@@ -1,4 +1,6 @@
 """Rank saved incoming phrases and return bounded pages at a single report cut."""
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,7 +27,6 @@ from app.security.runtime_policy import authorized_account
 from app.security.text_analysis_identity import TextAnalysisIdentityOwner
 
 
-MAX_REPORT_LITERALS = 32_768
 
 
 class ReportReadUnavailable(ProjectionUnavailable):
@@ -253,7 +254,7 @@ def read_page(resources, policy, request, budget, query, present):
         for hit, loc in zip(hits, locations, strict=True):
             budget.check()
             current = live.get((loc.conversation_id, loc.message_id))
-            if current is None or ('phrase_id' in hit.keys() and not current[1]):
+            if current is None or ('recurring_subject' in hit.keys() and not current[1]):
                 raise ReportReadUnavailable('report_evidence_changed', maintain=True)
             message = current[0]
             span = (None if hit['span_start'] == hit['span_end'] == -1 else
@@ -287,7 +288,7 @@ def resolve_report(resources, policy, reference, *, cancellation_check):
             message = read_transaction_evidence(c, account, location, budget, exclude_system=True)
             now = resources.report_clock()
             if (message is None or (ref.span is not None and ref.span.end > len(message.text))
-                    or not historical_retention_cutoff(now) < ref.sent_at <= now):
+                    or ref.sent_at <= historical_retention_cutoff(now)):
                 raise EvidenceUnavailable()
             expected = message.reference(ref.span).model_copy(update={'source_revision': ref.source_revision})
             if expected.model_dump() != ref.model_dump(exclude={'report_publication'}):
@@ -307,91 +308,184 @@ def _publication(state):
 
 
 def readiness(db, state, selected):
-    from app.analytics.nlp_read_projection import report_coverage
+    from app.analytics.nlp_read_projection import report_readiness_coverage
     from app.models.insights import FindingsReadiness
 
     coverage = {}
     if selected.profile is not None:
-        window = 's.account_ref=:account', {'account': state['account_ref']}
-        coverage, _ = report_coverage(db, window, selected.profile, bool(state['scan_complete']))
+        coverage = report_readiness_coverage(db, state['account_ref'], selected.profile, bool(state['scan_complete']))
     return FindingsReadiness(publication=_publication(state), availability=state['availability'],
                              processing_mode=selected.mode, coverage=tuple(coverage.values()),
                              unavailable_reason=None if selected.profile is not None else 'not_prepared')
 
 
-# A message span can carry multiple categories. Only qualifying incoming
-# participant messages get a phrase ID when the source is validated.
-# Start at the phrase index even on fresh stores without planner statistics.
-_RANKED = """
-WITH occurrences AS (
- SELECT DISTINCT f.phrase_id,f.literal_key,f.message_id,f.span_start,f.span_end,s.speaker_ref
- FROM nlp_report_findings f INDEXED BY nlp_report_phrase
- CROSS JOIN nlp_report_sources s USING(account_ref,message_id)
- WHERE f.account_ref=? AND f.phrase_id IS NOT NULL AND s.participant=1 AND s.sent_at>? AND s.sent_at<=?
-), ranked AS (
- SELECT phrase_id,literal_key,count(DISTINCT speaker_ref) AS senders,
-        count(DISTINCT message_id) AS messages,count(*) AS occurrences
- FROM occurrences GROUP BY phrase_id,literal_key HAVING senders>=2
+
+_RANKING = 'SELECT id,senders,messages,occurrences,key FROM nlp_subjects WHERE account_ref=? AND senders>=2'
+_EVIDENCE = (
+    'SELECT 1 AS recurring_subject,f.subject_id,f.sent_at,f.message_id,f.span_start,f.span_end,f.literal_key,s.source_ref,'
+    's.conversation_id,s.coverage AS assessment,s.source_version,s.valid_until '
+    'FROM nlp_report_findings f INDEXED BY nlp_report_subject_evidence CROSS JOIN nlp_report_sources s USING(account_ref,message_id) '
+    'WHERE f.account_ref=? AND f.subject_id=? AND f.participant=1 AND f.subject_id IS NOT NULL'
 )
-"""
-_ORDER = 'senders DESC,messages DESC,literal_key'
 
 
-def _require_literal_capacity(db, account):
-    over = db.execute(
-        'SELECT EXISTS(SELECT 1 FROM nlp_report_findings INDEXED BY nlp_report_phrase '
-        'WHERE account_ref=? AND phrase_id IS NOT NULL LIMIT 1 OFFSET ?)', (account, MAX_REPORT_LITERALS)).fetchone()[0]
-    if over:
-        raise ReportReadUnavailable('report_capacity_exceeded')
+def _invalid_cursor():
+    return InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The selected page is unavailable.')
 
 
-def _read_pages(db, window, request):
-    ranked = db.execute(_RANKED + f"""
-        , page AS (SELECT * FROM ranked ORDER BY {_ORDER} LIMIT ? OFFSET ?)
-        SELECT page.*,total FROM (SELECT count(*) AS total FROM ranked)
-        LEFT JOIN page ON 1=1 ORDER BY {_ORDER}
-        """, (*window, request.row_limit, request.row_offset)).fetchall()
-    evidence_filter = 'AND r.phrase_id=?' if request.phrase_id is not None else ''
-    evidence_params = (request.phrase_id,) if request.phrase_id is not None else ()
-    evidence_order = f'{_ORDER},source_ref,span_start,span_end'
-    evidence = db.execute(_RANKED + f"""
-        , exact AS MATERIALIZED (
-           SELECT r.phrase_id,r.literal_key,r.senders,r.messages,s.source_ref,s.message_id,
-                  s.conversation_id,f.span_start,f.span_end,s.coverage AS assessment,s.source_version,s.valid_until
-           FROM ranked r CROSS JOIN nlp_report_findings f INDEXED BY nlp_report_phrase
-             ON f.account_ref=? AND f.phrase_id=r.phrase_id
-           CROSS JOIN nlp_report_sources s ON s.account_ref=f.account_ref AND s.message_id=f.message_id
-           WHERE s.participant=1 AND s.sent_at>? AND s.sent_at<=? {evidence_filter}
-           GROUP BY r.phrase_id,s.source_ref,f.span_start,f.span_end
-        ), page AS (SELECT * FROM exact ORDER BY {evidence_order} LIMIT ? OFFSET ?)
-        SELECT page.*,total FROM (SELECT count(*) AS total FROM exact) LEFT JOIN page ON 1=1
-        ORDER BY {evidence_order}
-        """, (*window, *window, *evidence_params, request.evidence_limit, request.evidence_offset)).fetchall()
-    if request.phrase_id is not None and evidence[0]['total'] == 0:
-        raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'This phrase is unavailable in this report.')
-    rows = [dict(phrase_id=r['phrase_id'], literal_key=r['literal_key'], supporting_senders=r['senders'],
-                 supporting_messages=r['messages'], occurrences=r['occurrences']) for r in ranked if r['phrase_id']]
-    return rows, ranked[0]['total'], [row for row in evidence if row['phrase_id']], evidence[0]['total']
+def _cursor(values):
+    return urlsafe_b64encode(json.dumps(values, separators=(',', ':')).encode()).decode().rstrip('=')
 
 
-def _coverage(db, window, state):
+def _position(token, pattern):
+    try:
+        values = json.loads(urlsafe_b64decode(token + '=' * (-len(token) % 4)))
+        if (type(values) is not list or len(values) != len(pattern)
+                or any(type(value) is not kind for value, kind in zip(values, pattern, strict=True))
+                or _cursor(values) != token):
+            raise ValueError
+        return values
+    except (ValueError, TypeError, RecursionError):
+        raise _invalid_cursor() from None
+
+
+def _seek(db, query, params, fields, after, limit):
+    order = ','.join(field + (' DESC' if descending else '') for field, descending in fields)
+    if after is None:
+        yield from db.execute(f'{query} ORDER BY {order} LIMIT ?', (*params, limit))
+        return
+
+    # Seek the remaining part of each tie group before crossing its leading key.
+    for index in reversed(range(len(fields))):
+        field, descending = fields[index]
+        equal = ''.join(f' AND {prefix}=?' for prefix, _ in fields[:index])
+        comparison = '<' if descending else '>'
+        sql = f'{query}{equal} AND {field}{comparison}? ORDER BY {order} LIMIT ?'
+        for row in db.execute(sql, (*params, *after[:index + 1], limit)):
+            yield row
+            limit -= 1
+        if limit == 0:
+            return
+
+
+def _ranked_subject(db, account, identifier):
+    if not 1 <= identifier <= 9_007_199_254_740_991:
+        raise _invalid_cursor()
+    row = db.execute(_RANKING + ' AND id=?', (account, identifier)).fetchone()
+    if row is None:
+        raise _invalid_cursor()
+    return row
+
+
+def _ranked(db, account, after, limit):
+    fields = (('senders', True), ('messages', True), ('key', False))
+    position = tuple(after[column] for column, _ in fields) if after is not None else None
+    return _seek(db, _RANKING.replace('FROM nlp_subjects', 'FROM nlp_subjects INDEXED BY nlp_subject_ranking'), (account,), fields, position, limit)
+
+
+def _evidence(db, account, subject, position, limit):
+    fields = (('f.sent_at', True), ('f.message_id', False), ('f.span_start', False), ('f.span_end', False))
+    for _ in range(limit):
+        hit = next(_seek(db, _EVIDENCE, (account, subject), fields, position, 1), None)
+        if hit is None:
+            return
+        yield hit
+        position = (hit['sent_at'], hit['message_id'], hit['span_start'], hit['span_end'])
+
+
+def _display_spelling(db, account, subject):
+    return db.execute(
+        'SELECT literal_key FROM nlp_report_findings INDEXED BY nlp_report_subject_evidence '
+        'WHERE account_ref=? AND subject_id=? AND participant=1 AND subject_id IS NOT NULL '
+        'ORDER BY sent_at DESC,message_id,span_start,span_end LIMIT 1', (account, subject)
+    ).fetchone()[0]
+
+
+def _evidence_position(db, account, token, selected):
+    if token is None:
+        return selected, None
+    subject, source, start, end = _position(token, (int, str, int, int))
+    cursor_subject = _ranked_subject(db, account, subject)
+    if selected is not None and selected['id'] != subject:
+        raise _invalid_cursor()
+    location = db.execute('SELECT sent_at,message_id FROM nlp_report_sources INDEXED BY nlp_report_source_ref '
+                          'WHERE account_ref=? AND source_ref=?', (account, source)).fetchone()
+    if location is None or not 0 <= start < end <= 131_072:
+        raise _invalid_cursor()
+    position = (*location, start, end)
+    if db.execute(
+        'SELECT 1 FROM nlp_report_findings INDEXED BY nlp_report_subject_evidence '
+        'WHERE account_ref=? AND subject_id=? AND participant=1 AND subject_id IS NOT NULL '
+        'AND sent_at=? AND message_id=? AND span_start=? AND span_end=? LIMIT 1', (account, subject, *position)
+    ).fetchone() is None:
+        raise _invalid_cursor()
+    return cursor_subject, position
+
+
+def _evidence_hits(db, account, selected, subject, position, limit):
+    if subject is not None:
+        for hit in _evidence(db, account, subject['id'], position, limit):
+            yield hit
+            limit -= 1
+    if selected is None and limit:
+        for ranked in _ranked(db, account, subject, limit):
+            for hit in _evidence(db, account, ranked['id'], None, limit):
+                yield hit
+                limit -= 1
+            if limit == 0:
+                return
+
+
+def _cursor_page(items, total, limit, cursor, next_cursor):
+    return dict(items=items, total=total, limit=limit, cursor=cursor, next_cursor=next_cursor,
+                has_more=next_cursor is not None)
+
+
+def _read_pages(db, account, request):
+    total = db.execute('SELECT recurring,occurrences FROM nlp_subject_totals WHERE account_ref=?', (account,)).fetchone()
+    recurring, occurrences = total if total is not None else (0, 0)
+    after = None
+    if request.row_cursor is not None:
+        identifier, = _position(request.row_cursor, (int,))
+        after = _ranked_subject(db, account, identifier)
+    ranked = list(_ranked(db, account, after, request.row_limit + 1))
+    rows = [dict(subject_id=r['id'], literal_key=_display_spelling(db, account, r['id']),
+                 supporting_senders=r['senders'], supporting_messages=r['messages'], occurrences=r['occurrences'])
+            for r in ranked[:request.row_limit]]
+    rank_cursor = _cursor([rows[-1]['subject_id']]) if len(ranked) > request.row_limit else None
+
+    selected = None if request.subject_id is None else _ranked_subject(db, account, request.subject_id)
+    subject, position = _evidence_position(db, account, request.evidence_cursor, selected)
+    hits = list(_evidence_hits(db, account, selected, subject, position, request.evidence_limit + 1))
+    evidence_cursor = None
+    if len(hits) > request.evidence_limit:
+        hits.pop()
+        last = hits[-1]
+        evidence_cursor = _cursor([last['subject_id'], last['source_ref'], last['span_start'], last['span_end']])
+    if selected is not None:
+        occurrences = selected['occurrences']
+    return (_cursor_page(rows, recurring, request.row_limit, request.row_cursor, rank_cursor),
+            _cursor_page(hits, occurrences, request.evidence_limit, request.evidence_cursor, evidence_cursor))
+
+
+def _coverage(db, account, state):
     counts = dict.fromkeys((f'{name}_messages' for name in COVERAGE), 0)
-    first, last = [], []
     unrepresentable = 0
-    for kind, n, low, high, skipped in db.execute(
-        'SELECT coverage,count(*),min(sent_at),max(sent_at),sum(unrepresentable) FROM nlp_report_sources '
-        'WHERE account_ref=? AND participant=1 AND sent_at>? AND sent_at<=? GROUP BY coverage', window
+    for kind, messages, skipped in db.execute(
+        'SELECT coverage,messages,unrepresentable FROM nlp_report_fan_coverage WHERE account_ref=?', (account,)
     ):
-        counts[f'{kind}_messages'] = n
-        first.append(low)
-        last.append(high)
+        counts[f'{kind}_messages'] = messages
         unrepresentable += skipped
     counts.update(eligible_messages=sum(counts.values()), unrepresentable_occurrences=unrepresentable,
                   scan_complete=bool(state['scan_complete']))
-    effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE,
-                                start=_instant(min(first)) if first else None,
-                                end=_instant(max(last)) if last else None)
-    return counts, effective
+    return counts, AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=_fan_time(db, account, newest=False), end=_fan_time(db, account))
+
+
+def _fan_time(db, account, *, newest=True):
+    order = 'DESC' if newest else 'ASC'
+    row = db.execute('SELECT sent_at FROM nlp_report_sources INDEXED BY nlp_report_fan_time '
+                     f'WHERE account_ref=? AND participant=1 ORDER BY sent_at {order} LIMIT 1', (account,)).fetchone()
+    return _instant(row[0]) if row else None
 
 
 def _instant(seconds):

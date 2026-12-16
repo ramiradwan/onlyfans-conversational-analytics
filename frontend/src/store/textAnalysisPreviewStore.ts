@@ -1,7 +1,7 @@
 import { createStore } from 'zustand';
 
 import { textAnalysisScopeKey, textAnalysisScopeReady, type TextAnalysisContext, type TextAnalysisRole } from './textAnalysisExecutionStore';
-import { literalKey } from '../analytics/literalsContract';
+import { literalKey, subjectKey } from '../analytics/literalsContract';
 import { expectedAccountRef, evidenceKey, parseSourceEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { parsePreviewOutcome, textAnalysisCanonicalJson, type ClientIntentCursor, type PreviewOutcome, type SavedPreview } from '../analytics/textAnalysisContract';
 import { textAnalysisApi } from '../services/textAnalysisApi';
@@ -162,7 +162,10 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       const source = parseSourceEvidence(await client.api.evidence(output.output.contribution_id, reference, lifetime.signal), reference);
       if (output.schema_version === 'text-analysis-preview-saved.v2') {
         const span = source.browser_span;
-        if (source.direction !== 'inbound' || !span || literalKey(source.text.slice(span.start, span.end)) !== output.output.summaries[0].literal_key) {
+        const exact = span && literalKey(source.text.slice(span.start, span.end));
+        const label = output.output.summaries[0].literal_key;
+        const folded = output.disclosure.selection_policy.revision === '2';
+        if (source.direction !== 'inbound' || !exact || (folded ? subjectKey(exact) !== subjectKey(label) : exact !== label)) {
           throw new Error('The saved occurrence changed.');
         }
       }

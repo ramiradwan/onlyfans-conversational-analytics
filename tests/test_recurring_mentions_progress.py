@@ -99,7 +99,7 @@ def test_progress_through_the_bound_runtime_matches_the_standalone_read(scope):
     x = scope
     runner(x).reconcile(ACCOUNT)
     expected = read(x)
-    assert expected.discovered == expected.pending == 2
+    assert expected.discovered == expected.pending == 3
     with bound_runtime(x) as bound:
         assert bound.service.dependencies.findings is bound.binding.findings
         assert bound_read(bound, x) == expected
@@ -311,7 +311,7 @@ def test_progress_observes_only_eligible_inbound_messages_without_publication(sc
     assert first.discovered == first.pending == 1 and not first.scan_complete
     work.reconcile(ACCOUNT)
     current = read(x)
-    assert current.discovered == current.pending == 2 and current.scan_complete
+    assert current.discovered == current.pending == 3 and current.scan_complete
     assert current.source_revision == x.source.account_revision(ACCOUNT)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with x.dependencies.gate:
@@ -330,13 +330,11 @@ def test_progress_assessed_and_abandoned_partition(scope):
         if read(x).unreadable == 1:
             break
     assert read(x).unreadable == 1
-    for _ in range(5):
-        if read(x).assessed == 1:
-            break
-        work.process_batch(ACCOUNT, maximum=1)
+    while work.process_batch(ACCOUNT, maximum=1):
+        pass
     done = read(x)
     assert done.pending == done.running == 0
-    assert done.assessed == done.unreadable == 1 and done.discovered == 2
+    assert done.assessed == 2 and done.unreadable == 1 and done.discovered == 3
     assert done.current_publication_id is None
 
 
@@ -386,7 +384,7 @@ def test_partly_read_messages_can_still_support_a_saved_phrase(scope):
     while work.process_batch(ACCOUNT, maximum=1):
         pass
     result = read(x)
-    assert result.partly_read == result.discovered == 2
+    assert result.partly_read == result.discovered == 3
     assert result.pending == result.running == result.assessed == result.unreadable == 0
     work.dependencies.adapter = lambda *a, **k: pytest.fail("repeated inference")
     with work.findings.database.transaction() as db:
@@ -395,7 +393,7 @@ def test_partly_read_messages_can_still_support_a_saved_phrase(scope):
         read(x)
     work.reconcile(ACCOUNT)
     recovered = read(x)
-    assert recovered.partly_read == 2 and recovered.scan_complete
+    assert recovered.partly_read == 3 and recovered.scan_complete
     assert x.f.stores.projections.get(ACCOUNT) is None
 
 
@@ -411,7 +409,7 @@ def test_http_progress_access_and_changed_scan_refusal(scope):
         result = client.get(PATH)
         assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
         assert result.json()["schema_version"] == "recurring-views-progress.v2"
-        assert result.json()["discovered"] == 2
+        assert result.json()["discovered"] == 3
         assert client.get(PATH, params={"account": "other"}).status_code == 422
         assert client.get(PATH, headers={"sec-fetch-site": "cross-site"}).status_code == 422
         with pytest.raises(RuntimeAuthorizationDenied):
@@ -421,7 +419,7 @@ def test_http_progress_access_and_changed_scan_refusal(scope):
             advance(db)
         assert client.get(PATH).status_code == 503
         work.reconcile(ACCOUNT)
-        assert client.get(PATH).json()["discovered"] == 1
+        assert client.get(PATH).json()["discovered"] == 2
         x.authority.revoke(x.reference.reference_id)
         assert client.get(PATH).status_code == 403
         client.cookies.clear()
@@ -481,3 +479,60 @@ def test_http_progress_without_a_bound_service_is_unavailable(scope, monkeypatch
         result = client.get(PATH)
     assert result.status_code == status and result.headers["cache-control"] == "no-store"
     assert result.json()["detail"] == {"code": code}
+
+
+def test_future_saved_mention_matches_progress_and_report_for_automatic_opening(scope):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from app.analytics.nlp_report_read import _coverage, _read_pages
+    from app.analytics.opaque_refs import account_ref
+    from tests.test_report_maintenance import Lifecycle, _insert_chat, _subject_page_request
+
+    x = scope
+    now = x.f.clock.now
+    with x.repository.database.transaction() as db:
+        db.execute("DELETE FROM account_messages WHERE message_id NOT IN ('a-customer','f-future')")
+        _insert_chat(db, now, 'future-chat', 'second-correspondent')
+        db.execute("UPDATE account_messages SET chat_id='future-chat',sender_platform_user_id='second-correspondent' "
+                   "WHERE message_id='f-future'")
+        db.execute("UPDATE account_messages SET text='echo'")
+        advance(db)
+    work = runner(x)
+    original = work.dependencies.adapter
+
+    def mentions(request, cancelled):
+        response = json.loads(original(request, cancelled))
+        for item in response['items']:
+            for task in item['tasks']:
+                payload = task['payload']
+                if payload['task'] == 'concept_mentions':
+                    payload.update(outcome='assessed_findings', findings=[{
+                        'concept_id': 'concept.synthetic', 'span': {'start': 0, 'end': 4},
+                    }])
+        return json.dumps(response).encode()
+
+    work.dependencies.adapter = mentions
+    while work.process_batch(ACCOUNT, maximum=1):
+        pass
+    owner = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections), clock=lambda: now.timestamp())
+    status = owner.run(ACCOUNT)
+    assert (status.outcome, status.sources, status.findings) == ('applied', 2, 2)
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    with execution_http_client(x, app=app) as client:
+        observed = client.get(PATH)
+        assert observed.status_code == 200
+        progress = observed.json()
+    ref = account_ref(ACCOUNT)
+    with x.f.stores.database.read_snapshot() as db:
+        state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
+        coverage, window = _coverage(db, ref, state)
+        ranking, evidence = _read_pages(db, ref, _subject_page_request(subject_id=None))
+    assert progress['scan_complete'] and coverage['scan_complete']
+    assert progress['current_publication_id'] == state['publication_id']
+    assert progress['source_revision'] == state['source_revision']
+    assert progress['discovered'] == progress['assessed'] == coverage['complete_messages'] == 2
+    assert progress['pending'] == progress['running'] == coverage['pending_messages'] == 0
+    assert progress['partly_read'] == coverage['partial_messages'] == 0
+    assert ranking['items'][0]['supporting_senders'] == evidence['total'] == 2
+    assert window.end.timestamp() == evidence['items'][0]['sent_at'] > state['cut_at']
+    assert x.f.clock.now == now

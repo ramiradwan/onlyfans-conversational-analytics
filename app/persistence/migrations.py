@@ -577,7 +577,7 @@ class MigrationRunner:
                     ContributionRepository.verify_capacity_in(connection)
                 except ValueError as error:
                     raise MigrationError("durable result capacity verification failed") from error
-            elif migration.name in ("findings_capacity", "findings_reports"):
+            elif migration.name in ("findings_capacity", "findings_reports", "report_subjects"):
                 try:
                     values = _checked_capacity_rows(connection, 'analytics_capacity',
                                                     creating_version=migration.version)

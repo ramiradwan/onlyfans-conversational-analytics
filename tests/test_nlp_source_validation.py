@@ -210,10 +210,14 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     assert after_stamp[2] != before_stamp[2] and after_stamp[3] == before_stamp[3]
     def signature_digest(values):
         return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    literal_tables = ('nlp_literal_accounts',)
-    literal_tracking = {f'generation_content_{table}_{event}'
-                        for table in literal_tables for event in ('insert', 'update', 'delete')}
-    literal_guards = {'nlp_literal_accounts_immutable', 'nlp_literal_accounts_replace_blocked'}
+    subject_tracking = {
+        'nlp_report_fan_coverage_insert', 'nlp_report_fan_coverage_delete', 'nlp_report_finding_check_source',
+        'nlp_report_finding_check_subject', 'nlp_subject_count_insert', 'nlp_subject_count_delete',
+        'nlp_subject_identity_immutable', 'nlp_subject_no_displacing_insert', 'nlp_subject_total_update',
+        'analytics_capacity_subject_insert', 'analytics_capacity_subject_delete',
+        'nlp_subject_sender_identity_immutable', 'nlp_subject_sender_no_displacing_insert',
+        'nlp_report_task_coverage_insert', 'nlp_report_task_coverage_delete',
+    }
     capacity = {'analytics_capacity_' + name for name in ('no_delete', 'no_replace', 'no_rename', 'apply',
                 'nlp_sources_key_immutable', 'nlp_accounts_no_displacing_update')}
     capacity |= {f'analytics_capacity_nlp_{table}_{event}' for table in
@@ -224,7 +228,7 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     queue = {'nlp_sources_attach_existing_job', 'nlp_jobs_attach_source', 'nlp_jobs_detach_source',
              'nlp_jobs_move_source', 'nlp_jobs_no_displacing_insert', 'nlp_jobs_no_displacing_update'}
     assert signatures.keys() - before_signatures.keys() == (
-        literal_tracking | literal_guards | capacity | queue)
+        subject_tracking | capacity | queue)
     with upgraded.read() as db:
         upgraded.verify_capacity_in(db)
         assert upgraded.scan_capacity(db)['source_rows'] == 512

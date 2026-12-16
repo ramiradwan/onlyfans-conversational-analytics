@@ -43,7 +43,7 @@ from app.models.insights import (
     FindingsResponse,
 )
 from app.services import insights_service
-from app.models.nlp_literals import LiteralFindingsRequest, LiteralFindingsResponse
+from app.models.nlp_literals import LITERAL_OFFSET_CEILING, LiteralFindingsRequest, LiteralFindingsResponse
 from app.models.question_evidence import ReportEvidenceReference
 from app.models.recurring_mentions import RecurringMentionsReport, RecurringMentionsRequest
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
@@ -325,28 +325,31 @@ async def get_literal_findings(request: Request, response: Response,
         request_version: str = Query(...), expected_publication_id: str = Query(...),
         start_date: str | None = None, end_date: str | None = None,
         direction: str = Query('all', pattern=r'^(all|inbound|outbound)$'),
-        evidence_offset: int = Query(0, ge=0, le=1_000_000), evidence_limit: int = Query(50, ge=1, le=100),
+        evidence_offset: int = Query(0, ge=0, le=LITERAL_OFFSET_CEILING), evidence_limit: int = Query(50, ge=1, le=100),
         conversation_ref: str | None = Query(None, pattern=r'^c1:[0-9a-f]{64}$'),
         category_task: str | None = None, category_id: str | None = None,
-        row_offset: int = Query(0, ge=0, le=100_000), row_limit: int = Query(50, ge=1, le=100),
-        node_id: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
+        row_offset: int = Query(0, ge=0, le=LITERAL_OFFSET_CEILING), row_limit: int = Query(50, ge=1, le=100),
+        subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991), filter_category_id: str | None = None,
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
     allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date', 'direction',
                'evidence_offset', 'evidence_limit', 'conversation_ref', 'category_task', 'category_id',
-               'row_offset', 'row_limit', 'node_id', 'expected_normalization_sha256'}
+               'row_offset', 'row_limit', 'subject_id', 'filter_category_id', 'expected_normalization_sha256'}
     try:
+        category = category_id if subject_id is not None else None
+        filter_id = filter_category_id if subject_id is not None or filter_category_id is not None else category_id
         if (any(key not in allowed or len(request.query_params.getlist(key)) != 1 for key in request.query_params)
-                or (category_task is None) != (category_id is None)):
+                or (category_task is None) != (filter_id is None)
+                or (subject_id is None and category_id is not None and filter_category_id is not None)):
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The findings request is invalid.')
         plan = LiteralFindingsRequest(request_version=request_version,
             expected_publication_id=expected_publication_id,
             start_date=_timestamp(start_date), end_date=_timestamp(end_date), direction=direction,
             evidence_offset=evidence_offset, evidence_limit=evidence_limit, conversation_ref=conversation_ref,
-            category_filter=None if category_task is None else {'task': category_task, 'category_id': category_id},
-            row_offset=row_offset, row_limit=row_limit, node_id=node_id,
+            category_filter=None if category_task is None else {'task': category_task, 'category_id': filter_id},
+            row_offset=row_offset, row_limit=row_limit, subject_id=subject_id, category_id=category,
             expected_normalization_sha256=expected_normalization_sha256)
         return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:
@@ -361,10 +364,10 @@ async def get_literal_findings(request: Request, response: Response,
 
 async def recurring_mentions(request: Request, response: Response,
         request_version: str = Query(...), expected_publication_id: str = Query(...),
-        phrase_id: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
+        subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        row_offset: int = Query(0, ge=0, le=100_000), row_limit: int = Query(50, ge=1, le=100),
-        evidence_offset: int = Query(0, ge=0, le=1_000_000), evidence_limit: int = Query(50, ge=1, le=100),
+        row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(50, ge=1, le=100),
+        evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(50, ge=1, le=100),
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
@@ -374,9 +377,9 @@ async def recurring_mentions(request: Request, response: Response,
         if any(key not in RecurringMentionsRequest.model_fields or len(params.getlist(key)) != 1 for key in params):
             raise ValueError('invalid_report_parameters')
         plan = RecurringMentionsRequest(request_version=request_version,
-            expected_publication_id=expected_publication_id, phrase_id=phrase_id,
-            expected_normalization_sha256=expected_normalization_sha256, row_offset=row_offset, row_limit=row_limit,
-            evidence_offset=evidence_offset, evidence_limit=evidence_limit)
+            expected_publication_id=expected_publication_id, subject_id=subject_id,
+            expected_normalization_sha256=expected_normalization_sha256, row_cursor=row_cursor, row_limit=row_limit,
+            evidence_cursor=evidence_cursor, evidence_limit=evidence_limit)
         return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:
         failure = _analytics_http_error(error)
@@ -443,7 +446,7 @@ async def get_observation_links(request: Request, response: Response,
         evidence_limit: int = Query(50, ge=1, le=100),
         conversation_ref: str | None = Query(None, pattern=r'^c1:[0-9a-f]{64}$'),
         category_task: str | None = None, category_id: str | None = None,
-        node_id: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
+        subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         expected_view_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         policy: RuntimePolicy = Depends(get_authenticated_account_session)):
@@ -451,15 +454,15 @@ async def get_observation_links(request: Request, response: Response,
     response.headers['Cache-Control'] = 'no-store'
     allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date',
                'direction', 'evidence_offset', 'evidence_limit', 'conversation_ref',
-               'category_task', 'category_id', 'node_id', 'expected_normalization_sha256',
+               'category_task', 'category_id', 'subject_id', 'expected_normalization_sha256',
                'expected_view_sha256'}
     try:
         if (any(key not in allowed or len(request.query_params.getlist(key)) != 1
                 for key in request.query_params)
-                or (category_task is None) != (category_id is None)
-                or (category_task is not None) == (node_id is not None)):
+                or category_id is None
+                or (category_task is not None) == (subject_id is not None)):
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'The findings request is invalid.')
-        focus = ({'kind': 'literal', 'node_id': node_id} if node_id is not None else
+        focus = ({'kind': 'literal', 'subject_id': subject_id, 'category_id': category_id} if subject_id is not None else
                  {'kind': 'category', 'selection': {'task': category_task, 'category_id': category_id}})
         plan = ObservationLinksRequest(request_version=request_version,
             expected_publication_id=expected_publication_id,

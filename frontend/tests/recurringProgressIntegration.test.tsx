@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import resultExample from '../../shared/nlp/application/v1/fixtures/enrollment-result.json';
 import viewExample from '../../shared/nlp/application/v1/fixtures/enrollment-view.json';
-import { normalization, phraseId, reportFixture } from './recurringMentionsFixture';
+import { normalization, subjectId, reportFixture } from './recurringMentionsFixture';
 import { expectedAccountRef } from '../src/analytics/questionContract';
 import { parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseRecurringProgress, type RecurringProgress } from '../src/analytics/recurringProgress';
@@ -132,6 +132,25 @@ describe('saved report progress', () => {
     expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Back to progress' })).toBeNull();
     expect(client.report).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the completed report with a saved quote after its cut', async () => {
+    const { client } = open({ ...progress, discovered: 2, running: 0, current_publication_id: identity.publication_id });
+    const future = new Date(Date.parse(identity.cut_at) + 60_000).toISOString();
+    client.report.mockImplementation(async request => {
+      const report = reportFixture(request);
+      report.coverage = { ...report.coverage!, eligible_messages: 2, uncertain_messages: 0 };
+      report.evidence_page.items[0].reference.sent_at = future;
+      report.effective_window.end = report.requested_window.end = future;
+      return parseRecurringReport(report, request);
+    });
+    await screen.findByText('Your full report is ready.');
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+    expect(screen.queryByText('Waiting for the saved report')).toBeNull();
+    expect(client.report).toHaveBeenCalledTimes(1);
+    const page = await client.report.mock.results[0].value;
+    expect(page.evidence_page.items[0].reference.sent_at).toBe(future);
+    expect(page.publication.cut_at).toBe(identity.cut_at);
   });
 
   it('holds a terminal read until its notification is acknowledged', async () => {
@@ -327,9 +346,9 @@ function finishedReport(request: RecurringReportRequest, phrase = 'item') {
   const result = reportFixture(request);
   result.coverage = { ...result.coverage!, eligible_messages: 4, complete_messages: 3 };
   if (phrase !== 'item') {
-    const id = `sha256:${'7'.repeat(64)}`;
-    result.row_page.items = result.row_page.items.map(row => ({ ...row, phrase_id: id, literal_key: phrase }));
-    result.evidence_page.items = result.evidence_page.items.map(item => ({ ...item, phrase_id: id }));
+    const id = 7;
+    result.row_page.items = result.row_page.items.map(row => ({ ...row, subject_id: id, literal_key: phrase }));
+    result.evidence_page.items = result.evidence_page.items.map(item => ({ ...item, subject_id: id, literal_key: phrase }));
   }
   return parseRecurringReport(result, request);
 }
@@ -420,7 +439,7 @@ describe('an early quote', () => {
   function omitReference(client: Client) {
     client.report.mockImplementationOnce(async request => {
       const report = reportFixture(request);
-      for (const item of report.evidence_page.items) item.phrase_id = `sha256:${'7'.repeat(64)}`;
+      for (const item of report.evidence_page.items) item.subject_id = 7;
       return parseRecurringReport(report, request);
     });
   }
@@ -436,7 +455,7 @@ describe('an early quote', () => {
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
     expect(client.report).toHaveBeenCalledTimes(2);
-    expect(client.report.mock.calls[1][0]).toMatchObject({ phraseId, normalization, baseline: { publication_id: identity.publication_id } });
+    expect(client.report.mock.calls[1][0]).toMatchObject({ subjectId, normalization, baseline: { publication_id: identity.publication_id } });
     expect(client.evidence).toHaveBeenCalledTimes(1);
   });
 

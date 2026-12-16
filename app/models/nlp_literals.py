@@ -7,27 +7,36 @@ from app.analytics.query_contracts import Count, QuestionRecord
 from app.models.question_evidence import FindingsPublication, ReportEvidenceReference
 from app.models.analytics import AnalyticsWindow, ConversationRef, Sha256Digest
 from app.models.insights import FindingsCategoryFilter, FindingsRequest, FindingsTask
+from app.models.recurring_mentions import SubjectId
 from app.nlp.contracts import Identifier
 from app.nlp.profiles import PolicyIdentity
 
 
+# The report admits 100,000 sources with at most 512 concept mentions each.
+LITERAL_OFFSET_CEILING = 51_200_000
+
+
 class LiteralFindingsRequest(FindingsRequest):
-    row_offset: Annotated[int, Field(strict=True, ge=0, le=100_000)] = 0
+    row_offset: Annotated[int, Field(strict=True, ge=0, le=LITERAL_OFFSET_CEILING)] = 0
+    evidence_offset: Annotated[int, Field(strict=True, ge=0, le=LITERAL_OFFSET_CEILING)] = 0
     row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
-    node_id: Sha256Digest | None = None
+    subject_id: SubjectId | None = None
+    category_id: Identifier | None = None
     expected_normalization_sha256: Sha256Digest | None = None
 
     @model_validator(mode='after')
     def pinned_pages(self):
         if self.conversation_offset != 0 or self.conversation_limit != 50:
             raise ValueError('literal reads do not page conversations')
-        if (self.node_id is not None or self.row_offset or self.evidence_offset or self.conversation_offset) and self.expected_normalization_sha256 is None:
+        if (self.subject_id is None) != (self.category_id is None):
+            raise ValueError('literal selection requires subject and category')
+        if (self.subject_id is not None or self.row_offset or self.evidence_offset or self.conversation_offset) and self.expected_normalization_sha256 is None:
             raise ValueError('literal publication required for selected values or pages')
         return self
 
 
 class LiteralFindingsRow(QuestionRecord):
-    node_id: Sha256Digest
+    subject_id: SubjectId
     type_id: Identifier
     category_id: Identifier
     display_label: Annotated[str, Field(min_length=1, max_length=256)]
@@ -57,7 +66,7 @@ class LiteralRowsPage(QuestionRecord):
 
 
 class LiteralEvidence(QuestionRecord):
-    node_id: Sha256Digest
+    subject_id: SubjectId
     category_id: Identifier
     assessment: Literal['complete', 'partial']
     reference: ReportEvidenceReference
@@ -91,7 +100,7 @@ class LiteralCoverage(QuestionRecord):
 
 
 class LiteralFindingsResponse(QuestionRecord):
-    schema_version: Literal['analytics-literals.v2'] = 'analytics-literals.v2'
+    schema_version: Literal['analytics-literals.v3'] = 'analytics-literals.v3'
     publication: FindingsPublication
     presentation: PolicyIdentity
     requested_window: AnalyticsWindow
@@ -99,7 +108,8 @@ class LiteralFindingsResponse(QuestionRecord):
     direction: Literal['all', 'inbound', 'outbound']
     conversation_ref: ConversationRef | None
     category_filter: FindingsCategoryFilter | None
-    node_id: Sha256Digest | None
+    subject_id: SubjectId | None
+    category_id: Identifier | None
     availability: Literal['available', 'unavailable']
     unavailable_reason: Literal['task_not_declared', 'not_prepared', 'capacity'] | None
     normalization_sha256: Sha256Digest | None
@@ -124,6 +134,8 @@ class LiteralFindingsResponse(QuestionRecord):
             raise ValueError('unavailable literal publication has results')
         if (self.unavailable_reason == 'task_not_declared') != (self.extraction is None):
             raise ValueError('literal task availability mismatch')
-        if self.node_id is not None and any(item.node_id != self.node_id for item in self.evidence_page.items):
+        if ((self.subject_id is None) != (self.category_id is None)
+                or any(self.subject_id is not None and (item.subject_id, item.category_id)
+                       != (self.subject_id, self.category_id) for item in self.evidence_page.items)):
             raise ValueError('literal evidence selection mismatch')
         return self

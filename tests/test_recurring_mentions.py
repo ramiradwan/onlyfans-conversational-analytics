@@ -56,21 +56,23 @@ def test_repeated_spans_and_separate_chats_require_distinct_incoming_senders(rea
 
     publication = _add_second_sender(ready)
     result = ready.resources.findings(ready.policy, _request(publication))
-    assert result.schema_version == "analytics-recurring-mentions.v2"
+    assert result.schema_version == "analytics-recurring-mentions.v3"
     assert result.requested_window.end - result.requested_window.start == timedelta(days=90)
     assert result.coverage.eligible_messages == 3  # The other incoming sender in chat-1 is unknown.
     assert result.coverage.partial_messages == 1
     row, = result.row_page.items
     assert (row.literal_key, row.supporting_senders, row.supporting_messages, row.occurrences) == ("echo", 2, 3, 5)
-    assert {entry.phrase_id for entry in result.evidence_page.items} == {row.phrase_id}
+    assert {entry.subject_id for entry in result.evidence_page.items} == {row.subject_id}
     assert len({entry.reference.message_ref for entry in result.evidence_page.items}) == 3
     for entry in result.evidence_page.items:
         exact = ready.resources.resolve(ready.policy, entry.reference)
         span = entry.reference.span
         assert exact.text[span.start:span.end] == row.literal_key
 
-    selected = _request(publication, phrase_id=row.phrase_id, expected_normalization_sha256=result.normalization_sha256,
-                        evidence_offset=2, evidence_limit=2)
+    selected = _request(publication, subject_id=row.subject_id, expected_normalization_sha256=result.normalization_sha256,
+                        evidence_limit=2)
+    first_quotes = ready.resources.findings(ready.policy, selected)
+    selected = selected.model_copy(update={'evidence_cursor': first_quotes.evidence_page.next_cursor})
     page = ready.resources.findings(ready.policy, selected)
     assert page.row_page == result.row_page and page.evidence_page.items == result.evidence_page.items[2:4]
     assert page.evidence_page.has_more

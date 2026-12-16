@@ -48,7 +48,7 @@ test('empty preview retains its outcome without spending admission', async () =>
     await ready(x.page, x.log, '/analytics');
     const recovery = x.page.locator('[data-journey-state="textanalysis.preview_recovery"]').filter({ hasText: 'confirmation' });
     await recovery.getByRole('button', { name: 'Check original preview', exact: true }).click();
-    await expect(x.page.getByText('The complete assessment produced no showable output; the preview was not spent.', { exact: true })).toBeVisible();
+    await expect(x.page.getByText('The completed assessment found nothing to show. The preview is still available.', { exact: true })).toBeVisible();
     await expect(x.page.locator('[data-journey-state="textanalysis.preview_terminal"]')).toBeVisible();
     const after = await stats(x.page);
     check(after.engine.analyze_count === terminal.engine.analyze_count && after.canonical.preview_outputs === 0

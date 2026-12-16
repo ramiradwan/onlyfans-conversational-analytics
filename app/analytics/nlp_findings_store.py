@@ -20,7 +20,7 @@ MAX_PENDING = 256
 PAGE_SIZE = 64
 MAX_JOB_SECONDS = 120
 MAX_RECORD_STORAGE = 256 * 1024 * 1024
-MAX_SNAPSHOT_STORAGE = 64 * 1024 * 1024
+MAX_COMMITTED_CHILDREN_PER_MESSAGE = 1
 MAX_LOCATORS = 100_000
 MAX_ACCOUNTS = 16
 
@@ -163,8 +163,6 @@ class FindingsStore:
             db.execute('DELETE FROM nlp_jobs WHERE account_ref=?',(ref,))
         if intent is not None:
             db.execute('UPDATE nlp_accounts SET dependency_intent=? WHERE account_ref=?', (intent, ref))
-        db.execute('INSERT INTO nlp_literal_accounts SELECT ?,? WHERE NOT EXISTS '
-                   '(SELECT 1 FROM nlp_literal_accounts WHERE account_ref=?)', (ref, uuid4().hex, ref))
 
     def selection_completed(self, account_id, intent, digest):
         with self.database.read() as db:

@@ -46,7 +46,7 @@ def test_observation_query_rejects_unknown_duplicate_and_ambiguous_focus(closed_
     base = {**PINS,
             'category_task': 'message_topics', 'category_id': 'topic.synthetic'}
     invalid = [
-        {'node_id': DIGEST}, {'category_task': 'unknown'}, {'category_id': ''},
+        {'subject_id': 5}, {'category_task': 'unknown'}, {'category_id': ''},
         {'focus': '{}'}, {'creator_account_id': 'other'}, {'row_offset': 0},
         {'conversation_offset': 0}, {'view': 'grouped'}, {'evidence_limit': 101},
         {'evidence_offset': -1}, {'start_date': '2026-10-01'},
@@ -74,7 +74,7 @@ def test_observation_query_rejects_unknown_duplicate_and_ambiguous_focus(closed_
         rejected({k: v for k, v in base.items() if k not in omitted})
     for key in base:
         rejected(list(base.items()) + [(key, base[key])])
-    literal = {**PINS, 'node_id': DIGEST}
+    literal = {**PINS, 'subject_id': 5}
     rejected(literal)
     dispatcher.assert_not_called()
 
@@ -105,7 +105,7 @@ def test_observation_validation_wrapper_preserves_typed_openapi_and_other_routes
 @pytest.mark.parametrize('focus', [
     {'category_task': 'message_topics', 'category_id': 'topic.synthetic'},
     {'category_task': 'concept_mentions', 'category_id': 'concept.synthetic'},
-    {'node_id': DIGEST, 'expected_normalization_sha256': DIGEST},
+    {'subject_id': 5, 'category_id': 'concept.synthetic', 'expected_normalization_sha256': DIGEST},
 ])
 async def test_observation_parser_constructs_exact_focus_without_unused_fields(monkeypatch, focus):
     actual_policy, result = policy(), object()
@@ -113,7 +113,7 @@ async def test_observation_parser_constructs_exact_focus_without_unused_fields(m
     monkeypatch.setattr(insights_service, 'fetch_findings', dispatcher)
     parameters = dict(**PINS,
         start_date=None, end_date=None, direction='all', evidence_offset=0, evidence_limit=50,
-        conversation_ref=None, category_task=None, category_id=None, node_id=None,
+        conversation_ref=None, category_task=None, category_id=None, subject_id=None,
         expected_normalization_sha256=None, expected_view_sha256=None) | focus
     query = {k: v for k, v in parameters.items() if v is not None}
     request = Request({'type': 'http', 'query_string': urlencode(query).encode(), 'headers': []})
@@ -122,9 +122,9 @@ async def test_observation_parser_constructs_exact_focus_without_unused_fields(m
     assert response.headers['cache-control'] == 'no-store'
     actual, plan = dispatcher.call_args.args
     assert actual is actual_policy
-    assert plan.focus.kind == ('literal' if 'node_id' in focus else 'category')
-    if 'node_id' in focus:
-        assert plan.focus.node_id == focus['node_id']
+    assert plan.focus.kind == ('literal' if 'subject_id' in focus else 'category')
+    if 'subject_id' in focus:
+        assert plan.focus.subject_id == focus['subject_id']
     else:
         assert plan.focus.selection.task == focus['category_task']
         assert plan.focus.selection.category_id == focus['category_id']
@@ -149,7 +149,7 @@ def test_observation_http_reads_topic_and_literal_sources_without_writes_or_reco
     assert topic.status_code == 200, topic.text
     assert topic.headers['cache-control'] == 'no-store'
     topic_body = topic.json()
-    assert topic_body['schema_version'] == 'analytics-observation-links.v2'
+    assert topic_body['schema_version'] == 'analytics-observation-links.v3'
     assert topic_body['normalization_status'] == 'not_required'
     assert topic_body['link_page']['total'] == 3
     assert all(item['kind'] == 'message_topic' and item['reference']['span'] is None
@@ -162,8 +162,8 @@ def test_observation_http_reads_topic_and_literal_sources_without_writes_or_reco
                      if item['reference']['span']['start'] == 7)
     source = client.post('/api/v1/insights/questions/evidence', json=reference)
     assert source.status_code == 200 and source.json()['text'][7:11] == 'echo'
-    node = body['link_page']['items'][0]['target']['node_id']
-    literal = client.get(PATH, params=base | {'node_id': node,
+    node = body['link_page']['items'][0]['target']['subject_id']
+    literal = client.get(PATH, params=base | {'subject_id': node, 'category_id': 'concept.synthetic',
         'expected_normalization_sha256': body['normalization_sha256']})
     assert literal.status_code == 200, literal.text
     assert literal.json()['link_page']['total'] == 5

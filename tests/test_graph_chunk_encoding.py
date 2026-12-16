@@ -216,13 +216,14 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
             current_schema = {(row[0], row[1]): row[2] for row in connection.execute(
                 'SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL')}
             added = current_schema.keys() - schema32.keys()
-            expected_tables = {'nlp_literal_accounts', 'nlp_enrollment_reconciliation', 'analytics_capacity'}
+            expected_tables = {'nlp_enrollment_reconciliation', 'analytics_capacity', 'nlp_subjects', 'nlp_subject_senders',
+                               'nlp_subject_totals', 'nlp_report_fan_coverage', 'nlp_report_task_coverage', 'sqlite_sequence'}
             expected_tables.update({'nlp_report_state', 'nlp_report_sources', 'nlp_report_findings',
                                     'nlp_queue_positions'})
             assert {name for kind, name in added if kind == 'table'} == expected_tables
             assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
-            assert len(added) == 51 and sum(kind == 'trigger' for kind, _ in added) == 31
-            assert sum(kind == 'index' for kind, _ in added) == 12
+            assert len(added) == 72 and sum(kind == 'trigger' for kind, _ in added) == 41
+            assert sum(kind == 'index' for kind, _ in added) == 18
             removed = schema32.keys() - current_schema.keys()
             retired = {'nlp_record_bindings', 'nlp_generation_refs', 'nlp_snapshot_source_pages',
                        'nlp_snapshot_members', 'nlp_records', 'nlp_reclamation_cursor', 'nlp_snapshots',
@@ -250,9 +251,9 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                 expected[key] = expected[key].replace(anchor, ', ' + columns + anchor)
             assert {key: current_schema[key] for key in expected} == expected
             # Includes retirement of disposable snapshots and the obsolete erasure cursors.
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 127
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 175
             assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
-                'account_rows': 0, 'source_rows': 0, 'record_bytes': 0, 'snapshot_bytes': 0,
+                'account_rows': 0, 'source_rows': 0, 'record_bytes': 0,
                 'literal_bytes': 0, 'report_rows': 0,
             }
             assert connection.execute('SELECT count(*) FROM nlp_enrollment_reconciliation').fetchone()[0] == 0

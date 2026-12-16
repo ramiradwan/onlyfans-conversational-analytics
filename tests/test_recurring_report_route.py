@@ -188,14 +188,14 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
     expected = maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, scheduled, _):
         params = _pin(client)
-        first = client.get(REPORT, params=dict(params, row_limit=2, evidence_limit=2))
+        first = client.get(REPORT, params=dict(params, row_limit=1, evidence_limit=2))
         assert first.status_code == 200 and first.headers['cache-control'] == 'no-store'
         result = first.json()
-        assert result['schema_version'] == 'analytics-recurring-mentions.v2'
+        assert result['schema_version'] == 'analytics-recurring-mentions.v3'
         assert result['publication'] == client.get(PUBLICATION).json()['publication']
         assert result['normalization_sha256'] == 'sha256:' + nlp_literals.POLICY.sha256
-        assert [(r['phrase_id'], r['literal_key'], r['supporting_senders'],
-                 r['supporting_messages'], r['occurrences']) for r in result['row_page']['items']] == expected['rows'][:2]
+        assert [(r['literal_key'], r['supporting_senders'],
+                 r['supporting_messages'], r['occurrences']) for r in result['row_page']['items']] == [row[1:] for row in expected['rows'][:1]]
         assert result['coverage'] == expected['coverage']
         ref = result['evidence_page']['items'][0]['reference']
         assert ref['report_publication'] == params['expected_publication_id']
@@ -203,8 +203,8 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
         assert opened.status_code == 200 and opened.json()['reference'] == ref
         assert client.post(EVIDENCE, json=dict(ref, report_publication=uuid4().hex)).status_code == 404
         assert client.post(EVIDENCE, json={k:v for k,v in ref.items() if k != 'report_publication'}).status_code == 404
-        assert client.get(REPORT, params=dict(params, row_offset=2)).status_code == 422
-        page = dict(params, row_offset=2, expected_normalization_sha256=result['normalization_sha256'])
+        assert client.get(REPORT, params=dict(params, row_cursor=result['row_page']['next_cursor'])).status_code == 422
+        page = dict(params, row_cursor=result['row_page']['next_cursor'], expected_normalization_sha256=result['normalization_sha256'])
         second = client.get(REPORT, params=page)
         assert second.status_code == 200 and second.json()['publication'] == result['publication']
         assert not scheduled
@@ -274,17 +274,18 @@ def test_operator_pages_share_one_publication_and_exact_evidence(env, tmp_path, 
             filtered = get(**category)
             assert filtered['tasks'] == summary['tasks']
             links = get('/observations', **category)
-            assert links['schema_version'] == 'analytics-observation-links.v2'
+            assert links['schema_version'] == 'analytics-observation-links.v3'
             assert links['support']['supporting_messages'] == row['supporting_messages']
             for hit in links['link_page']['items']:
                 assert hit['target']['category_id'] == row['category_id']
                 assert hit['provenance']['publication_id'] == publication['publication_id']
                 assert (hit['reference']['span'] is None) == (task['task'] == 'message_topics')
         literals = get('/literals')
-        assert literals['schema_version'] == 'analytics-literals.v2'
+        assert literals['schema_version'] == 'analytics-literals.v3'
         node = literals['row_page']['items'][0]
-        focus = dict(node_id=node['node_id'], expected_normalization_sha256=literals['normalization_sha256'])
-        selected = get('/literals', **focus)
+        focus = dict(subject_id=node['subject_id'], category_id=node['category_id'], expected_normalization_sha256=literals['normalization_sha256'])
+        selected = get('/literals', subject_id=node['subject_id'], category_id=node['category_id'],
+                       expected_normalization_sha256=literals['normalization_sha256'])
         links = get('/observations', **focus, evidence_limit=1)
         assert selected['evidence_page']['total'] == links['link_page']['total'] == node['occurrences']
         assert links['link_page']['items'][0]['reference'] == selected['evidence_page']['items'][0]['reference']

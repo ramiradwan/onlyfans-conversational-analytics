@@ -20,6 +20,10 @@ def normalize_literal_key(surface: str) -> str:
     return unicodedata.normalize("NFC", surface.strip())
 
 
+def subject_key(exact: str) -> str:
+    return unicodedata.normalize("NFC", exact.casefold())
+
+
 def _digest(domain: str, *parts: str) -> str:
     encoded = bytearray()
     for part in (domain, *parts):
@@ -55,13 +59,6 @@ class LiteralNode(BoundedDescriptor):
         if self.node_id != expected:
             raise ValueError("literal node identity mismatch")
         return self
-
-
-def provisional_literal_node(account_namespace: str, type_id: str, surface: str) -> LiteralNode:
-    """Namespace is caller-retained account state, never derived from the text."""
-    key = normalize_literal_key(surface)
-    return LiteralNode(account_namespace=account_namespace, type_id=type_id, literal_key=key,
-                       node_id=_digest("nlp-literal-node.v1", account_namespace, KEY_SCHEMA, type_id, key))
 
 
 def literal_type_id(task_contract: str, taxonomy: PolicyIdentity, category_id: str) -> str:

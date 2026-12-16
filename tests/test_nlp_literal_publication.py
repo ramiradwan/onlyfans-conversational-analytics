@@ -1,4 +1,4 @@
-"""Literal namespace ownership and synthetic unicode adapter."""
+"""Subject ownership and synthetic unicode adapter."""
 import json
 
 import pytest
@@ -31,7 +31,7 @@ class LiteralAdapter(ConformanceAdapter):
         return json.dumps(value).encode()
 
 
-def test_namespace_survives_rebuild_and_rotates_on_account_erasure(env):
+def test_subjects_are_owned_by_their_account_and_erased(env):
     from tests.test_report_erasure_owner import finish
 
     x = env(messages=MESSAGES[:1])
@@ -41,21 +41,20 @@ def test_namespace_survives_rebuild_and_rotates_on_account_erasure(env):
     store.select('creator.other', x.profile)
     ref = account_ref(ACCOUNT)
     with store.database.transaction() as db:
-        keys = dict(db.execute('SELECT account_ref,namespace FROM nlp_literal_accounts'))
-        assert keys[ref] != keys[account_ref('creator.other')]
-        assert db.execute('SELECT literal_namespace FROM nlp_report_state').fetchone()[0] == keys[ref]
-        before = {r[0] for r in db.execute('SELECT node_id FROM nlp_report_findings WHERE node_id IS NOT NULL')}
+        by_account = {
+            row[0] for row in db.execute('SELECT DISTINCT account_ref FROM nlp_subjects')}
+        assert by_account == {ref}
+        before = dict(db.execute('SELECT key,id FROM nlp_subjects WHERE account_ref=?', (ref,)))
         assert before
         db.execute('DELETE FROM nlp_report_state')
     maintained(x, x.cut)
     with store.database.read() as db:
-        assert {r[0] for r in db.execute('SELECT node_id FROM nlp_report_findings WHERE node_id IS NOT NULL')} == before
+        after = dict(db.execute('SELECT key,id FROM nlp_subjects WHERE account_ref=?', (ref,)))
+        assert after.keys() == before.keys()
+        assert min(after.values()) > max(before.values())
     assert finish(x, whole=True)
-    store.select(ACCOUNT, x.profile)
     with store.database.read() as db:
-        after = dict(db.execute('SELECT account_ref,namespace FROM nlp_literal_accounts'))
-    assert after[ref] != keys[ref]
-    assert after[account_ref('creator.other')] == keys[account_ref('creator.other')]
+        assert not db.execute('SELECT 1 FROM nlp_subjects WHERE account_ref=?', (ref,)).fetchone()
 
 
 def test_taxonomy_is_part_of_literal_type_identity(env):

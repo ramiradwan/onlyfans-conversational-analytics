@@ -5,7 +5,7 @@ import { FindingsClientError } from '../analytics/findingsClient';
 import type { FindingsCategoryFilter, FindingsDirection } from '../analytics/findingsContract';
 import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
 import { createLiteralsClient, type LiteralsClient } from '../analytics/literalsClient';
-import { literalKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
+import { literalKey, subjectKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState'>;
@@ -24,10 +24,10 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
   const abort = () => { sequence += 1; controller?.abort(); controller = null; };
   const current = (id: number) => Boolean(selected && id === sequence);
   function invalidate() { abort(); store.setState({ result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null }); }
-  async function read(rowOffset = 0, evidenceOffset = 0, node: string | null = null) {
+  async function read(rowOffset = 0, evidenceOffset = 0, subject: number | null = null, category: string | null = null) {
     if (!selected || !account) return;
     const prior = store.getState().result;
-    const request: LiteralsRequest = { ...selected, row_offset: rowOffset, evidence_offset: evidenceOffset, node_id: node };
+    const request: LiteralsRequest = { ...selected, row_offset: rowOffset, evidence_offset: evidenceOffset, subject_id: subject, category_id: category };
     const accountId = account; abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
     store.setState({ status: 'loading', result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, message: null });
     try {
@@ -36,7 +36,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       const result = await api.read(request, signal); if (!current(id)) return;
       const identity = literalsSnapshot(result);
       if (snapshot !== null && snapshot !== identity) throw new Error('Literal publication changed');
-      if (request.expected_normalization_sha256 !== null && prior && prior.node_id === node
+      if (request.expected_normalization_sha256 !== null && prior && prior.subject_id === subject && prior.category_id === category
         && prior.evidence_page.total !== result.evidence_page.total) throw new Error('Evidence changed');
       snapshot = identity;
       selected = { ...request, expected_normalization_sha256: result.normalization_sha256 };
@@ -53,26 +53,33 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     invalidate(); contextKey = key; snapshot = null; account = next.creatorAccountId;
     selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
       ? { baseline: structuredClone(baseline), direction, conversation_ref: conversation, category_filter: category ? { ...category } : null,
-        row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, node_id: null, expected_normalization_sha256: null } : null;
+        row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, subject_id: null, category_id: null, expected_normalization_sha256: null } : null;
     store.setState({ ...initial, binding, status: selected ? 'idle' : 'unavailable', message: selected ? null : 'Literal values are unavailable for the current analytics view.' });
     if (activated && selected) void read();
   }
   function load() { activated = true; snapshot = null; if (selected) selected = { ...selected, expected_normalization_sha256: null }; return read(); }
-  function pageRows(offset: number) { const r = store.getState().result; if (r) return read(offset, 0, r.node_id); }
-  function pageEvidence(offset: number) { const r = store.getState().result; if (r) return read(r.row_page.offset, offset, r.node_id); }
-  function selectValue(node: string | null) { const r = store.getState().result; if (r?.availability === 'available' && (node === null || r.row_page.items.some((v) => v.node_id === node))) return read(r.row_page.offset, 0, node); }
+  function pageRows(offset: number) { const r = store.getState().result; if (r) return read(offset, 0, r.subject_id, r.category_id); }
+  function pageEvidence(offset: number) { const r = store.getState().result; if (r) return read(r.row_page.offset, offset, r.subject_id, r.category_id); }
+  function selectValue(subject: number | null, category: string | null = null) {
+    const r = store.getState().result;
+    if (r?.availability === 'available' && (subject === null
+      || r.row_page.items.some((v) => v.subject_id === subject && v.category_id === category))) {
+      return read(r.row_page.offset, 0, subject, category);
+    }
+  }
   async function openSource(reference: QuestionEvidence) {
     const result = store.getState().result;
     const finding = result?.evidence_page.items.find((v) => evidenceKey(v.reference) === evidenceKey(reference));
     if (!result || !finding) return;
-    const row = result.row_page.items.find((v) => v.node_id === finding.node_id);
+    const row = result.row_page.items.find((v) => v.subject_id === finding.subject_id && v.category_id === finding.category_id);
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
     store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null });
     try {
       const source = parseSourceEvidence(await api.evidence(reference, signal), reference);
       if (!current(id)) return;
       if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new Error('Direction changed');
-      if (row && literalKey(Array.from(source.text).slice(reference.span!.start, reference.span!.end).join('')) !== row.literal_key) throw new Error('Literal changed');
+      if (row && subjectKey(literalKey(Array.from(source.text).slice(reference.span!.start, reference.span!.end).join('')))
+        !== subjectKey(row.literal_key)) throw new Error('Literal changed');
       store.setState({ source, sourceLoading: false });
     } catch { if (current(id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: 'This source message could not be verified. Refresh the saved values before trying again.' }); }
   }

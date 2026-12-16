@@ -334,7 +334,7 @@ export async function assertSummary(page, envelope, scenario) {
     await expect(section.getByText(`${wanted.supporting_conversations} supporting conversations · ${wanted.supporting_messages} distinct messages${kind === 'mention_category' ? ` · ${wanted.occurrences} exact occurrences` : ''}.`, { exact: true })).toBeVisible();
     if (wanted.additional_categories === null) {
       await expect(section.getByText(/additional .* categories in the fully assessed frozen scope/)).toHaveCount(0);
-      await expect(section.getByText('Ranked by observed support in the assessed portion; the full ranking is unavailable.', { exact: true })).toBeVisible();
+      await expect(section.getByText('The ranking uses observed support in the assessed messages. A full ranking is unavailable.', { exact: true })).toBeVisible();
     } else {
       await expect(section.getByText(`+${wanted.additional_categories} additional ${kind === 'mention_category' ? 'mention' : 'topic'} categories in the fully assessed frozen scope.`, { exact: true })).toBeVisible();
       await expect(section.getByText('Ranked across the entire frozen scope.', { exact: true })).toBeVisible();

@@ -42,9 +42,9 @@
       "sha256": "bfac314fefdc07451af1792a81cbaeda24a9363f7d4d4b7ff2938c4231ea7e36"
     },
     "selection_policy": {
-      "policy_id": "text-analysis-recurring-mentions-preview-selection.v1",
-      "revision": "1",
-      "sha256": "b4b7db4c4ff91fa0971b5d5a2f0b1bf523b657a09b197952ab7987a684580630"
+      "policy_id": "text-analysis-recurring-mentions-preview-selection.v2",
+      "revision": "2",
+      "sha256": "7f5e085d04b26022040ea19b2a3ddb0b55bf47ef972fdf35db222eaf962d0caf"
     },
     "output_profile": "urn:bridge-clean:text-analysis-preview-output-policy:v1",
     "output_version": 1
@@ -56,9 +56,9 @@
     "input_inventory_sha256": "36e1300edd4e8fdd634322c01a466b4353ae2f927381cc72569c45109d142226",
     "profile_sha256": "fecb7782ae8d66b5176c24b18d06c61d7acb9abf34de652a67407b8986aee13b",
     "selection_policy": {
-      "policy_id": "text-analysis-recurring-mentions-preview-selection.v1",
-      "revision": "1",
-      "sha256": "b4b7db4c4ff91fa0971b5d5a2f0b1bf523b657a09b197952ab7987a684580630"
+      "policy_id": "text-analysis-recurring-mentions-preview-selection.v2",
+      "revision": "2",
+      "sha256": "7f5e085d04b26022040ea19b2a3ddb0b55bf47ef972fdf35db222eaf962d0caf"
     },
     "schema_version": "text-analysis-preview.v2",
     "source_count": 2,
