@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import hashlib
 import json
 from pathlib import Path
 import random
 from uuid import UUID, uuid4
+import zlib
 
 import pytest
 
@@ -17,12 +18,13 @@ from app.analytics.nlp_findings_store import source_binding
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.core.config import settings
 from app.models.knowledge_contributions import (
-    CapabilityBinding, InputIdentity, JobSpec, SourceMemberSpec, inventory_digest, members_digest,
+    AttemptToken, CapabilityBinding, InputIdentity, JobSpec, SourceMemberSpec, inventory_digest, members_digest,
 )
 from app.nlp import v2
-from app.nlp.profiles import read_profile
-from app.persistence.backup import backup_canonical_database, verify_backup
-from app.persistence.contributions import ContributionRepository
+from app.nlp.profiles import canonical_bytes, read_profile
+from app.persistence import sqlite_api
+from app.persistence.backup import SQLiteBackupError, backup_canonical_database, restore_backup, restore_backup_pair, verify_backup
+from app.persistence.contributions import ContributionRepository, retire_expired, retire_scope, storage_high_water
 from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
@@ -85,6 +87,18 @@ def current_data(tmp_path):
     yield from make_data(tmp_path, datetime.now(timezone.utc))
 
 
+@pytest.fixture
+def fractional_data(tmp_path):
+    now = datetime.now(timezone.utc).replace(microsecond=250) - timedelta(seconds=1)
+    yield from make_data(tmp_path, now)
+
+
+@pytest.fixture
+def late_fraction_data(tmp_path):
+    now = datetime.now(timezone.utc).replace(microsecond=999999) - timedelta(seconds=1)
+    yield from make_data(tmp_path, now)
+
+
 def create(data):
     _, repo, spec, members, profile, _, policy = data
     return repo.create_job(spec, members, profile_bytes=profile.model_dump_json().encode(), policy=policy)
@@ -97,6 +111,958 @@ def seal(data):
     for ordinal, frame in enumerate(frames):
         repo.stage_member(token, ordinal, frame, policy=policy)
     return token, repo.commit(token, policy=policy)
+
+
+@pytest.fixture
+def compact(current_data):
+    return stage_compact(current_data)
+
+
+def stage_compact(data):
+    create(data)
+    _, repo, spec, _, _, frames, policy = data
+    token = repo.claim_attempt(spec.job_id, expected_fence=0, lease_seconds=60, policy=policy)
+    for ordinal, frame in enumerate(frames):
+        repo.stage_member(token, ordinal, frame, policy=policy)
+    return data, token
+
+
+def insert_compact_row(db, table, values, *, replace=False):
+    insert = 'INSERT OR REPLACE' if replace else 'INSERT'
+    db.execute(f'{insert} INTO {table} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})',
+               tuple(values.values()))
+
+
+def compact_header(db, compact):
+    (fixture, _, spec, members, profile, _, _), token = compact
+    job = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=?', (spec.job_id,)).fetchone()
+    now = fixture.clock.now.timestamp()
+    return dict(job_id=spec.job_id, contribution_id=spec.contribution_id, installation_id=spec.installation_id,
+                organization_id=spec.organization_id, creator_account_id=spec.creator_account_id,
+                account_ref=members[0].source.account_scope if members else 'unused-empty-group-ref',
+                spec_sha256=job['spec_sha256'],
+                spec_z=zlib.compress(job['spec']), profile_sha256=profile.identity_digest(), authorization_epoch=1,
+                sealing_attempt_fence=token.attempt_fence, sealing_job_attempt_id=token.job_attempt_id,
+                member_count=len(members), source_valid_until=now + 90 if members else None,
+                created_at=job['created_at'], sealed_at=now,
+                manifest_sha256='1' * 64, seal_sha256='2' * 64)
+
+
+def compact_profile(db, compact):
+    profile = compact[0][4]
+    digest = profile.identity_digest()
+    if not db.execute('SELECT 1 FROM knowledge_result_profiles WHERE digest=?', (digest,)).fetchone():
+        insert_compact_row(db, 'knowledge_result_profiles', dict(digest=digest, document=canonical_bytes(profile)))
+
+
+def compact_member(db, compact, ordinal):
+    (_, _, spec, members, profile, frames, _), _ = compact
+    row = db.execute('SELECT s.participant_id,m.identity,m.producing_attempt_fence,m.producing_job_attempt_id '
+                     'FROM knowledge_sources s JOIN knowledge_members m USING(job_id,ordinal) '
+                     'WHERE job_id=? AND ordinal=?', (spec.job_id, ordinal)).fetchone()
+    member = members[ordinal]
+    payload = json.loads(frames[ordinal])
+    payload.pop('profile')
+    payload.update(schema_version='nlp-result.v4', profile_sha256=profile.identity_digest())
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    return dict(job_id=spec.job_id, ordinal=ordinal, creator_account_id=spec.creator_account_id,
+                conversation_id=member.location.conversation_id, message_id=member.location.message_id,
+                participant_id=row['participant_id'], source_ref=member.source.source_ref,
+                source_version=member.source.source_version, source_revision=member.source_revision,
+                text_sha256=member.text_sha256, source_member_sha256=json.loads(row['identity'])['source_member_sha256'],
+                record_sha256=hashlib.sha256(raw).hexdigest(),
+                producing_attempt_fence=row['producing_attempt_fence'],
+                producing_job_attempt_id=row['producing_job_attempt_id'], payload=raw)
+
+
+def insert_compact(db, compact, *, cleanup=True):
+    compact_profile(db, compact)
+    header = compact_header(db, compact)
+    insert_compact_row(db, 'knowledge_seals', header)
+    for ordinal in range(header['member_count']):
+        insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
+    if cleanup:
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (header['job_id'],))
+    return header
+
+
+@pytest.mark.parametrize('foreign', (False, True))
+def test_seal_rejects_missing_or_foreign_attempt(compact, foreign):
+    (_, repo, spec, members, profile, _, policy), _ = compact
+    attempt_id = str(uuid4())
+    if foreign:
+        other_id = str(uuid4())
+        other = spec.model_copy(update=dict(job_id=other_id, request_id=other_id, contribution_id=str(uuid4())))
+        repo.create_job(other, members, profile_bytes=canonical_bytes(profile), policy=policy)
+        attempt_id = repo.claim_attempt(other_id, expected_fence=0, lease_seconds=60, policy=policy).job_attempt_id
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        header = compact_header(db, compact)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
+            insert_compact_row(db, 'knowledge_seals', dict(header, sealing_job_attempt_id=attempt_id))
+
+
+@pytest.mark.parametrize('fault', ('owner', 'fence', 'before_claim', 'lease'))
+def test_seal_rejects_stale_owner_fence_and_lease(compact, fault):
+    (_, repo, spec, *_), token = compact
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        header = compact_header(db, compact)
+        if fault == 'owner':
+            db.execute('UPDATE knowledge_jobs SET job_attempt_id=? WHERE job_id=?', (str(uuid4()), spec.job_id))
+        elif fault == 'fence':
+            db.execute('UPDATE knowledge_jobs SET attempt_fence=attempt_fence+1 WHERE job_id=?', (spec.job_id,))
+        elif fault == 'before_claim':
+            header['sealed_at'] -= 1
+        else:
+            header.update(sealed_at=token.lease_expires_at)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
+            insert_compact_row(db, 'knowledge_seals', header)
+
+
+@pytest.mark.parametrize('future', (False, True))
+def test_future_or_missing_producer_refused(compact, future):
+    (_, repo, spec, *_), token = compact
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        insert_compact_row(db, 'knowledge_seals', compact_header(db, compact))
+        attempt = str(uuid4())
+        if future:
+            fence = token.attempt_fence + 1
+            db.execute('INSERT INTO knowledge_attempts VALUES (?,?,?,?)',
+                       (spec.job_id, fence, attempt, token.lease_expires_at))
+            staged = dict(db.execute('SELECT * FROM knowledge_members WHERE job_id=? AND ordinal=0',
+                                     (spec.job_id,)).fetchone())
+            db.execute('DELETE FROM knowledge_members WHERE job_id=? AND ordinal=0', (spec.job_id,))
+            insert_compact_row(db, 'knowledge_members',
+                               dict(staged, producing_attempt_fence=fence, producing_job_attempt_id=attempt))
+        row = dict(compact_member(db, compact, 0), producing_job_attempt_id=attempt)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
+            insert_compact_row(db, 'knowledge_results', row)
+
+
+def licensed_receipt(db, compact, *, authority='license', state='committed', context=b'{}', enrollment_id=None):
+    (_, _, spec, *_), _ = compact
+    header = compact_header(db, compact)
+    insert_compact_row(db, 'text_analysis_intents',
+                       dict(job_id=spec.job_id, contribution_id=spec.contribution_id,
+                            installation_id=spec.installation_id, external_key=spec.job_id if enrollment_id is None else None,
+                            creator_account_id=spec.creator_account_id, principal_id='synthetic',
+                            authority_kind=authority, reference_id='synthetic', compact_jws_sha256='1' * 64,
+                            context=context, meaning_sha256='2' * 64, spec_sha256=header['spec_sha256'],
+                            scope_sha256='3' * 64, parameter_sha256='4' * 64, state=state,
+                            enrollment_id=enrollment_id, slot_sha256='5' * 64 if enrollment_id else None,
+                            preview_selection_policy=b'{}' if authority == 'preview' else None,
+                            confirmation=b'{}', created_at=header['created_at']))
+
+
+def begin_compact_seal(db, compact, **overrides):
+    compact_profile(db, compact)
+    header = dict(compact_header(db, compact), **overrides)
+    insert_compact_row(db, 'knowledge_seals', header)
+    return header
+
+
+def revisions(db):
+    return tuple(db.execute('SELECT change_revision,safety_revision,contribution_revision '
+                            'FROM analytics_change_heads WHERE creator_account_id=?', (ACCOUNT,)).fetchone())
+
+
+def revision_delta(before, after):
+    return tuple(end - start for start, end in zip(before, after, strict=True))
+
+
+def replace_claim_time(db, attempt, claimed_at):
+    db.execute('PRAGMA defer_foreign_keys=ON')
+    db.execute('DELETE FROM knowledge_attempts WHERE job_id=? AND attempt_fence=?',
+               (attempt.job_id, attempt.attempt_fence))
+    db.execute('INSERT INTO knowledge_attempts VALUES (?,?,?,?)',
+               (attempt.job_id, attempt.attempt_fence, attempt.job_attempt_id, claimed_at))
+
+
+def reclaim_compact(compact):
+    (f, repo, spec, *_, policy), producer = compact
+    with repo.database.transaction() as db:
+        db.execute('UPDATE knowledge_jobs SET lease_expires_at=? WHERE job_id=?',
+                   (f.clock.now.timestamp() - 1, spec.job_id))
+    sealer = repo.claim_attempt(spec.job_id, expected_fence=producer.attempt_fence, lease_seconds=60, policy=policy)
+    return compact[0], sealer
+
+
+def test_result_refuses_claim_after_seal(compact):
+    (_, repo, *_), token = compact
+    with repo.database.transaction() as db:
+        header = begin_compact_seal(db, compact)
+        db.execute('SAVEPOINT later_claim')
+        replace_claim_time(db, token, header['sealed_at'] + 1)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, 0))
+        db.execute('ROLLBACK TO later_claim')
+        db.execute('RELEASE later_claim')
+        for ordinal in range(header['member_count']):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
+
+
+@pytest.mark.parametrize('claim', ('invalid', -float('inf'), float('inf')))
+def test_result_refuses_malformed_earlier_producer_claim(current_data, claim):
+    compact = stage_compact(current_data)
+    (_, repo, *_), producer = compact
+    work = reclaim_compact(compact)
+    with repo.database.transaction() as db:
+        begin_compact_seal(db, work)
+        replace_claim_time(db, producer, claim)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, work, 0))
+
+
+def test_seal_refuses_infinite_expiry_before_retention_and_high_water(current_data):
+    compact = stage_compact(current_data)
+    (f, repo, *_), _ = compact
+    with repo.database.transaction() as db:
+        with pytest.raises(sqlite_api.IntegrityError):
+            begin_compact_seal(db, compact, source_valid_until=float('inf'))
+        retire_expired(db, f.clock.now + timedelta(days=100))
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert storage_high_water(db)['rows'] > 0
+
+
+@pytest.mark.parametrize(('field', 'value'), (
+    ('lease_expires_at', 'invalid'), ('lease_expires_at', float('inf')), ('claimed_at', -float('inf')),
+))
+def test_seal_refuses_invalid_attempt_times(compact, field, value):
+    (_, repo, spec, *_), token = compact
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        if field == 'claimed_at':
+            db.execute('PRAGMA defer_foreign_keys=ON')
+            db.execute('DELETE FROM knowledge_attempts WHERE job_id=?', (spec.job_id,))
+            db.execute('INSERT INTO knowledge_attempts VALUES (?,?,?,?)',
+                       (spec.job_id, token.attempt_fence, token.job_attempt_id, value))
+        else:
+            db.execute('UPDATE knowledge_jobs SET lease_expires_at=? WHERE job_id=?', (value, spec.job_id))
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
+            insert_compact_row(db, 'knowledge_seals', compact_header(db, compact))
+
+
+def test_seal_requires_actual_attempt_with_matching_job_fields(compact):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        header = compact_header(db, compact)
+        db.execute('PRAGMA defer_foreign_keys=ON')
+        db.execute('SAVEPOINT missing_attempt')
+        db.execute('DELETE FROM knowledge_attempts WHERE job_id=?', (spec.job_id,))
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_unproved'):
+            insert_compact_row(db, 'knowledge_seals', header)
+        db.execute('ROLLBACK TO missing_attempt')
+        db.execute('RELEASE missing_attempt')
+        insert_compact_row(db, 'knowledge_seals', header)
+
+
+@pytest.mark.parametrize('missing', ('sealer', 'producer'))
+def test_result_requires_both_actual_attempts(compact, missing):
+    (_, repo, spec, *_), producer = compact
+    compact = reclaim_compact(compact)
+    _, sealer = compact
+    with repo.database.transaction() as db:
+        begin_compact_seal(db, compact)
+        row = compact_member(db, compact, 0)
+        db.execute('PRAGMA defer_foreign_keys=ON')
+        db.execute('SAVEPOINT missing_attempt')
+        db.execute('DELETE FROM knowledge_attempts WHERE job_id=? AND attempt_fence=?',
+                   (spec.job_id, (sealer if missing == 'sealer' else producer).attempt_fence))
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
+            insert_compact_row(db, 'knowledge_results', row)
+        db.execute('ROLLBACK TO missing_attempt')
+        db.execute('RELEASE missing_attempt')
+        insert_compact_row(db, 'knowledge_results', row)
+        insert_compact_row(db, 'knowledge_results', compact_member(db, compact, 1))
+
+
+@pytest.mark.parametrize('origin', ('preview_intent', 'preview_output', 'retired', 'legacy_job', 'legacy_contribution'))
+def test_compact_insert_rejects_conflicting_origins(compact, origin):
+    (_, repo, spec, members, profile, _, policy), token = compact
+    legacy_job = spec.job_id
+    legacy_attempt = token
+    legacy_contribution = str(uuid4())
+    if origin == 'legacy_contribution':
+        legacy_job = str(uuid4())
+        other = spec.model_copy(update=dict(job_id=legacy_job, request_id=legacy_job, contribution_id=str(uuid4())))
+        repo.create_job(other, members, profile_bytes=canonical_bytes(profile), policy=policy)
+        legacy_attempt = repo.claim_attempt(legacy_job, expected_fence=0, lease_seconds=60, policy=policy)
+        legacy_contribution = spec.contribution_id
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        header = compact_header(db, compact)
+        db.execute('SAVEPOINT conflicting_origin')
+        if origin == 'preview_intent':
+            licensed_receipt(db, compact, authority='preview')
+        elif origin == 'preview_output':
+            db.execute('INSERT INTO text_analysis_preview_outputs VALUES (?,?,?,?,?,?)',
+                       (spec.contribution_id, spec.job_id, b'{}', '3' * 64, token.attempt_fence, token.job_attempt_id))
+        elif origin == 'retired':
+            db.execute('INSERT INTO knowledge_retired_intents VALUES (?,?,?)',
+                       (spec.installation_id, spec.job_id, header['spec_sha256']))
+        else:
+            db.execute('INSERT INTO knowledge_contributions VALUES (?,?,?,?,?,?,?)',
+                       (legacy_contribution, legacy_job, b'{}', '4' * 64,
+                        legacy_attempt.attempt_fence, legacy_attempt.job_attempt_id, header['source_valid_until']))
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_conflict'):
+            insert_compact_row(db, 'knowledge_seals', header)
+        db.execute('ROLLBACK TO conflicting_origin')
+        db.execute('RELEASE conflicting_origin')
+        insert_compact_row(db, 'knowledge_seals', header)
+        for ordinal in range(header['member_count']):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
+
+
+@pytest.mark.parametrize('identity', ('job', 'contribution'))
+def test_legacy_insert_rejects_compact_collision(compact, identity):
+    (_, repo, spec, members, profile, _, policy), token = compact
+    other_id = str(uuid4())
+    other = spec.model_copy(update=dict(job_id=other_id, request_id=other_id, contribution_id=str(uuid4())))
+    repo.create_job(other, members, profile_bytes=canonical_bytes(profile), policy=policy)
+    other_attempt = repo.claim_attempt(other_id, expected_fence=0, lease_seconds=60, policy=policy)
+    with repo.database.transaction() as db:
+        header = insert_compact(db, compact, cleanup=False)
+        attempt = token if identity == 'job' else other_attempt
+        contribution_id = other.contribution_id if identity == 'job' else spec.contribution_id
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_origin_conflict'):
+            db.execute('INSERT INTO knowledge_contributions VALUES (?,?,?,?,?,?,?)',
+                       (contribution_id, attempt.job_id, b'{}', '4' * 64,
+                        attempt.attempt_fence, attempt.job_attempt_id, header['source_valid_until']))
+        db.execute('INSERT INTO knowledge_contributions VALUES (?,?,?,?,?,?,?)',
+                   (other.contribution_id, other.job_id, b'{}', '4' * 64,
+                    other_attempt.attempt_fence, other_attempt.job_attempt_id, header['source_valid_until']))
+
+
+@pytest.mark.parametrize('collision', ('seal', 'ordinal', 'source_ref'))
+def test_live_compact_origin_refuses_replace(compact, collision):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        db.execute('PRAGMA recursive_triggers=OFF')
+        db.execute('SAVEPOINT staged_locus')
+        ordinal = int(collision == 'source_ref')
+        key = spec.job_id, ordinal
+        staged_source = dict(db.execute('SELECT * FROM knowledge_sources WHERE job_id=? AND ordinal=?', key).fetchone())
+        staged_member = dict(db.execute('SELECT * FROM knowledge_members WHERE job_id=? AND ordinal=?', key).fetchone())
+        if collision == 'source_ref':
+            db.execute('DELETE FROM knowledge_sources WHERE job_id=? AND ordinal=?', key)
+        header = begin_compact_seal(db, compact)
+        member = compact_member(db, compact, 0)
+        insert_compact_row(db, 'knowledge_results', member)
+        if collision == 'seal':
+            with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_conflict'):
+                insert_compact_row(db, 'knowledge_seals', header, replace=True)
+        else:
+            db.execute('DELETE FROM knowledge_sources WHERE job_id=? AND ordinal=0', (spec.job_id,))
+            source_ref = member['source_ref'] if collision == 'source_ref' else 'replacement-source'
+            insert_compact_row(db, 'knowledge_sources', dict(staged_source, source_ref=source_ref))
+            insert_compact_row(db, 'knowledge_members', staged_member)
+            candidate = dict(compact_member(db, compact, ordinal), source_ref=source_ref)
+            with pytest.raises(sqlite_api.IntegrityError, match='knowledge_member_unproved'):
+                insert_compact_row(db, 'knowledge_results', candidate, replace=True)
+        db.execute('ROLLBACK TO staged_locus')
+        db.execute('RELEASE staged_locus')
+        insert_compact(db, compact)
+
+
+def test_cleanup_is_not_retirement(compact):
+    from app.analytics.nlp_report_maintenance import verify_tracking
+
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        licensed_receipt(db, compact)
+        before = revisions(db)
+        insert_compact(db, compact, cleanup=False)
+        published = revisions(db)
+        assert revision_delta(before, published) == (2, 0, 2)
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        assert revisions(db) == published
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_retired_intents').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_retirement_epochs').fetchone()
+        assert tuple(db.execute('SELECT state,confirmation FROM text_analysis_intents WHERE job_id=?',
+                                (spec.job_id,)).fetchone()) == ('committed', b'{}')
+        verify_tracking(db, None)
+
+
+def test_receipts_survive_cleanup_and_retirement(compact):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        licensed_receipt(db, compact)
+        header = insert_compact(db, compact)
+        before = revisions(db)
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        assert revision_delta(before, revisions(db)) == (4, 4, 4)
+        assert tuple(db.execute('SELECT * FROM knowledge_retired_intents').fetchone()) == (
+            spec.installation_id, spec.job_id, header['spec_sha256'])
+        assert tuple(db.execute('SELECT state,confirmation,terminal_reason FROM text_analysis_intents').fetchone()) == (
+            'result_deleted', None, 'source_retired')
+        assert tuple(db.execute('SELECT account_ref,epoch FROM knowledge_retirement_epochs').fetchone()) == (
+            header['account_ref'], 1)
+        assert not db.execute('SELECT 1 FROM knowledge_retiring').fetchone()
+
+
+@pytest.mark.parametrize('cause', ('edit', 'expiry', 'erase'))
+def test_group_sibling_edit_expiry_and_erasure(compact, cause):
+    (_, repo, _, *_), _ = compact
+    with repo.database.transaction() as db:
+        header = insert_compact(db, compact)
+        if cause == 'edit':
+            db.execute("UPDATE account_messages SET text='changed' WHERE message_id='m-0-0'")
+        elif cause == 'expiry':
+            cutoff = datetime.fromtimestamp(header['source_valid_until'] + 1, timezone.utc)
+            retire_expired(db, cutoff, account_id=ACCOUNT)
+        else:
+            retire_scope(db, ACCOUNT, 'message', 'm-0-0')
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_result_profiles').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == header['job_id']
+
+
+def insert_partial_group(db, compact):
+    begin_compact_seal(db, compact)
+    insert_compact_row(db, 'knowledge_results', compact_member(db, compact, 0))
+
+
+def test_incomplete_group_requires_explicit_retirement(compact):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_partial_group(db, compact)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_incomplete'):
+            db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        retire_scope(db, ACCOUNT, 'message', 'm-0-1')
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_retiring').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+def test_backup_refuses_incomplete_group(compact, tmp_path):
+    (_, repo, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_partial_group(db, compact)
+    with pytest.raises(SQLiteBackupError, match='backup incomplete knowledge seal'):
+        backup_canonical_database(repo.database, tmp_path / 'incomplete.backup')
+
+
+def test_unpublished_sibling_keeps_erasure_locator(compact):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_partial_group(db, compact)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_source_unresolved'):
+            db.execute('DELETE FROM knowledge_sources WHERE job_id=? AND ordinal=1', (spec.job_id,))
+        retire_scope(db, ACCOUNT, 'message', 'm-0-1')
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+@pytest.mark.parametrize('check', ('cleanup', 'backup'))
+def test_running_receipt_blocks_seal_cleanup_and_backup(compact, tmp_path, check):
+    (_, repo, spec, *_), _ = compact
+    archive = tmp_path / 'before-commit.backup'
+    with repo.database.transaction() as db:
+        licensed_receipt(db, compact, state='running')
+        insert_compact(db, compact, cleanup=False)
+        if check == 'cleanup':
+            with pytest.raises(sqlite_api.IntegrityError, match='knowledge_seal_receipt_uncommitted'):
+                db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+    if check == 'backup':
+        with pytest.raises(SQLiteBackupError, match='backup uncommitted knowledge receipt'):
+            backup_canonical_database(repo.database, archive)
+    with repo.database.transaction() as db:
+        assert db.execute('SELECT state FROM knowledge_jobs').fetchone()[0] == 'running'
+        db.execute("UPDATE text_analysis_intents SET state='committed' WHERE job_id=?", (spec.job_id,))
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        assert db.execute('SELECT state FROM text_analysis_intents').fetchone()[0] == 'committed'
+    backup_canonical_database(repo.database, archive)
+
+
+@pytest.mark.parametrize('origin', ('preview_intent', 'preview_output', 'retired'))
+def test_late_origin_refused_after_final_result(compact, origin):
+    (_, repo, spec, *_), token = compact
+    with repo.database.transaction() as db:
+        header = insert_compact(db, compact, cleanup=origin == 'retired')
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_origin_conflict'):
+            if origin == 'preview_intent':
+                licensed_receipt(db, compact, authority='preview')
+            elif origin == 'preview_output':
+                db.execute('INSERT INTO text_analysis_preview_outputs VALUES (?,?,?,?,?,?)',
+                           (spec.contribution_id, spec.job_id, b'{}', '3' * 64, token.attempt_fence, token.job_attempt_id))
+            else:
+                db.execute('INSERT INTO knowledge_retired_intents VALUES (?,?,?)',
+                           (spec.installation_id, spec.job_id, header['spec_sha256']))
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+@pytest.mark.parametrize('paired', (False, True))
+def test_generic_restore_refuses_fresh_canonical_target(compact, tmp_path, paired):
+    (_, repo, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_compact(db, compact, cleanup=False)
+    archive = tmp_path / 'before-cleanup.backup'
+    backup_canonical_database(repo.database, archive)
+    target = tmp_path / 'new.sqlite3'
+    with pytest.raises(SQLiteBackupError, match='canonical_restore_requires_reconciliation'):
+        if paired:
+            restore_backup_pair(archive, target)
+        else:
+            restore_backup(archive, target, expected_store='canonical')
+    assert not target.exists()
+
+
+@pytest.mark.parametrize('paired', (False, True))
+def test_generic_restore_refuses_canonical_overwrite(compact, tmp_path, paired):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_compact(db, compact)
+    archive = tmp_path / 'retired-origin.backup'
+    backup_canonical_database(repo.database, archive)
+    with repo.database.transaction() as db:
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+    with pytest.raises(SQLiteBackupError, match='canonical_restore_requires_reconciliation'):
+        if paired:
+            restore_backup_pair(archive, repo.database.path, overwrite=True)
+        else:
+            restore_backup(archive, repo.database.path, expected_store='canonical', overwrite=True)
+    with repo.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+def test_restore_cleans_up_complete_seal_before_resetting_running_jobs(compact, tmp_path):
+    (f, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        licensed_receipt(db, compact)
+        header = insert_compact(db, compact, cleanup=False)
+        published = revisions(db)
+    archive = tmp_path / 'before-cleanup.backup'
+    backup_canonical_database(repo.database, archive)
+    restore_canonical_with_deletion_barriers(archive, repo.database.path, now=f.clock.now)
+    with repo.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_retired_intents').fetchone()
+        assert db.execute('SELECT seal_sha256 FROM knowledge_seals').fetchone()[0] == header['seal_sha256']
+        assert db.execute('SELECT state FROM text_analysis_intents WHERE job_id=?', (spec.job_id,)).fetchone()[0] == 'committed'
+        assert revisions(db) == published
+
+
+@pytest.mark.parametrize('column', ('spec', 'profile', 'context'))
+def test_metered_bytes_refuse_storage_class_change(compact, column):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        if column == 'context':
+            licensed_receipt(db, compact, context=42)
+            table, job_id, error = 'text_analysis_intents', spec.job_id, 'text_analysis_intent_immutable'
+        else:
+            table, job_id, error = 'knowledge_jobs', str(uuid4()), 'knowledge_job_immutable'
+            db.execute("INSERT INTO knowledge_jobs(job_id,installation_id,request_id,contribution_id,creator_account_id,"
+                       "spec,spec_sha256,profile,state,created_at) VALUES (?,'installation',?,?,?,42,'spec',42,'pending',0)",
+                       (job_id, job_id, str(uuid4()), ACCOUNT))
+        repo.verify_capacity_in(db)
+        with pytest.raises(sqlite_api.IntegrityError, match=error):
+            db.execute(f'UPDATE {table} SET {column}=42.0 WHERE job_id=?', (job_id,))
+        assert db.execute(f'SELECT typeof({column}) FROM {table} WHERE job_id=?', (job_id,)).fetchone()[0] == 'integer'
+        repo.verify_capacity_in(db)
+
+
+@pytest.mark.parametrize('trigger', ('text_analysis_intent_receipt', 'text_analysis_intent_immutable'))
+def test_capacity_catalog_pins_intent_guards(compact, trigger):
+    (_, repo, *_), _ = compact
+    with repo.database.transaction() as db:
+        db.execute('SAVEPOINT altered_catalog')
+        db.execute(f'DROP TRIGGER {trigger}')
+        with pytest.raises(ValueError, match='knowledge_durable_catalog'):
+            repo.verify_capacity_in(db)
+        db.execute('ROLLBACK TO altered_catalog')
+        db.execute('RELEASE altered_catalog')
+        repo.verify_capacity_in(db)
+
+
+def legacy_commit(db, compact):
+    (_, repo, _, *_), token = compact
+    return repo.commit_in(db, token, policy=compact[0][-1])
+
+
+@pytest.mark.parametrize('empty', (False, True))
+@pytest.mark.parametrize('recursive', (0, 1))
+def test_retirement_matches_legacy_revisions_and_epoch(compact, empty, recursive):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        db.execute(f'PRAGMA recursive_triggers={recursive}')
+        if empty:
+            fixture, _, _, _, profile, frames, policy = compact[0]
+            token = compact[1]
+            job_id = str(uuid4())
+            spec = spec.model_copy(update=dict(job_id=job_id, request_id=job_id, contribution_id=str(uuid4()),
+                                               input=spec.input.model_copy(update=dict(source_count=0,
+                                                                                      inventory_sha256=inventory_digest([])))))
+            repo.create_job_in(db, spec, [], profile_bytes=canonical_bytes(profile), policy=policy)
+            token = repo.claim_attempt_in(db, job_id, expected_fence=0, lease_seconds=60, policy=policy)
+            compact = (fixture, repo, spec, [], profile, frames, policy), token
+        db.execute("INSERT INTO knowledge_retirement_epochs VALUES (?,'prior-account-reference',7)", (ACCOUNT,))
+        db.execute('SAVEPOINT legacy_retirement')
+        legacy_commit(db, compact)
+        before = revisions(db)
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        legacy_delta = revision_delta(before, revisions(db))
+        legacy_epoch = tuple(db.execute('SELECT account_ref,epoch FROM knowledge_retirement_epochs').fetchone())
+        db.execute('ROLLBACK TO legacy_retirement')
+        db.execute('RELEASE legacy_retirement')
+        insert_compact(db, compact)
+        before = revisions(db)
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        assert revision_delta(before, revisions(db)) == legacy_delta == ((0, 0, 0) if empty else (4, 4, 4))
+        assert tuple(db.execute('SELECT account_ref,epoch FROM knowledge_retirement_epochs').fetchone()) == legacy_epoch
+
+
+class EarlierOffset(tzinfo):
+    def __init__(self, transition):
+        self.transition = transition
+
+    def utcoffset(self, instant):
+        return timedelta(hours=instant.replace(tzinfo=None) < self.transition)
+
+
+@pytest.mark.parametrize(('microseconds', 'expires', 'offset_change'), (
+    (-501, False, False), (-250, True, False), (0, True, False), (60_000_000, False, True),
+))
+def test_expiry_matches_legacy_at_same_source_cutoff(fractional_data, microseconds, expires, offset_change):
+    compact = stage_compact(fractional_data)
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        db.execute('SAVEPOINT legacy_expiry')
+        deadline = legacy_commit(db, compact).source_valid_until
+        cutoff = datetime.fromtimestamp(deadline, timezone.utc) + timedelta(microseconds=microseconds)
+        if offset_change:
+            cutoff = cutoff.replace(tzinfo=EarlierOffset(cutoff.replace(tzinfo=None) - timedelta(days=1)))
+        retire_expired(db, cutoff, account_id=ACCOUNT)
+        assert bool(db.execute('SELECT 1 FROM knowledge_contributions WHERE job_id=?', (spec.job_id,)).fetchone()) is not expires
+        db.execute('ROLLBACK TO legacy_expiry')
+        db.execute('RELEASE legacy_expiry')
+        compact_profile(db, compact)
+        insert_compact_row(db, 'knowledge_seals', dict(compact_header(db, compact), source_valid_until=deadline))
+        for ordinal in range(compact_header(db, compact)['member_count']):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        retire_expired(db, cutoff, account_id=ACCOUNT)
+        assert bool(db.execute('SELECT 1 FROM knowledge_seals').fetchone()) is not expires
+
+
+@pytest.mark.parametrize('cleanup', (False, True))
+@pytest.mark.parametrize('account_id', (None, ACCOUNT), ids=('all', 'account'))
+def test_expiry_matches_legacy_at_clamped_fraction(late_fraction_data, cleanup, account_id):
+    compact = stage_compact(late_fraction_data)
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        db.execute('SAVEPOINT legacy_expiry')
+        deadline = legacy_commit(db, compact).source_valid_until
+        cutoff = datetime.fromtimestamp(deadline, timezone.utc) - timedelta(microseconds=1250)
+        retire_expired(db, cutoff, account_id=account_id)
+        assert not db.execute('SELECT 1 FROM knowledge_contributions WHERE job_id=?', (spec.job_id,)).fetchone()
+        db.execute('ROLLBACK TO legacy_expiry')
+        db.execute('RELEASE legacy_expiry')
+        header = begin_compact_seal(db, compact, source_valid_until=deadline)
+        for ordinal in range(header['member_count']):
+            insert_compact_row(db, 'knowledge_results', compact_member(db, compact, ordinal))
+        if cleanup:
+            db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+        retire_expired(db, cutoff, account_id=account_id)
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+@pytest.mark.parametrize(('table', 'verb', 'error'), (
+    ('knowledge_seals', 'UPDATE', 'knowledge_seal_immutable'),
+    ('knowledge_results', 'UPDATE', 'knowledge_result_immutable'),
+    ('knowledge_seals', 'DELETE', 'knowledge_retirement_required'),
+    ('knowledge_results', 'DELETE', 'knowledge_result_group_required'),
+))
+def test_compact_evidence_is_immutable(compact, table, verb, error):
+    (_, repo, *_), _ = compact
+    statement = f'UPDATE {table} SET job_id=job_id' if verb == 'UPDATE' else f'DELETE FROM {table}'
+    with repo.database.transaction() as db:
+        insert_compact(db, compact)
+        with pytest.raises(sqlite_api.IntegrityError, match=error):
+            db.execute(statement)
+
+
+def test_profile_is_released_only_after_its_last_reference(current_data):
+    compact = stage_compact(current_data)
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        header = insert_compact(db, compact)
+        db.execute('PRAGMA defer_foreign_keys=ON')
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_profile_referenced'):
+            db.execute('DELETE FROM knowledge_result_profiles')
+        other_id = terminal_fixture(db, current_data)[1].job_id
+        compact_failure(db, other_id, header['profile_sha256'])
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        assert db.execute('SELECT digest FROM knowledge_result_profiles').fetchone()[0] == header['profile_sha256']
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_profile_referenced'):
+            db.execute('DELETE FROM knowledge_result_profiles')
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (other_id,))
+        assert not db.execute('SELECT 1 FROM knowledge_result_profiles').fetchone()
+
+
+def running_locator(db, data, *, account=ACCOUNT, chat='chat-0', message='m-0-0', stage=True, source_count=1):
+    # This fixture can retain a locator whose source is absent or has been replaced.
+    f, repo, spec, members, profile, frames, policy = data
+    member = members[0].model_copy(update={'location': members[0].location.model_copy(
+        update=dict(conversation_id=chat, message_id=message))})
+    job = str(uuid4())
+    spec = spec.model_copy(update=dict(job_id=job, request_id=job, contribution_id=str(uuid4()),
+                                       creator_account_id=account, input=spec.input.model_copy(
+                                           update=dict(source_count=1, inventory_sha256=inventory_digest([member])))))
+    now = f.clock.now.timestamp()
+    attempt = AttemptToken(job_id=job, attempt_fence=1, job_attempt_id=str(uuid4()), lease_expires_at=now + 60)
+    spec_bytes = canonical_bytes(spec)
+    if source_count is None or type(source_count) is bool:
+        document = json.loads(spec_bytes)
+        if source_count is None:
+            document['input'].pop('source_count')
+        else:
+            document['input']['source_count'] = source_count
+        spec_bytes = json.dumps(document).encode()
+    insert_compact_row(db, 'knowledge_jobs',
+                       dict(job_id=job, request_id=job, installation_id=spec.installation_id,
+                            contribution_id=spec.contribution_id, creator_account_id=account,
+                            spec=spec_bytes, spec_sha256=hashlib.sha256(spec_bytes).hexdigest(),
+                            profile=canonical_bytes(profile), state='running', created_at=now,
+                            attempt_fence=1, job_attempt_id=attempt.job_attempt_id, lease_expires_at=now + 60))
+    db.execute('INSERT INTO knowledge_attempts VALUES (?,?,?,?)', (job, 1, attempt.job_attempt_id, now))
+    member_bytes = canonical_bytes(member)
+    db.execute('INSERT INTO knowledge_sources VALUES (?,?,?,?,?,?,?,?)',
+               (job, 0, account, chat, message, 'synthetic-fan', member.source.source_ref, member_bytes))
+    identity = dict(ordinal=0, source_member_sha256=hashlib.sha256(member_bytes).hexdigest(),
+                    record_sha256=hashlib.sha256(frames[0]).hexdigest(), producing_attempt_fence=1,
+                    producing_job_attempt_id=attempt.job_attempt_id)
+    if stage:
+        db.execute('INSERT INTO knowledge_members VALUES (?,?,?,?,?,?)',
+                   (job, 0, frames[0], json.dumps(identity).encode(), 1, attempt.job_attempt_id))
+    return (f, repo, spec, [member], profile, frames, policy), attempt
+
+
+def seal_locator(db, data, **locator):
+    return insert_compact(db, running_locator(db, data, **locator))
+
+
+def terminal_fixture(db, data, *, authority='license', **locator):
+    work = running_locator(db, data, stage=False, **locator)
+    db.execute("INSERT INTO text_analysis_enrollments VALUES ('enrollment','installation','external',?,"
+               "'synthetic',X'7B7D','hash',X'7B7D','enabled',0)", (ACCOUNT,))
+    licensed_receipt(db, work, authority=authority, state='running', enrollment_id='enrollment')
+    return work
+
+
+def compact_failure(db, job_id, digest):
+    db.execute("UPDATE knowledge_jobs SET state='failed',profile=X'',terminal_profile=?,retry_sha256=?, "
+               "job_attempt_id=NULL,lease_expires_at=NULL WHERE job_id=?", (digest, '3' * 64, job_id))
+
+
+@pytest.mark.parametrize('fault', ('preview', 'missing_receipt', 'missing_attempt', 'invalid_lease', 'staged_output'))
+def test_compact_failure_requires_eligible_live_attempt(current_data, fault):
+    _, repo, _, _, profile, *_ = current_data
+    with repo.database.transaction() as db:
+        work = (running_locator(db, current_data, stage=False) if fault == 'missing_receipt'
+                else terminal_fixture(db, current_data, authority='preview' if fault == 'preview' else 'license'))
+        _, token = work
+        compact_profile(db, work)
+        if fault == 'missing_attempt':
+            db.execute('DELETE FROM knowledge_attempts WHERE job_id=?', (token.job_id,))
+        elif fault == 'invalid_lease':
+            db.execute("UPDATE knowledge_jobs SET lease_expires_at='invalid' WHERE job_id=?", (token.job_id,))
+        elif fault == 'staged_output':
+            db.execute('INSERT INTO knowledge_members VALUES (?,0,?,?,?,?)',
+                       (token.job_id, b'{}', b'{}', token.attempt_fence, token.job_attempt_id))
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_job_immutable'):
+            compact_failure(db, token.job_id, profile.identity_digest())
+
+
+@pytest.mark.parametrize('source_count', (None, True), ids=('missing', 'boolean'))
+def test_compact_failure_requires_integer_source_count(current_data, source_count):
+    _, repo, _, _, profile, *_ = current_data
+    with repo.database.transaction() as db:
+        work = terminal_fixture(db, current_data, source_count=source_count)
+        compact_profile(db, work)
+        with pytest.raises(sqlite_api.IntegrityError, match='knowledge_job_immutable'):
+            compact_failure(db, work[1].job_id, profile.identity_digest())
+
+
+SOURCE_TRANSITIONS = (
+    'message_delete', 'message_insert', 'message_change', 'chat_delete', 'chat_insert', 'chat_change',
+    'account_delete', 'account_move', 'account_insert', 'tombstone_insert', 'tombstone_update',
+    'barrier_insert', 'barrier_update', 'participant',
+)
+
+
+@pytest.mark.parametrize('recursive', (0, 1))
+@pytest.mark.parametrize('transition', SOURCE_TRANSITIONS)
+def test_source_transition_matrix(data, transition, recursive):
+    from tests.continuous_analytics_fixture import insert_message
+
+    f, repo, *_ = data
+    now = f.clock.now.isoformat()
+    owner = 'synthetic-new-owner' if transition == 'account_insert' else ACCOUNT
+    chat = 'new-chat' if transition == 'chat_insert' else 'chat-0'
+    message = 'new-message' if transition == 'message_insert' else 'm-0-0'
+    with repo.database.transaction() as db:
+        db.execute(f'PRAGMA recursive_triggers={recursive}')
+        origin = seal_locator(db, data, account=owner, chat=chat, message=message)
+        if transition == 'message_insert':
+            insert_message(db, chat, message, f.clock.now)
+        elif transition == 'chat_insert':
+            db.execute("INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,content_hash,"
+                       "winning_stream_epoch,winning_source_seq,is_deleted,updated_at) "
+                       "VALUES (?,?,'full','synthetic-fan','test',1,1,0,?)", (owner, chat, now))
+        elif transition == 'chat_delete':
+            row = dict(db.execute('SELECT * FROM account_chats WHERE creator_account_id=? AND chat_id=?',
+                                  (owner, chat)).fetchone())
+            db.execute('PRAGMA defer_foreign_keys=ON')
+            db.execute('DELETE FROM account_chats WHERE creator_account_id=? AND chat_id=?', (owner, chat))
+            assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+            insert_compact_row(db, 'account_chats', row)
+        elif transition == 'account_insert':
+            db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,1,?)',
+                       (owner, now))
+        elif transition.startswith('tombstone'):
+            key = 'elsewhere' if transition == 'tombstone_update' else message
+            db.execute("INSERT INTO entity_tombstones VALUES (?,'message',?,'chat-0',1,1,NULL,?)", (owner, key, now))
+            if transition == 'tombstone_update':
+                db.execute("UPDATE entity_tombstones SET entity_id=? WHERE entity_id='elsewhere'", (message,))
+        elif transition.startswith('barrier'):
+            key = 'elsewhere' if transition == 'barrier_update' else message
+            db.execute("INSERT INTO deletion_barriers VALUES (?,'message',?,1,?,'test')", (owner, key, now))
+            if transition == 'barrier_update':
+                db.execute("UPDATE deletion_barriers SET scope_key=? WHERE scope_key='elsewhere'", (message,))
+        elif transition == 'participant':
+            db.execute("INSERT INTO participant_deletion_chat_scopes VALUES (?,'former','elsewhere',1,?)", (owner, now))
+            db.execute("UPDATE participant_deletion_chat_scopes SET chat_id=? WHERE chat_id='elsewhere'", (chat,))
+        else:
+            statement = {
+                'message_delete': "DELETE FROM account_messages WHERE message_id='m-0-0'",
+                'message_change': "UPDATE account_messages SET text='revised' WHERE message_id='m-0-0'",
+                'chat_change': "UPDATE account_chats SET platform_user_id='revised' WHERE chat_id='chat-0'",
+                'account_delete': 'DELETE FROM account_heads WHERE creator_account_id=?',
+                'account_move': "UPDATE account_heads SET creator_account_id='moved' WHERE creator_account_id=?",
+            }[transition]
+            db.execute(statement, (owner,) if transition.startswith('account') else ())
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == origin['job_id']
+        repo.verify_capacity_in(db)
+
+
+def test_barrier_reimport_and_participant_mapping(data):
+    f, repo, *_ = data
+    now = f.clock.now
+    with repo.database.transaction() as db:
+        db.execute("UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=? "
+                   "WHERE message_id='m-0-0'", (now.isoformat(),))
+        origin = seal_locator(db, data)
+        before_import = (now - timedelta(seconds=1)).isoformat()
+        db.execute("INSERT INTO deletion_barriers VALUES (?,'message','m-0-0',1,?,'test')",
+                   (ACCOUNT, before_import))
+        assert db.execute('SELECT job_id FROM knowledge_seals').fetchone()[0] == origin['job_id']
+        db.execute("INSERT INTO participant_deletion_chat_scopes VALUES (?,'former','elsewhere',1,?)",
+                   (ACCOUNT, before_import))
+        db.execute("UPDATE participant_deletion_chat_scopes SET chat_id='chat-0' WHERE chat_id='elsewhere'")
+        assert db.execute('SELECT job_id FROM knowledge_seals').fetchone()[0] == origin['job_id']
+        db.execute("UPDATE participant_deletion_chat_scopes SET deleted_at=? WHERE chat_id='chat-0'",
+                   (now.isoformat(),))
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+
+
+@pytest.mark.parametrize('conflict', (False, True))
+def test_restore_rejects_retired_compact_origin(compact, tmp_path, conflict):
+    (f, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        insert_compact(db, compact)
+    archive = tmp_path / 'compact.backup'
+    backup_canonical_database(repo.database, archive)
+    with repo.database.transaction() as db:
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        if conflict:
+            db.execute('DELETE FROM knowledge_retired_intents')
+            db.execute('INSERT INTO knowledge_retired_intents VALUES (?,?,?)',
+                       (spec.installation_id, spec.job_id, 'f' * 64))
+    if conflict:
+        with pytest.raises(SQLiteBackupError, match='restore_retirement_conflict'):
+            restore_canonical_with_deletion_barriers(archive, repo.database.path, now=f.clock.now)
+    else:
+        restore_canonical_with_deletion_barriers(archive, repo.database.path, now=f.clock.now)
+    with repo.database.read() as db:
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
+
+
+def test_backup_witness_binds_exact_compact_payload(compact):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        compact_profile(db, compact)
+        insert_compact_row(db, 'knowledge_seals', compact_header(db, compact))
+        insert_compact_row(db, 'knowledge_results', compact_member(db, compact, 1))
+        result = compact_member(db, compact, 0)
+        db.execute('SAVEPOINT payload')
+        insert_compact_row(db, 'knowledge_results', result)
+        before = storage_high_water(db)
+        db.execute('ROLLBACK TO payload')
+        db.execute('RELEASE payload')
+        # A stored digest cannot substitute for the byte witness.
+        original = b'2026-09-18T12:00:00Z'
+        assert original in result['payload']
+        result['payload'] = result['payload'].replace(original, b'2026-09-18T12:00:01Z')
+        insert_compact_row(db, 'knowledge_results', result)
+        after = storage_high_water(db)
+        assert before['rows'] == after['rows']
+        assert before['sha256'] != after['sha256']
+        db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (spec.job_id,))
+
+
+def test_capacity_accounting_adversarial_writes(compact, tmp_path):
+    (_, repo, spec, *_), _ = compact
+    with repo.database.transaction() as db:
+        licensed_receipt(db, compact)
+        repo.verify_capacity_in(db)
+        db.execute('SAVEPOINT source')
+        db.execute('DELETE FROM knowledge_sources WHERE job_id=? AND ordinal=0', (spec.job_id,))
+        repo.verify_capacity_in(db)
+        db.execute('ROLLBACK TO source')
+        db.execute('RELEASE source')
+        db.execute('SAVEPOINT failed_job')
+        db.execute("UPDATE knowledge_jobs SET state='failed' WHERE job_id=?", (spec.job_id,))
+        repo.verify_capacity_in(db)
+        db.execute('ROLLBACK TO failed_job')
+        db.execute('RELEASE failed_job')
+        db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?", (spec.job_id,))
+        repo.verify_capacity_in(db)
+        db.execute("UPDATE text_analysis_intents SET state='committed' WHERE job_id=?", (spec.job_id,))
+        header = insert_compact(db, compact)
+        repo.verify_capacity_in(db)
+        live, payload = db.execute('SELECT live_jobs,compact_bytes FROM knowledge_meter').fetchone()
+        assert live == 0
+        assert payload > len(header['spec_z'])
+        for statement in ('DELETE FROM knowledge_meter', 'UPDATE knowledge_meter SET singleton=singleton',
+                          'INSERT OR REPLACE INTO knowledge_meter SELECT * FROM knowledge_meter',
+                          'INSERT OR REPLACE INTO knowledge_result_profiles SELECT * FROM knowledge_result_profiles',
+                          'INSERT OR REPLACE INTO knowledge_seals SELECT * FROM knowledge_seals',
+                          'INSERT OR REPLACE INTO knowledge_results SELECT * FROM knowledge_results'):
+            with pytest.raises(sqlite_api.IntegrityError):
+                db.execute(statement)
+        repo.verify_capacity_in(db)
+        db.execute('UPDATE knowledge_meter SET compact_bytes=compact_bytes+1')
+    assert not repo.audit_capacity()
+    with pytest.raises(SQLiteBackupError, match='capacity'):
+        backup_canonical_database(repo.database, tmp_path / 'refused.backup')
+    repo.recompute_capacity()
+    assert repo.audit_capacity()
+    with repo.database.transaction() as db:
+        db.execute('INSERT INTO knowledge_retiring VALUES (?)', (spec.job_id,))
+        repo.verify_capacity_in(db)
+        assert db.execute('SELECT compact_bytes FROM knowledge_meter').fetchone()[0] == 0
 
 
 def test_lost_create_response_reuses_durable_intent_and_conflicts(data):

@@ -462,7 +462,8 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     if not c.execute(
                         'SELECT 1 FROM knowledge_retired_intents WHERE installation_id=?1 AND request_id=?2 '
                         'AND spec_sha256=?3 AND NOT EXISTS (SELECT 1 FROM knowledge_jobs '
-                        'WHERE installation_id=?1 AND request_id=?2)', identity,
+                        'WHERE installation_id=?1 AND request_id=?2) AND NOT EXISTS (SELECT 1 FROM knowledge_seals '
+                        'WHERE installation_id=?1 AND job_id=?2)', identity,
                     ).fetchone():
                         raise SQLiteBackupError('restore_retirement_conflict')
         for name in ('auth','canonical'):

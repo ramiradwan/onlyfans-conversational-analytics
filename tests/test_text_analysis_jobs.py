@@ -589,8 +589,14 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     tables = ('knowledge_store_identity', 'knowledge_retirement_epochs', 'knowledge_jobs',
               'knowledge_attempts', 'knowledge_sources', 'knowledge_members',
               'knowledge_contributions', 'knowledge_retired_intents')
+
     def historical_rows(db, table):
-        columns = 'singleton,store_id' if table == 'knowledge_store_identity' else '*'
+        columns = {
+            'knowledge_store_identity': 'singleton,store_id',
+            'knowledge_jobs': 'job_id,installation_id,request_id,contribution_id,creator_account_id,'
+                              'spec,spec_sha256,profile,state,attempt_fence,job_attempt_id,lease_expires_at,'
+                              'created_at,committed_at',
+        }.get(table, '*')
         return [tuple(row) for row in db.execute(f'SELECT {columns} FROM {table} ORDER BY 1,2')]
 
     with f.repositories.database.read() as source, database.transaction() as target:
@@ -629,9 +635,11 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == [24, 25]
+    assert MigrationRunner(database).run() == [24, 25, 26]
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 25
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 26
+        assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE terminal_profile IS NOT NULL '
+                              'OR retry_sha256 IS NOT NULL').fetchone()
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
         assert snapshot(db) == before

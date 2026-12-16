@@ -571,6 +571,12 @@ class MigrationRunner:
                         raise ValueError('knowledge_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("canonical capacity verification failed") from error
+            elif migration.name == "durable_analysis_results":
+                from app.persistence.contributions import ContributionRepository
+                try:
+                    ContributionRepository.verify_capacity_in(connection)
+                except ValueError as error:
+                    raise MigrationError("durable result capacity verification failed") from error
             elif migration.name in ("findings_capacity", "findings_reports"):
                 try:
                     values = _checked_capacity_rows(connection, 'analytics_capacity',

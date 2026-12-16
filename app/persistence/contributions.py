@@ -248,13 +248,44 @@ class ContributionRepository:
         return db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0], ContributionRepository._storage(db)
 
     @classmethod
+    def _scan_durable_capacity(cls, db):
+        active_jobs, active_bytes, terminal_bytes = db.execute("""
+            WITH documents AS (
+                SELECT job_id,length(spec)+length(profile) AS bytes FROM knowledge_jobs
+                UNION ALL SELECT job_id,length(document) FROM knowledge_sources
+                UNION ALL SELECT job_id,length(document) FROM knowledge_members
+            ), sizes AS (SELECT job_id,sum(bytes) AS bytes FROM documents GROUP BY job_id)
+            SELECT count(CASE WHEN j.state IN ('prepared','pending','running') THEN 1 END),
+                   coalesce(sum(CASE WHEN j.state IN ('prepared','pending','running')
+                       THEN sizes.bytes+coalesce(length(i.context),0) END),0),
+                   coalesce(sum(CASE WHEN j.state IN ('committed','failed') AND i.authority_kind IS NOT 'preview'
+                       THEN sizes.bytes END),0)
+            FROM knowledge_jobs j JOIN sizes USING(job_id) LEFT JOIN text_analysis_intents i USING(job_id)
+            """).fetchone()
+        history = db.execute("SELECT coalesce(sum(length(context)),0) FROM text_analysis_intents "
+                             "WHERE authority_kind='license' AND state IN ('committed','failed','result_deleted')"
+                             ).fetchone()[0]
+        compact = sum(db.execute(f'SELECT coalesce(sum(length({column})),0) FROM {table}').fetchone()[0]
+                      for table, column in (
+                          ('knowledge_result_profiles', 'document'), ('knowledge_seals', 'spec_z'),
+                          ('knowledge_results', 'payload'), ('knowledge_jobs', 'retry_sha256'),
+                      ))
+        return dict(live_jobs=active_jobs, live_bytes=active_bytes,
+                    exempt_bytes=terminal_bytes + history, compact_bytes=compact)
+
+    @classmethod
+    def _scan_all_capacity(cls, db):
+        jobs, storage = cls._scan_capacity(db)
+        return dict(job_rows=jobs, storage_units=storage, **cls._scan_durable_capacity(db))
+
+    @classmethod
     def verify_capacity_in(cls, db):
-        if cls._capacity(db) != cls._scan_capacity(db):
+        if capacity_values(db, 'canonical_capacity') != cls._scan_all_capacity(db):
             raise ValueError('knowledge_capacity_mismatch')
 
     def audit_capacity(self):
         with self.database.transaction() as db:
-            if self._capacity(db) == self._scan_capacity(db):
+            if capacity_values(db, 'canonical_capacity') == self._scan_all_capacity(db):
                 return True
             db.execute('UPDATE canonical_capacity SET audit_failed=1')
             return False
@@ -264,6 +295,9 @@ class ContributionRepository:
             jobs, units = self._scan_capacity(db)
             db.executemany('UPDATE canonical_capacity SET value=?, audit_failed=0 WHERE name=?',
                            ((jobs, 'job_rows'), (units, 'storage_units')))
+            db.execute('UPDATE knowledge_meter SET live_jobs=:live_jobs, live_bytes=:live_bytes, '
+                       'exempt_bytes=:exempt_bytes, compact_bytes=:compact_bytes WHERE singleton=1',
+                       self._scan_durable_capacity(db))
             self.verify_capacity_in(db)
             return jobs, units
 
@@ -736,6 +770,7 @@ def retire_scope(connection, account_id, scope_kind, scope_key):
     """Erase content in the source-deletion transaction, including stale locators."""
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
         return
+    durable = connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone()
     if scope_kind == 'account':
         if connection.execute("SELECT 1 FROM sqlite_master WHERE name='findings_selections'").fetchone():
             remove_in(connection, account_id)
@@ -746,11 +781,17 @@ def retire_scope(connection, account_id, scope_kind, scope_key):
             connection.execute('UPDATE text_analysis_account_current SET enrollment_id=NULL, '
                 'mode_version=CASE WHEN mode_version<9007199254740991 THEN mode_version+1 ELSE mode_version END '
                 'WHERE creator_account_id=? AND enrollment_id IS NOT NULL', (account_id,))
+        if durable:
+            connection.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals '
+                               'WHERE creator_account_id=?', (account_id,))
         connection.execute('DELETE FROM knowledge_jobs WHERE creator_account_id=?', (account_id,))
         return
     column = {'message': 'message_id', 'conversation': 'conversation_id', 'participant': 'participant_id'}.get(scope_kind)
     if column is None:
         raise ValueError('knowledge_retirement_scope_invalid')
+    if durable:
+        connection.execute(f'INSERT INTO knowledge_retiring SELECT DISTINCT job_id FROM knowledge_result_locations '
+                           f'WHERE creator_account_id=? AND {column}=?', (account_id, scope_key))
     connection.execute(f'DELETE FROM knowledge_jobs WHERE job_id IN (SELECT job_id FROM knowledge_sources '
                        f'WHERE creator_account_id=? AND {column}=?)', (account_id, scope_key))
 
@@ -778,6 +819,8 @@ def storage_high_water(connection):
         tables += ['text_analysis_client_intents']
     if connection.execute("SELECT 1 FROM sqlite_master WHERE name='findings_selections'").fetchone():
         tables.append('findings_selections')
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone():
+        tables += ['knowledge_result_profiles', 'knowledge_seals', 'knowledge_results']
     for table in tables:
         for row in connection.execute(f'SELECT * FROM {table} ORDER BY 1,2'):
             value = [v.hex() if type(v) is bytes else v for v in row]
@@ -793,7 +836,21 @@ def retire_expired(connection, now, account_id=None):
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
         return
     from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
-    cutoff = (now - timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)).isoformat()
+    retention_period = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
+    cutoff_time = now - retention_period
+    cutoff = cutoff_time.isoformat()
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone():
+        scope = '' if account_id is None else 'creator_account_id=?4 AND '
+        # Keep candidates whose source and cutoff round to the same SQLite millisecond.
+        deadline = cutoff_time.timestamp() + retention_period.total_seconds()
+        values = (deadline + 0.002, deadline - 0.001, cutoff)
+        connection.execute(
+            'INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals k WHERE '
+            f'{scope}source_valid_until<=?1 AND (source_valid_until<?2 OR EXISTS('
+            'SELECT 1 FROM knowledge_result_locations r JOIN account_messages m USING(creator_account_id,message_id) '
+            'WHERE r.job_id=k.job_id AND julianday(m.sent_at)<=julianday(?3)))',
+            values if account_id is None else (*values, account_id),
+        )
     connection.execute('DELETE FROM knowledge_jobs WHERE job_id IN ('
         'SELECT s.job_id FROM knowledge_sources s JOIN account_messages m '
         'ON m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id '
@@ -804,5 +861,7 @@ def reconcile_restored(connection, now):
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
         return
     retire_expired(connection, now)
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone():
+        connection.execute('DELETE FROM knowledge_jobs WHERE job_id IN (SELECT job_id FROM knowledge_seals)')
     connection.execute("UPDATE knowledge_jobs SET state='pending',job_attempt_id=NULL,lease_expires_at=NULL WHERE state='running'")
     ContributionRepository.verify_capacity_in(connection)

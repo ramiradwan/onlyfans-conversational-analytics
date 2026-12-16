@@ -27,7 +27,7 @@ from app.security.local_data_key import (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        25, 'knowledge', ('job_rows', 'storage_units'),
+        26, 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -38,6 +38,8 @@ _CAPACITY = {
         '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4',
     ),
 }
+_DURABLE_CATALOG_SHA256 = 'ff2e7fbce52c738aadf6b4b20a15172587f59242bb13782cc94988f042473309'
+_DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
 
 def capacity_values(db, table):
@@ -45,7 +47,27 @@ def capacity_values(db, table):
     version, owner, *_ = _CAPACITY[table]
     if db.execute('PRAGMA user_version').fetchone()[0] != version:
         raise ValueError(f'{owner}_capacity_catalog')
-    return _checked_capacity_rows(db, table)
+    values = _checked_capacity_rows(db, table)
+    if table == 'canonical_capacity':
+        values.update(_checked_durable_capacity(db))
+    return values
+
+
+def _checked_durable_capacity(db):
+    digest = hashlib.sha256(b'knowledge-durable-catalog.v1\0')
+    for kind, name, sql in db.execute(
+        "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL "
+        "AND (name GLOB 'knowledge_*' OR name IN "
+        "('text_analysis_job_retire','text_analysis_intent_receipt','text_analysis_intent_immutable')) ORDER BY type,name"
+    ):
+        digest.update((kind + '\0' + name + '\0' + sql.replace('\r\n', '\n') + '\0').encode())
+    if digest.hexdigest() != _DURABLE_CATALOG_SHA256:
+        raise ValueError('knowledge_durable_catalog')
+    rows = db.execute('SELECT singleton,live_jobs,live_bytes,exempt_bytes,compact_bytes FROM knowledge_meter').fetchall()
+    if (len(rows) != 1 or rows[0][0] != 1 or any(type(v) is not int or v < 0 for v in rows[0][1:])
+            or db.execute('SELECT 1 FROM knowledge_retiring LIMIT 1').fetchone()):
+        raise ValueError('knowledge_capacity_invalid')
+    return dict(zip(_DURABLE_CAPACITY_NAMES, rows[0][1:], strict=True))
 
 
 def _checked_capacity_rows(db, table, *, creating_version=None):

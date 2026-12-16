@@ -10,8 +10,10 @@ from app.persistence.authoritative_backup import (
     security_projection, auth_high_water, SET_MANIFEST_FILENAME,
     OfflineAuthoritativeRestoreOwner,
 )
-from app.persistence.authoritative_pair import RESTORE_JOURNAL_FILENAME
+from app.persistence.authoritative_pair import RESTORE_JOURNAL_FILENAME, pair_identity_in
 from app.persistence.backup import SQLiteBackupError, create_online_backup, restore_backup, backup_canonical_database
+from app.persistence.database import CanonicalSQLite
+from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 from tests.test_authoritative_pair import make_pair
 from tests.test_text_analysis_jobs import (
@@ -299,25 +301,29 @@ def test_interrupted_first_publication_blocks_transitions_and_resumes_exact_set(
 
 
 @pytest.mark.parametrize('store',['auth','canonical'])
-def test_generic_single_store_restore_invalidates_pair(tmp_path,store):
+def test_generic_single_store_restore_preserves_existing_authority(tmp_path,store):
     owner=make_pair(tmp_path/'live')
+    pair=owner.establish()
     source=tmp_path/'single.sqlite3'
     if store=='canonical':
         backup_canonical_database(owner.canonical_database,source)
     else:
         create_online_backup(owner.auth_database,source,store_name='auth',high_water_reader=auth_high_water)
     target=owner.auth_database if store=='auth' else owner.canonical_database
+    before=target.path.read_bytes()
+    error='requires_matched_set' if store=='auth' else 'canonical_restore_requires_reconciliation'
+    with pytest.raises(SQLiteBackupError,match=error):
+        restore_backup(source,target.path,expected_store=store,overwrite=True)
+    assert target.path.read_bytes()==before
+    with owner.auth_database.read() as auth,owner.canonical_database.read() as canonical:
+        assert pair_identity_in(auth,canonical,owner.installation_id)==pair
     if store=='auth':
-        before=target.path.read_bytes()
-        with pytest.raises(SQLiteBackupError,match='requires_matched_set'):
-            restore_backup(source,target.path,expected_store=store,overwrite=True)
-        assert target.path.read_bytes()==before
-        assert owner.establish() is not None
         return
-    restore_backup(source,target.path,expected_store=store,overwrite=True)
-    with owner.auth_database.transaction() as a,owner.canonical_database.transaction() as c:
+    restored=CanonicalSQLite(tmp_path/'fresh-canonical.sqlite3')
+    restore_canonical_with_deletion_barriers(source,restored.path)
+    with owner.auth_database.read() as auth,restored.read() as canonical:
         with pytest.raises(RuntimeAuthorizationDenied):
-            owner.validate_in(a,c)
+            pair_identity_in(auth,canonical,owner.installation_id)
 
 
 def test_open_application_connections_refuse_offline_restore(tmp_path):
