@@ -3007,3 +3007,182 @@ def test_receipt_state_alone_invalidates_published_report(env):
         with pytest.raises(ReportReadUnavailable) as unavailable:
             _report_state(db, account_ref(ACCOUNT), canonical, x.now)
         assert unavailable.value.code == 'report_waiting_for_capture'
+
+
+def test_conversation_subjects_scale_and_as_of(tmp_path, env, monkeypatch):
+    from app.analytics import nlp_report_read, recurring_mentions
+    from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.opaque_refs import participant_ref
+    from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, _pin, report_client
+
+    assert EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT == 128
+    messages = [
+        ('chat-a', 'target', 'fan-1', 'ping ping ping', 60, 'inbound', False),
+        ('chat-a', 'prior', 'fan-1', 'synthetic', 61, 'inbound', False),
+    ]
+    messages.extend(('chat-a', f'next-{i}', ACCOUNT if i == 21 else 'fan-1', 'synthetic', 60 - i,
+                     'outbound' if i == 21 else 'inbound', False) for i in range(1, 23))
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+    fan = participant_ref(ACCOUNT, 'fan-1')
+    report_account = account_ref(ACCOUNT)
+    projection = x.f.stores.projections.database
+    with projection.transaction() as db:
+        filler_subject = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'synthetic')",
+                                    (report_account,)).lastrowid
+
+    full_reads = []
+    timestamp_work = []
+    read = recurring_mentions.read_transaction_evidence
+    context = x.f.source.evidence_context_locations
+
+    def counted_read(*args, **kwargs):
+        full_reads.append(args[2])
+        return read(*args, **kwargs)
+
+    def counted_context(db, account, location, before, after, budget, **kwargs):
+        start = budget.records_examined
+        result = context(db, account, location, before, after, budget, **kwargs)
+        timestamp_work.append(budget.records_examined - start)
+        return result
+
+    monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', counted_read)
+    monkeypatch.setattr(x.f.source, 'evidence_context_locations', counted_context)
+
+    bounds = nlp_report_read.bounded_sql
+    vm_steps = []
+
+    @contextmanager
+    def measured_bounds(connection, budget):
+        count = 0
+
+        def tick():
+            nonlocal count
+            count += 1
+            if count % 100 == 0:
+                budget.check()
+            return 0
+
+        with bounds(connection, budget):
+            connection.set_progress_handler(tick, 1)
+            yield
+        vm_steps.append(count)
+
+    steps = {}
+    page_steps = {}
+    continuation_steps = {}
+    previous = len(messages)
+    for size in (1_000, 100_000):
+        older = (x.now - timedelta(days=62)).isoformat()
+        with x.repository.database.transaction() as db:
+            db.execute("""
+                WITH RECURSIVE filler(n) AS (SELECT ? UNION ALL SELECT n+1 FROM filler WHERE n+1<?)
+                INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,
+                    text,sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+                SELECT ?,printf('filler-%06d',n),'chat-a','fan-1','synthetic',?,'inbound','fixture',1,n,0,?
+                FROM filler
+                """, (previous, size, ACCOUNT, older, x.now.isoformat()))
+        with projection.transaction() as db:
+            db.execute("""
+                WITH RECURSIVE filler(n) AS (SELECT ? UNION ALL SELECT n+1 FROM filler WHERE n+1<?)
+                INSERT INTO nlp_report_sources
+                SELECT ?,printf('filler-%06d',n),'chat-a',printf('fixture-%06d',n),'version',?,?,
+                       'record','complete',0,'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL
+                FROM filler
+                """, (previous, size, report_account, fan, datetime.fromisoformat(older).timestamp(), (x.now + timedelta(days=28)).timestamp()))
+            db.execute("""
+                INSERT INTO nlp_report_findings
+                SELECT account_ref,message_id,0,9,'concept.synthetic','concept_mentions','synthetic',NULL,?,
+                       sent_at,speaker_ref,participant FROM nlp_report_sources
+                WHERE account_ref=? AND message_id BETWEEN ? AND ?
+                """, (filler_subject, report_account, f'filler-{previous:06d}', f'filler-{size - 1:06d}'))
+        previous = size
+        full_reads.clear()
+        timestamp_work.clear()
+        with report_client(x, tmp_path / f'session-{size}', monkeypatch) as (client, _, __):
+            params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+            with monkeypatch.context() as patch:
+                vm_steps.clear()
+                patch.setattr(nlp_report_read, 'bounded_sql', measured_bounds)
+                response = client.get(CONVERSATION_SUBJECTS, params=params)
+            assert response.status_code == 200
+            row, = response.json()['row_page']['items']
+            mentions = row['mentions']
+            assert response.json()['row_page']['has_more']
+        assert len(vm_steps) == 5
+        page_steps[size] = sum(vm_steps)
+        assert len(mentions) == 3 and all(mention['next']['state'] == 'not_within' for mention in mentions)
+        assert len(full_reads) == 3 * 21
+        assert len(timestamp_work) == 3 and max(timestamp_work) <= 128
+        print(f'Complete page size={size}: {page_steps[size]} VM steps across five snapshots, '
+              f'{len(full_reads)} full reads, {max(timestamp_work)} timestamp work units per mention')
+
+        database = ProjectionsDatabase(tmp_path / f'fan-subjects-{size}.sqlite3')
+        with database.transaction() as db:
+            account = _synthetic_subjects(db, size)
+            class RollupRows(list):
+                def fetchone(self):
+                    return self[0] if self else None
+
+            class CountRollups:
+                rows = 0
+
+                def execute(self, sql, params):
+                    result = RollupRows(db.execute(sql, params))
+                    if 'FROM nlp_subject_senders' in sql or sql.startswith('SELECT subject_id,last_seen,occurrences,messages '):
+                        self.rows += len(result)
+                    return result
+
+            for limit in (1, 20):
+                first = CountRollups()
+                (rows, cursor), steps[size, limit] = _measured_sqlite(
+                    db, lambda: recurring_mentions._read_subjects(first, account, 'fan-0', None, limit))
+                assert first.rows == limit + 1
+                assert len(rows) == limit and cursor
+                assert all(1 <= len(hits) <= 3 for _, hits in rows)
+                counted = CountRollups()
+                (after, _), continuation_steps[size, limit] = _measured_sqlite(
+                    db, lambda: recurring_mentions._read_subjects(counted, account, 'fan-0', cursor, limit))
+                assert counted.rows == limit + 1
+                assert {row['subject_id'] for row, _ in rows}.isdisjoint(row['subject_id'] for row, _ in after)
+                assert cursor == (rows[-1][0]['last_seen'], rows[-1][0]['subject_id'])
+                if limit == 1:
+                    pinned_cursor = cursor
+                    pinned_subject = after[0][0]['subject_id']
+
+            def as_of():
+                return list(map(tuple, db.execute(
+                    'SELECT subject_id,message_id,sent_at,span_start,span_end,literal_key '
+                    'FROM nlp_report_findings INDEXED BY nlp_report_subject_fan '
+                    'WHERE account_ref=? AND speaker_ref=? AND participant=1 AND subject_id IS NOT NULL AND sent_at<=? '
+                    'ORDER BY subject_id,sent_at DESC,message_id,span_start,span_end', (account, 'fan-0', size - 1))))
+
+            before = as_of()
+            new_subject = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'key-new')", (account,)).lastrowid
+            for index, subject_id in enumerate((pinned_cursor[1], new_subject)):
+                message_id = f'later-{index}'
+                db.execute("INSERT INTO nlp_report_sources SELECT account_ref,?,conversation_id,?,source_version,"
+                           "speaker_ref,?,status,coverage,unrepresentable,contribution_id,record_sha256,valid_until,"
+                           "direction,conversation_ref,participant,topic_coverage,record_bytes,invalid_reason,invalid_scope_revision "
+                           "FROM nlp_report_sources WHERE account_ref=? AND message_id='m-000000'",
+                           (message_id, message_id, float(size), account))
+                db.execute("INSERT INTO nlp_report_findings SELECT account_ref,?,span_start,span_end,category_id,task,"
+                           "(SELECT key FROM nlp_subjects WHERE id=?),reason,?,?,speaker_ref,participant "
+                           "FROM nlp_report_findings WHERE account_ref=? AND message_id='m-000000'",
+                           (message_id, subject_id, subject_id, float(size), account))
+            assert before and as_of() == before
+            after_insert, _ = recurring_mentions._read_subjects(db, account, 'fan-0', pinned_cursor, 1)
+            assert [row['subject_id'] for row, _ in after_insert] == [pinned_subject]
+            tied, tied_cursor = recurring_mentions._read_subjects(db, account, 'fan-0', None, 1)
+            assert tied[0][0]['last_seen'] == float(size)
+            resumed, _ = recurring_mentions._read_subjects(db, account, 'fan-0', tied_cursor, 1)
+            assert resumed[0][0]['subject_id'] == new_subject and resumed[0][0]['last_seen'] == float(size)
+
+    assert max(page_steps.values()) <= 1.25 * min(page_steps.values())
+    for label, measured in (('first', steps), ('continuation', continuation_steps)):
+        for limit in (1, 20):
+            small, large = (measured[size, limit] for size in (1_000, 100_000))
+            print(f'Fan subjects {label} limit={limit}: {small} vs {large} VM steps')
+            assert max(small, large) <= 1.25 * min(small, large)

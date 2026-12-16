@@ -129,8 +129,8 @@ def test_old_tail_is_skipped_by_utc_index_and_selection_never_materializes_threa
         insert(db, 'recent', (NOW - timedelta(minutes=30)).isoformat())
         plan = db.execute("""EXPLAIN QUERY PLAN SELECT julianday(sent_at) FROM account_messages
             INDEXED BY account_messages_context WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
-            AND julianday(sent_at)>=? AND julianday(sent_at)<=? AND julianday(sent_at)>?
-            ORDER BY julianday(sent_at) ASC LIMIT 1""", (ACCOUNT, LOCATION.conversation_id, 0, 9999999, 0)).fetchall()
+            AND julianday(sent_at)>?
+            ORDER BY julianday(sent_at) ASC LIMIT 1""", (ACCOUNT, LOCATION.conversation_id, 0)).fetchall()
         description = ' '.join(str(row[-1]) for row in plan)
         assert 'SEARCH' in description and 'account_messages_context' in description and 'TEMP B-TREE' not in description
     resolver, ref, source = prepared(stored)
@@ -276,3 +276,19 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
         assert resources._slots.acquire(blocking=False) and resources._slots.acquire(blocking=False)
         resources._slots.release()
         resources._slots.release()
+
+
+
+def test_context_timestamp_budget_caps_dense_buckets(stored):
+    from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+
+    _, _, source = prepared(stored)
+    with stored.database.transaction() as db:
+        for index in range(2 * EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT):
+            insert(db, f'dense-{index:04}', (NOW - timedelta(minutes=10)).isoformat())
+
+    budget = QuestionBudget(QuestionLimits(max_records=70_000, wall_clock_ms=5_000))
+    with stored.database.read_snapshot() as db, pytest.raises(QuestionLimitExceeded):
+        source.evidence_context_locations(
+            db, ACCOUNT, LOCATION, 0, 20, budget, cutoff=NOW - timedelta(days=90), now=NOW)
+    assert budget.records_examined <= EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT

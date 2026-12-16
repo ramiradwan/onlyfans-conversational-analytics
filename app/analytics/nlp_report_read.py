@@ -184,7 +184,8 @@ def _accept(resources, deadline, *, evidence):
         checks.append(check)
 
 
-def read_report(resources, policy, budget, query, *, verify=None, evidence=False, recheck_publication=False):
+def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence=False,
+                recheck_publication=False):
     """Bracket one report cut with fresh account and authority observations.
 
     Only safety and selection changes invalidate the captured population. An
@@ -204,7 +205,9 @@ def read_report(resources, policy, budget, query, *, verify=None, evidence=False
             authority = _authority(authentication, auth, policy, resources.report_clock())
             with canonical.read_snapshot() as c, bounded_sql(c, budget):
                 before = _canonical(c, account, profiles)
-            _check_scope(authority, before)
+                _check_scope(authority, before)
+                if prepare is not None:
+                    prepare(c, account)
         database = _report_database(resources, account, budget)
         with database.read_snapshot() as db, bounded_sql(db, budget):
             state = _report_state(db, ref, before, resources.report_clock())

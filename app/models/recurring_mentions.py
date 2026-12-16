@@ -5,7 +5,7 @@ from pydantic import Field, model_validator
 
 from app.models.analytics import AnalyticsWindow
 from app.models.question_evidence import (
-    AccountRef, Count, FindingsPublication, PublicationId, QuestionRecord, ReportEvidenceReference, ReportRequest, Sha256Digest,
+    AccountRef, Count, FindingsPublication, Instant, PublicationId, QuestionRecord, ReportEvidenceReference, ReportRequest, Sha256Digest, SourceId,
 )
 
 
@@ -25,6 +25,19 @@ class RecurringMentionsRequest(ReportRequest):
     def pinned_selection(self):
         if (self.subject_id or self.row_cursor or self.evidence_cursor) and not self.expected_normalization_sha256:
             raise ValueError("A selected or paged report needs its original publication.")
+        return self
+
+
+class ConversationSubjectsRequest(ReportRequest):
+    conversation_id: SourceId
+    expected_normalization_sha256: Sha256Digest | None = None
+    row_cursor: Cursor | None = None
+    row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 20
+
+    @model_validator(mode="after")
+    def pinned_selection(self):
+        if self.row_cursor is not None and self.expected_normalization_sha256 is None:
+            raise ValueError("A paged report needs its original normalization.")
         return self
 
 
@@ -106,6 +119,57 @@ class ReportPage(QuestionRecord, Generic[T]):
     items: Annotated[tuple[T, ...], Field(max_length=100)]
 
 
+class ReportPageWithoutTotal(QuestionRecord, Generic[T]):
+    items: Annotated[tuple[T, ...], Field(max_length=100)]
+    next_cursor: Cursor | None
+    has_more: bool
+
+    @model_validator(mode="after")
+    def coherent_cursor(self):
+        if self.has_more != (self.next_cursor is not None) or (self.has_more and not self.items):
+            raise ValueError("Invalid next page.")
+        return self
+
+
+class ConversationSubjectNext(QuestionRecord):
+    state: Literal["found", "none_yet", "not_within", "unreadable"]
+    reference: ReportEvidenceReference | None
+
+    @model_validator(mode="after")
+    def found_reference(self):
+        if (self.state == "found") != (self.reference is not None):
+            raise ValueError("Invalid following message.")
+        return self
+
+
+class ConversationSubjectMention(QuestionRecord):
+    reference: ReportEvidenceReference
+    sent_at: Instant
+    literal_key: Annotated[str, Field(min_length=1, max_length=256)]
+    next: ConversationSubjectNext
+
+    @model_validator(mode="after")
+    def exact_span(self):
+        if self.reference.span is None or self.sent_at != self.reference.sent_at:
+            raise ValueError("An exact source span and time are required.")
+        return self
+
+
+class ConversationSubject(QuestionRecord):
+    subject_id: SubjectId
+    label: Annotated[str, Field(min_length=1, max_length=256)]
+    occurrences: Count
+    messages: Count
+    last_seen: Instant
+    mentions: Annotated[tuple[ConversationSubjectMention, ...], Field(min_length=1, max_length=3)]
+
+    @model_validator(mode="after")
+    def coherent_counts(self):
+        if not (1 <= self.messages <= self.occurrences and len(self.mentions) <= self.occurrences):
+            raise ValueError("Invalid subject counts.")
+        return self
+
+
 class RecurringMentionsReport(QuestionRecord):
     schema_version: Literal["analytics-recurring-mentions.v3"] = "analytics-recurring-mentions.v3"
     publication: FindingsPublication
@@ -118,3 +182,17 @@ class RecurringMentionsReport(QuestionRecord):
     coverage: MentionCoverage | None
     row_page: ReportPage[RecurringMention]
     evidence_page: ReportPage[MentionEvidence]
+
+
+class ConversationSubjectsReport(QuestionRecord):
+    schema_version: Literal["analytics-conversation-subjects.v1"] = "analytics-conversation-subjects.v1"
+    publication: FindingsPublication
+    normalization_sha256: Sha256Digest | None
+    effective_window: AnalyticsWindow
+    expires_at: Instant | None
+    availability: Literal["available", "unavailable"]
+    unavailable_reason: Literal[
+        "task_not_declared", "not_prepared", "capacity",
+        "participant_unavailable", "no_saved_sources", "assessment_incomplete",
+    ] | None
+    row_page: ReportPageWithoutTotal[ConversationSubject]

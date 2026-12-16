@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 Sha256Digest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 AccountRef = Annotated[str, Field(pattern=r"^a1:[0-9a-f]{64}$")]
 ConversationRef = Annotated[str, Field(pattern=r"^c1:[0-9a-f]{64}$")]
 MessageRef = Annotated[str, Field(pattern=r"^m1:[0-9a-f]{64}$")]
 Count = Annotated[StrictInt, Field(ge=0)]
+SourceId = Annotated[StrictStr, Field(min_length=1, max_length=512)]
 
 
 def utc_instant(value: object) -> datetime:

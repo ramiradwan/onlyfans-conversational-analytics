@@ -314,3 +314,30 @@ describe('analytics session store', () => {
     setItem.mockRestore();
   });
 });
+
+
+
+it('distinguishes pending findings readiness from unavailable and ready', async () => {
+  const { FindingsClientError } = await import('../src/analytics/findingsClient');
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1');
+  source.setConnection('connected');
+  const pending = deferred<null>();
+  const readPublication = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(identity)
+    .mockRejectedValueOnce(new FindingsClientError('building', 'Saved findings aren’t ready yet.'));
+  const store = createAnalyticsStore({ source, fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()),
+    subscribePublications: () => vi.fn(), readPublication });
+  await store.getState().actions.activate();
+  try {
+    expect(store.getState().publicationStatus).toBe('pending');
+    pending.resolve(null);
+    await pending.promise;
+    expect(store.getState().publicationStatus).toBe('unavailable');
+    await store.getState().actions.refreshFindings();
+    expect(store.getState().publicationStatus).toBe('available');
+    expect(store.getState().publication).toEqual(identity);
+    await store.getState().actions.refreshFindings();
+    expect(store.getState().publicationStatus).toBe('pending');
+    expect(store.getState().publication).toBeNull();
+  } finally { store.getState().actions.deactivate(); }
+});

@@ -22,19 +22,23 @@ import type {
   AnalyticsReadState,
   AnalyticsWindowSource,
 } from '../analytics';
+import { createRecurringMentionsClient } from '../analytics/recurringMentions';
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
+import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
 import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import { useNarrowMasterDetail } from '../components/inbox/useNarrowMasterDetail';
 import { SetupPrompt } from '../components/SetupPrompt';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
+import { usePermissions } from '../hooks/usePermissions';
 import {
   messageApi as defaultMessageApi,
   MessageApiError,
   StaleMessageCursorError,
   type MessageApi,
 } from '../services/messageApi';
+import { useAnalyticsStore } from '../store/analyticsStore';
 import {
   bridgeTransportStore,
   type BridgeTransportStore,
@@ -207,6 +211,7 @@ type OperatorInboxState = Omit<
   >,
   'agent' | 'presence' | 'protocolError' | 'system'
 > & {
+  creatorAccountId?: BridgeTransportState['creatorAccountId'];
   agent: Pick<
     NonNullable<BridgeTransportState['agent']>,
     | 'applied_config_revision'
@@ -238,6 +243,7 @@ interface OperatorInboxStore {
 interface OperatorInboxViewProps {
   messageApi?: MessageApi;
   store?: OperatorInboxStore;
+  recurringWorkspace?: boolean;
   /**
    * Session-bound analytics read state (see `store/analyticsStore`). Omitted in
    * production today: protocol-v2's `ConversationSummary` carries no reference to the
@@ -248,6 +254,34 @@ interface OperatorInboxViewProps {
   analyticsState?: AnalyticsReadState;
   conversationInsight?: AnalyticsConversationInsight | null;
   analyticsWindowSource?: AnalyticsWindowSource;
+}
+
+function useRecurringWorkspaceHint(account: string | null) {
+  const hintKey = account === null ? null : 'conversation-subjects-workspace-v1:' + account;
+  const remembered = useMemo(() => {
+    if (hintKey === null) return false;
+    try {
+      return localStorage.getItem(hintKey) === 'true';
+    } catch { return false; }
+  }, [hintKey]);
+  const [checked, setChecked] = useState<{ key: string; available: boolean } | null>(null);
+
+  useEffect(() => {
+    if (hintKey === null) return;
+    const controller = new AbortController();
+    const client = createRecurringMentionsClient();
+    void client.capability(controller.signal).then(access => {
+      if (controller.signal.aborted) return;
+      const available = access !== null;
+      try {
+        localStorage.setItem(hintKey, String(available));
+      } catch { /* The current inbox still uses the checked result. */ }
+      setChecked({ key: hintKey, available });
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [hintKey]);
+
+  return checked && checked.key === hintKey ? checked.available : remembered;
 }
 
 export default function OperatorInboxView(props: OperatorInboxViewProps) {
@@ -270,6 +304,7 @@ function RoutedInbox(props: OperatorInboxViewProps) {
 function Inbox({
   messageApi = defaultMessageApi,
   store = bridgeTransportStore,
+  recurringWorkspace: workspaceOverride,
   analyticsState,
   conversationInsight = null,
   analyticsWindowSource,
@@ -283,6 +318,12 @@ function Inbox({
   const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
   const narrow = useNarrowMasterDetail(isNarrow);
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+  const account = state.creatorAccountId ?? null;
+  const { canViewAnalytics } = usePermissions();
+  const workspaceHint = useRecurringWorkspaceHint(canViewAnalytics && workspaceOverride === undefined ? account : null);
+  const recurringWorkspace = canViewAnalytics && (workspaceOverride ?? workspaceHint);
+  const publication = useAnalyticsStore(analytics => analytics.publication);
+  const publicationStatus = useAnalyticsStore(analytics => analytics.publicationStatus);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const conversations = useMemo(
     () => sortConversations(state.conversations),
@@ -472,6 +513,18 @@ function Inbox({
     />
   );
 
+  const hasSubjects = Boolean(recurringWorkspace && account && activeConversationId);
+  const sidePane = hasSubjects ? (
+    <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, maxHeight: { xs: '45%', md: 'none' }, overflowY: 'auto', scrollbarGutter: 'stable',
+      display: 'flex', flexDirection: 'column', flexShrink: 0, gap: 2,
+      '& > [role=complementary]': { height: 'auto', overflow: 'visible' } }}>
+      {account && activeConversationId && <ConversationSubjectsPane
+        key={JSON.stringify([account, activeConversationId, publication?.publication_id ?? null])}
+        account={account} conversationId={activeConversationId} baseline={publication} readiness={publicationStatus} />}
+      {insights}
+    </Box>
+  ) : insights;
+
   return (
     <InboxRoot>
       <Typography component="h1" variant="h4" sx={{ mb: 2 }}>
@@ -493,7 +546,7 @@ function Inbox({
           title="Finish setup to see your conversations"
         />
       ) : (
-        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot} $withInsights={analyticsState !== undefined}>
+        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot} $withInsights={hasSubjects || analyticsState !== undefined}>
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
               conversations={conversations}
@@ -513,12 +566,12 @@ function Inbox({
                 Back to conversations
               </Button>
               {stream}
-              {insights}
+              {sidePane}
             </NarrowDetail>
           ) : !isNarrow ? (
             <>
               {stream}
-              {insights}
+              {sidePane}
             </>
           ) : null}
         </InboxGrid>

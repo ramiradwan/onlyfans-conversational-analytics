@@ -48,6 +48,13 @@ export async function readFindingsPublication(account: string, signal: AbortSign
   const response = await fetch(FINDINGS + '/publication', {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
+  if (response.status === 503) {
+    const value = await readBoundedFindingsJson(response, 4096);
+    const detail = value && typeof value === 'object' && 'detail' in value ? value.detail : null;
+    if (detail && typeof detail === 'object' && 'availability' in detail && detail.availability === 'building') {
+      throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
+    }
+  }
   if (!response.ok) throw new FindingsContractError();
   const ready = findingsReadiness.parse(await readBoundedFindingsJson(response, 16_384));
   if (ready.publication.account_ref !== await expectedAccountRef(account)) throw new FindingsContractError();

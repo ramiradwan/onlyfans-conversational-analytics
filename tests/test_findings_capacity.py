@@ -146,13 +146,13 @@ def test_all_tracking_and_immutable_guards_required_on_writer(tmp_path):
             db.execute('RELEASE rule')
         equal(db)
         current_version = db.execute('PRAGMA user_version').fetchone()[0]
-        db.execute('PRAGMA user_version=9999')
-        with pytest.raises(ValueError, match='nlp_capacity_catalog'):
-            capacity_values(db, 'analytics_capacity')
-        db.execute('PRAGMA user_version=37')
-        with pytest.raises(ValueError, match='nlp_capacity_catalog'):
-            capacity_values(db, 'analytics_capacity')
-        db.execute(f'PRAGMA user_version={current_version}')
+        try:
+            for unsupported_version in (9999, 37):
+                db.execute(f'PRAGMA user_version={unsupported_version}')
+                with pytest.raises(ValueError, match='nlp_capacity_catalog'):
+                    capacity_values(db, 'analytics_capacity')
+        finally:
+            db.execute(f'PRAGMA user_version={current_version}')
         equal(db)
 
 
@@ -400,5 +400,9 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 40
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 41
+        plan = db.execute("""EXPLAIN QUERY PLAN SELECT coverage,unrepresentable FROM nlp_report_sources
+            INDEXED BY nlp_report_sources_fan_coverage WHERE account_ref=? AND speaker_ref=? AND participant=1
+            ORDER BY coverage DESC,unrepresentable DESC LIMIT 1""", ('fixture', 'fan')).fetchone()[-1]
+        assert 'SEARCH' in plan and 'nlp_report_sources_fan_coverage' in plan
         assert equal(db)['account_rows'] == 0

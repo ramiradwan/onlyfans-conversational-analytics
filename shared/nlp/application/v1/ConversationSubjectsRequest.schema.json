@@ -1,0 +1,63 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "request_version": {
+      "const": "analytics-findings-request.v1",
+      "title": "Request Version",
+      "type": "string"
+    },
+    "expected_publication_id": {
+      "pattern": "^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$",
+      "title": "Expected Publication Id",
+      "type": "string"
+    },
+    "conversation_id": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Conversation Id",
+      "type": "string"
+    },
+    "expected_normalization_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expected Normalization Sha256"
+    },
+    "row_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Row Cursor"
+    },
+    "row_limit": {
+      "default": 20,
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Row Limit",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "request_version",
+    "expected_publication_id",
+    "conversation_id"
+  ],
+  "title": "ConversationSubjectsRequest",
+  "type": "object"
+}
