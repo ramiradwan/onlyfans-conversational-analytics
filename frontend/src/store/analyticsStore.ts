@@ -96,6 +96,12 @@ export function createAnalyticsStore(
   return createStore<AnalyticsStoreState>((set, get) => {
     let reportRead: AbortController | null = null;
     let reportPending = false;
+    let reportTimer: ReturnType<typeof setTimeout> | null = null;
+    let reportDelay = 2000;
+    function cancelReportTimer() {
+      if (reportTimer !== null) clearTimeout(reportTimer);
+      reportTimer = null;
+    }
     const takeInitialFindingsRetry = () => {
       if (!active || !publicationScope || !metricsReady || !initialFindingsRetry || reportRead) return false;
       initialFindingsRetry = false;
@@ -122,9 +128,9 @@ export function createAnalyticsStore(
       ) return;
 
       const message =
-        error instanceof AnalyticsClientError || error instanceof AnalyticsContractError
-          ? error.message
-          : 'Check your connection and try again.';
+        error instanceof AnalyticsContractError
+          ? "We couldn't open these results. Try again."
+          : error instanceof AnalyticsClientError ? error.message : 'Check your connection and try again.';
       if (error instanceof AnalyticsClientError) {
         if (error.status === 401 || error.status === 403) {
           set({ state: { status: 'error', data: null, isRefreshing: false, message, previousStatus: null } });
@@ -226,6 +232,7 @@ export function createAnalyticsStore(
     const refreshFindings = async () => {
       const account = source.getState().creatorAccountId;
       if (!active || !account || !publicationScope) return;
+      cancelReportTimer();
       reportPending = false;
       reportRead?.abort();
       const controller = new AbortController();
@@ -251,12 +258,23 @@ export function createAnalyticsStore(
         if (reportRead === controller) {
           reportRead = null;
           const retry = takeInitialFindingsRetry();
+          const waiting = get().publicationStatus === 'pending';
+          if (!waiting) reportDelay = 2000;
           if (reportPending || retry) void refreshFindings();
+          else if (waiting && active && publicationScope) {
+            reportTimer = setTimeout(() => {
+              reportDelay = Math.min(30000, reportDelay * 2);
+              void refreshFindings();
+            }, reportDelay);
+          }
         }
       }
     };
 
     const stopPublications = () => {
+      cancelReportTimer();
+      reportDelay = 2000;
+      reportPending = false;
       reportRead?.abort();
       reportRead = null;
       metricsReady = false;

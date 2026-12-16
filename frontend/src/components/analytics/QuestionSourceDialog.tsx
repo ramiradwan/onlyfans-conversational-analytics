@@ -1,16 +1,18 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
 
+import { quoteDialogSlots } from './MentionEvidenceDialog';
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
 
 export function QuestionSourceDialog({ state, actions }: { state: QuestionState; actions: QuestionStore['actions'] }) {
   const { source, thread } = state;
   return (
-    <Dialog open={state.sourceLoading || source !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
-      slotProps={{ paper: { sx: { height: 'min(36rem, calc(100% - 64px))' } } }}
+    <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
+      slotProps={quoteDialogSlots}
       aria-labelledby="question-source-title" data-journey-state="questions.source">
-      <DialogTitle id="question-source-title">Source conversation</DialogTitle>
+      <DialogTitle id="question-source-title">Saved message</DialogTitle>
       <DialogContent dividers sx={{ scrollbarGutter: 'stable' }}>
-        {state.sourceLoading && <Typography role="status">Loading the matching message…</Typography>}
+        {state.sourceLoading && <Typography role="status">Opening quote…</Typography>}
+        {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
         {source && <Stack spacing={2}>
           <Typography variant="subtitle2">Matching message · {source.direction === 'inbound' ? 'Received' : 'Sent'} · {new Date(source.reference.sent_at).toLocaleString()}</Typography>
           <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
@@ -41,7 +43,9 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
           </>}
         </Stack>}
       </DialogContent>
-      <DialogActions><Button onClick={actions.closeSource}>Close</Button></DialogActions>
+      <DialogActions>
+        {state.sourceError && state.retrySource && <Button onClick={state.retrySource}>Try again</Button>}
+        <Button onClick={actions.closeSource}>Close</Button></DialogActions>
     </Dialog>
   );
 }

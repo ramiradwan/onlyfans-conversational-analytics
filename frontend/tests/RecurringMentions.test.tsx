@@ -1,15 +1,17 @@
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { limitedQuestions } from './questionFixture';
 import { normalization, subjectId, recurringSavedFixture, reportFixture, reportRequest } from './recurringMentionsFixture';
 import { createRecurringMentionsClient, exportRecurringReport, parseRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseSavedPreview } from '../src/analytics/textAnalysisContract';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
 import { findingsAccount, findingsBaselineFixture, findingsSource } from '../src/story-only/findingsFixtures';
+import { analyticsStore } from '../src/store/analyticsStore';
 import { theme } from '../src/theme';
 
 const signal = () => new AbortController().signal;
@@ -43,7 +45,7 @@ describe('Recurring mentions', () => {
     render(<ThemeProvider theme={theme}><Report /></ThemeProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
     if (shouldRefresh) await screen.findByText('2 senders · 2 messages');
-    else await screen.findByText(/saved report could not be verified/);
+    else await screen.findByText(/couldn't open the saved report/);
     const pins = fetcher.mock.calls.map(([url]) => new URL(String(url), location.origin).searchParams.get('expected_publication_id'));
     expect(pins).toEqual(shouldRefresh ? [findingsBaselineFixture.publication_id, updated.publication_id] : [findingsBaselineFixture.publication_id]);
   });
@@ -54,7 +56,7 @@ describe('Recurring mentions', () => {
     render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
       client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
-    await screen.findByText(/saved report could not be verified/);
+    await screen.findByText(/couldn't open the saved report/);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(refresh).toHaveBeenCalledTimes(2);
   });
@@ -174,7 +176,7 @@ describe('Recurring mentions', () => {
   });
   it('opens a saved finding and its verified quote, preserves a selection on refresh, and suppresses a changed source', async () => {
     const client = fixture(), refresh = vi.fn();
-    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+    const view = render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
       client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     expect(client.report).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
@@ -183,14 +185,18 @@ describe('Recurring mentions', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Open quote 1/ }));
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Check for report updates' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Check for report updates' })).toBeNull();
+    const updated = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+    view.rerender(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={updated}
+      client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     await screen.findByRole('button', { name: /^Open quote 1/ });
     expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ subjectId, normalization });
     client.evidence.mockImplementation(async (ref) => ({ ...findingsSource(ref), direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Open quote 2/ }));
-    await screen.findByText(/This saved quote could not be verified/);
+    await screen.findByText(/couldn't open this quote/);
     expect(screen.queryByRole('blockquote')).toBeNull();
-    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
   it('exports a free saved report through the desktop save picker with its grouped counts and exact spans', async () => {
     const client = fixture(), bytes: Uint8Array[] = [], close = vi.fn();
@@ -223,4 +229,46 @@ describe('Recurring mentions', () => {
     done(reportFixture());
     expect(screen.queryByText('2 senders · 2 messages')).toBeNull();
   });
+});
+
+it('opens a long phrase without overflowing and keeps timeout feedback in the quote dialog', async () => {
+  const client = fixture();
+  const label = 'phrase'.repeat(36);
+  client.report.mockImplementation(async request => {
+    const report = reportFixture(request);
+    report.row_page.items[0].literal_key = label;
+    report.evidence_page.items.forEach(item => { item.literal_key = label; });
+    return report;
+  });
+  client.evidence.mockImplementation(limitedQuestions.evidence);
+  render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+    client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+  fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+  fireEvent.click(await screen.findByRole('button', { name: /Show quotes for/ }));
+  const title = await screen.findByRole('heading', { name: /^Quotes for/ });
+  expect(getComputedStyle(title).overflowWrap).toBe('anywhere');
+  fireEvent.click(screen.getByRole('button', { name: /^Open quote 1/ }));
+  expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+});
+
+it('offers a local retry only after the saved report lookup is unavailable', async () => {
+  const refresh = vi.fn();
+  const previous = analyticsStore.getState().publicationStatus;
+  analyticsStore.setState({ publicationStatus: 'pending' });
+  try {
+    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={null}
+      client={fixture()} onRefreshBaseline={refresh} /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    expect(screen.queryByRole('button', { name: /Try again|Check for report updates/ })).toBeNull();
+    act(() => analyticsStore.setState({ publicationStatus: 'unavailable' }));
+    const status = screen.getByRole('status');
+    expect(status.textContent).toBe('The saved report is unavailable right now.');
+    expect(status.compareDocumentPosition(screen.getByRole('button', { name: 'Try again' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(refresh).toHaveBeenCalledTimes(2);
+  } finally {
+    act(() => analyticsStore.setState({ publicationStatus: previous }));
+  }
 });

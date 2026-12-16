@@ -7,9 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import resultExample from '../../shared/nlp/application/v1/fixtures/enrollment-result.json';
 import viewExample from '../../shared/nlp/application/v1/fixtures/enrollment-view.json';
+import { limitedQuestions, stalledBody } from './questionFixture';
 import { normalization, subjectId, reportFixture } from './recurringMentionsFixture';
 import { expectedAccountRef } from '../src/analytics/questionContract';
-import { parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
+import { createRecurringMentionsClient, parseRecurringReport, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseRecurringProgress, type RecurringProgress } from '../src/analytics/recurringProgress';
 import { ReadingRate } from '../src/analytics/recurringReadingRate';
 import { parseEnrollmentCommandResult, parseEnrollmentView, textAnalysisDigest, type ClientIntentRecord } from '../src/analytics/textAnalysisContract';
@@ -110,7 +111,7 @@ describe('saved report progress', () => {
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
     expect(client.evidence).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-    fireEvent.click(await screen.findByRole('button', { name: /Show all/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open report so far' }));
     expect(screen.getByText('2 of 3 messages. Counts can still change.').getAttribute('role')).toBe('status');
     await screen.findByRole('button', { name: 'Show quotes for item' });
     fireEvent.click(screen.getByRole('button', { name: 'Back to progress' }));
@@ -209,7 +210,7 @@ describe('saved report progress', () => {
     const { client } = open(progress);
     client.evidence.mockImplementation(async ref => ({ ...findingsSource(ref), direction: 'outbound' }));
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/quote could not be verified/));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/couldn't open this quote/));
     expect(screen.queryByRole('blockquote')).toBeNull();
   });
 
@@ -268,7 +269,7 @@ describe('saved report progress', () => {
     fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
     await readTwice(hook, fetcher);
     expect(screen.getByText(ready)).toBeTruthy();
-    expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+    expect(screen.queryAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(0);
     expect(screen.queryAllByText('Making your full report')).toHaveLength(0);
     if (view === 'card') expect(screen.getByRole('region', { name: 'Quotes for item' })).toBeTruthy();
   });
@@ -283,18 +284,18 @@ describe('saved report progress', () => {
     await until(() => expect(fetcher).toHaveBeenCalledTimes(2));
     // The first two failures in a row are retried after a second and change nothing.
     for (const reads of [3, 4]) {
-      expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+      expect(screen.queryAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(0);
       await act(() => vi.advanceTimersByTimeAsync(1000));
       expect(fetcher).toHaveBeenCalledTimes(reads);
     }
-    await until(() => expect(screen.getAllByText('Couldn’t check progress')).not.toHaveLength(0));
+    await until(() => expect(screen.getAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(1));
     expect(hook.value?.current).toBeNull();
-    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
   });
 
   it('counts the messages read so far in the partial report during discovery', async () => {
     open({ ...progress, scan_complete: false });
-    fireEvent.click(await screen.findByRole('button', { name: /Show all/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open report so far' }));
     expect(screen.getByText('2 messages read so far. Counts can still change.').getAttribute('role')).toBe('status');
   });
 });
@@ -666,7 +667,7 @@ describe('recurring mentions workspace', () => {
     const x = workspace(() => failures.length ? new Response(null, { status: failures.shift() }) : Response.json(progress));
     let errorShown = false;
     const watch = new MutationObserver(() => {
-      if (document.body.textContent?.includes('Couldn’t check progress')) errorShown = true;
+      if (document.body.textContent?.includes("Couldn't check progress. The app keeps trying.")) errorShown = true;
     });
     watch.observe(document.body, { childList: true, subtree: true, characterData: true });
     try {
@@ -684,7 +685,7 @@ describe('recurring mentions workspace', () => {
       watch.disconnect();
     }
     expect(errorShown).toBe(false);
-    expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+    expect(screen.queryAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(0);
   });
 
   it('shows the error state after the third failed read and then reads at the normal interval', async () => {
@@ -692,12 +693,12 @@ describe('recurring mentions workspace', () => {
     const x = workspace(() => new Response(null, { status: 503 }));
     await until(() => expect(x.reads()).toBe(1));
     for (const reads of [2, 3]) {
-      expect(screen.queryAllByText('Couldn’t check progress')).toHaveLength(0);
+      expect(screen.queryAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(0);
       await act(() => vi.advanceTimersByTimeAsync(1000));
       expect(x.reads()).toBe(reads);
     }
-    await until(() => expect(screen.getAllByText('Couldn’t check progress')).not.toHaveLength(0));
-    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
+    await until(() => expect(screen.getAllByText("Couldn't check progress. The app keeps trying.")).toHaveLength(1));
+    expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(7999));
     expect(x.reads()).toBe(3);
     await act(() => vi.advanceTimersByTimeAsync(1));
@@ -730,4 +731,69 @@ describe('recurring mentions workspace', () => {
     await settle();
     expect(x.reads()).toBe(1);
   });
+});
+
+it('explains early quote timeouts without reporting a changed quote', async () => {
+  const { client } = open(progress);
+  client.evidence.mockImplementation(limitedQuestions.evidence);
+  fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+  expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(client.evidence).toHaveBeenCalledTimes(2);
+});
+
+it('retries the first page on the next successful poll without duplicating successful reads', async () => {
+  const hook = captureReport();
+  const { client, fetcher } = open(progress);
+  client.report.mockRejectedValueOnce(new Error('Unavailable'));
+  await waitFor(() => expect(client.report).toHaveBeenCalledTimes(1));
+  await readTwice(hook, fetcher);
+  expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
+  await readTwice(hook, fetcher);
+  expect(client.report).toHaveBeenCalledTimes(2);
+});
+
+it('recovers a stalled first page with a fresh deadline and cancels on teardown', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const { client } = open(progress);
+  const signals: AbortSignal[] = [];
+  const stalled: RecurringMentionsClient['report'] = (request, signal) => {
+    signals.push(signal);
+    if (signals.length === 1) return new Promise(() => {});
+    return createRecurringMentionsClient(stalledBody(503)).report(request, signal);
+  };
+  client.report.mockImplementationOnce(stalled).mockImplementationOnce(stalled);
+  await until(() => expect(signals).toHaveLength(1));
+  await act(async () => vi.advanceTimersByTimeAsync(11_999));
+  expect(signals[0].aborted).toBe(false);
+  expect(client.report).toHaveBeenCalledTimes(1);
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(signals[0].aborted).toBe(true);
+  await act(async () => vi.advanceTimersByTimeAsync(3_000));
+  await until(() => expect(signals).toHaveLength(2));
+  expect(signals[1]).not.toBe(signals[0]);
+  expect(signals[1].aborted).toBe(false);
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  await until(() => expect(screen.getByRole('button', { name: /item.*2 fans/ })).toBeTruthy());
+  expect(signals[1].aborted).toBe(true);
+  expect(client.report).toHaveBeenCalledTimes(3);
+  cleanup();
+  const next = open(progress);
+  next.client.report.mockImplementationOnce(stalled);
+  await until(() => expect(signals).toHaveLength(3));
+  cleanup();
+  expect(signals[2].aborted).toBe(true);
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(next.client.report).toHaveBeenCalledTimes(1);
+});
+
+it('reports denied progress without denying a successful saved read', async () => {
+  const { client } = open(403);
+  fireEvent.click(await screen.findByRole('button', { name: 'Open saved report' }));
+  expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+  expect(client.report).toHaveBeenCalledOnce();
+  expect(screen.getByText("We couldn't check report progress.")).toBeTruthy();
+  expect(screen.queryByText(/don't have access/)).toBeNull();
 });

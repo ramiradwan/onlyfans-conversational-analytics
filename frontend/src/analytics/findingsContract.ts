@@ -75,7 +75,7 @@ export interface FindingsRequest {
   expected_navigation_sha256?: string | null;
 }
 export class FindingsContractError extends Error {
-  constructor() { super('These text analysis results could not be verified. Refresh the analytics view.'); }
+  constructor() { super("We couldn't open these results."); }
 }
 export function instantMicros(value: string): bigint {
   const fraction = value.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? '';

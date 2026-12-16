@@ -59,6 +59,7 @@ describe('report progress card', () => {
     expect(screen.getByRole('status').textContent).toBe('Reading each message');
     expect(screen.getByText('42%')).toBeTruthy();
     const meter = screen.getByRole('progressbar', { name: 'Messages processed' });
+    expect(meter.querySelector('span')?.style.transform).toBe('scaleX(0.421)');
     expect(meter.getAttribute('aria-valuenow')).toBe('4210');
     expect(meter.getAttribute('aria-valuemax')).toBe('10000');
     const row = screen.getByRole('button', { name: /studio workshop.*4 fans/ });
@@ -88,7 +89,7 @@ describe('report progress card', () => {
   it('allows opening the verified report even when its preview fits all findings', () => {
     const all = vi.fn();
     render(card({ findings: [alpha], onShowAll: all }));
-    fireEvent.click(screen.getByRole('button', { name: 'Show all 1 so far' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open report so far' }));
     expect(all).toHaveBeenCalledOnce();
   });
 

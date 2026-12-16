@@ -501,15 +501,15 @@ describe('TaskFindings', () => {
   it('keeps activated literal reads live across direction, conversation and category changes', async () => {
     const { literalApi } = setup();
     expect(literalApi.read).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Show recurring literal values' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'View sources for literal item (synthetic-mention)' }));
-    await screen.findByRole('button', { name: 'Clear literal selection' });
+    fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' }));
+    await screen.findByRole('button', { name: 'Show all quotes' });
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
     fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound', subject_id: null, category_id: null,
       row_offset: 0, evidence_offset: 0, expected_normalization_sha256: null }), expect.any(AbortSignal)));
-    expect(await screen.findByRole('table', { name: 'Recurring literal values' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Show recurring literal values' })).toBeNull();
+    expect(await screen.findByRole('table', { name: 'Phrases in messages' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Show phrases' })).toBeNull();
     fireEvent.mouseDown(await screen.findByRole('combobox', { name: 'Conversation' }));
     fireEvent.click(screen.getByRole('option', { name: 'Conversation 1 · 7 eligible messages' }));
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: `c1:${'2'.repeat(64)}` }), expect.any(AbortSignal)));
@@ -517,10 +517,10 @@ describe('TaskFindings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'View sources for Topics: Example topic' }));
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: null,
       category_filter: { task: 'message_topics', category_id: 'synthetic-topic' }, row_offset: 0, evidence_offset: 0 }), expect.any(AbortSignal)));
-    expect(await screen.findByRole('table', { name: 'Recurring literal values' })).toBeTruthy();
+    expect(await screen.findByRole('table', { name: 'Phrases in messages' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Clear category filter' }));
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ category_filter: null }), expect.any(AbortSignal)));
-    expect(screen.queryByRole('button', { name: 'Show recurring literal values' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Show phrases' })).toBeNull();
   });
   it('selects and clears category sources accessibly while returning to all conversations', async () => {
     const { api } = setup();
@@ -529,7 +529,7 @@ describe('TaskFindings', () => {
     fireEvent.click(screen.getByRole('option', { name: 'Conversation 1 · 7 eligible messages' }));
     await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: `c1:${'2'.repeat(64)}` }), expect.any(AbortSignal)));
     fireEvent.click(await screen.findByRole('button', { name: 'Mentions source 1: synthetic-mention (complete)' }));
-    await screen.findByRole('dialog', { name: 'Finding source' });
+    await screen.findByRole('dialog', { name: 'Saved message' });
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'View sources for Topics: Example topic' }));
@@ -568,7 +568,7 @@ describe('TaskFindings', () => {
   it('opens only the selected repeated Unicode mention occurrence', async () => {
     const { api } = setup();
     fireEvent.click(await screen.findByRole('button', { name: 'Mentions source 2: synthetic-mention (complete)' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('item'));
     expect(dialog.querySelector('blockquote')?.textContent).toBe(findingsSourceText);
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 e\u0301 item and ');
@@ -586,14 +586,14 @@ describe('TaskFindings', () => {
     expect(screen.getByRole('table', { name: 'Mentions findings' })).toBeTruthy();
     expect(screen.getByRole('table', { name: 'Previous Mentions findings' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Mentions source 2: synthetic-mention (complete)' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Finding source' });
+    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('item'));
     expect(api.evidence).toHaveBeenCalledWith(expect.objectContaining({ span: { start: 14, end: 18 } }), expect.any(AbortSignal));
   });
   it('clears sources and results on account change', async () => {
     const { update } = setup();
     fireEvent.click(await screen.findByRole('button', { name: /Mentions source 1:/ }));
-    await screen.findByText(/This saved source version was verified/);
+    await screen.findByText(/Checked against the saved message/);
     act(() => update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();

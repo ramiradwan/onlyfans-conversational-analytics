@@ -112,17 +112,44 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     && baseline.profile_sha256 === 'sha256:' + profile && baseline.account_ref === current.account_ref ? baseline : null;
   const pageKey = source && current ? JSON.stringify([key, current.enrollment_id, source.account_ref, source.publication_id]) : null;
   const [first, setFirst] = useState<{ key: string; page: RecurringReport } | null>(null);
+  const retryPage = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!source || !pageKey) { setFirst(null); return; }
     const controller = new AbortController();
-    void (async () => {
-      if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;
-      const page = await client.report({ baseline: source, subjectId: null, normalization: null,
-        rowCursor: null, evidenceCursor: null, limit: 20 }, controller.signal);
-      if (!controller.signal.aborted && page.availability === 'available') setFirst({ key: pageKey, page });
-    })().catch(() => { if (!controller.signal.aborted) setFirst(null); });
-    return () => controller.abort();
+    const load = () => {
+      retryPage.current = null;
+      const attempt = new AbortController();
+      const finish = () => {
+        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', cancel);
+      };
+      const cancel = () => {
+        finish();
+        attempt.abort();
+      };
+      const failed = () => {
+        if (attempt.signal.aborted) return;
+        cancel();
+        if (!controller.signal.aborted) { setFirst(null); retryPage.current = load; }
+      };
+      const timer = setTimeout(failed, 12_000);
+      controller.signal.addEventListener('abort', cancel, { once: true });
+      void (async () => {
+        if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;
+        attempt.signal.throwIfAborted();
+        const page = await client.report({ baseline: source, subjectId: null, normalization: null,
+          rowCursor: null, evidenceCursor: null, limit: 20 }, attempt.signal);
+        attempt.signal.throwIfAborted();
+        if (page.availability === 'available') setFirst({ key: pageKey, page });
+        else retryPage.current = load;
+      })().catch(failed).finally(finish);
+    };
+    load();
+    return () => { retryPage.current = null; controller.abort(); };
   }, [account, client, pageKey, source]);
+  useEffect(() => {
+    if (value?.read.kind === 'current') retryPage.current?.();
+  }, [value]);
   const page = pageKey && first?.key === pageKey ? first.page : null;
   const coverage = page?.coverage;
   const complete = Boolean(current && settled && coverage?.scan_complete

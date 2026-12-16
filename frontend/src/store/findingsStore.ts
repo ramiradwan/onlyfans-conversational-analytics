@@ -5,6 +5,7 @@ import { createFindingsClient, FindingsClientError, type FindingsClient } from '
 import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, type FindingsRequest, type FindingsResponse } from '../analytics/findingsContract';
 import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
+import { quoteFailure } from '../services/questionApi';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState'>;
 export interface FindingsState {
@@ -17,12 +18,12 @@ export interface FindingsState {
   sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
   source: SourceEvidence | null;
   sourceLoading: boolean;
-  sourceError: string | null;
+  sourceError: string | null; retrySource?: () => void;
 }
 const initial: FindingsState = { status: 'unavailable', binding: '', result: null,
   message: 'Text analysis is unavailable until a matching saved analysis is ready.',
   established: false, firstInsight: false,
-  sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null };
+  sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection, conversation: string | null = null,
   category: FindingsCategoryFilter | null = null, view: 'grouped' | null = null) => JSON.stringify([baseline, direction, conversation, category?.task ?? null, category?.category_id ?? null, view]);
 
@@ -69,7 +70,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const abort = () => { sequence += 1; controller?.abort(); controller = null; };
   const begin = () => { abort(); controller = new AbortController(); return { id: sequence, signal: controller.signal }; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { abort(); store.setState({ result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null }); }
+  function invalidate() { abort(); store.setState({ result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   async function read(offset = 0, conversationOffset = 0) {
     if (!selected || !account) return;
     if (selected.view === 'grouped' && navigationPin === null && (offset > 0 || conversationOffset > 0)) return;
@@ -77,7 +78,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
       ...(selected.view === 'grouped' ? { expected_navigation_sha256: navigationPin } : {}) };
     const accountId = account;
     const run = begin();
-    store.setState({ status: 'loading', result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, message: null });
+    store.setState({ status: 'loading', result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
     try {
       const expected = await expectedAccountRef(accountId);
       if (!current(run.id)) return;
@@ -96,7 +97,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
       store.setState({ result, status: 'ready', message: null, established: true, firstInsight: presentation.admit(result) });
     } catch (error) {
       if (current(run.id)) store.setState({ result: null, status: error instanceof FindingsClientError ? error.state : 'error',
-        message: error instanceof FindingsClientError ? error.message : 'These text analysis results could not be verified.' });
+        message: error instanceof FindingsClientError ? error.message : "We couldn't open these results." });
     }
   }
   function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null,
@@ -118,18 +119,19 @@ export function createFindingsStore(api?: FindingsClient, options: {
     store.setState({ ...initial, binding, established });
     if (selected) void read();
   }
-  async function openSource(reference: QuestionEvidence) {
+  async function openSource(reference: QuestionEvidence, retried = false) {
     const result = store.getState().result;
     if (!result?.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(reference))) return;
     const run = begin();
-    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null });
+    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
       const source = parseSourceEvidence(await client.evidence(reference, run.signal), reference);
       if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new Error('Direction changed');
       if (current(run.id)) store.setState({ source, sourceLoading: false });
-    } catch {
+    } catch (error) {
       if (current(run.id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false,
-        sourceError: 'This source message could not be verified. It may have changed or been removed. Refresh the results before trying again.' });
+        ...quoteFailure(error, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); },
+          "We couldn't open this message. It may have changed or been removed.") });
     }
   }
   async function showContext() {
@@ -144,10 +146,10 @@ export function createFindingsStore(api?: FindingsClient, options: {
       if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
     } catch {
       if (current(id) && store.getState().source === source) store.setState({ contextLoading: false,
-        contextError: 'Surrounding saved messages could not be verified. Refresh the results before trying again.' });
+        contextError: 'We couldn’t open the nearby messages. Try again.' });
     }
   }
-  function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null }); }
+  function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function reload() { navigationPin = null; snapshot = null; return read(); }
   function dispose() { invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
   return { ...store, view, actions: { setContext, read, reload, invalidate, openSource, showContext, closeSource, dispose } };

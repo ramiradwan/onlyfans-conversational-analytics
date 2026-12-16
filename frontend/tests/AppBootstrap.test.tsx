@@ -149,6 +149,10 @@ describe('signed Bridge role bootstrap', () => {
     expect(webauthnApi.login).not.toHaveBeenCalled();
   });
 
+  it('describes an unreadable update without a verification instruction', () => {
+    expect(protocolErrorText({ code: 'validation_failed', fatal: false })).toBe("We couldn't open the latest update.");
+  });
+
   it('uses the session-ended copy without a manual reload instruction', () => {
     expect(protocolErrorText(endedSession)).toBe('Your session ended. Sign in to continue.');
   });

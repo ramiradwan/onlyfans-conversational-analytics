@@ -8,7 +8,7 @@ import type { SourceEvidence } from '../src/analytics/questionContract';
 import { createFindingsPresentation, createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { expectedAccountRef } from '../src/analytics/questionContract';
 import { findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSubsetResponse } from '../src/story-only/findingsFixtures';
-import { context } from './questionFixture';
+import { context, limitedQuestions } from './questionFixture';
 
 let store: FindingsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
@@ -287,4 +287,25 @@ describe('findings store', () => {
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: ref }), expect.any(AbortSignal));
     store.actions.dispose(); expect(store.getState().result).toBeNull(); expect(store.getState().source).toBeNull();
   });
+});
+
+it('distinguishes a quote timeout from a failed verification', async () => {
+  setup({ evidence: limitedQuestions.evidence });
+  await ready();
+  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
+  expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+  expect(store.getState().source).toBeNull();
+});
+
+it('retries nearby messages in place without asking to refresh the results', async () => {
+  const api = setup();
+  await ready();
+  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
+  const source = store.getState().source;
+  await store.actions.showContext();
+  expect(store.getState().contextError).toBe('We couldn’t open the nearby messages. Try again.');
+  expect(store.getState().source).toBe(source);
+  await store.actions.showContext();
+  expect(api.context).toHaveBeenCalledTimes(2);
+  expect(api.read).toHaveBeenCalledTimes(1);
 });

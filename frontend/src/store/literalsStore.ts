@@ -7,14 +7,15 @@ import { reportPin, type FindingsScope } from '../analytics/findingsPublication'
 import { createLiteralsClient, type LiteralsClient } from '../analytics/literalsClient';
 import { literalKey, subjectKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
+import { quoteFailure } from '../services/questionApi';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState'>;
 export interface LiteralsState {
   status: 'idle' | 'loading' | 'ready' | 'building' | 'unavailable' | 'error'; binding: string; result: LiteralFindings | null; message: string | null;
   sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
-  source: SourceEvidence | null; sourceLoading: boolean; sourceError: string | null;
+  source: SourceEvidence | null; sourceLoading: boolean; sourceError: string | null; retrySource?: () => void;
 }
-const initial: LiteralsState = { status: 'idle', binding: '', result: null, message: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null };
+const initial: LiteralsState = { status: 'idle', binding: '', result: null, message: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 export const literalsBinding = (baseline: FindingsScope | null, direction: FindingsDirection, conversation: string | null, category?: FindingsCategoryFilter | null) =>
   JSON.stringify([baseline, direction, conversation, category?.task ?? null, category?.category_id ?? null]);
 export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()) {
@@ -23,13 +24,13 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
   let controller: AbortController | null = null; let snapshot: string | null = null; let activated = false;
   const abort = () => { sequence += 1; controller?.abort(); controller = null; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { abort(); store.setState({ result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null }); }
+  function invalidate() { abort(); store.setState({ result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   async function read(rowOffset = 0, evidenceOffset = 0, subject: number | null = null, category: string | null = null) {
     if (!selected || !account) return;
     const prior = store.getState().result;
     const request: LiteralsRequest = { ...selected, row_offset: rowOffset, evidence_offset: evidenceOffset, subject_id: subject, category_id: category };
     const accountId = account; abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ status: 'loading', result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, message: null });
+    store.setState({ status: 'loading', result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
     try {
       const expected = await expectedAccountRef(accountId); if (!current(id)) return;
       if (expected !== request.baseline.account_ref) throw new Error('Account changed');
@@ -43,7 +44,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       store.setState({ status: 'ready', result, message: null });
     } catch (error) {
       if (current(id)) store.setState({ result: null, status: error instanceof FindingsClientError ? error.state : 'error',
-        message: error instanceof FindingsClientError ? error.message : 'These literal values could not be verified. Refresh the saved analysis.' });
+        message: error instanceof FindingsClientError ? error.message : "We couldn't open these phrases. Try again." });
     }
   }
   function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null, category: FindingsCategoryFilter | null = null) {
@@ -54,7 +55,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
       ? { baseline: structuredClone(baseline), direction, conversation_ref: conversation, category_filter: category ? { ...category } : null,
         row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, subject_id: null, category_id: null, expected_normalization_sha256: null } : null;
-    store.setState({ ...initial, binding, status: selected ? 'idle' : 'unavailable', message: selected ? null : 'Literal values are unavailable for the current analytics view.' });
+    store.setState({ ...initial, binding, status: selected ? 'idle' : 'unavailable', message: selected ? null : 'Phrases are unavailable for this selection.' });
     if (activated && selected) void read();
   }
   function load() { activated = true; snapshot = null; if (selected) selected = { ...selected, expected_normalization_sha256: null }; return read(); }
@@ -67,13 +68,13 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       return read(r.row_page.offset, 0, subject, category);
     }
   }
-  async function openSource(reference: QuestionEvidence) {
+  async function openSource(reference: QuestionEvidence, retried = false) {
     const result = store.getState().result;
     const finding = result?.evidence_page.items.find((v) => evidenceKey(v.reference) === evidenceKey(reference));
     if (!result || !finding) return;
     const row = result.row_page.items.find((v) => v.subject_id === finding.subject_id && v.category_id === finding.category_id);
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null });
+    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
       const source = parseSourceEvidence(await api.evidence(reference, signal), reference);
       if (!current(id)) return;
@@ -81,7 +82,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       if (row && subjectKey(literalKey(Array.from(source.text).slice(reference.span!.start, reference.span!.end).join('')))
         !== subjectKey(row.literal_key)) throw new Error('Literal changed');
       store.setState({ source, sourceLoading: false });
-    } catch { if (current(id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: 'This source message could not be verified. Refresh the saved values before trying again.' }); }
+    } catch (error) { if (current(id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, ...quoteFailure(error, retried ? undefined : () => { if (current(id)) void openSource(reference, true); }) }); }
   }
   async function showContext() {
     const source = store.getState().source;
@@ -95,10 +96,10 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
     } catch {
       if (current(id) && store.getState().source === source) store.setState({ contextLoading: false,
-        contextError: 'Surrounding saved messages could not be verified. Refresh the results before trying again.' });
+        contextError: 'We couldn’t open the nearby messages. Try again.' });
     }
   }
-  function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null }); }
+  function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function dispose() { invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, load, pageRows, pageEvidence, selectValue, openSource, showContext, closeSource, invalidate, dispose } };
 }

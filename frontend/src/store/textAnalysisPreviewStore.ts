@@ -4,6 +4,7 @@ import { textAnalysisScopeKey, textAnalysisScopeReady, type TextAnalysisContext,
 import { literalKey, subjectKey } from '../analytics/literalsContract';
 import { expectedAccountRef, evidenceKey, parseSourceEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { parsePreviewOutcome, textAnalysisCanonicalJson, type ClientIntentCursor, type PreviewOutcome, type SavedPreview } from '../analytics/textAnalysisContract';
+import { quoteFailure, QuoteTimeoutError } from '../services/questionApi';
 import { textAnalysisApi } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
 
@@ -21,11 +22,11 @@ export interface TextAnalysisPreviewState {
   recoveryConflict: boolean;
   source: SourceEvidence | null;
   sourceLoading: boolean;
-  sourceError: string | null;
+  sourceError: string | null; retrySource?: () => void;
 }
 const initial: TextAnalysisPreviewState = { binding: '', busy: false, message: 'Connect with an authorized creator session to view previews.',
   outcome: null, saved: null, savedIds: [], nextSaved: null, observations: [], nextIntent: null, recoveryOverflow: false, recoveryConflict: false,
-  source: null, sourceLoading: false, sourceError: null };
+  source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 function nonterminal(value: TextAnalysisObservation) {
   return (value.state === 'resolved' || value.state === 'confirmable') && value.intent.kind !== 'enrollment_command'
     && 'request' in value.result && ['prepared', 'pending', 'running'].includes(value.result.receipt.state);
@@ -56,7 +57,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function refresh(afterIntent?: ClientIntentCursor, afterSaved?: string) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceError: null, sourceLoading: false });
+    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceError: null, retrySource: undefined, sourceLoading: false });
     const [intents, saved] = await Promise.allSettled([client.restore(afterIntent, lifetime), client.api.savedList(afterSaved, lifetime.signal)]);
     if (!lifetime.active()) return;
     const items = intents.status === 'fulfilled' ? intents.value.items.filter((item) => item.locator.kind !== 'enrollment_command') : [];
@@ -98,7 +99,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function observe(work: (lifetime: TextAnalysisLifetime) => Promise<TextAnalysisObservation>) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceLoading: false, sourceError: null });
+    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
     try {
       const incoming = await work(lifetime); if (!lifetime.active()) return;
       const value = remember(incoming); if (value === null || store.getState().recoveryConflict) return;
@@ -116,7 +117,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
         : value.state === 'absent' ? 'The original request has no recorded outcome. You may explicitly retry that exact request.'
           : 'The preview outcome is unknown. Check the original request or explicitly retry its retained meaning.' });
     } catch {
-      if (lifetime.active()) store.setState({ saved: null, outcome: null, message: 'This preview could not be verified. Recover its original status before continuing.' });
+      if (lifetime.active()) store.setState({ saved: null, outcome: null, message: "We couldn't open this preview. Check its status before continuing." });
     } finally { if (lifetime.active()) store.setState({ busy: false }); }
   }
   function prepare(profile: string, version: 'text-analysis-preview-prepare.v1' | 'text-analysis-preview-prepare.v2' = 'text-analysis-preview-prepare.v1') {
@@ -145,19 +146,19 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function openSaved(id: string) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, saved: null, outcome: null, source: null, sourceError: null, sourceLoading: false, message: null });
+    const lifetime = begin(); store.setState({ busy: true, saved: null, outcome: null, source: null, sourceError: null, retrySource: undefined, sourceLoading: false, message: null });
     try {
       const output = await client.api.saved(id, lifetime.signal), expected = await expectedAccountRef(account!);
       if (!lifetime.active()) return;
       if (!output.output.summaries.every((summary) => summary.evidence.every((entry) => entry.reference.account_ref === expected))) throw new Error('Account changed');
       store.setState({ saved: output });
-    } catch { if (lifetime.active()) store.setState({ message: 'This saved preview is unavailable or its sources could not be verified.' }); }
+    } catch { if (lifetime.active()) store.setState({ message: "We couldn't open this saved preview." }); }
     finally { if (lifetime.active()) store.setState({ busy: false }); }
   }
-  async function openSource(reference: QuestionEvidence) {
+  async function openSource(reference: QuestionEvidence, retried = false) {
     const output = store.getState().saved;
     if (!enabled || store.getState().busy || !output?.output.summaries.some((item) => item.evidence.some((entry) => evidenceKey(entry.reference) === evidenceKey(reference)))) return;
-    const lifetime = begin(); store.setState({ source: null, sourceLoading: true, sourceError: null });
+    const lifetime = begin(); store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
       const source = parseSourceEvidence(await client.api.evidence(output.output.contribution_id, reference, lifetime.signal), reference);
       if (output.schema_version === 'text-analysis-preview-saved.v2') {
@@ -170,12 +171,17 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
         }
       }
       if (lifetime.active()) store.setState({ source, sourceLoading: false });
-    } catch { if (lifetime.active()) store.setState({ saved: null, source: null, sourceLoading: false, sourceError: 'This source is no longer available or could not be verified.' }); }
+    } catch (error) {
+      if (!lifetime.active()) return;
+      const timedOut = error instanceof QuoteTimeoutError;
+      store.setState({ saved: timedOut ? output : null, source: null, sourceLoading: false,
+        ...quoteFailure(error, retried ? undefined : () => { if (lifetime.active()) void openSource(reference, true); }) });
+    }
   }
   function closeSource() {
     const state = store.getState();
     if (state.source || state.sourceLoading || state.sourceError) invalidate();
-    store.setState({ source: null, sourceLoading: false, sourceError: null });
+    store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
   }
   function dispose() { invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, prepare, confirm, recover, retry, openSaved, openSource, closeSource, dispose } };

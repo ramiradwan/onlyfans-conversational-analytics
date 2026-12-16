@@ -7,7 +7,7 @@ import {
 import type { MessagePageResponse } from '../protocol';
 import type { BridgeTransportState } from './transportStore';
 import { createMessageApi, type MessageApi } from '../services/messageApi';
-import { createQuestionApi, QuestionApiError, type QuestionApi } from '../services/questionApi';
+import { createQuestionApi, QuestionApiError, quoteFailure, QuoteTimeoutError, type QuestionApi } from '../services/questionApi';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'viewRevision' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
 export interface QuestionState {
@@ -19,13 +19,13 @@ export interface QuestionState {
   sourceLoading: boolean;
   thread: MessagePageResponse | null;
   threadLoading: boolean;
-  sourceError: string | null;
+  sourceError: string | null; retrySource?: () => void;
   pageNumber: number;
   canRun: boolean;
 }
 const initial: QuestionState = { status: 'idle', message: null, catalog: null,
   result: null, source: null, sourceLoading: false, thread: null,
-  threadLoading: false, sourceError: null, pageNumber: 1, canRun: false };
+  threadLoading: false, sourceError: null, retrySource: undefined, pageNumber: 1, canRun: false };
 
 export function createQuestionStore(api: QuestionApi = createQuestionApi(), messages: MessageApi = createMessageApi()) {
   const store = createStore<QuestionState>(() => ({ ...initial }));
@@ -41,13 +41,17 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
   const clearTimer = () => { if (expiry !== null) clearTimeout(expiry); expiry = null; };
   function invalidate(message: string) {
     abort(); clearTimer(); requests = []; selectedSnapshot = null; expiresAt = 0;
-    store.setState({ result: null, source: null, thread: null, sourceError: null,
+    store.setState({ result: null, source: null, thread: null, sourceError: null, retrySource: undefined,
       sourceLoading: false, threadLoading: false, status: 'stale', message, pageNumber: 1 });
   }
   const begin = () => { abort(); request = new AbortController(); return { id: sequence, signal: request.signal }; };
   const current = (id: number) => context !== null && sequence === id;
-  function failed(error: unknown, id: number) {
+  function failed(error: unknown, id: number, retrySource?: () => void) {
     if (!current(id)) return;
+    if (error instanceof QuoteTimeoutError) {
+      store.setState({ source: null, thread: null, ...quoteFailure(error, retrySource), sourceLoading: false, threadLoading: false });
+      return;
+    }
     clearTimer();
     const known = error instanceof QuestionApiError;
     store.setState({ status: known ? error.state : 'error',
@@ -89,7 +93,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     if (!store.getState().catalog?.questions.some((q) => q.question === plan.question && q.enabled)) return;
     const run = begin(); clearTimer();
     store.setState({ status: 'running', message: null, result: null, source: null,
-      thread: null, sourceError: null, sourceLoading: false, threadLoading: false });
+      thread: null, sourceError: null, retrySource: undefined, sourceLoading: false, threadLoading: false });
     try {
       const expected = await expectedAccountRef(account);
       if (!current(run.id)) return;
@@ -113,38 +117,46 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     if (result?.next_cursor && pageNumber < 50) await page({ ...requests[pageNumber - 1], cursor: result.next_cursor }, pageNumber + 1);
   }
   async function previous() { const n = store.getState().pageNumber; if (n > 1) await page(requests[n - 2], n - 1); }
-  async function openSource(reference: QuestionEvidence) {
+  async function openSource(reference: QuestionEvidence, retried = false) {
     const result = store.getState().result;
     if (!result?.page.rows.some((r) => r.evidence.some((e) => evidenceKey(e) === evidenceKey(reference)))) return;
     const run = begin();
-    store.setState({ source: null, sourceLoading: true, thread: null, sourceError: null });
+    store.setState({ source: null, sourceLoading: true, thread: null, sourceError: null, retrySource: undefined });
     try {
       const source = await api.evidence(reference, run.signal);
       if (current(run.id)) store.setState({ source, sourceLoading: false });
-    } catch (error) { failed(error, run.id); }
+    } catch (error) {
+      failed(error, run.id, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); });
+    }
   }
   async function openConversation(older = false) {
-    const { source, result, thread } = store.getState();
+    const { source, thread } = store.getState();
+    if (source && (!older || thread?.older_cursor)) await loadConversation(source, older ? thread!.older_cursor : null);
+  }
+  async function loadConversation(source: SourceEvidence, before: string | null, retried = false) {
+    const { result } = store.getState();
     const account = context?.creatorAccountId;
-    if (!source || !result || !account || (older && !thread?.older_cursor)) return;
+    if (!result || !account) return;
     const run = begin();
-    store.setState({ thread: null, threadLoading: true, sourceError: null });
+    store.setState({ thread: null, threadLoading: true, sourceLoading: retried, sourceError: null, retrySource: undefined });
     try {
-      await api.evidence(source.reference, run.signal);
+      const checked = await api.evidence(source.reference, run.signal);
       if (!current(run.id)) return;
-      const loaded = await messages.getPage({ conversationId: source.location.conversation_id,
-        before: older ? thread?.older_cursor : null, limit: 50, signal: run.signal });
+      const loaded = await messages.getPage({ conversationId: checked.location.conversation_id,
+        before, limit: 50, signal: run.signal });
       if (!current(run.id)) return;
       if (loaded.creator_account_id !== account || loaded.conversation_id !== source.location.conversation_id
         || loaded.projection.canonical_revision !== result.question.snapshot.source_revision
         || loaded.projection.projected_revision !== result.question.snapshot.source_revision
         || loaded.projection.status !== 'current') throw new QuestionContractError();
-      store.setState({ thread: loaded, threadLoading: false });
-    } catch (error) { failed(error, run.id); }
+      store.setState({ source: checked, sourceLoading: false, thread: loaded, threadLoading: false });
+    } catch (error) {
+      failed(error, run.id, retried ? undefined : () => { if (current(run.id)) void loadConversation(source, before, true); });
+    }
   }
   function closeSource() {
     abort();
-    store.setState({ source: null, sourceLoading: false, thread: null, threadLoading: false, sourceError: null });
+    store.setState({ source: null, sourceLoading: false, thread: null, threadLoading: false, sourceError: null, retrySource: undefined });
   }
   function dispose() {
     abort(); clearTimer(); context = null; contextKey = ''; requests = []; selectedSnapshot = null; expiresAt = 0;

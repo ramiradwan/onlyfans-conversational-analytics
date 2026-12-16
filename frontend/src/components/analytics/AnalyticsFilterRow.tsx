@@ -23,7 +23,6 @@ const DateField = styled(TextField)({
 export interface AnalyticsFilterRowProps {
   value: AnalyticsDateRange;
   onApply(range: AnalyticsDateRange): void;
-  isRefreshing?: boolean;
 }
 
 function rangeLabel(range: AnalyticsDateRange): string {
@@ -53,7 +52,7 @@ function sameRange(left: AnalyticsDateRange, right: AnalyticsDateRange): boolean
 }
 
 /** Current date range with a popover for quick ranges and custom dates. */
-export function AnalyticsFilterRow({ value, onApply, isRefreshing = false }: AnalyticsFilterRowProps) {
+export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) {
   const [draft, setDraft] = useState(value);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const open = anchor !== null;
@@ -103,11 +102,6 @@ export function AnalyticsFilterRow({ value, onApply, isRefreshing = false }: Ana
       >
         Change dates
       </Button>
-      {isRefreshing && (
-        <Typography role="status" variant="caption" aria-live="polite" sx={{ color: 'text.secondary' }}>
-          Updating…
-        </Typography>
-      )}
 
       <Popover
         anchorEl={anchor}

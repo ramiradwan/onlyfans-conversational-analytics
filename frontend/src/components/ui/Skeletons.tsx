@@ -202,8 +202,8 @@ export function SettingsSectionSkeleton({
 
 export function FindingsTableSkeleton() {
   return (
-    <Stack role="status" aria-label="Loading saved literal values" spacing={1.5} divider={<Divider />}>
-      <LoadingCaption>Loading saved literal values…</LoadingCaption>
+    <Stack role="status" aria-label="Loading saved phrases" spacing={1.5} divider={<Divider />}>
+      <LoadingCaption>Loading saved phrases…</LoadingCaption>
       {['58%', '45%', '51%'].map((width) => (
         <Stack key={width} direction="row" spacing={2} sx={{ alignItems: 'center', py: 1 }}>
           <QuietBar width={width} height={12} />

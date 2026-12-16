@@ -72,7 +72,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     403: { code: 'account_binding_mismatch', message: "This account can't view these analytics." },
     404: { code: 'analytics_unavailable', message: "Analytics aren't available for this account yet." },
     422: { code: 'analytics_request_invalid', message: 'Choose a valid date range.' },
-    503: { code: 'analytics_unavailable', message: 'Your analytics are still being prepared.' },
+    503: { code: 'analytics_unavailable', message: 'Analytics are unavailable right now.' },
   };
   const fallback = status === null
     ? { code: 'analytics_http_error', message: 'Check your connection and try again.' }
@@ -80,7 +80,8 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
   return new AnalyticsClientError({
     status: status ?? undefined,
     code: detail?.code ?? fallback.code,
-    message: detail?.message ?? fallback.message,
+    message: status === 503 && detail?.availability === 'building'
+      ? 'Your analytics are still being prepared.' : fallback.message,
     availability: detail?.availability ?? null,
     retryable: detail?.retryable ?? status === 503,
   });

@@ -1,8 +1,11 @@
 import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded';
+import ViewSidebarOutlinedIcon from '@mui/icons-material/ViewSidebarOutlined';
 import {
   Box,
   Button,
   styled,
+  ToggleButton,
+  ToggleButtonGroup,
   Typography,
   useMediaQuery,
 } from '@mui/material';
@@ -10,6 +13,7 @@ import { keyframes, useTheme } from '@mui/material/styles';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -25,7 +29,7 @@ import type {
 import { createRecurringMentionsClient } from '../analytics/recurringMentions';
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
-import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
+import { ConversationSubjectsPane, FanReportCard } from '../components/inbox/ConversationSubjectsPane';
 import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import { useNarrowMasterDetail } from '../components/inbox/useNarrowMasterDetail';
@@ -493,16 +497,29 @@ function Inbox({
     narrow.closeDetail();
   };
 
-  const stream = (
-    <MessageStreamPane
-      conversation={selectedConversation}
-      isLoading={!hasSnapshot}
-      isOnline={isOnline}
-      messageState={messageState}
-      onLoadOlder={() => void loadPage('prepend')}
-      onReloadLatest={() => void loadPage('replace')}
-    />
-  );
+  const readingKey = JSON.stringify([account, state.session?.bridge_session_id, activeConversationId, isNarrow, narrow.detailOpen]);
+  const [layout, setLayout] = useState({ key: readingKey, column: recurringWorkspace, fan: false });
+  if (layout.key !== readingKey) setLayout({ key: readingKey, column: recurringWorkspace, fan: false });
+  const hasSubjects = Boolean(layout.column && account && activeConversationId);
+  const fanSegment = useRef<HTMLButtonElement>(null);
+  const messagesControl = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (isNarrow && !recurringWorkspace && (layout.fan || document.activeElement === fanSegment.current)) {
+      setLayout(previous => ({ ...previous, fan: false }));
+      messagesControl.current?.focus();
+    }
+  }, [isNarrow, layout.fan, recurringWorkspace]);
+  const fanControl = canViewAnalytics && account && activeConversationId && (isNarrow ? (
+    <ToggleButtonGroup size="small" exclusive value={layout.fan ? 'fan' : 'messages'} aria-label="Conversation view"
+      sx={{ visibility: recurringWorkspace || layout.column ? 'visible' : 'hidden' }}
+      onChange={(_, view) => { if (view) setLayout({ ...layout, column: true, fan: view === 'fan' }); }}>
+      <ToggleButton ref={messagesControl} value="messages">Messages</ToggleButton>
+      <ToggleButton ref={fanSegment} value="fan" sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }}>Fan</ToggleButton>
+    </ToggleButtonGroup>
+  ) : (
+    <Button size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }} aria-expanded={hasSubjects}
+      onClick={() => setLayout({ ...layout, column: !layout.column })}>What this fan raised</Button>
+  ));
 
   const insights = analyticsState !== undefined && (
     <ConversationInsightsPanel
@@ -513,17 +530,32 @@ function Inbox({
     />
   );
 
-  const hasSubjects = Boolean(recurringWorkspace && account && activeConversationId);
-  const sidePane = hasSubjects ? (
-    <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, maxHeight: { xs: '45%', md: 'none' }, overflowY: 'auto', scrollbarGutter: 'stable',
-      display: 'flex', flexDirection: 'column', flexShrink: 0, gap: 2,
+  const subjects = recurringWorkspace && account && activeConversationId
+    ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId}
+        baseline={publication} readiness={publicationStatus} />
+    : <FanReportCard><Typography role="status" variant="body2">This fan&apos;s report isn&apos;t available right now.</Typography></FanReportCard>;
+
+  const sidePane = hasSubjects && !isNarrow ? (
+    <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable',
+      display: 'flex', flexDirection: 'column', gap: 2,
       '& > [role=complementary]': { height: 'auto', overflow: 'visible' } }}>
-      {account && activeConversationId && <ConversationSubjectsPane
-        key={JSON.stringify([account, activeConversationId, publication?.publication_id ?? null])}
-        account={account} conversationId={activeConversationId} baseline={publication} readiness={publicationStatus} />}
+      {subjects}
       {insights}
     </Box>
   ) : insights;
+
+  const stream = (
+    <MessageStreamPane
+      conversation={selectedConversation}
+      isLoading={!hasSnapshot}
+      isOnline={isOnline}
+      messageState={messageState}
+      onLoadOlder={() => void loadPage('prepend')}
+      onReloadLatest={() => void loadPage('replace')}
+      fanControl={fanControl}
+      fanView={isNarrow && layout.fan ? subjects : null}
+    />
+  );
 
   return (
     <InboxRoot>
@@ -546,7 +578,7 @@ function Inbox({
           title="Finish setup to see your conversations"
         />
       ) : (
-        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot} $withInsights={hasSubjects || analyticsState !== undefined}>
+        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot} $withInsights={(!isNarrow && hasSubjects) || analyticsState !== undefined}>
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
               conversations={conversations}
@@ -566,7 +598,7 @@ function Inbox({
                 Back to conversations
               </Button>
               {stream}
-              {sidePane}
+              {!layout.fan && insights}
             </NarrowDetail>
           ) : !isNarrow ? (
             <>

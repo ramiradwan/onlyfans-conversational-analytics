@@ -354,7 +354,7 @@ export async function assertOccurrences(page, envelope) {
       region.getByRole('button', { name: new RegExp(`^Open occurrence evidence ${index + 1} ·`) }).click(),
     ]);
     check(sameMeaning(request.postDataJSON(), evidence.reference) && Boolean(request.headers()['x-csrf-token']), 'shown_evidence_request');
-    const dialog = page.getByRole('dialog', { name: 'Finding source', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Saved message', exact: true });
     await expect(page.locator('[data-journey-state="findings.source"]').filter({ has: dialog })).toBeVisible();
     await expect(dialog.locator('blockquote')).toBeVisible();
     const text = await dialog.locator('blockquote').textContent();

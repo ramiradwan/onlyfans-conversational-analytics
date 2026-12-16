@@ -24,3 +24,8 @@ describe('literal findings client', () => {
     }
   });
 });
+
+it('does not claim that phrases changed while the report is being prepared', async () => {
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ detail: { code: 'analytics_projection_building' } }, { status: 503 }));
+  await expect(createLiteralsClient({ fetcher }).read(literalsRequest)).rejects.toThrow('Phrases aren’t ready yet. Try again.');
+});

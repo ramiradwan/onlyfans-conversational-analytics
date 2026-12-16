@@ -1,4 +1,4 @@
-import { Alert, Box, Button, Stack, Typography } from '@mui/material';
+import { Box, Button, Stack, Typography } from '@mui/material';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
@@ -9,6 +9,7 @@ import type { SourceEvidence } from '../../analytics/questionContract';
 import { resolveRecurringQuote, type RecurringMentionsClient } from '../../analytics/recurringMentions';
 import { useRecurringReport } from '../../hooks/useRecurringReport';
 import type { ReportModelProgress } from '../../services/nlpDependenciesApi';
+import { quoteFailure } from '../../services/questionApi';
 import { analyticsStoreActions } from '../../store/analyticsStore';
 
 type Props = { account: string; scope: string; profile: string; files: ReportModelProgress;
@@ -17,7 +18,7 @@ type Props = { account: string; scope: string; profile: string; files: ReportMod
   onReady?: () => void;
   /** Each change reads progress again at once. */
   wake?: number };
-type Quote = { key: string; source: SourceEvidence | null; error: boolean };
+type Quote = { key: string; source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
 
 export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, wake = 0 }: Props) {
   const data = useRecurringReport(account, scope, profile, client, checkAccess);
@@ -45,13 +46,13 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
     if (restoreFocus.current) { focus.current?.focus(); restoreFocus.current = false; }
   }, [showReport]);
 
-  async function openEarlyQuote(id: string) {
+  async function openEarlyQuote(id: string, retried = false) {
     const row = page?.row_page.items.find(item => item.subject_id === Number(id));
     if (!page || !baseline || !currentQuoteKey || !row) return;
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
-    setQuote({ key: currentQuoteKey, source: null, error: false });
+    setQuote({ key: currentQuoteKey, source: null, sourceError: null });
     try {
       const evidence = page.evidence_page.items.some(item => item.subject_id === Number(id)) ? page
         : await client.report({ baseline, normalization: page.normalization_sha256, subjectId: Number(id),
@@ -60,9 +61,9 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       const item = evidence.evidence_page.items.find(candidate => candidate.subject_id === Number(id));
       if (evidence.publication.publication_id !== page.publication.publication_id || !item) throw new Error('The saved quote changed.');
       const source = await resolveRecurringQuote(client, evidence, row, item.reference, controller.signal);
-      if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source, error: false });
-    } catch {
-      if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source: null, error: true });
+      if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source, sourceError: null });
+    } catch (error) {
+      if (!controller.signal.aborted) setQuote({ key: currentQuoteKey, source: null, ...quoteFailure(error, retried ? undefined : () => { if (!controller.signal.aborted) void openEarlyQuote(id, true); }) });
     }
   }
   const visibleQuote = quote?.key === currentQuoteKey ? quote : null;
@@ -80,17 +81,17 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       {saved}
     </Stack> : <>
       {/* Progress needs an enabled or paused enrollment. */}
-      {data.kind !== undefined && data.kind !== 'inactive' && <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
+      {data.kind === 'error' && <Typography variant="caption" component="p" role="status">Couldn&apos;t check progress. The app keeps trying.</Typography>}
+      {data.kind === 'denied' && <Typography role="status">We couldn&apos;t check report progress.</Typography>}
+      {data.kind === 'current' && <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
         findings={findings} totalFindings={page?.row_page.total}
         onOpenPhrase={id => { void openEarlyQuote(id); }}
-        onShowAll={current && findings.length ? () => { restoreFocus.current = true; setHeld(current.enrollment_id); } : undefined}
-        recovery={data.kind === 'error' ? { label: 'Check again', run: data.retry } : undefined} />}
+        onShowAll={current && findings.length ? () => { restoreFocus.current = true; setHeld(current.enrollment_id); } : undefined} />}
       {/* Saved reports keep their independent read path while processing is unavailable. */}
       {!current && data.kind !== undefined && saved}
     </>}
-    {data.kind === 'denied' && <Alert severity="info">Check module access to continue.</Alert>}
-    <MentionEvidenceDialog state={{ source: visibleQuote?.source ?? null, sourceLoading: Boolean(visibleQuote && !visibleQuote.source && !visibleQuote.error),
-      sourceError: visibleQuote?.error ? 'This saved quote could not be verified. Check the report for updates.' : null }}
+    <MentionEvidenceDialog state={{ source: visibleQuote?.source ?? null, sourceLoading: Boolean(visibleQuote && !visibleQuote.source && !visibleQuote.sourceError),
+      sourceError: visibleQuote?.sourceError ?? null, retrySource: visibleQuote?.retrySource }}
       actions={{ closeSource: () => { pending.current?.abort(); setQuote(null); } }} />
   </Box>;
 }

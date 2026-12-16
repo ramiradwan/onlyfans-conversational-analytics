@@ -47,11 +47,11 @@ export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: (
       const value = await boundedJson(response);
       if (!response.ok) {
         const code = value && typeof value === 'object' && 'detail' in value && value.detail && typeof value.detail === 'object' && 'code' in value.detail ? value.detail.code : null;
-        if (code === 'analytics_projection_building') throw new FindingsClientError('building', 'Saved literal values changed. Refresh the analytics view.');
-        if (code === 'analytics_literals_invalid') throw new FindingsClientError('error', 'The saved literal values could not be verified. Refresh the analytics view.');
+        if (code === 'analytics_projection_building') throw new FindingsClientError('building', 'Phrases aren’t ready yet. Try again.');
+        if (code === 'analytics_literals_invalid') throw new FindingsClientError('error', "We couldn't open the saved phrases. Try again.");
         if (response.status === 401 || response.status === 403) throw new FindingsClientError('unavailable', 'Your session changed. Reload the app to sign in again.');
-        if (response.status === 503) throw new FindingsClientError('unavailable', 'Literal values are unavailable for this saved analysis.');
-        throw new FindingsClientError('error', 'Literal values could not be loaded. Check the filters and refresh.');
+        if (response.status === 503) throw new FindingsClientError('unavailable', 'Phrases are unavailable for these messages.');
+        throw new FindingsClientError('error', 'Phrases could not be loaded. Check your filters and try again.');
       }
       return parseLiterals(value, request);
     } catch (error) {

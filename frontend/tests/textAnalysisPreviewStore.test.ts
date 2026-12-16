@@ -1,11 +1,13 @@
 import { webcrypto } from 'node:crypto';
+
+import { stalledBody } from './questionFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import outcomeFixture from '../../shared/nlp/application/v1/fixtures/preview-outcome.json';
 import savedFixture from '../../shared/nlp/application/v1/fixtures/preview-saved.json';
 import prepareRecord from '../../shared/nlp/application/v1/fixtures/client-prepare-intent.json';
 import { parseSavedPreview, textAnalysisDigest, verifyPreviewOutcome, type ClientIntentRecord, type PreviewOutcome } from '../src/analytics/textAnalysisContract';
-import type { TextAnalysisApi } from '../src/services/textAnalysisApi';
+import { createTextAnalysisApi, type TextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { createTextAnalysisPreviewStore, type TextAnalysisPreviewStore } from '../src/store/textAnalysisPreviewStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -142,4 +144,38 @@ describe('preview recovery and saved output state', () => {
       change === 'role' ? 'operator' : 'creator-ceo', 'example-account');
     release(); await work; expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false });
   });
+});
+
+it('lets the reader reopen a preview quote after the local time limit', async () => {
+  const { api, saved } = await fixture();
+  await store.actions.openSaved(saved.output.contribution_id);
+  const reference = saved.output.summaries[1].evidence[0].reference;
+  const slow = createTextAnalysisApi({ csrf: () => 'synthetic', fetcher: (_url, init) => new Promise((_resolve, reject) => {
+    init!.signal!.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));
+  }) });
+  api.evidence.mockImplementationOnce(slow.evidence);
+  vi.useFakeTimers();
+  try {
+    const read = store.actions.openSource(reference);
+    await vi.advanceTimersByTimeAsync(12_000);
+    await read;
+    expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+    expect(store.getState().saved).toBe(saved);
+    expect(store.getState().source).toBeNull();
+  } finally { vi.useRealTimers(); }
+  await store.actions.openSource(reference);
+  expect(api.evidence).toHaveBeenCalledTimes(2);
+  expect(store.getState().source?.reference).toEqual(reference);
+});
+
+it.each([401, 403, 404, 409, 503])('preserves a stalled preview HTTP failure %i', async status => {
+  const { saved } = await fixture();
+  const api = createTextAnalysisApi({ csrf: () => 'synthetic', fetcher: stalledBody(status) });
+  vi.useFakeTimers();
+  try {
+    const read = api.evidence(saved.output.contribution_id, saved.output.summaries[1].evidence[0].reference)
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(await read).toMatchObject({ status });
+  } finally { vi.useRealTimers(); }
 });

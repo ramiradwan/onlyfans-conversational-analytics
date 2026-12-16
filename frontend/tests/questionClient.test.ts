@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { expectedAccountRef, parseQuestionResult, parseSourceEvidence } from '../src/analytics/questionContract';
 import { initialQuestionDates, makeQuestionPlan } from '../src/analytics/questionWindow';
 import { createQuestionApi } from '../src/services/questionApi';
-import { ACCOUNT, ACCOUNT_REF, answer, catalog, evidence, NOW, plan } from './questionFixture';
+import { ACCOUNT, ACCOUNT_REF, answer, catalog, evidence, limitedQuestions, NOW, plan, stalledBody } from './questionFixture';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('Question response contracts', () => {
@@ -68,7 +68,7 @@ describe('Question client', () => {
     const api = createQuestionApi({ fetcher: async () => new Response(JSON.stringify(catalog)) });
     expect((await api.catalog()).questions[1].enabled).toBe(false);
     const huge = createQuestionApi({ fetcher: async () => new Response('x'.repeat(1_048_577)) });
-    await expect(huge.catalog()).rejects.toThrow('verified');
+    await expect(huge.catalog()).rejects.toThrow("couldn't open");
   });
 });
 describe('Question calendar windows', () => {
@@ -83,4 +83,40 @@ describe('Question calendar windows', () => {
     'rejects invalid dates %s to %s', (start, end) => {
       expect(() => makeQuestionPlan(plan.question, start, end, NOW)).toThrow();
     });
+});
+
+describe('Question limits', () => {
+  it('distinguishes quote limits from questions, the catalog and clearing', async () => {
+    await expect(limitedQuestions.evidence(evidence().reference)).rejects.toThrow('Opening this quote took too long. Try again.');
+    await expect(limitedQuestions.answer(plan)).rejects.toThrow('This question could not be completed. Try again.');
+    await expect(limitedQuestions.catalog()).rejects.toThrow('This request could not be completed. Try again.');
+    await expect(limitedQuestions.clear()).rejects.toThrow('This request could not be completed. Try again.');
+  });
+  it('distinguishes the quote timer from cancellation and a lost connection', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = createQuestionApi({ csrf: () => 'synthetic', fetcher: (_url, init) => new Promise((_resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));
+      }) });
+      const timeout = api.evidence(evidence().reference).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(await timeout).toMatchObject({ message: 'Opening this quote took too long. Try again.' });
+      const controller = new AbortController();
+      const cancelled = api.evidence(evidence().reference, controller.signal);
+      controller.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+      const offline = createQuestionApi({ csrf: () => 'synthetic', fetcher: async () => { throw new TypeError(); } });
+      await expect(offline.evidence(evidence().reference)).rejects.toThrow(/could not be reached/);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it.each([401, 403, 404, 503])('preserves a stalled HTTP failure for quote %i', async status => {
+  vi.useFakeTimers();
+  try {
+    const api = createQuestionApi({ csrf: () => 'synthetic', fetcher: stalledBody(status) });
+    const read = api.evidence(evidence().reference).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(await read).toMatchObject({ state: status === 404 ? 'stale' : 'unavailable' });
+  } finally { vi.useRealTimers(); }
 });

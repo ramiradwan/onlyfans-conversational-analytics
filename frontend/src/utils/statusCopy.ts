@@ -95,7 +95,7 @@ export function protocolErrorText(error: Pick<ProtocolErrorPayload, 'code' | 'fa
   if (classification === 'version_incompatible') return 'The app and this page use different versions.';
   return error.fatal
     ? "The app couldn't continue the connection."
-    : 'The last update could not be verified.';
+    : "We couldn't open the latest update.";
 }
 
 /** True until the creator has started message history for the first time. */
