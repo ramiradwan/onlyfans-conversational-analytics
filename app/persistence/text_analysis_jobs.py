@@ -11,6 +11,7 @@ from app.models.text_analysis_jobs import (
     JobPlan, PreviewConfirmation, SourceScopedPlan,
 )
 from app.nlp.profiles import PolicyIdentity, canonical_bytes
+from app.persistence.committed_results import ResultReader
 from app.persistence.contributions import MAX_MEMBERS, _load, _typed, _require_dormant_write
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 from app.security.text_analysis_policy import (
@@ -83,7 +84,13 @@ class TextAnalysisJobStore:
 
     def read_plan_in(self, db, job_id, *, policy):
         self.repository._owned_connection(db)
-        self.read_in(db, job_id, policy=policy)
+        receipt = self.read_in(db, job_id, policy=policy)
+        preview = db.execute('SELECT contribution_id FROM text_analysis_preview_outputs WHERE job_id=?',
+                             (job_id,)).fetchone()
+        if preview is not None:
+            ResultReader(db).require_preview_only(job_id, preview['contribution_id'])
+        elif receipt.state == 'committed':
+            return self.repository.read_sealed_plan_in(db, job_id, policy=policy)
         _, spec, profile = self.repository._job(db, job_id, policy)
         return spec, profile, tuple(self.repository._sources(db, job_id))
 

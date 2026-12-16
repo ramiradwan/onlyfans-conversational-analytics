@@ -457,7 +457,7 @@ def test_recovery_refuses_damaged_captured_members_before_publication(data, dama
     def damaged(*args):
         children, related = recovery_children(*args)
         child, = children.values()
-        row = dict(child.sources[0])
+        row = dict(child.result.sources[0])
         if damage == 'malformed':
             row['record'] = b'{'
         elif damage == 'extra':
@@ -465,8 +465,9 @@ def test_recovery_refuses_damaged_captured_members_before_publication(data, dama
         elif damage == 'digest':
             row['record'] += b' '
         else:
-            row['message_id'] = child.sources[1]['message_id']
-        child.sources[0] = row
+            row['message_id'] = child.result.sources[1]['message_id']
+        children[child.result.origin.header['contribution_id']] = replace(
+            child, result=replace(child.result, sources=(row, *child.result.sources[1:])))
         return children, related
 
     with monkeypatch.context() as patch:
@@ -631,3 +632,96 @@ def test_removing_recovered_view_survives_loss_of_the_projection(data):
     assert reports.run(ACCOUNT).reconstructed
     with f.stores.database.read() as db:
         assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='record'").fetchone()[0] == 2
+
+
+def test_compact_recovery_rebuild_matches_legacy(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from app.persistence import contributions
+    from app.persistence.committed_results import RecoveryMember
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from app.analytics.nlp_recovery import _binding
+    from app.persistence.findings_selection import select_in
+    from tests.test_report_maintenance import Lifecycle
+    from tests.test_knowledge_contributions import make_data, stage_compact, insert_readable_compact
+
+    attempt_id = uuid4()
+    monkeypatch.setattr(contributions, 'uuid4', lambda: attempt_id)
+
+    def read(data, compact):
+        f, repo, spec, _, profile, frames, policy = data
+        frames[:] = [_positive(profile, raw) for raw in frames]
+        if compact:
+            staged = stage_compact(data)
+            with repo.database.transaction() as db:
+                manifest = insert_readable_compact(db, staged)
+        else:
+            _, manifest = seal(data)
+        export = repo.export_document(spec.contribution_id, policy=policy)
+        refs = ((manifest.contribution_id, record_digest(manifest)),)
+        with repo.database.transaction() as db:
+            select_in(db, spec.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
+                      binding=_binding(refs, None, _POLICY_BYTES, spec.organization_id))
+        reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+        assert reports.run(ACCOUNT).findings == 4
+        with f.stores.database.read() as db:
+            findings = literal_report_rows(db)
+            rows = tuple(tuple(row) for row in db.execute(
+                'SELECT message_id,source_ref,source_version,status,coverage,topic_coverage '
+                'FROM nlp_report_sources ORDER BY message_id'))
+        with repo.read_validated(spec.contribution_id, policy=policy) as (_, result):
+            capture = result.capture
+            records = tuple(RecoveryMember(capture.seal, member, record)
+                            for member, (record, _) in zip(capture.seal.members, result.records, strict=True))
+        return capture.evidence, records, (export['profile'], [m['source'] for m in export['members']], findings, rows)
+
+    with ExitStack() as stack:
+        legacy = stack.enter_context(contextmanager(make_data)(tmp_path / 'legacy'))
+        compact = stack.enter_context(contextmanager(make_data)(tmp_path / 'compact'))
+        compact = (compact[0], compact[1], legacy[2], *compact[3:])
+        legacy_evidence, legacy_records, legacy_rows = read(legacy, False)
+        compact_evidence, compact_records, compact_rows = read(compact, True)
+        assert legacy_evidence == compact_evidence
+        assert legacy_rows == compact_rows
+        for original, referenced in zip(legacy_records, compact_records, strict=True):
+            assert original.matches(referenced)
+            assert original.member.frame != referenced.member.frame
+            assert not original.matches(replace(referenced, record=referenced.record.model_copy(
+                update={'analyzed_at': '2026-09-18T12:00:01Z'})))
+            assert not original.matches(replace(referenced, seal=replace(referenced.seal,
+                manifest=referenced.seal.manifest.model_copy(update={'authorization_epoch': 2}))))
+            assert not referenced.matches(replace(referenced, member=replace(referenced.member,
+                frame=referenced.member.frame + b' ')))
+
+
+@pytest.mark.parametrize('check', ['authorizer', 'unrelated'])
+def test_compact_recovery_checks_proof_without_decoding_unneeded_payload(data, monkeypatch, check):
+    from app.analytics.nlp_report_maintenance import ReportMaintenance
+    from app.analytics.nlp_recovery import _binding
+    from app.nlp import v2
+    from app.persistence.findings_selection import select_in
+    from tests.test_knowledge_contributions import insert_readable_compact, stage_compact
+    from tests.test_report_maintenance import Lifecycle, TRACKED, IMMUTABLE, IDENTITY, READ_GUARDS, recorded
+
+    f, repo, spec, _, profile, frames, _ = data
+    frames[:] = [_positive(profile, raw) for raw in frames]
+    staged = stage_compact(data)
+    with repo.database.transaction() as db:
+        manifest = insert_readable_compact(db, staged)
+        refs = ((spec.contribution_id, record_digest(manifest)),)
+        select_in(db, spec.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
+                  binding=_binding(refs, None, _POLICY_BYTES, spec.organization_id))
+    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    if check == 'authorizer':
+        reads = {}
+        with recorded(repo.database, reads):
+            assert reports.run(ACCOUNT).findings == 4
+        assert {'knowledge_meter', 'knowledge_retiring'} <= set(reads)
+        assert set(reads) <= TRACKED | IMMUTABLE | IDENTITY | READ_GUARDS
+        return
+    assert reports.run(ACCOUNT).findings == 4
+    with repo.database.transaction() as db:
+        insert_message(db, 'chat-0', 'unrelated', f.clock.now)
+        advance(db)
+    monkeypatch.setattr(v2, 'read_record', lambda *a, **k: pytest.fail('unrelated arrival decoded a pinned payload'))
+    result = reports.run(ACCOUNT)
+    assert result.outcome == 'applied' and not result.reconstructed and result.sources == 1

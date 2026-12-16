@@ -402,6 +402,7 @@
         "app/persistence/json_header.py",
         "app/persistence/signing_parameters.py",
         "app/persistence/nlp_dependencies.py",
+        "app/persistence/committed_results.py",
         "app/persistence/contributions.py",
         "app/persistence/seal_integrity.py",
         "app/persistence/findings_selection.py",

@@ -335,3 +335,43 @@ def test_actual_saved_evidence_route_requires_csrf_origin_and_closed_bounded_jso
         assert client.post(path, json=reference).status_code == 200
         x.auth.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, x.http_policy().identity.session_id), reason='logout')
         assert client.post(path, json=reference).status_code == 401
+
+
+@pytest.mark.parametrize('path', ['plan', 'list'])
+def test_preview_lookup_refuses_conflicting_full_result(shown, path):
+    from app.persistence.text_analysis_jobs import TextAnalysisJobStore
+    from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
+
+    x = shown
+    policy = x.binding.policy
+    with x.repository.database.transaction() as db:
+        db.execute('CREATE TEMP VIEW knowledge_seals AS SELECT job_id,contribution_id FROM text_analysis_preview_outputs')
+        with pytest.raises(ValueError, match='knowledge_origin_conflict'):
+            if path == 'plan':
+                TextAnalysisJobStore(x.repository).read_plan_in(db, x.receipt.job_id, policy=policy)
+            else:
+                TextAnalysisPreviewStore(x.repository).saved_list_in(db, policy=policy)
+        db.execute('DROP VIEW temp.knowledge_seals')
+
+
+@pytest.mark.parametrize(('path', 'fault'), [('list', 'missing'), ('plan', 'digest'), ('plan', 'state'), ('list', 'contribution')])
+def test_preview_lookup_requires_matching_receipt(shown, path, fault):
+    from uuid import uuid4
+    from app.persistence.text_analysis_jobs import TextAnalysisJobStore
+    from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
+
+    x = shown
+    with x.repository.database.transaction() as db:
+        replacements = {'digest': ('spec_sha256', 'f' * 64), 'state': ('state', 'running'),
+                        'contribution': ('contribution_id', str(uuid4()))}
+        replacement = replacements.get(fault)
+        columns = ','.join(f"'{replacement[1]}' AS {row['name']}" if replacement and row['name'] == replacement[0]
+                           else row['name'] for row in db.execute('PRAGMA main.table_info(text_analysis_intents)'))
+        where = ' WHERE 0' if fault == 'missing' else ''
+        db.execute(f'CREATE TEMP VIEW text_analysis_intents AS SELECT {columns} FROM main.text_analysis_intents{where}')
+        with pytest.raises(ValueError, match='knowledge_receipt_invalid'):
+            if path == 'plan':
+                TextAnalysisJobStore(x.repository).read_plan_in(db, x.receipt.job_id, policy=x.binding.policy)
+            else:
+                TextAnalysisPreviewStore(x.repository).saved_list_in(db, policy=x.binding.policy)
+        db.execute('DROP VIEW temp.text_analysis_intents')

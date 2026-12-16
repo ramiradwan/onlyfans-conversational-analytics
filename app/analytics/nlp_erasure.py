@@ -15,6 +15,7 @@ from app.analytics.nlp_findings_store import (
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.validation_receipt import content_stamp
+from app.persistence.committed_results import ResultReader
 
 PAGE_SIZE = 64
 _REPORT_TABLES = ("nlp_report_findings", "nlp_report_sources", "nlp_report_state")
@@ -174,12 +175,16 @@ class FindingsErasure:
                 (ref, encoded([row[0] for row in live]).decode())))
         if not records:
             return set()
-        with self.source.history.database.read() as db:
-            remaining = {row[0] for row in db.execute(
-                "SELECT k.contribution_id FROM json_each(?) keys CROSS JOIN knowledge_contributions k "
-                "ON k.contribution_id=keys.value CROSS JOIN knowledge_jobs j ON j.job_id=k.job_id "
-                "WHERE j.creator_account_id=? AND j.state='committed' AND k.source_valid_until>?",
-                (encoded(list(records.values())).decode(), account, self.clock().timestamp()))}
+        remaining = set()
+        with self.source.history.database.read_snapshot() as db:
+            reader = ResultReader(db)
+            now = self.clock().timestamp()
+            for identifier in set(records.values()):
+                origin = reader.locate(identifier)
+                if (origin is not None and origin.error is None and origin.scope[0] == account
+                        and (origin.compact or origin.job['state'] == 'committed')
+                        and origin.expiry is not None and origin.expiry > now):
+                    remaining.add(identifier)
         return {key for key, contribution in records.items() if contribution not in remaining}
 
     def _scan(self, account_id, state, deadline):

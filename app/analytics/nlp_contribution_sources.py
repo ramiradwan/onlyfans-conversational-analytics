@@ -9,13 +9,21 @@ from app.analytics.nlp_record_validation import validate_source_bound_record
 from app.analytics.nlp_preview import (
     validate_preview_no_output, validate_preview_output, validate_preview_source,
 )
+from app.analytics.opaque_refs import account_ref, message_ref, participant_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.source_snapshot import scan_identity
+from app.nlp.contracts import SourceBinding
 from app.nlp.preview_parameters import RECURRENCE_SOURCE_DIGEST
 
 
 class ContributionSourceGuard:
     binding = staticmethod(source_binding)
+    account_ref = staticmethod(account_ref)
+
+    @staticmethod
+    def stored_binding(account, location, participant, version):
+        return SourceBinding(account_scope=account_ref(account), source_ref=message_ref(account, *location),
+                             speaker_ref=participant_ref(account, participant), source_version=version)
 
     def budget(self, *, wall_clock_ms=30_000):
         if type(wall_clock_ms) is not int or not 1 <= wall_clock_ms <= 30_000:
@@ -51,8 +59,8 @@ class ContributionSourceGuard:
             raise ValueError('knowledge_input_changed')
 
     @staticmethod
-    def record(profile, source, frame):
-        return validate_source_bound_record(profile, source, frame)
+    def record(profile, source, frame, *, resolved=None):
+        return validate_source_bound_record(profile, source, frame, resolved=resolved)
 
     @staticmethod
     def preview_output(spec, profile, sources, frame):

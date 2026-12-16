@@ -15,12 +15,13 @@ from app.models.knowledge_contributions import (
 )
 from app.nlp import v2
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
+from app.persistence.committed_results import (
+    MAX_MEMBERS, CommittedValidation, ResultReader, load as _load, sha as _sha, validate_committed,
+)
 from app.persistence.database import capacity_values
 from app.persistence.findings_selection import remove_in
-from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
-MAX_MEMBERS = 4096
 PAGE_SIZE = 64
 
 
@@ -36,158 +37,14 @@ class ExecutionMember:
     staged_record: bytes | None
 
 
-def _load(model, raw):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError('knowledge_duplicate_key')
-            result[key] = value
-        return result
-    document = json.loads(raw, object_pairs_hook=unique)
-    if model is JobSpec:
-        version = document.get('schema_version') if isinstance(document, dict) else None
-        if version == 'knowledge-job.v2':
-            model = SourceScopedJobSpec
-        elif version != 'knowledge-job.v1':
-            raise ValueError('knowledge_job_version_invalid')
-    return model.model_validate_json(raw)
-
-
 def _typed(model, value):
     return _load(model, canonical_bytes(value))
 
 
-def _sha(raw):
-    return hashlib.sha256(raw).hexdigest()
-
-
-# Both readers capture the whole ordered inventory and its producing attempts.
-COMMITTED_SOURCE_FIELDS = """s.ordinal, s.creator_account_id AS source_account_id,
-    s.conversation_id, s.message_id, s.source_ref AS stored_source_ref, s.document AS member,
-    m.document AS record, m.identity, m.producing_attempt_fence, m.producing_job_attempt_id,
-    a.job_id IS NOT NULL AS producer_exists"""
-COMMITTED_SOURCE_JOINS = """LEFT JOIN knowledge_members AS m ON m.job_id=s.job_id AND m.ordinal=s.ordinal
-    LEFT JOIN knowledge_attempts AS a ON a.job_id=m.job_id AND a.attempt_fence=m.producing_attempt_fence
-        AND a.job_attempt_id=m.producing_job_attempt_id"""
-
-
-@dataclass(frozen=True, slots=True)
-class CommittedValidation:
-    outcome: str
-    reason: str | None = None
-    manifest: ContributionManifest | None = None
-    profile: AnalysisProfile | SubsetAnalysisProfile | None = None
-    records: tuple = ()
-
-
-def decode_committed_spec(raw):
-    try:
-        return _load(JobSpec, raw)
-    except (TypeError, ValueError):
-        return None
-
-
-def validate_committed(job, spec, contribution, sources, live, *, scope, now, source_guard,
-                       profile_sha256=None, expected_location=None):
-    """Validate captured rows and source evidence without reading either store."""
-    if sources is None:
-        return CommittedValidation('not_readable', 'knowledge_read_unavailable')
-    if spec is None or record_digest(spec) != job['spec_sha256'] or spec.job_id != job['job_id']:
-        return CommittedValidation('invalid', 'knowledge_job_corrupt')
-    if ((spec.creator_account_id, spec.installation_id, spec.organization_id) != scope
-            or (job['creator_account_id'], job['installation_id']) != scope[:2]):
-        return CommittedValidation('invalid', 'knowledge_scope_invalid')
-    try:
-        profile = read_profile(job['profile'])
-    except (TypeError, ValueError):
-        return CommittedValidation('invalid', 'knowledge_profile_corrupt')
-    profile_digest = profile.identity_digest()
-    if (profile_digest != spec.algorithm_profile_sha256
-            or profile_sha256 is not None and profile_digest != profile_sha256):
-        return CommittedValidation('invalid', 'knowledge_profile_corrupt')
-    if contribution is None:
-        return CommittedValidation('invalid', 'knowledge_contribution_unavailable')
-    try:
-        manifest = _load(ContributionManifest, contribution['manifest'])
-    except (TypeError, ValueError):
-        return CommittedValidation('invalid', 'knowledge_manifest_corrupt')
-    if (job['state'] != 'committed' or record_digest(manifest) != contribution['manifest_sha256']
-            or manifest.scope_sha256 != job['spec_sha256'] or manifest.job_id != spec.job_id
-            or manifest.contribution_id != spec.contribution_id
-            or manifest.contribution_id != contribution['contribution_id']
-            or manifest.contribution_id != job['contribution_id']
-            or manifest.profile_sha256 != profile_digest
-            or manifest.attempt_fence != contribution['sealing_attempt_fence']
-            or manifest.job_attempt_id != contribution['sealing_job_attempt_id']
-            or manifest.source_valid_until != contribution['source_valid_until']):
-        return CommittedValidation('invalid', 'knowledge_manifest_corrupt')
-    try:
-        members = tuple(_load(SourceMemberSpec, row['member']) for row in sources)
-    except (TypeError, ValueError):
-        return CommittedValidation('invalid', 'knowledge_inventory_invalid')
-    if (len(members) != spec.input.source_count or inventory_digest(members) != spec.input.inventory_sha256
-            or any(member.ordinal != ordinal or row['ordinal'] != ordinal
-                   for ordinal, (member, row) in enumerate(zip(members, sources)))):
-        return CommittedValidation('invalid', 'knowledge_inventory_invalid')
-    if expected_location is not None and (
-        len(members) != 1 or (members[0].location.conversation_id, members[0].location.message_id) != expected_location
-    ):
-        return CommittedValidation('invalid', 'knowledge_inventory_invalid')
-    identities, captured = [], []
-    for member, row in zip(members, sources):
-        if (row['source_account_id'] != spec.creator_account_id
-                or (member.location.conversation_id, member.location.message_id) !=
-                   (row['conversation_id'], row['message_id'])
-                or member.source.source_ref != row['stored_source_ref']):
-            return CommittedValidation('invalid', 'knowledge_inventory_invalid')
-        if row['record'] is None:
-            return CommittedValidation('invalid', 'knowledge_member_missing')
-        try:
-            identity = _load(MemberIdentity, row['identity'])
-            frame = bytes(row['record'])
-        except (TypeError, ValueError):
-            return CommittedValidation('invalid', 'knowledge_member_corrupt')
-        if (identity.ordinal != member.ordinal or identity.source_member_sha256 != record_digest(member)
-                or identity.record_sha256 != _sha(frame)
-                or identity.producing_attempt_fence != row['producing_attempt_fence']
-                or identity.producing_job_attempt_id != row['producing_job_attempt_id']):
-            return CommittedValidation('invalid', 'knowledge_member_corrupt')
-        if not row['producer_exists']:
-            return CommittedValidation('invalid', 'knowledge_producer_invalid')
-        identities.append(identity)
-        captured.append((member, live.get((row['conversation_id'], row['message_id'])), frame))
-    if (manifest.member_count != len(identities)
-            or manifest.ordered_members_sha256 != members_digest(identities)):
-        return CommittedValidation('invalid', 'knowledge_manifest_corrupt')
-    expiry, records = [], []
-    for (member, source, frame), identity in zip(captured, identities):
-        if source is None:
-            return CommittedValidation('superseded', 'knowledge_source_changed')
-        current = source_guard.binding(source)
-        if (source.account_id != spec.creator_account_id or member.source.account_scope != current.account_scope
-                or member.source.source_ref != current.source_ref):
-            return CommittedValidation('invalid', 'knowledge_inventory_invalid')
-        if member.source.source_version != current.source_version:
-            return CommittedValidation('superseded', 'knowledge_source_changed')
-        if member.source != current or _sha(source.text.encode('utf-8')) != member.text_sha256:
-            return CommittedValidation('invalid', 'knowledge_source_digest_mismatch')
-        expiry.append(source.sent_at.timestamp() + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400)
-        if expiry[-1] <= now:
-            return CommittedValidation('superseded', 'knowledge_source_expired')
-        try:
-            record = source_guard.record(profile, source, frame)
-        except ValueError:
-            return CommittedValidation('invalid', 'knowledge_member_corrupt')
-        records.append((record, identity.record_sha256))
-    if manifest.source_valid_until != min(expiry, default=None):
-        return CommittedValidation('invalid', 'knowledge_manifest_corrupt')
-    return CommittedValidation('valid', manifest=manifest, profile=profile, records=tuple(records))
-
-
-def finding_ids(contribution_id, raw):
+def finding_ids(contribution_id, raw, *, record=None):
     """Stable identifiers derived from immutable source/task/occurrence coordinates."""
-    record = v2.read_record(raw)
+    if record is None:
+        record = v2.read_record(raw)
     result = []
     for task in record.tasks:
         for finding in task.result.payload.findings:
@@ -659,7 +516,7 @@ class ContributionRepository:
             if (existing['sealing_attempt_fence'] != token.attempt_fence
                     or existing['sealing_job_attempt_id'] != token.job_attempt_id):
                 raise ValueError('knowledge_attempt_stale')
-            self._verified(db, existing, policy)
+            self._verified(db, existing['contribution_id'], policy)
             return _load(ContributionManifest, existing['manifest'])
         self._attempt(row, token)
         budget = self._budget()
@@ -689,65 +546,70 @@ class ContributionRepository:
         from app.persistence.text_analysis_jobs import TextAnalysisJobStore
         return TextAnalysisJobStore(self).finish_without_output_in(db, token, outcome, policy=policy)
 
-    @staticmethod
-    def _committed_sources(db, job_id):
-        return db.execute(f'SELECT {COMMITTED_SOURCE_FIELDS} FROM knowledge_sources AS s '
-                          f'{COMMITTED_SOURCE_JOINS} WHERE s.job_id=? ORDER BY s.ordinal', (job_id,)).fetchall()
-
     def validate_sealed_execution_in(self, db, job_id, *, policy, context, location):
         self._owned_connection(db)
         self._scope(policy, context)
-        job = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=?', (job_id,)).fetchone()
-        if job is None:
-            return CommittedValidation('invalid', 'knowledge_job_unavailable'), None
-        spec = decode_committed_spec(job['spec'])
+        reader = ResultReader(db)
+        origin = reader.locate(job_id, by_job=True)
         scope = (context.creator_account_id, context.installation_id, context.organization_id)
-        contribution = db.execute('SELECT * FROM knowledge_contributions WHERE job_id=?', (job_id,)).fetchone()
-        sources = self._committed_sources(db, job_id)
+        rows = reader.capture(origin, limit=1)
+        if rows.spec is not None and (policy.identity.principal_id != context.principal_id or any(
+            getattr(rows.spec, field) != getattr(context, field)
+            for field in ('algorithm_artifacts_sha256', 'policy_identity_sha256')
+        )):
+            return CommittedValidation('invalid', 'knowledge_module_binding_invalid'), None
         live = {}
-        if spec is not None and spec.creator_account_id == scope[0]:
+        if rows.spec is not None and rows.spec.creator_account_id == scope[0]:
             budget = self._budget()
-            live[location] = self.source_guard.read_source(db, spec, location, budget)
+            live[location] = self.source_guard.read_source(db, rows.spec, location, budget)
             budget.check()
-        result = validate_committed(job, spec, contribution, sources, live, scope=scope, now=self.clock(),
-                                    source_guard=self.source_guard, profile_sha256=context.algorithm_profile_sha256,
-                                    expected_location=location)
-        return result, bytes(sources[0]['record']) if result.outcome == 'valid' else None
+        result = validate_committed(rows, live, scope=scope, now=self.clock(), source_guard=self.source_guard,
+                                    profile_sha256=context.algorithm_profile_sha256, expected_location=location)
+        return result, result.capture.seal.members[0].frame if result.outcome == 'valid' else None
 
-    def _verified(self, db, contribution, policy):
+    def _verify_result(self, db, reader, origin, policy):
         self._owned_connection(db)
-        job = db.execute('SELECT * FROM knowledge_jobs WHERE job_id=?', (contribution['job_id'],)).fetchone()
-        if job is None:
-            raise ValueError('knowledge_job_unavailable')
-        spec = decode_committed_spec(job['spec'])
-        live, scope = {}, None
-        sources = self._committed_sources(db, job['job_id'])
-        if spec is not None:
-            self._scope(policy, spec)
-            authority = policy.identity_authority
-            scope = (spec.creator_account_id, authority.installation_id, authority.organization_id)
-            budget = self._budget()
-            for row in sources:
-                location = (row['conversation_id'], row['message_id'])
-                live[location] = self.source_guard.read_source(db, spec, location, budget)
-        result = validate_committed(job, spec, contribution, sources, live, scope=scope,
-                                    now=self.clock(), source_guard=self.source_guard)
-        if spec is not None:
-            budget.check()
+        if origin is None or origin.error is not None:
+            raise ValueError(origin.error if origin else 'knowledge_contribution_unavailable')
+        budget = self._budget()
+        rows = reader.capture(origin)
+        scope, live = None, {}
+        if rows.spec is not None:
+            self._scope(policy, rows.spec)
+            scope = (rows.spec.creator_account_id, policy.identity_authority.installation_id,
+                     policy.identity_authority.organization_id)
+            for location in rows.locations:
+                live[location] = self.source_guard.read_source(db, rows.spec, location, budget)
+        result = validate_committed(rows, live, scope=scope, now=self.clock(), source_guard=self.source_guard)
+        budget.check()
         if result.outcome != 'valid':
             raise ValueError(result.reason)
-        return result.manifest, spec, result.profile
+        return result
+
+    def _verified(self, db, contribution_id, policy):
+        reader = ResultReader(db)
+        return self._verify_result(db, reader, reader.locate(contribution_id), policy)
+
+    def read_sealed_plan_in(self, db, job_id, *, policy):
+        self._owned_connection(db)
+        reader = ResultReader(db)
+        result = self._verify_result(db, reader, reader.locate(job_id, by_job=True), policy)
+        seal = result.capture.seal
+        return seal.spec, seal.profile, tuple(member.source for member in seal.members)
+
+    @contextmanager
+    def read_validated(self, contribution_id, *, policy):
+        """Hold the source snapshot through a bounded recovery operation."""
+        with self.database.transaction() as db:
+            reader = ResultReader(db)
+            yield db, self._verify_result(db, reader, reader.locate(contribution_id), policy)
+            self._verify_result(db, reader, reader.locate(contribution_id), policy)
 
     @contextmanager
     def read_committed(self, contribution_id, *, policy):
-        """Hold the source snapshot through a bounded recovery operation."""
-        with self.database.transaction() as db:
-            contribution = db.execute('SELECT * FROM knowledge_contributions WHERE contribution_id=?', (contribution_id,)).fetchone()
-            if contribution is None:
-                raise ValueError('knowledge_contribution_unavailable')
-            manifest, spec, profile = self._verified(db, contribution, policy)
-            yield db, manifest, spec, profile
-            self._verified(db, contribution, policy)
+        with self.read_validated(contribution_id, policy=policy) as (db, result):
+            seal = result.capture.seal
+            yield db, seal.manifest, seal.spec, seal.profile
 
     def get_committed(self, contribution_id, *, policy):
         with self.read_committed(contribution_id, policy=policy) as (_, manifest, _, _):
@@ -755,15 +617,16 @@ class ContributionRepository:
 
     def export_document(self, contribution_id, *, policy):
         """Return exact result bytes and producer lineage under a verified manifest."""
-        with self.read_committed(contribution_id, policy=policy) as (db, manifest, spec, profile):
-            return {'manifest': manifest.model_dump(mode='json'), 'job': spec.model_dump(mode='json'),
-                    'profile': profile.model_dump(mode='json'), 'members': [
-                        {'identity': _load(MemberIdentity, r['identity']).model_dump(mode='json'),
-                         'source': _load(SourceMemberSpec, r['source']).model_dump(mode='json'),
-                         'finding_ids': finding_ids(spec.contribution_id, bytes(r['document'])),
-                         'record_utf8': bytes(r['document']).decode('utf8')}
-                        for r in db.execute('SELECT m.*,s.document AS source FROM knowledge_members m '
-                          'JOIN knowledge_sources s USING(job_id,ordinal) WHERE m.job_id=? ORDER BY ordinal', (spec.job_id,))]}
+        with self.read_validated(contribution_id, policy=policy) as (_, result):
+            seal = result.capture.seal
+            return {'manifest': seal.manifest.model_dump(mode='json'), 'job': seal.spec.model_dump(mode='json'),
+                    'profile': seal.profile.model_dump(mode='json'), 'members': [
+                        {'identity': MemberIdentity.model_validate(
+                             member.identity.model_dump(include=set(MemberIdentity.model_fields))).model_dump(mode='json'),
+                         'source': member.source.model_dump(mode='json'),
+                         'finding_ids': finding_ids(contribution_id, member.frame, record=record),
+                         'record_utf8': member.frame.decode('utf8')}
+                        for member, (record, _) in zip(seal.members, result.records, strict=True)]}
 
 
 def retire_scope(connection, account_id, scope_kind, scope_key):

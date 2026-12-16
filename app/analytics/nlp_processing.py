@@ -193,7 +193,7 @@ class FindingsRunner:
             if not work.sealed:
                 self.canonical_execution.seal(work, connections=connections)
                 self._notify_source_committed(account_id)
-            return None, True, self._finish_claim(claim, work.staged_record, connections=connections)
+            return None, True, self._finish_claim(claim, work.staged_record, work.validated_record, connections=connections)
         if any(len(original.text)>component.max_source_codepoints for component in profile.components):
             self.canonical_execution.finish_without_output(work, 'unsupported_input')
             self._notify_source_committed(account_id)

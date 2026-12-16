@@ -33,15 +33,15 @@ from app.models.text_analysis_jobs import EnrollmentIntent
 from app.nlp.normalization import normalize_literal_key, subject_key
 from app.nlp.profiles import read_profile
 from app.persistence import sqlite_api
-from app.persistence.contributions import (
-    COMMITTED_SOURCE_FIELDS, COMMITTED_SOURCE_JOINS, MAX_MEMBERS, _load, decode_committed_spec, validate_committed,
+from app.persistence.committed_results import (
+    MAX_MEMBERS, RecoveryMember, ResultReader, load as _load, origin_scope, validate_committed,
 )
 from app.persistence.database import SQLiteConfigurationError, capacity_values
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.text_analysis_policy import decode_run_context
 
 LOGGER = logging.getLogger(__name__)
-TRACKING_SHA256 = 'b15a6a006486274374461445bee64bc65b1a20890b5d2e487be42c044c403d32'
+TRACKING_SHA256 = '6e5db0bd55513ae6b56a71128c0e6c47faf3695ad262a123ec17888a2f4d035f'
 CONTRACT = 'nlp-report.findings.v2'
 PAGE = 256
 READ_PAGE = 64
@@ -142,21 +142,11 @@ class Capture:
     prepared: tuple[list, list] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class Child:
-    job: dict
-    contribution: dict | None
-    sources: list
-
-    @classmethod
-    def from_row(cls, row):
-        contribution = None if row['sealed_id'] is None else {
-            'contribution_id': row['sealed_id'], 'manifest': row['manifest'],
-            'manifest_sha256': row['manifest_sha256'], 'source_valid_until': row['source_valid_until'],
-            'sealing_attempt_fence': row['sealing_attempt_fence'],
-            'sealing_job_attempt_id': row['sealing_job_attempt_id'],
-        }
-        return cls(row, contribution, [])
+    job: object
+    result: object | None
+    failed_member: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,15 +193,29 @@ def selected_profile(c, account_id, selection, row, profiles):
                 raise ValueError()
         except (TypeError, KeyError, ValueError):
             raise ReportMaintenanceRefused('report_selection_unavailable') from None
-        # A selection can outlive a retired origin. Only its surviving exact pins may supply the profile.
-        first = c.execute(
-            "SELECT j.profile FROM json_each(?) pin CROSS JOIN knowledge_contributions k "
-            "ON k.contribution_id=json_extract(pin.value,'$[0]') AND k.manifest_sha256=json_extract(pin.value,'$[1]') "
-            "JOIN knowledge_jobs j ON j.job_id=k.job_id WHERE j.creator_account_id=? AND j.installation_id=? "
-            "AND j.state='committed' LIMIT 1", (encoded(refs).decode(), account_id, selection[4])).fetchone()
-        if first is None:
+        scope = account_id, selection[4], recovery['organization']
+        reader = ResultReader(c)
+        for contribution_id, manifest_sha256 in refs:
+            origin = reader.locate(contribution_id)
+            if origin is None:
+                continue
+            if origin.error is not None:
+                raise ReportMaintenanceRefused('report_selection_unavailable')
+            if origin.header['manifest_sha256'] != manifest_sha256:
+                continue
+            if origin.scope != scope[:2]:
+                continue
+            if origin.proof is not None:
+                if origin_scope(origin.proof.spec) != scope or origin.proof.seal.profile_sha256 != row['profile_sha256']:
+                    raise ReportMaintenanceRefused('report_selection_unavailable')
+                return origin.proof.profile, scope, None, recovery
+            spec = origin.spec
+            if spec is None or spec.organization_id != scope[2] or origin.job['state'] != 'committed':
+                raise ReportMaintenanceRefused('report_selection_unavailable')
+            raw = bytes(origin.job['profile'])
+            break
+        else:
             return None, None, 'recovery_origin_missing', recovery
-        raw = bytes(first[0])
     else:
         if row['profile'] is None:
             return None, None, 'selection_capsule_missing', None
@@ -642,12 +646,12 @@ class ReportMaintenance:
 
     def _rebuild_recovered(self, c, account, capture):
         records, guard = {}, ContributionSourceGuard()
-        for origin in capture.recovery['references']:
+        for origin in sorted(capture.recovery['references']):
             recovery = dict(capture.recovery, references=(origin,))
             children, _ = self._recovery_children(c, account, recovery, {}, capture.budget, True)
             for child in children.values():
                 live = {}
-                locations = ((row['message_id'], row['conversation_id']) for row in child.sources)
+                locations = ((message, chat) for chat, message in child.result.locations)
                 for chunk in _chunks(locations):
                     batch, _ = self._live_sources(c, account, chunk, capture.budget)
                     live.update(((item.location.conversation_id, key), item) for key, item in batch.items())
@@ -660,6 +664,7 @@ class ReportMaintenance:
                                (enrollment_id,)).fetchone()
         parameters = _load(EnrollmentIntent, enrollment[0]).parameters
         children = {}
+        reader = ResultReader(c)
         for chunk in _chunks(live):
             slots = []
             for message_id in chunk:
@@ -668,74 +673,48 @@ class ReportMaintenance:
                 slot = TextAnalysisJobStore.child_slot(enrollment_id, source_binding(message),
                     hashlib.sha256(message.text.encode('utf-8')).hexdigest(), parameters)
                 slots.extend((message_id, slot))
-            values = ','.join('(?,?)' for _ in chunk)
-            jobs = {}
-            join = 'LEFT JOIN' if include_retired else 'CROSS JOIN'
-            retired = " OR t.state='result_deleted'" if include_retired else ''
-            disposition = ',t.state AS intent_state' if include_retired else ''
-            for row in c.execute(f"""WITH wanted(id,slot) AS (VALUES {values})
-                SELECT wanted.id AS report_message_id,j.job_id,j.state,j.creator_account_id,
-                       j.installation_id,j.contribution_id,j.spec,j.spec_sha256,j.profile,t.terminal_reason{disposition},
-                       k.contribution_id AS sealed_id,k.manifest,k.manifest_sha256,k.source_valid_until,
-                       k.sealing_attempt_fence,k.sealing_job_attempt_id,{COMMITTED_SOURCE_FIELDS}
-                  FROM wanted
-                  CROSS JOIN text_analysis_intents AS t ON t.slot_sha256=wanted.slot
-                  {join} knowledge_jobs AS j ON j.job_id=t.job_id
-                  LEFT JOIN knowledge_contributions AS k ON k.job_id=j.job_id
-                  LEFT JOIN knowledge_sources AS s ON s.job_id=j.job_id
-                  {COMMITTED_SOURCE_JOINS}
-                 WHERE t.enrollment_id=? AND t.authority_kind='license' AND (j.state IN ('committed','failed'){retired})
-                 ORDER BY j.state,j.committed_at,j.job_id,s.ordinal""", (*slots, enrollment_id)):
-                budget.consume()
-                key = (row['report_message_id'], row['job_id'])
-                child = jobs.get(key)
-                if child is None:
-                    child = jobs[key] = Child.from_row(row)
-                    candidates = children.setdefault(key[0], [])
-                    if len(candidates) >= storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE:
-                        raise ReportMaintenanceRefused('report_committed_child_limit')
-                    candidates.append(child)
-                if row['ordinal'] is not None:
-                    if child.sources:
-                        raise ReportMaintenanceRefused('report_child_source_limit')
-                    child.sources.append(row)
+            for row, result, failed in reader.children(enrollment_id, slots, include_retired=include_retired, budget=budget):
+                candidates = children.setdefault(row['report_message_id'], [])
+                if len(candidates) >= storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE:
+                    raise ReportMaintenanceRefused('report_committed_child_limit')
+                count = len(result.sources) if result is not None else len(failed)
+                budget.consume(max(1, count))
+                if count > 1:
+                    raise ReportMaintenanceRefused('report_child_source_limit')
+                candidates.append(Child(row, result, failed[0] if failed else None))
         return children
 
     @staticmethod
     def _recovery_children(c, account, recovery, live, budget, reconstruct):
-        # A recovered contribution can own multiple messages. Check every member of each
-        # affected contribution together, without widening the set of rows being replaced.
+        # Read all siblings of every touched pin before publishing any member.
         pins = dict(recovery['references'])
+        reader = ResultReader(c)
+        touched = set()
         if not reconstruct:
-            touched = set()
             for chunk in _chunks(live):
                 budget.check()
-                touched.update(row[0] for row in c.execute(
-                    "SELECT k.contribution_id FROM json_each(?) wanted CROSS JOIN knowledge_sources s "
-                    "INDEXED BY knowledge_sources_erasure ON s.creator_account_id=? AND s.message_id=wanted.value "
-                    "CROSS JOIN knowledge_contributions k ON k.job_id=s.job_id", (encoded(chunk).decode(), account)))
-            pins = {key: value for key, value in pins.items() if key in touched}
+                touched.update(row[0] for row in reader.touched(account, chunk, pins))
         children, related = {}, {}
-        if not pins:
-            return {}, {}
-        for row in c.execute(f'''SELECT j.job_id,j.state,j.creator_account_id,j.installation_id,
-                j.contribution_id,j.spec,j.spec_sha256,j.profile,k.contribution_id AS sealed_id,
-                k.manifest,k.manifest_sha256,k.source_valid_until,k.sealing_attempt_fence,k.sealing_job_attempt_id,
-                {COMMITTED_SOURCE_FIELDS}
-            FROM json_each(?) pin CROSS JOIN knowledge_contributions k
-              ON k.contribution_id=pin.key AND k.manifest_sha256=pin.value
-            CROSS JOIN knowledge_jobs j ON j.job_id=k.job_id
-            LEFT JOIN knowledge_sources s ON s.job_id=j.job_id
-            {COMMITTED_SOURCE_JOINS}
-            WHERE j.creator_account_id=? ORDER BY k.contribution_id,s.ordinal''', (encoded(pins).decode(), account)):
-            budget.consume()
-            key = row['sealed_id']
-            if key not in children:
-                children[key] = Child.from_row(row)
-            if row['ordinal'] is not None:
-                children[key].sources.append(row)
-                if row['message_id'] not in live:
-                    related[row['message_id']] = row['conversation_id']
+        for key in sorted(pins):
+            origin = reader.locate(key, budget=budget)
+            if origin is None:
+                continue
+            if origin.error is not None:
+                raise ReportMaintenanceRefused('report_recovery_invalid')
+            if origin.header['manifest_sha256'] != pins[key]:
+                continue
+            if not reconstruct:
+                if origin.proof is None and key not in touched:
+                    continue
+                if origin.proof is not None and not any(member.message_id in live for member in origin.proof.seal.members):
+                    continue
+            result = reader.capture(origin, budget=budget)
+            if not result.sources:
+                budget.consume()
+            children[key] = Child(None, result)
+            for conversation, message in result.locations:
+                if message not in live:
+                    related[message] = conversation
         extra = {}
         if not reconstruct:
             for chunk in _chunks(related.items()):
@@ -747,22 +726,23 @@ class ReportMaintenance:
     @staticmethod
     def _read_recovered_child(capture, child, live, guard, records, wanted):
         capture.budget.check()
-        validation = validate_committed(
-            child.job, decode_committed_spec(child.job['spec']), child.contribution, child.sources, live,
-            scope=capture.scope, now=capture.cut, source_guard=guard, profile_sha256=capture.selection[3])
+        validation = validate_committed(child.result, live, scope=capture.scope, now=capture.cut,
+                                        source_guard=guard, profile_sha256=capture.selection[3])
         if validation.outcome == 'superseded':
             return
         if validation.outcome != 'valid':
             raise ReportMaintenanceRefused('report_recovery_invalid')
-        for source, (record, digest) in zip(child.sources, validation.records, strict=True):
-            key = source['message_id']
+        seal = validation.capture.seal
+        for member, (record, _) in zip(seal.members, validation.records, strict=True):
+            key = member.location[1]
             if key not in wanted:
                 continue
+            candidate = RecoveryMember(seal, member, record)
             if key in records:
-                if records[key][1] != digest:
+                if not records[key].matches(candidate):
                     raise ReportMaintenanceRefused('report_recovery_conflict')
                 continue
-            records[key] = record.tasks, digest, validation.manifest, len(source['record'])
+            records[key] = candidate
 
     def _derive(self, ref, capture):
         if capture.prepared is not None:
@@ -792,9 +772,10 @@ class ReportMaintenance:
             status, record_bytes = 'pending', 0
             participant = message_id in capture.participants
             unrepresentable, contribution_id, record_sha = 0, None, None
-            invalid, committed = None, recovered.get(message_id)
+            saved = recovered.get(message_id)
+            invalid, committed = None, saved.report_input if saved is not None else None
             for child in (() if capture.recovery is not None else capture.children.get(message_id, ())):
-                if child.job['state'] == 'failed':
+                if child.job['state'] == 'failed' and child.result is None:
                     if self._current_failed(child, binding):
                         status = 'unsupported' if child.job['terminal_reason'] == 'unsupported_input' else 'failed'
                     continue
@@ -806,7 +787,7 @@ class ReportMaintenance:
                     raise ReportMaintenanceRefused('report_capture_unavailable')
                 if result.outcome == 'valid':
                     record, digest = result.records[0]
-                    committed = (record.tasks, digest, result.manifest, len(child.sources[0]['record']))
+                    committed = (record, digest, result.manifest, len(result.capture.seal.members[0].frame))
                     break
                 revision = (capture.heads['change_revision'] if capture.reconstruct else
                             max(observed.get(('message', message_id), 0),
@@ -814,11 +795,11 @@ class ReportMaintenance:
                 invalid = InvalidResult(result.reason, revision)
                 break
             if committed is not None:
-                record_tasks, record_sha, manifest, record_bytes = committed
+                record, record_sha, manifest, record_bytes = committed
                 status, contribution_id = 'record', manifest.contribution_id
                 valid_until = manifest.source_valid_until
                 coverage = {}
-                for task in record_tasks:
+                for task in record.tasks:
                     payload = task.result.payload
                     outcome = payload.outcome
                     assessment = 'complete' if outcome.startswith('assessed_') else 'pending' if outcome == 'unprocessed' else outcome
@@ -855,15 +836,13 @@ class ReportMaintenance:
 
     @staticmethod
     def _validate_child(child, live, scope, cut, guard, selection, location):
-        return validate_committed(child.job, decode_committed_spec(child.job['spec']), child.contribution,
-                                  child.sources, live, scope=scope, now=cut, source_guard=guard,
+        return validate_committed(child.result, live, scope=scope, now=cut, source_guard=guard,
                                   profile_sha256=selection[3], expected_location=location)
 
     @staticmethod
     def _current_failed(child, binding):
         try:
-            (row,) = child.sources
-            return _load(SourceMemberSpec, row['member']).source == binding
+            return _load(SourceMemberSpec, child.failed_member).source == binding
         except (TypeError, ValueError):
             return False
 

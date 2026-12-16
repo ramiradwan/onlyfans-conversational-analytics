@@ -241,10 +241,10 @@ class QueueChanges:
             source = binding.source_ref, binding.source_version
             child, = matches
             job = child.job
-            if job['intent_state'] == 'result_deleted':
+            if job['intent_state'] == 'result_deleted' and child.result is None:
                 # The exact slot is retired. It has no work locator.
                 sources[key] = None
-            elif job['state'] == 'failed':
+            elif job['state'] == 'failed' and child.result is None:
                 if (job['terminal_reason'] not in ('unsupported_input', 'record_limit')
                         or not ReportMaintenance._current_failed(child, binding)):
                     raise ProjectionUnavailable(availability='building')

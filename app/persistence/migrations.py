@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import LocalSQLite, ProjectionsSQLite, _checked_capacity_rows
+from app.persistence.database import LocalSQLite, ProjectionsSQLite, _checked_capacity_rows, _checked_durable_capacity
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -574,7 +574,9 @@ class MigrationRunner:
             elif migration.name == "durable_analysis_results":
                 from app.persistence.contributions import ContributionRepository
                 try:
-                    ContributionRepository.verify_capacity_in(connection)
+                    values = _checked_capacity_rows(connection, 'canonical_capacity') | _checked_durable_capacity(connection)
+                    if values != ContributionRepository._scan_all_capacity(connection):
+                        raise ValueError('knowledge_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("durable result capacity verification failed") from error
             elif migration.name in ("findings_capacity", "findings_reports", "report_subjects"):
