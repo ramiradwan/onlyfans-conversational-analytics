@@ -1434,6 +1434,7 @@ NO_INPUT = {
     'history_settings', 'ingest_checkpoints', 'ingest_streams', 'knowledge_retired_intents',
     'knowledge_retirement_epochs', 'launcher_bootstrap_consumptions', 'launcher_session_handoffs',
     'live_ingest_state', 'managed_deletion_operations', 'message_catchup', 'message_check_chats',
+    'knowledge_meter', 'knowledge_result_profiles', 'knowledge_results', 'knowledge_retiring', 'knowledge_seals',
     'message_checks', 'projection_activation_intents', 'projection_work', 'raw_ingest_events',
     'schema_migrations', 'snapshot_chat_records', 'snapshot_chunks', 'snapshot_coverage_records',
     'snapshot_message_records', 'snapshot_uploads', 'sqlite_sequence', 'stream_chat_membership',

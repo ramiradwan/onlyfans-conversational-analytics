@@ -121,12 +121,21 @@ def _merge_authority(
             SELECT spec_sha256 FROM knowledge_jobs WHERE installation_id=?1 AND request_id=?2
             UNION ALL
             SELECT spec_sha256 FROM text_analysis_intents WHERE installation_id=?1 AND job_id=?2
+            UNION ALL
+            SELECT spec_sha256 FROM knowledge_seals WHERE installation_id=?1 AND job_id=?2
             """,
             identity,
         )
         if any(row[0] != digest for row in records):
             raise SQLiteBackupError("restore_retirement_conflict")
-        # The existing deletion triggers retract output, close the intent and advance the epoch.
+        sealed = connection.execute(
+            "INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals WHERE installation_id=? AND job_id=?",
+            identity,
+        )
+        if sealed.rowcount:
+            removed = True
+            continue
+        # The legacy deletion triggers retract output, close the intent and advance the epoch.
         deleted = connection.execute(
             "DELETE FROM knowledge_jobs WHERE installation_id=? AND request_id=?", identity
         )

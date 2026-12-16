@@ -18,17 +18,20 @@ from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from app.models.analytics import GraphAlgorithmBounds
 from app.persistence import backup as backup_module
+from app.persistence import retention_restore
 from app.persistence.backup import (
     SQLiteBackupError,
     backup_canonical_database,
     backup_projections_database,
     restore_backup,
-    restore_backup_pair,
     verify_backup,
 )
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.persistence.history import HistoryRepository, StreamKey
 from app.persistence.private_files import _windows_acl_is_owner_only
+from app.persistence.retention_restore import (
+    restore_backup_pair_with_deletion_barriers, restore_canonical_with_deletion_barriers,
+)
 from app.protocol.payloads import (
     IngestSnapshotBeginPayload,
     IngestSnapshotChunkPayload,
@@ -241,10 +244,9 @@ async def test_canonical_only_restore_discards_projection_and_rebuilds(
     restored_projection_path.parent.mkdir(parents=True)
     restored_projection_path.write_bytes(b"stale disposable projection")
     restored_canonical_path = restored_dir / "canonical.sqlite3"
-    restore_backup(
+    restore_canonical_with_deletion_barriers(
         backup_path,
         restored_canonical_path,
-        expected_store="canonical",
         discard_projections_path=restored_projection_path,
     )
     assert not restored_projection_path.exists()
@@ -300,7 +302,7 @@ async def test_matching_backup_pair_round_trips_full_completed_witness(
 
     restored_canonical = tmp_path / "pair" / "canonical.sqlite3"
     restored_projection = tmp_path / "pair" / "analytics-projections.sqlite3"
-    _, restored_projection_manifest = restore_backup_pair(
+    _, restored_projection_manifest = restore_backup_pair_with_deletion_barriers(
         canonical_backup,
         restored_canonical,
         projections_backup=projection_backup,
@@ -346,7 +348,7 @@ async def test_mismatched_backup_pair_exposes_no_projection_and_rebuilds(
     restored_projection = tmp_path / "mismatch" / "analytics-projections.sqlite3"
     restored_projection.parent.mkdir(parents=True)
     restored_projection.write_bytes(b"must be discarded")
-    _, projection_manifest = restore_backup_pair(
+    _, projection_manifest = restore_backup_pair_with_deletion_barriers(
         canonical_backup,
         restored_canonical,
         projections_backup=projection_backup,
@@ -538,10 +540,9 @@ async def test_restore_rejects_discard_manifest_alias_before_mutation(
     manifest_before = manifest_path.read_bytes()
 
     with pytest.raises(SQLiteBackupError, match="alias"):
-        restore_backup(
+        restore_canonical_with_deletion_barriers(
             backup_path,
             destination,
-            expected_store="canonical",
             overwrite=True,
             discard_projections_path=manifest_path,
         )
@@ -570,7 +571,7 @@ async def test_paired_restore_rejects_cross_destination_hardlinks_atomically(
     os.link(canonical_target, projection_target)
 
     with pytest.raises(SQLiteBackupError, match="alias"):
-        restore_backup_pair(
+        restore_backup_pair_with_deletion_barriers(
             canonical_backup,
             canonical_target,
             projections_backup=projection_backup,
@@ -600,7 +601,7 @@ async def test_paired_restore_honors_overwrite_false_for_each_destination(
     first_projection = first / "analytics-projections.sqlite3"
     first_canonical.write_bytes(b"canonical-sentinel")
     with pytest.raises(FileExistsError):
-        restore_backup_pair(
+        restore_backup_pair_with_deletion_barriers(
             canonical_backup,
             first_canonical,
             projections_backup=projection_backup,
@@ -616,7 +617,7 @@ async def test_paired_restore_honors_overwrite_false_for_each_destination(
     second_projection = second / "analytics-projections.sqlite3"
     second_projection.write_bytes(b"projection-sentinel")
     with pytest.raises(FileExistsError):
-        restore_backup_pair(
+        restore_backup_pair_with_deletion_barriers(
             canonical_backup,
             second_canonical,
             projections_backup=projection_backup,
@@ -640,7 +641,7 @@ async def test_projection_publication_failure_leaves_restored_authority_only(
     backup_projections_database(runtime.stores.database, projection_backup)
     canonical_target = tmp_path / "restored" / "canonical.sqlite3"
     projection_target = tmp_path / "restored" / "analytics-projections.sqlite3"
-    original_publish = backup_module._publish_staged_file
+    original_publish = retention_restore._publish_staged_file
     publications = 0
 
     def fail_second_publication(temporary: Path, destination: Path) -> None:
@@ -651,14 +652,14 @@ async def test_projection_publication_failure_leaves_restored_authority_only(
         original_publish(temporary, destination)
 
     monkeypatch.setattr(
-        backup_module,
+        retention_restore,
         "_publish_staged_file",
         fail_second_publication,
     )
     with pytest.raises(
         SQLiteBackupError, match="synthetic_projection_publication_failure"
     ):
-        restore_backup_pair(
+        restore_backup_pair_with_deletion_barriers(
             canonical_backup,
             canonical_target,
             projections_backup=projection_backup,

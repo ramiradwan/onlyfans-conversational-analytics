@@ -404,6 +404,8 @@ def restore_backup(
 ) -> BackupManifest:
     if expected_store == 'auth':
         raise SQLiteBackupError('auth_restore_requires_matched_set')
+    if expected_store == 'canonical':
+        raise SQLiteBackupError('canonical_restore_requires_reconciliation')
     source_candidate = _path_identity(backup_path).path
     destination_candidate = _path_identity(destination).path
     temporary_candidate = destination_candidate.with_name(
@@ -418,39 +420,22 @@ def restore_backup(
         "restore_destination_shm": Path(f"{destination_candidate}-shm"),
         "restore_temporary": temporary_candidate,
     }
-    if expected_store == "canonical" and discard_projections_path is not None:
-        discard_candidate = _path_identity(discard_projections_path).path
-        roles.update(
-            {
-                "projection_discard": discard_candidate,
-                "projection_discard_wal": Path(f"{discard_candidate}-wal"),
-                "projection_discard_shm": Path(f"{discard_candidate}-shm"),
-            }
-        )
     paths = _identity_preflight(**roles)
     source_path = paths["restore_source"]
     destination_path = paths["restore_destination"]
     temporary = paths["restore_temporary"]
-    projection_target = paths.get("projection_discard")
     manifest = verify_backup(source_path, expected_store=expected_store)
     destination_database = _destination_database(expected_store, destination_path)
     if destination_path.exists() and not overwrite:
         raise FileExistsError(destination_path)
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    if projection_target is not None:
-        projection_target.parent.mkdir(parents=True, exist_ok=True)
-    targets = [destination_path]
-    if projection_target is not None:
-        targets.append(projection_target)
     try:
-        with _exclusive_targets(targets):
+        with _exclusive_targets([destination_path]):
             if destination_path.exists() and not overwrite:
                 raise FileExistsError(destination_path)
             _stage_verified_file_unlocked(
                 source_path, temporary, manifest, destination_database
             )
-            if projection_target is not None:
-                _discard_projection_file_unlocked(projection_target)
             _publish_staged_file(temporary, destination_path)
         return manifest
     finally:
@@ -465,131 +450,7 @@ def restore_backup_pair(
     projections_destination: str | Path | None = None,
     overwrite: bool = True,
 ) -> tuple[BackupManifest, BackupManifest | None]:
-    if projections_backup is not None and projections_destination is None:
-        raise SQLiteBackupError("projection_restore_destination_required")
-    canonical_source = _path_identity(canonical_backup).path
-    canonical_target_candidate = _path_identity(canonical_destination).path
-    canonical_temporary_candidate = canonical_target_candidate.with_name(
-        f".{canonical_target_candidate.name}.{uuid4().hex}.restore.tmp"
-    )
-    roles: dict[str, str | Path] = {
-        "canonical_source": canonical_source,
-        "canonical_source_manifest": _manifest_path(canonical_source),
-        "canonical_source_key": _key_path(canonical_source),
-        "canonical_destination": canonical_target_candidate,
-        "canonical_destination_wal": Path(f"{canonical_target_candidate}-wal"),
-        "canonical_destination_shm": Path(f"{canonical_target_candidate}-shm"),
-        "canonical_temporary": canonical_temporary_candidate,
-    }
-    if projections_backup is not None:
-        projection_source_candidate = _path_identity(projections_backup).path
-        roles.update(
-            {
-                "projection_source": projection_source_candidate,
-                "projection_source_manifest": _manifest_path(
-                    projection_source_candidate
-                ),
-                "projection_source_key": _key_path(projection_source_candidate),
-            }
-        )
-    if projections_destination is not None:
-        projection_target_candidate = _path_identity(projections_destination).path
-        projection_temporary_candidate = projection_target_candidate.with_name(
-            f".{projection_target_candidate.name}.{uuid4().hex}.restore.tmp"
-        )
-        roles.update(
-            {
-                "projection_destination": projection_target_candidate,
-                "projection_destination_wal": Path(
-                    f"{projection_target_candidate}-wal"
-                ),
-                "projection_destination_shm": Path(
-                    f"{projection_target_candidate}-shm"
-                ),
-                "projection_temporary": projection_temporary_candidate,
-            }
-        )
-    paths = _identity_preflight(**roles)
-    canonical_target = paths["canonical_destination"]
-    canonical_temporary = paths["canonical_temporary"]
-    projection_source = paths.get("projection_source")
-    projection_target = paths.get("projection_destination")
-    projection_temporary = paths.get("projection_temporary")
-    canonical = verify_backup(paths["canonical_source"], expected_store="canonical")
-    projection = (
-        None
-        if projection_source is None
-        else verify_backup(projection_source, expected_store="projections")
-    )
-    if canonical_target.exists() and not overwrite:
-        raise FileExistsError(canonical_target)
-    if projection_target is not None and projection_target.exists() and not overwrite:
-        raise FileExistsError(projection_target)
-    canonical_target.parent.mkdir(parents=True, exist_ok=True)
-    if projection_target is not None:
-        projection_target.parent.mkdir(parents=True, exist_ok=True)
-    compatible = projection is not None and _paired_witnesses_match(
-        canonical, projection
-    )
-    canonical_database = _destination_database("canonical", canonical_target)
-    projection_database = (
-        None
-        if projection_target is None
-        else _destination_database("projections", projection_target)
-    )
-    targets = [canonical_target]
-    if projection_target is not None:
-        targets.append(projection_target)
-    try:
-        with _exclusive_targets(targets):
-            if canonical_target.exists() and not overwrite:
-                raise FileExistsError(canonical_target)
-            if (
-                projection_target is not None
-                and projection_target.exists()
-                and not overwrite
-            ):
-                raise FileExistsError(projection_target)
-            _stage_verified_file_unlocked(
-                paths["canonical_source"],
-                canonical_temporary,
-                canonical,
-                canonical_database,
-            )
-            if (
-                projection_source is not None
-                and projection_temporary is not None
-                and projection is not None
-            ):
-                _stage_verified_file_unlocked(
-                    projection_source,
-                    projection_temporary,
-                    projection,
-                    projection_database,
-                )
-            # Remove the old disposable side before publishing the authority.
-            # Any later failure therefore leaves a valid canonical DB and no
-            # potentially mismatched projection DB.
-            if projection_target is not None:
-                _discard_projection_file_unlocked(projection_target)
-            _publish_staged_file(canonical_temporary, canonical_target)
-            if (
-                compatible
-                and projection_target is not None
-                and projection_temporary is not None
-            ):
-                try:
-                    _publish_staged_file(
-                        projection_temporary, projection_target
-                    )
-                except BaseException:
-                    _discard_projection_file_unlocked(projection_target)
-                    raise
-        return canonical, projection if compatible else None
-    finally:
-        canonical_temporary.unlink(missing_ok=True)
-        if projection_temporary is not None:
-            projection_temporary.unlink(missing_ok=True)
+    raise SQLiteBackupError("canonical_restore_requires_reconciliation")
 
 
 @contextmanager
@@ -727,6 +588,13 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             ContributionRepository.verify_capacity_in(connection)
         except (ValueError, sqlite3.Error) as error:
             raise SQLiteBackupError("backup capacity verification failed") from error
+        if connection.execute(
+            "SELECT 1 FROM knowledge_seals k WHERE member_count!="
+            "(SELECT count(*) FROM knowledge_results WHERE job_id=k.job_id) LIMIT 1"
+        ).fetchone():
+            raise SQLiteBackupError("backup incomplete knowledge seal")
+        if connection.execute("SELECT 1 FROM knowledge_uncommitted_receipts LIMIT 1").fetchone():
+            raise SQLiteBackupError("backup uncommitted knowledge receipt")
     if store_name == "projections":
         try:
             ProjectionsSQLite.verify_capacity_in(connection)
