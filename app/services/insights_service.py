@@ -11,6 +11,7 @@ from app.analytics.errors import (
     InvalidAnalyticsRequest,
     ProjectionBackpressure,
     ProjectionCoordinatorClosed,
+    ProjectionStorageNotOpen,
     ProjectionStorageUnavailable,
     ProjectionUnavailable,
 )
@@ -438,7 +439,7 @@ async def active_projection(
             creator_account_id, account.view_revision
         )
         raise ProjectionUnavailable(
-            availability="error",
+            availability="building" if isinstance(error, ProjectionStorageNotOpen) else "error",
             reason_code=error.code,
         ) from error
     if _projection_is_current(projection, runtime, account.view_revision):

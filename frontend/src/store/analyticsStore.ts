@@ -77,6 +77,8 @@ export function createAnalyticsStore(
   let closePublications: (() => void) | null = null;
   let publicationScope = '';
   let publicationSequence = 0;
+  let metricsReady = false;
+  let initialFindingsRetry = true;
   let unsubscribe: (() => void) | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInvalidation = false;
@@ -90,6 +92,14 @@ export function createAnalyticsStore(
   };
 
   return createStore<AnalyticsStoreState>((set, get) => {
+    let reportRead: AbortController | null = null;
+    let reportPending = false;
+    const takeInitialFindingsRetry = () => {
+      if (!active || !publicationScope || !metricsReady || !initialFindingsRetry || reportRead) return false;
+      initialFindingsRetry = false;
+      return !get().publication;
+    };
+
     const invalidate = () => {
       requestSequence += 1;
       activeRequest?.abort();
@@ -190,6 +200,7 @@ export function createAnalyticsStore(
         if (!active || sequence !== requestSequence) return;
         const model = adaptAnalyticsReadModel(update);
         const status = classifyAnalyticsModel(model);
+        metricsReady = true;
         set({
           state: {
             status,
@@ -198,6 +209,7 @@ export function createAnalyticsStore(
             message: status === 'baseline' ? 'These results are early estimates.' : null,
           },
         });
+        if (takeInitialFindingsRetry()) void refreshFindings();
       } catch (error) {
         handleError(error, sequence, priorData, priorStatus, allowPriorFrame);
       } finally {
@@ -209,8 +221,6 @@ export function createAnalyticsStore(
       }
     };
 
-    let reportRead: AbortController | null = null;
-    let reportPending = false;
     const refreshFindings = async () => {
       const account = source.getState().creatorAccountId;
       if (!active || !account || !publicationScope) return;
@@ -222,6 +232,7 @@ export function createAnalyticsStore(
       try {
         const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
         if (reportRead !== controller || controller.signal.aborted) return;
+        initialFindingsRetry = false;
         const previous = get().publication;
         if (!publication || !previous || !samePublication(publication, previous)) set({ publication });
       } catch {
@@ -230,7 +241,8 @@ export function createAnalyticsStore(
         clearTimeout(timer);
         if (reportRead === controller) {
           reportRead = null;
-          if (reportPending) void refreshFindings();
+          const retry = takeInitialFindingsRetry();
+          if (reportPending || retry) void refreshFindings();
         }
       }
     };
@@ -238,6 +250,8 @@ export function createAnalyticsStore(
     const stopPublications = () => {
       reportRead?.abort();
       reportRead = null;
+      metricsReady = false;
+      initialFindingsRetry = true;
       set({ publication: null });
       publicationSequence += 1;
       closePublications?.();

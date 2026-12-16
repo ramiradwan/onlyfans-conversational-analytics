@@ -16,7 +16,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from app.analytics.database import ProjectionsDatabase, ReportUpgradeError
-from app.analytics.errors import ProjectionStorageUnavailable
+from app.analytics.errors import ProjectionStorageNotOpen, ProjectionStorageUnavailable
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.sqlite_projection_store import (
@@ -75,6 +75,7 @@ class LazySQLiteAnalyticsProjectionStore:
         self._failure_count = 0
         self._recovery_count = 0
         self._needs_recovery = False
+        self._open_failed = False
         self._failure_notified = False
         self._closed = False
         self._file_identity: FileIdentity | None = None
@@ -189,18 +190,22 @@ class LazySQLiteAnalyticsProjectionStore:
             self._lock.release()
 
     def _open_checked_store(self):
-        store = self._open_store()
+        store = None
         try:
+            store = self._open_store()
             file_identity = self._file_identity_for_path()
             if file_identity != store._opening_file_identity:
                 raise SQLiteConfigurationError("projection_file_changed_after_reconciliation")
             store_identity = store.database.store_identity()
             if self._file_identity_for_path() != file_identity:
                 raise SQLiteConfigurationError("projection_file_changed_during_opening")
-            return store, file_identity, store_identity
         except BaseException:
-            store.close()
+            self._open_failed = True
+            if store is not None:
+                store.close()
             raise
+        self._open_failed = False
+        return store, file_identity, store_identity
 
     def generation_references_supported(self) -> bool:
         return self._read("generation_references_supported", None)
@@ -245,8 +250,7 @@ class LazySQLiteAnalyticsProjectionStore:
             available = (not self._closed and store is not None
                          and store.database.path == self.path)
         if not available:
-            self._mark_failed(store, account_id)
-            raise ProjectionStorageUnavailable()
+            raise self._unavailable_store_error(store, account_id)
         budget.check()
         return store.database
 
@@ -271,8 +275,7 @@ class LazySQLiteAnalyticsProjectionStore:
             store = self._store
             available = not self._closed and store is not None and self.path.exists()
         if not available:
-            self._mark_failed(store, account_id)
-            raise ProjectionStorageUnavailable()
+            raise self._unavailable_store_error(store, account_id)
         try:
             if lease is not None and lease.database is not store.database:
                 raise ProjectionStorageUnavailable()
@@ -468,10 +471,18 @@ class LazySQLiteAnalyticsProjectionStore:
                 and self._identity_matches_unlocked(store)
             )
         if not available:
-            self._mark_failed(store, account_id)
-            raise ProjectionStorageUnavailable()
+            raise self._unavailable_store_error(store, account_id)
         assert store is not None
         return store
+
+    def _unavailable_store_error(
+        self, store: SQLiteAnalyticsProjectionStore | None, account_id: str | None,
+    ) -> ProjectionStorageUnavailable:
+        with self._lock:
+            if store is None and not (self._closed or self._needs_recovery or self._open_failed):
+                return ProjectionStorageNotOpen()
+        self._mark_failed(store, account_id)
+        return ProjectionStorageUnavailable()
 
     def _mark_failed(
         self,

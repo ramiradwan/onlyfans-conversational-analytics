@@ -4,16 +4,18 @@ import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useCallback, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useStore } from 'zustand';
 
+import { AnalyticsClientError } from '../src/analytics';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
 import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
-import { parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
+import { FindingsContractError, parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
 import type { LiteralsClient } from '../src/analytics/literalsClient';
 import { parseLiterals } from '../src/analytics/literalsContract';
 import { AnalyticsPresentation } from '../src/components/analytics/AnalyticsPresentation';
 import { TaskFindings } from '../src/components/analytics/TaskFindings';
 import { FINDINGS } from '../src/config/endpoints';
-import { analyticsStore } from '../src/store/analyticsStore';
+import { analyticsStore, createAnalyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
@@ -22,6 +24,7 @@ import { storyBaselineState, storyDateRange } from '../src/story-only/analyticsF
 import { literalsResponse } from '../src/story-only/literalsFixtures';
 import { theme } from '../src/theme';
 import AnalyticsView from '../src/views/AnalyticsView';
+import { analyticsUpdateFixture } from './analyticsFixture';
 import { context } from './questionFixture';
 
 let store: FindingsStore;
@@ -208,6 +211,56 @@ describe('TaskFindings', () => {
     expect(status.querySelector('svg')).toBeTruthy();
     expect(screen.queryByText('Insights couldn’t load. This page tries again by itself.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Refresh saved findings' })).toBeNull();
+  });
+
+  it.each(['building', 'failed', 'pending', 'failed twice'] as const)('retries a rejected publication lookup once when the initial outcome is %s', async (initial) => {
+    const transport = { getState: context, subscribe: () => () => undefined };
+    let rejectInitial!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => { rejectInitial = reject; });
+    const building = new FindingsContractError();
+    const readPublication = vi.fn().mockResolvedValue(identity);
+    if (initial === 'pending') readPublication.mockReturnValueOnce(pending);
+    else readPublication.mockRejectedValueOnce(initial === 'building' ? building : new Error('not ready'));
+    if (initial === 'failed twice') readPublication.mockRejectedValueOnce(building);
+    const fetchUpdate = vi.fn().mockRejectedValueOnce(new AnalyticsClientError({
+      status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building', retryable: true,
+    })).mockResolvedValue(analyticsUpdateFixture());
+    const analytics = createAnalyticsStore({ source: transport, fetchUpdate, readPublication, subscribePublications: () => () => undefined });
+    const read = vi.fn(async (request: FindingsRequest) => parseFindings(findingsResponse(request), request));
+    store = createFindingsStore({ read, evidence: vi.fn(async (reference) => findingsSource(reference)) });
+    const dateRange = { startDate: '2026-09-18', endDate: '2026-09-19' };
+    function FindingsFromStore() {
+      const current = useStore(analytics, ({ publication }) => publication);
+      return <ThemeProvider theme={theme}><TaskFindings baseline={current && findingsScope(current, dateRange)}
+        controller={store} transport={transport} /></ThemeProvider>;
+    }
+    vi.useFakeTimers();
+    try {
+      render(<FindingsFromStore />);
+      await act(async () => { await analytics.getState().actions.activate(); });
+      expect(analytics.getState().state.status).toBe('building');
+      expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+      expect(read).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      if (initial === 'pending') {
+        expect(readPublication).toHaveBeenCalledOnce();
+        await act(async () => { rejectInitial(building); });
+      }
+      expect(fetchUpdate).toHaveBeenCalledTimes(2);
+      expect(readPublication).toHaveBeenCalledTimes(2);
+      if (initial === 'failed twice') {
+        expect(analytics.getState().publication).toBeNull();
+        expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+      } else {
+        expect(analytics.getState().publication).toEqual(identity);
+        expect(screen.getByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
+      }
+      await act(async () => { await analytics.getState().actions.refresh(); });
+      expect(readPublication).toHaveBeenCalledTimes(2);
+    } finally {
+      analytics.getState().actions.deactivate();
+      vi.useRealTimers();
+    }
   });
 
   it('shows first saved insights through the analytics entry and keeps them seen when revisiting', async () => {
