@@ -23,7 +23,7 @@ from app.analytics.metrics import (
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.query_facts import imported_history_kind
 from app.analytics.source_snapshot import conversation_digest
-from app.models.analytics import GraphEdge, GraphNodeKind
+from app.models.analytics import GraphNodeKind
 
 MIN_APPEND_MESSAGES = 1024
 
@@ -211,16 +211,10 @@ def try_append(pipeline, account, source_revision, conversation, raw, input_dige
         del inputs
     delta = CompactGraph(partition)
     boundary = conversation.model_copy(update={'messages': ordered[-2:]})
-    shift = len(messages) - 2
     for nodes, edges in pipeline.graph_projector.batches(account, source_revision,
-            [boundary], findings[-2:], [metrics], cancellation_check=cancellation_check):
-        corrected = []
-        for edge in edges:
-            check()
-            if edge.sequence is not None:
-                edge = GraphEdge.model_validate({**edge.model_dump(), 'sequence': edge.sequence + shift})
-            corrected.append(edge)
-        delta.add(nodes, corrected, check=check)
+            [boundary], findings[-2:], [metrics], cancellation_check=cancellation_check,
+            _sequence_start=len(messages) - 2):
+        delta.add(nodes, edges, check=check)
     conversation_node = stable_node_id(partition, GraphNodeKind.CONVERSATION, ref)
     from app.analytics.conversation_graph_stream import append_unit
     graph_unit = append_unit(loader, old_graph, delta, conversation_node=conversation_node,

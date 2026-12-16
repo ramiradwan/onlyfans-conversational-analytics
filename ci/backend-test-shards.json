@@ -509,6 +509,7 @@
     "tests/test_graph_chunk_metadata.py": 3,
     "tests/test_graph_component_diagnostic.py": 2,
     "tests/test_graph_digest_stream.py": 3,
+    "tests/test_graph_logical_records.py": 1,
     "tests/test_graph_membership_transition.py": 2,
     "tests/test_graph_reclamation.py": 2,
     "tests/test_graph_reference_sql.py": 1,
