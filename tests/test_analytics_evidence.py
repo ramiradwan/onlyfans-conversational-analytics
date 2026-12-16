@@ -610,16 +610,23 @@ def test_embedded_null_does_not_bypass_source_byte_limit(stored, monkeypatch):
     assert HistoryAnalyticsSource(stored.history).read_evidence_message(ACCOUNT, LOCATION, budget()) is None
 
 
-def test_resolution_budget_expires_during_a_source_read(stored, monkeypatch):
-    from app.analytics.query_execution import QuestionLimitExceeded
-
+@pytest.mark.parametrize(("elapsed_seconds", "expires"), [
+    pytest.param(4.9, False, id="under-five-seconds"),
+    pytest.param(5.1, True, id="over-five-seconds"),
+])
+def test_resolution_time_budget(stored, monkeypatch, elapsed_seconds, expires):
     tick = [0.0]
     resolver, reference, source = prepared(stored, monotonic=lambda: tick[0])
     read = source.read_evidence_message
-    def delayed(account, location, limit):
-        result = read(account, location, limit)
-        tick[0] += 2.0
+
+    def delayed(account, location, budget):
+        result = read(account, location, budget)
+        tick[0] = elapsed_seconds
         return result
+
     monkeypatch.setattr(source, "read_evidence_message", delayed)
-    with pytest.raises(QuestionLimitExceeded):
-        resolver.resolve(policy(), reference)
+    if expires:
+        with pytest.raises(QuestionLimitExceeded):
+            resolver.resolve(policy(), reference)
+    else:
+        assert resolver.resolve(policy(), reference).reference == reference
