@@ -27,6 +27,9 @@ from app.models.question_evidence import ReportEvidenceReference
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
 
+EVIDENCE_WALL_CLOCK_MS = 5_000
+
+
 class EvidenceUnavailable(AnalyticsError):
     code = "analytics_evidence_unavailable"
     public_message = "This source is unavailable. Run the question again."
@@ -69,7 +72,7 @@ class EvidenceResolver:
         self._epoch = 0
 
     def _budget(self, cancellation: CancellationCheck | None) -> QuestionBudget:
-        return QuestionBudget(QuestionLimits(max_records=4),
+        return QuestionBudget(QuestionLimits(max_records=4, wall_clock_ms=EVIDENCE_WALL_CLOCK_MS),
                               monotonic=self._monotonic, cancellation_check=cancellation)
 
     @staticmethod
