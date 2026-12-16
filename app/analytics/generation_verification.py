@@ -75,7 +75,7 @@ class StartupVerification:
     row: tuple
     witness: object
     database_identity: tuple
-    envelope: GenerationVerificationEnvelope
+    envelope: GenerationVerificationEnvelope | None
     account_ref: str
     source_revision: int
     canonical_content_digest: str

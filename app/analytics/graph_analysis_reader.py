@@ -58,6 +58,29 @@ def require_cached_block_selection(db, generation, account, expected_digest, che
         raise GraphReferentialIntegrityError("analysis_selection_digest_invalid")
 
 
+def selected_pricing(db, generation, account, topic, references):
+    keys = {binary(reference): reference for reference in references}
+    placeholders = ",".join("?" for _ in keys)
+    rows = db.execute(f"""SELECT m.message_ref,
+        (s.creator_account_id IS ? AND {_BLOCK_MATCH}) AS block_matches,
+        EXISTS(SELECT 1 FROM analysis_concepts AS c
+            JOIN analysis_mentions AS a INDEXED BY analysis_mentions_by_concept USING(concept_id)
+            WHERE c.creator_account_id=? AND c.kind=0 AND c.reference=? AND c.taxonomy_or_type='pricing'
+                AND a.block_id=m.block_id AND a.slot=m.slot AND a.kind=0) AS pricing
+        FROM analysis_messages AS m INDEXED BY analysis_messages_by_ref
+        JOIN generation_analysis_blocks AS s INDEXED BY analysis_selection_by_block USING(block_id)
+        {_BLOCK_JOIN} WHERE s.generation_id=? AND m.message_ref IN ({placeholders})""",
+        (account, account, binary(topic), generation, *keys))
+    result = {}
+    for row in rows:
+        _require_block_match(row['block_matches'])
+        reference = keys[row['message_ref']]
+        if reference in result:
+            raise GraphReferentialIntegrityError("analysis_message_order_invalid")
+        result[reference] = "positive" if row['pricing'] else "negative"
+    return result
+
+
 def _record_key(record):
     return record.node_id if hasattr(record, "node_id") else record.edge_id
 

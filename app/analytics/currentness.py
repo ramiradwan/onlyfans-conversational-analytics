@@ -87,9 +87,14 @@ class GenerationCurrentness:
                 cancellation_check=None) -> bool:
         """Reuse a checked positive result only while its actual storage stamp matches."""
 
+        startup_reader = getattr(store, '_startup_projection', None)
+        startup = (startup_reader(account, identity, retention_clock, materialize=False,
+                                  cancellation_check=cancellation_check) if callable(startup_reader) else None)
         snapshot = self._snapshot(store, account, identity, revision, config)
         if snapshot is None:
             return False
+        if startup is not None:
+            return startup[0] == snapshot[0]
         key = account_ref(account)
         with self.lock:
             for expired in [key for key, value in self.entries.items()

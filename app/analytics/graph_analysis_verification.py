@@ -1,11 +1,11 @@
 """Recompute generation identity from selected analysis facts."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from hashlib import sha256
 from statistics import mean
 
 from app.analytics.graph_analysis_facts import (
-    BLOCK_BYTES, BLOCK_MESSAGES, EDGE, NODE, binary, block_hasher, checked_mentions, decode_fact,
+    BLOCK_BYTES, BLOCK_MESSAGES, EDGE, NODE, GraphHashes, HashBudgetExceeded, binary, block_hasher, checked_mentions, decode_fact,
     decode_message_row, descriptor_values, expanded_message, fact_payload, header_records, instant,
     prefix, selected_block_payload, selection_hasher, timestamp,
 )
@@ -17,7 +17,7 @@ from app.analytics.metrics import (
 )
 from app.analytics.projection_encoding import projection_digest_from_components
 from app.analytics.shared_graph import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION, segment_root_digest
-from app.models.analytics import AnalyticsProjection, GraphNodeKind, GraphRelation
+from app.models.analytics import GraphNodeKind, GraphRelation
 
 
 _SELECTED = """SELECT s.*,b.block_id AS present,b.creator_account_id AS block_account,
@@ -28,58 +28,9 @@ _SELECTED = """SELECT s.*,b.block_id AS present,b.creator_account_id AS block_ac
 _MAX_HASH_RECORDS = 2_097_152
 
 
-class _HashBudgetExceeded(ValueError):
-    pass
-
-
 def _require(condition, detail):
     if not condition:
         raise ValueError(detail)
-
-
-class _GraphHashes:
-    def __init__(self, *, materialize, start=0, stop=256):
-        self.buckets = (defaultdict(dict), defaultdict(dict))
-        self.counts = (Counter(), Counter())
-        self.records = ({}, {}) if materialize else None
-        self.start, self.stop = start, stop
-        self.size = 0
-
-    def add(self, nodes, edges, endpoints):
-        endpoints = {node.node_id for node in nodes} | endpoints
-        if any(edge.source_id not in endpoints or edge.target_id not in endpoints for edge in edges):
-            raise GraphReferentialIntegrityError("analysis_graph_endpoint_absent")
-        for family, records in ((NODE, nodes), (EDGE, edges)):
-            for record in records:
-                identity, category = ((record.node_id, record.kind) if family == NODE
-                                      else (record.edge_id, record.relation))
-                key = binary(identity)
-                if not self.start <= key[0] < self.stop:
-                    continue
-                digest = sha256(_json(record.model_dump(mode="json")).encode()).digest()
-                bucket = self.buckets[family][key[0]]
-                if key in bucket:
-                    _require(bucket[key] == digest, "analysis_graph_identity_collision")
-                else:
-                    self.size += 1
-                    if self.records is None and self.size > _MAX_HASH_RECORDS:
-                        raise _HashBudgetExceeded("analysis_graph_hash_budget_exceeded")
-                    bucket[key] = digest
-                    self.counts[family][category.value] += 1
-                    if self.records is not None:
-                        self.records[family][identity] = record
-
-    def finish(self, check):
-        segments = []
-        for family, kind, domain in ((NODE, "node", b"g1:"), (EDGE, "edge", b"e1:")):
-            for number, records in self.buckets[family].items():
-                bucket = f"{number:02x}"
-                digest = sha256(f"graph-segment.v1:{kind}:{bucket}".encode())
-                for key in sorted(records):
-                    check()
-                    digest.update(domain + key.hex().encode() + b":" + records[key].hex().encode() + b"\n")
-                segments.append((kind, bucket, digest.hexdigest(), len(records)))
-        return segments
 
 
 def _required_lookup_routes(slot, nodes, edges):
@@ -228,7 +179,9 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
     from app.analytics.sqlite_projection_store import verify_generation_values
 
     account, generation_id = generation["creator_account_id"], generation["generation_id"]
-    header = AnalyticsProjection.model_validate_json(projection_row["document_json"])
+    from app.analytics.projection_verification import read_projection_model
+
+    header = read_projection_model(projection_row["document_json"])
     _require(header.account_ref == account and header.graph.account_ref == account
              and header.graph.source_revision == header.source_revision
              and not header.message_enrichments and len(header.analyzers) == 3
@@ -241,7 +194,8 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
         "SELECT 1 FROM projection_publication_epochs WHERE publication_epoch=?", (generation["publication_epoch"],),
     ).fetchone() is not None, "analysis_epoch_missing")
     for table in ("graph_owned_nodes", "graph_owned_edges", "generation_graph_segments",
-                  "conversation_graph_refs", "conversation_enrichment_refs"):
+                  "conversation_graph_refs", "conversation_enrichment_refs", "conversation_page_sets",
+                  "conversation_fragments", "enrichment_refs", "enrichment_owned_records"):
         _require(db.execute(f"SELECT 1 FROM {table} WHERE generation_id=? LIMIT 1",
                             (generation_id,)).fetchone() is None, "analysis_layout_mixed")
 
@@ -250,13 +204,14 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
     projection, projection_digest, nodes, edges = None, None, [], []
     while ranges:
         start, stop = ranges.pop()
-        graph = _GraphHashes(materialize=materialize_graph, start=start, stop=stop)
+        graph = GraphHashes(materialize=materialize_graph, start=start, stop=stop,
+            limit=None if materialize_graph else _MAX_HASH_RECORDS)
         try:
             checked, digest, selection_digest = _verify_content(
                 db, generation_id, header, graph, check,
                 materialize_projection=materialize_projection and projection is None,
             )
-        except _HashBudgetExceeded:
+        except HashBudgetExceeded:
             if stop - start == 1:
                 raise
             midpoint = (start + stop) // 2
@@ -283,7 +238,8 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
              and projection.graph.node_counts_by_kind == node_counts and projection.graph.edge_counts_by_relation == edge_counts
              and projection_digest == projection_row["content_digest"] == projection.projection_digest,
              "analysis_generation_digest_invalid")
-    values = dict(projection=projection, projection_digest=projection_digest, graph_digest=graph_digest,
+    values = dict(projection=projection, first_source_at=projection.creator_metrics.active_from,
+                  projection_digest=projection_digest, graph_digest=graph_digest,
                   node_count=node_count, edge_count=edge_count, nodes=nodes, edges=edges)
     verify_generation_values(generation, values)
     return values

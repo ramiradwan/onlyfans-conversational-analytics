@@ -54,38 +54,38 @@ def published_pricing(store, account, snapshot, references, budget):
     partition = account_ref(account)
     if partition != snapshot.account_ref:
         raise ProjectionUnavailable()
-    topic = stable_node_id(partition, GraphNodeKind.TOPIC, topic_ref(account, "pricing"))
-    nodes = {stable_node_id(partition, GraphNodeKind.MESSAGE, ref): ref for ref in references}
+    topic = topic_ref(account, "pricing")
     result = {}
     with store.database.read() as db, bounded_sql(db, budget):
+        if not db.in_transaction:
+            db.execute("BEGIN")
         layout = db.execute(
             "SELECT * FROM projection_generations WHERE generation_id=? AND creator_account_id=?",
             (snapshot.generation_id, partition),
         ).fetchone()
-        analysis = layout is not None and "graph_layout" in layout.keys() and layout["graph_layout"] == "analysis"
-        if analysis and not db.in_transaction:
-            db.execute("BEGIN")
+        if layout is not None and "graph_layout" in layout.keys() and layout["graph_layout"] == "analysis":
+            from app.analytics.graph_analysis_reader import selected_pricing
+
+            refs = list(dict.fromkeys(references))
+            for offset in range(0, len(refs), 64):
+                batch = refs[offset:offset+64]
+                budget.consume(len(batch))
+                result.update(selected_pricing(db, snapshot.generation_id, partition, topic, batch))
+            return result
+        topic = stable_node_id(partition, GraphNodeKind.TOPIC, topic)
+        nodes = {stable_node_id(partition, GraphNodeKind.MESSAGE, ref): ref for ref in references}
         ids = list(nodes)
         for offset in range(0, len(ids), 64):
             batch = ids[offset:offset+64]
             budget.consume(len(batch))
             placeholders = ",".join("?" for _ in batch)
-            prefix, parameters = "", ()
-            if analysis:
-                from app.analytics.graph_analysis_reader import AnalysisGraphRecords
-
-                records = AnalysisGraphRecords(db, snapshot.generation_id, partition, None)
-                records.check = budget.check
-                prefix, parameters = records.read_prefix(
-                    batch, "outgoing", node_ids=None, edge_ids=None, induced_nodes=None,
-                )
-            rows = db.execute(prefix + """SELECT n.node_id, EXISTS (
+            rows = db.execute("""SELECT n.node_id, EXISTS (
                 SELECT 1 FROM graph_edges AS e
                 WHERE e.creator_account_id=n.creator_account_id AND e.generation_id=n.generation_id
                   AND e.source_id=n.node_id AND e.relation='mentions_topic' AND e.target_id=?) AS pricing
                 FROM graph_nodes AS n WHERE n.creator_account_id=? AND n.generation_id=?
                   AND n.kind='message' AND n.node_id IN (""" + placeholders + ")",
-                (*parameters, topic, partition, snapshot.generation_id, *batch)).fetchall()
+                (topic, partition, snapshot.generation_id, *batch)).fetchall()
             for row in rows:
                 result[nodes[row["node_id"]]] = "positive" if row["pricing"] else "negative"
     return result

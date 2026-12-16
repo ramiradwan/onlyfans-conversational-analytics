@@ -404,3 +404,59 @@ def test_validation_errors_do_not_echo_rejected_field_contents(projection, field
     with pytest.raises(ValueError) as error:
         module.verify_projection_document(canonical(data))
     assert marker not in str(error.value)
+
+
+def test_retained_generation_strictly_verifies_projection_document(tmp_path):
+    from contextlib import contextmanager
+    import re
+
+    from app.analytics import sqlite_projection_store as storage
+    from tests.test_graph_logical_records import ACCOUNT, LONG, build_reference, source_rows
+
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
+            reuse_enrichment=False, reuse_conversations=False, _generation_layout="graph") as fixture:
+        with fixture.stores.projections.database.transaction() as db:
+            row = db.execute("SELECT generation_id,document_json FROM analytics_projections").fetchone()
+            original = projection_document(fixture.artifacts[ACCOUNT].projection)
+            duplicate = re.sub(r'("source_ordinal":\d+)', r'\1,\1', original, count=1)
+            assert duplicate != original
+            db.execute("CREATE TEMP TABLE analytics_projections AS SELECT * FROM main.analytics_projections")
+            db.execute("UPDATE temp.analytics_projections SET document_json=?", (duplicate,))
+            db.execute("CREATE TEMP TABLE conversation_enrichment_refs AS "
+                       "SELECT * FROM main.conversation_enrichment_refs WHERE 0")
+            with pytest.raises(ValueError, match="projection_duplicate_key"):
+                storage.recompute_generation(db, row["generation_id"], materialize_projection=False,
+                                             retain_projection=True)
+
+
+def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
+    from datetime import timedelta
+
+    from app.analytics.factory import create_analytics_stores
+    from app.models.analytics import RebuildArtifact
+
+    fixture = make_fixture(tmp_path)
+    store = fixture.stores.projections
+    try:
+        original = fixture.pipeline._build(ACCOUNT, fixture.source.account_read_model(ACCOUNT), projection_generation=1)
+        projection = original.projection
+        first = min(item.sent_at for item in projection.message_enrichments)
+        creator = projection.creator_metrics.model_copy(update={"active_from": first + timedelta(days=1)})
+        projection = projection.model_copy(update={"creator_metrics": creator})
+        projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
+        store.replace_artifact(RebuildArtifact(projection=projection, nodes=original.nodes, edges=original.edges),
+            creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
+        with store.database.read() as db:
+            assert not db.execute("SELECT 1 FROM conversation_enrichment_refs r "
+                                  "JOIN projection_generations g USING(generation_id) WHERE g.status='active'").fetchone()
+        store.close()
+        store = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
+            activation=fixture.repositories.projection_activation, canonical_identity_reader=fixture.source.read_identity,
+            retention_clock=lambda: fixture.clock.now).projections
+        identity = fixture.source.read_identity(ACCOUNT)
+        kwargs = (ACCOUNT, identity, projection.pipeline_revision, projection.pipeline_config_digest)
+        assert store.projection_currentness(*kwargs, lambda: first + timedelta(days=90, microseconds=-1))
+        assert not store.projection_currentness(*kwargs, lambda: first + timedelta(days=90))
+    finally:
+        store.close()

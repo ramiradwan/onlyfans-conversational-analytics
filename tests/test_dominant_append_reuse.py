@@ -120,3 +120,42 @@ def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch):
         cold_equal(f, result.artifact)
     finally:
         cleanup(f)
+
+
+def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    from app.analytics.factory import create_analytics_stores
+
+    f = make_fixture(tmp_path, conversations=3, messages=12)
+    f.pipeline._generation_layout = "analysis"
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        original_store = f.stores.projections
+        predecessor = original_store._active_generation_row(storage.account_ref(ACCOUNT))["generation_id"]
+        original_store.close()
+        f.stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
+            activation=f.repositories.projection_activation, canonical_identity_reader=f.source.read_identity,
+            retention_clock=lambda: f.clock.now)
+        f.pipeline.projections = f.stores.projections
+        f.pipeline.graph = f.stores.graph
+        calls = []
+        recompute = storage.recompute_generation
+
+        def observe(db, generation, **kwargs):
+            if generation == predecessor:
+                calls.append(generation)
+            return recompute(db, generation, **kwargs)
+
+        monkeypatch.setattr(storage, "recompute_generation", observe)
+        before = [analyzer.calls for analyzer in f.analyzers]
+        f.source.loaded.clear()
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "new-last-message", NOW, 20)
+            advance(db)
+        result = f.pipeline.project_account(ACCOUNT)
+        assert [analyzer.calls - count for analyzer, count in zip(f.analyzers, before)] == [1, 1, 1]
+        assert f.source.loaded == ["chat-0"]
+        assert calls == [predecessor]
+        cold_equal(f, result.artifact)
+    finally:
+        f.stores.projections.close()

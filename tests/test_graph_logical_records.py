@@ -84,10 +84,10 @@ def source_rows():
 
 @pytest.fixture(scope="module")
 def reference(tmp_path_factory):
-    yield from build_reference(tmp_path_factory.mktemp("graph-reference"))
+    yield from build_reference(tmp_path_factory.mktemp("graph-reference"), _generation_layout="graph")
 
 
-def build_reference(directory, *, rows=None, **pipeline_options):
+def build_reference(directory, *, rows=None, project=True, **pipeline_options):
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
     if rows is None:
         rows = source_rows()
@@ -118,7 +118,7 @@ def build_reference(directory, *, rows=None, **pipeline_options):
     try:
         pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
         artifacts = {}
-        for account in rows:
+        for account in rows if project else ():
             pipeline.project_account(account)
             artifacts[account] = stores.projections.get_artifact(account)
             assert artifacts[account].projection.projection_generation == SEQUENCE

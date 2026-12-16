@@ -59,6 +59,7 @@ class VerifiedProjection:
     first_source_at: datetime | None
     streamed: bool
     conversation_metrics_digest: str | None = None
+    projection: AnalyticsProjection | None = None
 
 
 def _json(value) -> bytes:
@@ -110,7 +111,7 @@ def _component_tuples(order, components):
 
 
 def _stream(text: str, check, *, with_digest: bool,
-            enrichment_components=None) -> VerifiedProjection:
+            enrichment_components=None, materialize=False) -> VerifiedProjection:
     from app.analytics.projection_encoding import ENRICHMENT_UNIT_PIPELINE_REVISION
 
     position = _SPACE(text, 0).end()
@@ -123,8 +124,11 @@ def _stream(text: str, check, *, with_digest: bool,
     component_order, components = [], {}
     metrics_digest = hashlib.sha256()
     metrics_count = 0
+    arrays = {name: [] for name in _ARRAYS} if materialize else None
 
     def observe_message(item, encoded, _ordinal):
+        if arrays is not None:
+            arrays["message_enrichments"].append(item)
         reference = item.conversation_ref
         state = components.get(reference)
         if state is None:
@@ -136,8 +140,10 @@ def _stream(text: str, check, *, with_digest: bool,
         state[1].update(encoded)
         state[0] += 1
 
-    def observe_metric(_item, encoded, ordinal):
+    def observe_metric(item, encoded, ordinal):
         nonlocal metrics_count
+        if arrays is not None:
+            arrays["conversation_metrics"].append(item)
         if ordinal:
             metrics_digest.update(b'\n')
         metrics_digest.update(encoded)
@@ -231,6 +237,7 @@ def _stream(text: str, check, *, with_digest: bool,
         verified_header, digest, counts['message_enrichments'],
         counts['conversation_metrics'], first_source, True,
         metrics_digest.hexdigest(),
+        AnalyticsProjection.model_construct(**dict(verified_header), **arrays) if arrays is not None else None,
     )
 
 def _metrics_digest_from_projection(projection):
@@ -243,7 +250,7 @@ def _metrics_digest_from_projection(projection):
 
 
 def _read_document(document: str, *, with_digest: bool,
-                   check: Callable[[], None], enrichment_components=None) -> VerifiedProjection:
+                   check: Callable[[], None], enrichment_components=None, materialize=False) -> VerifiedProjection:
     """Verify every record; return metadata rather than arrays that callers do not use."""
 
     check()
@@ -252,13 +259,13 @@ def _read_document(document: str, *, with_digest: bool,
     try:
         return _stream(
             document, check, with_digest=with_digest,
-            enrichment_components=enrichment_components,
+            enrichment_components=enrichment_components, materialize=materialize,
         )
     except _GeneralDocument:
         # Public inputs may omit defaults or use a different top-level order.
         # Their established model validation remains the compatibility path.
         check()
-        projection = AnalyticsProjection.model_validate_json(document)
+        projection = read_projection_model(document)
         from app.analytics.projection_encoding import (
             enrichment_digest_components, projection_digest_from_components,
             ENRICHMENT_UNIT_PIPELINE_REVISION,
@@ -285,20 +292,24 @@ def _read_document(document: str, *, with_digest: bool,
             ProjectionHeader.model_validate(header), digest,
             len(projection.message_enrichments), len(projection.conversation_metrics),
             min((item.sent_at for item in projection.message_enrichments), default=None),
-            False, _metrics_digest_from_projection(projection),
+            False, _metrics_digest_from_projection(projection), projection if materialize else None,
         )
         check()
         return result
 
 
+def read_projection_model(document: str) -> AnalyticsProjection:
+    return AnalyticsProjection.model_validate(_DECODER.decode(document))
+
+
 def verify_projection_document(document: str, *,
                                check: Callable[[], None] = lambda: None,
-                               enrichment_components=None) -> VerifiedProjection:
+                               enrichment_components=None, materialize=False) -> VerifiedProjection:
     """Validate every stored record and calculate its versioned projection digest."""
 
     result = _read_document(
         document, with_digest=True, check=check,
-        enrichment_components=enrichment_components,
+        enrichment_components=enrichment_components, materialize=materialize,
     )
     assert result.digest is not None
     return result

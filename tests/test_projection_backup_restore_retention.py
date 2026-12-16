@@ -159,7 +159,7 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         _close(restored_stores)
 
 
-@pytest.mark.parametrize("schema_version", (38, 39, 40))
+@pytest.mark.parametrize("schema_version", (38, 39, 40, 41))
 def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int) -> None:
     catalog = Path(__file__).parents[1] / "app" / "analytics" / "sql"
     prior_catalog = tmp_path / "prior-catalog"
@@ -223,7 +223,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
     try:
         assert stores.projections.get_artifact(ACCOUNT) == artifact
         with stores.database.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 41
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 42
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "graph"
             stores.database.verify_capacity_in(db)
             if schema_version == 38:

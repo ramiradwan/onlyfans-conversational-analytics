@@ -237,6 +237,10 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     analysis_tracking |= {f'analysis_layout_{guard}' for guard in ('immutable', 'insert', 'graph_owned_nodes',
                           'graph_owned_edges', 'generation_graph_segments')}
     analysis_tracking |= {'analysis_generation_binding_immutable', 'analysis_selection_digest_seal'}
+    analysis_tracking |= {f'analysis_layout_{table}' for table in (
+        'conversation_graph_refs', 'conversation_enrichment_refs', 'conversation_page_sets',
+        'conversation_fragments', 'enrichment_refs', 'enrichment_owned_records',
+    )}
     assert signatures.keys() - before_signatures.keys() == (
         subject_tracking | capacity | queue | analysis_tracking)
     with upgraded.read() as db:

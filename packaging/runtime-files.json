@@ -221,7 +221,8 @@
         "0038_findings_reports.sql": "940927d69164b4ec4b353540232cf5d931f4b03b9cc3349f7030cb424abee594",
         "0039_report_subjects.sql": "d795305cff7b9a5faba29e00f0e34abd2061ec9f7f37adbbb8d270d12b5e509e",
         "0040_analysis_facts.sql": "068063b5c217eb420eae4d65dfd74a3fd0297fde4e3fe277aad65a12713f301e",
-        "0041_report_fan_assessment.sql": "c0675fea61e7e55bf17c4ad9d59f06ab4aba7d9dc01fb39a11d0d9313cd39115"
+        "0041_report_fan_assessment.sql": "c0675fea61e7e55bf17c4ad9d59f06ab4aba7d9dc01fb39a11d0d9313cd39115",
+        "0042_analysis_layout.sql": "ee02b729fee5a61dbd194297f1342c5ea057072488bb6bccc3cf8baee516add4"
       }
     }
   ],

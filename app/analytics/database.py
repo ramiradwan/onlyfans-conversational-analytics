@@ -182,7 +182,11 @@ class ProjectionGeneration:
         return self.creator_account_id
 
 
-class ReportUpgradeError(MigrationError):
+class ProjectionUpgradeError(MigrationError):
+    """Retry the forward migration using the existing database."""
+
+
+class ReportUpgradeError(ProjectionUpgradeError):
     """Retry with the original projection. A blank store cannot prove a prior choice."""
 
 
@@ -192,6 +196,11 @@ class _AnalyticsMigrationRunner(MigrationRunner):
         self.contributions = contributions
 
     def _apply(self, connection, migration):
+        if migration.name == "analysis_layout":
+            try:
+                return super()._apply(connection, migration)
+            except Exception as error:
+                raise ProjectionUpgradeError("analysis layout migration incomplete") from error
         if migration.name != "findings_reports":
             return super()._apply(connection, migration)
         from app.analytics.nlp_report_upgrade import adopt_saved_choices
@@ -200,6 +209,14 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             super()._apply(connection, migration)
         except Exception as error:
             raise ReportUpgradeError("saved report migration incomplete") from error
+
+    def _backup(self, source, applied, target_version):
+        try:
+            return super()._backup(source, applied, target_version)
+        except Exception as error:
+            if applied:
+                raise ProjectionUpgradeError("projection migration backup incomplete") from error
+            raise
 
     @staticmethod
     def _validate_database(connection) -> None:

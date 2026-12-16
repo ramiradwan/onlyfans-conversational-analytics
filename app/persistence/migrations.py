@@ -47,6 +47,14 @@ class MigrationError(RuntimeError):
     """Base class for canonical migration failures."""
 
 
+class MigrationIntegrityError(MigrationError):
+    """A completed SQLite check reported invalid storage."""
+
+
+class MigrationFileChangedError(MigrationError):
+    """A different file was observed during startup migration."""
+
+
 class MigrationChecksumError(MigrationError):
     """An applied migration no longer matches the signed release catalog."""
 
@@ -361,10 +369,10 @@ class MigrationRunner:
             before_open = private_file_identity(self.database.path, missing_ok=True)
             with self.database.read() as connection, self._cancellable_sql(connection):
                 identity = getattr(connection, "_secured_file_identity", None)
-                if identity is None or (
-                    before_open is not None and identity != before_open
-                ):
-                    raise MigrationError("startup validation file changed during opening")
+                if identity is None:
+                    raise MigrationError("startup validation file identity unavailable")
+                if before_open is not None and identity != before_open:
+                    raise MigrationFileChangedError("startup validation file changed during opening")
                 self._require_startup_file(identity)
                 completed = self._process_migrations(connection)
                 self._require_startup_file(identity)
@@ -402,7 +410,7 @@ class MigrationRunner:
 
     def _require_startup_file(self, identity: tuple[int, int]) -> None:
         if self.database._restrict_permissions() != identity:
-            raise MigrationError("startup validation file was replaced")
+            raise MigrationFileChangedError("startup validation file was replaced")
 
     def _require_startup_snapshot(
         self, connection: sqlite3.Connection, identity: tuple[int, int]
@@ -598,10 +606,10 @@ class MigrationRunner:
         with startup_span("startup.migration_integrity"):
             integrity = connection.execute("PRAGMA integrity_check").fetchall()
         if len(integrity) != 1 or integrity[0][0] != "ok":
-            raise MigrationError(f"post-migration integrity check failed: {integrity!r}")
+            raise MigrationIntegrityError(f"post-migration integrity check failed: {integrity!r}")
         with startup_span("startup.migration_foreign_keys"):
             violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
-            raise MigrationError(
+            raise MigrationIntegrityError(
                 f"post-migration foreign-key check failed: {violations!r}"
             )
