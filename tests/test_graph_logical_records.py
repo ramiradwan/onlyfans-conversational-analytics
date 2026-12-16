@@ -35,7 +35,7 @@ from tools.analytics_exchange_fixtures import SyntheticSource
 from tools.analytics_exchange_local import bundle_from_artifact
 
 
-pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
+pytestmark = [pytest.mark.ci_tier("integration")]
 BASE = "9de9d529c656a91343af51da40159ea79589379e"
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 CUTOFF = NOW - timedelta(days=90)
