@@ -16,6 +16,10 @@ from app.analytics.query_contracts import (
 )
 
 
+# Reads that open several fresh snapshots: the report bracket and evidence resolution.
+REPORT_READ_WALL_CLOCK_MS = 5_000
+
+
 class QuestionLimitExceeded(AnalyticsError):
     code = "analytics_question_limit_exceeded"
     public_message = (

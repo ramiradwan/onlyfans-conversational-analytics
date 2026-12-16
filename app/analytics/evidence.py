@@ -22,12 +22,11 @@ from app.analytics.historical_derivation import (
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.query_contracts import QuestionEvidence, SourceSpan, utc_instant
 from app.analytics.query_cursor import digest
-from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits
+from app.analytics.query_execution import (
+    REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits,
+)
 from app.models.question_evidence import ReportEvidenceReference
 from app.security.runtime_policy import RuntimePolicy, authorized_account
-
-
-EVIDENCE_WALL_CLOCK_MS = 5_000
 
 
 class EvidenceUnavailable(AnalyticsError):
@@ -72,7 +71,7 @@ class EvidenceResolver:
         self._epoch = 0
 
     def _budget(self, cancellation: CancellationCheck | None) -> QuestionBudget:
-        return QuestionBudget(QuestionLimits(max_records=4, wall_clock_ms=EVIDENCE_WALL_CLOCK_MS),
+        return QuestionBudget(QuestionLimits(max_records=4, wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
                               monotonic=self._monotonic, cancellation_check=cancellation)
 
     @staticmethod

@@ -143,7 +143,7 @@ class QuestionResources:
         from app.analytics.errors import ProjectionBackpressure
         from app.analytics import nlp_read_projection, recurring_mentions
         from app.analytics.nlp_report_read import read_report, readiness
-        from app.analytics.query_execution import QuestionBudget, QuestionLimits
+        from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
         from app.models.recurring_mentions import RecurringMentionsRequest
 
         if not self._slots.acquire(blocking=False):
@@ -151,7 +151,7 @@ class QuestionResources:
         try:
             with self._work.foreground():
                 account = self._remember(policy)
-                budget = QuestionBudget(QuestionLimits(),
+                budget = QuestionBudget(QuestionLimits(wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
                     cancellation_check=lambda: self._cancelled(account, cancellation_check))
                 if request is None:
                     return read_report(self, policy, budget, readiness)

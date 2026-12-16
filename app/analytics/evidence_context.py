@@ -2,11 +2,11 @@
 from datetime import timedelta
 
 from app.analytics.canonical_source import read_transaction_evidence
-from app.analytics.evidence import EVIDENCE_WALL_CLOCK_MS, EvidenceUnavailable
+from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.evidence_contracts import EvidenceContextItem, EvidenceContextRequest, ResolvedEvidenceContext
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.nlp_report_read import _accept, read_report
-from app.analytics.query_execution import QuestionBudget, QuestionLimits
+from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
 from app.analytics.query_sql import bounded_sql
 from app.models.question_evidence import ReportEvidenceReference, SourceSpan
 
@@ -50,7 +50,7 @@ def verify_neighbors(db, account, request, page, now, budget):
 
 def read_context(resources, policy, request, *, cancellation_check=None):
     account = resources._remember(policy)
-    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=EVIDENCE_WALL_CLOCK_MS),
+    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
                             cancellation_check=lambda: resources._cancelled(account, cancellation_check))
     try:
         request = EvidenceContextRequest.model_validate(request)
