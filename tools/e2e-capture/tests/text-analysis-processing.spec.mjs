@@ -178,8 +178,10 @@ test('processing commands preserve durable enrollment and canonical findings', a
       supporting_messages: 2, supporting_conversations: x.conversationCount }));
     const literal = values.row_page.items.find((item) => item.literal_key === 'café');
     const { value: literalSources } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'View sources for literal café (concept.synthetic)', exact: true }).click(),
-      (request) => new URL(request.url()).searchParams.get('node_id') === literal.node_id);
-    check(literalSources.node_id === literal.node_id && literalSources.evidence_page.total === 4
+      (request) => { const params = new URL(request.url()).searchParams;
+        return params.get('subject_id') === String(literal.subject_id) && params.get('category_id') === literal.category_id; });
+    check(literalSources.subject_id === literal.subject_id && literalSources.category_id === literal.category_id
+      && literalSources.evidence_page.total === 4
       && sameMeaning(literalSources.category_filter, { task: 'concept_mentions', category_id: 'concept.synthetic' }), 'literal_selection');
     const literalOccurrence = literalSources.evidence_page.items.findIndex((item) => sameMeaning(item.reference, mentionSources.evidence_page.items[occurrence].reference));
     check(literalOccurrence >= 0, 'literal_source_identity');
