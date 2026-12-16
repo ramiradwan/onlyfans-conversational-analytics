@@ -180,7 +180,8 @@ def test_missing_shared_storage_tracking_disables_validation_receipts(tmp_path, 
 
 
 
-def test_legacy_pages_survive_migration_and_convert_on_next_publication(fixture, tmp_path):
+@pytest.mark.parametrize("layout", ("graph", "analysis"))
+def test_legacy_pages_survive_migration_and_convert_on_next_publication(fixture, tmp_path, layout):
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.pipeline import AnalyticsPipeline
     from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
@@ -209,16 +210,25 @@ def test_legacy_pages_survive_migration_and_convert_on_next_publication(fixture,
         assert db.execute('SELECT COUNT(*) FROM conversation_page_content').fetchone()[0] == 0
     current = SQLiteAnalyticsProjectionStore(upgraded, **options)
     assert current.get_artifact(ACCOUNT) == first
-    pipeline = AnalyticsPipeline(fixture.source, projections=current,
+    pipeline = AnalyticsPipeline(fixture.source, projections=current, _generation_layout=layout,
                                  enrichment=fixture.pipeline.enrichment, clock=lambda: NOW)
     fixture.source.loaded.clear()
     result = pipeline.rebuild_account(ACCOUNT)
-    assert fixture.source.loaded == []
+    assert result.artifact == first
     cold_equal(fixture, result.artifact)
     with upgraded.read() as db:
-        assert db.execute('SELECT COUNT(*) FROM conversation_owned_pages').fetchone()[0] == 0
-        assert db.execute('SELECT COUNT(*) FROM conversation_page_refs').fetchone()[0] == before
-        assert db.execute('SELECT COUNT(*) FROM conversation_page_content').fetchone()[0] > 0
+        row = db.execute("SELECT generation_id,graph_layout FROM projection_generations WHERE status='active'").fetchone()
+        assert row["graph_layout"] == layout
+        if layout == "graph":
+            assert fixture.source.loaded == []
+            assert db.execute('SELECT COUNT(*) FROM conversation_owned_pages').fetchone()[0] == 0
+            assert db.execute('SELECT COUNT(*) FROM conversation_page_refs').fetchone()[0] == before
+            assert db.execute('SELECT COUNT(*) FROM conversation_page_content').fetchone()[0] > 0
+        else:
+            assert db.execute("SELECT 1 FROM generation_analysis_blocks WHERE generation_id=?",
+                              (row["generation_id"],)).fetchone()
+            assert not db.execute("SELECT 1 FROM conversation_page_sets WHERE generation_id=?",
+                                  (row["generation_id"],)).fetchone()
         assert not list(db.execute('PRAGMA foreign_key_check'))
 
 

@@ -209,12 +209,30 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
             ref = candidate['creator_account_id']
             connection.execute("INSERT INTO nlp_snapshots VALUES(?,'legacy',X'7B7D')", (ref,))
             connection.execute("INSERT INTO nlp_generation_refs VALUES('old-bound',?,'legacy','base')", (ref,))
+        before_layout_catalog = tmp_path / "catalog41"
+        before_layout_catalog.mkdir()
+        for migration in sorted(source.glob("*.sql"))[:41]:
+            shutil.copy2(migration, before_layout_catalog / migration.name)
+        before_layout = ProjectionsDatabase(legacy.path, migrations_dir=before_layout_catalog)
+        with before_layout.read() as connection:
+            schema41_cookie = connection.execute('PRAGMA schema_version').fetchone()[0]
+            schema41 = {(row[0], row[1]): row[2] for row in connection.execute(
+                "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL")}
         upgraded = ProjectionsDatabase(legacy.path)
         assert stored_chunks(upgraded) == before
         with upgraded.read() as connection:
             assert not connection.execute("SELECT 1 FROM projection_generations WHERE generation_id='old-bound'").fetchone()
             current_schema = {(row[0], row[1]): row[2] for row in connection.execute(
                 'SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL')}
+            layout_guards = {
+                ("trigger", f"analysis_layout_{table}")
+                for table in (
+                    "conversation_graph_refs", "conversation_enrichment_refs", "conversation_page_sets",
+                    "conversation_fragments", "enrichment_refs", "enrichment_owned_records",
+                )
+            }
+            assert current_schema.keys() - schema41.keys() == layout_guards
+            assert {key: sql for key, sql in current_schema.items() if key not in layout_guards} == schema41
             added = current_schema.keys() - schema32.keys()
             expected_tables = {'nlp_enrollment_reconciliation', 'analytics_capacity', 'nlp_subjects', 'nlp_subject_senders',
                                'nlp_subject_totals', 'nlp_report_fan_coverage', 'nlp_report_task_coverage', 'sqlite_sequence'}
@@ -224,7 +242,7 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                                     'analysis_mentions', 'analysis_concepts', 'analysis_lookup'})
             assert {name for kind, name in added if kind == 'table'} == expected_tables
             assert {name for kind, name in added if kind == 'view'} == {'analytics_capacity_delta'}
-            assert len(added) == 131 and sum(kind == 'trigger' for kind, _ in added) == 83
+            assert len(added) == 137 and sum(kind == 'trigger' for kind, _ in added) == 89
             assert sum(kind == 'index' for kind, _ in added) == 29
             assert ('index', 'nlp_report_sources_fan_coverage') in added
             removed = schema32.keys() - current_schema.keys()
@@ -260,8 +278,8 @@ def test_forward_admission_preserves_raw_rows_backup_and_mixed_public_artifacts(
                 " analysis_selection_digest BLOB\n CHECK(analysis_selection_digest IS NULL OR (graph_layout='analysis'\n"
                 "    AND typeof(analysis_selection_digest)='blob' AND length(analysis_selection_digest)=32)),"))
             assert {key: current_schema[key] for key in expected} == expected
-            # Includes the legacy retirements, the analysis facts and the fan coverage index.
-            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema_cookie + 236
+            assert schema41_cookie == schema_cookie + 236
+            assert connection.execute('PRAGMA schema_version').fetchone()[0] == schema41_cookie + len(layout_guards)
             assert dict(connection.execute('SELECT name,value FROM analytics_capacity')) == {
                 'account_rows': 0, 'source_rows': 0, 'record_bytes': 0,
                 'literal_bytes': 0, 'report_rows': 0,

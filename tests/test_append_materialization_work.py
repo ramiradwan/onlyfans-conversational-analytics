@@ -30,6 +30,18 @@ def test_append_build_and_staging_materialize_only_boundary_messages(tmp_path, m
             assert f.pipeline.prepare_questions(ACCOUNT, 1)
         if state == 'rebuilt':
             f.pipeline.project_account(ACCOUNT, force=True)
+        from app.analytics import sqlite_projection_store
+
+        predecessor = f.stores.database.active_generation(ACCOUNT).generation_id
+        predecessor_reads = []
+        verify = sqlite_projection_store.recompute_generation
+
+        def observe_verification(connection, generation, **kwargs):
+            if generation == predecessor:
+                predecessor_reads.append(generation)
+            return verify(connection, generation, **kwargs)
+
+        monkeypatch.setattr(sqlite_projection_store, "recompute_generation", observe_verification)
         parsed = Counter()
         original = MessageEnrichment.model_validate_json
         def observe(cls, data, *args, **kwargs):
@@ -48,6 +60,8 @@ def test_append_build_and_staging_materialize_only_boundary_messages(tmp_path, m
         record_property('old_model_builds', sum(counts.values()))
         record_property('distinct_old_messages', len(counts))
         assert sum(counts.values()) <= 2, dict(total=sum(counts.values()), distinct=len(counts))
+        if state == "restarted":
+            assert not predecessor_reads
         monkeypatch.setattr(MessageEnrichment, 'model_validate_json', original)
         cold_equal(f, candidate.artifact())
     finally:

@@ -345,6 +345,7 @@ class AnalyticsPipeline:
         if not self.account_exists(creator_account_id):
             raise CanonicalAccountNotFound()
         with self._account_lock(creator_account_id):
+            predecessor_reader = getattr(self.projections, "predecessor_update_reuse_prepared", None)
             layout_predecessor = self._layout_upgrade_predecessor(creator_account_id)
             full_rebuild = full_rebuild or layout_predecessor is not None
             force = force or full_rebuild or self._requires_integrity_upgrade(creator_account_id)
@@ -354,15 +355,22 @@ class AnalyticsPipeline:
                 account_identity = snapshot_identity(account)
                 source_proof = getattr(account, "identity_proof", None)
                 check_cancelled(cancellation_check)
-                current = self.projections.get(
-                    creator_account_id,
-                    canonical_identity=account_identity,
+                verified_predecessor = (
+                    not force and callable(predecessor_reader)
+                    and predecessor_reader(creator_account_id, account_identity, self.pipeline_revision,
+                                           self.pipeline_config_digest, self._retention_clock)
                 )
+                current = None
+                if not verified_predecessor:
+                    current = self.projections.get(
+                        creator_account_id,
+                        canonical_identity=account_identity,
+                    )
                 if current is not None and self._expired(current):
                     self.projections.clear(creator_account_id)
                     current = None
                 existing = current
-                if existing is None and self._generation_layout != "analysis":
+                if existing is None and not verified_predecessor and self._generation_layout != "analysis":
                     existing = self.projections.get(creator_account_id)
                 graph_revision = (None if force else self.graph.partition_revision(
                     account_ref(creator_account_id)

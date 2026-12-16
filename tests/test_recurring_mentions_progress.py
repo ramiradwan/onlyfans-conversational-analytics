@@ -215,7 +215,7 @@ def test_bound_progress_is_unavailable_when_the_store_changes_during_the_read(sc
         if change == "close":
             owner.close()
         else:
-            owner._mark_failed(store, None)
+            owner._mark_failed(store, None, quarantine=True)
             try:
                 owner.ensure_ready()
             except ProjectionStorageUnavailable:
@@ -276,7 +276,7 @@ def test_http_progress_through_the_bound_runtime(scope, monkeypatch, failure):
         if failure == "closed":
             owner.close()
         elif failure in ("recovering", "replaced"):
-            owner._mark_failed(store, None)
+            owner._mark_failed(store, None, quarantine=True)
             if failure == "replaced":
                 owner.ensure_ready()
         elif failure == "erasing":

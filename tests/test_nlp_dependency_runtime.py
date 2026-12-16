@@ -320,7 +320,7 @@ def test_bound_snapshot_holds_off_a_quarantine_and_never_recreates_a_quarantined
             raise SQLiteConfigurationError('fictional reopen failure')
 
         def recover():
-            owner._mark_failed(store, None)
+            owner._mark_failed(store, None, quarantine=True)
             try:
                 owner.ensure_ready()
             except ProjectionStorageUnavailable:

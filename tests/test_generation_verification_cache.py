@@ -442,10 +442,10 @@ def test_successful_full_read_handoff_requires_cache_restoration(tmp_path, monke
             value = recompute(*args, **kwargs)
             completed.append(True)
             return value
-        def checked_retain(*args):
+        def checked_retain(*args, **kwargs):
             assert cache_size(observed['connections'][-1]) == 800
             retained.append(True)
-            return retain(*args)
+            return retain(*args, **kwargs)
         monkeypatch.setattr(module, '_recompute_generation', checked)
         monkeypatch.setattr(fixture.stores.projections, '_retain_startup_verification', checked_retain)
         if restore_failure:

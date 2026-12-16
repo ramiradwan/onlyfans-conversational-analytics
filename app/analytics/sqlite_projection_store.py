@@ -293,7 +293,7 @@ class SQLiteAnalyticsProjectionStore:
     def _startup_retention_valid(first, clock):
         from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 
-        return first is None or first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) > clock()
+        return clock is None or first is None or first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) > clock()
 
     def _startup_live(self, connection, account, identity, clock, row, witness, candidate, first):
         return (
@@ -782,7 +782,7 @@ class SQLiteAnalyticsProjectionStore:
 
         This is deliberately not a currentness predicate.  It is true only when
         the active generation is older than the live canonical identity and its
-        exact process-local verification envelope is still bound to the active
+        process-local verification is still bound to the active
         generation, current pipeline, completed activation witness and source
         retention window.  Missing or ambiguous state falls back to recovery.
         """
@@ -793,7 +793,7 @@ class SQLiteAnalyticsProjectionStore:
                 "SELECT * FROM projection_generations WHERE creator_account_id=? "
                 "AND status='active' AND activated_at IS NOT NULL", (partition,)
             ).fetchone()
-            if generation is None:
+            if generation is None or connection._secured_file_identity != self._opening_file_identity:
                 return False
             canonical_revision = int(generation['canonical_revision'])
             if (canonical_revision >= identity.revision
@@ -804,10 +804,17 @@ class SQLiteAnalyticsProjectionStore:
             if (not self._intent_matches(generation, witness, require_completed=True)
                     or witness.creator_account_id != account_id):
                 return False
+            with self._verification_envelope_lock:
+                entry = self._startup_projections.get(partition)
+            if entry is not None:
+                candidate, first = entry
+                if (not self._startup_verification_matches(connection, generation, witness, candidate)
+                        or not self._startup_retention_valid(first, retention_clock)):
+                    return False
+            if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+                return entry is not None
             envelope = self._trusted_verification_envelope(connection, generation)
-            if envelope is None:
-                return False
-            return envelope.source_due_at is None or envelope.source_due_at > retention_clock()
+            return envelope is not None and (envelope.source_due_at is None or envelope.source_due_at > retention_clock())
 
     def _enrichment_transition_candidate(self, generation):
         """Return a bound proof candidate; capture_transition remains authority."""
@@ -1040,7 +1047,7 @@ class SQLiteAnalyticsProjectionStore:
             canonical_identity=identity,
         )
         clock = getattr(self, "_retention_clock", None)
-        startup = self._startup_projection(creator_account_id, identity, clock or _now, materialize=True)
+        startup = self._startup_projection(creator_account_id, identity, clock, materialize=True)
         if startup is not None:
             return startup[1] if startup[0] == generation_id else None
         if generation_id is None:

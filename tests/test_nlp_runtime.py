@@ -236,7 +236,7 @@ async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path, mo
             previous_runner = e.owned.findings._enrollments[ACCOUNT].runner
             previous_service = e.current.dependencies
             previous = e.owned.findings._dependencies.binding.projections
-            owner._mark_failed(previous.database.store, None)
+            owner._mark_failed(previous.database.store, None, quarantine=True)
             record_property('recovery_refusals', await recovered(e.owned.scheduler))
             with pytest.raises(ProjectionStorageUnavailable):
                 previous.graph.partition_revision('unused')

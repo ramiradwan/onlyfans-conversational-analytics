@@ -133,11 +133,6 @@ def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch):
         original_store = f.stores.projections
         predecessor = original_store._active_generation_row(storage.account_ref(ACCOUNT))["generation_id"]
         original_store.close()
-        f.stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
-            activation=f.repositories.projection_activation, canonical_identity_reader=f.source.read_identity,
-            retention_clock=lambda: f.clock.now)
-        f.pipeline.projections = f.stores.projections
-        f.pipeline.graph = f.stores.graph
         calls = []
         recompute = storage.recompute_generation
 
@@ -147,6 +142,13 @@ def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch):
             return recompute(db, generation, **kwargs)
 
         monkeypatch.setattr(storage, "recompute_generation", observe)
+        f.stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
+            activation=f.repositories.projection_activation, canonical_identity_reader=f.source.read_identity,
+            retention_clock=lambda: f.clock.now)
+        f.pipeline.projections = f.stores.projections
+        f.pipeline.graph = f.stores.graph
+        assert f.pipeline.prepare_questions(ACCOUNT, 1)
+        assert calls == [predecessor]
         before = [analyzer.calls for analyzer in f.analyzers]
         f.source.loaded.clear()
         with f.repositories.database.transaction() as db:
