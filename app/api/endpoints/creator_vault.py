@@ -157,9 +157,9 @@ def _reject_unexpected(
 
 async def _finish_deletion(
     account_id: str,
-    operation_id: str,
+    operation_id: str | None,
     operations: ManagedDeletionOperations,
-) -> ManagedDeletionOperation:
+) -> ManagedDeletionOperation | None:
     from app.services.derived_deletion import DerivedDeletionService
     from app.analytics.runtime import reconcile_findings_erasure
 
@@ -172,7 +172,7 @@ async def _finish_deletion(
         reconcile_findings=reconcile_findings_erasure,
     )
     operation = await service.finish(account_id, operation_id)
-    if operation is None:
+    if operation is None and operation_id is not None:
         raise RuntimeError("managed deletion operation disappeared")
     return operation
 
@@ -283,6 +283,9 @@ async def apply_creator_vault_command(
         from app.analytics.runtime import invalidate_question_sources
         invalidate_question_sources(account_id)
 
+    if command.action in {"delete_message", "delete_conversation", "delete_participant"}:
+        await _finish_deletion(account_id, None, operations)
+
     response.headers["Cache-Control"] = "no-store"
     return VaultCommandResponse(
         action=command.action,
@@ -317,6 +320,7 @@ async def retry_creator_vault_deletion(
         raise HTTPException(status_code=404, detail="deletion_operation_not_found")
     if operation.status != "complete":
         operation = await _finish_deletion(account_id, operation_id, operations)
+        assert operation is not None
     response.headers["Cache-Control"] = "no-store"
     return _operation_response(operation)
 

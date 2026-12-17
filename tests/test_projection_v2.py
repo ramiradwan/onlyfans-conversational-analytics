@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import tracemalloc
+from datetime import datetime
 from math import ceil
 from uuid import UUID, uuid4
 
@@ -15,8 +16,11 @@ from app.persistence.factory import CanonicalRepositories, create_canonical_repo
 from app.persistence.history import (
     CONVERSATION_BATCH_SIZE,
     PROJECTION_BATCH_SIZE,
+    ProjectionRepository,
     StreamKey,
 )
+from app.persistence.database import _TrackedConnection
+from app.persistence.retention import CreatorVaultRetention
 from app.persistence.projection_pipeline import DeterministicProjectionPipeline
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import InMemoryTransportManager
@@ -281,6 +285,261 @@ def test_passive_and_signer_messages_have_identical_durable_nlp_lpg_and_analytic
     }
     snapshot = projected[0].projection.snapshot(ACCOUNT)
     assert snapshot["conversations"][0]["latest_message"]["sentiment"] == "unknown"
+
+
+@pytest.mark.parametrize("final_update", ["append", "delete_message", "delete_conversation"])
+def test_scoped_updates_keep_totals_equal_to_an_independent_reseed(tmp_path, monkeypatch, final_update):
+    repositories = create_canonical_repositories("memory")
+    projection = repositories.projection
+    key = commit_seed(
+        repositories,
+        chats=[chat("chat-1"), chat("chat-2")],
+        messages=[raw_message("earliest"), raw_message("survivor", "chat-2")],
+    )
+    projection.catch_up(ACCOUNT)
+    original = _TrackedConnection.execute
+    account_totals_reads = []
+
+    def observe(connection, sql, *args):
+        statement = " ".join(sql.upper().split())
+        if "COUNT(*)" in statement and "FROM ACCOUNT_MESSAGES" in statement and "CHAT_ID" not in statement:
+            account_totals_reads.append(statement)
+        return original(connection, sql, *args)
+
+    def result(repository):
+        snapshot = repository.snapshot(ACCOUNT)
+        for value in snapshot["analytics"].values():
+            value.pop("as_of")
+            value.pop("projection_revision")
+        authority = repository.active_generation(ACCOUNT)
+        with repository.database.read() as connection:
+            tables = {}
+            for table, columns in (
+                ("projection_messages", "message_id,conversation_id,text,sent_at,direction,sentiment"),
+                ("projection_message_analysis", "message_id,conversation_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
+                ("projection_lpg_nodes", "node_id,conversation_id,node_kind,entity_id,document_json"),
+                ("projection_lpg_edges", "edge_id,conversation_id,source_node_id,target_node_id,relationship,document_json"),
+            ):
+                tables[table] = [tuple(row) for row in connection.execute(
+                    f"SELECT {columns} FROM {table} JOIN projection_accounts USING(creator_account_id,projection_slot) "
+                    "WHERE creator_account_id=? AND generation_id=? ORDER BY 1",
+                    (ACCOUNT, authority["generation_id"]),
+                )]
+        return snapshot["analytics"], snapshot["conversations"], tables
+
+    retention = CreatorVaultRetention(repositories.database)
+    with monkeypatch.context() as instrumentation:
+        instrumentation.setattr(_TrackedConnection, "execute", observe)
+        commit_message_delta(
+            repositories, key, sequence=1, origin="passive",
+            message=dict(raw_message("newest"), direction="outbound", sent_at="2026-07-19T10:01:00Z"),
+        )
+        projection.catch_up(ACCOUNT)
+        assert projection.snapshot(ACCOUNT)["analytics"]["outbound_messages"]["value"] == 1
+        if final_update != "append":
+            retention.delete_message(ACCOUNT, "newest")
+            projection.catch_up(ACCOUNT)
+        if final_update == "delete_conversation":
+            retention.delete_conversation(ACCOUNT, "chat-1")
+            projection.catch_up(ACCOUNT)
+    actual = result(projection)
+    with repositories.database.transaction() as connection:
+        now = "2026-07-19T10:02:00Z"
+        repositories.history._canonical_revision(connection, ACCOUNT, now)
+        retention._queue_reseed(connection, ACCOUNT, now)
+    independent = ProjectionRepository.create(tmp_path / "independent.sqlite3", repositories.history)
+    independent.catch_up(ACCOUNT)
+    assert actual == result(independent)
+    expected_messages = {"append": 3, "delete_message": 2, "delete_conversation": 1}
+    assert actual[0]["total_messages"]["value"] == expected_messages[final_update]
+    end = "2026-07-19T10:01:00Z" if final_update == "append" else "2026-07-19T10:00:00Z"
+    assert actual[0]["total_messages"]["observed_range"] == {"start": "2026-07-19T10:00:00Z", "end": end}
+    assert not account_totals_reads
+
+
+def test_scoped_totals_preserve_imports_under_tombstoned_chats():
+    repositories = create_canonical_repositories("memory")
+    key = commit_seed(repositories, chats=[chat("chat-1"), chat("chat-2")])
+    delete_chat = envelope("ingest.delta", {
+        **identity(STREAM), "event_id": str(uuid4()), "source_seq": 1,
+        "acquisition_origin": "passive", "change": {"type": "chat.delete", "chat_id": "chat-2"},
+    })
+    assert repositories.history.commit_delta(key, delete_chat).status == "accepted"
+    projection = repositories.projection
+    assert projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 0
+    instant = "2026-07-19T10:02:00+00:00"
+    retention = CreatorVaultRetention(repositories.database, clock=lambda: datetime.fromisoformat(instant))
+    retention.set_policy(ACCOUNT, "finite", creator_action_ref="synthetic", finite_horizon_days=30)
+    retention.import_message(ACCOUNT, action_ref="synthetic", conversation=chat("chat-2"),
+                             message=dict(raw_message("imported", "chat-2"), sent_at=instant))
+
+    first = projection.catch_up(ACCOUNT)
+    assert first is not None
+    assert first["analytics"]["total_messages"]["value"] == 1
+    assert [row["conversation_id"] for row in first["conversations"]] == ["chat-1"]
+    commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("new"))
+    second = projection.catch_up(ACCOUNT)
+    assert second["analytics"]["total_messages"]["value"] == 2
+    assert second["analytics"]["total_messages"]["observed_range"]["end"] == instant
+
+    retention.delete_message(ACCOUNT, "imported")
+    third = projection.catch_up(ACCOUNT)
+    assert third["analytics"]["total_messages"]["value"] == 1
+
+
+def test_import_after_activation_rebuilds_live_message_rows():
+    repositories = create_canonical_repositories("memory")
+    key = commit_seed(repositories, messages=[raw_message("original")])
+    projection = repositories.projection
+    first = projection.catch_up(ACCOUNT)
+    retention = CreatorVaultRetention(repositories.database, clock=lambda: datetime.fromisoformat("2026-07-19T10:02:00+00:00"))
+    retention.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
+    retention.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-1"), message=raw_message("imported"))
+    second = projection.catch_up(ACCOUNT)
+    assert second["projection"]["projected_revision"] > first["projection"]["projected_revision"]
+    assert {row["message_id"] for row in projection.message_rows(ACCOUNT, "chat-1", before=None, limit=5)[0]} == {"original", "imported"}
+    commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("later"))
+    assert projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
+
+
+def test_interrupted_append_followed_by_append_and_deletion_keeps_totals(monkeypatch):
+    repositories = create_canonical_repositories("memory")
+    key = commit_seed(repositories, chats=[chat(f"chat-{i}") for i in range(1, 4)],
+                      messages=[raw_message(f"initial-{i}", f"chat-{i}") for i in range(1, 4)])
+    projection = repositories.projection
+    projection.catch_up(ACCOUNT)
+
+    def append(seq, conversation, message):
+        commit_message_delta(repositories, key, sequence=seq, origin="passive",
+                             message=dict(raw_message(message, conversation), direction="outbound"))
+
+    append(1, "chat-2", "more")
+    projection.catch_up(ACCOUNT)
+    append(2, "chat-1", "unpublished")
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("replay interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(projection, "_activate_committed_projection", stop)
+        with pytest.raises(RuntimeError, match="replay interrupted"):
+            projection.catch_up(ACCOUNT)
+    append(3, "chat-3", "later")
+    reopened = ProjectionRepository.create(projection.database.path, repositories.history)
+    result = reopened.catch_up(ACCOUNT)
+    assert result["analytics"]["total_messages"]["value"] == 6
+    assert result["analytics"]["outbound_messages"]["value"] == 3
+    CreatorVaultRetention(repositories.database).delete_message(ACCOUNT, "more")
+    result = reopened.catch_up(ACCOUNT)
+    assert result["analytics"]["total_messages"]["value"] == 5
+    assert result["analytics"]["outbound_messages"]["value"] == 2
+
+
+def test_interrupted_deletion_then_import_and_redelete_clears_the_original_copy(monkeypatch):
+    from datetime import timedelta
+
+    repositories = create_canonical_repositories("memory")
+    key = commit_seed(repositories, chats=[chat("chat-1"), chat("chat-2")],
+                      messages=[raw_message("erased"), raw_message("kept", "chat-2")])
+    projection = repositories.projection
+    projection.catch_up(ACCOUNT)
+    commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("other", "chat-2"))
+    projection.catch_up(ACCOUNT)
+    start = datetime.fromisoformat("2026-07-19T10:02:00+00:00")
+    instants = iter(start + timedelta(seconds=i) for i in range(4))
+    retention = CreatorVaultRetention(repositories.database, clock=lambda: next(instants))
+    retention.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
+    retention.delete_message(ACCOUNT, "erased")
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("replay interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(projection, "_process_conversation_ids", stop)
+        with pytest.raises(RuntimeError, match="replay interrupted"):
+            projection.catch_up(ACCOUNT)
+    retention.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-2"), message=raw_message("erased", "chat-2"))
+    retention.delete_message(ACCOUNT, "erased")
+    reopened = ProjectionRepository.create(projection.database.path, repositories.history)
+    reopened.catch_up(ACCOUNT)
+    _assert_erasure_converged(reopened)
+
+
+def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_path, monkeypatch):
+    from shutil import copyfile
+
+    from app.persistence.database import PROJECTION_KEY_SCOPE, ProjectionsSQLite
+    from app.persistence.factory import open_bridge_repositories, open_canonical_history
+    from app.persistence.history import ProjectionReplayPending
+    from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
+
+    canonical_catalog = tmp_path / "canonical-catalog"
+    projection_catalog = tmp_path / "projection-catalog"
+    canonical_catalog.mkdir()
+    projection_catalog.mkdir()
+    for migration in CANONICAL_MIGRATIONS_DIR.glob("*.sql"):
+        if int(migration.name[:4]) <= 28:
+            copyfile(migration, canonical_catalog / migration.name)
+    projection_v1 = CANONICAL_MIGRATIONS_DIR.with_name("projection_sql") / "0001_read_models.sql"
+    copyfile(projection_v1, projection_catalog / projection_v1.name)
+
+    canonical_path = tmp_path / "canonical.sqlite3"
+    projection_path = tmp_path / "projections.sqlite3"
+    history = open_canonical_history(canonical_path, migrations_dir=canonical_catalog)
+    projected = ProjectionsSQLite(projection_path, key_scope=PROJECTION_KEY_SCOPE)
+    assert MigrationRunner(projected, migrations_dir=projection_catalog).run() == [1]
+    repositories = open_bridge_repositories(history, projection_path, verified_database=projected)
+    legacy = repositories.projection
+    key = commit_seed(repositories, chats=[chat("chat-1"), chat("chat-2")], messages=[
+        raw_message("erased"), raw_message("kept", "chat-2"),
+    ])
+    legacy.catch_up(ACCOUNT)
+    commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("other", "chat-2"))
+    legacy.catch_up(ACCOUNT)
+    assert _erased_projection_rows(legacy) == (2, 2, 2, 2)
+
+    with legacy.database.read() as connection:
+        legacy_standby = connection.execute(
+            "SELECT projection_slot FROM projection_accounts ORDER BY read_revision DESC LIMIT 1",
+        ).fetchone()[0]
+    delete_conversations = legacy._delete_projection_conversations
+
+    def rebuild_legacy_slot(connection, account, slot, conversations):
+        if slot != legacy_standby:
+            delete_conversations(connection, account, slot, conversations)
+
+    CreatorVaultRetention(repositories.database).delete_message(ACCOUNT, "erased")
+    with pytest.raises(ProjectionReplayPending):
+        legacy.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
+    # Legacy activation rebuilt only its build slot.
+    with monkeypatch.context() as legacy_replay:
+        legacy_replay.setattr(legacy, "_delete_projection_conversations", rebuild_legacy_slot)
+        assert legacy.catch_up(ACCOUNT) is not None
+
+    def assert_active_erasure(projection):
+        items, _, _ = projection.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
+        assert items == []
+
+    assert_active_erasure(legacy)
+    assert _erased_projection_rows(legacy) == (1, 1, 1, 1)
+    activated = legacy.active_generation(ACCOUNT)
+
+    upgraded_history = open_canonical_history(canonical_path)
+    upgraded_repositories = open_bridge_repositories(upgraded_history, projection_path)
+    upgraded = upgraded_repositories.projection
+    assert upgraded.active_generation(ACCOUNT) == activated
+    assert_active_erasure(upgraded)
+    assert _erased_projection_rows(upgraded) == (1, 1, 1, 1)
+    assert upgraded.catch_up(ACCOUNT) is None
+
+    commit_message_delta(upgraded_repositories, key, sequence=2, origin="passive",
+                         message=raw_message("unrelated", "chat-2"))
+    assert_active_erasure(upgraded)
+    result = upgraded.catch_up(ACCOUNT)
+    assert result is not None
+    assert_active_erasure(upgraded)
+    assert _erased_projection_rows(upgraded) == (0, 0, 0, 0)
+    assert result["analytics"]["total_messages"]["value"] == 3
 
 
 class TrackingPipeline:
@@ -584,6 +843,152 @@ def test_reseed_keeps_prior_slot_readable_until_recovery_activation() -> None:
                 (ACCOUNT,),
             ).fetchone()[0]
         ) == 2
+
+
+def _pending_scoped_erasure():
+    repositories = create_canonical_repositories("memory")
+    key = commit_seed(repositories, chats=[chat("chat-1"), chat("chat-2")], messages=[
+        raw_message("erased"), raw_message("kept", "chat-2"),
+    ])
+    projection = repositories.projection
+    projection.catch_up(ACCOUNT)
+    commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("other", "chat-2"))
+    projection.catch_up(ACCOUNT)
+    CreatorVaultRetention(repositories.database).delete_message(ACCOUNT, "erased")
+    return repositories, key
+
+
+def _erased_projection_rows(projection):
+    with projection.database.read() as connection:
+        return tuple(connection.execute(sql, (ACCOUNT, "erased")).fetchone()[0] for sql in (
+            "SELECT COUNT(*) FROM projection_messages WHERE creator_account_id=? AND message_id=?",
+            "SELECT COUNT(*) FROM projection_message_analysis WHERE creator_account_id=? AND message_id=?",
+            "SELECT COUNT(*) FROM projection_lpg_nodes WHERE creator_account_id=? AND node_kind='message' AND entity_id=?",
+            "SELECT COUNT(*) FROM conversation_summaries WHERE creator_account_id=? AND json_extract(document_json,'$.latest_message.message_id')=?",
+        ))
+
+
+def _assert_erasure_converged(projection):
+    assert _erased_projection_rows(projection) == (0, 0, 0, 0)
+    snapshot = projection.snapshot(ACCOUNT)
+    assert [row["conversation_id"] for row in snapshot["conversations"]] == ["chat-1", "chat-2"]
+    assert snapshot["analytics"]["total_messages"]["value"] == 2
+    assert snapshot["projection"]["status"] == "current"
+
+
+def test_scoped_erasure_clears_both_slots_and_the_standby_replays(monkeypatch):
+    repositories, key = _pending_scoped_erasure()
+    projection = repositories.projection
+    assert _erased_projection_rows(projection) == (2, 2, 2, 2)
+    projection.catch_up(ACCOUNT)
+    _assert_erasure_converged(projection)
+
+    rebuilt = []
+    original = projection._process_conversation_ids
+
+    def observe(canonical, derived, account, slot, ids, rebuild_ids, **kwargs):
+        rebuilt.extend(rebuild_ids)
+        return original(canonical, derived, account, slot, ids, rebuild_ids, **kwargs)
+
+    monkeypatch.setattr(projection, "_process_conversation_ids", observe)
+    commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("next", "chat-2"))
+    projection.catch_up(ACCOUNT)
+    assert sorted(rebuilt) == ["chat-1", "chat-2"]
+    assert _erased_projection_rows(projection) == (0, 0, 0, 0)
+    assert projection.snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
+
+
+@pytest.mark.parametrize("phase", [
+    "intent", "before_projection_commit", "after_projection_commit", "before_activation", "after_activation",
+])
+def test_scoped_erasure_converges_after_commit_boundary_failures(monkeypatch, phase):
+    from contextlib import contextmanager
+
+    repositories, _ = _pending_scoped_erasure()
+    projection = repositories.projection
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("replay interrupted")
+
+    with monkeypatch.context() as fault:
+        if phase == "intent":
+            intent = projection._ensure_activation_intent
+
+            def after_intent(*args, **kwargs):
+                intent(*args, **kwargs)
+                interrupted()
+
+            fault.setattr(projection, "_ensure_activation_intent", after_intent)
+        elif phase in {"before_projection_commit", "after_projection_commit"}:
+            transaction = projection.database.transaction
+
+            @contextmanager
+            def at_projection_commit(*args, **kwargs):
+                with transaction(*args, **kwargs) as connection:
+                    yield connection
+                    if phase == "before_projection_commit":
+                        interrupted()
+                interrupted()
+
+            fault.setattr(projection.database, "transaction", at_projection_commit)
+        elif phase == "before_activation":
+            fault.setattr(projection, "_activate_committed_projection", interrupted)
+        else:
+            activate = projection._activate_committed_projection
+
+            def after_activation(*args, **kwargs):
+                activate(*args, **kwargs)
+                interrupted()
+
+            fault.setattr(projection, "_activate_committed_projection", after_activation)
+        with pytest.raises(RuntimeError, match="replay interrupted"):
+            projection.catch_up(ACCOUNT)
+
+    reopened = ProjectionRepository.create(projection.database.path, repositories.history)
+    if phase in {"intent", "before_projection_commit"}:
+        assert _erased_projection_rows(reopened) == (2, 2, 2, 2)
+    else:
+        assert _erased_projection_rows(reopened) == (0, 0, 0, 0)
+    if phase != "after_activation":
+        with pytest.raises(LookupError, match="projection_unavailable"):
+            reopened.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
+    reopened.catch_up(ACCOUNT)
+    _assert_erasure_converged(reopened)
+
+
+def test_recovery_rebuilds_an_unactivated_deletion_slot_that_still_holds_the_row(monkeypatch):
+    repositories, _ = _pending_scoped_erasure()
+    projection = repositories.projection
+    with projection.database.read() as connection:
+        message = tuple(connection.execute(
+            "SELECT * FROM projection_messages WHERE creator_account_id=? AND message_id=? LIMIT 1",
+            (ACCOUNT, "erased"),
+        ).fetchone())
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("replay interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(projection, "_activate_committed_projection", interrupted)
+        with pytest.raises(RuntimeError, match="replay interrupted"):
+            projection.catch_up(ACCOUNT)
+    with projection.database.transaction() as connection:
+        generation, slot = connection.execute(
+            "SELECT generation_id,projection_slot FROM projection_accounts ORDER BY read_revision DESC LIMIT 1",
+        ).fetchone()
+        connection.execute("INSERT INTO projection_messages VALUES (?,?,?,?,?,?,?,?)", (message[0], slot, *message[2:]))
+
+    reopened = ProjectionRepository.create(projection.database.path, repositories.history)
+    activate = reopened._activate_committed_projection
+
+    def verify_erasure(*args, **kwargs):
+        assert _erased_projection_rows(reopened) == (0, 0, 0, 0)
+        return activate(*args, **kwargs)
+
+    monkeypatch.setattr(reopened, "_activate_committed_projection", verify_erasure)
+    reopened.catch_up(ACCOUNT)
+    assert reopened.active_generation(ACCOUNT)["generation_id"] != generation
+    _assert_erasure_converged(reopened)
 
 
 def test_manager_start_resumes_durable_projection_work_without_new_ingest() -> None:
