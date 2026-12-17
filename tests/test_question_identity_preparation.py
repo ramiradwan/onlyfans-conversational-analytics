@@ -13,6 +13,7 @@ from app.analytics.identity import canonical_identity
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionLimitExceeded
 from app.analytics.query_contracts import QuestionPlan
 from app.analytics.scheduling import InProcessProjectionScheduler
+from app.persistence.database import finish_canonical_change_record
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, cleanup, make_fixture
 from tests.analytics_coverage_fixture import seed_coverage
 
@@ -93,6 +94,8 @@ def test_coverage_cache_stays_with_its_scope_and_source_identity(source_fixture)
         assert {row.coverage for row in scope.conversations(question, budget)} == {"complete"}
     with f.repositories.database.transaction() as db:
         db.execute("UPDATE coverage_members SET history_started_at=NULL WHERE creator_account_id=?", (ACCOUNT,))
+        # Model a restore with different coverage at the same revision.
+        finish_canonical_change_record(db, restored=True)
     with pytest.raises(ProjectionUnavailable):
         with bounded_scope(f.source):
             pass

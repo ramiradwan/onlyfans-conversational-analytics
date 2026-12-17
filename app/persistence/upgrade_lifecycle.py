@@ -18,7 +18,7 @@ import shutil
 from typing import Callable
 from uuid import uuid4
 
-from app.persistence.database import LocalSQLite, canonical_validation_cache, open_encrypted_sqlite
+from app.persistence.database import CanonicalSQLite, LocalSQLite, canonical_validation_cache, open_encrypted_sqlite
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.migrations import (MigrationRunner, SchemaInspection, SchemaCompatibilityError,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
@@ -67,7 +67,8 @@ def _existing_snapshot(root: Path, store: UpgradeStore, should_cancel: Callable[
     if wal.exists() and not shm.is_file():
         raise SchemaCompatibilityError("retained WAL requires explicit index recovery")
     key = database_key(path, store.key_scope, create_if_missing=False)
-    with closing(open_encrypted_sqlite(path, key, read_only=True, immutable=not wal.exists())) as connection:
+    with closing(open_encrypted_sqlite(path, key, read_only=True, immutable=not wal.exists(),
+                                      canonical=store.key_scope == "canonical")) as connection:
         connection.set_progress_handler(lambda: int(should_cancel()), 1000)
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
@@ -416,10 +417,11 @@ def _snapshot_database(root: Path, store: UpgradeStore, path: Path, inspection: 
     with _existing_snapshot(root, store, should_cancel) as (source, key):
         if MigrationRunner.inspect(source, migrations_dir=store.catalog) != inspection:
             raise UpgradeRecoveryRequired("upgrade_source_changed")
-        with closing(open_encrypted_sqlite(temporary, key)) as destination:
+        with closing(open_encrypted_sqlite(temporary, key, canonical=store.key_scope == "canonical")) as destination:
             source.backup(destination, pages=1024, progress=lambda *_: _check_cancel(should_cancel))
     apply_private_file_security(temporary)
-    with closing(open_encrypted_sqlite(temporary, key, read_only=True, immutable=True)) as verification:
+    with closing(open_encrypted_sqlite(temporary, key, read_only=True, immutable=True,
+                                      canonical=store.key_scope == "canonical")) as verification:
         if MigrationRunner.inspect(verification, migrations_dir=store.catalog) != inspection:
             raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
     sync_file(temporary)
@@ -444,7 +446,7 @@ def _verify_checkpoint(root: Path, cohort: Path, metadata: dict, stores, *,
             continue
         key = database_key(root / store.filename, store.key_scope, create_if_missing=False)
         with closing(open_encrypted_sqlite(cohort / (store.filename + ".bak"), key,
-                                          read_only=True, immutable=True)) as connection:
+                                          read_only=True, immutable=True, canonical=store.key_scope == "canonical")) as connection:
             connection.set_progress_handler(lambda: int(should_cancel()), 1000)
             try:
                 inspected = MigrationRunner.inspect(connection, migrations_dir=store.catalog)
@@ -461,7 +463,8 @@ def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
             continue
         _check_cancel(should_cancel)
         on_phase("migrating")
-        database = LocalSQLite(root / store.filename, key_scope=store.key_scope,
+        database_class = CanonicalSQLite if store.key_scope == "canonical" else LocalSQLite
+        database = database_class(root / store.filename, key_scope=store.key_scope,
             encryption_key=database_key(root / store.filename, store.key_scope, create_if_missing=False))
         lock = {"auth.sqlite3": ".auth-migration.lock", "projections.sqlite3": ".projection-migration.lock"}.get(
             store.filename, ".bridge-installation-migration.lock")

@@ -40,12 +40,12 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        29, 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        BUILT_IN_GRAPH_RETIREMENT_VERSION, 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION,), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -55,14 +55,15 @@ _DURABLE_CATALOG_SHA256 = {
     27: '22c6c449fca3f2739dd1d5e86a97a70251778bafc04eeacfbb2c6c65d14e6c8c',
     28: '4bc3e843001be1c43a1b19d55e0178c9f9a3819451c49a6d2230485190e72b56',
     29: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
+    30: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
 
 def capacity_values(db, table):
     """Check all rules and budgets on the connection that owns admission."""
-    version, owner, *_ = _CAPACITY[table]
-    if db.execute('PRAGMA user_version').fetchone()[0] != version:
+    versions, owner, *_ = _CAPACITY[table]
+    if db.execute('PRAGMA user_version').fetchone()[0] not in versions:
         raise ValueError(f'{owner}_capacity_catalog')
     values = _checked_capacity_rows(db, table)
     if table == 'canonical_capacity':
@@ -138,6 +139,7 @@ def open_encrypted_sqlite(
     immutable: bool = False,
     isolation_level: str | None = None,
     check_same_thread: bool = False,
+    canonical: bool = False,
 ) -> sqlite3.Connection:
     """Open a SQLCipher database with explicit key material.
 
@@ -173,10 +175,22 @@ def open_encrypted_sqlite(
     try:
         _configure_connection_cipher(connection, encryption_key)
         connection.row_factory = sqlite3.Row
+        if canonical:
+            _configure_constraints(connection, "canonical")
         return connection
     except BaseException:
         connection.close()
         raise
+
+
+def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:
+    connection.execute("PRAGMA foreign_keys = ON")
+    if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise SQLiteConfigurationError(f"{store_name} SQLite foreign keys are disabled")
+    if store_name == "canonical":
+        connection.execute("PRAGMA recursive_triggers = ON")
+        if connection.execute("PRAGMA recursive_triggers").fetchone()[0] != 1:
+            raise SQLiteConfigurationError("canonical SQLite recursive triggers are disabled")
 
 
 def _configure_connection_cipher(
@@ -583,14 +597,10 @@ class LocalSQLite:
                     f"{self.store_name} SQLite did not enter WAL mode: {journal_mode!r}"
                 )
             connection.execute("PRAGMA synchronous = FULL")
-            connection.execute("PRAGMA foreign_keys = ON")
+            _configure_constraints(connection, self.store_name)
             if connection.execute("PRAGMA synchronous").fetchone()[0] != 2:
                 raise SQLiteConfigurationError(
                     f"{self.store_name} SQLite is not synchronous=FULL"
-                )
-            if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
-                raise SQLiteConfigurationError(
-                    f"{self.store_name} SQLite foreign keys are disabled"
                 )
             self._private_observation_local.files = None
             connection._secured_file_identity = self._restrict_permissions()
@@ -637,6 +647,8 @@ class LocalSQLite:
             self._configure_cipher(connection)
             connection.row_factory = sqlite3.Row
             connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+            if self.store_name == "canonical":
+                _configure_constraints(connection, self.store_name)
             if query_only:
                 connection.execute("PRAGMA query_only = ON")
                 if int(connection.execute("PRAGMA query_only").fetchone()[0]) != 1:
@@ -721,6 +733,8 @@ class LocalSQLite:
             yield connection
             if connection._rollback_only:
                 raise SQLiteConfigurationError('Canonical transaction requires rollback')
+            if self.store_name == "canonical":
+                finish_canonical_change_record(connection)
             connection.commit()
             from app.core.lifecycle_receipts import committed
             committed(connection)
@@ -852,6 +866,70 @@ PROJECTION_DELETION_PENDING_SQL = """SELECT 1 FROM projection_work AS work
         SELECT 1 FROM deletion_barriers AS barrier
         WHERE barrier.creator_account_id=work.creator_account_id AND barrier.deleted_at=work.created_at
     ) LIMIT 1"""
+
+
+def finish_canonical_change_record(connection, *, restored=False):
+    """Publish the touched scopes at the revision committed by this writer."""
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 30:
+        return
+    if connection.execute(
+        "SELECT 1 FROM schema_migrations WHERE version=30 AND name='canonical_change_record'"
+    ).fetchone() is None:
+        return
+    if restored:
+        connection.execute("DELETE FROM canonical_change_record")
+        connection.execute("UPDATE canonical_change_epochs SET epoch=randomblob(16)")
+        return
+    pending = connection.execute(
+        """SELECT p.creator_account_id,min(p.pending_from),h.canonical_revision
+           FROM canonical_change_record AS p INDEXED BY canonical_change_pending
+           CROSS JOIN account_heads AS h ON h.creator_account_id=p.creator_account_id
+           WHERE p.pending_from IS NOT NULL GROUP BY p.creator_account_id"""
+    ).fetchall()
+    for account, previous, revision in pending:
+        if previous == -1:
+            connection.execute(
+                "DELETE FROM canonical_change_record WHERE creator_account_id=? AND scope='account' AND scope_key=''",
+                (account,),
+            )
+        elif revision <= previous:
+            revision += 1
+            connection.execute(
+                "UPDATE account_heads SET canonical_revision=? WHERE creator_account_id=?", (revision, account),
+            )
+        connection.execute(
+            """UPDATE canonical_change_record INDEXED BY canonical_change_pending SET revision=?,pending_from=NULL
+               WHERE creator_account_id=? AND pending_from IS NOT NULL""", (revision, account),
+        )
+
+
+CanonicalPosition = tuple[bytes | None, int | None]
+
+
+def read_canonical_changes(
+    connection: sqlite3.Connection, account: str, position: CanonicalPosition | None,
+) -> tuple[CanonicalPosition, frozenset[tuple[str, str]] | None]:
+    """Return the current position and changed scopes, or None for full verification.
+
+    Read the source in the same snapshot. An absent head has no revision. An
+    account scope never substitutes for the conversation scopes in the result.
+    """
+    epoch, revision = position or (None, None)
+    rows = connection.execute(
+        """SELECT e.epoch,h.canonical_revision,r.scope,r.scope_key
+           FROM canonical_change_epochs AS e
+           LEFT JOIN account_heads AS h USING (creator_account_id)
+           LEFT JOIN canonical_change_record AS r INDEXED BY canonical_change_revision
+             ON r.creator_account_id=e.creator_account_id AND e.epoch=? AND r.pending_from IS NULL
+            AND r.revision>? AND r.revision<=h.canonical_revision
+           WHERE e.creator_account_id=?""", (epoch, revision, account),
+    ).fetchall()
+    if not rows:
+        return (None, None), None
+    current, head = rows[0][:2]
+    if current != epoch or head is None or revision is None or not 0 <= revision <= head:
+        return (current, head), None
+    return (current, head), frozenset((scope, key) for _, _, scope, key in rows if scope is not None)
 
 
 class CanonicalSQLite(LocalSQLite):

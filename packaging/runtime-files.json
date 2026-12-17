@@ -105,7 +105,8 @@
         "0026_durable_analysis_results.sql": "49f312218fccd571210079d41dee1aae707103de9afc1bbb35108c26bafe7546",
         "0027_report_receipt_state.sql": "e4a491e66b74fadac9fc545a6d9562b69b38742fe04bfb6681a4adc29a6ca6a8",
         "0028_knowledge_legacy_closed.sql": "f2fc63fd2836c2877b21026950be7d683b653aa49589e3c4d75fa642465f9e9f",
-        "0029_indexed_message_barrier.sql": "c70c13f60d484fc42dc90c811e6fc651133f14d183a82466e3b69056fca94680"
+        "0029_indexed_message_barrier.sql": "c70c13f60d484fc42dc90c811e6fc651133f14d183a82466e3b69056fca94680",
+        "0030_canonical_change_record.sql": "b66dda484936fb20e53d63b10802d97e0dc69f553f62c4570386213104e6b079"
       }
     },
     {

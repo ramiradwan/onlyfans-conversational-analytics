@@ -1585,20 +1585,27 @@ def test_live_source_loss_retires_the_entire_job(data, change):
         repo.get_committed(spec.contribution_id, policy=policy)
 
 
-@pytest.mark.parametrize('change', ['metadata', 'other-account', 'other-source', 'prior-import-barrier',
-                                    'prior-import-scope', 'unrelated-head'])
-def test_live_source_retirement_preserves_unaffected_work(data, change):
-    f, repo, spec, _, _, _, policy = data
-    now = f.clock.now.isoformat()
-    earlier = (f.clock.now - timedelta(days=1)).isoformat()
+@pytest.fixture
+def retirement_data(tmp_path, change):
+    f = make_fixture(tmp_path, conversations=1, messages=2)
     if change.startswith('prior-import'):
-        # Creator-import metadata is part of the lifetime, established before execution.
-        with repo.database.transaction() as db:
-            db.execute("UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=?", (now,))
+        # Establish the imported lifetime before capturing the job input.
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=?",
+                       (f.clock.now.isoformat(),))
             if change == 'prior-import-scope':
                 db.execute("INSERT INTO participant_deletion_chat_scopes VALUES (?,'former','elsewhere',1,?)",
-                           (ACCOUNT, earlier))
-    seal(data)
+                           (ACCOUNT, (f.clock.now - timedelta(days=1)).isoformat()))
+    yield from make_data(tmp_path, fixture=f)
+
+
+@pytest.mark.parametrize('change', ['metadata', 'other-account', 'other-source', 'prior-import-barrier',
+                                    'prior-import-scope', 'unrelated-head'])
+def test_live_source_retirement_preserves_unaffected_work(retirement_data, change):
+    f, repo, spec, _, _, _, policy = retirement_data
+    now = f.clock.now.isoformat()
+    earlier = (f.clock.now - timedelta(days=1)).isoformat()
+    seal(retirement_data)
     with repo.database.transaction() as db:
         if change == 'metadata':
             db.execute("UPDATE account_messages SET updated_at=?,event_kind_json=event_kind_json", (earlier,))
