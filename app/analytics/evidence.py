@@ -173,6 +173,20 @@ class EvidenceResolver:
         with self._lock:
             return self._epoch
 
+    def report_registration_check(self, reference):
+        key = digest(reference.model_dump(mode='json'))
+        with self._lock:
+            entry = self._entries.get(key)
+        if entry is None or entry.account != reference.account_ref:
+            raise EvidenceUnavailable()
+
+        def check():
+            with self._lock:
+                if self._entries.get(key) is not entry:
+                    raise EvidenceUnavailable()
+
+        return check
+
     def bind_report(self, policy, bindings, now, budget, epoch):
         # The whole page was verified on the same canonical snapshot.
         account = authorized_account(policy, None)

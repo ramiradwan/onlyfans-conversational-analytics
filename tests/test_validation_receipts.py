@@ -41,6 +41,24 @@ def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch):
     assert len(result.artifact.projection.message_enrichments) == 9
 
 
+def test_publication_refresh_reuses_verified_source_after_cache_expiry(fixture, monkeypatch):
+    from app.analytics import source_snapshot
+
+    now = [0]
+    monkeypatch.setattr(fixture.source._identity_cache, '_clock', lambda: now[0])
+    candidate = fixture.pipeline.build_candidate(ACCOUNT)
+    scan = Mock(wraps=source_snapshot.scan_identity)
+    monkeypatch.setattr(source_snapshot, 'scan_identity', scan)
+
+    def expire(phase, _):
+        if phase == 'activated':
+            now[0] = 61
+
+    fixture.stores.projections.crash_hook = expire
+    assert fixture.pipeline.publish_candidate(candidate).changed
+    scan.assert_not_called()
+
+
 @pytest.mark.parametrize('condition', ['disabled', 'expired', 'missing', 'schema_changed', 'tracking_removed', 'other_content'])
 def test_unusable_receipt_runs_independent_final_check(fixture, monkeypatch, condition):
     candidate = fixture.pipeline.build_candidate(ACCOUNT)

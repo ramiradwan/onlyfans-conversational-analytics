@@ -46,14 +46,17 @@ def main() -> None:
         # reclaim independently of lease expiry.
         lease_seconds=5.0,
     )
-    from tests.continuous_analytics_fixture import OwnedGraphProjector
+    from tests.continuous_analytics_fixture import ACCOUNT, NOW, OwnedGraphProjector
 
+    incremental = '--retained-analysis' in sys.argv
+    clock = {'clock': lambda: NOW} if incremental else {}
     AnalyticsPipeline(
         history_source,
         graph_projector=OwnedGraphProjector() if "--owned-graph" in sys.argv else None,
         projections=store,
         graph=store.graph,
-    ).project_account("account-a")
+        **clock,
+    ).project_account(ACCOUNT if incremental else 'account-a', force=incremental)
     raise RuntimeError(f"crash stage was not reached: {stage}")
 
 

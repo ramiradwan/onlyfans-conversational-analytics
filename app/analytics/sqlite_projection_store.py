@@ -239,7 +239,8 @@ class SQLiteAnalyticsProjectionStore:
 
         return clock is None or first is None or first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) > clock()
 
-    def _startup_live(self, connection, account, identity, clock, row, witness, candidate, first):
+    def _startup_live(self, connection, account, identity, clock, row, witness, candidate, first,
+                      confirm_identity=None):
         return (
             row is not None
             and identity is not None
@@ -247,12 +248,13 @@ class SQLiteAnalyticsProjectionStore:
             and self._intent_matches(row, witness, require_completed=True)
             and witness.creator_account_id == account
             and self._startup_verification_matches(connection, row, witness, candidate)
+            and (confirm_identity is None or confirm_identity())
             and self.canonical_identity_reader(account) == identity
             and self._startup_retention_valid(first, clock)
             and self.activation.get(row["generation_id"]) == witness
         )
 
-    def _verified_publication_is_live(self, publication, account, identity):
+    def _verified_publication_is_live(self, publication, account, identity, *, confirm_identity=None):
         from app.analytics.validation_receipt import content_stamp
 
         checked_row, witness, file_identity, stamp = publication
@@ -267,6 +269,7 @@ class SQLiteAnalyticsProjectionStore:
                 and self._intent_matches(row, witness, require_completed=True)
                 and witness.creator_account_id == account
                 and identity == CanonicalIdentity(row["canonical_revision"], row["canonical_content_digest"])
+                and (confirm_identity is None or confirm_identity())
                 and self.canonical_identity_reader(account) == identity
                 and self.activation.get(row["generation_id"]) == witness
             )
@@ -276,7 +279,8 @@ class SQLiteAnalyticsProjectionStore:
             "SELECT * FROM projection_generations WHERE creator_account_id=? AND status='active'", (partition,),
         ).fetchone()
 
-    def _startup_projection(self, account, identity, clock, *, materialize, cancellation_check=None):
+    def _startup_projection(self, account, identity, clock, *, materialize, cancellation_check=None,
+                            confirm_identity=None):
         """Share checked startup content while publication and storage bindings agree."""
         partition = account_ref(account)
         with self._startup_lock:
@@ -294,8 +298,12 @@ class SQLiteAnalyticsProjectionStore:
         with self.database.read() as connection:
             connection.execute("BEGIN")
             row = self._startup_active_row(connection, partition)
+            if (not materialize and row is not None and identity is not None
+                    and row["canonical_revision"] < identity.revision):
+                return None, None
             witness = self.activation.get(row["generation_id"]) if row is not None else None
-            if self._startup_live(connection, account, identity, clock, row, witness, candidate, first):
+            if self._startup_live(connection, account, identity, clock, row, witness, candidate, first,
+                                  confirm_identity):
                 current = candidate
                 if materialize:
                     projection = (AnalyticsProjection.model_validate_json(payload) if payload is not None
@@ -326,7 +334,7 @@ class SQLiteAnalyticsProjectionStore:
             live = self._startup_active_row(connection, partition)
             live_witness = self.activation.get(live["generation_id"]) if live is not None else None
             if current is None or not self._startup_live(connection, account, identity, clock, live, live_witness,
-                                                        current, first):
+                                                        current, first, confirm_identity):
                 return None, None
         startup_count("startup_materialization_hits")
         return current.receipt.generation_id, projection
@@ -335,13 +343,14 @@ class SQLiteAnalyticsProjectionStore:
     def open_analysis_predecessor(self, account, compatible_outputs, check):
         from app.analytics.graph_analysis_facts import descriptor_values, read_verified_conversation
         from app.analytics.projection_verification import read_projection_model
-        from app.analytics.validation_receipt import content_stamp
+        from app.analytics.validation_receipt import content_stamp, generation_binding
 
         partition = account_ref(account)
         with self.database.read() as connection:
             connection.execute("BEGIN")
             row = self._startup_active_row(connection, partition)
-            if row is None or row["graph_layout"] != "analysis":
+            if (row is None or row["graph_layout"] != "analysis"
+                    or connection._secured_file_identity != self._opening_file_identity):
                 yield None
                 return
             generation = row["generation_id"]
@@ -352,12 +361,17 @@ class SQLiteAnalyticsProjectionStore:
             with self._startup_lock:
                 entry = self._startup_projections.get(partition)
             if entry is None or not self._startup_verification_matches(connection, row, witness, entry[0]):
-                if content_stamp(connection) is None:
+                stamp = content_stamp(connection)
+                if stamp is None:
                     yield None
                     return
+                snapshot = generation, generation_binding(row), stamp, witness
+                clock = getattr(self, "_retention_clock", None) or _now
+                verified = self._currentness.checked_predecessor(partition, snapshot, clock)
                 try:
-                    values = recompute_generation(connection, generation, check=check, materialize_projection=False)
-                    verify_generation_values(row, values)
+                    if not verified:
+                        values = recompute_generation(connection, generation, check=check, materialize_projection=False)
+                        verify_generation_values(row, values)
                 except (ProjectionValidationError, GraphReferentialIntegrityError, ValueError):
                     yield None
                     return
@@ -494,10 +508,10 @@ class SQLiteAnalyticsProjectionStore:
         return published_snapshot(self, account_id, canonical_identity, budget, connection=connection)
 
     def projection_currentness(self, account_id, identity, revision, config, retention_clock,
-                               cancellation_check=None):
+                               cancellation_check=None, *, confirm_identity=None):
         return self._currentness.matches(
             self, account_id, identity, revision, config, retention_clock,
-            cancellation_check=cancellation_check,
+            cancellation_check=cancellation_check, confirm_identity=confirm_identity,
         )
 
     def get(
@@ -660,8 +674,7 @@ class SQLiteAnalyticsProjectionStore:
                     or projection_graph_digest(
                         projection.pipeline_revision, artifact.graph,
                         check=lambda: check_cancelled(cancellation_check),
-                    ) != projection.graph_digest
-                    or artifact.projection_digest(check=check) != projection.projection_digest):
+                    ) != projection.graph_digest):
                 raise ProjectionValidationError("analysis_graph_identity_invalid")
             with self.database.read() as connection:
                 current_row = connection.execute(

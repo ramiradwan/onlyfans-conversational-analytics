@@ -67,7 +67,8 @@ def read_context(resources, policy, request, *, cancellation_check=None):
             def verify(c, account, state, page):
                 return verify_neighbors(c, account, request, page, resources.report_clock(), budget)
 
-            result = read_report(resources, policy, budget, select, verify=verify, evidence=True, recheck_publication=True)
+            result = read_report(resources, policy, budget, select, verify=verify,
+                                 evidence_reference=request.reference, recheck_publication=True)
             oldest = min(item.reference.sent_at for item in result.items)
             expiry = min(entry.expires_at, oldest + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
             _accept(resources, expiry.timestamp(), evidence=True)
