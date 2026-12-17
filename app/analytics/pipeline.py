@@ -25,6 +25,8 @@ _RETENTION_CUTOFF: ContextVar[datetime | None] = ContextVar(
     "analytics_retention_cutoff", default=None
 )
 
+_REUSE_ANALYSIS: ContextVar[bool] = ContextVar("reuse_analysis", default=False)
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -33,17 +35,14 @@ from pydantic import ValidationError
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.generation_reference import GenerationReference
-from app.analytics.enrichment_cache import reuse_build
-from app.analytics.compact_graph import CompactArtifact, CompactGraph
-from app.analytics.conversation_reuse import ACTIVE_CONVERSATIONS, assemble, conversation_build
-from app.analytics.source_snapshot import SourceCatalog
+from app.analytics.graph_analysis_facts import AnalysisArtifact, build_analysis
 from app.analytics.errors import (
     CanonicalAccountNotFound,
     CanonicalRevisionChanged,
     CanonicalStateInvalid,
 )
 from app.analytics.graph_projection import RelationshipGraphProjector
-from app.analytics.shared_graph import (
+from app.analytics.graph_digest import (
     GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
     projection_graph_digest,
 )
@@ -146,10 +145,6 @@ class AnalyticsPipeline:
         graph_projector: RelationshipGraphProjector | None = None,
         max_revision_retries: int = 3,
         clock: Callable[[], datetime] = utc_now,
-        reuse_enrichment: bool = True,
-        reuse_conversations: bool = True,
-        compact_graph: bool = True,
-        _generation_layout: str = "graph",
     ) -> None:
         if max_revision_retries <= 0:
             raise ValueError("max_revision_retries must be positive")
@@ -189,23 +184,31 @@ class AnalyticsPipeline:
         self.graph_projector = graph_projector or RelationshipGraphProjector()
         self.max_revision_retries = max_revision_retries
         self._retention_clock = clock
-        self.reuse_enrichment = reuse_enrichment
-        self.reuse_conversations = reuse_conversations
-        self.compact_graph = compact_graph
-        if _generation_layout not in {"graph", "analysis"}:
-            raise ValueError("projection_graph_layout_invalid")
-        self._generation_layout = _generation_layout
+        self._uses_analysis_facts = (
+            callable(getattr(self.projections, "stage_built_artifact", None))
+            and type(self.graph_projector) is RelationshipGraphProjector
+            and type(self.enrichment) is EnrichmentStage
+        )
         self.pipeline_revision = (
             f"analytics.pipeline.v3+{self.enrichment.revision}"
             "+graph.relationship.v1+enrichment.units.v1"
             "+participant-message-kind.v1"
             f"+{GRAPH_SEGMENT_ROOT_PIPELINE_REVISION}"
         )
-        self.pipeline_config_digest = stable_config_digest(
+        self.pipeline_config_digest = self._configuration_digest(self.pipeline_revision, self.enrichment.config_digest)
+        self._account_locks: dict[str, tuple[RLock, int]] = {}
+        self._account_locks_guard = RLock()
+        self._direct_publication_capability = secrets.token_hex(32)
+        from app.analytics.pending_questions import PendingQuestions
+        self._pending_questions = PendingQuestions()
+
+    @staticmethod
+    def _configuration_digest(revision, enrichment_config_digest):
+        return stable_config_digest(
             name="analytics_pipeline",
-            revision=self.pipeline_revision,
+            revision=revision,
             config={
-                "enrichment_config_digest": self.enrichment.config_digest,
+                "enrichment_config_digest": enrichment_config_digest,
                 "graph_projector": "relationship_graph.v1",
                 "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
                 "timestamp_policy": "aware_utc_stable_source_order",
@@ -214,11 +217,19 @@ class AnalyticsPipeline:
                 "historical_derivation_provenance": HISTORICAL_DERIVATION_SCHEMA,
             },
         )
-        self._account_locks: dict[str, tuple[RLock, int]] = {}
-        self._account_locks_guard = RLock()
-        self._direct_publication_capability = secrets.token_hex(32)
-        from app.analytics.pending_questions import PendingQuestions
-        self._pending_questions = PendingQuestions()
+
+    def reusable_analysis_outputs(self, previous):
+        stage = self.enrichment
+        descriptors = previous.analyzers
+        revision = self.pipeline_revision.replace(stage.revision, stage.revision_for(descriptors), 1)
+        if (previous.pipeline_revision != revision or previous.pipeline_config_digest !=
+                self._configuration_digest(revision, stage.config_digest_for(descriptors))):
+            return (False, False, False)
+        return tuple(policy is not None and stage._descriptor(analyzer) == old.model_copy(update={
+            'analyzed_sample_count': 0, 'eligible_sample_count': 0, 'sample_coverage': None,
+            'mean_confidence': None, 'unavailable_reason': None,
+        }) for analyzer, old, policy in zip((stage.sentiment, stage.topics_entities, stage.engagement),
+                                           descriptors, stage._input_policies, strict=True))
 
     @contextmanager
     def _account_lock(self, creator_account_id: str, *,
@@ -261,9 +272,7 @@ class AnalyticsPipeline:
 
     def _capture_source(self, account_id, cancellation_check):
         capture = getattr(self.source, "analytics_snapshot", None)
-        if (callable(capture) and callable(getattr(self.projections, "load_conversation_fragment", None))
-                and type(self.graph_projector) is RelationshipGraphProjector
-                and type(self.enrichment) is EnrichmentStage
+        if (callable(capture) and self._uses_analysis_facts
                 and all(self.enrichment._input_policies)):
             self.enrichment.validate_configuration()
             return capture(account_id, cancellation_check=cancellation_check)
@@ -283,7 +292,7 @@ class AnalyticsPipeline:
 
     def _candidate(
         self,
-        artifact: RebuildArtifact,
+        artifact: RebuildArtifact | AnalysisArtifact,
         *,
         creator_account_id: str,
         canonical_snapshot: CanonicalIdentity,
@@ -298,7 +307,8 @@ class AnalyticsPipeline:
         reference = None
         reader = None
         if staged_generation_id is not None and getattr(self.projections, "generation_references_supported", lambda: False)():
-            reference = GenerationReference.from_projection(projection, staged_generation_id, publication_epoch)
+            reference = GenerationReference.from_projection(projection, staged_generation_id, publication_epoch,
+                first_source_at=projection.creator_metrics.active_from if isinstance(artifact, AnalysisArtifact) else None)
             self.projections.check_generation_reference(creator_account_id, reference)
             reader = lambda: self._read_reference(creator_account_id, reference)
         return ProjectionCandidate(
@@ -346,9 +356,7 @@ class AnalyticsPipeline:
             raise CanonicalAccountNotFound()
         with self._account_lock(creator_account_id):
             predecessor_reader = getattr(self.projections, "predecessor_update_reuse_prepared", None)
-            layout_predecessor = self._layout_upgrade_predecessor(creator_account_id)
-            full_rebuild = full_rebuild or layout_predecessor is not None
-            force = force or full_rebuild or self._requires_integrity_upgrade(creator_account_id)
+            force = force or full_rebuild
             for attempt in range(1, self.max_revision_retries + 1):
                 check_cancelled(cancellation_check)
                 account = self._capture_source(creator_account_id, cancellation_check)
@@ -370,7 +378,7 @@ class AnalyticsPipeline:
                     self.projections.clear(creator_account_id)
                     current = None
                 existing = current
-                if existing is None and not verified_predecessor and self._generation_layout != "analysis":
+                if existing is None and not verified_predecessor and not self._uses_analysis_facts:
                     existing = self.projections.get(creator_account_id)
                 graph_revision = (None if force else self.graph.partition_revision(
                     account_ref(creator_account_id)
@@ -412,28 +420,12 @@ class AnalyticsPipeline:
                 if existing is None and callable(next_generation):
                     generation = next_generation(creator_account_id)
                 try:
-                    with reuse_build(self.projections, creator_account_id,
-                            self._retention_clock, cancellation_check,
-                            enabled=self.reuse_enrichment and not full_rebuild
-                            and self._generation_layout == "graph") as reuse, conversation_build(
-                                self.projections, creator_account_id,
-                                compact=self.compact_graph,
-                                reuse=not full_rebuild and self._generation_layout == "graph",
-                            ) as conversation_state:
-                        conversation_state.reuse_analysis = not full_rebuild
+                    with self._analysis_reuse(not full_rebuild):
                         if cancellation_check is None:
-                            artifact = self._build(
-                                creator_account_id,
-                                account,
-                                projection_generation=generation,
-                            )
+                            artifact = self._build(creator_account_id, account, projection_generation=generation)
                         else:
-                            artifact = self._build(
-                                creator_account_id,
-                                account,
-                                projection_generation=generation,
-                                cancellation_check=cancellation_check,
-                            )
+                            artifact = self._build(creator_account_id, account, projection_generation=generation,
+                                                   cancellation_check=cancellation_check)
                 except CanonicalRevisionChanged:
                     continue
                 check_cancelled(cancellation_check)
@@ -442,47 +434,18 @@ class AnalyticsPipeline:
                 ):
                     continue
                 check_cancelled(cancellation_check)
-                if layout_predecessor is not None and current is not None and (
-                    current.pipeline_revision == self.pipeline_revision
-                    and current.pipeline_config_digest == self.pipeline_config_digest
-                    and (current.graph_digest != artifact.projection.graph_digest
-                         or current.projection_digest != artifact.projection.projection_digest)
-                ):
-                    raise ProjectionRevisionConflict("analysis layout rebuild differs from its verified predecessor")
                 if publication_epoch is None:
                     publication_epoch = self.open_publication_epoch(
                         f"direct-pipeline-{id(self):x}"
                     )
-                stage = self.projections.stage_artifact
-                if type(self.graph_projector) is RelationshipGraphProjector and type(self.enrichment) is EnrichmentStage:
-                    stage = getattr(self.projections, "stage_built_artifact", stage)
-                enrichment_units = tuple(conversation_state.enrichment_units)
-                enrichment_units_complete = (
-                    bool(enrichment_units)
-                    and len(enrichment_units)
-                        == len(artifact.projection.conversation_metrics)
-                    and sum(unit.header.message_count for unit in enrichment_units)
-                        == artifact.projection.creator_metrics.message_count
-                )
+                stage = (self.projections.stage_built_artifact if isinstance(artifact, AnalysisArtifact)
+                         else self.projections.stage_artifact)
                 staged_generation_id = stage(
                     artifact,
                     creator_account_id=creator_account_id,
                     canonical_identity=account_identity,
                     publication_epoch=publication_epoch,
                     cancellation_check=cancellation_check,
-                    **({"analysis_facts": conversation_state.analysis_facts}
-                       if self._generation_layout == "analysis" else {}),
-                    **({"layout_predecessor": layout_predecessor} if layout_predecessor is not None else {}),
-                    **({"enrichment_entries": tuple(reuse.entries.values())}
-                       if reuse and not enrichment_units_complete else {}),
-                    **({"conversation_pages": tuple(conversation_state.page_sets)}
-                       if conversation_state.page_sets else {}),
-                    **({"conversation_graph_units": tuple(conversation_state.graph_units)}
-                       if conversation_state.graph_units else {}),
-                    **({"conversation_enrichment_units": enrichment_units}
-                       if enrichment_units else {}),
-                    **({"conversation_fragments": tuple(conversation_state.entries)}
-                       if conversation_state.entries else {}),
                 )
                 try:
                     check_cancelled(cancellation_check)
@@ -675,20 +638,6 @@ class AnalyticsPipeline:
             lambda: source_identity(self.source, creator_account_id),
         )
 
-    def _requires_integrity_upgrade(self, creator_account_id):
-        required = getattr(self.projections, "integrity_upgrade_required", None)
-        return bool(self.compact_graph and self.reuse_conversations and self.reuse_enrichment
-            and type(self.graph_projector) is RelationshipGraphProjector
-            and type(self.enrichment) is EnrichmentStage
-            and callable(required) and required(creator_account_id))
-
-    def _layout_upgrade_predecessor(self, account_id):
-        if self._generation_layout == "analysis":
-            return self.projections.layout_upgrade_predecessor(
-                account_id, self.pipeline_revision, self.pipeline_config_digest,
-            )
-        return None
-
     def prepare_questions(self, creator_account_id: str, requested_revision: int,
                           *, cancellation_check=None) -> bool:
         """Share preparation for an account without holding a request open."""
@@ -702,76 +651,17 @@ class AnalyticsPipeline:
         """Prepare identity before reporting readiness, without a question budget."""
         prepare = getattr(self.source, "prepare_question_identity", None)
         check_cancelled(cancellation_check)
-        if self._layout_upgrade_predecessor(creator_account_id) is not None:
-            return False
-        if not callable(prepare):
-            return self.projection_is_current(creator_account_id, requested_revision)
+
         def read():
             check_cancelled(cancellation_check)
+            if not callable(prepare):
+                return source_identity(self.source, creator_account_id)
             with startup_span("startup.canonical_identity", account_ref=account_ref(creator_account_id)):
                 return prepare(creator_account_id, cancellation_check=cancellation_check)
 
-        restore = getattr(self.projections, "prepare_update_reuse", None)
-        prepared_reader = getattr(self.projections, "update_reuse_prepared", None)
-        predecessor_reader = getattr(
-            self.projections, "predecessor_update_reuse_prepared", None
+        return self._projection_currentness_with_identity(
+            creator_account_id, requested_revision, read, cancellation_check=cancellation_check,
         )
-        snapshot = getattr(self.source, "analytics_snapshot", None)
-        from app.analytics.graph_projection import RelationshipGraphProjector
-        reuse_capable = bool(
-            self._generation_layout == "graph" and self.reuse_conversations and self.reuse_enrichment
-            and type(self.graph_projector) is RelationshipGraphProjector
-            and callable(prepared_reader) and callable(restore) and callable(snapshot)
-        )
-        current = None
-        identity = read()
-        if identity is None or identity.revision < requested_revision:
-            return False
-        if reuse_capable and prepared_reader(creator_account_id, identity):
-            current = self._projection_currentness_with_identity(
-                creator_account_id, requested_revision, read,
-                cancellation_check=cancellation_check,
-            )
-        elif (reuse_capable and callable(predecessor_reader)
-                and predecessor_reader(
-                    creator_account_id, identity, self.pipeline_revision,
-                    self.pipeline_config_digest, self._retention_clock,
-                )):
-            # A normal new revision can reuse the already verified active
-            # predecessor directly.  It is not current for the new identity, so
-            # return false and let the scheduler build; do not run the restart
-            # recovery verifier just to recreate proof state already resident.
-            current = False
-        elif reuse_capable:
-            # Recovery independently verifies the active generation and source
-            # binding. Do not materialize the same generation once for
-            # currentness and then recompute it a second time for reuse.
-            from app.analytics.recovered_reuse import expected_units
-            catalog = snapshot(creator_account_id, cancellation_check=cancellation_check)
-            if catalog.identity.revision < requested_revision:
-                return False
-            check = lambda: check_cancelled(cancellation_check)
-            def source_current(projection=None, *, source_due_at=None):
-                if (projection is None or projection.pipeline_revision != self.pipeline_revision
-                        or projection.pipeline_config_digest != self.pipeline_config_digest):
-                    return False
-                live = (source_due_at > self._retention_clock()
-                        if source_due_at is not None else not self._expired(projection))
-                return live and read() == catalog.identity
-            prepared = restore(creator_account_id, catalog,
-                lambda projection, refs: expected_units(self, creator_account_id, catalog,
-                    projection, refs, cancellation_check), check, source_current)
-            if prepared is not None:
-                current = bool(prepared) and read() == catalog.identity
-        if current is None:
-            current = self._projection_currentness_with_identity(
-                creator_account_id, requested_revision, read,
-                cancellation_check=cancellation_check,
-            )
-        check_cancelled(cancellation_check)
-        # Preparation does not write or bypass licensed build admission. The
-        # scheduler requests the existing owned build/publication path instead.
-        return bool(current) and not self._requires_integrity_upgrade(creator_account_id)
 
     def _projection_currentness_with_identity(self, creator_account_id, requested_revision, read,
                                               *, cancellation_check=None):
@@ -856,6 +746,15 @@ class AnalyticsPipeline:
 
         return self.project_account(creator_account_id, force=True)
 
+    @staticmethod
+    @contextmanager
+    def _analysis_reuse(enabled):
+        token = _REUSE_ANALYSIS.set(enabled)
+        try:
+            yield
+        finally:
+            _REUSE_ANALYSIS.reset(token)
+
     @startup_timed('startup.product_build', 'product_builds')
     def _build(
         self,
@@ -864,7 +763,7 @@ class AnalyticsPipeline:
         *,
         projection_generation: int,
         cancellation_check: CancellationCheck | None = None,
-    ) -> RebuildArtifact:
+    ) -> RebuildArtifact | AnalysisArtifact:
         token = _RETENTION_CUTOFF.set(
             historical_retention_cutoff(self._retention_clock())
         )
@@ -885,22 +784,14 @@ class AnalyticsPipeline:
         *,
         projection_generation: int,
         cancellation_check: CancellationCheck | None = None,
-    ) -> RebuildArtifact:
+    ) -> RebuildArtifact | AnalysisArtifact:
         check_cancelled(cancellation_check)
-        selected_facts = self._generation_layout == "analysis"
-        if selected_facts:
-            from app.analytics.graph_analysis_facts import build_analysis
-
-            state = ACTIVE_CONVERSATIONS.get()
+        if self._uses_analysis_facts:
             facts, enrichments, conversation_metrics, nodes = build_analysis(
-                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check, state.reuse_analysis,
+                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check, _REUSE_ANALYSIS.get(),
             )
-            state.analysis_facts = facts
             edges = None
             graph_summary = nodes.summary(account.view_revision)
-        elif isinstance(account, SourceCatalog):
-            enrichments, conversation_metrics, nodes, edges, graph_summary = assemble(
-                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check)
         else:
             conversations = self._canonical_conversations(
                 account,
@@ -929,7 +820,7 @@ class AnalyticsPipeline:
             creator_account_id, conversation_metrics
         )
         check_cancelled(cancellation_check)
-        if not selected_facts and not isinstance(account, SourceCatalog):
+        if not self._uses_analysis_facts:
             nodes, edges, graph_summary = self.graph_projector.project(
                 creator_account_id,
                 account.view_revision,
@@ -939,7 +830,6 @@ class AnalyticsPipeline:
                 cancellation_check=cancellation_check,
             )
         check_cancelled(cancellation_check)
-        streamed_enrichments = callable(getattr(enrichments, "iter_canonical_records", None))
         projection = AnalyticsProjection(
             pipeline_revision=self.pipeline_revision,
             pipeline_config_digest=self.pipeline_config_digest,
@@ -958,26 +848,25 @@ class AnalyticsPipeline:
                 start=creator_metrics.active_from,
                 end=creator_metrics.active_until,
             ),
-            message_enrichments=[] if streamed_enrichments else enrichments,
+            message_enrichments=[] if self._uses_analysis_facts else enrichments,
             conversation_metrics=conversation_metrics,
             creator_metrics=creator_metrics,
             graph=graph_summary,
             projection_digest="sha256:" + "0" * 64,
         )
-        if streamed_enrichments:
-            projection = projection.model_copy(update={"message_enrichments": enrichments})
-        projection = projection.model_copy(
-            update={"pipeline_identity_digest": pipeline_identity_digest(projection)}
-        )
+        projection = projection.model_copy(update={"pipeline_identity_digest": pipeline_identity_digest(projection)})
+        check = lambda: check_cancelled(cancellation_check)
+        if self._uses_analysis_facts:
+            artifact = AnalysisArtifact(projection, nodes, facts)
+            projection = projection.model_copy(update={"projection_digest": artifact.projection_digest(check=check)})
+            check()
+            return AnalysisArtifact(projection, nodes, facts)
         from app.analytics.projection_encoding import projection_digest
 
         projection = projection.model_copy(update={
-            "projection_digest": projection_digest(projection,
-                check=lambda: check_cancelled(cancellation_check))
+            "projection_digest": projection_digest(projection, check=check)
         })
-        check_cancelled(cancellation_check)
-        if selected_facts or isinstance(nodes, CompactGraph) or getattr(nodes, "compact_graph", False):
-            return CompactArtifact(projection, nodes)
+        check()
         return RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
 
     def _artifact(
@@ -1085,10 +974,5 @@ def rebuild_projection(
 ) -> RebuildArtifact:
     """Functional rebuild entry point for jobs and tests."""
 
-    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
-    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
-
-    sqlite_stores = (SQLiteAnalyticsProjectionStore, LazySQLiteAnalyticsProjectionStore)
-    layout = "analysis" if isinstance(projections, sqlite_stores) else "graph"
-    pipeline = AnalyticsPipeline(source, projections=projections, graph=graph, _generation_layout=layout)
+    pipeline = AnalyticsPipeline(source, projections=projections, graph=graph)
     return pipeline.rebuild_account(creator_account_id).artifact

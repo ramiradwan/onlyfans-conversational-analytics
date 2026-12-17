@@ -18,8 +18,7 @@ pytestmark = [pytest.mark.ci_tier("fast")]
 
 def make_bundle(case=None):
     source = SyntheticSource(case or load_cases("no-later-reply")[0])
-    artifact = AnalyticsPipeline(source, clock=lambda: source.now,
-                                 compact_graph=False).rebuild_account(source.account).artifact
+    artifact = AnalyticsPipeline(source, clock=lambda: source.now).rebuild_account(source.account).artifact
     return source, bundle_from_artifact(source, artifact)
 
 

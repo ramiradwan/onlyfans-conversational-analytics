@@ -18,6 +18,7 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 @pytest.fixture
 def fixture(tmp_path):
     value = make_fixture(tmp_path)
+
     yield value
     cleanup(value)
 
@@ -29,9 +30,7 @@ def observed_validation(fixture, monkeypatch):
     return observed
 
 
-@pytest.mark.parametrize('shared', [False, True])
-def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch, shared):
-    fixture.stores.projections.reuse_graph_content = shared
+def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch):
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     assert candidate.staged_generation_id in fixture.stores.projections._validation_receipts.entries
     observed = observed_validation(fixture, monkeypatch)
@@ -75,15 +74,15 @@ def test_changed_stored_content_never_uses_an_old_receipt(fixture, stage, target
             return
         with fixture.stores.database.transaction() as db:
             if target == 'node':
-                db.execute('DROP TRIGGER graph_node_content_immutable')
-                db.execute("UPDATE graph_node_content SET properties_json=json_set(properties_json,'$.character_count',999) WHERE kind='message'")
+                db.execute('DROP TRIGGER analysis_messages_immutable')
+                db.execute('''UPDATE analysis_messages SET character_count=character_count+1
+                    WHERE block_id IN (SELECT block_id FROM generation_analysis_blocks WHERE generation_id=?)''',
+                    (generation,))
             else:
-                db.execute('DROP TRIGGER conversation_enrichment_units_immutable')
-                db.execute("""UPDATE conversation_enrichment_units
-                    SET canonical_digest=? WHERE creator_account_id=(
-                        SELECT creator_account_id FROM projection_generations
-                        WHERE generation_id=?
-                    )""", ('0' * 64, generation))
+                db.execute('DROP TRIGGER projection_document_update_blocked')
+                db.execute('''UPDATE analytics_projections
+                    SET document_json=json_set(document_json,'$.creator_metrics.active_from',NULL)
+                    WHERE generation_id=?''', (generation,))
     fixture.stores.projections.crash_hook = tamper
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     with pytest.raises(ProjectionValidationError):
@@ -162,7 +161,7 @@ def test_every_tracking_trigger_is_required(fixture):
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
             f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 101
+        assert len(names) == 39
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)

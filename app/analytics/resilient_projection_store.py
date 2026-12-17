@@ -228,9 +228,6 @@ class LazySQLiteAnalyticsProjectionStore:
     def generation_references_supported(self) -> bool:
         return self._read("generation_references_supported", None)
 
-    def conversation_enrichment_units_supported(self) -> bool:
-        return self._read("conversation_enrichment_units_supported", None)
-
     def check_generation_reference(self, account_id, reference):
         return self._read("check_generation_reference", account_id, account_id, reference)
 
@@ -239,22 +236,6 @@ class LazySQLiteAnalyticsProjectionStore:
 
     def open_analysis_predecessor(self, account_id, *args):
         return self._available_store(account_id).open_analysis_predecessor(account_id, *args)
-
-    def open_conversation_fragments(self, account_id):
-        return self._available_store(account_id).open_conversation_fragments(account_id)
-
-    def load_conversation_fragment(self, account_id, *args, **kwargs):
-        return self._read("load_conversation_fragment", account_id, account_id, *args, **kwargs)
-
-    def load_enrichment_entries(self, account_id, keys, **kwargs):
-        return self._read("load_enrichment_entries", account_id, account_id, keys, **kwargs)
-
-    def load_conversation_enrichment_entries(self, account_id, *args, **kwargs):
-        return self._read("load_conversation_enrichment_entries", account_id,
-                          account_id, *args, **kwargs)
-
-    def load_enrichment_unit_contents(self, account, unit_ids):
-        return self._read("load_enrichment_unit_contents", None, account, unit_ids)
 
     def question_pricing(self, account_id, snapshot, references, budget):
         return self._read("question_pricing", account_id, account_id, snapshot, references, budget)
@@ -346,12 +327,6 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise
             self._mark_failed(store, account_id, quarantine=_requires_quarantine(error))
             raise ProjectionStorageUnavailable() from None
-
-    def prepare_update_reuse(self, account, *args):
-        return self._read("prepare_update_reuse", account, account, *args)
-
-    def update_reuse_prepared(self, account, identity):
-        return self._read("update_reuse_prepared", account, account, identity)
 
     def predecessor_update_reuse_prepared(self, account, *args):
         return self._read("predecessor_update_reuse_prepared", account, account, *args)
@@ -451,12 +426,6 @@ class LazySQLiteAnalyticsProjectionStore:
 
     def clear(self, creator_account_id: str) -> None:
         self._write("clear", creator_account_id, creator_account_id)
-
-    def integrity_upgrade_required(self, account_id):
-        return self._read("integrity_upgrade_required", account_id, account_id)
-
-    def layout_upgrade_predecessor(self, account_id, revision, config):
-        return self._read("layout_upgrade_predecessor", account_id, account_id, revision, config)
 
     def passive_wal_checkpoint(self):
         return self._write("passive_wal_checkpoint", None)

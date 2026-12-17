@@ -132,13 +132,11 @@ def test_node_identity_and_kind_are_validated():
             node_bytes(row, ACCOUNT)
 
 
-@pytest.mark.parametrize("shared", [True, False])
-def test_verification_matches_materialized_graph_without_model_allocation(tmp_path, monkeypatch, shared):
+def test_verification_matches_materialized_graph_without_model_allocation(tmp_path, monkeypatch):
     from app.analytics.graph_verification import verify_graph_rows
     from app.analytics import sqlite_graph_store
     from tests.continuous_analytics_fixture import ACCOUNT as SOURCE, make_fixture, cleanup
-    fixture = make_fixture(tmp_path)
-    fixture.stores.projections.reuse_graph_content = shared
+    fixture = make_fixture(tmp_path, owned=True)
     try:
         expected = fixture.pipeline.project_account(SOURCE).artifact
         generation = fixture.stores.database.active_generation(SOURCE).generation_id

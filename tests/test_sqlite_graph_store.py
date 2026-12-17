@@ -970,8 +970,8 @@ def test_populated_projection_v2_metric_upgrade_discards_legacy_rows_and_restart
         assert connection.execute("PRAGMA user_version").fetchone()[0] == (
             load_migration_catalog(source_catalog)[-1].version
         )
-        assert connection.execute("SELECT COUNT(*) FROM conversation_fragments").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM enrichment_reuse").fetchone()[0] == 0
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_fragments'").fetchone() is None
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='enrichment_reuse'").fetchone() is None
         assert connection.execute(
             "SELECT COUNT(*) FROM graph_algorithm_metrics"
         ).fetchone()[0] == 0
@@ -1052,8 +1052,8 @@ def test_populated_projection_v1_metric_upgrade_through_v5_is_restart_safe(
         assert connection.execute("PRAGMA user_version").fetchone()[0] == (
             load_migration_catalog(source_catalog)[-1].version
         )
-        assert connection.execute("SELECT COUNT(*) FROM conversation_fragments").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM enrichment_reuse").fetchone()[0] == 0
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_fragments'").fetchone() is None
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='enrichment_reuse'").fetchone() is None
         assert connection.execute(
             "SELECT COUNT(*) FROM graph_algorithm_metrics"
         ).fetchone()[0] == 0

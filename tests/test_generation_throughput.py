@@ -53,7 +53,7 @@ def test_artifact_returns_the_records_validated_in_one_snapshot(fixture, monkeyp
 
 @pytest.mark.parametrize('published', [False, True])
 def test_candidate_endpoint_validation_does_not_depend_on_full_file_scan(fixture, published):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     if published:
         fixture.pipeline.publish_candidate(candidate)
@@ -69,7 +69,7 @@ def test_candidate_endpoint_validation_does_not_depend_on_full_file_scan(fixture
 
 
 def test_corrupt_pending_graph_is_refused_at_activation(fixture):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     from app.analytics.sqlite_projection_store import ProjectionValidationError
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     with fixture.stores.database.read() as db:

@@ -92,7 +92,7 @@ Manual CI run `44500582946` at exact stack source `3e728205d5d9cd235c09d53aa3751
 
 A cancelled historical worker benchmark on B1 used a protected production check name. Benchmark jobs now have distinct `bench-` check names; production check names remain unchanged. The initial browser response-read timing correction passed this hosted run but failed one of two local repeats, so it is insufficient as a deterministic fix. The follow-up captures a single real UI-triggered response from the isolated Brain before returning that same response to Chromium, preserving status, no-store, CSRF, exact body and UI assertions; no retry or timeout increase is introduced.
 
-The integrated run's four Linux analytics reports contained 5,293 selected nodes across 255 files, with measured parent-phase sums of 880 / 1,005 / 998 / 1,699 seconds. A minimal offline reassignment moves `test_analytics_closure_collectors.py` (4 to 1), `test_nlp_read_projection.py` (4 to 3), and `test_conversation_graph_receipts.py` (4 to 2). Predicted phase sums are 1,172 / 1,121 / 1,143 / 1,144 seconds; this is a 31% reduction of maximum phase-work, not a measured wall-clock improvement. Keep this as a separate follow-up experiment after integrated rollout rather than invalidate the successful partition qualification.
+The integrated run's four Linux analytics reports contained 5,293 selected nodes across 255 files, with measured parent-phase sums of 880 / 1,005 / 998 / 1,699 seconds. A minimal offline reassignment moves `test_analytics_closure_collectors.py` (4 to 1), `test_nlp_read_projection.py` (4 to 3), and the former conversation graph receipt suite (4 to 2). Predicted phase sums are 1,172 / 1,121 / 1,143 / 1,144 seconds, a 31% reduction in maximum modeled phase work. Wall-clock impact remains unmeasured. Keep this as a separate follow-up experiment after integrated rollout rather than invalidate the successful partition qualification.
 
 
 ## Follow-up: serial-aware Linux integration balancing
@@ -103,7 +103,7 @@ The selected five whole-file moves are:
 
 | File | From | To |
 |---|---:|---:|
-| `test_prefix_update_attribution.py` | 4 | 1 |
+| Former prefix attribution suite | 4 | 1 |
 | `test_analytics_closure_collectors.py` | 4 | 3 |
 | `test_text_analysis_retention_lifecycle.py` | 2 | 1 |
 | `test_final_visibility_runtime.py` | 2 | 4 |

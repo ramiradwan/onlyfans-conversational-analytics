@@ -199,7 +199,7 @@ def test_header_validation_tracks_public_field_constraints():
 @pytest.mark.parametrize('shared', [False, True])
 def test_publication_gates_stream_and_explicit_reads_remain_complete(tmp_path, monkeypatch, shared):
     fixture = make_fixture(tmp_path)
-    fixture.stores.projections.reuse_graph_content = shared
+    fixture.pipeline._uses_analysis_facts = shared
     try:
         with monkeypatch.context() as patch:
             forbidden = Mock(side_effect=AssertionError('full projection reconstructed'))
@@ -218,7 +218,7 @@ def test_publication_gates_stream_and_explicit_reads_remain_complete(tmp_path, m
 def test_streamed_metadata_and_full_projection_verify_identical_stored_content(tmp_path, shared):
     from app.analytics.sqlite_projection_store import recompute_generation
     fixture = make_fixture(tmp_path)
-    fixture.stores.projections.reuse_graph_content = shared
+    fixture.pipeline._uses_analysis_facts = shared
     try:
         artifact = fixture.pipeline.project_account(ACCOUNT).artifact
         generation = fixture.stores.database.active_generation(ACCOUNT).generation_id
@@ -230,8 +230,11 @@ def test_streamed_metadata_and_full_projection_verify_identical_stored_content(t
             assert {k: v for k, v in full.items() if k != 'projection'} == {
                 k: v for k, v in bounded.items() if k != 'projection'}
             assert full['projection'] == artifact.projection
-            assert bounded['projection'].model_dump(mode='json') == artifact.projection.model_dump(
-                mode='json', exclude=set(module._ARRAYS))
+            if shared:
+                assert bounded['projection'] == artifact.projection.model_copy(update={'message_enrichments': []})
+            else:
+                assert bounded['projection'].model_dump(mode='json') == artifact.projection.model_dump(
+                    mode='json', exclude=set(module._ARRAYS))
             with pytest.raises(ValueError, match='projection_materialization_required'):
                 recompute_generation(db, generation, materialize_graph=True, materialize_projection=False)
     finally:
@@ -246,20 +249,14 @@ def test_changed_last_record_cannot_pass_activation(tmp_path, stage):
         def corrupt(phase, generation):
             if phase == stage:
                 with fixture.stores.database.transaction() as db:
-                    if ENRICHMENT_UNIT_PIPELINE_REVISION in fixture.pipeline.pipeline_revision:
-                        db.execute('DROP TRIGGER conversation_enrichment_units_immutable')
-                        db.execute("""UPDATE conversation_enrichment_units
-                            SET canonical_digest=?
-                            WHERE (creator_account_id,unit_id) IN (
-                                SELECT creator_account_id,unit_id
-                                FROM conversation_enrichment_refs
-                                WHERE generation_id=?
-                                ORDER BY ordinal DESC LIMIT 1
-                            )""", ('0' * 64, generation))
-                    else:
-                        db.execute('DROP TRIGGER projection_document_update_blocked')
-                        db.execute("""UPDATE analytics_projections SET document_json=json_set(document_json,
-                            '$.message_enrichments[#-1].source_ordinal',999999) WHERE generation_id=?""", (generation,))
+                    db.execute('DROP TRIGGER analysis_messages_immutable')
+                    changed = db.execute("""UPDATE analysis_messages SET character_count=character_count+1
+                        WHERE (block_id,slot) = (
+                            SELECT s.block_id,m.slot FROM generation_analysis_blocks s
+                            JOIN analysis_messages m USING(block_id) WHERE s.generation_id=?
+                            ORDER BY s.conversation_ordinal DESC,s.block_ordinal DESC,m.slot DESC LIMIT 1
+                        )""", (generation,))
+                    assert changed.rowcount == 1
         fixture.stores.projections.crash_hook = corrupt
         candidate = fixture.pipeline.build_candidate(ACCOUNT)
         with pytest.raises(ProjectionValidationError):
@@ -415,7 +412,7 @@ def test_retained_generation_strictly_verifies_projection_document(tmp_path):
 
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
-            reuse_enrichment=False, reuse_conversations=False, _generation_layout="graph") as fixture:
+            layout="owned") as fixture:
         with fixture.stores.projections.database.transaction() as db:
             row = db.execute("SELECT generation_id,document_json FROM analytics_projections").fetchone()
             original = projection_document(fixture.artifacts[ACCOUNT].projection)
@@ -423,11 +420,8 @@ def test_retained_generation_strictly_verifies_projection_document(tmp_path):
             assert duplicate != original
             db.execute("CREATE TEMP TABLE analytics_projections AS SELECT * FROM main.analytics_projections")
             db.execute("UPDATE temp.analytics_projections SET document_json=?", (duplicate,))
-            db.execute("CREATE TEMP TABLE conversation_enrichment_refs AS "
-                       "SELECT * FROM main.conversation_enrichment_refs WHERE 0")
             with pytest.raises(ValueError, match="projection_duplicate_key"):
-                storage.recompute_generation(db, row["generation_id"], materialize_projection=False,
-                                             retain_projection=True)
+                storage.recompute_generation(db, row["generation_id"], materialize_projection=False)
 
 
 def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
@@ -436,7 +430,7 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
     from app.analytics.factory import create_analytics_stores
     from app.models.analytics import RebuildArtifact
 
-    fixture = make_fixture(tmp_path)
+    fixture = make_fixture(tmp_path, owned=True)
     store = fixture.stores.projections
     try:
         original = fixture.pipeline._build(ACCOUNT, fixture.source.account_read_model(ACCOUNT), projection_generation=1)
@@ -448,8 +442,7 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
         store.replace_artifact(RebuildArtifact(projection=projection, nodes=original.nodes, edges=original.edges),
             creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
         with store.database.read() as db:
-            assert not db.execute("SELECT 1 FROM conversation_enrichment_refs r "
-                                  "JOIN projection_generations g USING(generation_id) WHERE g.status='active'").fetchone()
+            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == 'graph'
         store.close()
         store = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
             activation=fixture.repositories.projection_activation, canonical_identity_reader=fixture.source.read_identity,

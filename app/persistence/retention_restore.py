@@ -292,10 +292,9 @@ def _projection_retention_is_current(
         )
     }
     canonical_messages = {
-        analytics_message_ref(
+        (
             str(row["creator_account_id"]),
-            str(row["chat_id"]),
-            str(row["message_id"]),
+            analytics_message_ref(str(row["creator_account_id"]), str(row["chat_id"]), str(row["message_id"])),
         )
         for row in canonical.execute(
             """
@@ -306,7 +305,7 @@ def _projection_retention_is_current(
     }
     for row in projection.execute(
         """
-        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision,p.document_json
+        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision
         FROM projection_generations g
         JOIN analytics_projections p
           ON p.generation_id=g.generation_id
@@ -314,7 +313,8 @@ def _projection_retention_is_current(
         WHERE g.status='active'
         """
     ):
-        if str(row["creator_account_id"]) not in accounts:
+        account = accounts.get(str(row["creator_account_id"]))
+        if account is None:
             return False
         from app.analytics.sqlite_projection_store import recompute_generation
 
@@ -335,7 +335,7 @@ def _projection_retention_is_current(
         if not document.pipeline_revision.startswith(BOUNDED_PIPELINE_PREFIX):
             return False
         for item in document.message_enrichments:
-            if _utc(item.sent_at) <= cutoff or item.message_ref not in canonical_messages:
+            if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
                 return False
     return True
 

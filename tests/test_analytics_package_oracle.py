@@ -6,7 +6,6 @@ import json
 import pytest
 
 from app.persistence.database import LocalSQLite
-from app.analytics.sqlite_projection_store import ProjectionValidationError
 from app.security.local_data_key import MASTER_KEY_FILENAME
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
 from tools import analytics_qualification_package_oracle as oracle
@@ -135,7 +134,7 @@ def test_oracle_does_not_trust_stored_projection_digest(packaged):
                    (reference.generation_id,))
         for row in triggers:
             db.execute(row[1])
-    with pytest.raises(ProjectionValidationError, match="conversation enrichment coverage differs"):
+    with pytest.raises(ValueError, match="analysis_creator_metrics_invalid"):
         oracle.verify_package(inputs, reference.generation_id, reference.source_revision, output)
     assert not output.exists()
 

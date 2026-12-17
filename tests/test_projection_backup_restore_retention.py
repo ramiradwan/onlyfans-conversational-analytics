@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from shutil import copyfile
 
 import pytest
 
@@ -12,11 +11,11 @@ from app.analytics.opaque_refs import message_ref
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
 from app.persistence.backup import backup_canonical_database, backup_projections_database, verify_backup
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+from tests.retired_graph_fixture import seed_retired_graph
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -30,16 +29,16 @@ SURVIVOR_MESSAGE = "message-survivor"
 NOW = datetime(2026, 8, 31, 0, 0, tzinfo=timezone.utc)
 
 
-def _seed_account(path: Path, *, sent_at: datetime = NOW - timedelta(days=2)):
+def _seed_account(path: Path, *, sent_at: datetime = NOW - timedelta(days=2), account: str = ACCOUNT):
     repositories = create_canonical_repositories("sqlite", canonical_path=path)
     assert repositories.database is not None
     now = NOW.isoformat()
     with repositories.database.transaction() as connection:
-        connection.execute("INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)", (ACCOUNT, 1, now))
+        connection.execute("INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)", (account, 1, now))
         for chat_id, participant_id in ((TARGET_CHAT, TARGET_PARTICIPANT), (SURVIVOR_CHAT, SURVIVOR_PARTICIPANT)):
-            connection.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,display_name,upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,winning_event_id,is_deleted,updated_at) VALUES (?,?,'full',?,'Participant',?,'chat-hash',1,1,?,0,?)""", (ACCOUNT, chat_id, participant_id, now, f"chat-event:{chat_id}", now))
+            connection.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,display_name,upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,winning_event_id,is_deleted,updated_at) VALUES (?,?,'full',?,'Participant',?,'chat-hash',1,1,?,0,?)""", (account, chat_id, participant_id, now, f"chat-event:{chat_id}", now))
         for index, (message_id, chat_id, participant_id) in enumerate(((TARGET_MESSAGE, TARGET_CHAT, TARGET_PARTICIPANT), (SURVIVOR_MESSAGE, SURVIVOR_CHAT, SURVIVOR_PARTICIPANT)), start=1):
-            connection.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,direction,upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,winning_event_id,is_deleted,updated_at) VALUES (?,?,?,?,?,?, 'inbound',NULL,?,1,?,?,0,?)""", (ACCOUNT, message_id, chat_id, participant_id, f"text:{message_id}", sent_at.isoformat(), f"message-hash:{message_id}", index, f"message-event:{message_id}", now))
+            connection.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,direction,upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,winning_event_id,is_deleted,updated_at) VALUES (?,?,?,?,?,?, 'inbound',NULL,?,1,?,?,0,?)""", (account, message_id, chat_id, participant_id, f"text:{message_id}", sent_at.isoformat(), f"message-hash:{message_id}", index, f"message-event:{message_id}", now))
     return repositories
 
 
@@ -57,12 +56,13 @@ def _identity_reader(repositories):
     return read
 
 
-def _analytics(repositories, path: Path):
+def _analytics(repositories, path: Path, *, clock=lambda: NOW):
     # The store measures the retention window against its own clock, so it takes
     # the same frozen time as the pipeline. Left on wall time, a source time this
     # file states as an offset from NOW expires once NOW is far enough past.
-    stores = create_analytics_stores("sqlite", projections_path=path, activation=repositories.projection_activation, canonical_identity_reader=_identity_reader(repositories), retention_clock=lambda: NOW)
-    pipeline = AnalyticsPipeline(_history_source(repositories), projections=stores.projections, graph=stores.graph, clock=lambda: NOW)
+    stores = create_analytics_stores("sqlite", projections_path=path, activation=repositories.projection_activation, canonical_identity_reader=_identity_reader(repositories), retention_clock=clock)
+    pipeline = AnalyticsPipeline(_history_source(repositories), projections=stores.projections, graph=stores.graph,
+                                 clock=clock)
     return stores, pipeline
 
 
@@ -159,26 +159,146 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         _close(restored_stores)
 
 
-@pytest.mark.parametrize("schema_version", (38, 39, 40, 41))
-def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int) -> None:
-    catalog = Path(__file__).parents[1] / "app" / "analytics" / "sql"
-    prior_catalog = tmp_path / "prior-catalog"
-    prior_catalog.mkdir()
-    for migration in catalog.glob("*.sql"):
-        if int(migration.name[:4]) <= schema_version:
-            copyfile(migration, prior_catalog / migration.name)
+def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
+    from app.analytics.projection_encoding import projection_digest
+    from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
 
-    repositories = _seed_account(tmp_path / "source" / "canonical.sqlite3")
-    legacy = ProjectionsDatabase(tmp_path / "source" / "analytics.sqlite3", migrations_dir=prior_catalog)
-    projections = RetentionBoundSQLiteAnalyticsProjectionStore(
-        legacy, activation=repositories.projection_activation,
-        canonical_identity_reader=_identity_reader(repositories), clock=lambda: NOW,
+    other = 'other-restore-account'
+    canonical = tmp_path / 'source' / 'canonical.sqlite3'
+    _seed_account(canonical)
+    repositories = _seed_account(canonical, account=other)
+    source = _history_source(repositories)
+    pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
+    obsolete = pipeline.project_account(other).artifact
+    artifact = pipeline.project_account(ACCOUNT).artifact
+    foreign_ref = message_ref(other, TARGET_CHAT, TARGET_MESSAGE)
+    assert foreign_ref in {item.message_ref for item in obsolete.projection.message_enrichments}
+    first, *rest = artifact.projection.message_enrichments
+    projection = artifact.projection.model_copy(update={
+        'message_enrichments': [first.model_copy(update={'message_ref': foreign_ref}), *rest],
+    })
+    projection = projection.model_copy(update={'projection_digest': projection_digest(projection)})
+    legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=other,
+        identity=source.read_identity(other), activation=repositories.projection_activation, now=NOW, artifact=obsolete)
+    store = RetentionBoundSQLiteAnalyticsProjectionStore(legacy, clock=lambda: NOW,
+        activation=repositories.projection_activation, canonical_identity_reader=source.read_identity, reconcile=False)
+    canonical_backup, projection_backup = tmp_path / 'canonical.backup', tmp_path / 'analytics.backup'
+    try:
+        store.replace_artifact(artifact.model_copy(update={'projection': projection}), creator_account_id=ACCOUNT,
+                               canonical_identity=source.read_identity(ACCOUNT))
+        backup_canonical_database(repositories.database, canonical_backup)
+        manifest = backup_projections_database(legacy, projection_backup)
+        assert verify_backup(projection_backup, expected_store='projections') == manifest
+    finally:
+        store.close()
+
+    canonical_path = tmp_path / 'restored' / 'canonical.sqlite3'
+    analytics_path = canonical_path.with_name('analytics.sqlite3')
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical_backup, canonical_path, projections_backup=projection_backup,
+        projections_destination=analytics_path, now=NOW,
     )
+    assert restored is None
+    assert canonical_path.exists() and not analytics_path.exists()
+
+
+def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store(tmp_path, monkeypatch):
+    from app.persistence import backup
+
+    canonical = tmp_path / 'source' / 'canonical.sqlite3'
+    repositories = _seed_account(canonical)
+    source = _history_source(repositories)
+    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+    legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=ACCOUNT,
+        identity=source.read_identity(ACCOUNT), activation=repositories.projection_activation, now=NOW, artifact=artifact)
+    source_backup = tmp_path / 'analytics.backup'
+    try:
+        manifest = backup_projections_database(legacy, source_backup)
+        assert verify_backup(source_backup, expected_store='projections') == manifest
+    finally:
+        legacy.release_wal_anchor()
+
+    verify = backup._verify_database
+    checks = []
+
+    def observe(db, kind):
+        if kind == 'projections':
+            checks.append(tuple(db.execute('PRAGMA user_version').fetchone())[0])
+        verify(db, kind)
+
+    monkeypatch.setattr(backup, '_verify_database', observe)
+    target = tmp_path / 'restored' / 'analytics.sqlite3'
+    assert backup.restore_backup(source_backup, target, expected_store='projections') == manifest
+    db = backup._destination_database('projections', target).open_detached(target, read_only=True)
+    try:
+        assert db.execute('SELECT generation_id FROM projection_generations').fetchone() is None
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 43
+        assert checks == [41, 41, 43]
+    finally:
+        db.close()
+
+
+def test_retirement_compacts_the_encrypted_file_once(tmp_path: Path, monkeypatch) -> None:
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.database import _TrackedConnection
+
+    repositories = _seed_account(tmp_path / "canonical.sqlite3")
+    source = _history_source(repositories)
+    path = tmp_path / "analytics.sqlite3"
+    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+    legacy = seed_retired_graph(path, version=41, account=ACCOUNT, identity=source.read_identity(ACCOUNT),
+        activation=repositories.projection_activation, now=NOW, artifact=artifact, blocks=8, block_bytes=131072)
+    with legacy.transaction() as connection:
+        connection.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
+                           (account_ref(ACCOUNT),))
+    legacy.release_wal_anchor()
+    identity, original_size = path.stat().st_ino, path.stat().st_size
+    vacuums = []
+    execute = _TrackedConnection.execute
+
+    def observe(connection, sql, parameters=(), /):
+        if sql.strip().upper() == "VACUUM":
+            vacuums.append(connection._tracked_path)
+        return execute(connection, sql, parameters)
+
+    monkeypatch.setattr(_TrackedConnection, "execute", observe)
+    upgraded = ProjectionsDatabase(path)
+    with upgraded.read() as connection:
+        assert connection.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+        assert connection.execute("SELECT selection_epoch FROM nlp_accounts").fetchone()[0] == 1
+    assert path.stat().st_ino == identity
+    assert path.stat().st_size < original_size // 2
+    with upgraded.open_detached(upgraded.migration_runner.last_backup_path, read_only=True) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == 41
+        assert backup.execute("SELECT count(*) FROM graph_segment_chunks WHERE kind='node'").fetchone()[0] == 8
+        assert backup.execute("SELECT count(*) FROM graph_segment_chunks WHERE kind='edge'").fetchone()[0] == 1
+    ProjectionsDatabase(path)
+    assert vacuums == [path]
+
+
+@pytest.mark.parametrize("schema_version,invalid_source", ((38, None), (39, None), (40, None),
+    (41, None), (42, None), (41, 'expired'), (41, 'foreign')))
+def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int, invalid_source) -> None:
+    repositories = _seed_account(tmp_path / "source" / "canonical.sqlite3")
+    source = _history_source(repositories)
+    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+    stored = artifact
+    if invalid_source == 'foreign':
+        from app.analytics.projection_encoding import projection_digest
+
+        first, *rest = artifact.projection.message_enrichments
+        foreign = first.model_copy(update={'message_ref': message_ref(ACCOUNT, TARGET_CHAT, 'foreign-fixture-message')})
+        projection = artifact.projection.model_copy(update={'message_enrichments': [foreign, *rest]})
+        projection = projection.model_copy(update={'projection_digest': projection_digest(projection)})
+        stored = artifact.model_copy(update={'projection': projection})
+    legacy = seed_retired_graph(tmp_path / "source" / "analytics.sqlite3", version=schema_version,
+        account=ACCOUNT, identity=source.read_identity(ACCOUNT), activation=repositories.projection_activation,
+        now=NOW, artifact=stored)
     canonical_backup = tmp_path / "canonical.backup"
     analytics_backup = tmp_path / "analytics.backup"
     try:
-        pipeline = AnalyticsPipeline(_history_source(repositories), projections=projections, clock=lambda: NOW)
-        artifact = pipeline.project_account(ACCOUNT).artifact
         assert artifact.projection.creator_metrics.message_count == 2
         with legacy.transaction() as db:
             account = artifact.projection.account_ref
@@ -204,27 +324,36 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
         assert manifest.schema_version == schema_version
         assert verify_backup(analytics_backup, expected_store="projections") == manifest
     finally:
-        projections.close()
+        legacy.release_wal_anchor()
 
     canonical_path = tmp_path / "restored" / "canonical.sqlite3"
     analytics_path = tmp_path / "restored" / "analytics.sqlite3"
+    restore_time = NOW + timedelta(days=89) if invalid_source == 'expired' else NOW
     _, restored = restore_backup_pair_with_deletion_barriers(
         canonical_backup, canonical_path, projections_backup=analytics_backup,
-        projections_destination=analytics_path, now=NOW,
+        projections_destination=analytics_path, now=restore_time,
     )
     assert restored == manifest
-    prior = ProjectionsDatabase(analytics_path, migrations_dir=prior_catalog)
-    with prior.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == manifest.schema_version
-        assert prior.scan_capacity(db) == totals
+    from app.persistence.backup import _destination_database
+    copied = _destination_database('projections', analytics_path).open_detached(analytics_path)
+    try:
+        assert copied.execute("SELECT 1 FROM projection_generations").fetchone() is None
+        assert copied.execute("SELECT count(*) FROM nlp_accounts").fetchone()[0] == 1
+    finally:
+        copied.close()
 
     restored_repositories = create_canonical_repositories("sqlite", canonical_path=canonical_path)
-    stores, _ = _analytics(restored_repositories, analytics_path)
+    stores, pipeline = _analytics(restored_repositories, analytics_path, clock=lambda: restore_time)
     try:
-        assert stores.projections.get_artifact(ACCOUNT) == artifact
+        assert stores.projections.get(ACCOUNT) is None
+        pipeline.project_account(ACCOUNT)
+        if invalid_source == 'expired':
+            assert not stores.projections.get(ACCOUNT).message_enrichments
+        else:
+            assert stores.projections.get_artifact(ACCOUNT) == artifact
         with stores.database.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 42
-            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "graph"
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 43
+            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
             stores.database.verify_capacity_in(db)
             if schema_version == 38:
                 assert totals.pop("snapshot_bytes") == 0

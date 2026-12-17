@@ -1,11 +1,11 @@
-<!-- CODE-VERIFY: Check enrichment_cache.py, enrichment_sql.py, sqlite_projection_store.py, sql/0014_shared_enrichment.sql and test_shared_enrichment.py before changing storage or lifetime rules. -->
-
-<!-- CODE-VERIFY: Check enrichment_sql.py, enrichment_cache.py, sql/0014_shared_enrichment.sql and validation_receipt.py before changing storage or lifetime rules. -->
+<!-- CODE-VERIFY: Check graph_analysis_facts.py, sql/0043_retire_built_in_graph.sql and validation_receipt.py before changing storage or lifetime rules. -->
 
 # ADR 0027: Reuse versioned analyzer results within analytics generations
 
 - Status: accepted
 - Date: 2026-09-19
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

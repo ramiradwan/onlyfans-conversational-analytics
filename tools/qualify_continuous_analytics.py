@@ -70,28 +70,16 @@ def process_io_counters():
     return {name: int(getattr(value, name)) for name, _ in value._fields_}
 
 
-def reference_artifact(fixture, generation: int, *, compact: bool):
+def reference_artifact(fixture, generation: int):
     """Recompute from canonical sources without reading stored analytics outputs."""
 
     from app.analytics.pipeline import AnalyticsPipeline
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.continuous_analytics_fixture import ACCOUNT
 
-    cold = AnalyticsPipeline(fixture.source, clock=lambda: fixture.clock.now,
-                             reuse_enrichment=False, reuse_conversations=False)
-    if not compact:
-        raw = HistoryAnalyticsSource(fixture.repositories.history).account_read_model(ACCOUNT)
-        return cold._build(ACCOUNT, raw, projection_generation=generation)
-    from app.analytics.conversation_reuse import ConversationBuild, ACTIVE_CONVERSATIONS
-
-    state = ConversationBuild()
-    state.compact = True
-    token = ACTIVE_CONVERSATIONS.set(state)
-    try:
-        source = fixture.source.analytics_snapshot(ACCOUNT)
-        return cold._build(ACCOUNT, source, projection_generation=generation)
-    finally:
-        ACTIVE_CONVERSATIONS.reset(token)
+    cold = AnalyticsPipeline(fixture.source, clock=lambda: fixture.clock.now)
+    raw = HistoryAnalyticsSource(fixture.repositories.history).account_read_model(ACCOUNT)
+    return cold._build(ACCOUNT, raw, projection_generation=generation)
 
 
 def main():
@@ -137,7 +125,7 @@ def main():
         'phases': [], 'laptop_qualified': False,
         'measurement': 'candidate_build_and_publication_without_explicit_artifact_read',
         'verification_mode': args.verification_mode,
-        'reference_representation': 'compact_canonical_rebuild' if args.verification_mode == 'digests' else 'full_canonical_rebuild',
+        'reference_representation': 'full_canonical_rebuild',
         'forced_unchanged_rebuild': not args.skip_unchanged_rebuild,
         'unmeasured': ['installer_size', 'disk_type', 'power_mode', 'constrained_laptop_profiles']}
     output = args.output/'report.json'
@@ -226,8 +214,7 @@ def main():
             if args.verification_mode == 'full' else None)
         save()
         header = updated.projection if args.verification_mode == 'full' else updated
-        expected = reference_artifact(fixture, header.projection_generation,
-                                      compact=args.verification_mode == 'digests')
+        expected = reference_artifact(fixture, header.projection_generation)
         matches = expected == updated if args.verification_mode == 'full' else (
             expected.projection.projection_digest == header.projection_digest
             and expected.projection.graph_digest == header.graph_digest

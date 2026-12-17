@@ -445,7 +445,26 @@ class MigrationRunner:
         if completed:
             with startup_span("startup.migration_ledger_validation"):
                 self._validate_applied(connection, catalog)
+        if applied and any(migration.name == "retire_built_in_graph" for migration in pending):
+            self._compact_graph_retirement(connection)
         return completed
+
+    def _compact_graph_retirement(self, connection: sqlite3.Connection) -> None:
+        if not connection.execute("PRAGMA freelist_count").fetchone()[0]:
+            return
+        with startup_span("startup.migration_compaction"):
+            identity = connection._secured_file_identity
+            if identity is None or connection.execute("PRAGMA secure_delete").fetchone()[0] != 1:
+                raise MigrationError("graph retirement compaction requires a secured file")
+            self._require_startup_file(identity)
+            if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise MigrationError("graph retirement checkpoint is busy")
+            connection.execute("VACUUM")
+            if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise MigrationError("graph retirement compaction checkpoint is busy")
+            self._require_startup_file(identity)
+            if connection.execute("PRAGMA secure_delete").fetchone()[0] != 1:
+                raise MigrationError("graph retirement compaction changed secure deletion")
 
     def _load_catalog(self, connection: sqlite3.Connection | None = None) -> list[Migration]:
         if connection is None:

@@ -46,9 +46,11 @@ def main() -> None:
         # reclaim independently of lease expiry.
         lease_seconds=5.0,
     )
+    from tests.continuous_analytics_fixture import OwnedGraphProjector
+
     AnalyticsPipeline(
         history_source,
-        compact_graph="--owned-graph" not in sys.argv,
+        graph_projector=OwnedGraphProjector() if "--owned-graph" in sys.argv else None,
         projections=store,
         graph=store.graph,
     ).project_account("account-a")

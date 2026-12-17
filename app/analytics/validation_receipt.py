@@ -43,6 +43,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     40: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
     41: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
     42: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
+    43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
@@ -53,11 +54,14 @@ _VOLATILE = frozenset({'status', 'activation_intent_id', 'witness_sequence',
 def content_stamp(connection):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     expected = TRIGGER_DIGESTS.get(version)
-    if version >= 20:
-        from app.analytics.enrichment_proof_transition import _guards_match
-        if not _guards_match(connection):
-            return None
     if expected is None:
+        return None
+    if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        return None
+    guards = connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")
+    guard_signatures = {name: hashlib.sha256(sql.encode()).hexdigest() for name, sql in guards}
+    encoded_guards = json.dumps(guard_signatures, sort_keys=True, separators=(',', ':')).encode()
+    if hashlib.sha256(encoded_guards).hexdigest() != '6a941fc194f32ab3cf8b0e1dda6a1ff4a686b2b596c0e6783f9283247dff18a8':
         return None
     table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_content_epoch'").fetchone()
     if not table:

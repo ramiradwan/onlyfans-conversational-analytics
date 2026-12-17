@@ -95,6 +95,7 @@ def test_discarded_reference_cannot_publish_or_load(fixture):
         candidate.artifact()
 
 def test_streamed_graph_checks_hold_at_most_two_decoded_rows(fixture, monkeypatch):
+    fixture.pipeline._uses_analysis_facts = False
     from app.analytics import sqlite_graph_store as graph
     run = fixture.pipeline.project_account(ACCOUNT)
     expected = run.artifact
@@ -110,7 +111,7 @@ def test_streamed_graph_checks_hold_at_most_two_decoded_rows(fixture, monkeypatc
     generation = fixture.stores.database.active_generation(ACCOUNT).generation_id
     with fixture.stores.database.read() as db:
         verified = verify_graph_rows(db, generation, expected.projection.account_ref)
-    from app.analytics.shared_graph import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION
+    from app.analytics.graph_digest import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION
     observed = (
         verified.segment_root
         if GRAPH_SEGMENT_ROOT_PIPELINE_REVISION
@@ -136,7 +137,7 @@ def test_stored_verification_materializes_graph_only_when_requested(fixture):
 
 
 def test_matching_stored_digest_does_not_hide_corrupted_graph_rows(fixture):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     with fixture.stores.database.transaction() as db:
         db.execute("DROP TRIGGER graph_node_building_update")
@@ -148,6 +149,7 @@ def test_matching_stored_digest_does_not_hide_corrupted_graph_rows(fixture):
 
 
 def test_streamed_graph_checks_observe_cancellation(fixture):
+    fixture.pipeline._uses_analysis_facts = False
     expected = fixture.pipeline.project_account(ACCOUNT).artifact
     generation = fixture.stores.database.active_generation(ACCOUNT).generation_id
     calls = [0]
@@ -214,7 +216,7 @@ def test_activation_requires_full_verification_or_an_unchanged_receipt(fixture, 
 
 
 def test_corruption_after_witness_completion_cannot_become_visible(fixture):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     def corrupt(stage, generation):
         if stage == "canonical_completed":
             with fixture.stores.database.transaction() as db:
@@ -232,7 +234,7 @@ def test_corruption_after_witness_completion_cannot_become_visible(fixture):
 
 def test_stored_candidate_releases_the_original_graph(fixture, monkeypatch):
     import gc
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     stage = fixture.stores.projections.stage_artifact
     references = []
     def observe(artifact, **kwargs):
@@ -246,16 +248,6 @@ def test_stored_candidate_releases_the_original_graph(fixture, monkeypatch):
     assert not any(reference() is not None for reference in references)
 
 
-def test_invalid_fragment_rolls_back_the_entire_stage(fixture):
-    raw = fixture.source.account_read_model(ACCOUNT)
-    artifact = fixture.pipeline._build(ACCOUNT, raw, projection_generation=1)
-    with pytest.raises(ValueError):
-        fixture.stores.projections.stage_artifact(artifact, creator_account_id=ACCOUNT,
-            canonical_identity=fixture.source.read_identity(ACCOUNT), conversation_fragments=(b"{}",))
-    assert fixture.stores.database.generations(ACCOUNT) == []
-    with fixture.stores.database.read() as db:
-        for table in ("analytics_projections", "projection_query_metadata", "graph_nodes", "graph_edges"):
-            assert db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] == 0
 
 def test_capacity_comparison_uses_a_stored_reference(tmp_path, monkeypatch):
     """Run the diagnostic against its isolated synthetic stores."""
@@ -294,37 +286,3 @@ def test_direct_snapshot_survives_a_source_change_during_optional_refresh(fixtur
     result = fixture.pipeline.project_account(ACCOUNT)
     assert result.artifact.projection.canonical_content_digest == before.content_digest
     assert fixture.stores.projections.get(ACCOUNT) is None
-
-def test_private_build_staging_validates_without_a_full_graph_clone(fixture, monkeypatch):
-    from app.analytics import sqlite_projection_store as storage
-    def no_clone(*args, **kwargs):
-        raise AssertionError("complete graph clone requested")
-    monkeypatch.setattr(storage, "safe_graph_records", no_clone)
-    result = fixture.pipeline.publish_candidate(fixture.pipeline.build_candidate(ACCOUNT))
-    assert result.changed
-    cold_equal(fixture, result.artifact)
-
-
-def test_private_build_staging_still_rejects_unchecked_properties(fixture):
-    raw = fixture.source.account_read_model(ACCOUNT)
-    artifact = fixture.pipeline._build(ACCOUNT, raw, projection_generation=1)
-    node = artifact.nodes[0].model_copy(update={"properties": {"text": "Synthetic forbidden property"}})
-    bad = artifact.model_copy(update={"nodes": [node, *artifact.nodes[1:]]})
-    with pytest.raises(ValueError):
-        fixture.stores.projections.stage_built_artifact(bad, creator_account_id=ACCOUNT,
-            canonical_identity=fixture.source.read_identity(ACCOUNT))
-    assert fixture.stores.database.generations(ACCOUNT) == []
-
-def test_mutating_private_graph_after_input_validation_fails_stored_verification(fixture, monkeypatch):
-    fixture.pipeline.reuse_conversations = False
-    fixture.pipeline.compact_graph = False
-    validate = fixture.stores.projections._validate_artifact_shape
-    def mutate(artifact, **kwargs):
-        validate(artifact, **kwargs)
-        node = next(node for node in artifact.nodes if node.kind.value == "message")
-        node.properties["character_count"] = 999
-    monkeypatch.setattr(fixture.stores.projections, "_validate_artifact_shape", mutate)
-    with pytest.raises(ProjectionValidationError):
-        fixture.pipeline.build_candidate(ACCOUNT)
-    assert fixture.stores.projections.get(ACCOUNT) is None
-    assert all(generation.status != "active" for generation in fixture.stores.database.generations(ACCOUNT))

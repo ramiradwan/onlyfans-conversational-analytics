@@ -23,11 +23,22 @@ from tests.test_graph_logical_records import (
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
+RETIRED_GRAPH_OBJECTS = {
+    "graph_node_identities", "graph_node_content", "graph_edge_content", "graph_segments",
+    "generation_graph_segments", "graph_segment_nodes", "graph_segment_edges",
+    "graph_membership_pages", "graph_segment_membership_pages", "graph_membership_nodes", "graph_membership_edges",
+    "graph_segment_chunks", "graph_segment_chunk_headers", "conversation_graph_units", "conversation_graph_refs",
+    "conversation_enrichment_units", "conversation_enrichment_refs", "enrichment_content", "enrichment_refs",
+    "enrichment_owned_records", "conversation_fragments", "conversation_page_sets", "conversation_page_content",
+    "conversation_page_refs", "conversation_owned_pages", "generation_content_bulk_cleanup",
+    "enrichment_reuse", "conversation_pages",
+}
+
 
 @pytest.fixture(scope="module")
 def persisted(tmp_path_factory):
     yield from build_reference(tmp_path_factory.mktemp("analysis-facts"),
-                               _generation_layout="analysis")
+                               layout="analysis")
 
 
 def test_complete_artifact_matches_base(reference, persisted):
@@ -156,6 +167,33 @@ def test_persisted_projection_backup_verifies(persisted):
     assert verify_backup(path, expected_store="projections") == manifest
 
 
+def test_builtin_readers_omit_retired_graph_storage(persisted, monkeypatch):
+    import re
+
+    database = persisted.stores.database
+    with database.read() as db:
+        schema = tuple(db.execute("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    names = {row[0] for row in schema}
+    assert not names & RETIRED_GRAPH_OBJECTS
+    obsolete = re.compile(r"\b(?:" + "|".join(sorted(RETIRED_GRAPH_OBJECTS)) + r")\b")
+    assert not any(obsolete.search(row[1]) for row in schema)
+
+    observed = []
+    connect = database.connect
+
+    def trace_connect():
+        db = connect()
+        db.set_trace_callback(lambda statement: observed.append(bool(obsolete.search(statement))))
+        return db
+
+    monkeypatch.setattr(database, "connect", trace_connect)
+    assert persisted.stores.projections.get_artifact(ACCOUNT) == persisted.artifacts[ACCOUNT]
+    assert bounded_answers(persisted.stores.graph)
+    assert algorithm_answers(persisted.stores.graph)
+    assert pricing_signature(persisted)
+    assert observed and not any(observed)
+
+
 def test_layout_selection_is_explicit(reference, persisted):
     for fixture, layout in ((reference, "graph"), (persisted, "analysis")):
         with fixture.stores.database.read() as connection:
@@ -181,38 +219,197 @@ def builtin_pipeline(fixture, clock=lambda: NOW):
 @pytest.fixture
 def small_legacy(tmp_path):
     participant, messages = source_rows()[ACCOUNT][LONG]
-    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}}) as fixture:
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         legacy_version=41) as fixture:
         yield fixture
+
+
+@pytest.fixture
+def small_owned(tmp_path):
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         layout="owned") as fixture:
+        yield fixture
+
+
+@pytest.fixture
+def pre_retirement_catalog(tmp_path):
+    from pathlib import Path
+    from shutil import copyfile
+
+    def build(version):
+        catalog = tmp_path / f"catalog-{version}"
+        catalog.mkdir()
+        for migration in Path("app/analytics/sql").glob("*.sql"):
+            if int(migration.name[:4]) <= version:
+                copyfile(migration, catalog / migration.name)
+        return catalog
+    return build
+
+
+@pytest.fixture
+def pre_2b_legacy(tmp_path):
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         legacy_version=41) as fixture:
+        yield fixture
+
+
+_OPTIONAL_RETIRED_REFERENCES = {
+    'owned-cache': {'enrichment_owned_records'},
+    'shared-cache': {'enrichment_content', 'enrichment_refs'},
+    'membership-v1': {'conversation_graph_units', 'conversation_graph_refs'},
+    'enrichment-unit': {'conversation_enrichment_units', 'conversation_enrichment_refs'},
+    'fragment': {'conversation_fragments'},
+    'page-set': {'conversation_page_sets'},
+    'owned-page': {'conversation_page_sets', 'conversation_owned_pages'},
+    'shared-page': {'conversation_page_sets', 'conversation_page_content', 'conversation_page_refs'},
+}
+
+
+@pytest.mark.parametrize('references', [*_OPTIONAL_RETIRED_REFERENCES, 'combined'])
+def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, pre_retirement_catalog, references):
+    from pathlib import Path
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.pipeline import AnalyticsPipeline
+    from app.persistence.backup import (
+        _destination_database, _discarded_built_in_generations, backup_canonical_database, restore_backup,
+    )
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+    from tests.retired_graph_fixture import seed_retired_graph
+
+    rows = {account: {LONG: (participant, messages[:6])} for account in (ACCOUNT, OTHER)
+            for participant, messages in (source_rows()[account][LONG],)}
+    catalog = pre_retirement_catalog(41)
+    with contextmanager(build_reference)(tmp_path, rows=rows, project=False, migrations_dir=catalog) as fixture:
+        store = fixture.stores.projections
+        store.close()
+        pipeline = AnalyticsPipeline(fixture.source, clock=lambda: NOW)
+        obsolete = pipeline.project_account(OTHER).artifact
+        seed_retired_graph(fixture.stores.database.path, version=41, account=OTHER,
+            identity=fixture.source.read_identity(OTHER), activation=store.activation, now=NOW,
+            artifact=obsolete).release_wal_anchor()
+        from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+
+        def seed_optional_references(phase, generation):
+            if phase != 'built':
+                return
+            tables = (set.union(*_OPTIONAL_RETIRED_REFERENCES.values()) if references == 'combined'
+                      else _OPTIONAL_RETIRED_REFERENCES[references])
+            script = Path(__file__).with_name('fixtures').joinpath('retired_graph.sql').read_text(encoding='utf-8')
+            with fixture.stores.database.transaction() as db:
+                parameters = dict(generation=generation, account=account_ref(ACCOUNT), digest='a' * 64,
+                    now=NOW.isoformat(), chat=conversation_ref(ACCOUNT, LONG), second_chat='c1:' + 'b' * 64,
+                    participant='p1:' + 'c' * 64, identity='sha256:' + 'd' * 64,
+                    configuration=artifact.projection.pipeline_config_digest, graph=artifact.projection.graph_digest)
+                inserted = set()
+                for statement in script.split(';'):
+                    if statement.strip().startswith('INSERT INTO '):
+                        table = statement.split()[2]
+                        if table in tables:
+                            db.execute(statement, parameters)
+                            inserted.add(table)
+                assert inserted == tables
+                if 'conversation_graph_units' in tables:
+                    assert db.execute('SELECT checksum_version FROM conversation_graph_units WHERE creator_account_id=?',
+                                      (parameters['account'],)).fetchone()[0] == 1
+
+        old = RetentionBoundSQLiteAnalyticsProjectionStore(fixture.stores.database, clock=lambda: NOW,
+            activation=store.activation, canonical_identity_reader=fixture.source.read_identity,
+            crash_hook=seed_optional_references, reconcile=False)
+        try:
+            artifact = AnalyticsPipeline(fixture.source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+            old.replace_artifact(artifact, creator_account_id=ACCOUNT,
+                                 canonical_identity=fixture.source.read_identity(ACCOUNT))
+            with old.database.read() as db:
+                selected = _discarded_built_in_generations(db)
+                assert selected == {db.execute('SELECT generation_id FROM projection_generations WHERE creator_account_id=?',
+                                               (account_ref(OTHER),)).fetchone()[0]}
+            backup = tmp_path / 'mixed.backup'
+            manifest = backup_projections_database(old.database, backup)
+            assert verify_backup(backup, expected_store='projections') == manifest
+            canonical_backup = tmp_path / 'canonical.backup'
+            backup_canonical_database(store.activation.database, canonical_backup)
+        finally:
+            old.close()
+
+        def assert_migrated(db):
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 43
+            assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
+            assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
+            assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+            assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+
+        updated = ProjectionsDatabase(fixture.stores.database.path)
+        with updated.read() as db:
+            assert_migrated(db)
+        reopened = RetentionBoundSQLiteAnalyticsProjectionStore(updated, clock=lambda: NOW,
+            activation=store.activation, canonical_identity_reader=fixture.source.read_identity)
+        try:
+            assert reopened.get_artifact(ACCOUNT) == artifact
+        finally:
+            reopened.close()
+
+        standalone = tmp_path / 'standalone' / 'analytics.sqlite3'
+        assert restore_backup(backup, standalone, expected_store='projections') == manifest
+        paired = tmp_path / 'paired' / 'analytics.sqlite3'
+        _, restored = restore_backup_pair_with_deletion_barriers(
+            canonical_backup, paired.with_name('canonical.sqlite3'), projections_backup=backup,
+            projections_destination=paired, now=NOW,
+        )
+        assert restored == manifest
+        for path in (standalone, paired):
+            database = _destination_database('projections', path)
+            db = database.open_detached(path, read_only=True)
+            try:
+                assert_migrated(db)
+                from app.analytics.sqlite_projection_store import recompute_generation
+
+                generation = db.execute('SELECT generation_id FROM projection_generations').fetchone()[0]
+                values = recompute_generation(db, generation, materialize_graph=True)
+                assert values['projection'] == artifact.projection
+                assert tuple(values['nodes']) == tuple(sorted(artifact.nodes, key=lambda node: node.node_id))
+                assert tuple(values['edges']) == tuple(sorted(artifact.edges, key=lambda edge: edge.edge_id))
+            finally:
+                db.close()
 
 
 def test_sqlite_rebuild_job_selects_analysis(small_legacy):
     import time_machine
     from app.analytics.pipeline import rebuild_projection
 
-    store = small_legacy.stores.projections
-    with time_machine.travel(NOW, tick=False):
-        assert rebuild_projection(small_legacy.source, ACCOUNT, projections=store) == small_legacy.artifacts[ACCOUNT]
-    with store.database.read() as db:
-        assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
+    small_legacy.stores.projections.close()
+    pipeline = builtin_pipeline(small_legacy)
+    try:
+        pipeline.ensure_projection_storage()
+        store = pipeline.projections._store
+        with time_machine.travel(NOW, tick=False):
+            assert rebuild_projection(small_legacy.source, ACCOUNT, projections=store) == small_legacy.artifacts[ACCOUNT]
+        with store.database.read() as db:
+            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
+    finally:
+        pipeline.close_projection_storage()
 
 
 @pytest.mark.asyncio
-async def test_scheduler_upgrades_layout_with_saved_state(small_legacy, monkeypatch):
+async def test_scheduler_upgrades_layout_with_saved_state(pre_2b_legacy, monkeypatch):
     from app.analytics.scheduling import InProcessProjectionScheduler
     from app.persistence.factory import create_canonical_repositories
     from app.services import insights_service as insights
 
-    old = small_legacy.stores.projections
+    old = pre_2b_legacy.stores.projections
     partition = account_ref(ACCOUNT)
     tables = ("nlp_accounts", "nlp_sources", "nlp_jobs", "nlp_report_sources",
               "nlp_report_findings", "nlp_subjects", "nlp_erasure_state", "analytics_capacity")
-    canonical = create_canonical_repositories("sqlite", canonical_path=small_legacy.directory / "canonical.sqlite3")
+    canonical = create_canonical_repositories("sqlite", canonical_path=pre_2b_legacy.directory / "canonical.sqlite3")
     with canonical.database.transaction() as db:
         db.execute("INSERT INTO findings_selections(installation_id,creator_account_id,selection_version,state,"
                    "profile_sha256,recovery_intent,selection_binding) VALUES('fixture',?,2,'selected',?,"
                    "'fixture-recovery',?)", (ACCOUNT, 'a' * 64, b'fixture-binding'))
         choice = tuple(db.execute("SELECT * FROM findings_selections").fetchone())
     with old.database.transaction() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 41
         db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode,queue_epoch,scan_epoch) "
                    "VALUES(?,'{}',1,'paused',4,3)", (partition,))
         db.execute("INSERT INTO nlp_report_sources VALUES(?, 'message', 'chat', 'source', 'version', 'speaker', ?, "
@@ -231,43 +428,182 @@ async def test_scheduler_upgrades_layout_with_saved_state(small_legacy, monkeypa
         expected = {name: list(map(tuple, db.execute(f"SELECT * FROM {name} ORDER BY 1"))) for name in tables}
         predecessor = db.execute("SELECT generation_id FROM projection_generations WHERE status='active'").fetchone()[0]
     async def responses(pipeline, scheduler):
-        runtime = SimpleNamespace(source=small_legacy.source, pipeline=pipeline, scheduler=scheduler)
+        runtime = SimpleNamespace(source=pre_2b_legacy.source, pipeline=pipeline, scheduler=scheduler)
         monkeypatch.setattr(insights, 'analytics_runtime', lambda source=None: runtime)
         return ((await insights.get_full_snapshot(ACCOUNT)).model_dump(mode="json"),
                 records(await insights.fetch_conversations_for_account(ACCOUNT)))
 
-    baseline = InProcessProjectionScheduler(small_legacy.pipeline)
+    baseline = InProcessProjectionScheduler(pre_2b_legacy.pipeline)
     try:
-        previous_answers = await responses(small_legacy.pipeline, baseline)
+        previous_answers = await responses(pre_2b_legacy.pipeline, baseline)
     finally:
         assert await baseline.close(timeout=15)
     old.close()
-    pipeline = builtin_pipeline(small_legacy)
+    pipeline = builtin_pipeline(pre_2b_legacy)
     scheduler = InProcessProjectionScheduler(pipeline)
     try:
+        pipeline.ensure_projection_storage()
+        store = pipeline.projections._store
+        assert store.get(ACCOUNT) is None
+        with store.database.read() as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            assert not RETIRED_GRAPH_OBJECTS & {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
         await scheduler.start(recover=True)
         await scheduler.wait(ACCOUNT)
-        store = pipeline.projections._store
-        assert store.get_artifact(ACCOUNT) == small_legacy.artifacts[ACCOUNT]
+        assert store.get_artifact(ACCOUNT) == pre_2b_legacy.artifacts[ACCOUNT]
         assert await responses(pipeline, scheduler) == previous_answers
         with store.database.read() as db:
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
-            assert db.execute("SELECT status FROM projection_generations WHERE generation_id=?", (predecessor,)).fetchone()[0] == "retired"
+            assert not db.execute("SELECT 1 FROM projection_generations WHERE generation_id=?", (predecessor,)).fetchone()
             assert {name: list(map(tuple, db.execute(f"SELECT * FROM {name} ORDER BY 1"))) for name in tables} == expected
             store.database.verify_capacity_in(db)
+        backup = pre_2b_legacy.directory / "mixed-layout.backup"
+        manifest = backup_projections_database(store.database, backup)
+        assert verify_backup(backup, expected_store="projections") == manifest
         with canonical.database.read() as db:
             assert tuple(db.execute("SELECT * FROM findings_selections").fetchone()) == choice
     finally:
         assert await scheduler.close(timeout=15)
 
 
+def test_retirement_drops_segments_without_per_row_cleanup(pre_2b_legacy):
+    from app.analytics.database import ProjectionsDatabase
+
+    stores = pre_2b_legacy.stores
+    with stores.database.transaction() as db:
+        assert db.execute("SELECT 1 FROM generation_graph_segments LIMIT 1").fetchone()
+        db.execute("""CREATE TRIGGER reject_segment_row_cleanup BEFORE DELETE ON graph_segments
+            BEGIN SELECT RAISE(ABORT,'legacy_graph_row_cleanup'); END""")
+    stores.projections.close()
+
+    upgraded = ProjectionsDatabase(stores.database.path)
+    with upgraded.read() as db:
+        assert not db.execute("SELECT 1 FROM projection_generations").fetchone()
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("layout", ("analysis", "owned"))
+def test_retirement_keeps_verified_publication(tmp_path, pre_retirement_catalog, layout):
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         migrations_dir=pre_retirement_catalog(42),
+                                         layout=layout) as fixture:
+        with fixture.stores.database.read() as db:
+            generation = active(db, ACCOUNT)["generation_id"]
+        fixture.stores.projections.close()
+        pipeline = builtin_pipeline(fixture)
+        try:
+            pipeline.ensure_projection_storage()
+            store = pipeline.projections._store
+            assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
+            with store.database.read() as db:
+                assert active(db, ACCOUNT)["generation_id"] == generation
+                assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='generation_graph_segments'").fetchone()
+        finally:
+            pipeline.close_projection_storage()
+
+
+def test_prior_backup_checks_surviving_analysis_facts(tmp_path, pre_retirement_catalog):
+    from app.persistence.backup import SQLiteBackupError, _verify_database
+
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         migrations_dir=pre_retirement_catalog(42),
+                                         layout="analysis") as fixture:
+        backup = tmp_path / "prior-analysis.backup"
+        manifest = backup_projections_database(fixture.stores.database, backup)
+        assert manifest.schema_version == 42
+        assert verify_backup(backup, expected_store="projections") == manifest
+        with temporary_changes(fixture) as db:
+            generation = active(db, ACCOUNT)["generation_id"]
+            block = selection(db, generation)["block_id"]
+            db.execute("DROP TRIGGER analysis_messages_immutable")
+            db.execute("UPDATE analysis_messages SET sentiment_confidence=? WHERE block_id=? AND slot=0",
+                       (pack(">d", 0.123456789), block))
+            with pytest.raises(SQLiteBackupError, match="backup projection rows do not match digests"):
+                _verify_database(db, "projections")
+
+
+@pytest.mark.asyncio
+async def test_interrupted_layout_rebuild_resumes(pre_2b_legacy):
+    from app.analytics.scheduling import InProcessProjectionScheduler
+
+    pre_2b_legacy.stores.projections.close()
+    interrupted = builtin_pipeline(pre_2b_legacy)
+    try:
+        interrupted.ensure_projection_storage()
+        candidate = interrupted.build_candidate(ACCOUNT)
+        assert candidate.staged_generation_id is not None
+        assert interrupted.projections.get(ACCOUNT) is None
+    finally:
+        interrupted.close_projection_storage()
+    pipeline = builtin_pipeline(pre_2b_legacy)
+    scheduler = InProcessProjectionScheduler(pipeline)
+    try:
+        await scheduler.start(recover=True)
+        await scheduler.wait(ACCOUNT)
+        rebuilt = pipeline.projections.get_artifact(ACCOUNT)
+        expected = pre_2b_legacy.artifacts[ACCOUNT]
+        assert rebuilt.projection.graph_digest == expected.projection.graph_digest
+        assert rebuilt.projection.message_enrichments == expected.projection.message_enrichments
+    finally:
+        assert await scheduler.close(timeout=15)
+
+
+@pytest.mark.asyncio
+async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_legacy, monkeypatch):
+    from app.analytics.scheduling import InProcessProjectionScheduler
+
+    pre_2b_legacy.stores.projections.close()
+    monkeypatch.setattr(pre_2b_legacy.source, "account_revisions", lambda: [])
+    monkeypatch.setattr(pre_2b_legacy.source, "account_exists", lambda account: False)
+    pipeline = builtin_pipeline(pre_2b_legacy)
+    scheduler = InProcessProjectionScheduler(pipeline)
+    try:
+        await scheduler.start(recover=True)
+        assert pipeline.projections.get(ACCOUNT) is None
+        store = pipeline.projections._store
+        with store.database.read() as db:
+            store.database.verify_capacity_in(db)
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 43
+    finally:
+        assert await scheduler.close(timeout=15)
+
+
+@pytest.mark.asyncio
+async def test_retirement_rebuild_excludes_erased_source(pre_2b_legacy):
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from app.persistence.retention import CreatorVaultRetention
+
+    expected = {item.message_ref for item in pre_2b_legacy.artifacts[ACCOUNT].projection.message_enrichments}
+    key = next(key for key, _, _ in pre_2b_legacy.rows[ACCOUNT][LONG][1]
+               if message_ref(ACCOUNT, LONG, key) in expected)
+    erased = message_ref(ACCOUNT, LONG, key)
+    canonical = pre_2b_legacy.source.history.database
+    CreatorVaultRetention(canonical, clock=lambda: NOW).delete_message(ACCOUNT, key)
+    pre_2b_legacy.stores.projections.close()
+    pipeline = builtin_pipeline(pre_2b_legacy)
+    scheduler = InProcessProjectionScheduler(pipeline)
+    try:
+        await scheduler.start(recover=True)
+        await scheduler.wait(ACCOUNT)
+        projection = pipeline.projections.get(ACCOUNT)
+        assert {item.message_ref for item in projection.message_enrichments} == expected - {erased}
+        with canonical.read() as db:
+            assert db.execute("SELECT 1 FROM deletion_barriers WHERE creator_account_id=? AND scope_key=?",
+                              (ACCOUNT, key)).fetchone()
+    finally:
+        assert await scheduler.close(timeout=15)
+
+
 def test_store_bytes_per_message(tmp_path, monkeypatch):
-    from app.analytics import compact_graph, graph_analysis_facts, graph_analysis_verification
+    from app.analytics import graph_analysis_facts, graph_analysis_verification
 
     def refuse(*args, **kwargs):
-        pytest.fail("analysis layout opened a legacy record path")
+        pytest.fail("analysis layout constructed a legacy graph record")
 
-    monkeypatch.setattr(compact_graph.CompactGraph, "add", refuse)
     expand = graph_analysis_facts.expanded_message
 
     def route_only(*args, **kwargs):
@@ -297,16 +633,13 @@ def test_store_bytes_per_message(tmp_path, monkeypatch):
         try:
             pipeline.project_account(ACCOUNT)
             with fresh.database.read() as db:
+                catalog = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+                assert not RETIRED_GRAPH_OBJECTS & catalog
                 for side in ("source", "target"):
-                    assert db.execute("SELECT count(*) FROM graph_edge_content "
-                                      f"INDEXED BY graph_edge_content_by_{side}").fetchone()[0] == 0
+                    assert f"graph_edge_content_by_{side}" not in catalog
                 assert db.execute("SELECT count(*) FROM analysis_messages").fetchone()[0] > 0
-                legacy = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
-                    "(name GLOB 'graph_*' OR name GLOB 'conversation_*' OR name GLOB 'enrichment_*') "
-                    "AND name NOT IN ('graph_partition_stats','graph_format_control')").fetchall()
-                assert {k: db.execute(f"SELECT count(*) FROM {k}").fetchone()[0] for (k,) in legacy} == {
-                    k: 0 for (k,) in legacy
-                }
+                assert db.execute("SELECT count(*) FROM graph_owned_nodes").fetchone()[0] == 0
+                assert db.execute("SELECT count(*) FROM graph_owned_edges").fetchone()[0] == 0
         finally:
             pipeline.close_projection_storage()
 
@@ -367,7 +700,7 @@ def test_startup_work_tracks_small_store(tmp_path, monkeypatch):
             pipeline.close_projection_storage()
 
 
-@pytest.mark.parametrize("layout", ("graph", "analysis"))
+@pytest.mark.parametrize("layout", ("owned", "analysis"))
 @pytest.mark.asyncio
 async def test_startup_recomputes_once(tmp_path, monkeypatch, layout):
     from app.analytics import sqlite_projection_store as storage
@@ -377,7 +710,7 @@ async def test_startup_recomputes_once(tmp_path, monkeypatch, layout):
 
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
-                                         _generation_layout=layout) as fixture:
+                                         layout=layout) as fixture:
         fixture.stores.projections.close()
         calls = []
         recompute = storage.recompute_generation
@@ -405,67 +738,73 @@ async def test_startup_recomputes_once(tmp_path, monkeypatch, layout):
             assert await scheduler.close(timeout=15)
 
 
-@pytest.mark.parametrize("failure", ("threshold", "bookkeeping"))
-def test_checked_startup_keeps_original_store(small_legacy, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ("payload_budget", "bookkeeping"))
+def test_checked_startup_keeps_original_store(small_owned, monkeypatch, failure):
     from app.analytics import sqlite_projection_store as storage
 
-    small_legacy.stores.projections.close()
-    if failure == "threshold":
-        monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_MAX_STARTUP_MESSAGES", 1, raising=False)
+    small_owned.stores.projections.close()
+    if failure == "payload_budget":
+        monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_STARTUP_PROJECTION_BYTES", 1)
     else:
         def fail(*args, **kwargs):
             raise RuntimeError("fixture_startup_bookkeeping_failure")
         monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_retain_startup_verification", fail)
-    path = small_legacy.directory / "analytics.sqlite3"
+    path = small_owned.directory / "analytics.sqlite3"
     original = path.stat()
-    pipeline = builtin_pipeline(small_legacy)
+    pipeline = builtin_pipeline(small_owned)
     try:
         pipeline.ensure_projection_storage()
         assert path.stat().st_ino == original.st_ino
-        if failure == "threshold":
+        if failure == "payload_budget":
             assert account_ref(ACCOUNT) in pipeline.projections._store._startup_projections
-        assert pipeline.projections.get(ACCOUNT) == small_legacy.artifacts[ACCOUNT].projection
+        assert pipeline.projections.get(ACCOUNT) == small_owned.artifacts[ACCOUNT].projection
+        if failure == "payload_budget":
+            assert not pipeline.projections._store._startup_payloads
         assert not list(path.parent.glob("*.quarantine*"))
     finally:
         pipeline.close_projection_storage()
 
 
-def test_analysis_migration_failure_keeps_original_store(small_legacy, monkeypatch):
+def test_analysis_migration_failure_keeps_original_store(pre_2b_legacy, monkeypatch):
+    from dataclasses import replace
+
     from app.analytics import database
     from app.analytics.resilient_projection_store import ProjectionStorageUnavailable
-    from app.persistence.migrations import MigrationError
 
-    small_legacy.stores.projections.close()
+    pre_2b_legacy.stores.projections.close()
     apply = database.MigrationRunner._apply
-    path = small_legacy.directory / "analytics.sqlite3"
+    path = pre_2b_legacy.directory / "analytics.sqlite3"
     original = path.stat()
-    import re
-    from pathlib import Path
-
-    migration = Path("app/analytics/sql/0042_analysis_layout.sql").read_text(encoding="utf-8")
-    with small_legacy.stores.projections.database.transaction() as db:
-        for trigger in re.findall(r"^CREATE TRIGGER (\w+)", migration, re.MULTILINE):
-            db.execute(f"DROP TRIGGER {trigger}")
-        db.execute("DELETE FROM schema_migrations WHERE version=42")
-        db.execute("PRAGMA user_version=41")
+    interrupted = []
 
     def fail(runner, connection, migration):
-        if migration.name == "analysis_layout":
-            raise MigrationError("fixture_analysis_layout_migration_failure")
-        return apply(runner, connection, migration)
+        if migration.name == "retire_built_in_graph":
+            interrupted.append(migration.version)
+            migration = replace(migration, sql=migration.sql + "\nSELECT fixture_interrupted_migration();")
+        return apply(connection, migration)
 
-    monkeypatch.setattr(database.MigrationRunner, "_apply", fail)
-    pipeline = builtin_pipeline(small_legacy)
+    pipeline = builtin_pipeline(pre_2b_legacy)
     try:
-        with pytest.raises(ProjectionStorageUnavailable):
-            pipeline.ensure_projection_storage()
+        with monkeypatch.context() as fault:
+            fault.setattr(database.MigrationRunner, "_apply", fail)
+            with pytest.raises(ProjectionStorageUnavailable):
+                pipeline.ensure_projection_storage()
         assert path.stat().st_ino == original.st_ino
         assert not list(path.parent.glob("*.quarantine*"))
+        assert interrupted == [43]
+        with pre_2b_legacy.stores.database.read() as db:
+            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "graph"
+            assert db.execute("SELECT 1 FROM generation_graph_segments LIMIT 1").fetchone()
+        pipeline.ensure_projection_storage()
+        assert path.stat().st_ino == original.st_ino
+        assert pipeline.projections.get_artifact(ACCOUNT) is None
+        with pipeline.projections._store.database.read() as db:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='generation_graph_segments'").fetchone()
     finally:
         pipeline.close_projection_storage()
 
 
-@pytest.mark.parametrize("layout", ("graph", "analysis"))
+@pytest.mark.parametrize("layout", ("owned", "analysis"))
 @pytest.mark.parametrize("consumer", ("summary", "questions"))
 @pytest.mark.parametrize("retained", (True, False))
 def test_startup_fallback_confirms_live_publication(tmp_path, monkeypatch, layout, consumer, retained):
@@ -474,7 +813,7 @@ def test_startup_fallback_confirms_live_publication(tmp_path, monkeypatch, layou
 
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
-                                         _generation_layout=layout) as fixture:
+                                         layout=layout) as fixture:
         fixture.stores.projections.close()
         if not retained:
             monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_retain_startup_verification",
@@ -508,7 +847,7 @@ def test_new_analysis_question_preparation_verifies_once(tmp_path, monkeypatch):
 
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
-                                         _generation_layout="analysis") as fixture:
+                                         layout="analysis") as fixture:
         store = fixture.stores.projections
         assert not store._startup_projections
         original = storage.recompute_generation
@@ -523,7 +862,7 @@ def test_new_analysis_question_preparation_verifies_once(tmp_path, monkeypatch):
         assert len(calls) == 1
 
 
-@pytest.mark.parametrize("layout", ("graph", "analysis"))
+@pytest.mark.parametrize("layout", ("owned", "analysis"))
 @pytest.mark.parametrize("budget", ("oversize", "eviction"))
 def test_startup_shares_verified_results_beyond_retention_budget(tmp_path, monkeypatch, layout, budget):
     from app.analytics import sqlite_projection_store as storage
@@ -533,13 +872,12 @@ def test_startup_shares_verified_results_beyond_retention_budget(tmp_path, monke
     rows = {account: {chat: (participant, messages[:4])
                       for chat, (participant, messages) in list(chats.items())[:1]}
             for account, chats in fixture_rows.items()}
-    monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_MAX_STARTUP_MESSAGES", 1, raising=False)
-    with contextmanager(build_reference)(tmp_path, rows=rows, _generation_layout=layout) as fixture:
+    with contextmanager(build_reference)(tmp_path, rows=rows, layout=layout) as fixture:
         from app.analytics.projection_encoding import projection_document
 
         limit = (1 if budget == "oversize" else
                  max(len(projection_document(item.projection).encode("utf-8")) for item in fixture.artifacts.values()))
-        monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_STARTUP_PROJECTION_BYTES", limit, raising=False)
+        monkeypatch.setattr(storage.SQLiteAnalyticsProjectionStore, "_STARTUP_PROJECTION_BYTES", limit)
         fixture.stores.projections.close()
         calls = Counter()
         original = storage.recompute_generation
@@ -567,11 +905,11 @@ def test_startup_shares_verified_results_beyond_retention_budget(tmp_path, monke
             store.close()
 
 
-@pytest.fixture(params=("graph", "analysis"))
+@pytest.fixture(params=("owned", "analysis"))
 def startup_layout_fixture(tmp_path, request):
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
-                                         _generation_layout=request.param) as fixture:
+                                         layout=request.param) as fixture:
         yield fixture
 
 
@@ -626,7 +964,10 @@ def test_startup_mismatch_recomputes(startup_layout_fixture, monkeypatch, fault,
             ready = store.projection_currentness(ACCOUNT, identity, projection.pipeline_revision,
                                                 projection.pipeline_config_digest, clock)
         assert ready is (fault not in {"identity", "retention"})
-        assert calls == [candidate.receipt.generation_id]
+        if consumer == 'summary' and fault in {'identity', 'retention'}:
+            assert calls == []
+        else:
+            assert calls == [candidate.receipt.generation_id]
     finally:
         store.close()
 
@@ -763,7 +1104,7 @@ def damaged_selection(tmp_path_factory, request):
     rows = source_rows()
     rows[OTHER][LONG][1].pop(0)
     reference = build_reference(tmp_path_factory.mktemp("analysis-damaged-selection"),
-                                rows=rows, _generation_layout="analysis")
+                                rows=rows, layout="analysis")
     try:
         fixture = next(reference)
         partition = account_ref(ACCOUNT)
@@ -871,7 +1212,7 @@ def test_verifier_rejects_route_omitted_at_write(tmp_path, monkeypatch):
             monkeypatch.setattr(module, "lookup_entries", omit_received_by)
     conversations = source_rows()[ACCOUNT]
     with pytest.raises(ValueError, match="analysis_lookup_coverage_invalid"):
-        list(build_reference(tmp_path, rows={ACCOUNT: {LONG: conversations[LONG]}}, _generation_layout="analysis"))
+        list(build_reference(tmp_path, rows={ACCOUNT: {LONG: conversations[LONG]}}, layout="analysis"))
     assert omitted == [True]
 
 
@@ -943,6 +1284,41 @@ def test_reconstructed_property_is_bound_to_graph_root(persisted, monkeypatch):
     monkeypatch.setattr(verification, "expanded_message", change_property)
     with temporary_changes(persisted) as db, pytest.raises(ValueError, match="analysis_generation_digest_invalid"):
         recompute(db, active(db, ACCOUNT)["generation_id"])
+
+
+@pytest.mark.parametrize("messages,bytes_limit,expected", ((2, 100, [2, 2, 1]), (10, 7, [1, 1, 1, 1, 1])))
+def test_analysis_block_construction_stays_bounded(monkeypatch, messages, bytes_limit, expected):
+    from app.analytics import graph_analysis_facts as facts
+
+    monkeypatch.setattr(facts, "BLOCK_MESSAGES", messages)
+    monkeypatch.setattr(facts, "BLOCK_BYTES", bytes_limit)
+    monkeypatch.setattr(facts, "encode_fact", lambda item, digest: (item, ()))
+    monkeypatch.setattr(facts, "fact_payload", lambda row, mentions: row)
+    conversation = SimpleNamespace(rows=[(b"0000", None)] * 5)
+    assert [len(block) for block in facts._blocks(conversation, lambda: None)] == expected
+    with pytest.raises(ValueError, match="analysis_message_exceeds_block_budget"):
+        list(facts._blocks(SimpleNamespace(rows=[(b"0" * (bytes_limit + 1), None)]), lambda: None))
+
+
+def test_analysis_candidate_hash_budget_preserves_digest(tmp_path, small_legacy, monkeypatch):
+    from app.analytics import graph_analysis_facts as facts
+
+    monkeypatch.setattr(facts, "ANALYSIS_HASH_RECORD_LIMIT", 12, raising=False)
+    add = facts.GraphHashes._add_hash
+    overflows = []
+
+    def observe(graph, *args):
+        try:
+            return add(graph, *args)
+        except facts.HashBudgetExceeded:
+            overflows.append((graph.start, graph.stop))
+            raise
+
+    monkeypatch.setattr(facts.GraphHashes, "_add_hash", observe)
+    with contextmanager(build_reference)(tmp_path / "bounded", rows=small_legacy.rows,
+                                         layout="analysis") as fixture:
+        assert fixture.artifacts[ACCOUNT] == small_legacy.artifacts[ACCOUNT]
+        assert overflows
 
 
 def test_hash_budget_rechecks_ordered_buckets(persisted, monkeypatch):

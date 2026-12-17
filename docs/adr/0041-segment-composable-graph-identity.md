@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check shared_graph.py, incremental_graph.py, graph_verification.py, pipeline.py, projection_store.py, sqlite_projection_store.py and test_incremental_graph_units.py before changing graph-root, fallback or compatibility claims. -->
-
 # ADR 0041: Compose graph identity from verified segment digests
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

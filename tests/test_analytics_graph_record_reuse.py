@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 
 from app.analytics import graph_row_encoding as encoding
-from app.analytics.conversation_graph_sql import PAGE_RECORDS, graph_records
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -128,98 +127,20 @@ def test_record_encoders_preserve_kind_specific_validation(kind, changes, error)
         _encoder(kind)(_row(kind, **changes), ACCOUNT)
 
 
-@pytest.fixture
-def connection():
-    # Minimal relational fixture for the real SELECT, not a production-store fixture.
-    db = sqlite3.connect(":memory:")
-    db.row_factory = sqlite3.Row
-    db.execute("""CREATE TABLE generation_graph_segments (
-        creator_account_id TEXT, generation_id TEXT, kind TEXT, bucket TEXT, segment_id TEXT)""")
-    for kind, columns in (("node", "kind TEXT"), ("edge", "relation TEXT, source_id TEXT, target_id TEXT, sequence INTEGER")):
-        db.execute(f"""CREATE TABLE graph_{kind}_content (
-            creator_account_id TEXT, content_id TEXT, {kind}_id TEXT,
-            occurred_at TEXT, properties_json TEXT, {columns},
-            PRIMARY KEY (creator_account_id, content_id, {kind}_id))""")
-        db.execute(f"""CREATE TABLE graph_segment_{kind}s (
-            creator_account_id TEXT, segment_id TEXT, content_id TEXT, {kind}_id TEXT,
-            PRIMARY KEY (creator_account_id, segment_id, {kind}_id))""")
-    yield db
-    db.close()
 
 
-def _insert(db, kind="node", *, generation="active", segment="segment", row=None, expected=None):
-    row = _row(kind) if row is None else row
-    expected = _expected(kind) if expected is None else expected
-    stored = {**row, "content_id": hashlib.sha256(_canonical(expected)).hexdigest()}
-    fields = ",".join(stored)
-    db.execute(f"INSERT INTO graph_{kind}_content ({fields}) VALUES ({','.join('?' for _ in stored)})", tuple(stored.values()))
-    key, account = row[kind + "_id"], row["creator_account_id"]
-    db.execute(f"INSERT INTO graph_segment_{kind}s VALUES (?,?,?,?)", (account, segment, stored["content_id"], key))
-    db.execute("INSERT INTO generation_graph_segments VALUES (?,?,?,?,?)", (account, generation, kind, key[3:5], segment))
 
 
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_decodes_only_properties_once_per_distinct_row(connection, monkeypatch, kind):
-    _insert(connection, kind)
-    loads = Mock(wraps=json.loads)
-    monkeypatch.setattr(encoding.json, "loads", loads)
-    key = NODE if kind == "node" else EDGE
-    result = graph_records(connection, "active", ACCOUNT, kind, [key, key], lambda: None)
-    assert result == [_expected(kind), _expected(kind)]
-    loads.assert_called_once_with(_row(kind)["properties_json"])
 
 
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_keeps_account_and_generation_selection(connection, kind):
-    _insert(connection, kind)
-    _insert(connection, kind, generation="old", segment="old-segment",
-            row=_row(kind, occurred_at="2026-09-19T00:00:00Z"),
-            expected=_expected(kind, occurred_at="2026-09-19T00:00:00Z"))
-    _insert(connection, kind, row=_row(kind, creator_account_id=OTHER_ACCOUNT),
-            expected=_expected(kind, account_ref=OTHER_ACCOUNT))
-    key = NODE if kind == "node" else EDGE
-    assert graph_records(connection, "active", ACCOUNT, kind, [key], lambda: None) == [_expected(kind)]
-    with pytest.raises(ValueError, match="conversation_page_graph_reference_absent"):
-        graph_records(connection, "absent", ACCOUNT, kind, [key], lambda: None)
 
 
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_rejects_changed_content(connection, kind):
-    _insert(connection, kind)
-    connection.execute(f"UPDATE graph_{kind}_content SET occurred_at='2026-09-19T00:00:00Z'")
-    key = NODE if kind == "node" else EDGE
-    with pytest.raises(ValueError, match="conversation_page_graph_content_invalid"):
-        graph_records(connection, "active", ACCOUNT, kind, [key], lambda: None)
 
 
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_rejects_ambiguous_generation_membership(connection, kind):
-    _insert(connection, kind)
-    connection.execute("INSERT INTO generation_graph_segments SELECT * FROM generation_graph_segments")
-    key = NODE if kind == "node" else EDGE
-    with pytest.raises(ValueError, match="conversation_page_graph_content_invalid"):
-        graph_records(connection, "active", ACCOUNT, kind, [key], lambda: None)
 
 
-@pytest.mark.parametrize("kind,keys", [("invalid", [NODE]), ("node", []), ("node", [NODE] * (PAGE_RECORDS + 1))])
-def test_sql_reader_keeps_request_bounds(kind, keys):
-    db = Mock()
-    with pytest.raises(ValueError, match="conversation_page_graph_lookup_invalid"):
-        graph_records(db, "active", ACCOUNT, kind, keys, lambda: None)
-    db.execute.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_closes_cursor_when_cancelled_between_rows(kind):
-    cursor = Mock()
-    cursor.__iter__ = Mock(return_value=iter([_row(kind)]))
-    db = Mock()
-    db.execute.return_value = cursor
-    check = Mock(side_effect=[None, RuntimeError("cancelled")])
-    key = NODE if kind == "node" else EDGE
-    with pytest.raises(RuntimeError, match="cancelled"):
-        graph_records(db, "active", ACCOUNT, kind, [key], check)
-    cursor.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("kind,name,properties", [
@@ -256,32 +177,3 @@ def test_record_payload_is_fresh_on_every_read(kind):
     next_record, after = _encoder(kind)(_row(kind), ACCOUNT)
     assert next_record == _expected(kind)
     assert after == before == _canonical(_expected(kind))
-
-
-def test_sql_reader_preserves_requested_order_and_full_page_bound(connection):
-    _insert(connection)
-    _insert(connection, segment="second", row=_row(node_id=OTHER_NODE),
-            expected=_expected(node_id=OTHER_NODE))
-    keys = [OTHER_NODE, NODE] * (PAGE_RECORDS // 2)
-    assert graph_records(connection, "active", ACCOUNT, "node", keys, lambda: None) == [
-        _expected(node_id=key) for key in keys]
-
-
-def test_sql_reader_cancellation_before_lookup_does_not_execute_sql():
-    db = Mock()
-    with pytest.raises(RuntimeError, match="cancelled"):
-        graph_records(db, "active", ACCOUNT, "node", [NODE],
-                      Mock(side_effect=RuntimeError("cancelled")))
-    db.execute.assert_not_called()
-
-
-@pytest.mark.parametrize("kind", ["node", "edge"])
-def test_sql_reader_closes_cursor_after_validation_failure(kind):
-    cursor = Mock()
-    cursor.__iter__ = Mock(return_value=iter([_row(kind, properties_json="[]")]))
-    db = Mock()
-    db.execute.return_value = cursor
-    key = NODE if kind == "node" else EDGE
-    with pytest.raises(ValueError, match="graph_properties_invalid"):
-        graph_records(db, "active", ACCOUNT, kind, [key], lambda: None)
-    cursor.close.assert_called_once_with()

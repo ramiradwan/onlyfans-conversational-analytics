@@ -574,7 +574,7 @@ async def test_http_projection_failure_is_sanitized_and_recovery_is_coalesced(
         graph=stores.graph,
         clock=fixture_clock,
     )
-    pipeline.compact_graph = False
+    pipeline._uses_analysis_facts = False
     scheduler = InProcessProjectionScheduler(
         pipeline, worker_count=2, queue_capacity=4
     )

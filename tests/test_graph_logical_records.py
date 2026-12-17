@@ -22,7 +22,7 @@ from app.analytics.opaque_refs import account_ref, message_ref, topic_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.projection_encoding import projection_digest, projection_document
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
-from app.analytics.shared_graph import materialized_segment_root, projection_graph_digest
+from app.analytics.graph_digest import materialized_segment_root, projection_graph_digest
 from app.analytics.sqlite_graph_store import SQLiteGraphReader
 from app.models.analytics import (
     AnalyticsWindow, CanonicalConversation, CanonicalMessage, EngagementState, GraphAlgorithmBounds,
@@ -84,10 +84,11 @@ def source_rows():
 
 @pytest.fixture(scope="module")
 def reference(tmp_path_factory):
-    yield from build_reference(tmp_path_factory.mktemp("graph-reference"), _generation_layout="graph")
+    yield from build_reference(tmp_path_factory.mktemp("graph-reference"), layout="owned")
 
 
-def build_reference(directory, *, rows=None, project=True, **pipeline_options):
+def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", **pipeline_options):
+    owned = layout == "owned"
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
     if rows is None:
         rows = source_rows()
@@ -110,16 +111,44 @@ def build_reference(directory, *, rows=None, project=True, **pipeline_options):
                         (account, key, chat, account if outbound else participant, text, at.isoformat(),
                          "outbound" if outbound else "inbound", ordinal, now, json.dumps(kind)))
     source = HistoryAnalyticsSource(repositories.history)
-    stores = create_analytics_stores(
-        "sqlite", projections_path=directory / "analytics.sqlite3",
-        activation=repositories.projection_activation, canonical_identity_reader=source.read_identity,
-        retention_clock=lambda: NOW,
-    )
+    options = dict(activation=repositories.projection_activation, canonical_identity_reader=source.read_identity)
+    path = directory / "analytics.sqlite3"
+    if legacy_version is not None:
+        from tests.retired_graph_fixture import seed_retired_graph
+
+        pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
+        artifacts = {}
+        for account in rows:
+            artifacts[account] = pipeline.project_account(account).artifact
+            database = seed_retired_graph(path, version=legacy_version, account=account,
+                identity=source.read_identity(account), activation=repositories.projection_activation, now=NOW,
+                artifact=artifacts[account])
+        projections = SimpleNamespace(database=database, activation=repositories.projection_activation,
+                                      close=database.release_wal_anchor)
+        yield SimpleNamespace(directory=directory, source=source, artifacts=artifacts, rows=rows,
+            pipeline=pipeline, stores=SimpleNamespace(database=database, projections=projections))
+        return
+    if migrations_dir is None:
+        stores = create_analytics_stores("sqlite", projections_path=path, retention_clock=lambda: NOW, **options)
+    else:
+        from app.analytics.database import ProjectionsDatabase
+        from app.analytics.factory import AnalyticsStores
+        from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+
+        database = ProjectionsDatabase(path, migrations_dir=migrations_dir)
+        projections = RetentionBoundSQLiteAnalyticsProjectionStore(database, clock=lambda: NOW, **options)
+        stores = AnalyticsStores(projections, projections.graph, database)
     try:
         pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
+        caller = AnalyticsPipeline(source, clock=lambda: NOW) if owned else None
         artifacts = {}
         for account in rows if project else ():
-            pipeline.project_account(account)
+            if caller is None:
+                pipeline.project_account(account)
+            else:
+                artifact = caller.project_account(account).artifact
+                stores.projections.replace_artifact(artifact, creator_account_id=account,
+                                                    canonical_identity=source.read_identity(account))
             artifacts[account] = stores.projections.get_artifact(account)
             assert artifacts[account].projection.projection_generation == SEQUENCE
         yield SimpleNamespace(directory=directory, source=source, stores=stores, artifacts=artifacts,
@@ -594,8 +623,7 @@ def test_fragment_composition_matches_base(expected):
     assert fragment_composition_signature() == expected["additional"]["composition"]
 
 
-def incremental_signature(path, monkeypatch, *, insertion):
-    from app.analytics import conversation_append, conversation_insertion
+def incremental_signature(path, *, insertion):
     from tests.continuous_analytics_fixture import ACCOUNT as owner, advance, cleanup, insert_message
     from tests.test_dominant_append_reuse import dominant_fixture
     from tests.test_tied_insertion_reuse import insertion_fixture
@@ -603,18 +631,9 @@ def incremental_signature(path, monkeypatch, *, insertion):
     fixture = insertion_fixture(path) if insertion else dominant_fixture(path)
     try:
         if not insertion:
+
             fixture.pipeline.project_account(owner)
-        module, name = (conversation_insertion, "try_insert") if insertion else (conversation_append, "try_append")
-        build = getattr(module, name)
-        used = []
-
-        def observe(*args, **kwargs):
-            result = build(*args, **kwargs)
-            if result is not None:
-                used.append(True)
-            return result
-
-        monkeypatch.setattr(module, name, observe)
+        calls = [analyzer.calls for analyzer in fixture.analyzers]
         with fixture.repositories.database.transaction() as connection:
             if insertion:
                 insert_message(connection, "chat-1", "visibility-idle-small", NOW - timedelta(microseconds=1), 2)
@@ -622,19 +641,21 @@ def incremental_signature(path, monkeypatch, *, insertion):
                 insert_message(connection, "chat-0", "new-last-message", NOW, 2)
             advance(connection)
         artifact = fixture.pipeline.project_account(owner).artifact
-        assert len(used) == 1
+        observed = [analyzer.calls - previous for analyzer, previous in zip(fixture.analyzers, calls, strict=True)]
+        limit = 2 if insertion else 1
+        assert all(0 < count <= limit for count in observed), observed
         return {"graph": graph_signatures(artifact.nodes, artifact.edges),
                 "projection": projection_signatures(artifact.projection)}
     finally:
         cleanup(fixture)
 
 
-def test_append_output_matches_base(tmp_path, monkeypatch, expected):
-    assert incremental_signature(tmp_path, monkeypatch, insertion=False) == expected["additional"]["append"]
+def test_append_output_matches_base(tmp_path, expected):
+    assert incremental_signature(tmp_path, insertion=False) == expected["additional"]["append"]
 
 
-def test_insertion_output_matches_base(tmp_path, monkeypatch, expected):
-    assert incremental_signature(tmp_path, monkeypatch, insertion=True) == expected["additional"]["insertion"]
+def test_insertion_output_matches_base(tmp_path, expected):
+    assert incremental_signature(tmp_path, insertion=True) == expected["additional"]["insertion"]
 
 
 def test_projection_digests_are_recomputed(reference, expected):

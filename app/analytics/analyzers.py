@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Protocol, runtime_checkable
+from typing import Annotated, Protocol, runtime_checkable
 
-from app.analytics.enrichment_cache import AnalyzerCachePolicy
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from app.analytics.provenance import stable_config_digest
 from app.analytics.opaque_refs import entity_ref, topic_ref
 from app.models.analytics import (
@@ -18,9 +18,22 @@ from app.models.analytics import (
     MessageAnalysisInput,
     SentimentLabel,
     SentimentResult,
+    Sha256Digest,
     TopicEntityResult,
     TopicMention,
 )
+
+
+class AnalyzerCachePolicy(BaseModel):
+    """Opt in only when these inputs fully determine an analyzer's result."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    model_digest: Sha256Digest | None = None
+    taxonomy_revision: Annotated[StrictStr, Field(min_length=1, max_length=128)]
+    context_revision: Annotated[StrictStr, Field(min_length=1, max_length=128)] = "message.v1"
+    preceding_messages: Annotated[StrictInt, Field(ge=0, le=32)] = 0
+    following_messages: Annotated[StrictInt, Field(ge=0, le=32)] = 0
 
 
 @runtime_checkable

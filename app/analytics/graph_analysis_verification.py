@@ -6,18 +6,19 @@ from statistics import mean
 
 from app.analytics.graph_analysis_facts import (
     BLOCK_BYTES, BLOCK_MESSAGES, EDGE, NODE, GraphHashes, HashBudgetExceeded, binary, block_hasher, checked_mentions, decode_fact,
-    decode_message_row, descriptor_values, expanded_message, fact_payload, header_records, instant,
+    decode_message_row, descriptor_values, expanded_message, fact_payload, fact_values, header_records, instant,
     prefix, selected_block_payload, selection_hasher, timestamp,
 )
-from app.analytics.compact_graph import _json
+from app.analytics.graph_digest import _json
 from app.analytics.graph_constructors import conversation_timeline, creator_node, participant_timelines
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.metrics import (
     ConversationMetricInput, build_conversation_metrics_from_bound_values, build_creator_metrics_from_bound_values,
 )
 from app.analytics.projection_encoding import projection_digest_from_components
-from app.analytics.shared_graph import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION, segment_root_digest
+from app.analytics.graph_digest import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION, segment_root_digest
 from app.models.analytics import GraphNodeKind, GraphRelation
+from app.persistence.database import BUILT_IN_GRAPH_RETIREMENT_VERSION
 
 
 _SELECTED = """SELECT s.*,b.block_id AS present,b.creator_account_id AS block_account,
@@ -47,7 +48,7 @@ def _required_lookup_routes(slot, nodes, edges):
         yield slot, EDGE, selector, prefix(edge_id)
 
 
-def _verify_block(db, selected, metrics, projection, descriptors, header_nodes, previous, graph, check):
+def _verify_block(db, selected, metrics, projection, descriptors, header_nodes, previous, graph, check, decode):
     block_id = selected["block_id"]
     _require(selected["present"] == block_id and selected["schema_version"] == 1
              and selected["block_account"] == selected["creator_account_id"] == metrics.account_ref
@@ -74,7 +75,7 @@ def _verify_block(db, selected, metrics, projection, descriptors, header_nodes, 
         digest.update(payload)
         size += len(payload)
         mention_count += len(mentions)
-        item = decode_fact(metrics, descriptors, row, mentions, selected["first_sequence"] + slot)
+        item = decode(metrics, descriptors, row, mentions, selected["first_sequence"] + slot)
         message = item.enrichment
         _require(message.sent_at > cutoff, "analysis_source_time_invalid")
         nodes, edges = expanded_message(metrics.account_ref, metrics, item, previous)
@@ -108,6 +109,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     block = next(selected, None)
     enrichments, components = [], []
     confidence = (Counter(), Counter(), Counter())
+    decode = decode_fact if materialize_projection else fact_values
     for ordinal, metrics in enumerate(metrics_rows):
         nodes, edges = header_records(metrics)
         graph.add(nodes, edges, set())
@@ -125,7 +127,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                      "analysis_block_order_invalid")
             selection.update(selected_block_payload(block))
             messages, previous = _verify_block(
-                db, block, metrics, projection, descriptors, nodes, previous, graph, check,
+                db, block, metrics, projection, descriptors, nodes, previous, graph, check, decode,
             )
             for message in messages:
                 key = (message.sent_at, message.source_ordinal)
@@ -193,9 +195,11 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
     _require(db.execute(
         "SELECT 1 FROM projection_publication_epochs WHERE publication_epoch=?", (generation["publication_epoch"],),
     ).fetchone() is not None, "analysis_epoch_missing")
-    for table in ("graph_owned_nodes", "graph_owned_edges", "generation_graph_segments",
-                  "conversation_graph_refs", "conversation_enrichment_refs", "conversation_page_sets",
-                  "conversation_fragments", "enrichment_refs", "enrichment_owned_records"):
+    tables = ("graph_owned_nodes", "graph_owned_edges")
+    if db.execute("PRAGMA user_version").fetchone()[0] < BUILT_IN_GRAPH_RETIREMENT_VERSION:
+        tables += ("generation_graph_segments", "conversation_graph_refs", "conversation_enrichment_refs",
+                   "conversation_page_sets", "conversation_fragments", "enrichment_refs", "enrichment_owned_records")
+    for table in tables:
         _require(db.execute(f"SELECT 1 FROM {table} WHERE generation_id=? LIMIT 1",
                             (generation_id,)).fetchone() is None, "analysis_layout_mixed")
 

@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check conversation_reuse.py, conversation_pages.py, conversation_page_sql.py, sqlite_projection_store.py, validation_receipt.py, sql/0013_shared_conversation_pages.sql, test_conversation_graph_receipts.py and test_shared_conversation_pages.py before changing receipt or fallback claims. -->
-
 # ADR 0037: Reuse same-build page verification during staging
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

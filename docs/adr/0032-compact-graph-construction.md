@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check conversation_reuse.py, compact_graph.py, sqlite_projection_store.py and validation_receipt.py before editing construction or verification behavior. -->
-
 # ADR 0032: Retain canonical graph records during SQLite construction
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 
