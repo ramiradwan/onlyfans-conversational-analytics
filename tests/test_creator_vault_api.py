@@ -892,8 +892,16 @@ def test_selective_delete_commands_call_canonical_retention_authority(
     target_id: str,
     seed_kwargs: dict,
 ) -> None:
+    from app.persistence.retention import CreatorVaultRetention
+
     seed_message(**seed_kwargs)
+    with transport_manager.canonical_database.transaction() as connection:
+        connection.execute("UPDATE account_heads SET canonical_revision=1 WHERE creator_account_id=?", (DEV_ACCOUNT_ID,))
+        CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+    transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
     with TestClient(app) as client:
+        path = "/api/v1/conversations/chat-1/messages"
+        assert [row["message_id"] for row in client.get(path).json()["items"]] == ["message-1"]
         enabled = post_command(
             client,
             {"action": "enable_finite", "finite_horizon_days": 365},
@@ -908,6 +916,167 @@ def test_selective_delete_commands_call_canonical_retention_authority(
         assert deleted.status_code == 200
         assert deleted.json()["deletion_revision"] == 1
         assert message_exists("message-1") is False
+        page = client.get(path)
+        if action == "delete_message":
+            assert page.status_code == 200
+            assert page.json()["items"] == []
+        else:
+            assert page.status_code == 404
+
+
+def _seed_message_page_for_deletion():
+    from app.persistence.retention import CreatorVaultRetention
+
+    for index in (1, 2):
+        seed_message(message_id=f"message-{index}")
+    database = transport_manager.canonical_database
+    with database.transaction() as connection:
+        transport_manager.history._canonical_revision(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+        CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+    transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
+    return transport_manager.projection
+
+
+def _delete_newest(client):
+    return post_command(client, {"action": "delete_message", "target_id": "message-2"}, csrf=creator_csrf())
+
+
+def test_message_page_rejects_erasure_during_cursor_encoding(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.api.endpoints import history
+
+    _seed_message_page_for_deletion()
+    encoding, resume = Event(), Event()
+    original = type(history.cursor_codec).encode
+
+    def held(codec, cursor):
+        encoding.set()
+        assert resume.wait(10)
+        return original(codec, cursor)
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(type(history.cursor_codec), "encode", held)
+        page = pool.submit(client.get, "/api/v1/conversations/chat-1/messages?limit=1")
+        try:
+            assert encoding.wait(10)
+            assert _delete_newest(client).status_code == 200
+        finally:
+            resume.set()
+        assert page.result().status_code == 409
+
+
+def test_message_page_rejects_erasure_after_building_response(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.api.endpoints.history import MessagePageResponse
+
+    _seed_message_page_for_deletion()
+    built, resume = Event(), Event()
+    validate = MessagePageResponse.model_validate_json
+
+    def hold_response(cls, *args, **kwargs):
+        page = validate(*args, **kwargs)
+        built.set()
+        assert resume.wait(10)
+        return page
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(MessagePageResponse, "model_validate_json", classmethod(hold_response))
+        pending = pool.submit(client.get, "/api/v1/conversations/chat-1/messages?limit=1")
+        try:
+            assert built.wait(10)
+            assert _delete_newest(client).status_code == 200
+        finally:
+            resume.set()
+        assert pending.result().status_code == 409
+
+
+def test_deletion_confirms_while_an_inflight_page_body_is_held():
+    import asyncio
+    import httpx
+
+    _seed_message_page_for_deletion()
+    path = "/api/v1/conversations/chat-1/messages"
+
+    async def exercise():
+        sending, resume = asyncio.Event(), asyncio.Event()
+
+        async def wrapped(scope, receive, send):
+            async def hold_body(event):
+                if scope["path"] == path and event["type"] == "http.response.body":
+                    sending.set()
+                    await resume.wait()
+                await send(event)
+
+            await app(scope, receive, hold_body)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped), base_url="http://testserver",
+        ) as client:
+            page = asyncio.create_task(client.get(path, params={"limit": 1}))
+            try:
+                await asyncio.wait_for(sending.wait(), 10)
+                command = await asyncio.wait_for(client.post(
+                    "/api/v1/settings/creator-vault/commands",
+                    json={"action": "delete_message", "target_id": "message-2"},
+                    headers={"X-CSRF-Token": creator_csrf()},
+                ), 5)
+                assert command.status_code == 200
+                assert not page.done()
+            finally:
+                resume.set()
+                sent_page = await page
+            assert sent_page.status_code == 200
+            assert [item["message_id"] for item in sent_page.json()["items"]] == ["message-2"]
+
+    with TestClient(app) as client:
+        client.portal.call(exercise)
+        assert [item["message_id"] for item in client.get(path).json()["items"]] == ["message-1"]
+
+
+def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch):
+    from app.analytics import runtime
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.services.derived_deletion import DerivedDeletionService
+
+    projection = _seed_message_page_for_deletion()
+    database = transport_manager.canonical_database
+    operations = ManagedDeletionOperations(database)
+    attempts = []
+
+    def fail_replay(account):
+        attempts.append(account)
+        raise RuntimeError("replay interrupted")
+
+    def reconcile(account, revision, **kwargs):
+        return dict(account_ref=account_ref(account), target_revision=revision, store_identity="synthetic", account_revision=0)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(runtime, "reconcile_findings_erasure", reconcile)
+        with monkeypatch.context() as immediate_replay:
+            immediate_replay.setattr(projection, "catch_up", fail_replay)
+            response = _delete_newest(client)
+        assert attempts == [DEV_ACCOUNT_ID]
+        with database.read() as connection:
+            assert not database.deletion_pending_in(connection, DEV_ACCOUNT_ID)
+            assert database.projection_deletion_pending_in(connection, DEV_ACCOUNT_ID)
+        assert response.status_code == 200
+        assert response.json()["deletion_revision"] == 1
+        assert response.json()["deletion_operation"] is None
+        path = "/api/v1/conversations/chat-1/messages"
+        assert client.get(path).status_code == 503
+        assert DEV_ACCOUNT_ID in operations.pending_accounts()
+
+        worker = DerivedDeletionService(
+            operations, project_committed=transport_manager.project_committed_state, reconcile_findings=reconcile,
+        )
+        client.portal.call(worker.run_pending)
+        assert DEV_ACCOUNT_ID not in operations.pending_accounts()
+        page = client.get(path)
+        assert page.status_code == 200
+        assert [item["message_id"] for item in page.json()["items"]] == ["message-1"]
 
 
 def test_delete_all_and_unlink_require_explicit_archive_treatment() -> None:

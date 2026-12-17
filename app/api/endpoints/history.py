@@ -25,7 +25,7 @@ from app.models.history import (
     MessagePageResponse,
     UpdateHistorySettingsRequest,
 )
-from app.persistence.history import ProjectionCursorStale, ProjectionReplayPending
+from app.persistence.history import ProjectionConversationMissing, ProjectionCursorStale, ProjectionReplayPending
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.services.paging_cursor import (
     InvalidMessageCursor,
@@ -85,35 +85,44 @@ def get_message_page(
     policy: RuntimePolicy = Depends(get_authenticated_runtime_policy),
 ) -> MessagePageResponse:
     response.headers["Cache-Control"] = "no-store"
-    projection_repository = bridge_store.require(policy.identity.creator_account_id).projection
-    if not projection_repository.conversation_exists(
-        policy.identity.creator_account_id, conversation_id
-    ):
-        raise HTTPException(status_code=404, detail="Conversation was not found")
+    account_id = policy.identity.creator_account_id
+    projection_repository = bridge_store.require(account_id).projection
 
-    cursor = None
-    if before is not None:
+    def decode_cursor():
+        if before is None:
+            return None, None, None
         try:
             cursor = cursor_codec.decode(before)
         except InvalidMessageCursor as error:
             raise HTTPException(status_code=400, detail="cursor_invalid") from error
         if (
-            cursor.account_id != policy.identity.creator_account_id
+            cursor.account_id != account_id
             or cursor.conversation_id != conversation_id
         ):
             raise HTTPException(status_code=400, detail="cursor_invalid")
+        return (cursor.sent_at, cursor.message_id), cursor.projection_generation, cursor.projection_revision
+
+    older_cursor = None
+
+    def prepare_cursor(items, has_more, generation):
+        nonlocal older_cursor
+        if has_more and items:
+            oldest = items[0]
+            older_cursor = cursor_codec.encode(MessageCursor(
+                account_id=account_id,
+                conversation_id=conversation_id,
+                projection_generation=generation["generation_id"],
+                projection_revision=generation["projected_revision"],
+                sent_at=oldest["sent_at"],
+                message_id=oldest["message_id"],
+            ))
 
     try:
-        items, has_more, generation = projection_repository.message_rows(
-            policy.identity.creator_account_id,
-            conversation_id,
-            before=None if cursor is None else (cursor.sent_at, cursor.message_id),
-            limit=limit,
-            expected_generation=(
-                None if cursor is None else cursor.projection_generation
-            ),
-            expected_revision=None if cursor is None else cursor.projection_revision,
+        items, has_more, generation, coverage, projection = projection_repository.message_page(
+            account_id, conversation_id, limit=limit, cursor=decode_cursor, prepare=prepare_cursor,
         )
+    except ProjectionConversationMissing as error:
+        raise HTTPException(status_code=404, detail="Conversation was not found") from error
     except ProjectionCursorStale as error:
         raise HTTPException(status_code=409, detail="cursor_stale") from error
     except ProjectionReplayPending:
@@ -121,26 +130,9 @@ def get_message_page(
     except LookupError as error:
         raise HTTPException(status_code=503, detail="projection_unavailable") from error
 
-    older_cursor = None
-    if has_more and items:
-        oldest = items[0]
-        older_cursor = cursor_codec.encode(
-            MessageCursor(
-                account_id=policy.identity.creator_account_id,
-                conversation_id=conversation_id,
-                projection_generation=generation["generation_id"],
-                projection_revision=generation["projected_revision"],
-                sent_at=oldest["sent_at"],
-                message_id=oldest["message_id"],
-            )
-        )
-
-    projection = projection_repository.state(policy.identity.creator_account_id, require_replay=True)
-    if projection["projected_revision"] != generation["projected_revision"]:
-        raise HTTPException(status_code=409, detail="cursor_stale")
-    return MessagePageResponse.model_validate_json(
+    page = MessagePageResponse.model_validate_json(
         json.dumps({
-            "creator_account_id": policy.identity.creator_account_id,
+            "creator_account_id": account_id,
             "conversation_id": conversation_id,
             "projection_generation": generation["generation_id"],
             "read_revision": generation["read_revision"],
@@ -148,12 +140,16 @@ def get_message_page(
             "items": items,
             "older_cursor": older_cursor,
             "has_older_stored_items": has_more,
-            "conversation_coverage": transport_manager.history.conversation_coverage(
-                policy.identity.creator_account_id, conversation_id
-            ),
+            "conversation_coverage": coverage,
             "projection": projection,
         })
     )
+
+    try:
+        projection_repository.confirm_page_authority(account_id, generation)
+    except ProjectionCursorStale as error:
+        raise HTTPException(status_code=409, detail="cursor_stale") from error
+    return page
 
 
 @router.get("/settings/history", response_model=HistorySettingsResponse)

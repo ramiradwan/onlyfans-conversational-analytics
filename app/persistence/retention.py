@@ -218,6 +218,8 @@ class CreatorVaultRetention:
 
     def import_message(self, creator_account_id: str, *, action_ref: str,
                        message: dict[str, Any], conversation: dict[str, Any]) -> None:
+        from app.persistence.history import HistoryRepository
+
         if not action_ref.strip():
             raise RetentionPolicyError("creator import action reference is required")
         now = _iso(self._clock())
@@ -262,6 +264,7 @@ class CreatorVaultRetention:
                  clean["direction"], clean.get("upstream_updated_at"), _hash(clean), 0, 0,
                  f"creator-import:{action_ref}", now, now),
             )
+            HistoryRepository._canonical_revision(connection, creator_account_id, now)
             self._queue_reseed(connection, creator_account_id, now)
 
     def barriers(self, creator_account_id: str) -> list[dict[str, Any]]:

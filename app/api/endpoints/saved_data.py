@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import require_analytics_account
 from app.api.endpoints import creator_vault
@@ -237,6 +238,7 @@ async def delete(request: Request, store: SQLiteAuthenticationStore = Depends(au
     from app.analytics.runtime import invalidate_question_sources
     invalidate_question_sources(account)
     operation = await creator_vault._finish_deletion(account, operation_id, operations)
+    assert operation is not None
     return {"status": operation.status}
 
 
@@ -279,9 +281,7 @@ def result(request: Request, kind: Literal["Full", "Preview"], identifier: UUID,
             raise HTTPException(404, "This saved result is unavailable") from None
 
 
-@router.post("/messages/delete")
-def delete_message(request: Request, message_id: str = Query(min_length=1, max_length=2048),
-                   store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, bool]:
+def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthenticationStore) -> str:
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
         with transport_manager.canonical_database.read() as db:
@@ -292,7 +292,15 @@ def delete_message(request: Request, message_id: str = Query(min_length=1, max_l
         creator_vault._retention().delete_message(account, message_id)
         from app.analytics.runtime import invalidate_question_sources
         invalidate_question_sources(account)
-        return {"deleted": True}
+        return account
+
+
+@router.post("/messages/delete")
+async def delete_message(request: Request, message_id: str = Query(min_length=1, max_length=2048),
+                         store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, bool]:
+    account = await run_in_threadpool(_delete_saved_message, request, message_id, store)
+    await creator_vault._finish_deletion(account, None, creator_vault._deletions())
+    return {"deleted": True}
 
 
 @router.post("/lock")
