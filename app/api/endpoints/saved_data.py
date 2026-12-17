@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.api.dependencies import require_analytics_account
 from app.api.endpoints import creator_vault
 from app.api.endpoints.webauthn import (
     LoginFinishRequest, _validated_finish_body, authentication_store, webauthn_service,
@@ -21,7 +22,7 @@ from app.onboarding.admission_routes import GENERATION, authorize_desktop_passke
 from app.persistence.account_passkey import AccountPasskeyBindings
 from app.persistence.archive_export import CreatorVaultExporter
 from app.persistence.auth import AuthenticationStateError, SavedDataOwner, SQLiteAuthenticationStore
-from app.persistence.retention import RetentionPolicyError
+from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.security.account_passkey_windows import WindowsHelloRefused
 from app.security.activation_gate import REQUIRED_GRANTS, current_activation
 from app.security.signed_objects import SignedObjectRejected
@@ -186,11 +187,13 @@ def _opened(request: Request, store: SQLiteAuthenticationStore):
         yield owner, connection
 
 
-def _enforce_retention(account: str) -> None:
+def _enforce_retention(account: str) -> CreatorVaultRetention:
+    retention = creator_vault._retention()
     try:
-        creator_vault._retention().enforce(account)
+        retention.enforce(account)
     except RetentionPolicyError:
         raise HTTPException(409, "The stored retention policy is unavailable") from None
+    return retention
 
 
 @router.post("/view")
@@ -215,8 +218,8 @@ def view(request: Request, after: str = Query("", max_length=2048),
 @router.post("/export")
 def export(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> JSONResponse:
     with _opened(request, store) as (owner, _):
-        _enforce_retention(owner.creator_account_id)
-        archive = CreatorVaultExporter(transport_manager.canonical_database).build(owner.creator_account_id)
+        retention = _enforce_retention(owner.creator_account_id)
+        archive = CreatorVaultExporter(retention.database, clock=retention.now).build(owner.creator_account_id)
         return JSONResponse(archive.document(), headers={"Cache-Control": "no-store",
             "Content-Disposition": 'attachment; filename="creator-vault-export.json"'})
 
@@ -241,6 +244,7 @@ async def delete(request: Request, store: SQLiteAuthenticationStore = Depends(au
 def results(request: Request, after: UUID | None = None, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     with _opened(request, store) as (owner, _):
         _enforce_retention(owner.creator_account_id)
+        require_analytics_account(owner.creator_account_id, runtime=False)
         return saved_result_page(transport_manager.canonical_database, owner, str(after) if after else "")
 
 
@@ -253,6 +257,7 @@ def metrics(request: Request, store: SQLiteAuthenticationStore = Depends(authent
 
     with _opened(request, store) as (owner, _):
         _enforce_retention(owner.creator_account_id)
+        require_analytics_account(owner.creator_account_id)
         try:
             document = saved_metrics(owner.creator_account_id)
         except (AnalyticsError, GraphStoreError, ProjectionValidationError, ValueError):
@@ -267,6 +272,7 @@ def result(request: Request, kind: Literal["Full", "Preview"], identifier: UUID,
            store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     with _opened(request, store) as (owner, connection):
         _enforce_retention(owner.creator_account_id)
+        require_analytics_account(owner.creator_account_id, runtime=False)
         try:
             return saved_result_document(transport_manager.canonical_database, store, connection, owner, str(identifier), kind)
         except ValueError:

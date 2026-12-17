@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -90,6 +91,100 @@ def message_exists() -> bool:
             "SELECT 1 FROM account_messages WHERE creator_account_id=? AND message_id='message-1'",
             (DEV_ACCOUNT_ID,),
         ).fetchone() is not None
+
+
+@pytest.mark.asyncio
+async def test_startup_erasure_admits_every_pending_account_once():
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.persistence.retention import CreatorVaultRetention
+    from app.services.derived_deletion import DerivedDeletionService
+
+    database = transport_manager.canonical_database
+    account_ids = [f"startup-account-{number}" for number in range(6)]
+    for account_id in account_ids:
+        CreatorVaultRetention(database).delete_message(account_id, "synthetic-message")
+
+    operations = ManagedDeletionOperations(database)
+    attempts = dict.fromkeys(account_ids, 0)
+
+    async def project(account_id):
+        pass
+
+    def erase(account_id, revision, **kwargs):
+        attempts[account_id] += 1
+        if account_id == account_ids[0]:
+            if attempts[account_id] <= 3:
+                return None
+            if attempts[account_id] <= 5:
+                raise ValueError("nlp_findings_deadline")
+        return {
+            "account_ref": account_ref(account_id),
+            "target_revision": revision,
+            "account_revision": revision,
+            "store_identity": "synthetic-store",
+        }
+
+    service = DerivedDeletionService(
+        operations, project_committed=project, reconcile_findings=erase, max_steps=2,
+    )
+    await service.run_pending(startup_cancel=lambda: False)
+    assert 0 < attempts[account_ids[0]] <= 2, "one startup account exhausted the whole pass"
+    assert operations.fenced_accounts() == {account_ids[0]}
+    for _ in range(6):
+        await service.run_pending(startup_cancel=lambda: False)
+        if not operations.fenced_accounts():
+            break
+    assert not operations.fenced_accounts(), "startup erasure did not complete every account"
+
+
+@pytest.mark.asyncio
+async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tmp_path):
+    from app import bootstrap
+    from app.analytics import runtime
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.persistence.factory import open_canonical_history
+    from app.persistence.retention import CreatorVaultRetention
+    from app.services import retention_maintenance
+
+    database = open_canonical_history(tmp_path / "periodic.sqlite3").database
+    account_ids = ["busy", "other"]
+    for account_id in account_ids:
+        CreatorVaultRetention(database).delete_message(account_id, "synthetic-message")
+    operations = ManagedDeletionOperations(database)
+
+    async def project(account_id):
+        pass
+
+    def erase(account_id, revision, *, startup=False, **kwargs):
+        if startup and account_id == "busy":
+            raise ValueError("nlp_erasure_source_changed")
+        return {
+            "account_ref": account_ref(account_id), "target_revision": revision,
+            "account_revision": revision, "store_identity": "synthetic-store",
+        }
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(bootstrap, "transport_manager", SimpleNamespace(
+        canonical_database=database, project_committed_state=project,
+    ))
+    monkeypatch.setattr(runtime, "reconcile_findings_erasure", erase)
+    monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+    stopped = asyncio.Event()
+    await retention_maintenance.start_default_retention_maintenance(
+        initial_sweep_applied=True, startup_cancel=stopped.is_set,
+    )
+    try:
+        for _ in range(60):
+            if not await asyncio.to_thread(operations.fenced_accounts):
+                break
+            await asyncio.sleep(.05)
+        assert not operations.fenced_accounts(), "periodic erasure did not finish startup work"
+    finally:
+        stopped.set()
+        assert await retention_maintenance.shutdown_default_retention_maintenance()
 
 
 def test_delete_all_reports_incomplete_and_retries_after_restart(

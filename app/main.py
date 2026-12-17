@@ -5,12 +5,18 @@ import asyncio
 import os
 import time
 from functools import lru_cache
+from threading import Event
+from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.analytics import runtime as analytics_runtime
+from app.api.activation import require_activated_runtime
+from app.api.dependencies import account_bound_to_session, get_authenticated_account_session
 from app.api.endpoints import (
     capability_license,
     companion_pairing,
@@ -29,12 +35,16 @@ from app.api.endpoints import (
     transport_ws,
     webauthn,
 )
-from app.bootstrap import history_source, transport_manager
+from app.bootstrap import (
+    StartupStoreState, StoreUnavailable, analytics_source, bridge_store, canonical_store,
+    history_source as checked_history_source, new_transport, transport_manager,
+)
 from app.core.broadcast import broadcast
 from app.core.config import settings
 from app.core.customer_release import resolve_hosted_api_origin
 from app.core.resource_paths import resource_path
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
+from app.persistence.history import ProjectionReplayPending
 from app.security.activation_gate import (
     evaluate_runtime_activation,
     record_activation,
@@ -45,6 +55,7 @@ from app.security.capability_license_composition import (
 from app.security.capability_license_redemption import (
     durable_capability_license_opaque_redemption,
 )
+from app.security.runtime_policy import RuntimePolicy
 from app.security.grant_refresh import (
     GrantRefreshLifecycle,
     configured_grant_refresh,
@@ -62,6 +73,20 @@ logger = logging.getLogger(__name__)
 _installation_key_authority: InstallationKeyAuthority | None = None
 _installation_key_reference: InstallationKeyReference | None = None
 _grant_refresh: GrantRefreshLifecycle | None = None
+
+
+def _analytics_runtime():
+    from app.analytics import runtime
+
+    return runtime
+
+
+def __getattr__(name: str):
+    if name == "analytics_runtime":
+        return _analytics_runtime()
+    if name == "history_source":
+        return checked_history_source()
+    raise AttributeError(name)
 
 
 @lru_cache(maxsize=1)
@@ -113,21 +138,27 @@ def start_grant_refresh() -> None:
 _findings_configuration = None
 _UNSET_FINDINGS = object()
 _dependency_configuration = None
-try:
-    from app.services.nlp_setup import preparation_configuration
-    _dependency_configuration = preparation_configuration(_capability_license_store, settings.auth_database_path.parent)
-    if _dependency_configuration is not None and settings.canonical_persistence_backend != "sqlite":
-        _dependency_configuration = None
-        logger.warning("nlp_dependency_event reason_code=projection_configuration_unavailable")
-    if _dependency_configuration is not None:
-        from app.core.optional_execution import installed_execution_release
-        release = installed_execution_release()
-        if release is not None:
-            from app.services.installed_findings_configuration import installed_findings_configuration
-            _findings_configuration = installed_findings_configuration(_capability_license_store(), _dependency_configuration, release)
+
+
+def prepare_optional_analytics():
+    global _dependency_configuration, _findings_configuration
+    try:
+        from app.services.nlp_setup import preparation_configuration
+        _dependency_configuration = preparation_configuration(_capability_license_store, settings.auth_database_path.parent)
+        if _dependency_configuration is not None and settings.canonical_persistence_backend != "sqlite":
             _dependency_configuration = None
-except Exception:
-    logger.warning("nlp_dependency_event reason_code=release_configuration_unavailable")
+            logger.warning("nlp_dependency_event reason_code=projection_configuration_unavailable")
+        if _dependency_configuration is not None:
+            from app.core.optional_execution import installed_execution_release
+            release = installed_execution_release()
+            if release is not None:
+                from app.services.installed_findings_configuration import installed_findings_configuration
+                _findings_configuration = installed_findings_configuration(
+                    _capability_license_store(), _dependency_configuration, release
+                )
+                _dependency_configuration = None
+    except Exception:
+        logger.warning("nlp_dependency_event reason_code=release_configuration_unavailable")
 
 
 def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
@@ -135,15 +166,23 @@ def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
 
     global _findings_configuration
     requested_findings = _findings_configuration if findings is _UNSET_FINDINGS else findings
-    configured = analytics_runtime.configure_default_analytics_runtime(
-        history_source,
+    source = checked_history_source()
+    from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+    activation = (
+        transport_manager.projection_activation if settings.canonical_persistence_backend == "memory"
+        else SQLiteProjectionActivationRepository(source.history.database)
+    )
+
+    configured = _analytics_runtime().configure_default_analytics_runtime(
+        source,
         backend=settings.canonical_persistence_backend,
         projections_path=settings.analytics_projection_database_path,
         canonical_path=settings.canonical_database_path,
-        canonical_database=transport_manager.canonical_database,
-        activation=transport_manager.projection_activation,
+        canonical_database=source.history.database,
+        activation=activation,
         findings=requested_findings,
         dependencies=_dependency_configuration,
+        require_startup_validation=settings.canonical_persistence_backend == "sqlite",
         post_commit_rebuild_enabled=(
             settings.canonical_persistence_backend == "sqlite"
         ),
@@ -152,8 +191,10 @@ def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
     return configured
 
 
-# Register dependencies before handlers request the default runtime.
-configure_analytics_runtime()
+# The disposable application also serves isolated in-process callers.
+if settings.canonical_persistence_backend == "memory":
+    prepare_optional_analytics()
+    configure_analytics_runtime()
 configure_capability_license_delivery()
 
 
@@ -205,6 +246,22 @@ app = FastAPI(
     description="Ingest, enrich, and analyze OnlyFans creator–fan conversations",
     version=settings.version,
 )
+
+
+@app.exception_handler(StoreUnavailable)
+@app.exception_handler(ProjectionReplayPending)
+async def unavailable_store(request: Request, error: StoreUnavailable | ProjectionReplayPending):
+    detail = error.detail if isinstance(error, StoreUnavailable) else "starting"
+    return JSONResponse({"detail": detail}, status_code=503,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, error: StarletteHTTPException):
+    response = await http_exception_handler(request, error)
+    if request.url.path == "/api/v1/startup/readiness":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # -------------------------------------------------
 # CORS for frontend + extension
@@ -276,21 +333,177 @@ async def start_optional_dependencies():
             logger.warning('nlp_dependency_event reason_code=startup_unavailable')
 
 
+async def _check_retained_store(name: str):
+    checks = getattr(app.state, "retained_history_checks", {})
+    check = checks.get(name)
+    if check is not None:
+        await asyncio.to_thread(check)
+
+
+async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
+    from app.analytics.errors import ProjectionStorageUnavailable
+    from app.persistence import sqlite_api
+    from app.persistence.database import SQLiteConfigurationError
+
+    if analytics_source.failed:
+        return
+    try:
+        while not cancel.is_set():
+            try:
+                await _check_retained_store("analytics-projections.sqlite3")
+                break
+            except (OSError, sqlite_api.OperationalError, SQLiteConfigurationError):
+                await asyncio.sleep(.2)
+        else:
+            return
+        await asyncio.to_thread(prepare_optional_analytics)
+        await start_optional_dependencies()
+        runtime = configure_analytics_runtime()
+        projections = runtime.pipeline.projections
+        owner = _analytics_runtime()
+
+        def storage_state():
+            state = projections.startup_readiness()
+            return "starting" if state == "ready" and not owner.startup_services_bound(runtime) else state
+
+        analytics_source.storage_state = storage_state
+        while not cancel.is_set():
+            try:
+                await asyncio.to_thread(projections.ensure_ready)
+                storage_ready.set()
+                await owner.start_default_analytics_runtime(defer_rebuild=True)
+                break
+            except ProjectionStorageUnavailable:
+                if projections.initial_validation_failed:
+                    raise
+                await asyncio.sleep(.2)
+        else:
+            return
+        while not cancel.is_set():
+            if owner.startup_services_bound(runtime):
+                analytics_source.value = canonical_store.require()
+                return
+            await asyncio.sleep(.05)
+    except Exception:
+        analytics_source.failed = True
+        logger.error("startup_store_event store=analytics status=error")
+
+
+async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
+    from app.core.lifecycle_receipts import startup_span
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.persistence.factory import open_bridge_repositories, open_canonical_history
+    from app.persistence.history import ProjectionRepository
+    from app.persistence.migrations import startup_migration_supervision
+    from app.services.retention_maintenance import apply_startup_retention, start_default_retention_maintenance
+    storage_ready = asyncio.Event()
+
+    async def open_bridge():
+        with startup_span("startup.bridge_checks"):
+            await _check_retained_store("projections.sqlite3")
+            return await asyncio.to_thread(ProjectionRepository.open_database, settings.projection_database_path)
+
+    with startup_migration_supervision(cancel.is_set):
+        bridge_open = asyncio.create_task(open_bridge(), name="bridge-store-checks")
+        try:
+            with startup_span("startup.canonical_gate"):
+                await _check_retained_store("canonical.sqlite3")
+                history = await asyncio.to_thread(open_canonical_history, settings.canonical_database_path)
+                with startup_span("startup.retention"):
+                    await asyncio.to_thread(apply_startup_retention, history.database)
+                    deletions = ManagedDeletionOperations(history.database)
+                    accounts = await asyncio.to_thread(deletions.fenced_accounts)
+                    await asyncio.to_thread(history.database.track_deletion_fences, accounts)
+                    analytics_source.account_fenced = history.database.deletion_fenced
+                    bridge_store.account_fenced = history.database.projection_deletion_fenced
+                if cancel.is_set():
+                    await asyncio.gather(bridge_open, return_exceptions=True)
+                    return
+                canonical_store.value = history
+            await start_default_retention_maintenance(
+                initial_sweep_applied=True,
+                startup_cancel=cancel.is_set,
+                deletion_ready=lambda: storage_ready.is_set() and (bridge_store.value is not None or bridge_store.failed),
+            )
+            if analytics_after_bridge is None:
+                analytics_after_bridge = bool(await asyncio.to_thread(deletions.pending_accounts))
+        except Exception:
+            canonical_store.failed = canonical_store.value is None
+            bridge_store.failed = analytics_source.failed = True
+            logger.error("startup_store_event store=%s status=error",
+                         "canonical" if canonical_store.failed else "dependent")
+            await asyncio.gather(bridge_open, return_exceptions=True)
+            return
+
+        analytics = (None if analytics_after_bridge else
+                     asyncio.create_task(_start_durable_analytics(cancel, storage_ready), name="analytics-startup"))
+        try:
+            with startup_span("startup.bridge_gate"):
+                verified_database = await bridge_open
+                if cancel.is_set():
+                    return
+                repositories = open_bridge_repositories(
+                    history, settings.projection_database_path, verified_database=verified_database,
+                )
+                manager = new_transport(repositories)
+                manager.browser_task_advertised = transport_manager.browser_task_advertised
+                app.state.history_transport = manager
+                for account in await asyncio.to_thread(manager.projection.pending_accounts):
+                    if cancel.is_set():
+                        return
+                    await manager.project_committed_state(account)
+                await manager.start()
+                if not cancel.is_set():
+                    bridge_store.value = manager
+        except Exception:
+            bridge_store.failed = True
+            logger.error("startup_store_event store=bridge status=error")
+        finally:
+            if analytics is not None:
+                await analytics
+            elif not cancel.is_set():
+                await _start_durable_analytics(cancel, storage_ready)
+
+
 @app.on_event("startup")
 async def startup_event():
     app.state.runtime_shutdown_drained = False
     from app.core.lifecycle_receipts import start
     start()
-    await start_optional_dependencies()
+    disposable = settings.canonical_persistence_backend == "memory"
+    if disposable:
+        await start_optional_dependencies()
     activate_runtime()
     await broadcast.connect()
-    await transport_manager.start()
+    if disposable:
+        from app.persistence.deletion_operations import ManagedDeletionOperations
+
+        database = transport_manager.canonical_database
+        accounts = await asyncio.to_thread(ManagedDeletionOperations(database).fenced_accounts)
+        await asyncio.to_thread(database.track_deletion_fences, accounts)
+        analytics_source.account_fenced = database.deletion_fenced
+        bridge_store.account_fenced = database.projection_deletion_fenced
+        await transport_manager.start()
+    else:
+        for gate in (canonical_store, bridge_store):
+            gate.value, gate.failed = None, False
+        analytics_source.value = None
+        analytics_source.storage_state = None
+        analytics_source.account_fenced = None
+        bridge_store.account_fenced = None
+        app.state.history_transport = None
+        app.state.history_cancel = Event()
+        app.state.history_startup = asyncio.create_task(
+            _start_durable_history(app.state.history_cancel), name="history-startup",
+        )
     start_grant_refresh()
     from app.services.signing_parameters import start_signing_parameters
     await start_signing_parameters(_capability_license_store)
     if hasattr(app.state, "desktop_coordinator"):
         app.state.desktop_coordinator.start()
     saved_data.start_account_passkey_withdrawals(app)
+    if not disposable:
+        return
     # Use resources created for this application lifecycle.
     configure_analytics_runtime()
     from app.services.retention_maintenance import start_default_retention_maintenance
@@ -298,12 +511,20 @@ async def startup_event():
     await start_default_retention_maintenance()
     # Recover every canonical account's analytics projection in the
     # background; readiness must not wait on this potentially slow replay.
-    analytics_runtime.launch_default_analytics_runtime()
+    _analytics_runtime().launch_default_analytics_runtime()
 
 @app.on_event("shutdown")
 async def shutdown_event():
     global _grant_refresh
     app.state.runtime_shutdown_drained = False
+    disposable = settings.canonical_persistence_backend == "memory"
+    if not disposable:
+        startup = app.state.history_startup
+        app.state.history_cancel.set()
+        done, _ = await asyncio.wait((startup,), timeout=5)
+        if not done:
+            logger.warning("startup_store_event status=shutdown_timeout")
+            return
     from app.services.retention_maintenance import (
         shutdown_default_retention_maintenance,
     )
@@ -312,7 +533,7 @@ async def shutdown_event():
         logger.warning("retention_maintenance_event reason_code=shutdown_drain_timeout")
         return
     deadline = time.monotonic() + 5.0
-    drained = await analytics_runtime.shutdown_default_analytics_runtime(timeout=max(0, deadline-time.monotonic()))
+    drained = await _analytics_runtime().shutdown_default_analytics_runtime(timeout=max(0, deadline-time.monotonic()))
     from app.services.nlp_dependencies import dependency_service
     dependencies = dependency_service()
     dependency_drained = dependencies is None
@@ -330,7 +551,9 @@ async def shutdown_event():
     if _grant_refresh is not None:
         await _grant_refresh.stop()
         _grant_refresh = None
-    await transport_manager.stop()
+    manager = transport_manager if disposable else app.state.history_transport
+    if manager is not None:
+        await manager.stop()
     if not drained:
         logger.warning(
             "analytics_scheduler_event "
@@ -353,8 +576,18 @@ async def health_check():
         "message": "API is running",
         "version": settings.version,
         "environment": settings.environment,
-        "capture_counters": transport_manager.catchup.counters(),
+        "capture_counters": bridge_store.value.catchup.counters() if bridge_store.value is not None else {},
     }
+
+
+@app.get("/api/v1/startup/readiness", dependencies=[Depends(require_activated_runtime)], tags=["Health"])
+async def startup_readiness(
+    response: Response,
+    policy: RuntimePolicy = Depends(get_authenticated_account_session),
+) -> dict[Literal["inbox", "analytics"], StartupStoreState]:
+    account = account_bound_to_session(policy, None)
+    response.headers["Cache-Control"] = "no-store"
+    return {"inbox": bridge_store.readiness(account), "analytics": analytics_source.readiness(account)}
 
 
 # Keep the SPA catch-all last so explicit health/API routes always win.

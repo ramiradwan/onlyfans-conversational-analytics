@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { inboxCommand, InboxCommandRefused } from './startupReadiness';
+
 /**
  * Ask the creator's open extension sessions to pause or resume capture (ADR 0045).
  *
@@ -35,6 +37,7 @@ export function createBrowserControlApi({
   getCsrfToken = () => document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content || null,
 }: { fetch?: typeof fetch; getCsrfToken?: () => string | null } = {}): BrowserControlApi {
   async function deliver(path: 'capture' | 'open', action: CaptureAction | BrowserDestination, signal?: AbortSignal, scope?: CaptureRequestScope): Promise<CaptureDelivery> {
+    return inboxCommand(request, async send => {
       const csrf = getCsrfToken();
       if (!csrf) throw new BrowserControlApiError('csrf');
       const controller = new AbortController();
@@ -44,7 +47,7 @@ export function createBrowserControlApi({
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_DEADLINE_MS);
       try {
-        const response = await request(ENDPOINT + path, {
+        const response = await send(ENDPOINT + path, {
           method: 'POST',
           credentials: 'same-origin',
           redirect: 'error',
@@ -64,12 +67,13 @@ export function createBrowserControlApi({
       } catch (error) {
         if (timedOut) throw new BrowserControlApiError('timeout');
         if (signal?.aborted) throw new BrowserControlApiError('cancelled');
-        if (error instanceof BrowserControlApiError) throw error;
+        if (error instanceof BrowserControlApiError || error instanceof InboxCommandRefused) throw error;
         throw new BrowserControlApiError('response');
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
       }
+    }, signal);
   }
   return {
     setCapture: (action, signal, scope) => deliver('capture', action, signal, scope),

@@ -1318,6 +1318,7 @@ def test_operational_projection_open_retries_original_store(tmp_path, monkeypatc
         path, activation=fixture.repositories.projection_activation,
         canonical_identity_reader=fixture.source.read_identity, clock=lambda: NOW,
     )
+    store.require_startup_validation()
     try:
         with monkeypatch.context() as inject:
             def fail(*args):
@@ -1358,6 +1359,43 @@ def test_operational_projection_open_retries_original_store(tmp_path, monkeypatc
         assert not list(tmp_path.glob(".*.quarantine*"))
     finally:
         store.close()
+
+
+def test_initial_projection_file_change_retries_checked_open(tmp_path, monkeypatch):
+    repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
+    path = tmp_path / "analytics.sqlite3"
+    make_store(path, repositories).close()
+    lazy = LazySQLiteAnalyticsProjectionStore(
+        path, activation=repositories.projection_activation,
+        canonical_identity_reader=identity_reader(repositories),
+    )
+    lazy.require_startup_validation()
+    reconcile = SQLiteAnalyticsProjectionStore._reconcile_checked_startup
+    candidates = []
+
+    def replace_before_publication(candidate, rows):
+        result = reconcile(candidate, rows)
+        candidates.append(candidate)
+        assert lazy.database is None
+        if len(candidates) == 1:
+            observe = candidate.database._restrict_permissions
+
+            def changed_identity():
+                device, inode = observe()
+                return device, inode + 1
+
+            monkeypatch.setattr(candidate.database, "_restrict_permissions", changed_identity)
+        return result
+
+    monkeypatch.setattr(SQLiteAnalyticsProjectionStore, "_reconcile_checked_startup", replace_before_publication)
+    try:
+        lazy.ensure_ready()
+        assert len(candidates) == 2
+        assert lazy.database is candidates[1].database
+        assert not lazy.initial_validation_failed
+        assert lazy.startup_readiness() == "ready"
+    finally:
+        lazy.close()
 
 
 @pytest.mark.asyncio

@@ -692,7 +692,7 @@ class InProcessProjectionScheduler:
             return revision
         return (await self.canonical_account(creator_account_id)).view_revision
 
-    async def start(self, *, recover: bool = True) -> None:
+    async def start(self, *, recover: bool = True, defer_rebuild: bool = False) -> None:
         """Schedule every canonical account that lacks a current projection."""
 
         with self._state_lock:
@@ -702,27 +702,39 @@ class InProcessProjectionScheduler:
             await self._ensure_projection_storage()
             await self._ensure_publication_epoch()
             return
-        if self.reconciliation_interval and (self._reconciliation_task is None or self._reconciliation_task.done()):
-            self._reconciliation_task = asyncio.create_task(self._reconcile_periodically(),
+        if defer_rebuild:
+            await self._ensure_projection_storage()
+            await self._ensure_publication_epoch()
+        if (self.reconciliation_interval or defer_rebuild) and (
+            self._reconciliation_task is None or self._reconciliation_task.done()
+        ):
+            self._reconciliation_task = asyncio.create_task(self._reconcile_periodically(immediate=defer_rebuild),
                 name="analytics-canonical-reconciliation")
         if (self.reconciliation_interval
                 and callable(getattr(self.pipeline.source, "prepare_question_identity", None))
                 and (self._identity_preparation_task is None or self._identity_preparation_task.done())):
             self._identity_preparation_task = asyncio.create_task(self._prepare_identities_periodically(),
                 name="analytics-question-identity-preparation")
-        await self._ensure_projection_storage()
+        if not defer_rebuild:
+            await self._ensure_projection_storage()
         self._reports.start(asyncio.get_running_loop(), self.reconciliation_interval)
-        await self.reconcile_once()
+        if not defer_rebuild:
+            await self.reconcile_once()
 
-    async def _reconcile_periodically(self) -> None:
+    async def _reconcile_periodically(self, *, immediate: bool = False) -> None:
+        delay = 0 if immediate else self.reconciliation_interval
         while not self.closed:
-            await asyncio.sleep(self.reconciliation_interval)
+            if delay:
+                await asyncio.sleep(delay)
             try:
                 await self.reconcile_once()
                 await self._run_owned(self.pipeline.passive_projection_checkpoint)
             except Exception:
                 # Currentness is checked on every read; the next wake retries repair.
-                continue
+                pass
+            delay = self.reconciliation_interval
+            if not delay:
+                return
 
     async def _prepare_identities_periodically(self) -> None:
         """Keep canonical preparation independent of slow projection verification."""

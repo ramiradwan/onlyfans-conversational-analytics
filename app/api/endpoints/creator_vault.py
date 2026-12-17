@@ -163,9 +163,12 @@ async def _finish_deletion(
     from app.services.derived_deletion import DerivedDeletionService
     from app.analytics.runtime import reconcile_findings_erasure
 
+    async def project_committed(account):
+        return await transport_manager.project_committed_state(account)
+
     service = DerivedDeletionService(
         operations,
-        project_committed=transport_manager.project_committed_state,
+        project_committed=project_committed,
         reconcile_findings=reconcile_findings_erasure,
     )
     operation = await service.finish(account_id, operation_id)

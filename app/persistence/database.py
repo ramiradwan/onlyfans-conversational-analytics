@@ -825,10 +825,103 @@ class LocalSQLite:
                         del _PROCESSING[target]
 
 
+@contextmanager
+def canonical_validation_cache(connection):
+    """Provide a connection-local 128 MiB target for canonical startup checks."""
+    previous = int(connection.execute("PRAGMA cache_size").fetchone()[0])
+    connection.execute("PRAGMA cache_size=-131072")
+    try:
+        yield
+    finally:
+        connection.execute(f"PRAGMA cache_size={previous}")
+
+
 class CanonicalSQLite(LocalSQLite):
     """Authoritative canonical database using full durability settings."""
 
     store_name = "canonical"
+    _deletion_fences: set[str] | None = None
+    _projection_deletion_fences: set[str] | None = None
+
+    def track_deletion_fences(self, accounts: frozenset[str]) -> None:
+        with self.read_snapshot() as connection:
+            deleted = connection.execute("SELECT DISTINCT creator_account_id FROM deletion_barriers")
+            self._projection_deletion_fences = {
+                row[0] for row in deleted if self.projection_deletion_pending_in(connection, row[0])
+            }
+        self._deletion_fence_lock = RLock()
+        self._deletion_fences = set(accounts)
+
+    def deletion_fenced(self, account: str) -> bool:
+        fences = self._deletion_fences
+        return fences is not None and account in fences
+
+    def projection_deletion_fenced(self, account: str) -> bool:
+        fences = self._projection_deletion_fences
+        return fences is not None and account in fences
+
+    @staticmethod
+    def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
+        return connection.execute(
+            """SELECT 1 FROM projection_work AS work
+               WHERE work.creator_account_id=? AND work.canonical_revision>COALESCE((
+                   SELECT MAX(intent.target_canonical_revision)
+                   FROM projection_activation_intents AS intent
+                   JOIN account_heads AS head USING (creator_account_id)
+                   WHERE intent.creator_account_id=work.creator_account_id
+                     AND intent.state='activated' AND intent.activated_view_revision=head.view_revision
+               ), -1) AND EXISTS (
+                   SELECT 1 FROM deletion_barriers AS barrier
+                   WHERE barrier.creator_account_id=work.creator_account_id
+                     AND barrier.deleted_at=work.created_at
+               ) LIMIT 1""", (account,),
+        ).fetchone() is not None
+
+    @staticmethod
+    def deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM derived_deletion_work WHERE creator_account_id=? AND completed_revision<target_revision",
+            (account,),
+        ).fetchone() is not None
+
+    @contextmanager
+    def deletion_transaction(self, account: str) -> Iterator[sqlite3.Connection]:
+        fences = self._deletion_fences
+        projection_fences = self._projection_deletion_fences
+        if fences is None or projection_fences is None:
+            with self.transaction() as connection:
+                yield connection
+            return
+
+        with self._deletion_fence_lock:
+            checks = (
+                (fences, self.deletion_pending_in),
+                (projection_fences, self.projection_deletion_pending_in),
+            )
+            previous = tuple(account in tracked for tracked, _ in checks)
+            pending = None
+            try:
+                with self.transaction() as connection:
+                    yield connection
+                    pending = tuple(check(connection, account) for _, check in checks)
+                    # Publish before deletion commits and clear after durable activation or acknowledgement.
+                    for (tracked, _), blocked in zip(checks, pending):
+                        if blocked:
+                            tracked.add(account)
+            except BaseException:
+                if pending is not None and pending != previous:
+                    # A post-commit error can leave the transaction durable.
+                    try:
+                        with self.read_snapshot() as connection:
+                            for tracked, check in checks:
+                                if not check(connection, account):
+                                    tracked.discard(account)
+                    except (sqlite3.Error, SQLiteConfigurationError):
+                        pass
+                raise
+            for (tracked, _), blocked in zip(checks, pending):
+                if not blocked:
+                    tracked.discard(account)
 
 
 class AuthSQLite(LocalSQLite):

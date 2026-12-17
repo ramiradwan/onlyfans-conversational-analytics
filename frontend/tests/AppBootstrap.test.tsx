@@ -37,6 +37,8 @@ const expire = (socket: WebSocketLike) => act(() => {
 });
 
 function mockTransport() {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/v1/startup/readiness'
+    ? Response.json({ inbox: 'ready', analytics: 'ready' }) : new Response(null, { status: 404 })));
   const socket: WebSocketLike = {
     readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null,
     send: vi.fn(), close: vi.fn(),
@@ -157,7 +159,7 @@ describe('signed Bridge role bootstrap', () => {
     expect(protocolErrorText(endedSession)).toBe('Your session ended. Sign in to continue.');
   });
 
-  it('reports a version mismatch without restarting the application or prompting to reload', () => {
+  it('reports a version mismatch without restarting the application or prompting to reload', async () => {
     injectConfig('creator');
     const { socket, connect } = mockTransport();
     const startUrl = window.location.href;
@@ -165,6 +167,7 @@ describe('signed Bridge role bootstrap', () => {
     const versionError = { ...endedSession, code: 'unsupported_version' };
     expect(protocolErrorText({ code: 'unsupported_version', fatal: true })).toBe('The app and this page use different versions.');
     render(<App />);
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
     const { virtualConsole } = jsdom;
     const navigation = vi.fn();
     virtualConsole.on('jsdomError', navigation);
@@ -185,6 +188,7 @@ describe('signed Bridge role bootstrap', () => {
     injectConfig('creator');
     const { socket, connect } = mockTransport();
     render(<App />);
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
     screen.getByRole('button', { name: 'Privileged action' }).focus();
 
     const receive = (payload: typeof endedSession) => act(() => {
@@ -220,6 +224,7 @@ describe('signed Bridge role bootstrap', () => {
     fireEvent.change(field, { target: { value: 'clr1.' + 'A'.repeat(43) } });
     fireEvent.click(screen.getByRole('button', { name: 'Activate', exact: true }));
     expect(redeem).toHaveBeenCalledOnce();
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
     expire(socket);
     await screen.findByRole('button', { name: 'Sign in with passkey' });
     expect(redeem.mock.calls[0][1]?.aborted).toBe(true);
@@ -251,6 +256,7 @@ describe('signed Bridge role bootstrap', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review in browser' }));
     expect(begin).toHaveBeenCalledExactlyOnceWith('browser.access');
     expect(screen.getByText('Opening browser…')).toBeTruthy();
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
     expire(socket);
     await screen.findByRole('button', { name: 'Sign in with passkey' });
     await act(async () => settle());
@@ -294,6 +300,7 @@ describe('signed Bridge role bootstrap', () => {
     fireEvent.click(consent);
     fireEvent.click(allow);
     expect(update).toHaveBeenCalledOnce();
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
     expire(socket);
     await screen.findByRole('button', { name: 'Sign in with passkey' });
     expect(update.mock.calls[0][2]?.aborted).toBe(true);

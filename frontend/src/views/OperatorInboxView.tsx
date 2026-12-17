@@ -36,6 +36,7 @@ import { useNarrowMasterDetail } from '../components/inbox/useNarrowMasterDetail
 import { SetupPrompt } from '../components/SetupPrompt';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
 import { usePermissions } from '../hooks/usePermissions';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import {
   messageApi as defaultMessageApi,
   MessageApiError,
@@ -341,7 +342,8 @@ function Inbox({
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
-  const issue = getIssue(state);
+  const startup = useStartupMessage('inbox');
+  const issue = startup ? null : getIssue(state);
   const showSetup = hasSnapshot && setupIncomplete(state.coverage) && conversations.length === 0;
   const isOnline =
     selectedConversation !== null &&
@@ -567,18 +569,25 @@ function Inbox({
       <Box sx={{ flexShrink: 0, mb: 2 }}>
         <ReservedNotice
           id="inbox-notice"
+          status={startup}
           notice={issue ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
         />
       </Box>
 
       <Box data-reserved-region="inbox-content" data-region-role="scroll" sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      {showSetup ? (
+      {startup && (!hasSnapshot || showSetup) ? null : showSetup ? (
         <SetupPrompt
           extensionConnected={extensionConnection(state.agent) === 'connected'}
           title="Finish setup to see your conversations"
         />
       ) : (
-        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot} $withInsights={(!isNarrow && hasSubjects) || analyticsState !== undefined}>
+        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot || Boolean(startup)}
+          $withInsights={(!isNarrow && hasSubjects) || analyticsState !== undefined}
+          sx={startup ? {
+            // Keep a focused control in place while hiding the previous reading areas.
+            '&:not(:focus-within), &:not(:focus-within) *': { visibility: 'hidden' },
+            '& [data-reading-viewport]:not(:focus-within)': { visibility: 'hidden' },
+          } : undefined}>
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
               conversations={conversations}

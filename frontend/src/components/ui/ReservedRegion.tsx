@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 
 import { RevealGroup } from './RevealGroup';
 import { SettingsSectionSkeleton } from './Skeletons';
+import { StartupStatus } from './StartupStatus';
 import { VisuallyHidden } from './VisuallyHidden';
 import { componentTokens } from '../../theme';
 
@@ -60,7 +61,7 @@ const probeStyle = { position: 'absolute', inset: 0, visibility: 'hidden', conta
 const detailStyle = { maxHeight: '60vh', overflow: 'auto', overflowWrap: 'anywhere' } as const;
 
 export interface NoticeContent { title: string; body: string; severity: 'info' | 'warning' | 'error'; details?: string }
-export function ReservedNotice({ id, notice, essential = false }: { id: string; notice: NoticeContent | null; essential?: boolean }) {
+export function ReservedNotice({ id, notice, essential = false, status }: { id: string; notice: NoticeContent | null; essential?: boolean; status?: string | null }) {
   const [open, setOpen] = useState(false);
   const { probe, overflow } = useContentFit(notice);
   const details = Boolean(notice?.details) || overflow;
@@ -72,6 +73,7 @@ export function ReservedNotice({ id, notice, essential = false }: { id: string; 
     </Alert>}
   </Box>;
   return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }}>
+    {status !== undefined && <StartupStatus message={status} variant="body2" sx={{ position: 'absolute', inset: 0 }} />}
     <Box ref={probe} aria-hidden sx={probeStyle}><Alert role="presentation" severity={notice?.severity ?? 'info'} sx={alertStyle}><Typography variant="subtitle2" component="p" data-fit-text={notice?.title} /><Typography variant="body2" data-fit-text={notice?.body} /></Alert></Box>
     <Alert data-region-content severity={notice?.severity ?? 'info'} sx={{ ...alertStyle, visibility: notice ? 'visible' : 'hidden' }}>
       {details ? <><Typography variant="body2">Details available</Typography><Button size="small" onClick={() => setOpen(true)}>Show details</Button></> : copy}

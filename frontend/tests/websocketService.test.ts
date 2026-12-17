@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { getStatusPresentation } from '../src/layouts/AppAppBar';
+import { recheck, startReadiness } from '../src/services/startupReadiness';
 import { parseBridgeToBrainMessage } from '../src/protocol';
 import {
   BridgeWebSocketService,
@@ -234,4 +236,144 @@ describe('Bridge WebSocket lifecycle', () => {
     expect(sockets).toHaveLength(1);
     expect(store.getState().protocolError?.fatal).toBe(true);
   });
+});
+
+function readySocket() {
+  let inbox = 'ready';
+  const checks = vi.fn(async () => Response.json({ inbox, analytics: 'ready' }));
+  vi.stubGlobal('fetch', checks);
+  const stop = startReadiness(vi.fn());
+  const { service, sockets, store } = harness();
+  service.connect();
+  return { sockets, store, checks, setInbox(value: string) { inbox = value; },
+    status: () => getStatusPresentation(store.getState()).label,
+    dispose: () => { service.disconnect(); stop(); vi.unstubAllGlobals(); } };
+}
+
+it('reconnects immediately on unchanged ready after a missed check', async () => {
+  const x = readySocket();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    for (let attempt = 0; attempt < 7; attempt++) {
+      x.sockets.at(-1)!.drop();
+      await vi.advanceTimersByTimeAsync(31000);
+      expect(x.sockets).toHaveLength(attempt + 2);
+    }
+    const before = x.checks.mock.calls.length;
+    x.checks.mockRejectedValueOnce(new Error('missed'));
+    x.sockets.at(-1)!.drop();
+    await vi.advanceTimersByTimeAsync(799);
+    expect(x.checks).toHaveBeenCalledTimes(before + 1);
+    expect(x.sockets).toHaveLength(8);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(x.checks).toHaveBeenCalledTimes(before + 2);
+    expect(x.sockets).toHaveLength(9);
+    await vi.advanceTimersByTimeAsync(31000);
+    expect(x.sockets).toHaveLength(9);
+  } finally { x.dispose(); }
+});
+
+it('reconnects at the successful check after a restart with repeated missed checks', async () => {
+  const x = readySocket();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    establish(x.sockets[0]);
+    let reachable = false;
+    const checks: number[] = [];
+    x.checks.mockImplementation(async () => {
+      checks.push(Date.now());
+      if (!reachable) throw new TypeError();
+      return Response.json({ inbox: 'ready', analytics: 'ready' });
+    });
+    x.sockets[0].drop();
+    for (let second = 0; second < 16; second++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      if (x.sockets.at(-1)!.readyState !== 3) x.sockets.at(-1)!.drop();
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checks.length).toBeGreaterThanOrEqual(17);
+    const count = x.sockets.length;
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(x.sockets).toHaveLength(count + 1);
+    const last = x.checks.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(x.sockets).toHaveLength(count + 1);
+    expect(x.checks).toHaveBeenCalledTimes(last);
+  } finally { x.dispose(); }
+});
+
+function establish(socket: MockSocket) {
+  socket.open();
+  completeHandshake(socket);
+  const snapshot = fixture('state.snapshot');
+  snapshot.payload.catchup_freshness = { status: 'current', reason: null, gap_epoch: 1, uncertain_since: null,
+    check_id: null, last_closed_at: '2026-07-19T10:00:00Z', observing_since: '2026-07-19T10:00:00Z', evaluated_at: '2026-07-19T10:00:00Z' };
+  socket.receive(snapshot);
+}
+
+it.each(['recovers', 'stays offline', 'loses a second session before its snapshot', 'starts again', 'starts during reconnect'])('holds established status across a drop that %s', async outcome => {
+  const x = readySocket();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    establish(x.sockets[0]);
+    expect(x.status()).toBe('Up to date');
+    const labels: string[] = [];
+    const off = x.store.subscribe(() => labels.push(x.status()));
+    if (outcome === 'starts again') x.setInbox('starting');
+    x.sockets[0].drop();
+    expect(x.store.getState().session).toBeNull();
+    expect(x.status()).toBe('Up to date');
+    await vi.advanceTimersByTimeAsync(1000);
+    if (outcome === 'starts again') {
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(x.sockets).toHaveLength(1);
+      expect(x.status()).not.toBe('Status connection interrupted');
+      expect(labels).not.toContain('Status connection interrupted');
+    } else {
+      expect(x.status()).toBe('Up to date');
+      expect(x.sockets).toHaveLength(2);
+      if (outcome === 'starts during reconnect') {
+        x.setInbox('starting');
+        recheck('inbox', 'starting');
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(x.status()).not.toBe('Status connection interrupted');
+        expect(labels).not.toContain('Status connection interrupted');
+      } else if (outcome === 'recovers') {
+        establish(x.sockets[1]);
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(x.status()).toBe('Up to date');
+        expect(labels).not.toContain('Status connection interrupted');
+      } else {
+        if (outcome === 'loses a second session before its snapshot') {
+          x.sockets[1].open();
+          completeHandshake(x.sockets[1]);
+          expect(x.status()).toBe('Up to date');
+        }
+        x.sockets[1].drop();
+        expect(x.store.getState().session).toBeNull();
+        await vi.advanceTimersByTimeAsync(1999);
+        expect(x.status()).toBe('Up to date');
+        await vi.advanceTimersByTimeAsync(1);
+        expect(x.status()).toBe('Status connection interrupted');
+        x.sockets.at(-1)!.drop();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(x.status()).toBe('Status connection interrupted');
+      }
+    }
+    off();
+  } finally { x.dispose(); }
+});
+
+it('bounds checks when a ready server keeps refusing the socket', async () => {
+  const x = readySocket();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 50; i++) {
+      if (x.sockets.at(-1)!.readyState !== 3) x.sockets.at(-1)!.drop();
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(x.checks.mock.calls.length).toBeLessThanOrEqual(8);
+    expect(x.sockets.length).toBeGreaterThan(4);
+  } finally { x.dispose(); }
 });

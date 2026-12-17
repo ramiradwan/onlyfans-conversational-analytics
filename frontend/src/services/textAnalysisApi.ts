@@ -1,4 +1,5 @@
 import { QuoteTimeoutError } from './questionApi';
+import { analyticsDeadline, readStoreData } from './startupReadiness';
 import { parseSourceEvidence, questionEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import {
   clientIntent, enrollmentCommand, parseClientIntentPage, parseClientIntentRecord, parseEnrollmentCommandResult,
@@ -52,7 +53,8 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
     const controller = new AbortController(), abort = () => controller.abort();
     if (signal?.aborted) controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, 12_000);
+    const dataRead = method === 'GET' || path.endsWith('/evidence');
+    const cancelDeadline = analyticsDeadline(abort, dataRead);
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (method === 'POST') {
@@ -61,7 +63,8 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
         headers['X-CSRF-Token'] = token; headers['Content-Type'] = 'application/json';
       }
       controller.signal.throwIfAborted();
-      const response = await fetcher(`/api/v1/nlp/${path}`, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      const read = dataRead ? readStoreData.bind(null, 'analytics', fetcher) : fetcher;
+      const response = await read(`/api/v1/nlp/${path}`, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers, signal: controller.signal, body: method === 'POST' ? JSON.stringify(body) : undefined });
       const value = await boundedJson(response).catch(error => {
         if (response.ok) throw error;
@@ -82,7 +85,7 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
       if (controller.signal.aborted && path.endsWith('/evidence')) throw new QuoteTimeoutError();
       if (error instanceof TextAnalysisApiError) throw error;
       throw new TextAnalysisApiError('unknown');
-    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+    } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
   }
   return {
     async evidence(contributionId, reference, signal) {

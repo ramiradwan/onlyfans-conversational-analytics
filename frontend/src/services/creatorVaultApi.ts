@@ -1,3 +1,4 @@
+import { inboxCommand, readStoreData } from './startupReadiness';
 export type CreatorVaultPolicyType =
   | 'disabled'
   | 'finite'
@@ -207,12 +208,12 @@ export function createCreatorVaultApi(
   const getCsrfToken = options.getCsrfToken ?? defaultCsrfToken;
   const endpoint = `${(options.baseUrl ?? '').replace(/\/$/, '')}/api/v1/settings/creator-vault`;
 
-  const csrfPost = async (url: string, body: string | undefined, signal?: AbortSignal) => {
+  const csrfPost = async (url: string, body: string | undefined, signal?: AbortSignal) => inboxCommand(request, async send => {
     const csrf = await getCsrfToken();
     if (!csrf) {
       throw new CreatorVaultApiError('A CSRF token is required to change Creator Vault settings.');
     }
-    return request(url, {
+    return send(url, {
       body,
       credentials: 'same-origin',
       headers: {
@@ -223,12 +224,12 @@ export function createCreatorVaultApi(
       method: 'POST',
       signal,
     });
-  };
+  }, signal);
 
   return {
     async get(signal) {
       return jsonResponse(
-        await request(endpoint, {
+        await readStoreData('inbox', request, endpoint, {
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',
@@ -257,7 +258,7 @@ export function createCreatorVaultApi(
 
     async exportDocument(signal) {
       return jsonResponse(
-        await request(`${endpoint}/export`, {
+        await readStoreData('inbox', request, `${endpoint}/export`, {
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',

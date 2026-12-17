@@ -7,6 +7,7 @@ import { literalKey, subjectKey } from './literalsContract';
 import { evidenceKey, reportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
+import { readStoreData } from '../services/startupReadiness';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -127,14 +128,15 @@ const changedPublication = z.object({ detail: z.object({ code: z.literal('report
 
 export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(globalThis)) {
   const sources = createQuestionApi({ fetcher });
-  const get = (url: string, signal: AbortSignal) => fetcher(url, {
+  const get = (url: string, signal: AbortSignal, access = false) => readStoreData('analytics', fetcher, url, {
     method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
     headers: { Accept: 'application/json' }, signal,
-  });
+  }, access);
   return {
     evidence: sources.evidence, context: sources.context,
     async capability(signal: AbortSignal): Promise<PaidInsightsCapability | null> {
-      const response = await get('/api/v1/nlp/paid-insights', signal);
+      // Access determines which report to show while the data is opening.
+      const response = await get('/api/v1/nlp/paid-insights', signal, true);
       if (response.status === 404) return null;
       check(response.ok);
       return paidInsightsCapability.parse(await readBoundedFindingsJson(response));

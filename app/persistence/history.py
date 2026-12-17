@@ -1854,6 +1854,10 @@ class ProjectionCursorStale(ValueError):
     """Raised when a page cursor targets a projection generation that is no longer active."""
 
 
+class ProjectionReplayPending(LookupError):
+    """Canonical deletion work is newer than the activated projection."""
+
+
 PROJECTION_BATCH_SIZE = 256
 CONVERSATION_BATCH_SIZE = 64
 
@@ -1896,6 +1900,10 @@ class ProjectionRepository:
         *,
         pipeline: ProjectionPipeline | None = None,
     ) -> "ProjectionRepository":
+        return cls(cls.open_database(path), canonical, pipeline=pipeline)
+
+    @staticmethod
+    def open_database(path: str | Path) -> ProjectionsSQLite:
         migrations_dir = Path(__file__).with_name("projection_sql")
 
         def _open() -> ProjectionsSQLite:
@@ -1917,7 +1925,7 @@ class ProjectionRepository:
             # this way.
             _quarantine_projection_files(Path(path))
             database = _open()
-        return cls(database, canonical, pipeline=pipeline)
+        return database
 
     def reset(self) -> None:
         with self.database.transaction() as connection:
@@ -1932,7 +1940,7 @@ class ProjectionRepository:
             connection.execute("DELETE FROM projection_accounts")
 
     def _projection_authority(
-        self, account_id: str
+        self, account_id: str, *, require_replay: bool = False
     ) -> tuple[int, dict[str, Any] | None]:
         """Read the canonical activation pointer that makes a projection generation visible."""
         with self.canonical.database.read() as connection:
@@ -1953,6 +1961,13 @@ class ProjectionRepository:
                     ORDER BY target_canonical_revision DESC LIMIT 1""",
                 (account_id, int(head[1])),
             ).fetchone()
+            if (
+                (intent is None or int(intent[1]) < int(head[0]))
+                and self.canonical.database.projection_deletion_pending_in(connection, account_id)
+            ):
+                if require_replay:
+                    raise ProjectionReplayPending("projection_unavailable")
+                intent = None
         if intent is None or intent[0] is None or intent[2] is None:
             return int(head[0]), None
         return int(head[0]), {
@@ -2022,8 +2037,8 @@ class ProjectionRepository:
             "reason": reason,
         }
 
-    def state(self, account_id: str) -> dict[str, Any]:
-        canonical_revision, authority = self._projection_authority(account_id)
+    def state(self, account_id: str, *, require_replay: bool = False) -> dict[str, Any]:
+        canonical_revision, authority = self._projection_authority(account_id, require_replay=require_replay)
         with self.database.read() as connection:
             connection.execute("BEGIN")
             raw_account = connection.execute(
@@ -2134,7 +2149,7 @@ class ProjectionRepository:
         committed_at: str,
     ) -> None:
         """Converge the canonical activation intent after projection commit/restart."""
-        with self.canonical.database.transaction() as connection:
+        with self.canonical.database.deletion_transaction(account_id) as connection:
             head = connection.execute(
                 "SELECT view_revision FROM account_heads WHERE creator_account_id=?",
                 (account_id,),
@@ -2368,24 +2383,6 @@ class ProjectionRepository:
             return
         ids = [str(row[0]) for row in chat_rows]
         placeholders = ",".join("?" for _ in ids)
-        latest_by_chat = {
-            str(row[0]): row[1:]
-            for row in projection_connection.execute(
-                f"""WITH ranked AS (
-                        SELECT conversation_id,message_id,text,sent_at,direction,sentiment,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY conversation_id
-                                   ORDER BY sent_at DESC,message_id DESC
-                               ) AS position
-                           FROM projection_messages
-                          WHERE creator_account_id=? AND projection_slot=?
-                            AND conversation_id IN ({placeholders})
-                    )
-                    SELECT conversation_id,message_id,text,sent_at,direction,sentiment
-                      FROM ranked WHERE position=1""",
-                (account_id, projection_slot, *ids),
-            )
-        }
         members: dict[str, sqlite3.Row] = {}
         if active_generation is not None:
             members = {
@@ -2402,7 +2399,12 @@ class ProjectionRepository:
         documents: list[tuple[str, int, str, str]] = []
         for chat in chat_rows:
             conversation_id = str(chat[0])
-            latest = latest_by_chat.get(conversation_id)
+            latest = projection_connection.execute(
+                """SELECT message_id,text,sent_at,direction,sentiment FROM projection_messages
+                   WHERE creator_account_id=? AND projection_slot=? AND conversation_id=?
+                   ORDER BY sent_at DESC,message_id DESC LIMIT 1""",
+                (account_id, projection_slot, conversation_id),
+            ).fetchone()
             document = {
                 "conversation_id": conversation_id,
                 "platform_user_id": chat[1],
@@ -2445,10 +2447,12 @@ class ProjectionRepository:
         *,
         active_generation: str | None,
         generation_closed_at: str | None,
+        replace_existing: bool = True,
     ) -> None:
-        self._delete_projection_conversations(
-            projection_connection, account_id, projection_slot, rebuild_ids
-        )
+        if replace_existing:
+            self._delete_projection_conversations(
+                projection_connection, account_id, projection_slot, rebuild_ids
+            )
         if not conversation_ids:
             return
         placeholders = ",".join("?" for _ in conversation_ids)
@@ -2516,72 +2520,31 @@ class ProjectionRepository:
             (account_id, projection_slot),
         )
 
-    @classmethod
+    @staticmethod
     def _clone_projection_slot(
-        cls,
         connection: sqlite3.Connection,
         account_id: str,
         source_slot: int,
         target_slot: int,
     ) -> None:
-        """Seed the second slot with one bounded-memory, set-based SQLite copy."""
-        cls._clear_projection_slot(connection, account_id, target_slot)
-        connection.execute(
-            """INSERT INTO conversation_summaries(
-                   creator_account_id,projection_slot,conversation_id,document_json
-               ) SELECT creator_account_id,?,conversation_id,document_json
-                   FROM conversation_summaries
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
-        connection.execute(
-            """INSERT INTO projection_messages(
-                   creator_account_id,projection_slot,conversation_id,message_id,text,sent_at,
-                   direction,sentiment
-               ) SELECT creator_account_id,?,conversation_id,message_id,text,sent_at,
-                        direction,sentiment
-                   FROM projection_messages
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
-        connection.execute(
-            """INSERT INTO projection_message_analysis(
-                   creator_account_id,projection_slot,conversation_id,message_id,source_hash,
-                   analysis_status,sentiment,analyzer_id,document_json
-               ) SELECT creator_account_id,?,conversation_id,message_id,source_hash,
-                        analysis_status,sentiment,analyzer_id,document_json
-                   FROM projection_message_analysis
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
-        connection.execute(
-            """INSERT INTO projection_lpg_nodes(
-                   creator_account_id,projection_slot,conversation_id,node_id,node_kind,entity_id,
-                   document_json
-               ) SELECT creator_account_id,?,conversation_id,node_id,node_kind,entity_id,
-                        document_json
-                   FROM projection_lpg_nodes
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
-        connection.execute(
-            """INSERT INTO projection_lpg_edges(
-                   creator_account_id,projection_slot,conversation_id,edge_id,source_node_id,
-                   target_node_id,relationship,document_json
-               ) SELECT creator_account_id,?,conversation_id,edge_id,source_node_id,
-                        target_node_id,relationship,document_json
-                   FROM projection_lpg_edges
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
-        connection.execute(
-            """INSERT INTO projection_analytics(
-                   creator_account_id,projection_slot,document_json
-               ) SELECT creator_account_id,?,document_json
-                   FROM projection_analytics
-                  WHERE creator_account_id=? AND projection_slot=?""",
-            (target_slot, account_id, source_slot),
-        )
+        """Seed an empty slot with the conversations that replay will keep."""
+        for table, columns in (
+            ("conversation_summaries", "document_json"),
+            ("projection_messages", "message_id,text,sent_at,direction,sentiment"),
+            ("projection_message_analysis", "message_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
+            ("projection_lpg_nodes", "node_id,node_kind,entity_id,document_json"),
+            ("projection_lpg_edges", "edge_id,source_node_id,target_node_id,relationship,document_json"),
+        ):
+            connection.execute(
+                f"""INSERT INTO {table}(creator_account_id,projection_slot,conversation_id,{columns})
+                    SELECT creator_account_id,?,conversation_id,{columns}
+                      FROM {table} AS original
+                     WHERE creator_account_id=? AND projection_slot=?
+                       AND NOT EXISTS (SELECT 1 FROM projection_touched_conversations AS touched
+                                       WHERE touched.conversation_id=original.conversation_id
+                                         AND touched.rebuild_entities=1)""",
+                (target_slot, account_id, source_slot),
+            )
         connection.execute(
             """INSERT OR IGNORE INTO projection_work_applied(
                    creator_account_id,projection_slot,work_id,applied_at
@@ -2754,13 +2717,6 @@ class ProjectionRepository:
                 projection_connection.execute(
                     "DROP TABLE IF EXISTS temp.projection_touched_conversations"
                 )
-                if seed_from_active and not full_reseed:
-                    self._clone_projection_slot(
-                        projection_connection,
-                        account_id,
-                        int(active_projection[5]),
-                        build_slot,
-                    )
                 projection_connection.execute(
                     """CREATE TEMP TABLE projection_touched_conversations(
                            conversation_id TEXT PRIMARY KEY,
@@ -2799,6 +2755,10 @@ class ProjectionRepository:
                         ],
                     )
 
+                if seed_from_active and not full_reseed:
+                    self._clone_projection_slot(
+                        projection_connection, account_id, int(active_projection[5]), build_slot,
+                    )
                 if full_reseed:
                     self._clear_projection_slot(
                         projection_connection, account_id, build_slot
@@ -2819,6 +2779,7 @@ class ProjectionRepository:
                             ids,
                             active_generation=active_generation,
                             generation_closed_at=generation_closed_at,
+                            replace_existing=False,
                         )
                     change_kind = "reseed"
                 else:
@@ -2838,6 +2799,7 @@ class ProjectionRepository:
                             rebuild_ids,
                             active_generation=active_generation,
                             generation_closed_at=generation_closed_at,
+                            replace_existing=not seed_from_active,
                         )
                     change_kind = "incremental"
                     if has_global_coverage:
@@ -2952,7 +2914,7 @@ class ProjectionRepository:
         return self.snapshot(account_id)
 
     def conversation_exists(self, account_id: str, conversation_id: str) -> bool:
-        _, authority = self._projection_authority(account_id)
+        _, authority = self._projection_authority(account_id, require_replay=True)
         with self.database.read() as connection:
             connection.execute("BEGIN")
             account = self._readable_projection_account(connection, account_id, authority)
@@ -2975,7 +2937,7 @@ class ProjectionRepository:
         expected_generation: str | None = None,
         expected_revision: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
-        _, authority = self._projection_authority(account_id)
+        _, authority = self._projection_authority(account_id, require_replay=True)
         with self.database.read() as connection:
             connection.execute("BEGIN")
             account = self._readable_projection_account(connection, account_id, authority)

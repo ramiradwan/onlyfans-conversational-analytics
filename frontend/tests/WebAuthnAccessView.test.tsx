@@ -1,5 +1,5 @@
 import { ThemeProvider } from '@mui/material/styles';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockFeedbackOverflow } from './feedbackGeometry';
 
@@ -95,7 +95,7 @@ it('discards the earlier Open if an admitted session is already live', async () 
   expect(login).not.toHaveBeenCalled();
 });
 
-it.each(['Lock saved data', 'Lock the app'])('claims one native Open for saved data and stays locked after returning to that view via %s', async action => {
+it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open for saved data and stays locked after returning to that view via %s', async action => {
   const handle = nativeOpen(true);
   const events = new EventTarget();
   const subscribe = vi.spyOn(events, 'addEventListener');
@@ -105,7 +105,17 @@ it.each(['Lock saved data', 'Lock the app'])('claims one native Open for saved d
     addEventListener = events.addEventListener.bind(events);
     close = close;
   });
+  let opening = action === 'startup';
+  let metrics = 0;
   const request = vi.fn(async (path: string) => {
+    if (path.endsWith('/metrics')) {
+      if (++metrics === 1) return Response.json({ detail: { availability: 'building' } }, { status: 503 });
+      return Response.json({ creator_metrics: { conversation_count: 2, message_count: 3, inbound_message_count: 2, outbound_message_count: 1 } });
+    }
+    if (opening && path.endsWith('/view')) {
+      opening = false;
+      return Response.json({ detail: 'starting' }, { status: 503 });
+    }
     const replies: Record<string, object> = {
       '/api/v1/saved-data/available': { available: true, authorization_expired: true },
       '/api/v1/desktop/session': { role: 'desktop', stage: 'runtime', generation: nativeGeneration, csrf_token: 'A'.repeat(43) },
@@ -122,7 +132,14 @@ it.each(['Lock saved data', 'Lock the app'])('claims one native Open for saved d
     <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: true })}</script>
     <SavedDataView />
   </ThemeProvider>);
-  expect(await screen.findByText('A saved message')).toBeTruthy();
+  if (action === 'startup') expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
+  expect(await screen.findByText('A saved message', {}, { timeout: 3000 })).toBeTruthy();
+  if (action === 'startup') {
+    fireEvent.click(screen.getByRole('button', { name: 'View saved metrics' }));
+    expect(await screen.findByText('Getting your analytics ready…')).toBeTruthy();
+    expect(await screen.findByText('Messages: 3', {}, { timeout: 3000 })).toBeTruthy();
+    expect(metrics).toBe(2);
+  }
   if (action === 'Lock saved data') {
     fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
   } else {
@@ -793,3 +810,121 @@ it('shows the blocked protected recovery result while the original command is pe
   expect(screen.queryByRole('button', { name: 'Sign in with passkey' })).toBeNull();
   expect(recoveryApi.act).not.toHaveBeenCalled();
 });
+
+it.each(['single', 'complete', 'incomplete'])('removes confirmed saved data before the next view read for %s deletion', async kind => {
+  nativeOpen(true);
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  let deleted = false;
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path.endsWith('/available')) return Response.json({ available: true, authorization_expired: true });
+    if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
+      generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
+    if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
+    if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'saved-session', expires_in: 60 });
+    if (path.endsWith('/view')) {
+      if (deleted) return Response.json({ detail: 'starting' }, { status: 503 });
+      return Response.json({ messages: [{ id: 'one', text: 'First fixture', sent_at: '' },
+        { id: 'two', text: 'Second fixture', sent_at: '' }], next: 'more', deletion_pending: false });
+    }
+    if (path.endsWith(kind === 'single' ? '/messages/delete?message_id=one' : '/delete')) {
+      writes++;
+      deleted = true;
+      return Response.json(kind === 'single' ? { deleted: true } : { status: kind });
+    }
+    throw Error('Unexpected request');
+  }));
+  render(<ThemeProvider theme={theme}>
+    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: true })}</script>
+    <SavedDataView />
+  </ThemeProvider>);
+  await screen.findByText('First fixture');
+  fireEvent.click(kind === 'single' ? screen.getAllByRole('button', { name: 'Delete message' })[0]
+    : screen.getByRole('button', { name: 'Delete saved data' }));
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: kind === 'single' ? 'Delete message' : 'Delete all' }));
+  expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
+  expect(screen.queryByText('First fixture')).toBeNull();
+  if (kind === 'single') expect(screen.getByText('Second fixture')).toBeTruthy();
+  else {
+    expect(screen.queryByText('Second fixture')).toBeNull();
+    expect(screen.queryByText('Show more messages')).toBeNull();
+  }
+  expect(writes).toBe(1);
+});
+
+it.each(['single', 'all'] as const)('checks the archive before %s deletion and retries only a refused command', async kind => {
+  await savedDeletion(kind, 'recover');
+});
+it.each(['single', 'all'] as const)('sends %s deletion once after a startup wait with no refusal', async kind => {
+  await savedDeletion(kind, 'wait');
+});
+it('stops after the second refusal of a single saved deletion', async () => {
+  await savedDeletion('single', 'second');
+});
+it.each(['second', 'unavailable', 'denied', 'lock'] as const)('ends a saved deletion safely after %s', async mode => {
+  await savedDeletion('all', mode);
+});
+
+async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 'second' | 'unavailable' | 'denied' | 'lock') {
+  nativeOpen(true);
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  let state = 'ready';
+  const writes: string[] = [];
+  const failure = (detail: string) => Response.json({ detail }, { status: 503 });
+  const request = vi.fn(async (path: string) => {
+    if (path.endsWith('/available')) return Response.json({ available: true, authorization_expired: true });
+    if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
+      generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
+    if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
+    if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
+    if (path.endsWith('/lock')) return Response.json({});
+    if (path.endsWith('/view')) return state === 'ready'
+      ? Response.json({ messages: writes.length === (mode === 'wait' ? 1 : 2) ? [] : [{ id: 'one', text: 'Fixture', sent_at: '' }],
+        next: null, deletion_pending: false })
+      : failure(state);
+    if (path.endsWith(kind === 'single' ? '/messages/delete?message_id=one' : '/delete')) {
+      writes.push(path);
+      if (mode === 'denied') return new Response(null, { status: 403 });
+      if ((writes.length === 1 && mode !== 'wait') || mode === 'second') {
+        state = 'starting';
+        return failure(state);
+      }
+      return Response.json(kind === 'single' ? { deleted: true } : { status: 'complete' });
+    }
+    throw new Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch', request);
+  render(<ThemeProvider theme={theme}>
+    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: true })}</script>
+    <SavedDataView />
+  </ThemeProvider>);
+  await screen.findByText('Fixture');
+  vi.useFakeTimers();
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  if (mode === 'recover' || mode === 'wait') state = 'starting';
+  fireEvent.click(screen.getByRole('button', { name: kind === 'single' ? 'Delete message' : 'Delete saved data' }));
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: kind === 'single' ? 'Delete message' : 'Delete all' }));
+  await advance(3000);
+  if (mode === 'recover' || mode === 'wait') {
+    expect(writes).toHaveLength(0);
+    expect(screen.getByText('Opening your inbox…')).toBeTruthy();
+    state = 'ready';
+    await advance(1000);
+  }
+  expect(writes).toHaveLength(1);
+  if (mode !== 'denied' && mode !== 'wait') {
+    expect(screen.getByText('Opening your inbox…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete saved data' })).toHaveProperty('disabled', true);
+  }
+  if (mode === 'lock') fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
+  state = mode === 'unavailable' ? 'storage_unavailable' : 'ready';
+  await advance(1000);
+  if (mode === 'unavailable') expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
+  if (mode === 'recover' || mode === 'wait') expect(screen.getByText(kind === 'single' ? 'Message deleted.' : 'Saved data deleted.')).toBeTruthy();
+  if (mode === 'second') expect(screen.queryByText('Opening your inbox…')).toBeNull();
+  state = 'ready';
+  await advance(30000);
+  expect(writes).toHaveLength(mode === 'recover' || mode === 'second' ? 2 : 1);
+  expect(new Set(writes).size).toBe(1);
+  expect(request.mock.calls.every(([path]) => !path.endsWith('/startup/readiness'))).toBe(true);
+}

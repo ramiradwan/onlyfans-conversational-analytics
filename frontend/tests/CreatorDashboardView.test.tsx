@@ -1,3 +1,4 @@
+import { recheck, startReadiness } from '../src/services/startupReadiness';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -1173,4 +1174,42 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByText('On')).toBeNull();
     expect(source.api.begin).not.toHaveBeenCalled();
   });
+});
+
+it('hides the dashboard snapshot in place while the inbox returns to starting', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    const view = await renderDashboard(readyStore());
+    const overview = screen.getByRole('region', { name: 'Overview' });
+    const recent = view.container.querySelector('[data-reserved-region="dashboard-recent"] [data-region-content]')!;
+    expect(getComputedStyle(overview).visibility).toBe('visible');
+    expect(getComputedStyle(recent).visibility).toBe('visible');
+    act(() => recheck('inbox', 'starting'));
+    expect(getComputedStyle(overview).visibility).toBe('hidden');
+    expect(getComputedStyle(recent).visibility).toBe('hidden');
+    const line = screen.getByText('Opening your inbox…');
+    expect(getComputedStyle(line).visibility).toBe('visible');
+    expect(getComputedStyle(line.closest('[role="status"]')!).position).toBe('absolute');
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
+});
+
+it('overlays the zero activity dashboard without moving its empty card', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    const store = readyStore({ ...snapshot({ analyticsView: analytics([0, 0, 0, 0]) }), conversations: [] });
+    store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
+    await renderDashboard(store);
+    const heading = screen.getByRole('heading', { name: 'No messages to show yet' });
+    expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
+    expect(getComputedStyle(heading).visibility).toBe('visible');
+    act(() => recheck('inbox', 'starting'));
+    const line = screen.getByText('Opening your inbox…');
+    expect(getComputedStyle(line).position).toBe('absolute');
+    expect(getComputedStyle(line).visibility).toBe('visible');
+    expect(heading.isConnected).toBe(true);
+    expect(getComputedStyle(heading).visibility).toBe('hidden');
+    expect(screen.queryByRole('heading', { name: 'No messages to show yet' })).toBeNull();
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
 });

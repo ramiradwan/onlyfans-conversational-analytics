@@ -1,10 +1,11 @@
+import { startReadiness } from '../src/services/startupReadiness';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CompanionPairingControls } from '../src/components/CompanionPairingControls';
 import type { BrowserControlApi } from '../src/services/browserControlApi';
-import type { CompanionPairingApi, CompanionPairingStatus } from '../src/services/companionPairingApi';
+import { createCompanionPairingApi, type CompanionPairingApi, type CompanionPairingStatus } from '../src/services/companionPairingApi';
 import type { DesktopOnboardingApi } from '../src/services/desktopOnboarding';
 import { desktopFixture } from './desktopOnboardingFixture';
 import { bridgeTransportStore } from '../src/store/transportStore';
@@ -421,4 +422,22 @@ describe('companion pairing controls', () => {
     await act(async () => finish({ ...awaiting, state: 'admitted', version: 4, comparison_code: null }));
     expect(api.change).toHaveBeenCalledTimes(1);
   });
+});
+
+it('shows inbox unavailability when disconnect cannot be admitted', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };
+  const request = vi.fn(async () => Response.json({ detail: 'storage_unavailable' }, { status: 503 }));
+  try {
+    const { revoke } = createCompanionPairingApi({ fetch: request, getCsrfToken: () => 'sample' });
+    mount(makeApi({ pins: vi.fn(async () => [pin]), revoke }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await click('Browser extension options');
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Disconnect browser extension' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Disconnect' }));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(request).toHaveBeenCalledOnce();
+  } finally { stop(); vi.unstubAllGlobals(); }
 });

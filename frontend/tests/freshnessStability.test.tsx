@@ -1,3 +1,4 @@
+import { startReadiness } from '../src/services/startupReadiness';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { useSyncExternalStore } from 'react';
@@ -105,4 +106,35 @@ describe('shared interruption grace', () => {
     expect(second.getAllByText('interrupted')).toHaveLength(2);
     grace.dispose();
   });
+});
+
+it('keeps the popover action pending and shows unavailable when the inbox cannot open', async () => {
+  vi.useFakeTimers();
+  let inbox = 'ready';
+  const meta = document.createElement('meta');
+  meta.name = 'csrf-token';
+  meta.content = 'synthetic';
+  document.head.append(meta);
+  const request = vi.fn(async (path: string) => path.endsWith('/readiness')
+    ? Response.json({ inbox, analytics: 'ready' }) : Response.json({ detail: 'starting' }, { status: 503 }));
+  vi.stubGlobal('fetch', request);
+  const stop = startReadiness(vi.fn());
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const value = fresh('current');
+    const view = render(<ThemeProvider theme={theme}>
+      <FreshnessStatus freshness={value} bridge="connected" snapshotUsable override={{ ...present(value),
+        action: { destination: 'creator', label: 'Open fixture' } }} />
+    </ThemeProvider>);
+    fireEvent.click(view.getByRole('button', { name: /Show details/ }));
+    const button = view.getByRole('button', { name: 'Open fixture' });
+    fireEvent.click(button);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(button).toHaveProperty('disabled', true);
+    inbox = 'unavailable';
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(view.getByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(request.mock.calls.filter(([url]) => url.endsWith('/open'))).toHaveLength(1);
+  } finally { stop(); meta.remove(); vi.unstubAllGlobals(); }
 });

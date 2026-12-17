@@ -115,6 +115,10 @@ class FindingsRuntime:
     def _store(self):
         return self._dependencies.store
 
+    @property
+    def bound(self) -> bool:
+        return self._dependencies.bound and not self._failed and not self._stop.is_set()
+
     def start(self, scheduler):
         if self._task is None and not self._stop.is_set():
             self._report_loop, self._report_scheduler = asyncio.get_running_loop(), scheduler

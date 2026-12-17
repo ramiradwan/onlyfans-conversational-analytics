@@ -1,3 +1,4 @@
+import { startReadiness } from '../src/services/startupReadiness';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -306,4 +307,27 @@ it('does not dispatch an unscoped action when a modern browser cannot report its
   expect(collect()).toHaveProperty('disabled', true);
   await act(async () => fireEvent.click(collect()));
   expect(api.setCapture).not.toHaveBeenCalled();
+});
+
+it('keeps capture pending through a restart and shows inbox unavailability without an unknown outcome', async () => {
+  let inbox = 'ready';
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox, analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  const request = vi.fn(async () => Response.json({ detail: 'starting' }, { status: 503 }));
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  try {
+    await advance(0);
+    mount({ api: createBrowserControlApi({ fetch: request, getCsrfToken: () => 'sample' }) });
+    inbox = 'starting';
+    fireEvent.click(collect());
+    await advance(15000);
+    expect(collect()).toHaveProperty('disabled', true);
+    expect(screen.getByText('Pausing…')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    inbox = 'unavailable';
+    await advance(1000);
+    expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(screen.queryByText(/hasn't been confirmed/)).toBeNull();
+    expect(request).toHaveBeenCalledOnce();
+  } finally { stop(); vi.unstubAllGlobals(); }
 });

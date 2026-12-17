@@ -300,8 +300,9 @@ class InMemoryTransportManager:
     def _base64(value: bytes) -> str:
         return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
+    @classmethod
     def _issue_runtime_ticket(
-        self,
+        cls,
         *,
         purpose: Literal["agent-reconnect", "agent-config", "bridge-websocket"],
         principal_id: str,
@@ -335,9 +336,9 @@ class InMemoryTransportManager:
             "utf-8"
         )
         signature = hmac.new(
-            self._runtime_ticket_secret(), payload, hashlib.sha256
+            cls._runtime_ticket_secret(), payload, hashlib.sha256
         ).digest()
-        return f"local-v2.{self._base64(payload)}.{self._base64(signature)}"
+        return f"local-v2.{cls._base64(payload)}.{cls._base64(signature)}"
 
     def _verify_runtime_ticket(
         self,
@@ -415,8 +416,9 @@ class InMemoryTransportManager:
             raise AuthenticationError("Runtime ticket role is invalid")
         return document
 
+    @classmethod
     def issue_bridge_ticket(
-        self,
+        cls,
         *,
         principal_id: str,
         creator_account_id: str,
@@ -426,7 +428,7 @@ class InMemoryTransportManager:
         ttl_seconds: int | None = None,
         now: datetime | None = None,
     ) -> str:
-        return self._issue_runtime_ticket(
+        return cls._issue_runtime_ticket(
             purpose="bridge-websocket",
             principal_id=principal_id,
             creator_account_id=creator_account_id,
@@ -1415,6 +1417,9 @@ class InMemoryTransportManager:
         if message_type != "protocol.error" and session_open is not None and not session_open():
             raise AuthorizationError("The desktop session has ended")
         binding = next((b for b in self.bridges.values() if b.websocket is websocket), None)
+        if (message_type in {"state.snapshot", "state.delta"}
+                and self.canonical_database.projection_deletion_fenced(payload["creator_account_id"])):
+            return {}
         negotiated = binding is not None and "state.catchup_freshness" in binding.capabilities
         payload = dict(payload)
         if message_type == "state.snapshot":

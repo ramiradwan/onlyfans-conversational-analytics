@@ -1,4 +1,4 @@
-import { Alert, Button, Stack, Typography } from '@mui/material';
+import { Alert, Box, Button, Stack, Typography } from '@mui/material';
 import { useEffect, useRef, useState } from 'react';
 
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
@@ -6,10 +6,12 @@ import { samePublication, type FindingsScope } from '../../analytics/findingsPub
 import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { quoteFailure } from '../../services/questionApi';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { useAnalyticsStore } from '../../store/analyticsStore';
 import { Panel, SectionHeader } from '../ui';
+import { StartupStatus } from '../ui/StartupStatus';
 
 const pageSize = 20;
 const number = new Intl.NumberFormat();
@@ -47,6 +49,7 @@ function Coverage({ report }: { report: RecurringReport }) {
 
 /** Entry is keyed by the authenticated desktop session. The snapshot key also excludes stale report or source reads. */
 export function RecurringMentionsReport({ account, baseline, client, onRefreshBaseline, selection, initialPage }: Props) {
+  const startup = useStartupMessage('report');
   const unavailable = useAnalyticsStore(state => state.publicationStatus === 'unavailable');
   const [requested, setRequested] = useState(Boolean(initialPage));
   const [page, setPage] = useState<Page>(firstPage);
@@ -159,55 +162,58 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   }
   return <Panel component="section" aria-label="Saved recurring mentions">
     <SectionHeader title="Saved report" summary="Phrases used by at least two senders in the saved report. Capitalization can vary." />
-    <Stack spacing={2} sx={{ fontVariantNumeric: 'tabular-nums' }}>
-      {exportStatus === 'error' && <Alert severity="warning">The report could not be exported. Try again.</Alert>}
-      {loading && <Typography role="status">Finding mentions…</Typography>}
-      {requested && !baseline && <Typography role="status">
-        {unavailable ? 'The saved report is unavailable right now.' : 'Waiting for a saved report for this account.'}
-      </Typography>}
-      {readError && <Alert severity="warning">{readError}</Alert>}
-      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-        {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" onClick={refresh}>
-          {requested ? 'Try again' : 'Open saved report'}
-        </Button>}
-        {report?.availability === 'available' && <Button variant="outlined" disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
-          {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
-        </Button>}
-      </Stack>
-      {report && <>
-        <Typography variant="body2">Report period · {date(report.requested_window.start!)} – {date(report.requested_window.end!)}</Typography>
-        <Coverage report={report} />
-        {report.availability === 'unavailable' ? <Typography>{savedPhraseGroupingUnavailable}</Typography> :
-          report.row_page.total === 0 ? <Typography>No recurring phrase was found in the assessed messages.</Typography> : <>
-            {report.row_page.items.map((row) => <Stack key={row.subject_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
-              <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>
-              <Typography variant="body2">{number.format(row.supporting_senders)} senders · {number.format(row.supporting_messages)} messages</Typography>
-              <Button size="small" aria-label={`Show quotes for ${row.literal_key}`} aria-pressed={report.subject_id === row.subject_id} onClick={() => select(row)}>Show quotes</Button>
-            </Stack>)}
-            {report.row_page.total > pageSize && <Stack direction="row" spacing={1}>
-              <Button size="small" disabled={page.rows.length === 1} onClick={() => {
-                remembered.current = null;
-                setPage({ ...firstPage, normalization: report.normalization_sha256, rows: page.rows.slice(0, -1) });
-              }}>Previous phrases</Button>
-              <Button size="small" disabled={!report.row_page.has_more} onClick={() => {
-                remembered.current = null;
-                setPage({ ...firstPage, normalization: report.normalization_sha256, rows: [...page.rows, report.row_page.next_cursor] });
-              }}>Next phrases</Button>
+    <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
+      {startup && <StartupStatus message={startup} sx={{ gridArea: '1 / 1' }} />}
+      <Stack spacing={2} sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined, fontVariantNumeric: 'tabular-nums' }}>
+        {exportStatus === 'error' && <Alert severity="warning">The report could not be exported. Try again.</Alert>}
+        {loading && <Typography role="status">Finding mentions…</Typography>}
+        {requested && !baseline && <Typography role="status">
+          {unavailable ? 'The saved report is unavailable right now.' : 'Waiting for a saved report for this account.'}
+        </Typography>}
+        {readError && <Alert severity="warning">{readError}</Alert>}
+        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+          {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" onClick={refresh}>
+            {requested ? 'Try again' : 'Open saved report'}
+          </Button>}
+          {report?.availability === 'available' && <Button variant="outlined" disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
+            {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
+          </Button>}
+        </Stack>
+        {report && <>
+          <Typography variant="body2">Report period · {date(report.requested_window.start!)} – {date(report.requested_window.end!)}</Typography>
+          <Coverage report={report} />
+          {report.availability === 'unavailable' ? <Typography>{savedPhraseGroupingUnavailable}</Typography> :
+            report.row_page.total === 0 ? <Typography>No recurring phrase was found in the assessed messages.</Typography> : <>
+              {report.row_page.items.map((row) => <Stack key={row.subject_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+                <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>
+                <Typography variant="body2">{number.format(row.supporting_senders)} senders · {number.format(row.supporting_messages)} messages</Typography>
+                <Button size="small" aria-label={`Show quotes for ${row.literal_key}`} aria-pressed={report.subject_id === row.subject_id} onClick={() => select(row)}>Show quotes</Button>
+              </Stack>)}
+              {report.row_page.total > pageSize && <Stack direction="row" spacing={1}>
+                <Button size="small" disabled={page.rows.length === 1} onClick={() => {
+                  remembered.current = null;
+                  setPage({ ...firstPage, normalization: report.normalization_sha256, rows: page.rows.slice(0, -1) });
+                }}>Previous phrases</Button>
+                <Button size="small" disabled={!report.row_page.has_more} onClick={() => {
+                  remembered.current = null;
+                  setPage({ ...firstPage, normalization: report.normalization_sha256, rows: [...page.rows, report.row_page.next_cursor] });
+                }}>Next phrases</Button>
+              </Stack>}
+            </>}
+          {selected && <Stack component="section" spacing={1} aria-label={`Quotes for ${selected.literal_key}`}>
+            <Typography component="h3" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>Quotes for “{selected.literal_key}”</Typography>
+            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+              {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
+                onClick={() => void openQuote(item.reference, selected)}>Open quote {(page.evidence.length - 1) * pageSize + index + 1} · {date(item.reference.sent_at)}</Button>)}
+            </Stack>
+            {report.evidence_page.total > pageSize && <Stack direction="row" spacing={1}>
+              <Button size="small" disabled={page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
+              <Button size="small" disabled={!report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
             </Stack>}
-          </>}
-        {selected && <Stack component="section" spacing={1} aria-label={`Quotes for ${selected.literal_key}`}>
-          <Typography component="h3" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>Quotes for “{selected.literal_key}”</Typography>
-          <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-            {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
-              onClick={() => void openQuote(item.reference, selected)}>Open quote {(page.evidence.length - 1) * pageSize + index + 1} · {date(item.reference.sent_at)}</Button>)}
-          </Stack>
-          {report.evidence_page.total > pageSize && <Stack direction="row" spacing={1}>
-            <Button size="small" disabled={page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
-            <Button size="small" disabled={!report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
           </Stack>}
-        </Stack>}
-      </>}
-    </Stack>
+        </>}
+      </Stack>
+    </Box>
     <MentionEvidenceDialog state={{ source: activeSource?.source ?? null, sourceLoading: Boolean(activeSource && !activeSource.sourceError && !activeSource.source),
       sourceError: activeSource?.sourceError ?? null, retrySource: activeSource?.retrySource }}
       actions={{ closeSource: () => { sourceController.current?.abort(); setSource(null); } }} />

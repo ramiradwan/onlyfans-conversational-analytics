@@ -4,6 +4,7 @@ import { useSyncExternalStore } from 'react';
 
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { FreshnessStatus } from '@/components/ui/FreshnessStatus';
+import { readiness, subscribeReadiness } from '@/services/startupReadiness';
 import { componentTokens } from '@/theme';
 import { connectionGrace } from '@/utils/connectionGrace';
 import { coverageProgressLabel } from '@/utils/dataReadiness';
@@ -19,13 +20,19 @@ const { dotSize, iconGutter, paddingInline } = componentTokens.FreshnessStatus;
 const STATUS_GLYPH_INSET = paddingInline + (iconGutter - dotSize) / 2;
 
 function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresentation {
-  const input = { freshness: state.catchupFreshness, bridge: state.connection,
-    snapshotUsable: state.viewRevision !== null && state.readModelState === 'realtime', now: new Date(), timeZone: viewerTimeZone() };
+  const startup = readiness();
+  const waiting = startup && startup.inbox !== 'ready';
+  const held = !waiting && state.reconnectGrace;
+  const handshaking = state.connection === 'handshaking' && state.viewRevision !== null;
+  const bridge = waiting ? 'connecting' : held ? 'connected' : handshaking ? 'reconnecting' : state.connection;
+  const input = { freshness: held ? held.catchupFreshness : state.catchupFreshness, bridge,
+    snapshotUsable: Boolean(held) || (state.viewRevision !== null && state.readModelState === 'realtime'),
+    now: new Date(), timeZone: viewerTimeZone() };
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),
     icon: 'dot', tone: 'error' };
   // A saved catch-up result describes past observation. Current, account-
   // matched collection restrictions take precedence over a settled result.
-  const agent = state.agent;
+  const agent = held ? held.agent : state.agent;
   const browser = input.bridge === 'connected' && input.snapshotUsable && state.creatorAccountId
     && agent?.creator_account_id === state.creatorAccountId && extensionConnection(agent) === 'connected' ? agent.browser : null;
   if (browser) {
@@ -55,6 +62,7 @@ export function getStatusRows(state: Readonly<BridgeTransportState>) {
 export function AppAppBar({ headerHeight = componentTokens.shell.headerHeight, onDrawerToggle }: { headerHeight?: number; onDrawerToggle: () => void }) {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
   const state = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
+  useSyncExternalStore(subscribeReadiness, readiness);
   const phase = useSyncExternalStore(connectionGrace.subscribe, connectionGrace.getSnapshot);
   const slot = <FreshnessStatus freshness={state.catchupFreshness} bridge={state.connection} snapshotUsable={state.viewRevision !== null && state.readModelState === 'realtime'}
     override={appBarFreshness(state)} />;

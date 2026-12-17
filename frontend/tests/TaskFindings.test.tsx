@@ -97,7 +97,7 @@ describe('TaskFindings', () => {
     expect(within(summary).getByText(/^50\s*%$/)).toBeTruthy();
     expect(within(summary).getByText(/Available message dates:.*All directions.*All conversations/)).toBeTruthy();
     expect(within(summary).getByText('Topics are based on 2 fully checked messages.')).toBeTruthy();
-    expect(within(summary).getByText(/Processing state when saved: paused/)).toBeTruthy();
+    expect(within(summary).getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
   });
 
   it('keeps previous-only findings and unknown coverage without showing first value', async () => {
@@ -338,7 +338,7 @@ describe('TaskFindings', () => {
     expect(refreshBaseline).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledTimes(1);
     await act(async () => { release(); await pending; });
-    await screen.findByText('Processing state when saved: paused; these saved findings remain visible.');
+    await screen.findByText('Processing was paused when these findings were saved.');
     expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
     expect(read.mock.calls.slice(1).every(([request]) => request.baseline.publication_revision === nextBaseline.publication_revision)).toBe(true);
   });
@@ -555,11 +555,11 @@ describe('TaskFindings', () => {
     expect(screen.getByRole('combobox', { name: 'Conversation' }).textContent).toBe('All conversations');
     expect(within(topics).getByText('Example topic')).toBeTruthy();
     expect(within(mentions).getByText('synthetic-mention')).toBeTruthy();
-    expect(within(mentions).getByText('Display name unavailable; category ID shown.')).toBeTruthy();
+    expect(within(mentions).getByText('No name is available for this category.')).toBeTruthy();
     expect(within(mentions).getByRole('columnheader', { name: 'Exact occurrences' })).toBeTruthy();
     expect(within(topics).queryByRole('columnheader', { name: 'Exact occurrences' })).toBeNull();
     expect(screen.getAllByText(/Failed: 1 · Unsupported: 1 · Uncertain: 1/)).toHaveLength(2);
-    expect(screen.getByText(/Processing state when saved: paused/)).toBeTruthy();
+    expect(screen.getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
     expect(api.evidence).not.toHaveBeenCalled();
     expect(screen.getByRole('table', { name: 'Previous Topics findings' })).toBeTruthy();
     expect(screen.getAllByText(/No fully checked messages in this saved result/)).toHaveLength(2);
@@ -619,4 +619,77 @@ describe('TaskFindings', () => {
     expect(screen.getByText('Profile findings panel')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Topics' })).toBeNull();
   });
+});
+
+it('waits for the inbox connection and publication before declaring insights unavailable', () => {
+  const panel = (connected: boolean, pending: boolean) => <ThemeProvider theme={theme}>
+    <TaskFindings baseline={null} publicationPending={pending}
+      transport={{ subscribe: () => () => undefined, getState: () => ({ ...context(), connection: connected ? 'connected' : 'connecting' }) }} />
+  </ThemeProvider>;
+  const view = render(panel(false, false));
+  expect(screen.queryByText('Insights aren’t available right now.')).toBeNull();
+  expect(screen.getByText('Checking insights…').closest('[aria-live="polite"]')).toBeTruthy();
+  view.rerender(panel(true, true));
+  expect(screen.getByText('Checking insights…')).toBeTruthy();
+  view.rerender(panel(true, false));
+  expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+});
+
+it('keeps AnalyticsView pending until the automatic publication retry succeeds', async () => {
+  const prior = analyticsStore.getState();
+  const transport = vi.spyOn(bridgeTransportStore, 'getState').mockReturnValue(context());
+  let reads = 0;
+  let finish!: (response: Response) => void;
+  const retry = new Promise<Response>(resolve => { finish = resolve; });
+  const dateRange = { startDate: '2026-09-18', endDate: '2026-09-19' };
+  const result = await groupedFindingsResponse({ baseline: findingsScope(identity, dateRange), direction: 'all',
+    conversation_ref: null, conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 50, view: 'grouped' });
+  vi.stubGlobal('fetch', vi.fn(async input => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path.endsWith('/publication')) {
+      if (++reads === 1) return new Response(null, { status: 500 });
+      return retry;
+    }
+    if (path.endsWith('/full')) return Response.json(analyticsUpdateFixture());
+    if (path === FINDINGS) return Response.json(result);
+    return new Response(null, { status: 404 });
+  }));
+  const phases: string[] = [];
+  const off = analyticsStore.subscribe(state => phases.push(state.publicationStatus));
+  try {
+    analyticsStore.setState({ dateRange });
+    await act(async () => { await prior.actions.activate(); });
+    render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(analyticsStore.getState().publicationStatus).toBe('pending');
+    expect(phases).not.toContain('unavailable');
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+    expect(screen.queryByText('Insights aren’t available right now.')).toBeNull();
+    await act(async () => finish(Response.json({ schema_version: 'analytics-findings-readiness.v1', publication: identity,
+      availability: 'available', unavailable_reason: null, processing_mode: 'enabled',
+      coverage: [{ task: 'message_topics', availability: 'current', eligible_messages: 1, complete_messages: 1,
+        partial_messages: 0, pending_messages: 0, failed_messages: 0, unsupported_messages: 0,
+        uncertain_messages: 0, scan_complete: true }] })));
+    await waitFor(() => expect(analyticsStore.getState().publicationStatus).toBe('available'));
+    await waitFor(() => expect(document.querySelector('[data-journey-state="findings.results"]')).toBeTruthy());
+    expect(phases).not.toContain('unavailable');
+    expect(reads).toBe(2);
+  } finally { off(); cleanup(); prior.actions.deactivate(); analyticsStore.setState(prior); transport.mockRestore(); }
+});
+
+it('ends the findings wait on a terminal connection failure', () => {
+  const prior = analyticsStore.getState();
+  bridgeTransportStore.bindAccount(context().creatorAccountId);
+  analyticsStore.setState({ state: storyBaselineState, publication: null, publicationStatus: 'pending' });
+  try {
+    render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+    act(() => bridgeTransportStore.setProtocolError({
+      code: 'validation_failed', fatal: true, retryable: false, related_message_id: null, detail: 'Unavailable',
+    }));
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+    expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+  } finally { cleanup(); bridgeTransportStore.reset(); analyticsStore.setState(prior); }
 });

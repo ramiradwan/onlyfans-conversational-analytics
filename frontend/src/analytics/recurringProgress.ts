@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { readBoundedFindingsJson } from './findingsClient';
 import { publicationId } from './findingsPublication';
+import { readStoreData } from '../services/startupReadiness';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const progressSchema = z.object({
@@ -39,7 +40,7 @@ export type ProgressRead =
   | { kind: 'inactive' } | { kind: 'denied' } | { kind: 'error' };
 
 export async function readRecurringProgress(accountRef: string, profile: string, signal: AbortSignal): Promise<ProgressRead> {
-  const response = await fetch('/api/v1/nlp/recurring-views/progress', {
+  const response = await readStoreData('analytics', fetch, '/api/v1/nlp/recurring-views/progress', {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error',
     headers: { Accept: 'application/json' }, signal,
   });

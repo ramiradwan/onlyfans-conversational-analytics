@@ -1,3 +1,4 @@
+import { startReadiness } from '../src/services/startupReadiness';
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
@@ -15,10 +16,10 @@ import { answer, catalog, context, evidence, NOW, thread, limitedQuestions } fro
 let controller: QuestionStore;
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto); vi.setSystemTime(NOW); });
 afterEach(() => { cleanup(); controller?.actions.dispose(); vi.useRealTimers(); vi.unstubAllGlobals(); });
-function setup(overrides: Partial<QuestionApi> = {}) {
+function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () => thread())) {
   const api: QuestionApi = { catalog: vi.fn(async () => catalog), answer: vi.fn(async (p) => answer(p)),
     evidence: vi.fn(async () => evidence()), clear: vi.fn(async () => undefined), ...overrides };
-  controller = createQuestionStore(api, { getPage: vi.fn(async () => thread()) });
+  controller = createQuestionStore(api, { getPage });
   let state = context();
   const listeners = new Set<() => void>();
   const transport = { getState: () => state, subscribe: (listener: () => void) => {
@@ -160,4 +161,26 @@ it('rechecks the same source and resumes opening the conversation after one retr
   fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('heading', { name: 'Saved messages' })).toBeTruthy();
   expect(request.mock.calls.map(([ref]) => ref)).toEqual(Array(3).fill(evidence().reference));
+});
+
+it('announces the store for the current conversation read phase', async () => {
+  let finish!: (value: ReturnType<typeof evidence>) => void;
+  const second = new Promise<ReturnType<typeof evidence>>(resolve => { finish = resolve; });
+  setup({ evidence: vi.fn().mockResolvedValueOnce(evidence()).mockReturnValueOnce(second) },
+    vi.fn(() => new Promise<ReturnType<typeof thread>>(() => {})));
+  await run();
+  fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', analytics: 'unavailable' })));
+  let stop!: () => void;
+  await act(async () => { stop = startReadiness(vi.fn()); });
+  try {
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText(/couldn't open your analytics/)).toBeTruthy();
+    expect(dialog.queryByText('Opening your inbox…')).toBeNull();
+    expect(dialog.queryByText('Loading saved messages…')).toBeNull();
+    await act(async () => { finish(evidence()); });
+    expect(dialog.getByText('Opening your inbox…')).toBeTruthy();
+    expect(dialog.queryByText(/couldn't open your analytics/)).toBeNull();
+  } finally { act(stop); }
 });

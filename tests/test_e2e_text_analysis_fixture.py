@@ -75,6 +75,107 @@ def loop_exception_observation_type():
     return namespace['_LoopExceptionObservation']
 
 
+def test_fixture_server_installs_after_canonical_admission(monkeypatch):
+    from contextlib import nullcontext
+
+    state = SimpleNamespace(admitted=False)
+    events = []
+
+    async def start_analytics():
+        assert events[-1] == 'installed'
+        events.append('analytics')
+
+    async def start_history(cancel, *, analytics_after_bridge=None):
+        assert analytics_after_bridge is True
+        state.admitted = True
+        application.new_transport(object())
+        await application._start_durable_analytics()
+
+    async def startup():
+        state.history_startup = asyncio.create_task(application._start_durable_history(None))
+
+    async def shutdown():
+        state.runtime_shutdown_drained = True
+
+    async def after_startup():
+        assert events == ['installed', 'analytics']
+        events.append('ready')
+
+    async def close():
+        events.append('closed')
+        return True
+
+    def install(*args):
+        assert state.admitted, 'fixture installed before canonical admission'
+        events.append('installed')
+        return SimpleNamespace(after_startup=after_startup, refresh=SimpleNamespace(start=lambda: None), close=close)
+
+    app = SimpleNamespace(state=state, router=SimpleNamespace(on_startup=[startup], on_shutdown=[shutdown]))
+    application = SimpleNamespace(
+        _start_durable_history=start_history, _start_durable_analytics=start_analytics,
+        new_transport=lambda repositories: repositories, shutdown_event=shutdown,
+        activate_runtime=lambda: None, start_grant_refresh=lambda: None,
+    )
+
+    class Server:
+        def __init__(self, config):
+            self.should_exit = False
+
+        async def serve(self):
+            for callback in app.router.on_startup:
+                await callback()
+            assert not state.history_startup.done(), 'fixture waited for history before listening'
+            events.append('listening')
+            await state.history_startup
+            for callback in app.router.on_shutdown:
+                await callback()
+
+    class ControlReader:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+        def is_alive(self):
+            return False
+
+        def join(self, **kwargs):
+            pass
+
+    monkeypatch.setitem(sys.modules, 'text_analysis_fixture', SimpleNamespace(
+        install_fixture=install, read_stop=lambda stream, **kwargs: True))
+    entry = SOURCE.with_name('brain_entry.py')
+    tree = ast.parse(entry.read_text(encoding='utf-8'), filename=str(entry))
+    nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_serve_fixture']
+    namespace = {
+        'app': app, 'application': application, 'asyncio': asyncio, 'sys': SimpleNamespace(stdin=SimpleNamespace(buffer=None)),
+        'threading': SimpleNamespace(Thread=ControlReader), 'uvicorn': SimpleNamespace(Config=lambda *args, **kwargs: None),
+        '_FixtureServer': Server, 'uvicorn_loop': lambda: None, '_LoopExceptionObservation': nullcontext,
+        '_fixture_paths': None, '_fixture_marker': None, '_shutdown_phase': lambda phase: None,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(entry), 'exec'), namespace)
+    asyncio.run(namespace['_serve_fixture']('joint'))
+    assert events == ['listening', 'installed', 'analytics', 'closed']
+
+
+def test_fixture_owner_resolves_the_admitted_history_source(tmp_path, monkeypatch):
+    from app import bootstrap
+    from app.persistence.factory import create_canonical_repositories
+
+    root = configuration(tmp_path).canonical_database_path.parent
+    paths = SimpleNamespace(root=root, canonical=root/'canonical.sqlite3', auth=root/'auth.sqlite3')
+    repositories = create_canonical_repositories('sqlite', canonical_path=paths.canonical)
+    monkeypatch.setattr(bootstrap.canonical_store, 'value', repositories.history)
+    monkeypatch.setattr(bootstrap, 'transport_manager', bootstrap._TransportReference())
+    owner_type = fixture_module().FixtureOwner
+    monkeypatch.setattr(owner_type, '_initialize', lambda self: None)
+    monkeypatch.setattr(owner_type, '_configure', lambda self: None)
+    main = SimpleNamespace(_findings_configuration=None, _grant_refresh=None)
+    owner = owner_type(main, paths, 'joint', None)
+    assert owner.source is bootstrap.history_source()
+
+
 @pytest.mark.skipif(sys.platform != 'win32' or not hasattr(asyncio.Server, 'close_clients'),
                     reason='Windows socket-loop cleanup requires Server.close_clients')
 @pytest.mark.parametrize('operation', ['reset', 'queued_write', 'cancel_waiter'])

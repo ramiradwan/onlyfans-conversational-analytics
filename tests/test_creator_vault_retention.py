@@ -68,6 +68,19 @@ def get_message(db: CanonicalSQLite, message_id: str = "message-1"):
         ).fetchone()
 
 
+def test_export_excludes_records_expiring_between_sweeps(tmp_path: Path) -> None:
+    from app.persistence.archive_export import CreatorVaultExporter
+
+    db = database(tmp_path / "canonical.sqlite3")
+    seed_message(db, sent_at=NOW)
+    seed_message(db, message_id="surviving", chat_id="chat-2", sent_at=NOW + timedelta(hours=12))
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=1, creator_action_ref="test")
+    export = CreatorVaultExporter(db, clock=lambda: NOW + timedelta(days=1)).build(ACCOUNT)
+    assert [row["message_id"] for row in export.messages] == ["surviving"], "export included an expired record"
+    assert [row["conversation_id"] for row in export.conversations] == ["chat-2"]
+
+
 def test_vault_disabled_by_default(tmp_path: Path) -> None:
     retention = CreatorVaultRetention(database(tmp_path / "canonical.sqlite3"), clock=lambda: NOW)
     policy = retention.policy(ACCOUNT)
@@ -229,9 +242,57 @@ def test_delete_queues_projection_reseed(tmp_path: Path) -> None:
     CreatorVaultRetention(db, clock=lambda: NOW).delete_message(ACCOUNT, "message-1")
     with db.read() as connection:
         rows = connection.execute(
-            "SELECT work_kind FROM projection_work WHERE creator_account_id=?", (ACCOUNT,)
+            "SELECT work_kind,conversation_id,canonical_revision FROM projection_work WHERE creator_account_id=?",
+            (ACCOUNT,),
         ).fetchall()
-    assert [row[0] for row in rows] == ["reseed"]
+        head = connection.execute(
+            "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?", (ACCOUNT,),
+        ).fetchone()[0]
+    assert [tuple(row) for row in rows] == [("entity", "chat-1", head)]
+    assert head == 1
+
+
+def test_deletion_fence_follows_transaction_outcome(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+
+    db = database(tmp_path / "canonical.sqlite3")
+    db.track_deletion_fences(frozenset())
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    transaction = db.transaction
+
+    @contextmanager
+    def rollback():
+        with transaction() as connection:
+            yield connection
+            assert db.deletion_fenced(ACCOUNT)
+            raise RuntimeError("synthetic rollback")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(db, "transaction", rollback)
+        with pytest.raises(RuntimeError, match="synthetic rollback"):
+            retention.delete_message(ACCOUNT, "message-1")
+    assert not db.deletion_fenced(ACCOUNT)
+    assert not ManagedDeletionOperations(db).fenced_accounts()
+
+    revision = retention.delete_message(ACCOUNT, "message-1")
+    assert db.deletion_fenced(ACCOUNT)
+
+    @contextmanager
+    def fail_after_commit():
+        with transaction() as connection:
+            yield connection
+            assert db.deletion_fenced(ACCOUNT)
+        raise RuntimeError("synthetic post-commit failure")
+
+    receipt = json.dumps({"target_revision": revision, "account_revision": revision, "store_identity": "synthetic-store"})
+    with monkeypatch.context() as fault:
+        fault.setattr(db, "transaction", fail_after_commit)
+        with pytest.raises(RuntimeError, match="synthetic post-commit failure"):
+            ManagedDeletionOperations(db).acknowledge(ACCOUNT, revision, "synthetic-store", receipt)
+    assert not db.deletion_fenced(ACCOUNT)
+    assert not ManagedDeletionOperations(db).fenced_accounts()
 
 
 def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path: Path) -> None:

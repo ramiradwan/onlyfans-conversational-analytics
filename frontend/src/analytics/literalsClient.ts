@@ -4,6 +4,7 @@ import { LiteralsContractError, parseLiterals, type LiteralFindings, type Litera
 import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
 import { LITERAL_FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
+import { analyticsDeadline, readStoreData } from '../services/startupReadiness';
 
 export interface LiteralsClient {
   read(request: LiteralsRequest, signal?: AbortSignal): Promise<LiteralFindings>;
@@ -41,9 +42,9 @@ export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: (
   return { evidence: sources.evidence, context: sources.context, async read(request, signal) {
     const controller = new AbortController(); const abort = () => controller.abort();
     if (signal?.aborted) abort(); signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, 12_000);
+    const cancelDeadline = analyticsDeadline(abort);
     try {
-      const response = await fetcher(buildLiteralsUrl(request), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: controller.signal });
+      const response = await readStoreData('analytics', fetcher, buildLiteralsUrl(request), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: controller.signal });
       const value = await boundedJson(response);
       if (!response.ok) {
         const code = value && typeof value === 'object' && 'detail' in value && value.detail && typeof value.detail === 'object' && 'code' in value.detail ? value.detail.code : null;
@@ -58,6 +59,6 @@ export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: (
       if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       if (error instanceof FindingsClientError || error instanceof LiteralsContractError) throw error;
       throw new FindingsClientError('error', 'The app could not be reached. Check that it is running and try again.');
-    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+    } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
   } };
 }

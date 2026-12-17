@@ -19,7 +19,9 @@ import { DashboardConnection, OnboardingEmptyActivity } from '../components/Onbo
 import { SetupPrompt } from '../components/SetupPrompt';
 import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } from '../components/ui/OnboardingCard';
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
+import { StartupStatus } from '../components/ui/StartupStatus';
 import { usePermissions } from '../hooks/usePermissions';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import type { AnalyticsMetric, HistoricalCoverage } from '../protocol';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import {
@@ -28,6 +30,7 @@ import {
 } from '../services/capabilityLicenseApi';
 import { desktopOnboardingApi, selectAnalysisReadiness, selectCollectionContinuation, selectFullPresentationIntent, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import type { HistorySettingsApi } from '../services/historySettingsApi';
+import { InboxCommandRefused } from '../services/startupReadiness';
 import {
   bridgeTransportStore,
   type BridgeTransportState,
@@ -362,8 +365,10 @@ function PausedCollection({ api, canReview, current }: {
     try {
       const result = await api.open('setup', controller.signal);
       if (!controller.signal.aborted && result === 'unreachable') setFeedback('The browser didn’t open. Open it to continue.');
-    } catch {
-      if (!controller.signal.aborted) setFeedback('The change was not confirmed.');
+    } catch (error) {
+      if (!controller.signal.aborted && !(error instanceof InboxCommandRefused && error.reason === 'unavailable')) {
+        setFeedback('The change was not confirmed.');
+      }
     } finally {
       operation.current = null;
       if (!controller.signal.aborted) setOpening(false);
@@ -392,6 +397,7 @@ export default function CreatorDashboardView({
   const analysis = selectAnalysisReadiness(desktop, state.creatorAccountId);
   const fullAnalyticsReady = analysis.checking ? undefined : analysis.value === null ? null
     : analysis.value.commercial_authority === 'active' && analysis.value.analysis_admission === 'admitted';
+  const startup = useStartupMessage('inbox');
   const hasSnapshot = state.viewRevision !== null;
   const [grace] = useState(createConnectionGrace);
   const connectionPhase = useSyncExternalStore(grace.subscribe, grace.getSnapshot);
@@ -486,12 +492,13 @@ export default function CreatorDashboardView({
   </Stack> : historyPrompt ?? (showSetup ? <SetupPrompt title="Set up your browser to see your message counts" compact />
     : completeEmpty || waitingForMessages ? <OnboardingEmptyActivity waitingForMessages={waitingForMessages} collectionOn={collectionOn} />
       : hasSnapshot && fullAnalyticsReady === true ? connectionSummary : null);
-  const opening = !state.creatorAccountId && !hasSnapshot && issue === null;
+  const opening = !startup && !state.creatorAccountId && !hasSnapshot && issue === null;
   const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped);
-  const showOverview = !opening && !hideEmptyOverview;
+  const obscured = startup && hasSnapshot ? { visibility: 'hidden', '& *': { visibility: 'hidden' } } : undefined;
+  const showOverview = (!startup || hasSnapshot) && !opening && !hideEmptyOverview;
   const showBasis = !overviewLoading && !hideEmptyOverview && evidence !== null;
   const showRecent = hasSnapshot && state.conversations.length > 0;
-  const recentLoading = showOverview && !hasSnapshot && state.creatorAccountId !== null
+  const recentLoading = !startup && showOverview && !hasSnapshot && state.creatorAccountId !== null
     && issue?.severity !== 'error' && !issue?.updatesStopped;
   const setupTask = [opening, showSetup, showActivation, Boolean(collectionReview),
     Boolean(historyPrompt), Boolean(continuation)].join(':');
@@ -500,41 +507,42 @@ export default function CreatorDashboardView({
     <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3 }}>
       <Stack data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
-        <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${Boolean(progress)}`}>
-          {showOverview && <Box data-region-content style={{ paddingBlockStart: 20 }}>
+        <Box data-reserved-region="dashboard-overview" sx={{ position: 'relative' }} data-dashboard-section={`${showOverview}:${Boolean(progress)}`}>
+          {startup && <StartupStatus message={startup} sx={{ pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 }} />}
+          {showOverview && <Box sx={obscured} data-region-content style={{ paddingBlockStart: 20 }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
               reportProgress={<ReportOverviewRow />}
               messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}
         </Box>
-        <Box data-reserved-region="dashboard-basis" data-dashboard-section={String(showBasis)}>
+        <Box data-reserved-region="dashboard-basis" sx={obscured} data-dashboard-section={String(showBasis)}>
           {showBasis && <Box data-region-content style={{ paddingBlockStart: 20 }}>
             <NumbersBasis evidence={evidence} messagesCounted={visibleMetrics.includes(analytics?.total_messages)
               ? analytics?.total_messages?.sample_size ?? null : null} sample={split?.sample ?? null} updatesStopped={updatesStopped} />
           </Box>}
         </Box>
         <Box data-reserved-region="dashboard-notice" data-dashboard-section={issue?.title ?? ''}
-          sx={{ '& .onboarding-status > svg': { inlineSize: 20, blockSize: 20, flexShrink: 0 },
+          sx={{ ...obscured, '& .onboarding-status > svg': { inlineSize: 20, blockSize: 20, flexShrink: 0 },
             '& .onboarding-status[data-tone="pending"] > svg': {
               animation: 'none',
               '& > circle': { animation: 'onboarding-pending 1s linear infinite', transformOrigin: 'center' },
               '@media (prefers-reduced-motion: reduce)': { '& > circle': { animation: 'none' } },
             } }}>
-          {issue && <Box data-region-content role="alert" style={{ paddingBlockStart: 20 }}>
+          {issue && (!startup || hasSnapshot) && <Box data-region-content role="alert" style={{ paddingBlockStart: 20 }}>
             <OnboardingStatus tone={ISSUE_TONE[issue.severity]} live={false}>
               {[issue.title, issue.detail].filter(Boolean).join('. ')}
             </OnboardingStatus>
           </Box>}
         </Box>
-        <Box data-reserved-region="dashboard-recent" data-dashboard-section={String(showRecent || recentLoading)}>
+        <Box data-reserved-region="dashboard-recent" sx={obscured} data-dashboard-section={String(showRecent || recentLoading)}>
           {showRecent && <Box data-region-content style={{ paddingBlockStart: 20 }}>
             <RecentConversations conversations={state.conversations} showInboxLink={canViewInbox} />
           </Box>}
           {recentLoading && <Box data-region-content style={{ paddingBlockStart: 20 }}><RecentConversationsSkeleton /></Box>}
         </Box>
         <Box data-reserved-region="dashboard-setup" data-dashboard-section={setupTask}
-          sx={{ '& [data-surface-emphasis]': surfaceArrival(0, true) }}>
+          sx={{ ...obscured, '& [data-surface-emphasis]': surfaceArrival(0, true) }}>
           {opening ? <Box data-region-content style={{ paddingBlockStart: 20 }} sx={{ maxWidth: 760 }}><OnboardingCard title="Opening the app" spot={<OnboardingSpot icon="app" />}
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}

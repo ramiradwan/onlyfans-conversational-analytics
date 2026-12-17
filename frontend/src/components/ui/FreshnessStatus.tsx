@@ -1,10 +1,12 @@
 import { keyframes } from '@emotion/react';
 import { Box, Button, ButtonBase, Popover, Stack, Typography } from '@mui/material';
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { StartupStatus } from './StartupStatus';
 
 import type { CatchupFreshness } from '../../protocol';
 import { browserControlApi } from '../../services/browserControlApi';
 import { desktopInteractionFailure, desktopOnboardingApi, type DesktopOnboardingApi } from '../../services/desktopOnboarding';
+import { InboxCommandRefused } from '../../services/startupReadiness';
 import type { BridgeConnectionState } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
 import { connectionGrace, connectionNote } from '../../utils/connectionGrace';
@@ -40,13 +42,15 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
   const id = useId();
   const phase = useSyncExternalStore(connectionGrace.subscribe, connectionGrace.getSnapshot);
   const note = connectionNote(phase);
-  const [navigationError, setNavigationError] = useState(false);
+  const [navigationError, setNavigationError] = useState<boolean | InboxCommandRefused>(false);
+  const [opening, setOpening] = useState(false);
   const navigation = useRef<AbortController | null>(null);
   useEffect(() => () => navigation.current?.abort(), []);
   const open = async (destination: 'creator' | 'setup') => {
     navigation.current?.abort();
     const controller = new AbortController(); navigation.current = controller;
     setNavigationError(false);
+    setOpening(true);
     try {
       if (destination === 'setup') {
         const result = await onboarding.begin('browser.access');
@@ -55,7 +59,11 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
       }
       const result = await browserControlApi.open(destination, controller.signal);
       if (!controller.signal.aborted) setNavigationError(result === 'unreachable');
-    } catch { if (!controller.signal.aborted) setNavigationError(true); }
+    } catch (error) {
+      if (!controller.signal.aborted) setNavigationError(error instanceof InboxCommandRefused ? error : true);
+    } finally {
+      if (!controller.signal.aborted) setOpening(false);
+    }
   };
   const rows = snapshotUsable ? freshnessRows(freshness, now, timeZone) : [];
   const color = shown.icon === 'ring-active' ? 'brand.main' : ({ settled: 'success.main', checking: 'brand.main', unknown: 'text.disabled', attention: 'warning.main', user: 'text.secondary', error: 'error.main' })[shown.tone];
@@ -76,9 +84,10 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
       slotProps={{ paper: { role: 'dialog', 'aria-label': 'Status details', sx: { width: tokens.detailInlineSize, maxWidth: 'calc(100vw - 32px)' } } }}>
       <Stack spacing={1.5} sx={{ p: 2 }}>
         <Box><Typography variant="subtitle2">{current.title}</Typography><Typography variant="body2">{current.sentence}</Typography></Box>
-        {navigationError && <Typography data-journey-state="desktop.browser_action_unavailable" role="alert" variant="body2">The browser action could not be opened. Open Chrome and try again.</Typography>}
+        {navigationError instanceof InboxCommandRefused ? <StartupStatus message={navigationError.message} />
+          : navigationError && <Typography data-journey-state="desktop.browser_action_unavailable" role="alert" variant="body2">The browser action could not be opened. Open Chrome and try again.</Typography>}
         <Box component="dl" sx={{ display: 'grid', gap: 1, m: 0 }}>{[...(note ? [{ label: 'Connection', value: note }] : []), ...rows].slice(0, 3).map((row) => <Box key={row.label}><Typography component="dt" variant="caption">{row.label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>{row.value}</Typography></Box>)}</Box>
-        {current.action && <Button size="small" variant="outlined" component={current.action.destination === 'settings' ? 'a' : 'button'} href={current.action.destination === 'settings' ? '/settings#browser-extension' : undefined}
+        {current.action && <Button disabled={opening} size="small" variant="outlined" component={current.action.destination === 'settings' ? 'a' : 'button'} href={current.action.destination === 'settings' ? '/settings#browser-extension' : undefined}
           onClick={() => { const destination = current.action?.destination; if (destination === 'creator' || destination === 'setup') void open(destination); }} sx={{ alignSelf: 'flex-start' }}>{current.action.label}</Button>}
       </Stack>
     </Popover>

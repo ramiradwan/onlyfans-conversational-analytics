@@ -161,7 +161,8 @@ def runtime_root_lease():
 
 def admit_retained_schemas(state: RetainedState, *,
                           should_cancel: Callable[[], bool] = lambda: False,
-                          on_phase: Callable[[str], None] = lambda _: None) -> None:
+                          on_phase: Callable[[str], None] = lambda _: None,
+                          deferred_checks: dict[str, Callable[[], None]] | None = None) -> None:
     """Complete coordinated maintenance before a migrating constructor."""
     from app.persistence.database import SQLiteConfigurationError
     from app.persistence.migrations import MigrationError, MigrationCancelled
@@ -214,7 +215,9 @@ def admit_retained_schemas(state: RetainedState, *,
                                           "identity": {"product": "brain-bridge/v1"}}
         maintain_existing_stores(state.root, stores, release_id=release_id,
                                  release_coordinate=release_coordinate,
-                                 should_cancel=should_cancel, on_phase=on_phase)
+                                 should_cancel=should_cancel, on_phase=on_phase,
+                                 **({"deferred_checks": deferred_checks}
+                                    if deferred_checks is not None and state.mode == "configured" else {}))
         if state.mode == "configured":
             _validate_configuration(state.root)
     except MigrationCancelled:

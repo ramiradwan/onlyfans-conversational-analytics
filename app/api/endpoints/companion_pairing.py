@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.responses import JSONResponse
 
 from app.api.activation import require_activated_runtime
-from app.bootstrap import transport_manager
+from app.bootstrap import StoreUnavailable, transport_manager
 from app.api.security import (
     get_authenticated_runtime_policy,
     get_runtime_policy,
@@ -295,6 +295,9 @@ async def _http_operation(
         )
     except _Refusal as error:
         return _response({"detail": error.code}, error.status)
+    except StoreUnavailable as error:
+        detail = "starting" if error.detail == "starting" else "pairing_storage_refused"
+        return _response({"detail": detail}, 503)
     except HTTPException as error:
         code = (
             "pairing_storage_refused"
@@ -440,6 +443,8 @@ async def browser_open(request: Request):
         return _response({"delivered": 1}, 202) if delivered else _response({"detail": "browser_unreachable"}, 409)
     except _Refusal as error:
         return _response({"detail": error.code}, error.status)
+    except StoreUnavailable as error:
+        return _response({"detail": error.detail}, 503)
     except HTTPException as error:
         return _response({"detail": "pairing_account_refused"}, error.status_code)
     except TimeoutError:
@@ -485,6 +490,8 @@ async def browser_capture(request: Request):
         return _response({"delivered": delivered}, 202)
     except _Refusal as error:
         return _response({"detail": error.code}, error.status)
+    except StoreUnavailable as error:
+        return _response({"detail": error.detail}, 503)
     except HTTPException as error:
         return _response({"detail": "pairing_account_refused"}, error.status_code)
     except TimeoutError:

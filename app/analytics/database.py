@@ -10,7 +10,7 @@ from typing import Literal
 from threading import RLock
 
 from app.persistence.database import ProjectionsSQLite
-from app.persistence.migrations import MigrationError, MigrationRunner
+from app.persistence.migrations import MigrationError, MigrationFileChangedError, MigrationRunner
 from app.analytics.opaque_refs import normalize_account_ref
 
 
@@ -162,12 +162,26 @@ class ReportUpgradeError(ProjectionUpgradeError):
     """Retry with the original projection. A blank store cannot prove a prior choice."""
 
 
+class GraphRetirementUpgradeError(ProjectionUpgradeError):
+    """Graph retirement did not finish in the startup store."""
+
+    def __init__(self, *, migration_committed: bool = False):
+        super().__init__("graph retirement upgrade incomplete")
+        self.migration_committed = migration_committed
+
+
 class _AnalyticsMigrationRunner(MigrationRunner):
     def __init__(self, database, *, migrations_dir, contributions=None):
         super().__init__(database, migrations_dir=migrations_dir)
         self.contributions = contributions
 
     def _apply(self, connection, migration):
+        if migration.name == "retire_built_in_graph":
+            try:
+                return super()._apply(connection, migration)
+            except Exception as error:
+                self._check_cancellation()
+                raise GraphRetirementUpgradeError() from error
         if migration.name == "analysis_layout":
             try:
                 return super()._apply(connection, migration)
@@ -181,6 +195,15 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             super()._apply(connection, migration)
         except Exception as error:
             raise ReportUpgradeError("saved report migration incomplete") from error
+
+    def _compact_graph_retirement(self, connection):
+        try:
+            super()._compact_graph_retirement(connection)
+        except MigrationFileChangedError:
+            raise
+        except Exception as error:
+            self._check_cancellation()
+            raise GraphRetirementUpgradeError(migration_committed=True) from error
 
     def _backup(self, source, applied, target_version):
         try:

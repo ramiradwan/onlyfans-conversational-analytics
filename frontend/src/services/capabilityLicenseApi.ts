@@ -1,3 +1,4 @@
+import { quitAndOpen } from './startupCopy';
 import type { AnalysisReadiness } from '../../onboarding/client.js';
 import { activationRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 
@@ -60,7 +61,7 @@ function parseRedemption(value: unknown): CapabilityLicenseRedemptionAccepted {
 }
 
 const WRONG_SETUP = 'This code was made for a different computer or account.';
-const RESTART = "The desktop app couldn't finish activating. Restart the app.";
+const RESTART = "The desktop app couldn't finish activating. " + quitAndOpen;
 const UNREACHABLE = "Activation couldn't be confirmed.";
 
 const REFUSAL_MESSAGES: Record<string, string> = {

@@ -1,3 +1,4 @@
+import { analyticsDeadline, readStoreData } from './startupReadiness';
 import {
   evidenceContextRequest, parseEvidenceContext, type EvidenceContextRequest, type EvidenceContext,
   parseQuestionResult, parseSourceEvidence, questionCatalog, evidenceReference, questionPlan,
@@ -92,9 +93,10 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
     const abort = () => controller.abort();
     if (signal?.aborted) controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, 12_000);
+    const cancelDeadline = analyticsDeadline(abort, method !== 'DELETE');
     try {
-      const response = await fetcher(`/api/v1/insights/questions${path}`, {
+      const read = method === 'DELETE' ? fetcher : readStoreData.bind(null, 'analytics', fetcher);
+      const response = await read(`/api/v1/insights/questions${path}`, {
         method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal,
       });
@@ -110,7 +112,7 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
       if (controller.signal.aborted && method === 'POST' && path === '/evidence') throw new QuoteTimeoutError();
       if (error instanceof QuestionContractError) throw error;
       throw new QuestionApiError('error', 'The app could not be reached. Check that it is running and try again.');
-    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+    } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
   }
   return {
     async catalog(signal) {

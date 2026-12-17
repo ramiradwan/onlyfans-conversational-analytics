@@ -5,6 +5,7 @@ import { ReservedText, SettingRow } from './ui';
 
 import { captureRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import type { BrowserSurfacePayload } from '../protocol';
+import { StartupStatus } from './ui/StartupStatus';
 import {
   type BrowserControlApi,
   type CaptureAction,
@@ -12,11 +13,13 @@ import {
 } from '../services/browserControlApi';
 import { captureOperation } from '../services/captureOperation';
 import { desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, selectCollectionContinuation, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { startupCopy } from '../services/startupCopy';
+import { InboxCommandRefused } from '../services/startupReadiness';
 import type { ExtensionConnection } from '../utils/statusCopy';
 import { OnboardingAction, OnboardingCard, OnboardingSpot } from './ui/OnboardingCard';
 import { StatusLine } from './ui/ReservedRegion';
 
-type Notice = 'unreachable' | 'failed' | null;
+type Notice = 'unavailable' | 'unreachable' | 'failed' | null;
 
 // Each row reserves room for every description it can show, so these lists are the only copy source.
 const captureCopy = {
@@ -92,7 +95,8 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
       || (action === 'resume' && browser.legal_review_required)) return;
     if (continuation && (!canResume || !currentPresentation() || action !== 'resume')) return;
     setNotice(null);
-    await capture.submit(action, browser);
+    const refused = await capture.submit(action, browser);
+    if (refused) setNotice(refused.reason === 'unavailable' ? 'unavailable' : 'failed');
   };
 
   const open = async (destination: BrowserDestination) => {
@@ -109,7 +113,10 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
       }
       const result = await api.open(destination, controller.signal);
       if (!controller.signal.aborted && result === 'unreachable') setNotice('unreachable');
-    } catch { if (!controller.signal.aborted) setNotice('failed'); }
+    } catch (error) {
+      if (!controller.signal.aborted) setNotice(error instanceof InboxCommandRefused && error.reason === 'unavailable'
+        ? 'unavailable' : 'failed');
+    }
     finally {
       if (continuation) {
         reviewInFlight.current = false;
@@ -125,14 +132,14 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   ) : undefined);
 
   const captureFailure = recoveryClass(captureRecovery, pending?.status);
-  const feedbackText = browser === null ? null
+  const feedbackText = notice === 'unavailable' ? startupCopy.inbox.unavailable : browser === null ? null
     : captureFailure === 'outcome_unknown' ? "Your change hasn't been confirmed."
       : captureFailure === 'authorization_refused' ? "The app couldn't change collection of OnlyFans activity."
         : captureFailure === 'browser_disconnected' || notice === 'unreachable' ? 'The browser extension is not connected right now.'
           : reviewFeedback?.message ?? (notice === 'failed' ? 'The change was not confirmed.' : null);
   useEffect(() => { onFeedback?.(feedbackText); }, [feedbackText, onFeedback]);
   useEffect(() => () => onFeedback?.(null), [onFeedback]);
-  const feedback = onFeedback ? null : <StatusLine id="browser-feedback" tone="error" text={feedbackText} />;
+  const feedback = onFeedback ? null : notice === 'unavailable' ? <StartupStatus message={feedbackText} /> : <StatusLine id="browser-feedback" tone="error" text={feedbackText} />;
   // Extension-pushed changes swap text and controls in place. Each row keeps the height of its
   // tallest description and the width of its widest control. The enclosing section owns one shared feedback region.
   // An empty control cell holds the row's shape until a real control arrives.

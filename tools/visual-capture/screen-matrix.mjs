@@ -102,7 +102,7 @@ export async function measureFindingCopy(page, viewport, state = 'first') {
   await assertFindingTitle(headline, viewport);
   const scope = await measure(card.getByText(/^Available message dates:.*All directions.*All conversations$/));
   const basis = await measure(card.getByText('Topics are based on 2 fully checked messages.', { exact: true }));
-  const status = await measure(card.getByText(/^Processing state when saved: paused/));
+  const status = await measure(card.getByText('Processing was paused when these findings were saved.', { exact: true }));
   check(scope, 'Saved findings scope', 2);
   check(basis, 'Saved findings basis', 2);
   check(status, 'Saved findings status', 1);

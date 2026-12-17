@@ -75,6 +75,12 @@ class ManagedDeletionOperations:
         operation = self.get(creator_account_id, str(row[0]))
         return None if operation is not None and operation.status == "complete" else operation
 
+    def fenced_accounts(self) -> frozenset[str]:
+        with self.database.read() as db:
+            return frozenset(row[0] for row in db.execute(
+                "SELECT creator_account_id FROM derived_deletion_work WHERE completed_revision<target_revision"
+            ))
+
     def pending_accounts(self, *, limit=4):
         with self.database.transaction() as db:
             accounts = [
@@ -112,7 +118,7 @@ class ManagedDeletionOperations:
     def acknowledge(self, account_id, target_revision, store_identity, receipt):
         if not store_identity or not receipt:
             raise ValueError("deletion_receipt_invalid")
-        with self.database.transaction() as db:
+        with self.database.deletion_transaction(account_id) as db:
             work = db.execute(
                 "SELECT * FROM derived_deletion_work WHERE creator_account_id=?",
                 (account_id,),

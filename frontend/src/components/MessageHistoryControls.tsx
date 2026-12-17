@@ -19,11 +19,13 @@ import {
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
-import { LoadingCaption } from './ui/Skeletons';
 import { historyRequestRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { usePermissions } from '../hooks/usePermissions';
 import type { HistorySettings } from '../protocol';
+import { LoadingCaption } from './ui/Skeletons';
+import { StartupStatus } from './ui/StartupStatus';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import { desktopOnboardingApi, selectAnalysisReadiness, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { focusDesktopWindow } from '../services/desktopWindow';
@@ -33,6 +35,7 @@ import {
   historyFailure,
   type HistorySettingsApi,
 } from '../services/historySettingsApi';
+import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore, type BridgeTransportStore } from '../store/transportStore';
 import { presentHistory } from '../utils/historyPresentation';
 import { extensionConnection } from '../utils/statusCopy';
@@ -272,7 +275,8 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       document.removeEventListener('visibilitychange', visible);
     };
   }, [pendingChange]);
-  useRevealHold(loading);
+  const startup = useStartupMessage('inbox');
+  useRevealHold(loading && !startup);
 
   useEffect(() => {
     setOpeningPermission(false);
@@ -411,10 +415,10 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       setPermissionReturn(current => current && current === intent && result === 'delivered'
         ? { ...current, delivered: true } : current === intent ? null : current);
       if (result === 'unreachable') setError('The browser extension is not connected.');
-    } catch {
+    } catch (cause) {
       if (controller.signal.aborted) return;
       setPermissionReturn(current => current === intent ? null : current);
-      setError('The browser permission prompt could not be opened.');
+      setError(cause instanceof InboxCommandRefused ? cause.message : 'The browser permission prompt could not be opened.');
     } finally {
       if (permissionRequest.current === controller) {
         permissionRequest.current = null;
@@ -474,6 +478,11 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       }
     } catch (cause) {
       if (controller.signal.aborted || !currentChange(change)) return;
+      if (cause instanceof InboxCommandRefused) {
+        journal.clear(change);
+        setError(cause.message);
+        return;
+      }
       const disposition = historyFailure(cause);
       const refused = recoveryClass(historyRequestRecovery, disposition) === 'authorization_refused';
       let reconciled = false;
@@ -550,7 +559,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       label="I allow read-only syncing of my older messages to this computer."
     />
   );
-  const loadingStatus = (
+  const loadingStatus = startup ? <StartupStatus message={startup} /> : (
     <Box role="status" aria-label="Loading message history settings">
       <LoadingCaption>Checking message history settings…</LoadingCaption>
     </Box>
@@ -731,7 +740,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         sx={{ p: 0 }}>
         <Typography ref={continuationHeading} tabIndex={-1} component="h2" id="history-continuation-title" variant="h5"
           sx={{ overflowWrap: 'anywhere' }}>{title}</Typography>
-        {detail && <Typography variant="body2" sx={{ color: 'text.secondary' }}>{detail}</Typography>}
+        {loading && startup ? loadingStatus : detail && <Typography variant="body2" sx={{ color: 'text.secondary' }}>{detail}</Typography>}
         {offer && <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           <Button variant="outlined" disabled={controlsDisabled} onClick={() => setOpenReview(reviewScope)}>Review message history</Button>
           <Button onClick={dismiss}>Not now</Button>

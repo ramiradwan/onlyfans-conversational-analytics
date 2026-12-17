@@ -194,6 +194,32 @@ def test_http_routes_use_current_policy_csrf_versions_and_no_store(application):
     ]
 
 
+@pytest.mark.parametrize("bridge_ready", [False, True])
+def test_pairing_opens_before_bridge_and_notifies_an_active_bridge(application, monkeypatch, bridge_ready):
+    from app.bootstrap import _TransportReference, bridge_store, canonical_store
+
+    app, service = application
+    notices = []
+
+    def notice(account_id, *, delay_seconds=0.0):
+        notices.append((account_id, delay_seconds))
+
+    monkeypatch.setattr(canonical_store, "value", None)
+    monkeypatch.setattr(bridge_store, "value", SimpleNamespace(notify_companion_changed=notice) if bridge_ready else None)
+    monkeypatch.setattr(routes, "transport_manager", _TransportReference())
+    with client_for(app) as client:
+        reply = client.post("/api/v1/companion/pairings", json={"creator_account_id": "account"}, headers=http_headers())
+    assert reply.status_code == 201
+    assert reply.json() == service.public()
+    assert service.calls == [("open", POLICY, "account")]
+    if bridge_ready:
+        assert len(notices) == 2
+        assert notices[0] == ("account", 0.0)
+        assert notices[1][0] == "account" and notices[1][1] > 0.0
+    else:
+        assert notices == []
+
+
 @pytest.mark.parametrize(
     "case",
     ["no-origin", "other-origin", "other-host", "missing-csrf", "bad-csrf", "query"],
@@ -821,6 +847,26 @@ def test_browser_verified_code_is_strict(application, suffix, body):
             headers=http_headers(),
         )
     assert response.status_code == 400
+    assert service.calls == []
+
+
+def test_revocation_reports_starting_until_bridge_is_ready(application, monkeypatch):
+    from app.bootstrap import _TransportReference, bridge_store
+
+    app, service = application
+    monkeypatch.setattr(bridge_store, "value", None)
+    monkeypatch.setattr(bridge_store, "failed", False)
+    monkeypatch.setattr(routes, "transport_manager", _TransportReference())
+    monkeypatch.setattr(service, "revoke", lambda *args: service.calls.append(args), raising=False)
+    with client_for(app) as client:
+        response = client.post(
+            f"/api/v1/companion/pins/{PAIRING_ID}/revoke",
+            json={"version": 4},
+            headers=http_headers(),
+        )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "starting"}
+    assert response.headers["cache-control"] == "no-store"
     assert service.calls == []
 
 

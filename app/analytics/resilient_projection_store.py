@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from app.analytics.database import ProjectionsDatabase
+from app.analytics.database import GraphRetirementUpgradeError, ProjectionsDatabase
 from app.analytics.errors import ProjectionStorageNotOpen, ProjectionStorageUnavailable
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.identity import CanonicalIdentity
@@ -42,14 +42,21 @@ StoreIdentity = tuple[int, str, str, str | None]
 _UNOBSERVED_FILE_IDENTITY = object()
 
 
-def _requires_quarantine(error: Exception) -> bool:
-    if isinstance(error, (MigrationFileChangedError, MigrationIntegrityError, SQLiteFileChangedError,
-                          ProjectionValidationError, GraphReferentialIntegrityError, ValidationError)):
+def _integrity_failure(error: Exception) -> bool:
+    if isinstance(error, (VerifiedProjectionOpenError, GraphRetirementUpgradeError)) and isinstance(error.__cause__, Exception):
+        return _integrity_failure(error.__cause__)
+    if isinstance(error, (MigrationIntegrityError, ProjectionValidationError, GraphReferentialIntegrityError)):
         return True
     if isinstance(error, sqlite3.DatabaseError):
         code = getattr(error, "sqlite_errorcode", None)
         return code is not None and (code & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
     return False
+
+
+def _requires_quarantine(error: Exception) -> bool:
+    return _integrity_failure(error) or isinstance(
+        error, (MigrationFileChangedError, SQLiteFileChangedError, ValidationError),
+    )
 
 
 class LazySQLiteAnalyticsProjectionStore:
@@ -88,11 +95,32 @@ class LazySQLiteAnalyticsProjectionStore:
         self._recovery_count = 0
         self._needs_recovery = False
         self._open_failed = False
+        self._startup_validation_required = False
+        self._initial_validation_failed = False
+        self._retirement_upgrade_failed = False
         self._failure_notified = False
         self._closed = False
         self._file_identity: FileIdentity | None = None
         self._store_identity: StoreIdentity | None = None
         self.graph = _LazySQLiteGraphReader(self)
+
+    def startup_readiness(self):
+        if self._startup_validation_required:
+            if self._initial_validation_failed or self._retirement_upgrade_failed:
+                return "unavailable"
+            return "starting"
+        if self._open_failed or self._needs_recovery:
+            return "unavailable"
+        if self._store is not None and not self._closed:
+            return "ready"
+        return "starting"
+
+    def require_startup_validation(self) -> None:
+        self._startup_validation_required = True
+
+    @property
+    def initial_validation_failed(self) -> bool:
+        return self._initial_validation_failed
 
     @property
     def database(self) -> ProjectionsDatabase | None:
@@ -122,7 +150,7 @@ class LazySQLiteAnalyticsProjectionStore:
     def lifecycle_store(self, *, budget=None, connections=None):
         """Open existing state without replacing or quarantining it."""
         with self._lock if budget is None else self._question_lifecycle(budget):
-            if self._closed or self._needs_recovery:
+            if self._closed or self._needs_recovery or self._initial_validation_failed:
                 raise ProjectionStorageUnavailable()
             if not self.path.exists():
                 if self._store is not None or any(
@@ -133,7 +161,7 @@ class LazySQLiteAnalyticsProjectionStore:
                 yield None
                 return
             if self._store is None:
-                if budget is not None:  # Recovery and migration belong to startup or maintenance.
+                if budget is not None or self._startup_validation_required:
                     raise ProjectionStorageUnavailable()
                 store, file_identity, store_identity = self._open_checked_store()
                 self._store, self._file_identity, self._store_identity = (
@@ -154,11 +182,12 @@ class LazySQLiteAnalyticsProjectionStore:
         """Scheduler-only mutation seam that opens, repairs, or recreates storage."""
 
         with self._startup_open_lock():
-            if self._closed:
+            if self._closed or self._initial_validation_failed:
                 raise ProjectionStorageUnavailable()
             if self._store is not None:
                 try:
                     if self._identity_matches_unlocked(self._store):
+                        self._startup_validation_required = False
                         return
                 except _STORAGE_FAILURES as error:
                     self._mark_failed_unlocked(self._store, quarantine=_requires_quarantine(error))
@@ -177,6 +206,17 @@ class LazySQLiteAnalyticsProjectionStore:
                     break
                 except Exception as error:
                     self._open_failed = True
+                    if self._startup_validation_required:
+                        if _integrity_failure(error):
+                            self._initial_validation_failed = True
+                            raise ProjectionStorageUnavailable() from None
+                        if isinstance(error, GraphRetirementUpgradeError):
+                            self._retirement_upgrade_failed = True
+                            # Reopening after the ledger commits cannot retry the compaction.
+                            if error.migration_committed:
+                                raise
+                            self._record_recovery_failure_unlocked()
+                            raise ProjectionStorageUnavailable() from None
                     damaged = _requires_quarantine(error)
                     self._needs_recovery |= damaged
                     if recovering or attempt or not damaged:
@@ -186,6 +226,8 @@ class LazySQLiteAnalyticsProjectionStore:
             self._store = store
             self._file_identity = file_identity
             self._store_identity = store_identity
+            self._startup_validation_required = False
+            self._retirement_upgrade_failed = False
             self._needs_recovery = False
             self._failure_notified = False
             self._failure_count = 0

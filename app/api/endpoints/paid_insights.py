@@ -6,7 +6,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.activation import require_activated_runtime
-from app.api.dependencies import account_bound_to_session, get_authenticated_account_session
+from app.api.dependencies import account_bound_to_session, get_authenticated_account_session, require_analytics_account
 from app.api.security import get_runtime_policy, require_creator
 from app.analytics.errors import AnalyticsError
 from app.models.recurring_mentions import RecurringMentionsProgress
@@ -116,6 +116,7 @@ def recurring_mentions_progress(request: Request, response: Response,
     require_creator(policy)
     if request.query_params or request.headers.get("sec-fetch-site") not in (None, "same-origin"):
         raise HTTPException(422, detail={"code": "recurring_mentions_progress_invalid"}, headers=_HEADERS)
+    require_analytics_account(account)
     service = execution_service()
     try:
         result = service.read_recurring_mentions_progress(policy, account) if service is not None else None

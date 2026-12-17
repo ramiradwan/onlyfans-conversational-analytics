@@ -1,7 +1,6 @@
 """Explicit synthetic inputs for the real browser/application boundary."""
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import threading
-import time
 
 SCENARIOS = ('joint', 'split-partial', 'empty', 'saved-only')
 MARKER = '.e2e-text-analysis.json'
@@ -196,7 +194,7 @@ class FixtureOwner:
         from app.security.text_analysis_identity import TextAnalysisIdentityOwner
         _require(main._findings_configuration is None and main._grant_refresh is None)
         self.main, self.paths, self.scenario = main, paths, scenario
-        self.source, self.canonical = history_source, transport_manager.canonical_database
+        self.source, self.canonical = history_source(), transport_manager.canonical_database
         _require(self.source.history.database is self.canonical and self.canonical.path == paths.canonical)
         self.auth = SQLiteAuthenticationStore(paths.auth)
         self.identity_owner = TextAnalysisIdentityOwner(self.auth)
@@ -497,11 +495,10 @@ class FixtureOwner:
             include_legacy_license_entitlement=False)
         _require(self.main._grant_refresh is None)
         self.main._grant_refresh = self.refresh
-        self.main.configure_analytics_runtime(findings=FindingsConfiguration(
+        self.main._findings_configuration = FindingsConfiguration(
             dependencies=self.construct_dependencies, authorize=self._baseline, clock=self.now,
             execution=FixtureTextAnalysisExecutionConfiguration(self.auth, self.license_selection),
-            preview=FixtureTextAnalysisPreviewConfiguration(self.auth, self.preview_selection)))
-        self.main.app.router.add_event_handler('startup', self.after_startup)
+            preview=FixtureTextAnalysisPreviewConfiguration(self.auth, self.preview_selection))
         self._register_stats()
 
     def construct_dependencies(self, source, findings):
@@ -523,24 +520,6 @@ class FixtureOwner:
         self.dependencies, self.client = service, client
         configure_client_service(client)
         return service
-
-    async def after_startup(self):
-        from app.analytics import runtime
-        from app.services.nlp_dependencies import dependency_service
-        from app.services.text_analysis_execution import execution_service
-        from app.services.text_analysis_preview import preview_service
-        from app.services.text_analysis_client import client_service
-        self.refresh.start()
-        await runtime.launch_default_analytics_runtime()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            execution, preview = execution_service(), preview_service()
-            if (self.dependencies is not None and dependency_service() is self.dependencies
-                    and client_service() is self.client and execution is not None and preview is not None
-                    and execution.dependencies is self.dependencies and preview.dependencies is self.dependencies):
-                return
-            await asyncio.sleep(.02)
-        raise RuntimeError('text_analysis_fixture_startup_unavailable')
 
     def _register_stats(self):
         from fastapi import Depends, HTTPException

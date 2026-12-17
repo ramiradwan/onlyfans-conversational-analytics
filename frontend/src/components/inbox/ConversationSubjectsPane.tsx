@@ -9,11 +9,13 @@ import { samePublication, type FindingsPublication } from '../../analytics/findi
 import { literalKey, subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { savedPhraseGroupingUnavailable, savedReportReadError } from '../../analytics/recurringMentions';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { QuestionApiError, quoteFailure } from '../../services/questionApi';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { MentionEvidenceDialog } from '../analytics/MentionEvidenceDialog';
 import { BoundedSummary } from '../ui/ReservedRegion';
+import { StartupStatus } from '../ui/StartupStatus';
 
 type Subject = ConversationSubjectsReport['row_page']['items'][number];
 type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
@@ -258,15 +260,17 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     if (baseline) setAttempt(previous => previous + 1);
   }
 
+  const startup = useStartupMessage('report');
   const start = report?.effective_window.start;
   const status = error ? savedReportReadError
     : report?.unavailable_reason ? unavailableStatus[report.unavailable_reason]
       : !baseline ? readiness === 'unavailable' ? savedPhraseGroupingUnavailable : 'This fills in once your report is ready.'
         : loading && !report ? 'Finding mentions…' : '';
   return <FanReportCard>
-    {replacing && <Typography role="status" variant="body2" sx={{ gridArea: '1 / 1' }}>Finding mentions…</Typography>}
-    <Box ref={scroll} inert={replacing} aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
-      sx={{ gridArea: '1 / 1', minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', visibility: replacing ? 'hidden' : 'visible' }}>
+    {startup && <StartupStatus message={startup} variant="body2" sx={{ gridArea: '1 / 1' }} />}
+    {!startup && replacing && <Typography role="status" variant="body2" sx={{ gridArea: '1 / 1' }}>Finding mentions…</Typography>}
+    <Box ref={scroll} data-reading-viewport inert={replacing} aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
+      sx={{ gridArea: '1 / 1', minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', visibility: startup || replacing ? 'hidden' : 'visible' }}>
       <Typography role="status" variant="body2">{status}</Typography>
       {(error || (!baseline && readiness === 'unavailable')) &&
         <Button size="small" onClick={() => void retry()}>Try again</Button>}

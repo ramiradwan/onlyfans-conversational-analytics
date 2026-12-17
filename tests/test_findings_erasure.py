@@ -596,7 +596,8 @@ async def test_cancelled_service_request_keeps_cleanup_owned(fixture, monkeypatc
     started, release = threading.Event(), threading.Event()
     calls = []
 
-    def reconcile(account):
+    def reconcile(account, *, startup_cancel):
+        assert startup_cancel is None
         calls.append(account)
         started.set()
         assert release.wait(5)

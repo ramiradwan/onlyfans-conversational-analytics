@@ -121,7 +121,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
           {paid ? 'Your test payment is confirmed. Activate the module to run new analyses on this computer.' : 'You can now authorize one preview on this computer.'}
         </Typography>}
         {(state === 'confirming' || state === 'authorized') && <Typography role="status">The request is being verified. Check its outcome to finish.</Typography>}
-        {state === 'adopted' && <Typography role="status">Access was saved on this computer. Check module access for its current availability.</Typography>}
+        {state === 'adopted' && <Typography role="status">Access was saved on this computer. Check report access for its current availability.</Typography>}
         {terminal && <Typography role="status">{paid ? 'The checkout request' : 'The preview request'} {state === 'expired' ? 'expired.' : 'was cancelled.'}</Typography>}
         {(failed || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>

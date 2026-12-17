@@ -96,7 +96,10 @@ _STARTUP_CANCELLATION: ContextVar[Callable[[], bool] | None] = ContextVar("start
 @contextmanager
 def startup_migration_supervision(should_cancel: Callable[[], bool]):
     """Carry parent observation through ordinary constructors and ASGI startup."""
-    token = _STARTUP_CANCELLATION.set(should_cancel)
+    inherited = _STARTUP_CANCELLATION.get()
+    token = _STARTUP_CANCELLATION.set(
+        should_cancel if inherited is None else lambda: should_cancel() or inherited()
+    )
     try:
         yield
     finally:
@@ -338,13 +341,20 @@ class MigrationRunner:
         of a fresh installation. This reuses the exact lineage and checksum
         admission used by the forward runner.
         """
+        inspection = cls.inspect_lineage(connection, migrations_dir=migrations_dir)
+        cls._validate_database(connection)
+        return inspection
+
+    @classmethod
+    def inspect_lineage(cls, connection: sqlite3.Connection, *,
+                        migrations_dir: str | Path | None = None) -> SchemaInspection:
+        """Check the migration ledger before scheduling physical admission."""
         if connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
         ).fetchone() is None:
             raise SchemaCompatibilityError("existing database migration ledger is missing")
         catalog = resolve_migration_catalog(connection, migrations_dir)
         applied = cls._validate_applied(connection, catalog)
-        cls._validate_database(connection)
         return SchemaInspection(
             current_version=max(applied, default=0),
             target_version=catalog[-1].version,

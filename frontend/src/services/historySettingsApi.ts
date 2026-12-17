@@ -1,3 +1,4 @@
+import { inboxCommand, readStoreData } from './startupReadiness';
 import type { HistorySettings, UpdateHistorySettingsRequest } from '../protocol';
 import {
   integer,
@@ -113,7 +114,7 @@ export function createHistorySettingsApi(
   return {
     async get(signal) {
       return parseResponse(
-        await request(endpoint, {
+        await readStoreData('inbox', request, endpoint, {
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',
@@ -123,23 +124,23 @@ export function createHistorySettingsApi(
     },
     async update(revision, input, signal) {
       return parseResponse(
-        await request(endpoint, {
+        await inboxCommand(request, async send => send(endpoint, {
           body: JSON.stringify(input),
           credentials: 'same-origin',
           headers: await mutationHeaders(revision),
           method: 'PUT',
           signal,
-        }),
+        }), signal),
       );
     },
     async revoke(revision, signal) {
       return parseResponse(
-        await request(consentEndpoint, {
+        await inboxCommand(request, async send => send(consentEndpoint, {
           credentials: 'same-origin',
           headers: await mutationHeaders(revision),
           method: 'DELETE',
           signal,
-        }),
+        }), signal),
       );
     },
   };

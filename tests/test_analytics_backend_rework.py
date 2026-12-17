@@ -578,7 +578,7 @@ async def test_http_projection_failure_is_sanitized_and_recovery_is_coalesced(
     scheduler = InProcessProjectionScheduler(
         pipeline, worker_count=2, queue_capacity=4
     )
-    runtime = insights_service.AnalyticsRuntime(
+    runtime = analytics_runtime.AnalyticsRuntime(
         source=history_source,
         pipeline=pipeline,
         scheduler=scheduler,
@@ -962,6 +962,7 @@ from app.transport import DEV_ACCOUNT_ID
 
 async def run():
     await main_module.startup_event()
+    await main_module.app.state.history_startup
     document = json.loads(
         Path("tests/fixtures/analytics/creator-beta.snapshot.json").read_text(
             encoding="utf-8"

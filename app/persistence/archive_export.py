@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -57,7 +57,7 @@ class CreatorVaultExporter:
             raise ValueError("creator_account_id is required")
         generated_at = self._aware(self._clock())
 
-        with self.database.read() as connection:
+        with self.database.read_snapshot() as connection:
             policy_row = connection.execute(
                 """SELECT vault_enabled,policy_type,finite_horizon_days,activated_at,
                           policy_revision,indefinite_gate_state
@@ -65,6 +65,9 @@ class CreatorVaultExporter:
                 (creator_account_id,),
             ).fetchone()
             policy = self._policy_document(policy_row)
+            cutoff = None if policy["policy_type"] != "finite" else (
+                generated_at - timedelta(days=policy["finite_horizon_days"])
+            ).isoformat()
 
             vault_membership_count = int(connection.execute(
                 """SELECT COUNT(*) FROM archive_membership a
@@ -92,8 +95,9 @@ class CreatorVaultExporter:
                         AND a.message_id=m.message_id
                        WHERE m.creator_account_id=? AND m.is_deleted=0
                          AND a.vault_purpose=1
+                         AND (? IS NULL OR julianday(a.source_event_at)>julianday(?))
                        ORDER BY a.source_event_at,m.message_id""",
-                    (creator_account_id,),
+                    (creator_account_id, cutoff, cutoff),
                 )
             ]
             conversations = [] if not messages else [
@@ -112,9 +116,10 @@ class CreatorVaultExporter:
                            WHERE m.creator_account_id=c.creator_account_id
                              AND m.chat_id=c.chat_id AND m.is_deleted=0
                              AND a.vault_purpose=1
+                           AND (? IS NULL OR julianday(a.source_event_at)>julianday(?))
                          )
                        ORDER BY c.chat_id""",
-                    (creator_account_id,),
+                    (creator_account_id, cutoff, cutoff),
                 )
             ]
             barrier_row = connection.execute(

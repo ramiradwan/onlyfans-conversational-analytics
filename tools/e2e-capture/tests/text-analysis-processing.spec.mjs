@@ -99,7 +99,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
     await navigate('/analytics');
     await x.page.getByRole('button', { name: 'Refresh saved findings', exact: true }).click();
     await expect(results).toBeVisible();
-    await expect(results.getByText('Processing state when saved: paused; these saved findings remain visible.', { exact: true })).toBeVisible();
+    await expect(results.getByText('Processing was paused when these findings were saved.', { exact: true })).toBeVisible();
     check((await stats(x.page)).engine.analyze_count === paused.engine.analyze_count, 'paused_reanalysis');
     const unchanged = async () => {
       const current = await stats(x.page);
