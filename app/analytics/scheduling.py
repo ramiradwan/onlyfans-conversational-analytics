@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict, deque
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Callable, TypeVar, cast
+from typing import Callable, Literal, TypeVar, cast
 from uuid import uuid4
 
 from app.analytics.errors import (
@@ -409,7 +409,11 @@ class InProcessProjectionScheduler:
         self._epoch_lock = asyncio.Lock()
         self._opening_epoch = None
         self._recovery_requests: dict[str, int] = {}
+        self._checking_recovery: str | None = None
         self._recovery_task: asyncio.Task[None] | None = None
+        self._discovery_pending = False
+        self._active_reconciliations = 0
+        self._reconciliation_failed = False
         self._closing_calls = ()
         self._closing_tasks = ()
         self._closing_epoch = None
@@ -653,33 +657,42 @@ class InProcessProjectionScheduler:
                 continue
             except ProjectionCoordinatorClosed:
                 return
-            with self._state_lock:
-                for account_id, revision in requests.items():
+            except Exception:
+                LOGGER.warning("analytics_scheduler_event reason_code=analytics_projection_recovery_failed")
+                with self._state_lock:
+                    for account_id, revision in self._recovery_requests.items():
+                        self._record_failure_locked(account_id, revision, revision, "analytics_projection_failed")
+                    self._recovery_requests.clear()
+                return
+            for account_id, revision in requests.items():
+                with self._state_lock:
+                    self._checking_recovery = account_id
                     if self._recovery_requests.get(account_id) == revision:
                         self._recovery_requests.pop(account_id, None)
-            for account_id, revision in requests.items():
                 try:
-                    current = await self._projection_is_current(account_id, revision)
+                    try:
+                        current = await self._projection_is_current(account_id, revision)
+                    except (ProjectionBackpressure, ProjectionCoordinatorClosed):
+                        raise
+                    except Exception:
+                        current = False
+                    if current:
+                        with self._state_lock:
+                            self._record_available_locked(account_id, revision)
+                        continue
+                    await self.schedule(account_id, revision, retry_failed=True)
                 except ProjectionCoordinatorClosed:
                     return
-                except Exception:
-                    current = False
-                if current:
-                    with self._state_lock:
-                        self._record_available_locked(account_id, revision)
-                    continue
-                try:
-                    await self.schedule(
-                        account_id,
-                        revision,
-                        retry_failed=True,
-                    )
                 except ProjectionBackpressure:
                     with self._state_lock:
                         self._recovery_requests[account_id] = max(
                             revision,
                             self._recovery_requests.get(account_id, revision),
                         )
+                    await asyncio.sleep(delay)
+                finally:
+                    with self._state_lock:
+                        self._checking_recovery = None
             delay = 0.05
 
     async def canonical_revision(self, creator_account_id: str) -> int:
@@ -708,6 +721,9 @@ class InProcessProjectionScheduler:
         if (self.reconciliation_interval or defer_rebuild) and (
             self._reconciliation_task is None or self._reconciliation_task.done()
         ):
+            if defer_rebuild:
+                with self._state_lock:
+                    self._discovery_pending = True
             self._reconciliation_task = asyncio.create_task(self._reconcile_periodically(immediate=defer_rebuild),
                 name="analytics-canonical-reconciliation")
         if (self.reconciliation_interval
@@ -768,18 +784,43 @@ class InProcessProjectionScheduler:
 
         if self.closed:
             return
+        with self._state_lock:
+            self._active_reconciliations += 1
+        try:
+            await self._reconcile_accounts()
+        except ProjectionCoordinatorClosed:
+            return
+        except Exception:
+            with self._state_lock:
+                self._reconciliation_failed = True
+            LOGGER.warning("analytics_scheduler_event reason_code=analytics_projection_reconciliation_failed")
+            raise
+        else:
+            with self._state_lock:
+                self._reconciliation_failed = False
+        finally:
+            with self._state_lock:
+                self._active_reconciliations -= 1
+                self._discovery_pending = False
+
+    async def _reconcile_accounts(self) -> None:
         await self._ensure_projection_storage()
         await self._ensure_publication_epoch()
         revisions = await self._run_owned(self.pipeline.source.account_revisions)
         for creator_account_id, revision in revisions:
-            if self.closed:
+            while not self.closed:
+                try:
+                    current = await self._projection_is_current(creator_account_id, revision)
+                    break
+                except ProjectionBackpressure:
+                    await asyncio.sleep(0.001)
+                except ProjectionCoordinatorClosed:
+                    raise
+                except Exception:
+                    current = False
+                    break
+            else:
                 return
-            try:
-                current = await self._projection_is_current(creator_account_id, revision)
-            except (ProjectionBackpressure, ProjectionCoordinatorClosed):
-                return
-            except Exception:
-                current = False
             if current:
                 with self._state_lock:
                     self._record_available_locked(creator_account_id, revision)
@@ -888,10 +929,27 @@ class InProcessProjectionScheduler:
     def _record_available_locked(
         self, creator_account_id: str, revision: int
     ) -> None:
+        failure = self._failures.get(creator_account_id)
+        if failure is not None and failure.requested_revision > revision:
+            return
+        self._failures.pop(creator_account_id, None)
         self._available[creator_account_id] = revision
         self._available.move_to_end(creator_account_id)
         while len(self._available) > self.failure_state_capacity:
             self._available.popitem(last=False)
+
+    def _record_failure_locked(
+        self, creator_account_id: str, requested_revision: int, attempted_revision: int, reason_code: str
+    ) -> None:
+        self._failures[creator_account_id] = ProjectionScheduleState(
+            availability=AvailabilityStatus.ERROR,
+            requested_revision=requested_revision,
+            attempted_revision=attempted_revision,
+            reason_code=reason_code,
+        )
+        self._failures.move_to_end(creator_account_id)
+        while len(self._failures) > self.failure_state_capacity:
+            self._failures.popitem(last=False)
 
     def _launch_workers_locked(
         self,
@@ -1026,6 +1084,8 @@ class InProcessProjectionScheduler:
                     await self._run_owned(
                         functools.partial(self.pipeline.discard_candidate, candidate)
                     )
+                except ProjectionStorageUnavailable as error:
+                    reason_code = error.code
                 except (ProjectionCoordinatorClosed, ProjectionBackpressure):
                     # Expired leases make abandoned inactive work reclaimable on
                     # the next startup; it is never externally visible.
@@ -1044,7 +1104,6 @@ class InProcessProjectionScheduler:
                     and force_attempted == work.force_requested
                 ):
                     self._work.pop(creator_account_id, None)
-                    self._failures.pop(creator_account_id, None)
                     self._record_available_locked(
                         creator_account_id, candidate.source_revision
                     )
@@ -1059,17 +1118,28 @@ class InProcessProjectionScheduler:
                 if work.requested_revision > attempted_revision or work.force_requested > force_attempted:
                     continue
                 self._work.pop(creator_account_id, None)
-                failure = ProjectionScheduleState(
-                    availability=AvailabilityStatus.ERROR,
-                    requested_revision=work.requested_revision,
-                    attempted_revision=attempted_revision,
-                    reason_code=reason_code or "analytics_projection_incomplete",
+                self._record_failure_locked(
+                    creator_account_id, work.requested_revision, attempted_revision,
+                    reason_code or "analytics_projection_incomplete",
                 )
-                self._failures[creator_account_id] = failure
-                self._failures.move_to_end(creator_account_id)
-                while len(self._failures) > self.failure_state_capacity:
-                    self._failures.popitem(last=False)
                 return
+
+    def startup_readiness(self, account: str) -> Literal["starting", "ready", "unavailable"]:
+        """Report global pending work and the account's result without storage I/O."""
+        with self._state_lock:
+            if self._publication_closed.is_set():
+                return "unavailable"
+            if (
+                self._discovery_pending
+                or self._active_reconciliations
+                or self._work
+                or self._recovery_requests
+                or self._checking_recovery is not None
+            ):
+                return "starting"
+            if self._reconciliation_failed or account in self._failures:
+                return "unavailable"
+            return "ready"
 
     def state(
         self,

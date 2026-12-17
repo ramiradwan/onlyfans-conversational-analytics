@@ -151,6 +151,7 @@
     "tests/test_architecture_runtime_policy.py": 5,
     "tests/test_architecture_webauthn_csrf.py": 7,
     "tests/test_attestation_package_qualification.py": 3,
+    "tests/test_auth_request_validation.py": 8,
     "tests/test_auth_store.py": 3,
     "tests/test_authoritative_backup.py": 3,
     "tests/test_authoritative_pair.py": 3,
@@ -209,6 +210,7 @@
     "tests/test_companion_session_authority.py": 2,
     "tests/test_companion_session_routes.py": 3,
     "tests/test_config_identity_sqlite_migration.py": 3,
+    "tests/test_configured_startup_imports.py": 8,
     "tests/test_continuation_binding_verification.py": 4,
     "tests/test_continuation_finalization.py": 1,
     "tests/test_continuation_selection.py": 3,
@@ -472,6 +474,7 @@
     "tests/test_sqlite_projection_store.py": 3,
     "tests/test_stale_reference_revision.py": 6,
     "tests/test_startup_maintenance.py": 3,
+    "tests/test_startup_review_regressions.py": 8,
     "tests/test_streamed_conversation_pending.py": 2,
     "tests/test_targeted_visibility_benchmark.py": 6,
     "tests/test_text_analysis_acquisition.py": 8,
@@ -534,6 +537,7 @@
     "tests/test_analysis_restart_offline.py": 3,
     "tests/test_analytics_qualification_storage.py": 3,
     "tests/test_attestation_package_qualification.py": 1,
+    "tests/test_auth_request_validation.py": 4,
     "tests/test_auth_store.py": 3,
     "tests/test_authoritative_backup.py": 5,
     "tests/test_authoritative_pair.py": 4,
@@ -669,39 +673,45 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "d91e89216a1faf51dd3532fdcf124cf0dbd0f5fb8848ebff87b14d5d3783b84c",
+    "inventory_sha256": "af5817d396899aac1547ed21162bbf939f775759870ac9753271d087020c6ebc",
     "changes": {
       "full": {
-        "added": [],
+        "added": [
+          "tests/test_auth_request_validation.py",
+          "tests/test_configured_startup_imports.py",
+          "tests/test_startup_review_regressions.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 2101,
+          "1": 2103,
           "2": 1363,
-          "3": 1566,
-          "4": 4112,
-          "5": 2014,
-          "6": 2069,
-          "7": 962,
-          "8": 945
+          "3": 1568,
+          "4": 4114,
+          "5": 2024,
+          "6": 2071,
+          "7": 989,
+          "8": 971
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_auth_request_validation.py"
+        ],
         "removed": [],
         "modeled_load": {
           "1": 550,
-          "2": 562,
+          "2": 563,
           "3": 645,
-          "4": 537,
-          "5": 685
+          "4": 546,
+          "5": 686
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 272,
-          "2": 472
+          "1": 273,
+          "2": 481
         }
       }
     },

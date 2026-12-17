@@ -7,6 +7,7 @@ from app.protocol.common import StrictModel
 
 METHOD = "agent.signing-rule.resolve"
 CAPABILITY = "signing.parameters.v1"
+RETRY_MS = 30_000
 Sequence = Annotated[int, Field(ge=0, le=2**53 - 1)]
 
 

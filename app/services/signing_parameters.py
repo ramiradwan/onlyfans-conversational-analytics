@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 
 from app.core.resource_paths import resource_path
+from app.protocol.signing_parameters import RETRY_MS
 from app.security.signing_parameter_publications import (
     CATALOG_LIMIT, KEYSET_LIMIT, OBJECT_LIMIT, ENGINE, PARAMETER_SCHEMA,
     PRODUCTION_TRUST_SHA256, PublicationRejected, canonical, sha256, closed,
@@ -25,7 +26,6 @@ from app.security.signing_parameter_publications import (
 REFRESH_SECONDS = 6 * 3600
 NEGATIVE_SECONDS = 30
 FETCH_DEADLINE_SECONDS = 15
-RETRY_MS = 30_000
 MAX_NEEDED_REVISIONS = 128
 CLOCK_COMMIT_RPC_SECONDS = 0.05
 
@@ -297,17 +297,24 @@ class SigningParameterService:
 _service = None
 
 
+def _read_trust():
+    trust = json.loads(resource_path("app/security/signing-publication-trust.json").read_text(encoding="utf-8"))
+    validate_trust(trust, production=True)
+    return trust
+
+
 async def start_signing_parameters(authentication_store_factory):
     global _service
     from app.core.config import settings
     from app.persistence.signing_parameters import SigningParameterPersistence
     if _service is not None or settings.environment.lower() == "test":
         return
-    trust = json.loads(resource_path("app/security/signing-publication-trust.json").read_text(encoding="utf-8"))
-    validate_trust(trust, production=True)
+    trust = await asyncio.to_thread(_read_trust)
     store = await asyncio.to_thread(authentication_store_factory)
-    _service = SigningParameterService(SigningParameterPersistence(store, Path(settings.auth_database_path).parent / "signing-parameter-cache"), trust, FixedDistribution())
-    await _service.start()
+    persistence = SigningParameterPersistence(store, Path(settings.auth_database_path).parent / "signing-parameter-cache")
+    service = SigningParameterService(persistence, trust, FixedDistribution())
+    await service.start()
+    _service = service
 
 
 def signing_parameter_service():

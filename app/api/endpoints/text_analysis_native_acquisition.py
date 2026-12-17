@@ -12,7 +12,6 @@ from app.api.security import get_authenticated_runtime_policy, require_creator, 
 from app.onboarding.admission_routes import HEADERS, _browser
 from app.security.installation_key import InstallationKeyError
 from app.security.text_analysis_contract import parse_json
-from app.services.text_analysis_native_acquisition import native_text_analysis_acquisition
 from app.services.text_analysis_reissue_navigation import ReissueNavigationEntries
 
 Kind = Literal["paid", "preview"]
@@ -67,9 +66,11 @@ async def _body(request, fields=()):
     _refuse(422, "invalid")
 
 
-def _service():
+def _service(*, required=True):
+    from app.services.text_analysis_native_acquisition import native_text_analysis_acquisition
+
     value = native_text_analysis_acquisition()
-    if value is None:
+    if value is None and required:
         _refuse(503, "unavailable")
     return value
 
@@ -79,25 +80,32 @@ async def _call(function, *args):
         return await run_in_threadpool(function, *args)
     except ValueError:
         _refuse(409, "refused")
-    except (OSError, InstallationKeyError):
+    except (ImportError, OSError, InstallationKeyError):
         _refuse(503, "unavailable")
+
+
+def _status(policy, kind):
+    service = _service(required=False)
+    if service is None:
+        return {"current": None, "eligible": False, "reason": "disabled"}
+    return service.status(policy, kind)
+
+
+def _invoke_service(method, *args):
+    return getattr(_service(), method)(*args)
 
 
 @router.get(_PREFIX + "/{kind}")
 async def status(kind: Kind, request: Request, policy=Depends(get_authenticated_runtime_policy)):
     _authorize(request, policy)
-    service = native_text_analysis_acquisition()
-    value = {"current": None, "eligible": False, "reason": "disabled"}
-    if service is not None:
-        value = await _call(service.status, policy, kind)
-    return JSONResponse(value, headers=HEADERS)
+    return JSONResponse(await _call(_status, policy, kind), headers=HEADERS)
 
 
 @router.post(_PREFIX + "/{kind}/prepare")
 async def prepare(kind: Kind, request: Request, policy=Depends(get_authenticated_runtime_policy)):
     _authorize(request, policy, mutation=True)
     await _body(request)
-    result = await _call(_service().prepare, policy, kind)
+    result = await _call(_invoke_service, "prepare", policy, kind)
     return JSONResponse({"current": result}, headers=HEADERS)
 
 
@@ -105,7 +113,7 @@ async def prepare(kind: Kind, request: Request, policy=Depends(get_authenticated
 async def read(kind: Kind, flow_id: str, request: Request, policy=Depends(get_authenticated_runtime_policy)):
     _authorize(request, policy, mutation=True)
     await _body(request)
-    result = await _call(_service().read, policy, kind, _id(flow_id))
+    result = await _call(_invoke_service, "read", policy, kind, _id(flow_id))
     return JSONResponse({"current": result}, headers=HEADERS)
 
 
@@ -113,7 +121,7 @@ async def read(kind: Kind, flow_id: str, request: Request, policy=Depends(get_au
 async def submit(kind: Kind, flow_id: str, request: Request, policy=Depends(get_authenticated_runtime_policy)):
     _authorize(request, policy, mutation=True)
     value = await _body(request, ("review_id",))
-    result = await _call(_service().submit, policy, kind, _id(flow_id), _id(value["review_id"]))
+    result = await _call(_invoke_service, "submit", policy, kind, _id(flow_id), _id(value["review_id"]))
     return JSONResponse({"current": result}, headers=HEADERS)
 
 
@@ -122,7 +130,7 @@ async def browser_entry(kind: Kind, flow_id: str, request: Request, policy=Depen
     _authorize(request, policy, mutation=True)
     await _body(request)
     flow = _id(flow_id)
-    url = await _call(_service().navigation, policy, kind, flow)
+    url = await _call(_invoke_service, "navigation", policy, kind, flow)
     code = await _call(_ENTRIES[kind].issue, (policy.identity.principal_id, flow), url)
     return JSONResponse({"entry_code": code}, headers=HEADERS)
 

@@ -226,7 +226,8 @@ def test_history_settings_require_publication_before_writing(monkeypatch, method
 
 @pytest.mark.parametrize("failure", [
     "none", "canonical", "bridge", "analytics", "pending_lookup", "expired",
-    "manager", "binding", "operational", "retirement", "retirement_failure", "retirement_compaction_failure",
+    "manager", "binding", "operational", "retirement", "retirement_rebuild",
+    "retirement_failure", "retirement_compaction_failure",
 ])
 def test_durable_history_startup_gates_allow_shell_before_checks(tmp_path, failure):
     env = dict(os.environ, CANONICAL_PERSISTENCE_BACKEND="sqlite",
@@ -263,6 +264,8 @@ retirement = failure.startswith('retirement')
 migration_entered, migration_release = Event(), Event()
 compaction_entered, compaction_release = Event(), Event()
 retry_retirement = Event()
+scan_entered, scan_release = Event(), Event()
+build_entered, build_release = Event(), Event()
 if retirement:
     from dataclasses import replace
     from app.analytics.database import ProjectionsDatabase
@@ -301,6 +304,30 @@ if retirement:
 
 wall = datetime.now(timezone.utc)
 periodic = Event()
+if failure == 'retirement_rebuild':
+    import asyncio
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from tests.test_analytics_backend_rework import seed_canonical_snapshot, snapshot
+
+    seed_canonical_snapshot(repositories.history, replace(
+        snapshot("creator-alpha"), creator_account_id=DEV_ACCOUNT_ID,
+    ))
+    check_current = InProcessProjectionScheduler._projection_is_current
+    build = InProcessProjectionScheduler._build_observed
+
+    async def held_scan(self, account, revision):
+        scan_entered.set()
+        assert await asyncio.to_thread(scan_release.wait, 15)
+        return await check_current(self, account, revision)
+
+    def held_build(self, account, *args):
+        build_entered.set()
+        assert build_release.wait(15)
+        return build(self, account, *args)
+
+    InProcessProjectionScheduler._projection_is_current = held_scan
+    InProcessProjectionScheduler._build_observed = held_build
+
 if failure == 'expired':
     from tests.test_creator_vault_retention import seed_message
     seed_message(repositories.database, sent_at=datetime.now(timezone.utc) - timedelta(days=366))
@@ -395,7 +422,7 @@ def readiness(client, inbox, analytics):
     reply = client.get(readiness_url)
     assert reply.status_code == 200, 'readiness did not answer during startup'
     assert reply.headers['Cache-Control'] == 'no-store'
-    assert reply.json() == {'inbox': inbox, 'analytics': analytics}, 'readiness gate state mismatch'
+    assert reply.json() == {'inbox': inbox, 'analytics': analytics}, reply.json()
 
 def wait_status(client, path, status, detail=None):
     deadline = monotonic() + 10
@@ -483,7 +510,7 @@ with TestClient(app) as client:
                 if failure == 'binding':
                     from app.bootstrap import analytics_source
                     assert binding_entered.wait(5)
-                    assert analytics_source.value is None, 'analytics gate opened before configured services bound'
+                    assert analytics_source.readiness() == 'starting'
                     readiness(client, 'ready', 'starting')
                     assert client.get(analytics_url).status_code == 503, 'analytics served before configured services bound'
                     binding_release.set()
@@ -497,9 +524,39 @@ with TestClient(app) as client:
                         readiness(client, 'ready', 'starting')
                         assert client.get(analytics_url).json()['detail']['availability'] == 'building'
                         compaction_release.set()
-                failed_retirement = retirement and failure != 'retirement'
+                if failure == 'retirement_rebuild':
+                    assert scan_entered.wait(5)
+                    wait_status(client, analytics_url, 200)
+                    readiness(client, 'ready', 'starting')
+                    scan_release.set()
+                    assert build_entered.wait(5)
+                    readiness(client, 'ready', 'starting')
+                    saved_cookie = client.cookies.get(settings.bridge_session_cookie_name)
+                    client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
+                        DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
+                    )))
+                    readiness(client, 'ready', 'starting')
+                    client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
+                    build_release.set()
+                failed_retirement = failure in {'retirement_failure', 'retirement_compaction_failure'}
                 want = 'unavailable' if failure == 'analytics' or failed_retirement else 'ready'
                 wait_readiness(client, 'ready', want)
+                if failure == 'retirement_rebuild':
+                    wait_status(client, '/api/v1/insights/projection', 200)
+                    client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
+                        DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
+                    )))
+                    readiness(client, 'ready', 'ready')
+                    client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
+                    scan_entered.clear()
+                    scan_release.clear()
+                    scheduler = runtime.projection_scheduler()
+                    revision = client.portal.call(scheduler.canonical_revision, DEV_ACCOUNT_ID)
+                    client.portal.call(scheduler.request_recovery, DEV_ACCOUNT_ID, revision)
+                    assert scan_entered.wait(5)
+                    readiness(client, 'ready', 'starting')
+                    scan_release.set()
+                    wait_readiness(client, 'ready', 'ready')
                 if failure == 'analytics':
                     LazySQLiteAnalyticsProjectionStore._open_checked_store = open_analytics
                     store = runtime.analytics_runtime().pipeline.projections
@@ -541,6 +598,8 @@ with TestClient(app) as client:
         binding_release.set()
         migration_release.set()
         compaction_release.set()
+        scan_release.set()
+        build_release.set()
 """
     child = subprocess.run([sys.executable, "-c", script, failure], env=env,
                            capture_output=True, text=True, timeout=45)

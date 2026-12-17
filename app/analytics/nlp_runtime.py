@@ -80,6 +80,7 @@ class FindingsRuntime:
         self.configuration, self.authorize_account = configuration, authorize
         self._stop = threading.Event()
         self._wake = asyncio.Event()
+        self._retry_failed_binding = False
         self._executor = _OwnedBoundedExecutor(max_workers=1, max_tasks=1,
             thread_name_prefix='analytics-findings')
         self._task = None
@@ -143,8 +144,9 @@ class FindingsRuntime:
             if native_text_analysis_acquisition() is self._native_acquisition:
                 configure_native_text_analysis_acquisition(None)
             self._native_acquisition = None
-        from app.services.text_analysis_execution import execution_service, configure_execution_service
         if self._execution_service is not None:
+            from app.services.text_analysis_execution import execution_service, configure_execution_service
+
             if execution_service() is self._execution_service:
                 configure_execution_service(None)
             if getattr(self._service, 'execution_owner', None) is self._execution_service:
@@ -164,7 +166,7 @@ class FindingsRuntime:
         self._after_account = ''
         self._after_inactive = None
 
-    def _bind(self):
+    def _bind(self, *, retry_failed=False):
         from app.services.installed_findings_configuration import InstalledExecutionConfiguration
         if self._store is None and type(self.configuration.execution) is InstalledExecutionConfiguration:
             if self.configuration.execution.installation_id() is None:
@@ -178,23 +180,27 @@ class FindingsRuntime:
             if self._store is not None:
                 self._retire()
             return False
-        if current_store is self._store:
+        if current_store is self._store and not (self._failed and retry_failed):
             return not self._failed
         if not self._retire() or self._stop.is_set():
             return False
         self._failed = True
-        binding = self._dependencies.bind(before_start=self._bind_consumers)
-        if binding is None:
-            return False
-        if self.configuration.execution is not None:
-            from app.services.text_analysis_execution import configure_execution_service
-            configure_execution_service(self._execution_service)
-        if self._preview_service is not None:
-            from app.services.text_analysis_preview import configure_preview_service
-            configure_preview_service(self._preview_service)
-        if self._native_acquisition is not None:
-            from app.services.text_analysis_native_acquisition import configure_native_text_analysis_acquisition
-            configure_native_text_analysis_acquisition(self._native_acquisition)
+        try:
+            binding = self._dependencies.bind(before_start=self._bind_consumers)
+            if binding is None:
+                return False
+            if self.configuration.execution is not None:
+                from app.services.text_analysis_execution import configure_execution_service
+                configure_execution_service(self._execution_service)
+            if self._preview_service is not None:
+                from app.services.text_analysis_preview import configure_preview_service
+                configure_preview_service(self._preview_service)
+            if self._native_acquisition is not None:
+                from app.services.text_analysis_native_acquisition import configure_native_text_analysis_acquisition
+                configure_native_text_analysis_acquisition(self._native_acquisition)
+        except Exception:
+            self._record_failure()
+            raise
         self._failed = False
         self.failure = None
         return True
@@ -223,7 +229,7 @@ class FindingsRuntime:
                 self._preview_service.selection.installed_authorities)
 
     def _turn(self):
-        if self._stop.is_set() or not self._bind():
+        if self._stop.is_set() or not self._bind(retry_failed=self._retry_failed_binding):
             return
         if self._preview_service is not None:
             self._prefer_preview = not self._prefer_preview
@@ -377,14 +383,13 @@ class FindingsRuntime:
 
     async def _run(self, scheduler):
         while not self._stop.is_set():
+            self._retry_failed_binding = self._wake.is_set()
             self._wake.clear()
             try:
                 self._future = self._executor.submit(self._turn)
                 await asyncio.shield(asyncio.wrap_future(self._future))
             except Exception:
-                if self.failure is None:
-                    LOGGER.warning('analytics_findings_event reason_code=processing_unavailable')
-                self.failure = 'findings_unavailable'
+                self._record_failure()
             if not self._stop.is_set():
                 try:
                     now = self.configuration.clock().timestamp()
@@ -395,6 +400,11 @@ class FindingsRuntime:
                     await asyncio.wait_for(self._wake.wait(), min(timeout,self.configuration.interval))
                 except TimeoutError:
                     pass
+
+    def _record_failure(self):
+        if self.failure is None:
+            LOGGER.warning('analytics_findings_event reason_code=processing_unavailable')
+        self.failure = 'findings_unavailable'
 
     def abort(self):
         self.begin_stop()

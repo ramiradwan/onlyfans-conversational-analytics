@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 from datetime import timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -66,7 +67,8 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
     app.include_router(webauthn.router)
     app.include_router(transport_ws.router)
     app.dependency_overrides[webauthn.require_activated_runtime] = lambda: None
-    monkeypatch.setattr(security, "SQLiteAuthenticationStore", lambda _path: store)
+    monkeypatch.setattr(security, "SQLiteAuthenticationStore", Mock(
+        return_value=store, read_current_bridge_session=lambda _, value: store.read_bridge_session(value)))
     monkeypatch.setattr(saved_data, "_sessions", archives)
     transport = manager()
     monkeypatch.setattr(transport_ws, "transport_manager", transport)

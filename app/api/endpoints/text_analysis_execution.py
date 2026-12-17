@@ -10,13 +10,13 @@ from app.models.text_analysis_enrollment import (
     CurrentEnrollment,
     EnrollmentCommandResult,
 )
-from app.services.text_analysis_execution import execution_service
-
 router = APIRouter(prefix='/api/v1/nlp/execution', dependencies=[Depends(require_activated_runtime)])
 
 
 def _service(policy):
     require_analytics_account(account_bound_to_session(policy, None))
+    from app.services.text_analysis_execution import execution_service
+
     service = execution_service()
     if service is None:
         raise HTTPException(503, detail={'code': 'text_analysis_unavailable'})

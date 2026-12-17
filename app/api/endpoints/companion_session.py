@@ -6,6 +6,7 @@ import asyncio
 import threading
 import re
 from contextlib import suppress
+from importlib import import_module
 from uuid import UUID
 
 from fastapi import WebSocket
@@ -132,9 +133,8 @@ class SessionRPC:
         self.config_ticket = None
         self.capabilities = frozenset()
 
-    async def resolve_signing_parameters(self, params):
-        from app.protocol.signing_parameters import SigningParameterResolveRequest, CAPABILITY
-        from app.services.signing_parameters import signing_parameter_service, RETRY_MS
+    async def resolve_signing_parameters(self, params, *, startup=None):
+        from app.protocol.signing_parameters import SigningParameterResolveRequest, CAPABILITY, RETRY_MS
         request = SigningParameterResolveRequest.model_validate_json(encode_document(params))
         if self.auth_ticket is None or CAPABILITY not in self.capabilities:
             raise CompanionRecordError()
@@ -144,7 +144,13 @@ class SessionRPC:
             if policy.identity is None or policy.identity.role != "agent" or policy.identity.creator_account_id != self.pin.creator_account_id:
                 raise CompanionRecordError()
         await asyncio.to_thread(admitted)
-        service = signing_parameter_service()
+        owner = None
+        if startup is None:
+            with suppress(ImportError):
+                owner = await asyncio.to_thread(import_module, "app.services.signing_parameters")
+        elif startup.done() and not startup.cancelled():
+            owner = await startup
+        service = owner.signing_parameter_service() if owner is not None else None
         result = ({"schema": "signing-parameter-resolution/v1", "status": "unavailable", "keyset": None,
                    "catalog": None, "reason": "storage", "retry_after_ms": RETRY_MS}
                   if service is None else await service.resolve(request.request))
@@ -462,7 +468,7 @@ class BrowserSessionLink:
             )
 
 
-async def _serve(channel, pin):
+async def _serve(channel, pin, *, signing_startup=None):
     from app.api.endpoints.transport_ws import _agent_socket
 
     socket = ProtectedSocket(channel)
@@ -509,7 +515,7 @@ async def _serve(channel, pin):
                     elif value["method"] == "agent.capture-control.status":
                         result = await browser.capture_status(value["params"])
                     elif value["method"] == "agent.signing-rule.resolve":
-                        result = await rpc.resolve_signing_parameters(value["params"])
+                        result = await rpc.resolve_signing_parameters(value["params"], startup=signing_startup)
                     elif value["method"] == "agent.browser-task.report":
                         result = await browser.task_report(value["params"])
                     elif value["method"] == "agent.browser-task.capabilities":
@@ -594,7 +600,8 @@ async def companion_session_socket(websocket: WebSocket):
                 raise CompanionRecordError()
             await websocket.send_bytes(frame)
         channel = CompanionChannel(websocket, noise, authority, snapshot.expires_at)
-        await _serve(channel, snapshot.pin)
+        await _serve(channel, snapshot.pin,
+                     signing_startup=getattr(websocket.app.state, "signing_parameters_startup", None))
     except (Exception, asyncio.CancelledError):
         with suppress(Exception):
             async with asyncio.timeout(2):

@@ -76,6 +76,7 @@
     "tests/test_architecture_runtime_policy.py": 2,
     "tests/test_architecture_webauthn_csrf.py": 2,
     "tests/test_attestation_package_qualification.py": 2,
+    "tests/test_auth_request_validation.py": 1,
     "tests/test_auth_store.py": 2,
     "tests/test_authoritative_backup.py": 3,
     "tests/test_authoritative_pair.py": 1,
@@ -134,6 +135,7 @@
     "tests/test_companion_session_authority.py": 1,
     "tests/test_companion_session_routes.py": 2,
     "tests/test_config_identity_sqlite_migration.py": 1,
+    "tests/test_configured_startup_imports.py": 1,
     "tests/test_continuation_binding_verification.py": 3,
     "tests/test_continuation_finalization.py": 1,
     "tests/test_continuation_selection.py": 3,
@@ -397,6 +399,7 @@
     "tests/test_sqlite_projection_store.py": 1,
     "tests/test_stale_reference_revision.py": 3,
     "tests/test_startup_maintenance.py": 2,
+    "tests/test_startup_review_regressions.py": 1,
     "tests/test_streamed_conversation_pending.py": 3,
     "tests/test_targeted_visibility_benchmark.py": 3,
     "tests/test_text_analysis_acquisition.py": 1,
@@ -892,7 +895,7 @@
       "tests/test_webauthn_access_events.py": 0.6223025999993297
     },
     "expected_shard_seconds": {
-      "1": 1052.7,
+      "1": 1056.2,
       "2": 1099.3,
       "3": 1208.7
     },
@@ -905,8 +908,10 @@
       "tests/test_activation_review_replacement_owner.py",
       "tests/test_analysis_facts.py",
       "tests/test_analytics_publication_events.py",
+      "tests/test_auth_request_validation.py",
       "tests/test_browser_task_waiting.py",
       "tests/test_clock_ahead.py",
+      "tests/test_configured_startup_imports.py",
       "tests/test_desktop_account_lock.py",
       "tests/test_desktop_idle.py",
       "tests/test_desktop_lifetimes.py",
@@ -945,6 +950,7 @@
       "tests/test_source_replacement_client.py",
       "tests/test_source_replacement_reservations.py",
       "tests/test_sqlite_kept_connections.py",
+      "tests/test_startup_review_regressions.py",
       "tests/test_text_analysis_source_scoped_jobs.py",
       "tests/test_wait_diagnostics.py"
     ]
