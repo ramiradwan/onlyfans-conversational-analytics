@@ -76,6 +76,42 @@ def _historical_database(tmp_path, lineage):
     return database, catalog
 
 
+def test_indexed_message_barrier_insert_and_update_are_bounded(tmp_path):
+    database, _ = _historical_database(tmp_path, "main")
+    MigrationRunner(database).run()
+
+    def barrier_work(connection):
+        connection.execute("SAVEPOINT barrier_probe")
+        counts = []
+
+        def block():
+            counts[-1] += 1
+            return 0
+
+        try:
+            connection.set_progress_handler(block, 100)
+            for provenance in ("insert", "update"):
+                counts.append(0)
+                CreatorVaultRetention._record_barrier(connection, ACCOUNT, "message", "message", provenance, NOW)
+        finally:
+            connection.set_progress_handler(None, 0)
+            connection.execute("ROLLBACK TO barrier_probe")
+            connection.execute("RELEASE barrier_probe")
+        return counts
+
+    with database.transaction() as connection:
+        small = barrier_work(connection)
+        connection.execute(
+            """WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2048)
+               INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,
+                   text,sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+               SELECT ?,'unrelated-'||n,'chat','fan','other',?,'inbound','hash',1,n,0,? FROM seq""",
+            (ACCOUNT, NOW.isoformat(), NOW.isoformat()),
+        )
+        large = barrier_work(connection)
+    assert all(abs(big - prior) <= 5 for big, prior in zip(large, small, strict=True)), (small, large)
+
+
 @pytest.mark.parametrize("lineage", ["main", "analytics"])
 def test_upgrade_preserves_historical_ledger_content_identity_and_backup(tmp_path, lineage):
     database, _ = _historical_database(tmp_path, lineage)
@@ -91,7 +127,7 @@ def test_upgrade_preserves_historical_ledger_content_identity_and_backup(tmp_pat
     with ReadOnlyCanonicalDatabase(database.path) as readonly:
         readonly.validate_schema()
     runner = MigrationRunner(database, migrations_dir=migrations.CANONICAL_MIGRATIONS_DIR)
-    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     assert runner.last_backup_path is not None
     with closing(database.open_detached(runner.last_backup_path, read_only=True)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
@@ -103,7 +139,7 @@ def test_upgrade_preserves_historical_ledger_content_identity_and_backup(tmp_pat
             "analytics_source_tokens" if lineage == "main" else "message_catchup"
         )
         assert _content(connection) == old_content
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 28
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 29
         assert connection.execute("SELECT event_kind_json FROM account_messages").fetchone()[0] is None
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -161,7 +197,7 @@ def test_recognized_lineage_never_excuses_invalid_history(tmp_path, lineage, tam
 @pytest.mark.parametrize("malformed_version", ["11", 11.1], ids=["text", "fractional"])
 def test_malformed_version_types_are_refused_by_every_validation_boundary(tmp_path, lineage, malformed_version):
     database, _ = _historical_database(tmp_path, lineage)
-    assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     with database.transaction() as connection:
         rows = _ledger(connection)
         connection.execute("DROP TABLE schema_migrations")
@@ -211,7 +247,7 @@ def test_pending_migration_failure_rolls_back_and_restart_preserves_history(tmp_
         new_table = "analytics_source_tokens" if lineage == "main" else "message_catchup"
         assert connection.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (new_table,)).fetchone() is None
     assert runner.last_backup_path is not None
-    assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
 
 
 @pytest.mark.parametrize("lineage", ["main", "analytics"])
@@ -219,13 +255,13 @@ def test_both_histories_use_the_same_future_catalog_tail(tmp_path, monkeypatch, 
     database, _ = _historical_database(tmp_path, lineage)
     future = tmp_path / "future-catalog"
     shutil.copytree(migrations.CANONICAL_MIGRATIONS_DIR, future)
-    (future / "0029_future_lineage_probe.sql").write_text("CREATE TABLE future_lineage_probe(value TEXT);", encoding="utf-8")
+    (future / "0030_future_lineage_probe.sql").write_text("CREATE TABLE future_lineage_probe(value TEXT);", encoding="utf-8")
     monkeypatch.setattr(migrations, "CANONICAL_MIGRATIONS_DIR", future)
     runner = MigrationRunner(database, migrations_dir=future)
-    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     with database.read() as connection:
         assert _ledger(connection)[8][1] == ("message_catchup" if lineage == "main" else "analytics_source_tokens")
-        assert _ledger(connection)[28][1] == "future_lineage_probe"
+        assert _ledger(connection)[29][1] == "future_lineage_probe"
         assert connection.execute("SELECT COUNT(*) FROM future_lineage_probe").fetchone()[0] == 0
     assert runner.run() == []
 
@@ -255,7 +291,7 @@ def test_coverage_tracking_upgrade_rolls_back_without_rewriting_either_ledger(tm
         assert (_ledger(connection), _content(connection)) == before
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         assert connection.execute("SELECT 1 FROM sqlite_schema WHERE name='analytics_source_token_coverage_members_update'").fetchone() is None
-    assert MigrationRunner(database).run() == [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert MigrationRunner(database).run() == [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     with database.read() as connection:
         assert _ledger(connection)[:10] == before[0]
         assert _content(connection) == before[1]
@@ -268,7 +304,7 @@ def test_coverage_tracking_upgrade_rolls_back_without_rewriting_either_ledger(tm
 def test_completed_backups_and_migration_restore_preserve_each_lineage(tmp_path, lineage, destination_lineage):
     database, _ = _historical_database(tmp_path, lineage)
     runner = MigrationRunner(database)
-    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert runner.run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     migration_backup = runner.last_backup_path
     assert migration_backup is not None
     backup = tmp_path / "completed.canonical.backup"
@@ -288,7 +324,7 @@ def test_completed_backups_and_migration_restore_preserve_each_lineage(tmp_path,
     if destination_lineage == "other":
         other = "analytics" if lineage == "main" else "main"
         database, _ = _historical_database(tmp_path / "other-destination", other)
-        assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+        assert MigrationRunner(database).run() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         with database.read() as connection:
             assert _ledger(connection)[8][1] == ("message_catchup" if other == "main" else "analytics_source_tokens")
 
@@ -303,7 +339,7 @@ def test_completed_backups_and_migration_restore_preserve_each_lineage(tmp_path,
     with database.read() as connection:
         restored_id = connection.execute("SELECT restore_incarnation FROM knowledge_store_identity").fetchone()[0]
         assert len(restored_id) == 32 and restored_id not in ("0" * 32, history[1], replaced[1])
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 28
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 29
         assert _ledger(connection)[8][1] == ("message_catchup" if lineage == "main" else "analytics_source_tokens")
         assert connection.execute("SELECT 1 FROM account_messages WHERE message_id='message'").fetchone() is None
         assert connection.execute("SELECT 1 FROM deletion_barriers WHERE creator_account_id=? AND scope_kind='message' AND scope_key='message'", (ACCOUNT,)).fetchone() is not None

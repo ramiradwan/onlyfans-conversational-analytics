@@ -81,8 +81,8 @@ def disable_installation_key_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main_module, "initialize_installation_key", lambda: None)
 
 
-def seed_projection() -> None:
-    history = transport_manager.history
+def seed_projection(*, manager=transport_manager) -> None:
+    history = manager.history
     key = StreamKey(DEV_ACCOUNT_ID, INSTALLATION_ID, STREAM_ID)
     snapshot_id = uuid4()
     begin = envelope(
@@ -153,7 +153,7 @@ def seed_projection() -> None:
     assert history.add_snapshot_chunk(key, chats).status == "accepted"
     assert history.add_snapshot_chunk(key, messages).status == "accepted"
     assert history.commit_snapshot(key, commit).status == "accepted"
-    assert transport_manager.projection.catch_up(DEV_ACCOUNT_ID) is not None
+    assert manager.projection.catch_up(DEV_ACCOUNT_ID) is not None
 
 
 def agent_hello(ticket: str) -> dict:
@@ -590,6 +590,46 @@ def test_unavailable_projection_metrics_are_null_and_legacy_sample_routes_are_ab
     with TestClient(app) as client:
         assert client.get("/api/v1/insights/sentiment").status_code == 404
         assert client.get("/api/v1/schemas/wss").status_code == 404
+
+
+def test_message_page_reuses_projection_connection_and_rechecks_erasure(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api.endpoints import history as history_routes
+    from app.persistence.factory import create_canonical_repositories
+    from app.persistence.retention import CreatorVaultRetention
+
+    repositories = create_canonical_repositories("memory")
+    seed_projection(manager=repositories)
+    monkeypatch.setattr(history_routes, "bridge_store", SimpleNamespace(require=lambda account: repositories))
+    projection = repositories.projection
+    projection_opens = []
+    connect = projection.database.connect
+
+    def count_open():
+        projection_opens.append(True)
+        return connect()
+
+    path = "/api/v1/conversations/chat-1/messages"
+    with TestClient(app) as client:
+        monkeypatch.setattr(projection.database, "connect", count_open)
+        assert client.get(path).status_code == 200
+        assert len(projection_opens) == 1
+
+        original = type(history_routes.cursor_codec).encode
+        erased = False
+
+        def delete_after_read(codec, cursor):
+            nonlocal erased
+            if not erased:
+                CreatorVaultRetention(repositories.database).delete_message(DEV_ACCOUNT_ID, "message-5")
+                erased = True
+            return original(codec, cursor)
+
+        monkeypatch.setattr(type(history_routes.cursor_codec), "encode", delete_after_read)
+        page = client.get(path, params={"limit": 1})
+        assert page.status_code == 503
+        assert page.json() == {"detail": "starting"}
 
 
 def test_hmac_cursor_pages_ties_and_old_generation_returns_409() -> None:

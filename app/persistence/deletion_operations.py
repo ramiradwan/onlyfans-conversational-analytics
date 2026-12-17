@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Literal
 import json
 
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, PROJECTION_DELETION_PENDING_SQL
 
 DeletionStatus = Literal["pending", "incomplete", "complete"]
 
@@ -89,6 +89,7 @@ class ManagedDeletionOperations:
                     "SELECT w.creator_account_id FROM derived_deletion_work w "
                     "WHERE completed_revision<target_revision OR EXISTS(SELECT 1 FROM managed_deletion_operations o "
                     "WHERE o.creator_account_id=w.creator_account_id AND o.status!='complete') "
+                    f"OR EXISTS({PROJECTION_DELETION_PENDING_SQL.format(account='w.creator_account_id')}) "
                     "ORDER BY attempted_at,w.creator_account_id LIMIT ?",
                     (limit,),
                 )

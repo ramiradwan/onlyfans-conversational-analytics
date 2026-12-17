@@ -40,7 +40,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        28, 'knowledge', ('job_rows', 'storage_units'),
+        29, 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -54,6 +54,7 @@ _DURABLE_CATALOG_SHA256 = {
     26: '22c6c449fca3f2739dd1d5e86a97a70251778bafc04eeacfbb2c6c65d14e6c8c',
     27: '22c6c449fca3f2739dd1d5e86a97a70251778bafc04eeacfbb2c6c65d14e6c8c',
     28: '4bc3e843001be1c43a1b19d55e0178c9f9a3819451c49a6d2230485190e72b56',
+    29: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -836,6 +837,19 @@ def canonical_validation_cache(connection):
         connection.execute(f"PRAGMA cache_size={previous}")
 
 
+PROJECTION_DELETION_PENDING_SQL = """SELECT 1 FROM projection_work AS work
+    WHERE work.creator_account_id={account} AND work.canonical_revision>COALESCE((
+        SELECT MAX(intent.target_canonical_revision)
+        FROM projection_activation_intents AS intent
+        JOIN account_heads AS head USING (creator_account_id)
+        WHERE intent.creator_account_id=work.creator_account_id
+          AND intent.state='activated' AND intent.activated_view_revision=head.view_revision
+    ), -1) AND EXISTS (
+        SELECT 1 FROM deletion_barriers AS barrier
+        WHERE barrier.creator_account_id=work.creator_account_id AND barrier.deleted_at=work.created_at
+    ) LIMIT 1"""
+
+
 class CanonicalSQLite(LocalSQLite):
     """Authoritative canonical database using full durability settings."""
 
@@ -863,18 +877,7 @@ class CanonicalSQLite(LocalSQLite):
     @staticmethod
     def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
         return connection.execute(
-            """SELECT 1 FROM projection_work AS work
-               WHERE work.creator_account_id=? AND work.canonical_revision>COALESCE((
-                   SELECT MAX(intent.target_canonical_revision)
-                   FROM projection_activation_intents AS intent
-                   JOIN account_heads AS head USING (creator_account_id)
-                   WHERE intent.creator_account_id=work.creator_account_id
-                     AND intent.state='activated' AND intent.activated_view_revision=head.view_revision
-               ), -1) AND EXISTS (
-                   SELECT 1 FROM deletion_barriers AS barrier
-                   WHERE barrier.creator_account_id=work.creator_account_id
-                     AND barrier.deleted_at=work.created_at
-               ) LIMIT 1""", (account,),
+            PROJECTION_DELETION_PENDING_SQL.format(account="?"), (account,),
         ).fetchone() is not None
 
     @staticmethod
