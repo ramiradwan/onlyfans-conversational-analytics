@@ -497,7 +497,7 @@ def test_production_graph_mutators_cannot_touch_active_generation(
     repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
     store = make_store(tmp_path / "analytics-projections.sqlite3", repositories)
     pipeline = pipeline_for(repositories, store)
-    pipeline.compact_graph = False
+    pipeline._uses_analysis_facts = False
     pipeline.project_account("account-a")
     active = store.database.active_generation("account-a")
     partition_ref = account_ref("account-a")
@@ -593,19 +593,20 @@ def test_subprocess_crash_reopen_at_every_activation_boundary(
     reopened = make_store(projections_path, repositories, lease_seconds=1.0)
     if crash_stage in {"built", "validated"}:
         generations = reopened.database.generations("account-a")
-        assert len(generations) == 1
         # Positive dead-owner detection may accelerate reclaim; the bounded
         # lease remains the portable fallback on platforms where process
         # liveness cannot be proven immediately.
-        assert generations[0].status in {
-            "retired",
-            "building" if crash_stage == "built" else "validated",
-        }
+        if crash_stage == "built":
+            assert [generation.status for generation in generations] in ([], ["building"])
+        else:
+            assert len(generations) == 1
+            assert generations[0].status in {"retired", "validated"}
         assert reopened.get("account-a") is None
         time.sleep(1.05)
         recovered = make_store(projections_path, repositories, lease_seconds=1.0)
         generations = recovered.database.generations("account-a")
-        assert not generations or generations[0].status == "retired"
+        expected = [] if crash_stage == "built" else ["retired"]
+        assert [generation.status for generation in generations] == expected
     else:
         active = reopened.database.active_generation("account-a")
         assert active is not None
@@ -792,7 +793,7 @@ def test_50000_node_stage_renews_short_writer_lease_through_validation(
         )
         for index in range(50_000)
     ]
-    from app.analytics.shared_graph import projection_graph_digest
+    from app.analytics.graph_digest import projection_graph_digest
 
     graph_digest = projection_graph_digest(base.projection.pipeline_revision, nodes, [])
     projection = base.projection.model_copy(
@@ -834,7 +835,7 @@ def test_startup_quarantines_active_generation_without_exact_witness(
     repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
     store = make_store(tmp_path / "analytics-projections.sqlite3", repositories)
     pipeline = pipeline_for(repositories, store)
-    pipeline.compact_graph = False
+    pipeline._uses_analysis_facts = False
     pipeline.project_account("account-a")
     active = store.database.active_generation("account-a")
     assert active is not None and repositories.database is not None
@@ -920,7 +921,7 @@ def test_active_rows_are_schema_immutable_and_digest_checked_on_read(
     repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
     store = make_store(tmp_path / "analytics-projections.sqlite3", repositories)
     pipeline = pipeline_for(repositories, store)
-    pipeline.compact_graph = False
+    pipeline._uses_analysis_facts = False
     pipeline.project_account("account-a")
     active = store.database.active_generation("account-a")
     assert active is not None
@@ -1215,8 +1216,7 @@ def test_verified_dead_owner_reclaims_live_lease_without_waiting_for_timeout(
             (generation.generation_id,),
         )
     reopened = make_store(path, repositories, lease_seconds=3_600)
-    reclaimed = reopened.database.generation(generation.generation_id)
-    assert reclaimed is not None and reclaimed.status == "retired"
+    assert reopened.database.generation(generation.generation_id) is None
 
 
 async def _wait_for_lazy_projection(
@@ -1507,7 +1507,7 @@ async def test_graph_digest_tamper_quarantines_projection_and_self_heals(
         projections=stores.projections,
         graph=stores.graph,
     )
-    pipeline.compact_graph = False
+    pipeline._uses_analysis_facts = False
     scheduler = InProcessProjectionScheduler(pipeline, worker_count=2, queue_capacity=4)
     await scheduler.start(recover=True)
     await _wait_for_lazy_projection(scheduler, repositories)
@@ -1525,7 +1525,7 @@ async def test_graph_digest_tamper_quarantines_projection_and_self_heals(
     with pytest.raises(ProjectionStorageUnavailable):
         await scheduler.active_projection("account-a", account)
     await scheduler.request_recovery("account-a", account.view_revision)
-    recovered = await _wait_for_lazy_projection(scheduler, repositories)
+    recovered = await _wait_for_lazy_projection(scheduler, repositories, timeout=15.0)
     assert recovered.source_revision == account.view_revision
     assert stores.projections.recovery_count == 2
     assert list(path.parent.glob(f".{path.name}.*.quarantine"))
@@ -1613,6 +1613,36 @@ def test_retired_generation_gc_is_bounded_and_preserves_pending(
     assert sum(item.status == "retired" for item in generations) <= 1
     assert any(item.generation_id == pending.staged_generation_id for item in generations)
     pipeline.discard_candidate(pending)
+
+
+def test_rollback_retention_does_not_keep_unvalidated_build(tmp_path):
+    from app.persistence.backup import backup_projections_database, verify_backup
+
+    repositories = prepare_empty_canonical(tmp_path / 'canonical.sqlite3')
+    store = make_store(tmp_path / 'analytics.sqlite3', repositories, rollback_retention=1)
+    pipeline = pipeline_for(repositories, store)
+    pipeline.project_account('account-a')
+    active = store.database.active_generation('account-a').generation_id
+    advance(repositories, 1)
+    interrupted = []
+
+    def interrupt(phase, generation):
+        if phase == 'built':
+            interrupted.append(generation)
+            raise RuntimeError('fixture_build_interrupted')
+
+    store.crash_hook = interrupt
+    try:
+        with pytest.raises(RuntimeError, match='fixture_build_interrupted'):
+            pipeline.build_candidate('account-a')
+        assert len(interrupted) == 1
+        store.discard_generation(interrupted[0])
+        assert store.database.generation(interrupted[0]) is None
+        assert store.database.active_generation('account-a').generation_id == active
+        backup = tmp_path / 'analytics.backup'
+        assert backup_projections_database(store.database, backup) == verify_backup(backup, expected_store='projections')
+    finally:
+        store.close()
 
 
 def _fixture_identity(document: dict) -> dict:

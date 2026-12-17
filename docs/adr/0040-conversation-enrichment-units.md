@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check test_append_materialization_work.py, metrics.py, conversation_graph_units.py, recovered_reuse.py, conversation_append.py, test_recovered_update_reuse.py, test_dominant_append_reuse.py, conversation_enrichment_units.py, conversation_enrichment_unit_sql.py, enrichment_proof_transition.py, conversation_reuse.py, enrichment_cache.py, projection_encoding.py, projection_verification.py, sqlite_projection_store.py, retention_store.py, retention_restore.py, validation_receipt.py, sql/0017_conversation_enrichment_units.sql and test_incremental_enrichment_units.py and test_enrichment_proof_transition.py before changing reuse, fallback, digest or bounds claims. -->
-
 # ADR 0040: Reuse immutable conversation enrichment units
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

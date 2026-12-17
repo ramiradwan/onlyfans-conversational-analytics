@@ -31,7 +31,7 @@ from app.persistence.database import (
     open_encrypted_sqlite,
 )
 from app.persistence.managed_recovery import prune_managed_recovery_files
-from app.persistence.migrations import MigrationError, resolve_migration_catalog
+from app.persistence.migrations import MigrationError, MigrationRunner, resolve_migration_catalog
 from app.persistence.private_files import (
     PrivateFileSecurityError,
     apply_private_file_security,
@@ -368,6 +368,7 @@ def verify_backup(
             )
             if (
                 metadata["store_name"] != manifest.store_name
+                or connection.execute("PRAGMA user_version").fetchone()[0] != manifest.schema_version
                 or int(metadata["schema_version"]) != manifest.schema_version
                 or json.loads(metadata["high_water_json"]) != manifest.high_water
                 or json.loads(metadata["canonical_witnesses_json"])
@@ -505,9 +506,13 @@ def _stage_verified_file_unlocked(
             target.execute("DROP TABLE __backup_metadata")
             target.commit()
             _verify_database(target, manifest.store_name)
-            if _reader_for_store(manifest.store_name)(target) != manifest.high_water:
+            version = target.execute("PRAGMA user_version").fetchone()[0]
+            if version != manifest.schema_version or _reader_for_store(manifest.store_name)(target) != manifest.high_water:
                 raise SQLiteBackupError("restored_rows_differ")
-            if manifest.store_name == 'canonical' and not _preserve_pair:
+            if manifest.store_name == 'projections' and version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
+                _retire_staged_graph_storage(target)
+                _verify_database(target, manifest.store_name)
+            elif manifest.store_name == 'canonical' and not _preserve_pair:
                 _replace_canonical_history(target)
                 target.commit()
             elif manifest.store_name == 'auth' and not _preserve_pair:
@@ -520,7 +525,7 @@ def _stage_verified_file_unlocked(
     except SQLiteBackupError:
         temporary.unlink(missing_ok=True)
         raise
-    except (OSError, sqlite3.Error, PrivateFileSecurityError) as error:
+    except (OSError, sqlite3.Error, MigrationError, PrivateFileSecurityError) as error:
         temporary.unlink(missing_ok=True)
         raise SQLiteBackupError("restore_staging_failed") from error
 
@@ -605,9 +610,12 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
         except (ValueError, sqlite3.Error) as error:
             raise SQLiteBackupError("backup capacity verification failed") from error
         try:
+            discarded = _discarded_built_in_generations(connection)
             for row in connection.execute(
                 "SELECT * FROM projection_generations ORDER BY generation_id"
             ):
+                if row["generation_id"] in discarded:
+                    continue
                 values = recompute_generation(connection, row["generation_id"])
                 projection = values["projection"]
                 if (
@@ -644,6 +652,8 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
                          m.algorithm, m.parameter_hash
                 """
             ):
+                if row["generation_id"] in discarded:
+                    continue
                 model = (
                     GraphCentralityResult
                     if row["metric_kind"] == "centrality"
@@ -700,6 +710,41 @@ def _canonical_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
     return result
 
 
+def _discarded_built_in_generations(connection: sqlite3.Connection) -> set[str]:
+    from app.persistence.database import BUILT_IN_GRAPH_RETIREMENT_VERSION
+
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version >= BUILT_IN_GRAPH_RETIREMENT_VERSION:
+        return set()
+    layout = "AND g.graph_layout='graph'" if version >= 40 else ""
+    # Match the ownership and storage dependencies in the retirement migration.
+    return {row[0] for row in connection.execute(
+        f"""SELECT g.generation_id FROM projection_generations AS g JOIN (
+            SELECT generation_id FROM generation_graph_segments
+            UNION
+            SELECT r.generation_id FROM conversation_enrichment_refs AS r
+            JOIN analytics_projections AS p USING(generation_id,creator_account_id)
+            WHERE json_array_length(p.document_json,'$.message_enrichments')=0
+              AND json_extract(p.document_json,'$.creator_metrics.message_count')>0
+        ) USING(generation_id)
+        WHERE NOT EXISTS (SELECT 1 FROM graph_owned_nodes WHERE generation_id=g.generation_id)
+          AND NOT EXISTS (SELECT 1 FROM graph_owned_edges WHERE generation_id=g.generation_id) {layout}"""
+    )}
+
+
+def _retire_staged_graph_storage(connection: sqlite3.Connection) -> None:
+    connection.execute('PRAGMA foreign_keys=ON')
+    generations = "SELECT generation_id FROM projection_generations"
+    expected = {row[0] for row in connection.execute(generations)} - _discarded_built_in_generations(connection)
+    catalog = resolve_migration_catalog(connection, Path(__file__).parents[1] / 'analytics' / 'sql')
+    applied = MigrationRunner._validate_applied(connection, catalog)
+    for migration in catalog:
+        if migration.version not in applied:
+            MigrationRunner._apply(connection, migration)
+    if {row[0] for row in connection.execute(generations)} != expected:
+        raise SQLiteBackupError('restored_generation_set_differs')
+
+
 def _projections_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
     # The publication-epoch scheduler/capability bookkeeping is authoritative
     # in the canonical database (see SQLiteProjectionActivationRepository,
@@ -708,13 +753,14 @@ def _projections_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
     # verified against its own embedded high-water manifest, and every
     # field read here already lives on projection_generations itself.
     active: list[dict[str, Any]] = []
+    discarded = _discarded_built_in_generations(connection)
     for row in connection.execute(
         """
         SELECT * FROM projection_generations
         WHERE status='active' ORDER BY creator_account_id
         """
     ):
-        values = recompute_generation(connection, row["generation_id"])
+        values = row if row["generation_id"] in discarded else recompute_generation(connection, row["generation_id"])
         active.append(
             {
                 "account_ref": row["creator_account_id"],

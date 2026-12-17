@@ -71,7 +71,7 @@ Use the same host-admission launcher and owner lock as other work on the qualifi
 Before starting expensive workloads, run the fast qualification protocol tests and a native timer preflight on the pinned guest interpreter through that launcher. The preflight exercises both asynchronous and synchronous waits against the manifest's measured idle minimum, records source and runtime bindings, and gives no qualification credit. These controls catch timer and harness errors; they do not replace the complete workload matrix.
 
 ```sh
-python -m pytest tests/test_qualification_prepared_inputs.py tests/test_qualification_process_improvements.py tests/test_light_first_update_benchmark.py tests/test_analytics_closure_qualification.py --basetemp /path/to/new-preflight-test-directory
+python -m pytest tests/test_qualification_prepared_inputs.py tests/test_qualification_process_improvements.py tests/test_append_materialization_work.py tests/test_analytics_closure_qualification.py --basetemp /path/to/new-preflight-test-directory
 python -B -m tools.analytics_qualification_idle --source-root /path/to/signed-source --output /path/to/new-timer-preflight.json
 ```
 

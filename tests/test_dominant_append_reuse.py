@@ -20,29 +20,6 @@ def dominant_fixture(path):
     return f
 
 
-@pytest.mark.parametrize('small_cache', [False, True])
-def test_append_builds_only_the_boundary_and_new_message(tmp_path, monkeypatch, small_cache):
-    if small_cache:
-        monkeypatch.setattr('app.analytics.enrichment_cache.MAX_CACHE_ENTRIES', 3)
-        monkeypatch.setattr('app.analytics.enrichment_cache.MAX_CONVERSATION_CACHE_ENTRIES', 3)
-    f = dominant_fixture(tmp_path)
-    try:
-        f.pipeline.project_account(ACCOUNT)
-        before = [a.calls for a in f.analyzers]
-        batches, built = f.pipeline.graph_projector.batches, []
-        def traced(account, revision, conversations, findings, metrics, **kwargs):
-            built.append(sum(len(c.messages) for c in conversations))
-            yield from batches(account, revision, conversations, findings, metrics, **kwargs)
-        monkeypatch.setattr(f.pipeline.graph_projector, 'batches', traced)
-        with f.repositories.database.transaction() as db:
-            insert_message(db, 'chat-0', 'new-last-message', NOW, 2)
-            advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        assert built == [2], built
-        assert [a.calls - count for a, count in zip(f.analyzers, before)] == [1, 1, 1]
-        cold_equal(f, result.artifact)
-    finally:
-        cleanup(f)
 
 
 @pytest.mark.parametrize('mutation', ['edit', 'late', 'delete', 'participant'])
@@ -106,16 +83,14 @@ def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch):
             advance(db)
         f.pipeline.project_account(ACCOUNT)
         before = [a.calls for a in f.analyzers]
-        batches, built = f.pipeline.graph_projector.batches, []
-        def observe(account, revision, conversations, findings, metrics, **kwargs):
-            built.append(sum(len(c.messages) for c in conversations))
-            yield from batches(account, revision, conversations, findings, metrics, **kwargs)
-        monkeypatch.setattr(f.pipeline.graph_projector, 'batches', observe)
+        def unexpected_graph_rows(*args, **kwargs):
+            pytest.fail('A built-in append used the caller-owned graph projector')
+
+        monkeypatch.setattr(f.pipeline.graph_projector, 'batches', unexpected_graph_rows)
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'z-tied-tail', NOW, 2)
             advance(db)
         result = f.pipeline.project_account(ACCOUNT)
-        assert built == [2]
         assert [a.calls-n for a, n in zip(f.analyzers, before)] == [1, 1, 1]
         cold_equal(f, result.artifact)
     finally:
@@ -127,7 +102,7 @@ def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch):
     from app.analytics.factory import create_analytics_stores
 
     f = make_fixture(tmp_path, conversations=3, messages=12)
-    f.pipeline._generation_layout = "analysis"
+
     try:
         f.pipeline.project_account(ACCOUNT)
         original_store = f.stores.projections

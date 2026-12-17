@@ -28,8 +28,7 @@ CANDIDATE = re.compile(r'^(python[\d.]*w?|pypy[\d.]*|py|pytest.*|py\.test.*|tox.
                        r'make|gmake|cmake|ninja|dotnet|msbuild|go|gcc.*|g\+\+.*|clang.*|'
                        r'cc1.*|bash|dash|zsh|fish|sh|cmd|powershell|pwsh|docker|podman)$', re.I)
 BENCHMARKS = {'qualify_analytics_baseline.py', 'analytics_qualification_process.py',
-              'targeted_visibility_benchmark.py', 'light_first_update_benchmark.py',
-              'light_first_update_io_diagnostic.py', 'run_controlled_campaign.py'}
+              'targeted_visibility_benchmark.py', 'run_controlled_campaign.py'}
 HEAVY_SCRIPT = re.compile(r'^(?:run[_-])?(?:full[_-])?(?:backend[_-])?tests?(?:[_-].*)?\.(?:py|sh|ps1|cmd|bat)$', re.I)
 
 def stamp():

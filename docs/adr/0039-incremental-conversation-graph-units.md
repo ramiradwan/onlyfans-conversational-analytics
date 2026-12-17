@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check conversation_insertion.py, conversation_graph_insertion.py, conversation_enrichment_insertion.py, test_tied_insertion_reuse.py, test_tied_insertion_safety.py, test_tied_insertion_scheduler.py, conversation_id_frames.py, pending_questions.py, query_reader.py, scheduling.py, test_conversation_frames_safety.py, test_pending_question_safety.py, conversation_membership_validation.py, test_persisted_membership_handoff.py, test_membership_validation_bounds.py, conversation_integrity.py, conversation_integrity_store.py, test_incremental_conversation_integrity.py, sql/0021_conversation_integrity.sql, conversation_graph_stream.py, test_predecessor_graph_handoff.py, recovered_reuse.py, conversation_append.py, test_recovered_update_reuse.py, test_dominant_append_reuse.py, conversation_reuse.py, conversation_graph_units.py, conversation_graph_unit_sql.py, incremental_graph.py, shared_graph.py, compact_graph.py, sqlite_projection_store.py, sql/0016_incremental_graph_units.sql, sql/0018_graph_chunk_metadata.sql, graph_chunk_encoding.py, sql/0032_graph_chunk_encoding.sql, test_graph_chunk_encoding.py, test_graph_chunk_metadata.py, test_incremental_graph_units.py, test_shared_graph.py and test_conversation_graph_receipts.py before changing reuse or fallback claims. -->
-
 # ADR 0039: Reuse immutable conversation graph units
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

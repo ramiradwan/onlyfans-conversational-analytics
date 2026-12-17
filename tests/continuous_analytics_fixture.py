@@ -7,6 +7,7 @@ from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.factory import create_analytics_stores
 from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.graph_projection import RelationshipGraphProjector
 from app.persistence.factory import create_canonical_repositories
 from tests.test_enrichment_reuse import counters
 
@@ -24,12 +25,22 @@ class RecordingSource(HistoryAnalyticsSource):
         self.loaded.append(conversation_id)
         return super().conversation_read_model(account_id, conversation_id, **kwargs)
 
+    def conversation_append(self, account_id, conversation_id, *args, **kwargs):
+        tail = super().conversation_append(account_id, conversation_id, *args, **kwargs)
+        if tail is not None:
+            self.loaded.append(conversation_id)
+        return tail
+
     def account_read_model(self, account_id):
         self.full_reads += 1
         return super().account_read_model(account_id)
 
 
-def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW):
+class OwnedGraphProjector(RelationshipGraphProjector):
+    """Use the caller-supplied graph route in storage tests."""
+
+
+def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW, owned=False):
     repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path/'canonical.sqlite3')
     with repositories.database.transaction() as db:
         db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)',
@@ -49,7 +60,8 @@ def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now
         retention_clock=lambda: clock.now)
     analyzers = counters()
     stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
-    pipeline = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage, clock=lambda: clock.now)
+    pipeline = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage,
+        graph_projector=OwnedGraphProjector() if owned else None, clock=lambda: clock.now)
     return SimpleNamespace(repositories=repositories, source=source, clock=clock, stores=stores,
         pipeline=pipeline, analyzers=analyzers)
 
@@ -73,8 +85,17 @@ def cleanup(fixture):
 
 
 def cold_equal(fixture, artifact):
-    cold = AnalyticsPipeline(fixture.source, clock=lambda: fixture.clock.now,
-        reuse_enrichment=False, reuse_conversations=False)
+    cold = AnalyticsPipeline(fixture.source, clock=lambda: fixture.clock.now)
     raw = HistoryAnalyticsSource(fixture.repositories.history).account_read_model(ACCOUNT)
     expected = cold._build(ACCOUNT, raw, projection_generation=artifact.projection.projection_generation)
     assert artifact == expected
+
+
+import pytest
+
+
+@pytest.fixture
+def graph_fixture(tmp_path):
+    value = make_fixture(tmp_path, conversations=3, messages=30)
+    yield value
+    cleanup(value)

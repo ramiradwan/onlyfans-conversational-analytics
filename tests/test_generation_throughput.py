@@ -42,10 +42,21 @@ def test_open_checks_database_but_publication_and_reads_check_only_candidate(fix
 def test_artifact_returns_the_records_validated_in_one_snapshot(fixture, monkeypatch):
     import app.analytics.sqlite_projection_store as module
     expected = fixture.pipeline.project_account(ACCOUNT).artifact
-    scan = Mock(wraps=module._generation_graph)
-    monkeypatch.setattr(module, '_generation_graph', scan)
+    verified = []
+    recompute = module.recompute_generation
+
+    def observe(connection, generation, **kwargs):
+        assert connection.in_transaction
+        assert kwargs['materialize_graph']
+        values = recompute(connection, generation, **kwargs)
+        assert connection.in_transaction
+        verified.append(values)
+        return values
+
+    monkeypatch.setattr(module, 'recompute_generation', observe)
     observed = fixture.stores.projections.get_artifact(ACCOUNT)
-    assert scan.call_count == 1
+    assert len(verified) == 1
+    assert observed.nodes == verified[0]['nodes'] and observed.edges == verified[0]['edges']
     assert observed == expected
     observed.nodes[0].properties.clear()
     assert fixture.stores.projections.get_artifact(ACCOUNT) == expected
@@ -53,7 +64,7 @@ def test_artifact_returns_the_records_validated_in_one_snapshot(fixture, monkeyp
 
 @pytest.mark.parametrize('published', [False, True])
 def test_candidate_endpoint_validation_does_not_depend_on_full_file_scan(fixture, published):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     if published:
         fixture.pipeline.publish_candidate(candidate)
@@ -69,7 +80,7 @@ def test_candidate_endpoint_validation_does_not_depend_on_full_file_scan(fixture
 
 
 def test_corrupt_pending_graph_is_refused_at_activation(fixture):
-    fixture.pipeline.compact_graph = False
+    fixture.pipeline._uses_analysis_facts = False
     from app.analytics.sqlite_projection_store import ProjectionValidationError
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     with fixture.stores.database.read() as db:
@@ -122,7 +133,12 @@ def test_chunked_writes_release_every_connection(tmp_path):
                                          ('graph_edges', 'graph_edge_building_insert')])
 def test_candidate_checks_cross_account_children(fixture, table, trigger):
     from app.analytics.opaque_refs import account_ref
-    candidate = fixture.pipeline.build_candidate(ACCOUNT)
+    from app.analytics.pipeline import AnalyticsPipeline
+    from tests.continuous_analytics_fixture import OwnedGraphProjector
+
+    pipeline = AnalyticsPipeline(fixture.source, projections=fixture.stores.projections,
+        graph_projector=OwnedGraphProjector(), clock=lambda: fixture.clock.now)
+    candidate = pipeline.build_candidate(ACCOUNT)
     with fixture.stores.database.read() as db:
         db.execute('PRAGMA foreign_keys=OFF')
         db.execute(f'DROP TRIGGER {trigger}')
@@ -187,15 +203,20 @@ def test_writer_cache_is_local_to_the_owned_session(tmp_path):
 
 @pytest.mark.parametrize('published', [False, True])
 def test_candidate_rejects_a_missing_local_publication_epoch(fixture, published):
+    from app.analytics.sqlite_projection_store import ProjectionValidationError, recompute_generation
+
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     if published:
         fixture.pipeline.publish_candidate(candidate)
+    fixture.stores.projections._validate_persisted_generation(candidate.staged_generation_id)
     with fixture.stores.database.read() as db:
         db.execute('PRAGMA foreign_keys=OFF')
         db.execute('DROP TRIGGER projection_publication_epoch_delete_blocked')
         db.execute('DELETE FROM projection_publication_epochs WHERE publication_epoch=?',
                    (candidate.publication_epoch,))
-    with pytest.raises(GraphReferentialIntegrityError, match='projection_epoch_absent'):
+        with pytest.raises(ValueError, match='analysis_epoch_missing'):
+            recompute_generation(db, candidate.staged_generation_id)
+    with pytest.raises(ProjectionValidationError, match='projection_generation_invalid'):
         fixture.stores.projections._validate_persisted_generation(candidate.staged_generation_id)
 
 
@@ -203,10 +224,10 @@ def test_candidate_validation_reuses_live_lease_connection(fixture, monkeypatch)
     original = SQLiteGraphGenerationWriter.validate
     observed = []
 
-    def validate(writer):
+    def validate(writer, *, cancellation_check=None):
         connection = writer._write_connection
         assert connection is not None
-        result = original(writer)
+        result = original(writer, cancellation_check=cancellation_check)
         assert writer._write_connection is connection
         assert connection.execute("SELECT 1").fetchone()[0] == 1
         observed.append(connection)

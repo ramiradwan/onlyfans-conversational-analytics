@@ -7,7 +7,7 @@ import pytest
 
 from app.analytics.analyzers import RuleBasedSentimentAnalyzer, RuleBasedTopicEntityAnalyzer, RuleBasedEngagementAnalyzer
 from app.analytics.enrichment import EnrichmentStage
-from app.analytics.enrichment_cache import AnalyzerCachePolicy
+from app.analytics.analyzers import AnalyzerCachePolicy
 from app.analytics.factory import create_analytics_stores
 from app.analytics.identity import canonical_identity
 from app.analytics.pipeline import AnalyticsPipeline
@@ -53,12 +53,12 @@ def counters():
     return instances
 
 
-@pytest.fixture(params=["memory", "sqlite"])
-def setup(request, tmp_path):
+@pytest.fixture
+def setup(tmp_path):
     source = Source()
     identity = lambda account: canonical_identity(source.account_read_model(account))
     activation = InMemoryProjectionActivationRepository(identity)
-    stores = create_analytics_stores(request.param, projections_path=tmp_path/'analytics.sqlite3',
+    stores = create_analytics_stores('sqlite', projections_path=tmp_path/'analytics.sqlite3',
         activation=activation, canonical_identity_reader=identity, retention_clock=lambda: NOW)
     analyzers = counters()
     stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
@@ -74,8 +74,7 @@ def counts(analyzers):
 
 
 def assert_cold_equal(source, hot, artifact):
-    cold = AnalyticsPipeline(source, enrichment=hot.enrichment, clock=hot._retention_clock,
-                             reuse_enrichment=False)
+    cold = AnalyticsPipeline(source, enrichment=hot.enrichment, clock=hot._retention_clock)
     rebuilt = cold._build(ACCOUNT, source.account_read_model(ACCOUNT),
                          projection_generation=artifact.projection.projection_generation)
     assert artifact == rebuilt
@@ -120,7 +119,7 @@ def test_only_changed_inputs_run_again(setup, mutation, extra):
 
 
 @pytest.mark.parametrize("change", ["revision", "config", "taxonomy", "model"])
-def test_analyzer_identity_invalidates_only_its_own_results(setup, change):
+def test_analyzer_identity_invalidates_predecessor_results(setup, change):
     source, pipeline, analyzers, stores = setup
     pipeline.project_account(ACCOUNT)
     if change == "revision":
@@ -135,7 +134,7 @@ def test_analyzer_identity_invalidates_only_its_own_results(setup, change):
     stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
     changed = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage, clock=lambda: NOW)
     result = changed.project_account(ACCOUNT)
-    assert counts(analyzers) == [6, 3, 3]
+    assert counts(analyzers) == ([6, 3, 3] if change in {'revision', 'config'} else [6, 6, 6])
     assert_cold_equal(source, changed, result.artifact)
 
 
@@ -148,7 +147,7 @@ def test_no_cross_account_reuse(setup):
     assert counts(analyzers) == [6, 6, 6]
 
 
-def test_context_window_changes_invalidate_only_dependent_results(setup):
+def test_context_window_changes_recheck_the_conversation(setup):
     source, pipeline, analyzers, stores = setup
     class ContextSentiment(RuleBasedSentimentAnalyzer):
         cache_policy = AnalyzerCachePolicy(taxonomy_revision="sentiment.labels.v1",

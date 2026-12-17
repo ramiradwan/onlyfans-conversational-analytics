@@ -8,9 +8,12 @@ from hashlib import sha256
 from itertools import groupby
 import json
 from struct import pack, unpack
+from types import SimpleNamespace
+from typing import get_args
 
 from app.analytics.cancellation import check_cancelled
-from app.analytics.compact_graph import _json
+from app.analytics.enrichment_inputs import analyze_messages
+from app.analytics.graph_digest import _json
 from app.analytics.graph_constructors import (
     NodeRoute, _OrderedAnalysisInput, conversation_records, conversation_timeline, counterpart_node,
     creator_node, message_precedes, message_records, participant_timelines, stable_node_id,
@@ -22,13 +25,15 @@ from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.source_snapshot import SourceCatalog, conversation_digest, encoded
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
-    ConversationMetrics, EngagementState, GraphNodeKind, GraphProjectionSummary, MessageDirection,
-    MessageEnrichment, SentimentLabel,
+    AnalyticsProjection, ConversationMetrics, EngagementState, EntityType, GraphNodeKind, GraphProjectionSummary,
+    MessageDirection, MessageEnrichment, SentimentLabel, TopicMention,
 )
 
 
 BLOCK_MESSAGES = 256
 BLOCK_BYTES = 1 << 20
+ANALYSIS_HASH_RECORD_LIMIT = 2_097_152
+MIN_APPEND_PREFIX = 1024
 LABELS = tuple(item.value for item in SentimentLabel)
 STATES = tuple(item.value for item in EngagementState)
 DIRECTIONS = (MessageDirection.INBOUND, MessageDirection.OUTBOUND)
@@ -39,6 +44,26 @@ MESSAGE_FIELDS = (
     "sentiment_label", "sentiment_score", "sentiment_confidence", "sentiment_evidence_count",
     "engagement_state", "engagement_confidence", "engagement_signal_count", "input_digest",
 )
+TOPIC_TAXONOMY = frozenset(get_args(TopicMention.model_fields['taxonomy_id'].annotation))
+
+
+class FactEnrichment(SimpleNamespace):
+    """Values used for hashing and metrics before a public message is requested."""
+
+    def model_dump(self, *, mode):
+        def dump(value):
+            return vars(value) if isinstance(value, SimpleNamespace) else value.model_dump(mode=mode)
+
+        document = vars(self).copy()
+        if mode == 'json':
+            document['sent_at'] = self.sent_at.isoformat().replace('+00:00', 'Z')
+        document['sentiment'] = dump(self.sentiment)
+        document['engagement'] = dump(self.engagement)
+        document['topic_entities'] = dump(self.topic_entities) | {
+            'topics': [dump(topic) for topic in self.topic_entities.topics],
+            'entities': [dump(entity) for entity in self.topic_entities.entities],
+        }
+        return document
 
 
 def binary(reference):
@@ -88,6 +113,20 @@ class AnalysisGraph:
             node_counts_by_kind=dict(self.counts[NODE]), edge_counts_by_relation=dict(self.counts[EDGE]))
 
 
+@dataclass(frozen=True, slots=True)
+class AnalysisArtifact:
+    projection: AnalyticsProjection
+    graph: AnalysisGraph
+    facts: tuple[AnalysisConversation, ...]
+
+    def projection_digest(self, *, check):
+        from app.analytics.projection_encoding import enrichment_digest_components, projection_digest_from_components
+
+        enrichments = (item.enrichment for fact in self.facts for item, _ in fact.rows)
+        components = enrichment_digest_components(enrichments, check=check)
+        return projection_digest_from_components(self.projection, components, check=check)
+
+
 class HashBudgetExceeded(ValueError):
     pass
 
@@ -116,6 +155,8 @@ class GraphHashes:
                         self.records[family][identity] = record
 
     def _add_hash(self, family, key, category, payload):
+        if not self.start <= key[0] < self.stop:
+            return
         digest = sha256(_json(payload).encode()).digest()
         bucket = self.buckets[family][key[0]]
         if key in bucket:
@@ -162,73 +203,159 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
     from app.analytics.enrichment import EnrichmentStage
 
     check = lambda: check_cancelled(cancellation)
+    pipeline.enrichment.validate_configuration()
     partition = account_ref(account_id)
-    graph = GraphHashes()
-    creator_node(partition, emit_node=graph.emit_node)
     facts, findings, metrics = [], [], []
     catalog = isinstance(snapshot, SourceCatalog)
     opener = getattr(pipeline.projections, "open_analysis_predecessor", None)
-    reusable = (type(pipeline.enrichment) is EnrichmentStage
-                and all(policy is not None for policy in pipeline.enrichment._input_policies))
-    if reusable and reuse and pipeline.reuse_enrichment and pipeline.reuse_conversations and callable(opener):
-        predecessor = opener(account_id, pipeline.pipeline_revision, pipeline.pipeline_config_digest, check)
+    reusable = type(pipeline.enrichment) is EnrichmentStage
+    if reusable and reuse and callable(opener):
+        predecessor = opener(account_id, pipeline.reusable_analysis_outputs, check)
     else:
         predecessor = nullcontext()
-    message_local = reusable and all(
-        not policy.preceding_messages and not policy.following_messages for policy in pipeline.enrichment._input_policies
-    )
-    with predecessor as load_previous:
+    with predecessor as binding:
+        load_previous, reuse_outputs = binding or (None, (False,) * 3)
         for chat in sorted(snapshot.digests if catalog else snapshot.conversations):
             check()
             previous = load_previous(conversation_ref(account_id, chat)) if load_previous is not None else None
-            if (catalog and previous is not None and previous.input_digest == binary(snapshot.digests[chat])
+            if (catalog and previous is not None and all(reuse_outputs)
+                    and previous.input_digest == binary(snapshot.digests[chat])
                     and previous.metrics.started_at > cutoff >= instant(previous.cutoff)):
                 fact = replace(previous, cutoff=timestamp(cutoff))
             else:
-                raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
-                content = snapshot.digests[chat] if catalog else conversation_digest(raw)
-                conversations = pipeline._canonical_conversations(
-                    AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
-                    cancellation_check=cancellation,
-                )
-                if not conversations:
-                    continue
-                fact = analyze_conversation(pipeline, account_id, conversations[0], content, cutoff, cancellation,
-                                            previous if message_local else None)
+                fact = (_append_analysis(pipeline, account_id, snapshot, chat, cutoff, cancellation, previous,
+                                         reuse_outputs) if catalog else None)
+                if fact is None:
+                    raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
+                    conversations = pipeline._canonical_conversations(
+                        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
+                        cancellation_check=cancellation,
+                    )
+                    if not conversations:
+                        continue
+                    conversation = conversations[0]
+                    content = (snapshot.digests[chat] if catalog
+                               else conversation_digest(conversation.model_dump(mode="json")))
+                    fact = analyze_conversation(pipeline, account_id, conversation, content, cutoff, cancellation,
+                                                previous, reuse_outputs)
             facts.append(fact)
             findings.extend(item.enrichment for item, _ in fact.rows)
             metrics.append(fact.metrics)
-            hash_conversation(graph, fact.metrics, fact.rows, check)
-    for participant, group in participant_timelines(metrics):
-        for _ in conversation_timeline(partition, participant, group, emit_edge=graph.emit_edge):
-            check()
-    return tuple(facts), findings, metrics, AnalysisGraph(partition, graph.counts, graph.finish(check))
+    return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check)
 
 
-def analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, previous):
+def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, previous, reuse_outputs):
+    if (previous is None or len(previous.rows) < MIN_APPEND_PREFIX or not all(reuse_outputs)
+            or not previous.metrics.started_at > cutoff >= instant(previous.cutoff)
+            or any(policy.preceding_messages or policy.following_messages for policy in pipeline.enrichment._input_policies)):
+        return None
+    count = len(previous.rows)
+    raw = snapshot.appended_tail(chat, count, opaque('sha256', previous.input_digest))
+    if raw is None:
+        return None
+    conversations = pipeline._canonical_conversations(
+        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
+        cancellation_check=cancellation, first_ordinal=count,
+    )
+    if not conversations:
+        return None
+    conversation = conversations[0]
+    if (conversation.messages[0].sent_at < previous.metrics.ended_at
+            or participant_ref(account, conversation.platform_user_id) != previous.metrics.participant_ref):
+        return None
+    content = snapshot.digests[chat]
+    tail = analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, None, ())
+    item, digest = tail.rows[0]
+    rows = previous.rows + ((replace(item, position=count), digest),)
+    metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
+    return replace(tail, metrics=metrics, rows=rows)
+
+
+def _bounded_candidate_graph(partition, facts, metrics, check):
+    ranges = [(0, 256)]
+    counts = (Counter(), Counter())
+    segments = []
+    while ranges:
+        start, stop = ranges.pop()
+        graph = GraphHashes(start=start, stop=stop, limit=ANALYSIS_HASH_RECORD_LIMIT)
+        try:
+            creator_node(partition, emit_node=graph.emit_node)
+            for fact in facts:
+                hash_conversation(graph, fact.metrics, fact.rows, check)
+            for participant, group in participant_timelines(metrics):
+                for _ in conversation_timeline(partition, participant, group, emit_edge=graph.emit_edge):
+                    check()
+        except HashBudgetExceeded:
+            if stop - start == 1:
+                raise
+            midpoint = (start + stop) // 2
+            ranges.extend(((midpoint, stop), (start, midpoint)))
+            continue
+        for total, current in zip(counts, graph.counts, strict=True):
+            total.update(current)
+        segments.extend(graph.finish(check))
+    return AnalysisGraph(partition, counts, tuple(segments))
+
+
+def analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, previous, reuse_outputs):
     chat = conversation.conversation_id
-    inputs, missing, results = [], [], {}
-    prior = {}
-    if previous is not None and previous.metrics.participant_ref == participant_ref(account, conversation.platform_user_id):
-        prior = {item.enrichment.message_ref: (item.enrichment, digest) for item, digest in previous.rows}
-    for message in conversation.messages:
+    participant = participant_ref(account, conversation.platform_user_id)
+    account_key, chat_key = account_ref(account), conversation_ref(account, chat)
+    ordered = sorted(conversation.messages, key=lambda message: (message.sent_at, message.source_ordinal))
+    previous_rows = (previous.rows if previous is not None and previous.metrics.participant_ref == participant else ())
+    prior = {item.enrichment.message_ref: position for position, (item, _) in enumerate(previous_rows)}
+    inputs, matched = [], []
+    for message in ordered:
         check_cancelled(cancellation)
         reference = message_ref(account, chat, message.message_id)
-        digest = sha256(encoded(message.model_dump(mode="json")).encode()).digest()
+        document = message.model_dump(mode='json')
+        digest = sha256(encoded(document).encode()).digest()
         inputs.append((reference, digest, len(message.text)))
-        old = prior.get(reference)
-        if old is not None and old[1] == digest:
-            results[reference] = old[0]
-        else:
-            missing.append(message)
-    if missing:
-        added = pipeline.enrichment.enrich_conversation(account, conversation.model_copy(update={"messages": missing}),
-                                                      cancellation_check=cancellation)
-        results.update((item.message_ref, item) for item in added)
-    rows = tuple((_OrderedAnalysisInput(results[reference], length, position), digest)
-                 for position, (reference, digest, length) in enumerate(inputs))
+        position = prior.get(reference)
+        if position is not None:
+            item, old_digest = previous_rows[position]
+            if item.enrichment.source_ordinal != message.source_ordinal:
+                document['source_ordinal'] = item.enrichment.source_ordinal
+                same = sha256(encoded(document).encode()).digest() == old_digest
+            else:
+                same = digest == old_digest
+            position = position if same else None
+        matched.append(position)
+
+    stage = pipeline.enrichment
+
+    def reuse_at(index):
+        position = matched[index]
+        if position is None:
+            return (None,) * 3
+        old = previous_rows[position][0].enrichment
+        outputs = (old.sentiment, old.topic_entities, old.engagement)
+        return tuple(value if reuse and _same_context(matched, index, position, len(previous_rows), policy) else None
+                     for value, reuse, policy in zip(outputs, reuse_outputs, stage._input_policies, strict=True))
+
+    analyzed = analyze_messages(account, conversation, ordered,
+        (stage.sentiment, stage.topics_entities, stage.engagement), stage._descriptors, cancellation,
+        reuse=reuse_at if previous_rows else None)
+    rows = []
+    for position, ((message, outputs), (reference, digest, length)) in enumerate(zip(analyzed, inputs, strict=True)):
+        sentiment, topics, engagement = outputs
+        result = FactEnrichment(account_ref=account_key, conversation_ref=chat_key, participant_ref=participant,
+            message_ref=reference, source_ordinal=message.source_ordinal, sent_at=message.sent_at,
+            direction=message.direction, sentiment=sentiment, topic_entities=topics, engagement=engagement)
+        rows.append((_OrderedAnalysisInput(result, length, position), digest))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), rows)
+    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows))
+
+
+def _same_context(matched, index, position, previous_count, policy):
+    before, after = policy.preceding_messages, policy.following_messages
+    if not before and not after:
+        return True
+    if (min(index, before) != min(position, before)
+            or min(len(matched) - index - 1, after) != min(previous_count - position - 1, after)):
+        return False
+    return all(matched[neighbor] == position + neighbor - index
+               for neighbor in range(max(0, index - before), min(len(matched), index + after + 1)))
 
 
 def hash_conversation(graph, metrics, rows, check):
@@ -452,29 +579,48 @@ def checked_mentions(db, block_id, account, slot=None):
         yield key, tuple(mentions)
 
 
-def decode_fact(metrics, descriptors, row, mentions, position):
+def _checked_number(raw, minimum=0.0):
+    value = unpack('>d', raw)[0]
+    if not minimum <= value <= 1.0:
+        raise ValueError('analysis_numeric_fact_invalid')
+    return value
+
+
+def fact_values(metrics, descriptors, row, mentions, position):
     (reference, ordinal, sent_at, direction, length, label, score, sentiment_confidence, evidence,
      state, engagement_confidence, signals, _) = row
+    if min(ordinal, evidence, signals, length) < 0 or not (
+        0 <= direction < len(DIRECTIONS) and 0 <= label < len(LABELS) and 0 <= state < len(STATES)
+    ):
+        raise ValueError('analysis_message_fact_invalid')
     sentiment, topics, engagement = descriptors
     topic_values, entity_values = [], []
     for kind, _, ref, taxonomy, name, confidence, count in mentions:
-        value = unpack(">d", confidence)[0]
+        value = _checked_number(confidence)
         if kind == TOPIC:
-            topic_values.append(dict(topic_ref=opaque("t1", ref), taxonomy_id=taxonomy, label=name,
-                                     confidence=value, evidence_count=count))
+            if taxonomy not in TOPIC_TAXONOMY or not name:
+                raise ValueError('analysis_topic_fact_invalid')
+            topic_values.append(SimpleNamespace(topic_ref=opaque("t1", ref), taxonomy_id=taxonomy, label=name,
+                                                confidence=value, evidence_count=count))
         else:
-            entity_values.append(dict(entity_ref=opaque("x1", ref), entity_type=taxonomy, confidence=value))
-    result = MessageEnrichment(
+            entity_values.append(SimpleNamespace(entity_ref=opaque("x1", ref), entity_type=EntityType(taxonomy),
+                                                 confidence=value))
+    result = FactEnrichment(
         account_ref=metrics.account_ref, conversation_ref=metrics.conversation_ref,
         participant_ref=metrics.participant_ref, message_ref=opaque("m1", reference),
         source_ordinal=ordinal, sent_at=instant(sent_at), direction=DIRECTIONS[direction],
-        sentiment=dict(sentiment, label=LABELS[label], score=unpack(">d", score)[0],
-                       confidence=unpack(">d", sentiment_confidence)[0], evidence_count=evidence),
-        engagement=dict(engagement, state=STATES[state], confidence=unpack(">d", engagement_confidence)[0],
-                        signal_count=signals),
-        topic_entities=dict(topics, topics=topic_values, entities=entity_values),
+        sentiment=SimpleNamespace(**sentiment, label=SentimentLabel(LABELS[label]), score=_checked_number(score, -1),
+                                  confidence=_checked_number(sentiment_confidence), evidence_count=evidence),
+        engagement=SimpleNamespace(**engagement, state=EngagementState(STATES[state]),
+                                   confidence=_checked_number(engagement_confidence), signal_count=signals),
+        topic_entities=SimpleNamespace(**topics, topics=topic_values, entities=entity_values),
     )
     return _OrderedAnalysisInput(result, length, position)
+
+
+def decode_fact(metrics, descriptors, row, mentions, position):
+    item = fact_values(metrics, descriptors, row, mentions, position)
+    return replace(item, enrichment=MessageEnrichment.model_validate(item.enrichment.model_dump(mode='python')))
 
 
 def decode_message_row(row):
@@ -491,7 +637,7 @@ def header_records(metrics, *, emit_node=None, emit_edge=None):
     return [creator, counterpart, conversation], edges
 
 
-def read_verified_conversation(db, generation, metrics, descriptors, check):
+def read_verified_conversation(db, generation, metrics, descriptors, check, *, materialize=True):
     """Materialize one conversation inside its already verified read snapshot."""
     blocks = db.execute(
         """SELECT s.*,b.creator_account_id AS block_account,b.conversation_ref AS block_conversation
@@ -501,6 +647,7 @@ def read_verified_conversation(db, generation, metrics, descriptors, check):
     )
     rows = []
     binding = None
+    decode = decode_fact if materialize else fact_values
     for block in blocks:
         if (block["creator_account_id"] != metrics.account_ref or block["block_account"] != metrics.account_ref
                 or block["block_conversation"] != block["conversation_ref"]):
@@ -510,7 +657,7 @@ def read_verified_conversation(db, generation, metrics, descriptors, check):
         for row in db.execute("SELECT * FROM analysis_messages WHERE block_id=? ORDER BY slot",
                               (block["block_id"],)):
             check()
-            item = decode_fact(metrics, descriptors, decode_message_row(row), mentions.get(row["slot"], ()), len(rows))
+            item = decode(metrics, descriptors, decode_message_row(row), mentions.get(row["slot"], ()), len(rows))
             rows.append((item, row["input_digest"]))
     if binding is None or len(rows) != metrics.message_count:
         raise ValueError("analysis_conversation_coverage_invalid")

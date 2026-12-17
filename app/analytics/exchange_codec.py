@@ -15,7 +15,7 @@ from app.analytics.projection_encoding import projection_digest
 from app.analytics.query_contracts import utc_instant
 from app.analytics.query_handlers import no_later_creator_reply, pricing_discussions
 from app.analytics.query_service import RegisteredQuestion
-from app.analytics.shared_graph import projection_graph_digest
+from app.analytics.graph_digest import projection_graph_digest
 
 MAX_EXCHANGE_BYTES = 64 * 1024 * 1024
 MAX_EXCHANGE_RECORDS = 100000

@@ -54,15 +54,20 @@ class EnrichmentStage:
 
     @property
     def revision(self) -> str:
-        return "+".join(
-            f"{item.analyzer_name}@{item.revision}" for item in self._descriptors
-        )
+        return self.revision_for(self._descriptors)
+
+    @staticmethod
+    def revision_for(descriptors) -> str:
+        return "+".join(f"{item.analyzer_name}@{item.revision}" for item in descriptors)
 
     @property
     def config_digest(self) -> str:
+        return self.config_digest_for(self._descriptors)
+
+    def config_digest_for(self, descriptors) -> str:
         return stable_config_digest(
             name="analytics_enrichment_stage",
-            revision=self.revision,
+            revision=self.revision_for(descriptors),
             config=[
                 {
                     "name": item.analyzer_name,
@@ -72,7 +77,7 @@ class EnrichmentStage:
                     "calibration_status": item.calibration_status.value,
                     "input_policy": (policy.model_dump(mode="json") if policy else None),
                 }
-                for item, policy in zip(self._descriptors,
+                for item, policy in zip(descriptors,
                     self._input_policies, strict=True)
             ],
         )

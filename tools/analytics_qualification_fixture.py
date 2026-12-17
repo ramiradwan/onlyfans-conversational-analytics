@@ -181,7 +181,7 @@ class Workload:
             else:
                 generation = self.last.projection_generation
         with timer.phase("canonical_reference"):
-            expected = reference_artifact(self.f, generation, compact=True).projection
+            expected = reference_artifact(self.f, generation).projection
         with timer.phase("persisted_generation"):
             with store.database.read() as db:
                 row = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
@@ -259,11 +259,9 @@ class Workload:
         with store.database.read() as db:
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("foreign_key_failure")
-            for kind in ("node", "edge"):
-                if db.execute(f"SELECT 1 FROM graph_{kind}_content c WHERE NOT EXISTS (SELECT 1 FROM graph_membership_{kind}s r WHERE r.creator_account_id=c.creator_account_id AND r.content_id=c.content_id) LIMIT 1").fetchone():
-                    raise ValueError("orphan_graph_content")
-            if db.execute("SELECT 1 FROM graph_membership_pages p WHERE NOT EXISTS (SELECT 1 FROM graph_segment_membership_pages r WHERE r.creator_account_id=p.creator_account_id AND r.page_id=p.page_id) LIMIT 1").fetchone():
-                raise ValueError("orphan_graph_page")
+            if db.execute("SELECT 1 FROM analysis_blocks b WHERE NOT EXISTS ("
+                          "SELECT 1 FROM generation_analysis_blocks r WHERE r.block_id=b.block_id) LIMIT 1").fetchone():
+                raise ValueError("orphan_analysis_block")
             return {"no_unpermitted_orphans": True,
                     "retained_generations": [list(r) for r in db.execute("SELECT status,COUNT(*) FROM projection_generations GROUP BY status")]}
 

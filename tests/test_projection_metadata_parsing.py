@@ -1,16 +1,15 @@
 """Preserve projection metadata binding while reducing full-document SQL parsing."""
 
 from pathlib import Path
-import shutil
 
 import pytest
 
 from app.persistence.migrations import load_migration_catalog
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from app.persistence import sqlite_api
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
+from tests.retired_graph_fixture import seed_owned_projection
 
 CURRENT_SCHEMA_VERSION = load_migration_catalog(
     Path(__file__).resolve().parents[1] / 'app/analytics/sql'
@@ -50,17 +49,10 @@ def test_empty_projection_keeps_null_source_time(tmp_path):
 
 def test_populated_metadata_trigger_upgrade_preserves_artifact(tmp_path):
     f=make_fixture(tmp_path/'canonical')
-    catalog=tmp_path/'catalog'; catalog.mkdir()
-    for file in (Path(__file__).parents[1]/'app/analytics/sql').glob('*.sql'):
-        if int(file.name[:4])<=7:
-            shutil.copy2(file,catalog/file.name)
     path=tmp_path/'analytics.sqlite3'
-    legacy=ProjectionsDatabase(path,migrations_dir=catalog)
-    store=SQLiteAnalyticsProjectionStore(legacy,activation=f.repositories.projection_activation,
-        canonical_identity_reader=f.source.read_identity)
     try:
-        pipeline=AnalyticsPipeline(f.source,projections=store,clock=lambda:NOW)
-        expected=pipeline.project_account(ACCOUNT).artifact
+        legacy, expected = seed_owned_projection(path, version=7, account=ACCOUNT, source=f.source,
+            activation=f.repositories.projection_activation, now=NOW)
         with legacy.read() as db:
             before=[tuple(row) for row in db.execute('SELECT * FROM projection_query_metadata')]
         updated=ProjectionsDatabase(path)
@@ -72,9 +64,13 @@ def test_populated_metadata_trigger_upgrade_preserves_artifact(tmp_path):
         with updated.read() as db:
             assert db.execute('PRAGMA user_version').fetchone()[0]==CURRENT_SCHEMA_VERSION
             assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
             assert [tuple(row) for row in db.execute('SELECT * FROM projection_query_metadata')]==before
         reopened=SQLiteAnalyticsProjectionStore(updated,activation=f.repositories.projection_activation,
             canonical_identity_reader=f.source.read_identity)
-        assert reopened.get_artifact(ACCOUNT)==expected
+        try:
+            assert reopened.get_artifact(ACCOUNT)==expected
+        finally:
+            reopened.close()
     finally:
         cleanup(f)

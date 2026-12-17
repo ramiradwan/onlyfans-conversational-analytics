@@ -16,21 +16,8 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 def fixture(tmp_path, monkeypatch):
     value = make_fixture(tmp_path)
     value.pipeline.project_account(ACCOUNT)
-    # Isolate currentness from the proofs installed by publication. Missing proof
-    # state must trigger one independent persisted-generation verification, not
-    # necessarily materialize the public projection model.
-    value.stores.projections._graph_segment_proofs.clear()
-    value.stores.projections._conversation_graph_proofs.clear()
-    value.stores.projections._conversation_enrichment_proofs.clear()
-    value.reads = Mock(wraps=value.stores.projections.get)
-    value.verifications = Mock(
-        wraps=value.stores.projections.prepare_current_verification_envelope
-    )
-    monkeypatch.setattr(value.stores.projections, 'get', value.reads)
-    monkeypatch.setattr(
-        value.stores.projections, 'prepare_current_verification_envelope',
-        value.verifications,
-    )
+    value.reads = Mock(wraps=value.stores.projections._validate_persisted_generation)
+    monkeypatch.setattr(value.stores.projections, '_validate_persisted_generation', value.reads)
     yield value
     cleanup(value)
 
@@ -39,10 +26,36 @@ def current(fixture):
     return fixture.pipeline.projection_is_current(ACCOUNT, 1)
 
 
+@pytest.mark.parametrize('identity_preparation', [True, False])
+def test_question_verification_cancels_before_materializing_or_installing_proof(fixture, monkeypatch, identity_preparation):
+    from app.analytics import sqlite_projection_store as storage
+    from app.analytics.errors import ProjectionBuildCancelled
+
+    store = fixture.stores.projections
+    store._startup_projections.clear()
+    if not identity_preparation:
+        monkeypatch.setattr(fixture.source, 'prepare_question_identity', None)
+    cancelled = False
+    verify = storage.recompute_generation
+    calls = []
+
+    def cancel(*args, **kwargs):
+        nonlocal cancelled
+        cancelled = True
+        calls.append(kwargs['materialize_projection'])
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(storage, 'recompute_generation', cancel)
+    with pytest.raises(ProjectionBuildCancelled):
+        fixture.pipeline.prepare_questions(ACCOUNT, 1, cancellation_check=lambda: cancelled)
+    assert calls == [False]
+    assert not store._currentness.entries
+    assert not store._startup_projections
+
+
 def test_unchanged_reconciliation_does_not_verify_the_graph_twice(fixture):
     assert current(fixture) and current(fixture)
-    assert fixture.verifications.call_count == 1
-    fixture.reads.assert_not_called()
+    assert fixture.reads.call_count == 1
 
 
 @pytest.mark.parametrize('mutation', ['edit', 'delete', 'revision'])
@@ -63,8 +76,8 @@ def test_actual_content_tamper_invalidates_a_currentness_proof(fixture, mutation
     assert current(fixture)
     with fixture.stores.database.transaction() as db:
         if mutation == 'node':
-            db.execute('DROP TRIGGER graph_node_content_immutable')
-            db.execute("UPDATE graph_node_content SET properties_json=json_set(properties_json,'$.character_count',999) WHERE kind='message'")
+            db.execute('DROP TRIGGER analysis_messages_immutable')
+            db.execute("UPDATE analysis_messages SET character_count=character_count+1")
         else:
             db.execute('DROP TRIGGER projection_document_update_blocked')
             db.execute("UPDATE analytics_projections SET document_json=json_set(document_json,'$.creator_metrics.message_count',999)")
@@ -78,12 +91,10 @@ def test_currentness_expiry_is_fixed_not_extended_by_reads(fixture):
     assert current(fixture)
     now[0] = 59
     assert current(fixture)
-    assert fixture.verifications.call_count == 1
-    fixture.reads.assert_not_called()
+    assert fixture.reads.call_count == 1
     now[0] = 60
     assert current(fixture)
-    assert fixture.verifications.call_count == 1
-    fixture.reads.assert_not_called()
+    assert fixture.reads.call_count == 2
 
 
 def test_source_expiry_is_checked_on_a_warm_proof(fixture):
@@ -93,8 +104,7 @@ def test_source_expiry_is_checked_on_a_warm_proof(fixture):
     assert current(fixture)
     fixture.clock.now = datetime.fromisoformat(first.replace('Z', '+00:00')) + timedelta(days=90)
     assert not current(fixture)
-    assert fixture.verifications.call_count == 1
-    fixture.reads.assert_not_called()
+    assert fixture.reads.call_count == 1
 
 
 def test_witness_is_checked_even_on_a_warm_proof(fixture, monkeypatch):
@@ -107,7 +117,7 @@ def test_witness_is_checked_even_on_a_warm_proof(fixture, monkeypatch):
 def test_missing_or_changed_currentness_proof_reverifies_safely(fixture, monkeypatch, change):
     import app.analytics.currentness as module
     assert current(fixture)
-    assert fixture.verifications.call_count == 1
+    assert fixture.reads.call_count == 1
     if change == 'restart':
         fixture.stores.projections._currentness = GenerationCurrentness()
     else:
@@ -117,19 +127,10 @@ def test_missing_or_changed_currentness_proof_reverifies_safely(fixture, monkeyp
         else:
             monkeypatch.setattr(module, 'content_stamp', lambda db: None)
     assert current(fixture)
-    if change == 'restart':
-        # Process-local currentness may restart while the exact generation-bound
-        # content envelope remains valid under the same store stamp and witness.
-        assert fixture.verifications.call_count == 1
-        fixture.reads.assert_not_called()
-    elif change == 'changed_stamp':
-        assert fixture.verifications.call_count == 2
-        assert fixture.reads.call_count == 1
-    else:
-        assert fixture.verifications.call_count == 1
-        assert fixture.reads.call_count == 1
+    assert fixture.reads.call_count == 2
+    if change == 'missing_stamp':
         assert current(fixture)
-        assert fixture.reads.call_count == 2
+        assert fixture.reads.call_count == 3
 
 
 def test_pipeline_configuration_and_requested_revision_are_checked(fixture):

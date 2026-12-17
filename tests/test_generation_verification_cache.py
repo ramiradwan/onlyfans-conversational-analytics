@@ -124,7 +124,7 @@ def test_generation_verification_preserves_results_and_caller_state(tmp_path, mo
     from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
 
     fixture = make_fixture(tmp_path)
-    fixture.stores.projections.reuse_graph_content = shared
+    fixture.pipeline._uses_analysis_facts = shared
     try:
         artifact = fixture.pipeline.project_account(ACCOUNT).artifact
         generation = fixture.stores.database.active_generation(ACCOUNT).generation_id
@@ -151,7 +151,7 @@ def test_generation_verification_preserves_results_and_caller_state(tmp_path, mo
 
 
 def test_generation_failure_restores_connection_and_remains_a_failure(tmp_path):
-    from app.analytics.sqlite_projection_store import recompute_generation, ProjectionValidationError
+    from app.analytics.sqlite_projection_store import recompute_generation
     from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
 
     fixture = make_fixture(tmp_path)
@@ -159,11 +159,11 @@ def test_generation_failure_restores_connection_and_remains_a_failure(tmp_path):
         fixture.pipeline.project_account(ACCOUNT)
         generation = fixture.stores.database.active_generation(ACCOUNT).generation_id
         with fixture.stores.database.transaction() as db:
-            db.execute('DROP TRIGGER graph_node_content_immutable')
-            db.execute("UPDATE graph_node_content SET properties_json=json_set(properties_json,'$.character_count',999) WHERE kind='message'")
+            db.execute('DROP TRIGGER analysis_messages_immutable')
+            db.execute('UPDATE analysis_messages SET character_count=character_count+1')
         with fixture.stores.database.read() as db:
             before = cache_size(db)
-            with pytest.raises(ProjectionValidationError):
+            with pytest.raises(ValueError, match='analysis_block_content_invalid'):
                 recompute_generation(db, generation)
             assert cache_size(db) == before
     finally:
@@ -376,11 +376,8 @@ def _valid_startup_capture(fixture, generation):
     assert row['status'] == 'active'
     assert witness is not None and witness.state == 'completed'
     assert store._intent_matches(row, witness, require_completed=True)
-    # Cold startup has no pre-existing process-local warm envelope. Retaining
-    # the real verification result must now be possible in the success control.
-    with store._verification_envelope_lock:
-        store._startup_verifications.clear()
-        store._verification_envelopes.clear()
+    with store._startup_lock:
+        store._startup_projections.clear()
     return row, witness
 
 
@@ -411,7 +408,7 @@ def test_full_read_cancellation_closes_and_never_retains_startup_handoff(
             fixture.stores.projections._validate_persisted_generation(generation,
                 materialize_projection=False, capture_startup=capture)
         assert raised.value is primary
-        assert not fixture.stores.projections._startup_verifications
+        assert not fixture.stores.projections._startup_projections
         assert observed['restored'] == [-PERSISTED_GENERATION_READ_CACHE_KIB if restore_failure else 800]
         assert fixture.stores.database.open_connection_count(fixture.stores.database.path) == baseline
         for db in observed['connections']:
@@ -453,16 +450,16 @@ def test_successful_full_read_handoff_requires_cache_restoration(tmp_path, monke
                 fixture.stores.projections._validate_persisted_generation(generation,
                     materialize_projection=False, capture_startup=capture)
             assert raised.value is restore_error
-            assert retained == [] and not fixture.stores.projections._startup_verifications
+            assert retained == [] and not fixture.stores.projections._startup_projections
         else:
             values = fixture.stores.projections._validate_persisted_generation(generation,
                 materialize_projection=False, capture_startup=capture)
             assert values['projection_digest'] == artifact.projection.projection_digest
             assert values['graph_digest'] == artifact.projection.graph_digest
             assert retained == [True]
-            saved = fixture.stores.projections._startup_verifications[generation]
+            saved = next(iter(fixture.stores.projections._startup_projections.values()))[0]
             assert saved.row == tuple(sorted(capture[0].items())) and saved.witness == capture[1]
-            assert saved.receipt.generation_id == saved.envelope.generation_id == generation
+            assert saved.receipt.generation_id == generation
         assert completed == [True]
         assert observed['restored'] == [-PERSISTED_GENERATION_READ_CACHE_KIB if restore_failure else 800]
         assert fixture.stores.database.open_connection_count(fixture.stores.database.path) == baseline

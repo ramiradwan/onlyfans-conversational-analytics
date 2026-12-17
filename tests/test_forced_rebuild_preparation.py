@@ -1,7 +1,7 @@
 """Forced rebuild preparation does not retain duplicate complete projections."""
 from unittest.mock import Mock
 
-from tests.test_shared_graph import fixture
+from tests.continuous_analytics_fixture import graph_fixture as fixture
 from tests.continuous_analytics_fixture import ACCOUNT, cold_equal
 
 import pytest

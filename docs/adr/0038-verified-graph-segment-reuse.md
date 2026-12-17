@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check shared_graph.py, graph_verification.py, compact_graph.py, sqlite_projection_store.py, sqlite_graph_store.py, validation_receipt.py, sql/0010_shared_graph_segments.sql, sql/0012_generation_content_epoch.sql, sql/0015_shared_graph_delete_guards.sql and test_shared_graph.py before changing proof or fallback claims. -->
-
 # ADR 0038: Reuse verified immutable graph segments
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

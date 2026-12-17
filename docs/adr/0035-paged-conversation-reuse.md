@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check conversation_reuse.py, conversation_pages.py, conversation_page_sql.py and test_small_conversation_pages.py before editing page eligibility, conversion or limits. -->
-
 # ADR 0035: Reuse conversation outputs in bounded pages
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

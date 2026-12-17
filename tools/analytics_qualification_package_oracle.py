@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from dotenv import dotenv_values
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.conversation_reuse import ACTIVE_CONVERSATIONS, ConversationBuild
 from app.analytics.errors import CanonicalRevisionChanged
 from app.analytics.generation_reference import GenerationReference, check_reference
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -106,21 +105,11 @@ def _validate_projection_schema(connection):
 def _integrity(connection):
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise ValueError("oracle_foreign_key_failure")
-    pairs = (
-        ("graph_node_content", "graph_membership_nodes", "content_id"),
-        ("graph_edge_content", "graph_membership_edges", "content_id"),
-        ("graph_membership_pages", "graph_segment_membership_pages", "page_id"),
-        ("conversation_page_content", "conversation_page_refs", "content_id"),
-        ("enrichment_content", "enrichment_refs", "content_id"),
-        ("conversation_graph_units", "conversation_graph_refs", "unit_id"),
-        ("conversation_enrichment_units", "conversation_enrichment_refs", "unit_id"),
-    )
-    for content, references, key in pairs:
-        if connection.execute(
-            f"SELECT 1 FROM {content} c WHERE NOT EXISTS (SELECT 1 FROM {references} r "
-            f"WHERE r.creator_account_id=c.creator_account_id AND r.{key}=c.{key}) LIMIT 1"
-        ).fetchone() is not None:
-            raise ValueError("oracle_orphan_content")
+    if connection.execute(
+        'SELECT 1 FROM analysis_blocks b WHERE NOT EXISTS ('
+        'SELECT 1 FROM generation_analysis_blocks r WHERE r.block_id=b.block_id) LIMIT 1'
+    ).fetchone() is not None:
+        raise ValueError("oracle_orphan_content")
 
 
 def _stale_reference_rejected(connection, canonical, previous, current):
@@ -156,16 +145,9 @@ def _stale_reference_rejected(connection, canonical, previous, current):
 
 
 def _cold_projection(source, generation, now):
-    pipeline = AnalyticsPipeline(source, clock=lambda: now,
-                                 reuse_enrichment=False, reuse_conversations=False)
-    state = ConversationBuild()
-    state.compact = True
-    token = ACTIVE_CONVERSATIONS.set(state)
-    try:
-        snapshot = source.analytics_snapshot(_ACCOUNT)
-        return pipeline._build(_ACCOUNT, snapshot, projection_generation=generation).projection
-    finally:
-        ACTIVE_CONVERSATIONS.reset(token)
+    pipeline = AnalyticsPipeline(source, clock=lambda: now)
+    snapshot = source.account_read_model(_ACCOUNT)
+    return pipeline._build(_ACCOUNT, snapshot, projection_generation=generation).projection
 
 
 def message_digest(rows):

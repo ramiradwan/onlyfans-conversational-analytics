@@ -58,7 +58,7 @@ class SQLiteExchangeTarget:
 
     def build(self):
         pipeline = AnalyticsPipeline(self.source, projections=self.stores.projections,
-                                     clock=lambda: self.source.now, compact_graph=False)
+                                     clock=lambda: self.source.now)
         artifact = pipeline.rebuild_account(self.source.account).artifact
         bundle = bundle_from_artifact(self.source, artifact)
         generation = self.active_generation()

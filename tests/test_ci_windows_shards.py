@@ -18,6 +18,13 @@ pytestmark = pytest.mark.ci_tier("fast")
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_windows_inventories_do_not_assign_retired_diagnostics():
+    retired = {'tests/test_light_first_update_benchmark.py', 'tests/test_light_first_update_io_diagnostic.py'}
+    for name in ('windows-full-test-shards.json', 'windows-v9-test-shards.json'):
+        document = (ROOT / 'ci' / name).read_text(encoding='utf-8')
+        assert all(path not in document for path in retired)
+
+
 def row(nodeid, *markers):
     return dict(nodeid=nodeid, path=nodeid.split("::", 1)[0], markers=list(markers))
 

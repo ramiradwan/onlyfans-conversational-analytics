@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check graph_membership_pages.py, shared_graph.py, incremental_graph.py, validation_receipt.py, sql/0020_shared_graph_membership_pages.sql and test_shared_membership_pages.py before changing membership reuse, validation or recovery claims. -->
-
 # ADR 0042: Share immutable graph membership pages
 
 - Status: accepted
+
+See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

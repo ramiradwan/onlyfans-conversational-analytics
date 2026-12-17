@@ -57,54 +57,6 @@ if TYPE_CHECKING:
 ActiveGenerationResolver = Callable[..., str | None]
 
 
-def _selected_read_prefix(connection, generation_id, account_id, roots=None,
-                          direction="both"):
-    """Filter indexed content before testing exact generation membership."""
-    from app.analytics.graph_membership_pages import supported
-    from app.analytics.shared_graph import uses_segments
-
-    if not supported(connection) or not uses_segments(connection, generation_id, account_id):
-        return "", ()
-    if direction not in ("incoming", "outgoing", "both"):
-        raise ValueError("graph_direction_invalid")
-    selection = "read_selection(generation_id,account_id) AS (VALUES(?,?))"
-    arguments = [generation_id, account_id]
-    parts = [selection]
-    def selected(kind):
-        return f"""EXISTS(SELECT 1 FROM generation_graph_segments m
-            CROSS JOIN graph_segment_membership_pages p USING(creator_account_id,segment_id)
-            CROSS JOIN graph_membership_{kind}s r USING(creator_account_id,page_id)
-            WHERE m.generation_id=(SELECT generation_id FROM read_selection)
-              AND m.creator_account_id=c.creator_account_id AND m.kind='{kind}'
-              AND m.bucket=substr(c.{kind}_id,4,2) AND p.kind=m.kind
-              AND p.bucket=substr(c.{kind}_id,4,3)
-              AND r.{kind}_id=c.{kind}_id AND r.content_id=c.content_id)"""
-    parts.append(f"""graph_nodes AS NOT MATERIALIZED (
-        SELECT (SELECT generation_id FROM read_selection) AS generation_id,
-          c.creator_account_id,c.node_id,c.kind,c.occurred_at,c.properties_json
-        FROM graph_node_content c INDEXED BY graph_node_content_by_id
-        WHERE c.creator_account_id=(SELECT account_id FROM read_selection)
-          AND {selected('node')})""")
-    if roots is not None:
-        parts.append("read_roots(id) AS (SELECT value FROM json_each(?))")
-        arguments.append(_json(sorted(roots)))
-        sides = ("source",) if direction == "outgoing" else (
-            ("target",) if direction == "incoming" else ("source", "target"))
-        edges = []
-        for side in sides:
-            duplicate = ("AND c.source_id NOT IN (SELECT id FROM read_roots)"
-                         if direction == "both" and side == "target" else "")
-            edges.append(f"""SELECT (SELECT generation_id FROM read_selection) AS generation_id,
-                c.creator_account_id,c.edge_id,c.source_id,c.target_id,c.relation,
-                c.occurred_at,c.sequence,c.properties_json
-              FROM graph_edge_content c INDEXED BY graph_edge_content_by_{side}
-              WHERE c.creator_account_id=(SELECT account_id FROM read_selection)
-                AND c.{side}_id IN (SELECT id FROM read_roots) {duplicate}
-                AND {selected('edge')}""")
-        parts.append("graph_edges AS NOT MATERIALIZED (" + " UNION ALL ".join(edges) + ")")
-    return "WITH " + ",".join(parts) + " ", tuple(arguments)
-
-
 class _SQLiteLogicalRecords:
     def read_prefix(
         self, connection: sqlite3.Connection, generation_id: str, partition: str,
@@ -125,8 +77,6 @@ class _SQLiteLogicalRecords:
             return AnalysisGraphRecords(connection, generation_id, partition, limit).read_prefix(
                 roots, direction, node_ids=node_ids, edge_ids=edge_ids, induced_nodes=induced_nodes,
             )
-        if roots is not None or indexed_nodes:
-            return _selected_read_prefix(connection, generation_id, partition, roots, direction)
         return "", ()
 
 
@@ -2301,7 +2251,6 @@ class SQLiteGraphGenerationWriter:
         from app.analytics.validation_receipt import capture_receipt, content_stamp
 
         self.validation_receipt = None
-        self.validated_graph_segments = ()
 
         with self.lease_session():
             self._check_heartbeat()
@@ -2332,19 +2281,6 @@ class SQLiteGraphGenerationWriter:
                         connection,
                         self._generation_id,
                         check=keepalive, materialize_projection=False,
-                        graph_validation=getattr(
-                            self, 'shared_graph_validation', None
-                        ),
-                        enrichment_validation=getattr(
-                            self, 'enrichment_validation', None
-                        ),
-                        conversation_validation=getattr(self, 'conversation_graph_validation', None),
-                    )
-                    self.validated_graph_segments = values.get(
-                        'graph_segments', ()
-                    )
-                    self.validated_enrichment_units = values.get(
-                        'enrichment_units', ()
                     )
                     keepalive()
                     now = _now()
@@ -2450,30 +2386,6 @@ class SQLiteGraphGenerationWriter:
             if owned:
                 connection.close()
         self._check_heartbeat()
-
-    def _checkpoint_committed_batch(self) -> tuple[int, ...] | None:
-        """Attempt passive WAL progress between owned batch transactions."""
-
-        self._check_heartbeat()
-        with self._state_lock:
-            connection = self._write_connection
-            if connection is None:
-                raise GraphStoreError("graph_checkpoint_session_missing")
-            if self._lease_session_owner != threading.get_ident():
-                raise GraphStoreError("graph_lease_session_busy")
-        if connection.in_transaction:
-            raise GraphStoreError("graph_checkpoint_transaction_active")
-        with self._write_gate:
-            self._check_heartbeat()
-            if connection.in_transaction:
-                raise GraphStoreError("graph_checkpoint_transaction_active")
-            cursor = connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            try:
-                row = cursor.fetchone()
-            finally:
-                cursor.close()
-        self._check_heartbeat()
-        return None if row is None else tuple(row)
 
     def _renew_on_connection(
         self,

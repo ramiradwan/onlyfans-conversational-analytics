@@ -16,9 +16,9 @@ from tests.continuous_analytics_fixture import (
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
-@pytest.fixture(params=['memory', 'sqlite'])
-def ready(request, tmp_path):
-    fixture = make_fixture(tmp_path, request.param)
+@pytest.fixture
+def ready(tmp_path):
+    fixture = make_fixture(tmp_path)
     yield fixture
     cleanup(fixture)
 
@@ -59,22 +59,16 @@ def test_saved_metrics_read_only_retained_current_publication(ready, monkeypatch
     assert [analyzer.calls for analyzer in ready.analyzers] == calls
 
 
-def test_append_recomputes_one_conversation_and_preserves_independent_enrichment(ready, monkeypatch):
+def test_append_recomputes_one_conversation_and_preserves_independent_enrichment(ready):
     first = ready.pipeline.project_account(ACCOUNT)
     assert ready.source.loaded == ['chat-0', 'chat-1', 'chat-2']
     cold_equal(ready, first.artifact)
     ready.source.loaded.clear()
-    calls = []
-    original = ready.pipeline.graph_projector.batches
-    def project(account, revision, conversations, *args, **kwargs):
-        calls.extend(c.conversation_id for c in conversations)
-        return original(account, revision, conversations, *args, **kwargs)
-    monkeypatch.setattr(ready.pipeline.graph_projector, 'batches', project)
     with ready.repositories.database.transaction() as db:
         insert_message(db, 'chat-1', 'new', NOW-timedelta(hours=1), 4)
         advance(db)
     result = ready.pipeline.project_account(ACCOUNT)
-    assert ready.source.loaded == calls == ['chat-1']
+    assert ready.source.loaded == ['chat-1']
     assert [a.calls for a in ready.analyzers] == [10, 10, 10]
     assert ready.source.full_reads == 0
     cold_equal(ready, result.artifact)
@@ -174,27 +168,8 @@ def test_expiry_without_new_ingestion_rebuilds_only_permitted_sources(ready):
     cold_equal(ready, result.artifact)
 
 
-def test_corrupt_fragment_falls_back_to_recomputation(ready, monkeypatch):
-    ready.pipeline.project_account(ACCOUNT)
-    ready.source.loaded.clear()
-    monkeypatch.setattr(ready.stores.projections, 'open_conversation_fragments', lambda _: nullcontext(lambda *a, **k: b'{}'))
-    result = ready.pipeline.rebuild_account(ACCOUNT)
-    assert ready.source.loaded == ['chat-0', 'chat-1', 'chat-2']
-    cold_equal(ready, result.artifact)
 
 
-def test_fragment_capacity_does_not_limit_analysis(ready, monkeypatch):
-    import app.analytics.conversation_reuse as reuse
-    monkeypatch.setattr(reuse, 'MAX_FRAGMENT_TOTAL_BYTES', 1)
-    first = ready.pipeline.project_account(ACCOUNT)
-    ready.source.loaded.clear()
-    result = ready.pipeline.rebuild_account(ACCOUNT)
-    if getattr(ready.stores, 'database', None) is None:
-        assert ready.source.loaded == ['chat-0', 'chat-1', 'chat-2']
-    else:
-        # Schema-17 enrichment units are independent of fragment capacity.
-        assert ready.source.loaded == []
-    assert result.artifact == first.artifact
 
 
 def test_identical_native_ids_and_text_do_not_cross_account_cache_boundaries(ready):

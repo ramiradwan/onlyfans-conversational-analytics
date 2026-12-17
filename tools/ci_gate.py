@@ -143,10 +143,6 @@ PR_SKIP_BASELINE: dict[tuple[str, str], str] = {
         "Skipped: Linux process filesystem observation",
     ("tests/test_analytics_closure_process.py::test_proc_observation_only_accepts_disappearance[ProcessLookupError]", "Windows"):
         "Skipped: Linux process filesystem observation",
-    ("tests/test_enrichment_cache_storage.py::test_cache_generation_rows_are_immutable[memory]", "Linux"):
-        "Skipped: SQL trigger contract",
-    ("tests/test_enrichment_cache_storage.py::test_idle_expiry_clears_persistent_cache[memory]", "Linux"):
-        "Skipped: persistent source-time timer contract",
     ("tests/test_legal_instrument_approval.py::test_recorded_state_matches_the_upstream_policy_manifest", "Linux"):
         "Skipped: OFCA_LEGAL_POLICY_MANIFEST is unset, so risk-disclosure.lock.json is unrefuted",
     ("tests/test_legal_instrument_approval.py::test_served_disclosure_matches_the_upstream_source_it_is_taken_from", "Linux"):
