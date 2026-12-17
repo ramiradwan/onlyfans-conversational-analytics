@@ -1,16 +1,13 @@
 """Verify small query metadata remains bound to its immutable projection."""
 
-import shutil
-from pathlib import Path
-
 import pytest
 
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from app.analytics.opaque_refs import account_ref
 from app.persistence import sqlite_api
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
+from tests.retired_graph_fixture import seed_owned_projection
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -41,26 +38,28 @@ def test_metadata_is_exact_immutable_and_removed_with_retired_generation(tmp_pat
 
 def test_populated_metadata_upgrade_preserves_existing_projection(tmp_path):
     f = make_fixture(tmp_path/'canonical')
-    catalog = tmp_path/'catalog'
-    catalog.mkdir()
-    for path in (Path(__file__).parents[1]/'app/analytics/sql').glob('*.sql'):
-        if int(path.name[:4]) <= 6:
-            shutil.copy2(path, catalog/path.name)
     path = tmp_path/'legacy.sqlite3'
-    legacy = ProjectionsDatabase(path, migrations_dir=catalog)
-    store = SQLiteAnalyticsProjectionStore(legacy, activation=f.repositories.projection_activation,
-        canonical_identity_reader=f.source.read_identity)
     try:
-        pipeline = AnalyticsPipeline(f.source, projections=store, clock=lambda: NOW)
-        before = pipeline.project_account(ACCOUNT).artifact
+        legacy, before = seed_owned_projection(path, version=6, account=ACCOUNT, source=f.source,
+            activation=f.repositories.projection_activation, now=NOW)
+        with legacy.read() as db:
+            document = db.execute('SELECT document_json FROM analytics_projections').fetchone()[0]
         updated = ProjectionsDatabase(path)
+        with updated.open_detached(updated.migration_runner.last_backup_path, read_only=True) as db:
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+            assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == document
         with updated.read() as db:
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+            assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == document
             row = db.execute('SELECT * FROM projection_query_metadata').fetchone()
             assert row['projection_digest'] == before.projection.projection_digest
             assert row['source_message_count'] == 9
         reopened = SQLiteAnalyticsProjectionStore(updated, activation=f.repositories.projection_activation,
             canonical_identity_reader=f.source.read_identity)
-        assert reopened.get_artifact(ACCOUNT) == before
+        try:
+            assert reopened.get_artifact(ACCOUNT) == before
+        finally:
+            reopened.close()
     finally:
         cleanup(f)
 

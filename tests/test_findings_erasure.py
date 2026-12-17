@@ -757,6 +757,7 @@ def prior_erasure_store(tmp_path):
 
 def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     from app.analytics.validation_receipt import content_stamp
+    from tests.retired_graph_fixture import earlier_catalog
 
     positions = [
         ("complete", '["1","2"]', ""),
@@ -781,7 +782,9 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     def read(database):
         with database.read() as db:
             rows = db.execute("SELECT * FROM nlp_erasure_state ORDER BY account_ref")
-            return [dict(row) for row in rows], content_stamp(db)
+            store = tuple(db.execute('SELECT store_id,schema_identity FROM projection_store_identity').fetchone())
+            return [dict(row) for row in rows], (*store, db.execute('PRAGMA schema_version').fetchone()[0],
+                db.execute('SELECT value FROM generation_content_epoch WHERE singleton=1').fetchone()[0])
 
     before, stamp = read(prior_erasure_store)
     # Check the data-only upgrade first, before later schema changes.
@@ -798,15 +801,22 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     assert updated[:3] == stamp[:3]
     assert updated[3] == stamp[3] + 3
     assert read(ProjectionsDatabase(current.path, migrations_dir=catalog)) == (rows, updated)
-    latest, stamp = read(ProjectionsDatabase(current.path))
+    prior = ProjectionsDatabase(current.path, migrations_dir=earlier_catalog(current.path.parent, 42))
+    previous_rows, stamp = read(prior)
     expected = []
     for row in rows:
         item = {key: value for key, value in row.items() if key not in ('record_cursor', 'indexed_schema')}
         if item['phase'] != 'complete':
             item.update(phase='erase', identity='', cursor='[]')
         expected.append(item)
-    assert latest == expected and stamp[:2] == updated[:2]
+    assert previous_rows == expected and stamp[:2] == updated[:2]
     assert stamp[2] != updated[2] and stamp[3] == updated[3] + 3
+    latest = ProjectionsDatabase(current.path)
+    actual, recorded = read(latest)
+    assert actual == previous_rows
+    with latest.read() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 43
+        assert content_stamp(db) == recorded
 
 
 @pytest.mark.parametrize("whole, restart", [

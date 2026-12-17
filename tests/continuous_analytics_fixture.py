@@ -25,6 +25,12 @@ class RecordingSource(HistoryAnalyticsSource):
         self.loaded.append(conversation_id)
         return super().conversation_read_model(account_id, conversation_id, **kwargs)
 
+    def conversation_append(self, account_id, conversation_id, *args, **kwargs):
+        tail = super().conversation_append(account_id, conversation_id, *args, **kwargs)
+        if tail is not None:
+            self.loaded.append(conversation_id)
+        return tail
+
     def account_read_model(self, account_id):
         self.full_reads += 1
         return super().account_read_model(account_id)

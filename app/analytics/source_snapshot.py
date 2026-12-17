@@ -49,6 +49,17 @@ def _encoded_message(message, source_ordinal: int) -> str:
     )
 
 
+def _encoded_conversation_start(chat_id, display_name, coverage, last_message_at):
+    return ('{"acquisition_coverage":' + encoded(coverage)
+            + ',"conversation_id":' + encoded(chat_id)
+            + ',"display_name":' + encoded(display_name)
+            + ',"last_message_at":' + encoded(last_message_at) + ',"messages":[')
+
+
+def _encoded_conversation_end(participant):
+    return '],"platform_user_id":' + encoded(participant) + ',"unread_count":0}'
+
+
 @dataclass(frozen=True, slots=True)
 class SourceCatalog:
     identity: CanonicalIdentity
@@ -56,6 +67,7 @@ class SourceCatalog:
     load: Callable[[str], dict | None] = field(repr=False, compare=False)
     scanned_messages: int = 0
     identity_proof: object | None = field(default=None, repr=False, compare=False)
+    load_append: Callable[[str, int, str, str], dict | None] | None = field(default=None, repr=False, compare=False)
 
     @property
     def view_revision(self) -> int:
@@ -66,6 +78,11 @@ class SourceCatalog:
         if value is None or conversation_digest(value) != self.digests[conversation_id]:
             raise CanonicalRevisionChanged()
         return value
+
+    def appended_tail(self, conversation_id: str, prefix_count: int, prefix_digest: str) -> dict | None:
+        if self.load_append is None:
+            return None
+        return self.load_append(conversation_id, prefix_count, prefix_digest, self.digests[conversation_id])
 
 
 def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
@@ -98,11 +115,8 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
             WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
             ORDER BY sent_at DESC,winning_stream_epoch DESC,winning_source_seq DESC,message_id DESC
             LIMIT 1""", (account_id, chat_id)).fetchone()
-        emit('{"acquisition_coverage":' + encoded(coverage.conversation(chat_id)), part)
-        emit(',"conversation_id":' + encoded(chat_id), part)
-        emit(',"display_name":' + encoded(chat["display_name"]), part)
-        emit(',"last_message_at":' + encoded(instant(latest[0]) if latest else None), part)
-        emit(',"messages":[', part)
+        emit(_encoded_conversation_start(chat_id, chat["display_name"], coverage.conversation(chat_id),
+                                         instant(latest[0]) if latest else None), part)
         text_column = 'text' if max_text is None else 'substr(text,1,?) AS text'
         parameters = (account_id, chat_id) if max_text is None else (max_text + 1, account_id, chat_id)
         messages = db.execute(f"""SELECT message_id,{text_column},sent_at,direction,{kind_column}
@@ -118,7 +132,7 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
             emit(_encoded_message(message, index), part)
             message_count += 1
         participant = chat["platform_user_id"] or 'placeholder:' + chat_id
-        emit('],"platform_user_id":' + encoded(participant) + ',"unread_count":0}', part)
+        emit(_encoded_conversation_end(participant), part)
         digests[chat_id] = 'sha256:' + part.hexdigest()
     emit('},"view_revision":' + str(revision) + '}')
     return CanonicalIdentity(revision, 'sha256:' + account_hash.hexdigest()), digests, message_count
@@ -137,16 +151,64 @@ def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda
         ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""",
         (account_id, conversation_id))):
         check()
-        messages.append({"message_id": str(item[0]), "source_ordinal": index,
-            "text": str(item[1]), "sent_at": instant(str(item[2])),
-            "direction": str(item[3]), "sentiment": None,
-            **({"event_kind": json.loads(item[4])} if item[4] is not None else {})})
+        messages.append(_message_value(item, index))
     coverage = AcquisitionCoverage(db, account_id)
     check()
     return {"acquisition_coverage": coverage.conversation(conversation_id),
         "conversation_id": conversation_id, "platform_user_id": row[0] or f"placeholder:{conversation_id}",
         "display_name": row[1], "unread_count": 0,
         "last_message_at": messages[-1]["sent_at"] if messages else None, "messages": messages}
+
+
+def _message_value(row, index):
+    return {"message_id": str(row["message_id"]), "source_ordinal": index,
+            "text": str(row["text"]), "sent_at": instant(str(row["sent_at"])),
+            "direction": str(row["direction"]), "sentiment": None,
+            **({"event_kind": json.loads(row["event_kind_json"])} if row["event_kind_json"] is not None else {})}
+
+
+def read_conversation_append(db, account_id, chat_id, prefix_count, prefix_digest, current_digest, *, check):
+    """Prove both conversation digests in one snapshot and load only the new message."""
+    check()
+    chat = db.execute("""SELECT platform_user_id,display_name FROM account_chats
+        WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""", (account_id, chat_id)).fetchone()
+    if chat is None:
+        return None
+    latest = db.execute("""SELECT sent_at FROM account_messages
+        WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
+        ORDER BY sent_at DESC,winning_stream_epoch DESC,winning_source_seq DESC,message_id DESC
+        LIMIT 2""", (account_id, chat_id)).fetchall()
+    if len(latest) != 2:
+        return None
+    participant = chat["platform_user_id"] or f"placeholder:{chat_id}"
+    display = chat["display_name"]
+    coverage = AcquisitionCoverage(db, account_id).conversation(chat_id)
+    tail_at, prior_at = (instant(row[0]) for row in latest)
+    prior = hashlib.sha256(_encoded_conversation_start(chat_id, display, coverage, prior_at).encode())
+    current = hashlib.sha256(_encoded_conversation_start(chat_id, display, coverage, tail_at).encode())
+    kind_column = message_kind_column(db)
+    ordered = db.execute(f"""SELECT message_id,text,sent_at,direction,{kind_column}
+        FROM account_messages WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
+        ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""", (account_id, chat_id))
+    tail = None
+    for index, row in enumerate(ordered):
+        check()
+        if index > prefix_count:
+            return None
+        payload = ((',' if index else '') + _encoded_message(row, index)).encode()
+        current.update(payload)
+        if index < prefix_count:
+            prior.update(payload)
+        else:
+            tail = row
+    end = _encoded_conversation_end(participant).encode()
+    prior.update(end)
+    current.update(end)
+    if tail is None or 'sha256:' + prior.hexdigest() != prefix_digest or 'sha256:' + current.hexdigest() != current_digest:
+        return None
+    return {"acquisition_coverage": coverage, "conversation_id": chat_id, "platform_user_id": participant,
+            "display_name": display, "unread_count": 0, "last_message_at": tail_at,
+            "messages": [_message_value(tail, prefix_count)]}
 
 
 @contextmanager

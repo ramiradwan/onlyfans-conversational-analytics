@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import shutil
 import tracemalloc
 
 import pytest
@@ -12,9 +11,9 @@ from app.persistence.migrations import load_migration_catalog
 from app.persistence.json_header import json_object_header, json_validation_scope
 from app.persistence import sqlite_api
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
+from tests.retired_graph_fixture import seed_owned_projection
 
 CURRENT_SCHEMA_VERSION = load_migration_catalog(
     Path(__file__).resolve().parents[1] / 'app/analytics/sql'
@@ -130,16 +129,9 @@ def test_missing_json_function_cannot_validate_a_document(tmp_path):
 
 def test_populated_header_upgrade_keeps_bytes_backups_and_foreign_keys(tmp_path):
     f = make_fixture(tmp_path / 'canonical')
-    catalog = tmp_path / 'catalog'
-    catalog.mkdir()
-    for path in (Path(__file__).parents[1] / 'app/analytics/sql').glob('*.sql'):
-        if int(path.name[:4]) <= 8:
-            shutil.copy2(path, catalog / path.name)
-    legacy = ProjectionsDatabase(tmp_path / 'projection.sqlite3', migrations_dir=catalog)
-    store = SQLiteAnalyticsProjectionStore(legacy, activation=f.repositories.projection_activation,
-        canonical_identity_reader=f.source.read_identity)
     try:
-        original = AnalyticsPipeline(f.source, projections=store, clock=lambda: NOW).project_account(ACCOUNT).artifact
+        legacy, original = seed_owned_projection(tmp_path / 'projection.sqlite3', version=8, account=ACCOUNT,
+            source=f.source, activation=f.repositories.projection_activation, now=NOW)
         with legacy.read() as db:
             before = db.execute('SELECT document_json FROM analytics_projections').fetchone()[0]
         updated = ProjectionsDatabase(legacy.path)
@@ -153,6 +145,9 @@ def test_populated_header_upgrade_keeps_bytes_backups_and_foreign_keys(tmp_path)
             assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == before
         reopened = SQLiteAnalyticsProjectionStore(updated, activation=f.repositories.projection_activation,
             canonical_identity_reader=f.source.read_identity)
-        assert reopened.get_artifact(ACCOUNT) == original
+        try:
+            assert reopened.get_artifact(ACCOUNT) == original
+        finally:
+            reopened.close()
     finally:
         cleanup(f)

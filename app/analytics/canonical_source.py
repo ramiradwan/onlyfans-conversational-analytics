@@ -146,6 +146,9 @@ class HistoryAnalyticsSource:
             ),
             count,
             identity_proof=proof,
+            load_append=lambda chat, count, previous, current: self.conversation_append(
+                account_id, chat, count, previous, current, cancellation_check=cancellation_check,
+            ),
         )
 
     def verify_identity_proof(self, account_id: str, identity, proof):
@@ -259,6 +262,22 @@ class HistoryAnalyticsSource:
         with self._read() as connection, cancellable_source_read(connection, cancellation_check):
             return read_conversation(connection, account_id, conversation_id,
                 check=lambda: check_cancelled(cancellation_check))
+
+    def conversation_append(self, account_id, chat_id, prefix_count, prefix_digest, current_digest,
+                            *, cancellation_check=None):
+        from app.analytics.cancellation import check_cancelled
+        from app.analytics.source_snapshot import cancellable_source_read, read_conversation_append
+
+        with self._read() as connection, cancellable_source_read(connection, cancellation_check):
+            own_transaction = not connection.in_transaction
+            if own_transaction:
+                connection.execute("BEGIN")
+            try:
+                return read_conversation_append(connection, account_id, chat_id, prefix_count,
+                    prefix_digest, current_digest, check=lambda: check_cancelled(cancellation_check))
+            finally:
+                if own_transaction:
+                    connection.rollback()
 
     @contextmanager
     def use_question_connection(self, lease):

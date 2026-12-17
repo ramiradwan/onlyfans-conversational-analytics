@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.analytics.graph_privacy import graph_content_digest
-from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
+from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 def test_record_stream_matches_whole_document_encoding(tmp_path):
     f = make_fixture(tmp_path)
     try:
-        value = f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
+        value = f.pipeline.project_account(ACCOUNT).artifact
         nodes, edges = value.nodes, value.edges
         expected = {'nodes': [n.model_dump(mode='json') for n in sorted(nodes, key=lambda n:n.node_id)],
                     'edges': [e.model_dump(mode='json') for e in sorted(edges, key=lambda e:e.edge_id)]}

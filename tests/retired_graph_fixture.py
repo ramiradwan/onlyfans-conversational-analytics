@@ -30,6 +30,20 @@ def earlier_catalog(directory, version):
     return catalog
 
 
+def seed_owned_projection(path, *, version, account, source, activation, now):
+    from app.analytics.pipeline import AnalyticsPipeline
+    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
+
+    database = ProjectionsDatabase(path, migrations_dir=earlier_catalog(path.parent, version))
+    artifact = AnalyticsPipeline(source, clock=lambda: now).project_account(account).artifact
+    store = SQLiteAnalyticsProjectionStore(database, activation=activation, canonical_identity_reader=source.read_identity)
+    try:
+        assert store.replace_artifact(artifact, creator_account_id=account)
+    finally:
+        store.close()
+    return database, artifact
+
+
 def seed_retired_graph(path, *, version, account, identity, activation, now, artifact=None, blocks=1, block_bytes=1):
     database = ProjectionsDatabase(path, migrations_dir=earlier_catalog(path.parent, version))
     owner = current_build_owner("fixture-owner")

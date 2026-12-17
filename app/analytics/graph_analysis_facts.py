@@ -33,6 +33,7 @@ from app.models.analytics import (
 BLOCK_MESSAGES = 256
 BLOCK_BYTES = 1 << 20
 ANALYSIS_HASH_RECORD_LIMIT = 2_097_152
+MIN_APPEND_PREFIX = 1024
 LABELS = tuple(item.value for item in SentimentLabel)
 STATES = tuple(item.value for item in EngagementState)
 DIRECTIONS = (MessageDirection.INBOUND, MessageDirection.OUTBOUND)
@@ -222,22 +223,52 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                     and previous.metrics.started_at > cutoff >= instant(previous.cutoff)):
                 fact = replace(previous, cutoff=timestamp(cutoff))
             else:
-                raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
-                conversations = pipeline._canonical_conversations(
-                    AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
-                    cancellation_check=cancellation,
-                )
-                if not conversations:
-                    continue
-                conversation = conversations[0]
-                content = (snapshot.digests[chat] if catalog
-                           else conversation_digest(conversation.model_dump(mode="json")))
-                fact = analyze_conversation(pipeline, account_id, conversation, content, cutoff, cancellation,
-                                            previous, reuse_outputs)
+                fact = (_append_analysis(pipeline, account_id, snapshot, chat, cutoff, cancellation, previous,
+                                         reuse_outputs) if catalog else None)
+                if fact is None:
+                    raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
+                    conversations = pipeline._canonical_conversations(
+                        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
+                        cancellation_check=cancellation,
+                    )
+                    if not conversations:
+                        continue
+                    conversation = conversations[0]
+                    content = (snapshot.digests[chat] if catalog
+                               else conversation_digest(conversation.model_dump(mode="json")))
+                    fact = analyze_conversation(pipeline, account_id, conversation, content, cutoff, cancellation,
+                                                previous, reuse_outputs)
             facts.append(fact)
             findings.extend(item.enrichment for item, _ in fact.rows)
             metrics.append(fact.metrics)
     return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check)
+
+
+def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, previous, reuse_outputs):
+    if (previous is None or len(previous.rows) < MIN_APPEND_PREFIX or not all(reuse_outputs)
+            or not previous.metrics.started_at > cutoff >= instant(previous.cutoff)
+            or any(policy.preceding_messages or policy.following_messages for policy in pipeline.enrichment._input_policies)):
+        return None
+    count = len(previous.rows)
+    raw = snapshot.appended_tail(chat, count, opaque('sha256', previous.input_digest))
+    if raw is None:
+        return None
+    conversations = pipeline._canonical_conversations(
+        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
+        cancellation_check=cancellation, first_ordinal=count,
+    )
+    if not conversations:
+        return None
+    conversation = conversations[0]
+    if (conversation.messages[0].sent_at < previous.metrics.ended_at
+            or participant_ref(account, conversation.platform_user_id) != previous.metrics.participant_ref):
+        return None
+    content = snapshot.digests[chat]
+    tail = analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, None, ())
+    item, digest = tail.rows[0]
+    rows = previous.rows + ((replace(item, position=count), digest),)
+    metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
+    return replace(tail, metrics=metrics, rows=rows)
 
 
 def _bounded_candidate_graph(partition, facts, metrics, check):

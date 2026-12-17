@@ -633,17 +633,20 @@ def test_chunked_write_losing_lease_stays_invisible_and_is_reclaimed(
     assert generation is not None and generation["status"] == "building"
     assert 500 <= partial_count < len(nodes)
 
-    SQLiteAnalyticsProjectionStore(
+    reopened = SQLiteAnalyticsProjectionStore(
         harness.database.path,
         activation=InMemoryProjectionActivationRepository(lambda _: None),
         canonical_identity_reader=lambda _: None,
+        reconcile=False,
     )
-    with harness.database.read() as connection:
-        reclaimed = connection.execute(
-            "SELECT status FROM projection_generations WHERE generation_id=?",
-            (generation_id,),
-        ).fetchone()
-    assert reclaimed is not None and reclaimed["status"] == "retired"
+    try:
+        assert reopened.reconcile_startup()['retired'] == 1
+        with harness.database.read() as connection:
+            for table in ('projection_generations', 'graph_owned_nodes', 'graph_owned_edges'):
+                assert connection.execute(f'SELECT 1 FROM {table} WHERE generation_id=?', (generation_id,)).fetchone() is None
+        assert reopened.reconcile_startup()['retired'] == 0
+    finally:
+        reopened.close()
     assert harness.reader.nodes(account_ref("account-a")) == []
 
 
