@@ -8,6 +8,7 @@ import { literalKey, subjectKey } from './literalsContract';
 import { evidenceKey, reportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
+import { readStoreData } from '../services/startupReadiness';
 
 const instant = z.string().datetime({ offset: true });
 const count = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -105,7 +106,7 @@ export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind
       const params = new URLSearchParams({ ...reportPin(request.baseline), conversation_id: request.conversationId });
       if (request.rowCursor !== undefined) params.set('row_cursor', request.rowCursor);
       if (request.normalization !== undefined) params.set('expected_normalization_sha256', request.normalization);
-      const response = await fetcher(FINDINGS + '/conversation-subjects?' + params, {
+      const response = await readStoreData('analytics', fetcher, FINDINGS + '/conversation-subjects?' + params, {
         credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Accept: 'application/json' },
       });
       check(response.ok);

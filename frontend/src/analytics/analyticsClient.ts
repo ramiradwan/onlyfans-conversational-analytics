@@ -7,6 +7,7 @@ import {
 } from './analyticsContract';
 import type { AnalyticsDateRange } from './analyticsReadModel';
 import { INSIGHTS_FULL } from '../config/endpoints';
+import { readStoreData } from '../services/startupReadiness';
 
 const errorDetailSchema = z
   .object({
@@ -106,7 +107,7 @@ export async function fetchAnalyticsUpdate(
   const request = options.fetcher ?? globalThis.fetch.bind(globalThis);
   let response: Response;
   try {
-    response = await request(buildAnalyticsUrl(options.baseUrl ?? '', options.range), {
+    response = await readStoreData('analytics', request, buildAnalyticsUrl(options.baseUrl ?? '', options.range), {
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
       method: 'GET',

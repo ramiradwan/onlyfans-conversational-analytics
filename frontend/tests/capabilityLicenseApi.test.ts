@@ -96,7 +96,7 @@ describe('capability license customer API', () => {
     ['redemption_expired', 409, 'This code has expired.'],
     ['redemption_conflict', 409, 'already been used'],
     ['redemption_mismatch', 403, 'different computer or account'],
-    ['installation_key_unavailable', 503, 'Restart the app'],
+    ['installation_key_unavailable', 503, 'Quit the app from its tray icon, then open it to try again.'],
     ['hosted_unavailable', 503, "Activation couldn't be confirmed."],
   ])('names the recovery step for the %s refusal', async (detail, status, message) => {
     const api = createCapabilityLicenseApi({

@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useStore } from 'zustand';
 
 import { Panel, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
+import { StartupStatus } from './ui/StartupStatus';
 import type { EnrollmentCommand } from '../analytics/textAnalysisContract';
 import { nlpDependenciesApi, type NlpDependenciesApi, type NlpDependencyProfile } from '../services/nlpDependenciesApi';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
@@ -46,7 +48,9 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
   onEnrollmentChange }: TextAnalysisControlProps & { onSettled?: () => void }) {
   const store = useMemo(() => createTextAnalysisExecutionStore(client), [client]);
   const state = useStore(store);
-  const settled = !state.busy && (state.view !== null || state.status === 'error');
+  const analytics = useStartupMessage('analytics');
+  const startup = preferredProfile ? null : analytics;
+  const settled = Boolean(startup) || (!state.busy && (state.view !== null || state.status === 'error'));
   useEffect(() => { if (settled) onSettled?.(); }, [settled, onSettled]);
   const [profiles, setProfiles] = useState<NlpDependencyProfile[]>([]);
   const [profile, setProfile] = useState('');
@@ -84,7 +88,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
     state.recoveryOverflow ? 'Retained request recovery reached its limit. New processing changes are unavailable.' : null,
     state.recoveryConflict ? 'The original request meaning could not be verified. New processing changes are unavailable.' : null,
   ].filter(Boolean).join(' ');
-  const headerStatus: SectionStatus<(typeof PROCESSING_STATUS_LABELS)[number]> | null = state.status === 'error' || state.recoveryOverflow || state.recoveryConflict
+  const headerStatus: SectionStatus<(typeof PROCESSING_STATUS_LABELS)[number]> | null = startup ? null : state.status === 'error' || state.recoveryOverflow || state.recoveryConflict
     ? { label: 'Needs attention', tone: 'warning' }
     : state.busy
       ? { label: 'Checking…', tone: 'default' }
@@ -111,9 +115,9 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
       <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
         <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.refresh()}>Check processing status</Button>
       </Stack>
-        <StatusLine id="processing-feedback" text={feedback || null}
+        {startup ? <StartupStatus message={startup} /> : <StatusLine id="processing-feedback" text={feedback || null}
           summary={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'Needs attention' : state.busy ? 'Checking…' : 'Status'} detailsOnly quietSummary
-          tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />
+          tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />}
       {current && <>
         <Box
           sx={{

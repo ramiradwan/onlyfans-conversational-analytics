@@ -1,5 +1,15 @@
+import { readRecurringProgress } from '../src/analytics/recurringProgress';
+import { createTextAnalysisApi } from '../src/services/textAnalysisApi';
+import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
+import { createBridgeTransportStore } from '../src/store/transportStore';
+import { identity } from '../src/story-only/findingsFixtures';
+import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { MessageHistoryControls } from '../src/components/MessageHistoryControls';
+import { createHistorySettingsApi } from '../src/services/historySettingsApi';
+import { createCreatorVaultApi } from '../src/services/creatorVaultApi';
+import { TextAnalysisExecutionControls } from '../src/components/TextAnalysisExecutionControls';
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CreatorVaultControls } from '../src/components/CreatorVaultControls';
@@ -263,4 +273,105 @@ describe('CreatorVaultControls', () => {
     expect(screen.queryByRole('switch', { name: 'Archive' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Turn on archive' })).toBeNull();
   });
+});
+
+it.each(['history', 'stored messages', 'export'])('recovers the %s read after a starting response', async kind => {
+  vi.useFakeTimers();
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const get = vi.fn<typeof fetch>();
+    if (kind === 'export') get.mockResolvedValueOnce(Response.json(enabled));
+    get.mockResolvedValueOnce(Response.json({ detail: 'starting' }, { status: 503 }));
+    get.mockResolvedValueOnce(Response.json(kind === 'export' ? exportDocument : kind === 'history' ? {
+      creator_account_id: 'sample', settings_revision: 1, consent_policy_version: 'history-consent-v1',
+      consent_revision: null, authorized_platform_creator_id: null, desired_state: 'not_started',
+      effective_state: 'not_applied', effective_config_revision: null, recent_window_days: 30,
+      page_size: 50, pages_per_wake: 2, request_interval_ms: 1000, retry_limit: 3, updated_at: '2026-01-01T00:00:00Z',
+    } : enabled));
+    const download = vi.fn();
+    render(<ThemeProvider theme={theme}>
+      {kind === 'history' ? <MessageHistoryControls api={createHistorySettingsApi({ fetch: get })} />
+        : <CreatorVaultControls api={createCreatorVaultApi({ fetch: get })} onDownload={download} />}
+    </ThemeProvider>);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    if (kind === 'export') fireEvent.click(screen.getByRole('button', { name: 'Download messages' }));
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText('Opening your inbox…').closest('[aria-live="polite"]')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(get).toHaveBeenCalledTimes(kind === 'export' ? 3 : 2);
+    expect(get.mock.calls.at(-1)?.[0]).toBe(get.mock.calls.at(-2)?.[0]);
+    expect(screen.queryByText('Opening your inbox…')).toBeNull();
+    if (kind === 'export') expect(download).toHaveBeenCalledOnce();
+    else expect(screen.getByText(kind === 'history' ? 'Add older messages' : 'Download messages')).toBeTruthy();
+  } finally { cleanup(); stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it('replaces a pending processing check with unavailable analytics in settings', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  const transport = createBridgeTransportStore();
+  transport.bindAccount('sample');
+  transport.acceptSession({ creator_account_id: 'sample', negotiated_protocol_version: '2', server_version: 'sample',
+    connection_id: '10000000-0000-4000-8000-000000000001', bridge_session_id: '20000000-0000-4000-8000-000000000001' });
+  const api = createTextAnalysisApi();
+  const current = vi.spyOn(api, 'current').mockImplementation(() => new Promise(() => {}));
+  try {
+    await act(async () => {});
+    render(<ThemeProvider theme={theme}><TextAnalysisExecutionControls creatorAccountId="sample"
+      transport={transport} client={createTextAnalysisClient(api)} /></ThemeProvider>);
+    expect(current).toHaveBeenCalledOnce();
+    expect(screen.getAllByText('Checking…').length).toBeGreaterThan(0);
+    act(() => recheck('analytics', 'unavailable'));
+    expect(screen.getByText(/couldn't open your analytics/).closest('[aria-live="polite"]')).toBeTruthy();
+    expect(screen.queryAllByText('Checking…')).toHaveLength(0);
+    expect(current).toHaveBeenCalledOnce();
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
+});
+
+it.each(['history', 'stored messages', 'export', 'progress'])('bounds a stalled 503 body for %s', async kind => {
+  vi.useFakeTimers();
+  const cancel = vi.fn();
+  const request = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', analytics: 'ready' });
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"detail":"starting"}')); },
+      cancel,
+    }), { status: 503 });
+  });
+  vi.stubGlobal('fetch', request);
+  const stop = startReadiness(vi.fn());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const vault = createCreatorVaultApi({ fetch: request });
+    const read = kind === 'progress'
+      ? readRecurringProgress(identity.account_ref, identity.profile_sha256.slice(7), new AbortController().signal)
+      : kind === 'history' ? createHistorySettingsApi({ fetch: request }).get()
+        : kind === 'export' ? vault.exportDocument() : vault.get();
+    const outcome = vi.fn();
+    void read.then(outcome, error => outcome({ status: error.status, name: error.constructor.name }));
+    await vi.advanceTimersByTimeAsync(5000);
+    if (kind === 'progress') expect(outcome).toHaveBeenCalledWith({ kind: 'error' });
+    else expect(outcome).toHaveBeenCalledWith({ status: 503, name: kind === 'history' ? 'HistorySettingsApiError' : 'CreatorVaultApiError' });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it('shows unavailable in the open archive dialog instead of a generic save failure', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    const api = createCreatorVaultApi({ getCsrfToken: () => 'sample', fetch: async (_path, init) =>
+      init?.method === 'POST' ? Response.json({ detail: 'storage_unavailable' }, { status: 503 }) : Response.json(disabled) });
+    render(<ThemeProvider theme={theme}><CreatorVaultControls api={api} /></ThemeProvider>);
+    await screen.findByText(ARCHIVE_OFF);
+    fireEvent.click(archiveSwitch());
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: 'Turn on archive' }));
+    expect(await dialog.findByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(dialog.queryByText(/couldn't be saved/)).toBeNull();
+  } finally { stop(); vi.unstubAllGlobals(); }
 });

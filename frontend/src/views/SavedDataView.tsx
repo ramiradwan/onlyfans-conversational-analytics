@@ -6,8 +6,11 @@ import { nativePasskeyPresentation, openPasskeySettings, passkeyPermissionMessag
 import { savedDataEntry } from '../../shared-setup/saved-data-entry';
 import { requestLocalAssertion, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
+import { StartupStatus } from '../components/ui/StartupStatus';
 import { getConfig } from '../config/fastapiConfig';
 import { exportSavedJson } from '../services/savedDataExport';
+import { startupCopy } from '../services/startupCopy';
+import { CHECK_INTERVAL_MS, inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
 import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
 interface Archive {
@@ -29,9 +32,9 @@ interface SavedMetrics {
   creator_metrics: { conversation_count: number; message_count: number; inbound_message_count: number; outbound_message_count: number };
 }
 
-async function post(path: string, signal: AbortSignal, csrf?: string, body?: object) {
+async function post(path: string, signal: AbortSignal, csrf?: string, body?: object, read = false, send = fetch) {
   const native = path === 'login/windows-hello' ? await windowsHelloHeaders(signal) : {};
-  const response = await fetch(`/api/v1/saved-data/${path}`, {
+  const response = await send(`/api/v1/saved-data/${path}`, {
     method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
     headers: { ...native, ...(csrf && { 'X-CSRF-Token': csrf }), ...(body && { 'Content-Type': 'application/json' }) },
     body: body && JSON.stringify(body),
@@ -43,10 +46,40 @@ async function post(path: string, signal: AbortSignal, csrf?: string, body?: obj
         : detail === 'cancelled' ? 'Windows Hello was cancelled.' : 'Windows Hello could not open your saved data.';
     throw new HelloRefused(message, detail === 'permission_required');
   }
+  if (read && response.status === 503) return response;
   if ([401, 403, 503].includes(response.status)) throw new Locked();
   if (path === 'metrics' && response.status === 404) throw new NoSavedMetrics();
   if (!response.ok) throw new Error('Request failed');
   return response;
+}
+
+// Saved data uses its own authenticated archive instead of the bridge readiness route.
+async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: string) => void, beforeDelete = false) {
+  const analytics = path === 'metrics' || path.startsWith('results');
+  for (;;) {
+    signal.throwIfAborted();
+    const response = await post(path, signal, csrf, undefined, true);
+    signal.throwIfAborted();
+    if (response.status !== 503) {
+      status('');
+      return response;
+    }
+    const failure = await storeFailure(response, analytics ? 'savedAnalytics' : 'read', signal);
+    signal.throwIfAborted();
+    if (!failure) throw new Locked();
+    void response.body?.cancel().catch(() => undefined);
+    if (beforeDelete && failure === 'unavailable') throw new InboxCommandRefused(failure);
+    status(startupCopy[analytics ? 'analytics' : 'inbox'][failure]);
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, CHECK_INTERVAL_MS);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
 }
 
 export function SavedDataView() {
@@ -57,6 +90,7 @@ export function SavedDataView() {
   const [results, setResults] = useState<ResultPage | null>(null);
   const [shownResult, setShownResult] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<SavedMetrics | null>(null);
+  const [waiting, setWaiting] = useState('');
   const [notice, setNotice] = useState('');
   const [permission, setPermission] = useState(false);
   const [nativeEntryReady, setNativeEntryReady] = useState(false);
@@ -73,7 +107,7 @@ export function SavedDataView() {
   const lock = useCallback(() => {
     current.current?.abort();
     current.current = null;
-    setBusy(false); setConfirming(null); setArchive(null); setSession(null); setNotice(''); setPermission(false);
+    setWaiting(''); setBusy(false); setConfirming(null); setArchive(null); setSession(null); setNotice(''); setPermission(false);
     setResults(null); setShownResult(null); setMetrics(null);
   }, []);
   useEffect(() => {
@@ -121,33 +155,35 @@ export function SavedDataView() {
         setSession({ csrf: issued.csrf_token, deadline: Date.now() + issued.expires_in * 1000 });
       }
       if (!csrf) throw new Locked();
+      const key = csrf;
+      const read = (path: string) => readSaved(path, signal, key, setWaiting);
       if (action === 'lock') {
         if (nativePresentation) await passkeyWindow('discard_passkey_unlock');
         await post('lock', signal, csrf);
         lock();
       } else if (action === 'export') {
-        await exportSavedJson('creator-vault-export.json', () => post('export', signal, csrf), signal);
+        await exportSavedJson('creator-vault-export.json', () => read('export'), signal);
         if (!signal.aborted) setNotice('Saved messages exported.');
       } else if (action === 'more' && archive?.next) {
-        const page: Archive = await (await post(`view?after=${encodeURIComponent(archive.next)}`, signal, csrf)).json();
+        const page: Archive = await (await read(`view?after=${encodeURIComponent(archive.next)}`)).json();
         if (!signal.aborted) setArchive({ ...page, messages: [...archive.messages, ...page.messages] });
       } else if (action === 'metrics') {
-        const document: SavedMetrics = await (await post('metrics', signal, csrf)).json();
+        const document: SavedMetrics = await (await read('metrics')).json();
         if (!signal.aborted) setMetrics(document);
       } else if (action === 'export-metrics') {
-        await exportSavedJson('saved-analytics-metrics.json', () => post('metrics', signal, csrf), signal);
+        await exportSavedJson('saved-analytics-metrics.json', () => read('metrics'), signal);
         if (!signal.aborted) setNotice('Saved metrics exported.');
       } else if (action === 'results') {
         const cursor = results?.next ? `?after=${encodeURIComponent(results.next)}` : '';
-        const page: ResultPage = await (await post(`results${cursor}`, signal, csrf)).json();
+        const page: ResultPage = await (await read(`results${cursor}`)).json();
         if (!signal.aborted) setResults({ ...page, items: [...(results?.items ?? []), ...page.items] });
       } else if ((action === 'open-result' || action === 'export-result') && resultRef) {
         const path = `results/${resultRef.kind}/${encodeURIComponent(resultRef.contribution_id)}`;
         if (action === 'export-result') {
-          await exportSavedJson(`saved-analysis-${resultRef.contribution_id}.json`, () => post(path, signal, csrf), signal);
+          await exportSavedJson(`saved-analysis-${resultRef.contribution_id}.json`, () => read(path), signal);
           if (!signal.aborted) setNotice('Saved result exported.');
         } else {
-          const response = await post(path, signal, csrf);
+          const response = await read(path);
           const doc = await response.json();
           const content = resultRef.kind === 'Preview' ? doc.output.summaries
             : doc.members.map((member: { record_utf8: string }) => JSON.parse(member.record_utf8));
@@ -157,10 +193,22 @@ export function SavedDataView() {
         let result;
         if (action === 'delete' && confirming) {
           const path = confirming === 'all' ? 'delete' : `messages/delete?message_id=${encodeURIComponent(confirming.message)}`;
-          result = await (await post(path, signal, csrf)).json();
+          const response = await inboxCommand(fetch, send => post(path, signal, key, undefined, false, send), signal, async () => {
+            const probe = await readSaved('view', signal, key, setWaiting, true);
+            void probe.body?.cancel().catch(() => undefined);
+          });
+          result = await response.json();
+          if (signal.aborted) return;
+          if (confirming === 'all') {
+            setArchive({ messages: [], next: null, deletion_pending: result.status !== 'complete' });
+          } else if (result.deleted) {
+            setArchive(previous => previous && {
+              ...previous, messages: previous.messages.filter(row => row.id !== confirming.message),
+            });
+          }
           setResults(null); setShownResult(null); setMetrics(null);
         }
-        const saved: Archive = await (await post('view', signal, csrf)).json();
+        const saved: Archive = await (await read('view')).json();
         if (signal.aborted) return;
         setArchive(saved);
         if (result?.status === 'complete') setNotice('Saved data deleted.');
@@ -169,6 +217,10 @@ export function SavedDataView() {
     } catch (error) {
       if (signal.aborted) return;
       if ((action === 'export' || action === 'export-result' || action === 'export-metrics') && error instanceof DOMException && error.name === 'AbortError') return;
+      if (error instanceof InboxCommandRefused) {
+        setNotice(error.message);
+        return;
+      }
       if (error instanceof Locked || action === 'lock' || action === 'unlock') lock();
       setShownResult(null);
       setMetrics(null);
@@ -181,12 +233,19 @@ export function SavedDataView() {
         ? 'Saved data is still locked. Try your passkey again.'
         : error instanceof Locked ? 'Unlock your saved data again.' : 'The request did not finish. Open your saved data again to check it.');
     } finally {
-      if (current.current === controller) { current.current = null; setBusy(false); }
+      if (current.current === controller) { current.current = null; setBusy(false); setWaiting(''); }
     }
   }
 
   usePasskeyOpen(nativeEntryReady && nativePresentation && !busy && !session,
     () => { void act('unlock', undefined, true); });
+
+  const lockButton = <Button disabled={busy && !waiting} onClick={() => {
+    current.current?.abort();
+    current.current = null;
+    setWaiting('');
+    void act('lock');
+  }}>Lock saved data</Button>;
 
   return <OnboardingWorkspace>
     <Paper variant="outlined" sx={{ p: { xs: 2, sm: 4 } }}>
@@ -228,16 +287,18 @@ export function SavedDataView() {
             <Button variant="outlined" disabled={busy} onClick={() => void act('export')}>Export saved data</Button>
             <Button color="error" disabled={busy}
               onClick={() => setConfirming('all')}>{archive.deletion_pending ? 'Finish deletion' : 'Delete saved data'}</Button>
-            <Button disabled={busy} onClick={() => void act('lock')}>Lock saved data</Button>
+            {lockButton}
           </Stack>
-        </> : <>
+        </> : !session && <>
           <Typography>Use your passkey to open your saved messages and analysis on this computer.</Typography>
           <Button variant="contained" disabled={busy} onClick={() => void act('unlock')}>
             {busy ? 'Waiting for your passkey…' : 'Unlock saved data'}
           </Button>
           {permission && nativePresentation && !busy && <Button onClick={() => void openPasskeySettings()}>Open Windows settings</Button>}
         </>}
+        {waiting && <StartupStatus message={waiting} />}
         {notice && <Typography role="status">{notice}</Typography>}
+        {session && !archive && lockButton}
         <Link href="/">Back to the dashboard</Link>
       </Stack>
     </Paper>

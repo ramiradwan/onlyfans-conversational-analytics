@@ -28,6 +28,7 @@ import {
   type ConversationFilter,
 } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import type { ConversationRecord } from '../../protocol';
 import { conversationLatestMessage } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
@@ -154,6 +155,7 @@ export function ChatListPane({
     () => filterConversations(conversations, { query, filter }),
     [conversations, query, filter],
   );
+  const hideCounts = Boolean(useStartupMessage('inbox'));
   const hasActiveFilters = query.trim().length > 0 || filter !== 'all';
 
   const clearFilters = () => {
@@ -172,7 +174,7 @@ export function ChatListPane({
           {isLoading && <LoadingDot />}
           <Typography
             variant="caption"
-            sx={{ color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}
+            sx={{ visibility: hideCounts ? 'hidden' : undefined, color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}
           >
             {isLoading ? (
               <ReservedValue id="chat-count" value={undefined} />
@@ -232,10 +234,10 @@ export function ChatListPane({
             }}
           >
             <ToggleButton disableRipple value="all">
-              All ({conversations.length})
+              All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({conversations.length})</span>
             </ToggleButton>
             <ToggleButton disableRipple value="unread">
-              Unread ({unreadTotal})
+              Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal})</span>
             </ToggleButton>
           </ToggleButtonGroup>
         </FilterBar>
@@ -305,12 +307,13 @@ export function ChatListPane({
                   <ConversationItem
                     selected={selected}
                     aria-current={selected ? 'true' : undefined}
-                    aria-label={'Conversation with ' + title + ', ' + unreadLabel}
+                    aria-label={'Conversation with ' + title + (hideCounts ? '' : ', ' + unreadLabel)}
                     onClick={() => onSelectConversation(conversation.conversation_id)}
                   >
                     <ListItemAvatar>
                       <Badge
                         badgeContent={conversation.unread_count}
+                        slotProps={{ badge: { style: { visibility: hideCounts ? 'hidden' : undefined } } }}
                         color="primary"
                         max={99}
                         overlap="circular"

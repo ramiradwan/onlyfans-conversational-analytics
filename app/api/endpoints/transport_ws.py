@@ -16,7 +16,8 @@ from fastapi import (
 )
 from pydantic import ValidationError
 
-from app.bootstrap import transport_manager
+from app.bootstrap import bridge_store, transport_manager
+from app.api.activation import admit_bridge_socket
 from app.api.security import connection_runtime_policy
 from app.core.config import settings
 from app.persistence import sqlite_api as sqlite3
@@ -626,9 +627,10 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             },
             correlation_id=hello.message_id,
         )
-        await transport_manager.send_bridge(
-            websocket, "state.snapshot", transport_manager.state_snapshot_payload(account_id)
-        )
+        if bridge_store.readiness(account_id) == "ready":
+            await transport_manager.send_bridge(
+                websocket, "state.snapshot", transport_manager.state_snapshot_payload(account_id)
+            )
         await transport_manager.send_bridge(
             websocket, "presence.state", transport_manager.presence_state_payload(account_id)
         )
@@ -689,12 +691,15 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 )
                 return
             # Projection activation and resynchronization use bounded v2 snapshots.
-            await transport_manager.send_bridge(
-                websocket,
-                "state.snapshot",
-                transport_manager.state_snapshot_payload(binding.creator_account_id),
-                correlation_id=message.message_id,
-            )
+            if bridge_store.readiness(binding.creator_account_id) == "ready":
+                await transport_manager.send_bridge(
+                    websocket,
+                    "state.snapshot",
+                    transport_manager.state_snapshot_payload(binding.creator_account_id),
+                    correlation_id=message.message_id,
+                )
+            else:
+                transport_manager.schedule_projection(binding.creator_account_id)
     except AuthorizationError:
         if binding is not None:
             await transport_manager.end_desktop_session(binding)
@@ -707,6 +712,8 @@ async def _bridge_socket(websocket: WebSocket) -> None:
 
 @router.websocket("/ws/agent", name="agentWebSocket")
 async def agent_websocket(websocket: WebSocket) -> None:
+    if not await admit_bridge_socket(websocket):
+        return
     from app.api.endpoints.companion_session import companion_session_socket
 
     await companion_session_socket(websocket)
@@ -714,7 +721,8 @@ async def agent_websocket(websocket: WebSocket) -> None:
 
 @router.websocket("/ws/bridge", name="bridgeWebSocket")
 async def bridge_websocket(websocket: WebSocket) -> None:
-    await _bridge_socket(websocket)
+    if await admit_bridge_socket(websocket):
+        await _bridge_socket(websocket)
 
 
 async def close_locked_desktop_views(store) -> None:

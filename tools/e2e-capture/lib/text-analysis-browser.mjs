@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -14,6 +14,8 @@ export const fixture = JSON.parse(readFileSync(new URL('../fixtures/text-analysi
 const kinds = ['joint', 'split-partial', 'empty', 'saved-only'];
 const ownerKeys = ['canonical', 'source', 'authentication', 'dependencies', 'execution', 'preview', 'client'];
 const prefix = 'ofca-text-analysis-';
+const startupDeadline = 45_000;
+const bridgeReconnectDeadline = 5_000;
 const samePath = (left, right) => process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000;
 const keys = (value, expected) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -236,6 +238,7 @@ export async function observeSavedRead(page, pathname, action, accept = () => tr
 }
 
 export async function ready(page, log, route = '/settings', conversationCount = fixture.messages.length) {
+  await waitForStartupReadiness(page);
   const sessions = log.sessions.length;
   await page.goto(BRAIN_ORIGIN + route, { waitUntil: 'domcontentloaded' });
   await expect.poll(() => log.sessions.length > sessions, { message: 'A new authenticated Bridge connection is required.' }).toBe(true);
@@ -250,6 +253,27 @@ export async function ready(page, log, route = '/settings', conversationCount = 
   await stats(page);
   await bridgeCurrent(log, bound, conversationCount);
   if (route === '/analytics') await page.getByRole('tab', { name: 'Text analysis', exact: true }).click();
+}
+async function waitForStartupReadiness(page) {
+  await expect.poll(async () => {
+    try {
+      return await page.evaluate(async () => {
+        const reply = await fetch('/api/v1/startup/readiness', {
+          cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(1500),
+        });
+        if (!reply.ok) return { status: reply.status };
+        const value = await reply.json();
+        const states = ['starting', 'ready', 'unavailable'];
+        return {
+          inbox: states.includes(value.inbox) ? value.inbox : 'invalid',
+          analytics: states.includes(value.analytics) ? value.analytics : 'invalid',
+        };
+      });
+    } catch { return { status: 'no response' }; }
+  }, {
+    timeout: startupDeadline,
+    message: 'Inbox and analytics must both report ready after fixture startup.',
+  }).toEqual({ inbox: 'ready', analytics: 'ready' });
 }
 export async function prepareProfile(x) {
   await ready(x.page, x.log, '/settings', x.conversationCount);
@@ -393,6 +417,12 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
     context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await context.route('**/*', (route) => new URL(route.request().url()).origin === BRAIN_ORIGIN ? route.continue() : route.abort('blockedbyclient'));
     const page = await context.newPage(), log = observe(page);
+    await expect.poll(async () => {
+      try {
+        const marker = JSON.parse(await readFile(path.join(root, '.e2e-text-analysis.json'), 'utf8'));
+        return marker.phase === 'ready';
+      } catch { return false; }
+    }, { timeout: startupDeadline, message: 'Fixture authentication must be seeded before WebAuthn registration.' }).toBe(true);
     await completeBrowserWebAuthnCeremony(page);
     await ready(page, log, '/settings', conversationCount);
     const initial = await stats(page);
@@ -404,7 +434,11 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
       const prior = log.sessions.at(-1), sessionCount = log.sessions.length;
       await brain.stop();
       brain = new BrainProcess({ ...paths, textAnalysisFixture: next }); await brain.start();
-      await expect.poll(() => log.sessions.length > sessionCount, { message: 'The real Bridge connection must recover.' }).toBe(true);
+      await waitForStartupReadiness(page);
+      await expect.poll(() => log.sessions.length, {
+        timeout: bridgeReconnectDeadline,
+        message: 'The real Bridge connection must recover within five seconds of startup readiness.',
+      }).toBeGreaterThan(sessionCount);
       const current = log.sessions.at(-1);
       check(current.creator_account_id === prior.creator_account_id && current.bridge_session_id === prior.bridge_session_id
         && current.connection_id !== prior.connection_id, 'reconnection_binding');

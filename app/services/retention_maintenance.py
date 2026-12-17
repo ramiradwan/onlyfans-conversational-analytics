@@ -17,6 +17,7 @@ from app.persistence.retention import CreatorVaultRetention, utc_now
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
+STARTUP_DELETION_PASSES = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +120,14 @@ async def _owned(awaitable):
     return await asyncio.shield(task)
 
 
-async def start_default_retention_maintenance() -> asyncio.Task[None]:
+def apply_startup_retention(database: CanonicalSQLite) -> RetentionMaintenanceResult:
+    return RetentionMaintenance(database, managed_recovery_roots=_default_recovery_roots(),
+                                clock=utc_now).run_once()
+
+
+async def start_default_retention_maintenance(*, initial_sweep_applied: bool = False,
+                                              startup_cancel: Callable[[], bool] | None = None,
+                                              deletion_ready: Callable[[], bool] | None = None) -> asyncio.Task[None]:
     """Run one fail-closed sweep, then keep bounded lifecycles enforced."""
 
     global _DEFAULT_TASK
@@ -127,42 +135,78 @@ async def start_default_retention_maintenance() -> asyncio.Task[None]:
         return _DEFAULT_TASK
     if _DEFAULT_INFLIGHT:
         raise RuntimeError("retention_maintenance_not_drained")
-    from app.bootstrap import transport_manager
+    from app.bootstrap import bridge_store, transport_manager
     from app.analytics.runtime import invalidate_question_sources
     from app.analytics.runtime import reconcile_findings_erasure
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.services.derived_deletion import DerivedDeletionService
 
+    loop = asyncio.get_running_loop()
+
+    def replay_expiry(account_id):
+        manager = bridge_store.value
+        if manager is not None:
+            manager.schedule_projection(account_id)
+
+    def source_changed(account_id):
+        invalidate_question_sources(account_id)
+        loop.call_soon_threadsafe(replay_expiry, account_id)
+
     maintenance = RetentionMaintenance(
         transport_manager.canonical_database,
         managed_recovery_roots=_default_recovery_roots(),
         clock=utc_now,
-        on_source_change=invalidate_question_sources,
+        on_source_change=source_changed,
     )
+    async def project_committed(account_id):
+        return await transport_manager.project_committed_state(account_id)
+
+    operations = ManagedDeletionOperations(transport_manager.canonical_database)
     deletions = DerivedDeletionService(
-        ManagedDeletionOperations(transport_manager.canonical_database),
-        project_committed=transport_manager.project_committed_state,
+        operations,
+        project_committed=project_committed,
         reconcile_findings=reconcile_findings_erasure,
     )
 
     # Startup does not become ready until current expiry obligations have been
     # applied successfully. A persistence/schema failure must not be read as
     # an empty retention authority.
-    await _owned(asyncio.to_thread(maintenance.run_once))
-    await _owned(deletions.run_pending())
+    if not initial_sweep_applied:
+        await _owned(asyncio.to_thread(maintenance.run_once))
+    if startup_cancel is None:
+        await _owned(deletions.run_pending())
 
-    async def run() -> None:
+    async def run_deletions() -> None:
+        if deletion_ready is not None:
+            while not deletion_ready():
+                await asyncio.sleep(.05)
+        if startup_cancel is not None:
+            for _ in range(STARTUP_DELETION_PASSES):
+                try:
+                    await _owned(deletions.run_pending(startup_cancel=startup_cancel))
+                except Exception:
+                    LOGGER.exception("retention_maintenance_event reason_code=startup_erasure_failed")
         while True:
             await asyncio.sleep(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
             try:
-                await _owned(asyncio.to_thread(maintenance.run_once))
                 await _owned(deletions.run_pending())
-            except asyncio.CancelledError:
-                raise
             except Exception:
-                LOGGER.exception(
-                    "retention_maintenance_event reason_code=periodic_enforcement_failed"
-                )
+                LOGGER.exception("retention_maintenance_event reason_code=periodic_erasure_failed")
+
+    async def run() -> None:
+        deletion_worker = asyncio.create_task(run_deletions(), name="retention-erasure")
+        try:
+            while True:
+                await asyncio.sleep(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
+                try:
+                    await _owned(asyncio.to_thread(maintenance.run_once))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    LOGGER.exception("retention_maintenance_event reason_code=periodic_enforcement_failed")
+        finally:
+            deletion_worker.cancel()
+            await asyncio.gather(deletion_worker, return_exceptions=True)
 
     _DEFAULT_TASK = asyncio.create_task(run(), name="retention-maintenance")
     return _DEFAULT_TASK

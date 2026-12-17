@@ -1,17 +1,22 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
 
 import { quoteDialogSlots } from './MentionEvidenceDialog';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
+import { StartupStatus } from '../ui/StartupStatus';
 
 export function QuestionSourceDialog({ state, actions }: { state: QuestionState; actions: QuestionStore['actions'] }) {
-  const { source, thread } = state;
+  const analytics = useStartupMessage('analytics');
+  const inbox = useStartupMessage('inbox');
+  const { source, thread, threadPhase } = state;
+  const phaseMessage = threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening quote…';
   return (
     <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
       slotProps={quoteDialogSlots}
       aria-labelledby="question-source-title" data-journey-state="questions.source">
       <DialogTitle id="question-source-title">Saved message</DialogTitle>
       <DialogContent dividers sx={{ scrollbarGutter: 'stable' }}>
-        {state.sourceLoading && <Typography role="status">Opening quote…</Typography>}
+        {state.sourceLoading && <StartupStatus message={phaseMessage} />}
         {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
         {source && <Stack spacing={2}>
           <Typography variant="subtitle2">Matching message · {source.direction === 'inbound' ? 'Received' : 'Sent'} · {new Date(source.reference.sent_at).toLocaleString()}</Typography>
@@ -19,14 +24,14 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
             {source.text || 'This message has no text.'}
           </Box>
           <Typography variant="body2" color="text.secondary">This is the saved message used by the result. Conversation pages below show your saved history.</Typography>
-          <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={state.threadLoading} sx={{ alignSelf: 'flex-start' }}>
+          <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
             <Box component="span" sx={{ display: 'grid' }}>
               <Box component="span" aria-hidden={Boolean(thread)} sx={{ gridArea: '1 / 1', visibility: thread ? 'hidden' : 'visible' }}>Open conversation</Box>
               <Box component="span" aria-hidden={!thread} sx={{ gridArea: '1 / 1', visibility: thread ? 'visible' : 'hidden' }}>Show latest messages</Box>
             </Box>
           </Button>
-          <Typography variant="body2" role="status" data-question-status="history"
-            sx={{ minHeight: '1.5em', lineHeight: 1.5 }}>{state.threadLoading ? 'Loading saved messages…' : '\u00a0'}</Typography>
+          <StartupStatus variant="body2" data-question-status="history"
+            sx={{ minHeight: '1.5em', lineHeight: 1.5 }} message={threadPhase ? phaseMessage : null} />
           {thread && <>
             <Typography component="h3" variant="h6">Saved messages</Typography>
             {thread.conversation_coverage.status !== 'complete' && <Alert severity="info">Only messages saved so far are shown. This may not be the full conversation.</Alert>}

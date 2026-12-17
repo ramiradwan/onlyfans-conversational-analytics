@@ -15,6 +15,7 @@ import {
 } from '../analytics';
 import { FindingsClientError } from '../analytics/findingsClient';
 import { subscribeAnalyticsPublications, type SubscribePublications } from '../analytics/publicationEvents';
+import { analyticsDeadline, readiness, subscribeReadiness } from '../services/startupReadiness';
 
 
 interface AnalyticsStoreActions {
@@ -96,6 +97,7 @@ export function createAnalyticsStore(
   return createStore<AnalyticsStoreState>((set, get) => {
     let reportRead: AbortController | null = null;
     let reportPending = false;
+    let waitingForMetrics = false;
     let reportTimer: ReturnType<typeof setTimeout> | null = null;
     let reportDelay = 2000;
     function cancelReportTimer() {
@@ -107,6 +109,12 @@ export function createAnalyticsStore(
       initialFindingsRetry = false;
       return !get().publication;
     };
+
+    function settleInitialFailure() {
+      if (!waitingForMetrics || activeRequest || refreshTimer !== null) return;
+      waitingForMetrics = false;
+      set({ publication: null, publicationStatus: 'unavailable' });
+    }
 
     const invalidate = () => {
       requestSequence += 1;
@@ -225,6 +233,7 @@ export function createAnalyticsStore(
           activeRequest = null;
           if (pendingInvalidation) scheduleRefresh(pendingDelay);
           else if (get().state.status === 'building' && retryCount < 5) scheduleRefresh(2000 * 2 ** retryCount++);
+          else settleInitialFailure();
         }
       }
     };
@@ -234,15 +243,17 @@ export function createAnalyticsStore(
       if (!active || !account || !publicationScope) return;
       cancelReportTimer();
       reportPending = false;
+      waitingForMetrics = false;
       reportRead?.abort();
       const controller = new AbortController();
       reportRead = controller;
-      const timer = setTimeout(() => controller.abort(), 12_000);
+      const cancelDeadline = analyticsDeadline(() => controller.abort());
       try {
         const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
         if (reportRead !== controller) return;
-        if (!controller.signal.aborted) initialFindingsRetry = false;
-        if (controller.signal.aborted || !publication) {
+        controller.signal.throwIfAborted();
+        initialFindingsRetry = false;
+        if (!publication) {
           set({ publication: null, publicationStatus: 'unavailable' });
         } else {
           const previous = get().publication;
@@ -250,17 +261,20 @@ export function createAnalyticsStore(
         }
       } catch (error) {
         if (reportRead === controller) {
-          set({ publication: null,
-            publicationStatus: error instanceof FindingsClientError && error.state === 'building' ? 'pending' : 'unavailable' });
+          const building = error instanceof FindingsClientError && error.state === 'building';
+          waitingForMetrics = initialFindingsRetry && !metricsReady && !building;
+          const retrying = building || initialFindingsRetry || reportPending;
+          set({ publication: null, publicationStatus: retrying ? 'pending' : 'unavailable' });
         }
       } finally {
-        clearTimeout(timer);
+        cancelDeadline();
         if (reportRead === controller) {
           reportRead = null;
           const retry = takeInitialFindingsRetry();
           const waiting = get().publicationStatus === 'pending';
           if (!waiting) reportDelay = 2000;
           if (reportPending || retry) void refreshFindings();
+          else if (waitingForMetrics) settleInitialFailure();
           else if (waiting && active && publicationScope) {
             reportTimer = setTimeout(() => {
               reportDelay = Math.min(30000, reportDelay * 2);
@@ -278,6 +292,7 @@ export function createAnalyticsStore(
       reportRead?.abort();
       reportRead = null;
       metricsReady = false;
+      waitingForMetrics = false;
       initialFindingsRetry = true;
       set({ publication: null, publicationStatus: 'pending' });
       publicationSequence += 1;
@@ -319,7 +334,27 @@ export function createAnalyticsStore(
         if (reportRead) reportPending = true;
         else void refreshFindings();
       };
-      closePublications = subscribePublications(readPublication, () => { readPublication(); readReport(); }, readReport);
+      let closeStream: (() => void) | null = null;
+      let interrupted = false;
+      const syncStream = () => {
+        const startup = readiness();
+        if (startup && startup.analytics !== 'ready') {
+          if (closeStream) interrupted = true;
+          closeStream?.();
+          closeStream = null;
+        } else if (!closeStream) {
+          closeStream = subscribePublications(readPublication, () => { readPublication(); readReport(); }, readReport);
+          if (interrupted) {
+            // Recover changes missed while the stream was closed. Waiting reads resume themselves.
+            interrupted = false;
+            if (!activeRequest) readPublication();
+            if (!reportRead) readReport();
+          }
+        }
+      };
+      const unsubscribeStartup = subscribeReadiness(syncStream);
+      closePublications = () => { unsubscribeStartup(); closeStream?.(); };
+      syncStream();
       readReport();
     };
 

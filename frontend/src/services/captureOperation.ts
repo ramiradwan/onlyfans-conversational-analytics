@@ -1,5 +1,6 @@
 import type { BrowserSurfacePayload } from '../protocol';
 import { BrowserControlApiError, type BrowserControlApi, type CaptureAction, type CaptureRequestScope } from './browserControlApi';
+import { InboxCommandRefused } from './startupReadiness';
 
 const RESPONSE_DEADLINE_MS = 10_000;
 
@@ -17,6 +18,7 @@ export function createCaptureOperation(api: BrowserControlApi) {
   let pending: CaptureRequest | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let epoch = 0;
+  let controller: AbortController | null = null;
   const listeners = new Set<() => void>();
   const publish = (value: CaptureRequest | null) => {
     pending = value;
@@ -24,6 +26,8 @@ export function createCaptureOperation(api: BrowserControlApi) {
   };
   const retire = () => {
     epoch++;
+    controller?.abort();
+    controller = null;
     clearTimeout(timer);
     publish(null);
   };
@@ -92,12 +96,19 @@ export function createCaptureOperation(api: BrowserControlApi) {
         clearTimeout(timer);
         publish({ ...initial, status });
       };
-      timer = setTimeout(() => setStatus('unknown'), RESPONSE_DEADLINE_MS);
+      controller = new AbortController();
       try {
-        const signal = new AbortController().signal;
+        const { signal } = controller;
         const result = await (scope ? api.setCapture(action, signal, scope) : api.setCapture(action, signal));
+        if (!current() || pending !== initial) return;
         if (result === 'unreachable') setStatus('unreachable');
+        else timer = setTimeout(() => setStatus('unknown'), RESPONSE_DEADLINE_MS);
       } catch (error) {
+        if (!current()) return;
+        if (error instanceof InboxCommandRefused) {
+          retire();
+          return error;
+        }
         setStatus(error instanceof BrowserControlApiError
           && ['refused', 'not_sent'].includes(error.outcome) ? 'refused' : 'unknown');
       }

@@ -5,6 +5,7 @@ from app.api.activation import require_activated_runtime
 from app.api.dependencies import (
     get_authenticated_account_session,
     account_bound_to_session,
+    require_analytics_account,
 )
 from app.api.security import verify_csrf_token, verify_same_origin
 from app.models.text_analysis_client import (
@@ -23,7 +24,7 @@ router = APIRouter(
 
 
 def _service(policy):
-    account_bound_to_session(policy, None)
+    require_analytics_account(account_bound_to_session(policy, None))
     service = client_service()
     if service is None:
         raise HTTPException(503, detail={'code': 'text_analysis_client_unavailable'})

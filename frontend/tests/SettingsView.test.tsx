@@ -1,3 +1,4 @@
+import { startReadiness } from '../src/services/startupReadiness';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HistorySettings } from '../src/protocol';
 import type { DesktopState } from '../onboarding/client.js';
 import type { DesktopOnboardingApi } from '../src/services/desktopOnboarding';
-import { HistorySettingsApiError, type HistorySettingsApi } from '../src/services/historySettingsApi';
+import { createHistorySettingsApi, HistorySettingsApiError, type HistorySettingsApi } from '../src/services/historySettingsApi';
 import { createHistoryRecoveryJournal } from '../src/services/historyRecovery';
 import { desktopFixture } from './desktopOnboardingFixture';
 import { bridgeTransportStore } from '../src/store/transportStore';
@@ -715,4 +716,22 @@ describe('history recovery after renderer restart', () => {
     expect(api.update).not.toHaveBeenCalled();
     expect(journal.getState()).toBeNull();
   });
+});
+
+it('shows inbox unavailability on a refused history change without uncertain recovery', async () => {
+  connectExtension();
+  const running = { ...initial, consent_revision: 'sample', desired_state: 'running', effective_state: 'running' };
+  const get = vi.fn(async () => running);
+  const api = createHistorySettingsApi({ getCsrfToken: () => 'sample', fetch: async () =>
+    Response.json({ detail: 'storage_unavailable' }, { status: 503 }) });
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    render(<ThemeProvider theme={theme}><SettingsView api={{ ...api, get }} /></ThemeProvider>);
+    const toggle = await screen.findByRole('switch', { name: 'Add older messages' });
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(get).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/change hasn't been confirmed/)).toBeNull();
+  } finally { stop(); vi.unstubAllGlobals(); }
 });

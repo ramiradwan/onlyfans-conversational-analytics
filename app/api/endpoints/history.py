@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 
 from app.api.activation import require_activated_runtime
-from app.bootstrap import transport_manager
+from app.bootstrap import bridge_store, transport_manager
 from app.api.security import (
     get_authenticated_runtime_policy,
     require_creator,
@@ -25,7 +25,7 @@ from app.models.history import (
     MessagePageResponse,
     UpdateHistorySettingsRequest,
 )
-from app.persistence.history import ProjectionCursorStale
+from app.persistence.history import ProjectionCursorStale, ProjectionReplayPending
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.services.paging_cursor import (
     InvalidMessageCursor,
@@ -85,7 +85,8 @@ def get_message_page(
     policy: RuntimePolicy = Depends(get_authenticated_runtime_policy),
 ) -> MessagePageResponse:
     response.headers["Cache-Control"] = "no-store"
-    if not transport_manager.projection.conversation_exists(
+    projection_repository = bridge_store.require(policy.identity.creator_account_id).projection
+    if not projection_repository.conversation_exists(
         policy.identity.creator_account_id, conversation_id
     ):
         raise HTTPException(status_code=404, detail="Conversation was not found")
@@ -103,7 +104,7 @@ def get_message_page(
             raise HTTPException(status_code=400, detail="cursor_invalid")
 
     try:
-        items, has_more, generation = transport_manager.projection.message_rows(
+        items, has_more, generation = projection_repository.message_rows(
             policy.identity.creator_account_id,
             conversation_id,
             before=None if cursor is None else (cursor.sent_at, cursor.message_id),
@@ -115,6 +116,8 @@ def get_message_page(
         )
     except ProjectionCursorStale as error:
         raise HTTPException(status_code=409, detail="cursor_stale") from error
+    except ProjectionReplayPending:
+        raise
     except LookupError as error:
         raise HTTPException(status_code=503, detail="projection_unavailable") from error
 
@@ -132,7 +135,7 @@ def get_message_page(
             )
         )
 
-    projection = transport_manager.projection.state(policy.identity.creator_account_id)
+    projection = projection_repository.state(policy.identity.creator_account_id, require_replay=True)
     if projection["projected_revision"] != generation["projected_revision"]:
         raise HTTPException(status_code=409, detail="cursor_stale")
     return MessagePageResponse.model_validate_json(
@@ -176,7 +179,8 @@ async def update_history_settings(
     verify_same_origin(request)
     verify_csrf_token(policy, csrf)
     expected_revision = _expected_revision(if_match)
-    current = transport_manager.history.history_settings(policy.identity.creator_account_id)
+    manager = bridge_store.require()
+    current = manager.history.history_settings(policy.identity.creator_account_id)
     consent_revision = current["consent_revision"]
     authorized_platform_creator_id = current["authorized_platform_creator_id"]
     if settings_request.accept_consent:
@@ -206,7 +210,7 @@ async def update_history_settings(
     ):
         raise HTTPException(status_code=422, detail="Consent is required to start historical sync")
     try:
-        updated = transport_manager.history.update_history_settings(
+        updated = manager.history.update_history_settings(
             policy.identity.creator_account_id,
             expected_revision=expected_revision,
             values={
@@ -224,13 +228,13 @@ async def update_history_settings(
     except LookupError as error:
         raise HTTPException(status_code=412, detail="settings_revision_conflict") from error
     try:
-        await transport_manager.publish_history_settings(
+        await manager.publish_history_settings(
             policy.identity.creator_account_id, updated
         )
     except LookupError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _settings_response(
-        transport_manager.history.history_settings(policy.identity.creator_account_id),
+        manager.history.history_settings(policy.identity.creator_account_id),
         response,
     )
 
@@ -247,9 +251,10 @@ async def revoke_history_settings(
     verify_same_origin(request)
     verify_csrf_token(policy, csrf)
     expected_revision = _expected_revision(if_match)
-    current = transport_manager.history.history_settings(policy.identity.creator_account_id)
+    manager = bridge_store.require()
+    current = manager.history.history_settings(policy.identity.creator_account_id)
     try:
-        updated = transport_manager.history.update_history_settings(
+        updated = manager.history.update_history_settings(
             policy.identity.creator_account_id,
             expected_revision=expected_revision,
             values={
@@ -267,12 +272,12 @@ async def revoke_history_settings(
     except LookupError as error:
         raise HTTPException(status_code=412, detail="settings_revision_conflict") from error
     try:
-        await transport_manager.publish_history_settings(
+        await manager.publish_history_settings(
             policy.identity.creator_account_id, updated
         )
     except LookupError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _settings_response(
-        transport_manager.history.history_settings(policy.identity.creator_account_id),
+        manager.history.history_settings(policy.identity.creator_account_id),
         response,
     )

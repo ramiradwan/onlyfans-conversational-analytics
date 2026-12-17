@@ -75,7 +75,7 @@ from app.persistence.projection_activation import (
     ProjectionActivationIntent,
     ProjectionActivationRepository,
 )
-from app.persistence.database import StartupValidationUnavailable
+from app.persistence.database import SQLiteFileChangedError, StartupValidationUnavailable
 
 
 PROJECTION_BUILD_VERSION = "analytics.projection.v3"
@@ -176,7 +176,7 @@ class SQLiteAnalyticsProjectionStore:
                 else:
                     self._reconcile_checked_startup(startup_rows)
                 if self.database._restrict_permissions() != startup_file_identity:
-                    raise ProjectionValidationError("projection_file_changed_during_startup")
+                    raise SQLiteFileChangedError("projection_file_changed_during_startup")
             except BaseException:
                 self.close()
                 raise

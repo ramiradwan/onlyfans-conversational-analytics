@@ -9,6 +9,7 @@ import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { type FindingsCategoryFilter, type FindingsDirection, type FindingsResponse, type FindingsTask, type NavigationDeclaration, type NavigationGroupRow } from '../../analytics/findingsContract';
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatRatioPercent } from '../../analytics/formatAnalytics';
+import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
 import { createFindingsStore, findingsBinding, type createFindingsPresentation, type FindingsStore } from '../../store/findingsStore';
 import type { LiteralsStore } from '../../store/literalsStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
@@ -16,6 +17,7 @@ import { componentTokens, effectTokens } from '../../theme';
 import { OnboardingAction, OnboardingSpot, OnboardingStatus } from '../ui/OnboardingCard';
 import { Panel } from '../ui/Panel';
 import { LoadingCaption } from '../ui/Skeletons';
+import { StartupStatus } from '../ui/StartupStatus';
 
 const taskLabel = (task: FindingsTask['task']) => task === 'message_topics' ? 'Topics' : 'Mentions';
 const windowLabel = (window: { start?: string | null; end?: string | null }, empty = 'All available saved dates') =>
@@ -38,7 +40,7 @@ function CategoryTable({ task, rows, title, onCategory, selected }: { task: Find
     }}>
       <TableHead><TableRow><TableCell>Category</TableCell>{!topics && <TableCell>Exact occurrences</TableCell>}<TableCell>Distinct messages</TableCell><TableCell>Distinct conversations</TableCell><TableCell>Complete / partial support</TableCell><TableCell>Share of complete messages</TableCell>{onCategory && <TableCell>Sources</TableCell>}</TableRow></TableHead>
       <TableBody>{rows.map((row) => <TableRow key={row.category_id}>
-        <TableCell>{row.display_label}{row.label_status === 'id_only' && <Typography variant="caption" component="p">Display name unavailable; category ID shown.</Typography>}</TableCell>
+        <TableCell>{row.display_label}{row.label_status === 'id_only' && <Typography variant="caption" component="p">No name is available for this category.</Typography>}</TableCell>
         {!topics && <TableCell>{formatCount(row.occurrences)}</TableCell>}
         <TableCell>{formatCount(row.supporting_messages)}</TableCell><TableCell>{formatCount(row.supporting_conversations)}</TableCell>
         <TableCell>{formatCount(row.complete_supporting_messages)} / {formatCount(row.partial_supporting_messages)}</TableCell>
@@ -67,7 +69,7 @@ function TaskSection({ task, previous = false, onCategory, selected, navigation 
         <Typography variant="body2">Failed: {formatCount(task.failed_messages)} · Unsupported: {formatCount(task.unsupported_messages)} · Uncertain: {formatCount(task.uncertain_messages)}</Typography>
       </Stack>
       <Typography variant="body2">Unassessed or uncertain messages do not count as confirmed absence. {task.complete_messages > 0
-        ? `Shares use only the ${formatCount(task.complete_messages)} completely assessed messages; partial support is shown separately.`
+        ? `Shares use only the ${formatCount(task.complete_messages)} completely assessed messages. Partial support is shown separately.`
         : 'No fully checked messages in this saved result.'}</Typography>
       {task.rows.length === 0 ? <Typography>{task.eligible_messages === 0 && task.scan_complete ? 'No eligible saved messages in this window.' : 'No supported categories are listed. Check the assessment coverage above.'}</Typography>
         : !navigation ? <CategoryTable task={task} rows={task.rows} title={title} onCategory={onCategory} selected={selected} />
@@ -106,7 +108,7 @@ function FindingsCard({ title, first = false, busy = false, 'data-journey-state'
         <Skeleton animation={false} variant="rounded" width="6rem" height="1em" />
       </Box>
       <Stack spacing={1}>
-        <LoadingCaption variant="caption">Checking insights…</LoadingCaption>
+        <Box role="status" aria-live="polite"><LoadingCaption variant="caption">Checking insights…</LoadingCaption></Box>
         <Skeleton animation={false} variant="rounded" className="onboarding-surface-title" width="92%" height="1em" />
         <Skeleton animation={false} variant="rounded" width="58%" height="1em" />
       </Stack>
@@ -169,7 +171,7 @@ function FindingsSummary({ result, title, first, navigation, onCategory, selecte
       <Stack sx={{ mt: 2, rowGap: '0.5rem', color: 'text.secondary' }}>
         <Typography variant="body2">Available message dates: {windowLabel(result.effective_window, 'No message dates in this selection')} · {result.direction === 'all' ? 'All directions' : result.direction === 'inbound' ? 'Received messages' : 'Sent messages'} · {result.conversation_ref ? 'Selected conversation' : 'All conversations'}</Typography>
         {measuredTask && <Typography variant="body2">{taskLabel(measuredTask.task)} are based on {formatCount(measuredTask.complete_messages)} fully checked messages.</Typography>}
-        <Typography variant="body2">Processing state when saved: {result.processing_mode === 'paused' ? 'paused; these saved findings remain visible' : 'enabled'}.</Typography>
+        <Typography variant="body2">Processing was {result.processing_mode === 'paused' ? 'paused' : 'enabled'} when these findings were saved.</Typography>
       </Stack>
       {topicDenominator !== null && <OnboardingAction>
         <Button variant="contained" aria-haspopup="dialog" sx={primaryButtonSx} onClick={() => setOpen(true)}>See all topics</Button>
@@ -199,6 +201,7 @@ function FindingsSummary({ result, title, first, navigation, onCategory, selecte
 
 interface Props {
   baseline: FindingsScope | null; controller?: FindingsStore; literalsController?: LiteralsStore;
+  publicationPending?: boolean;
   presentation?: ReturnType<typeof createFindingsPresentation>;
   transport?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
   onRefreshBaseline?: () => Promise<void>;
@@ -211,7 +214,7 @@ export function TaskFindings(props: Props) {
   const account = useSyncExternalStore(transport.subscribe, () => transport.getState().creatorAccountId);
   return <FindingsSession key={account ?? 'unbound'} {...props} transport={transport} />;
 }
-function FindingsSession({ baseline, controller, literalsController, presentation, transport = bridgeTransportStore, onRefreshBaseline }: Props) {
+function FindingsSession({ publicationPending, baseline, controller, literalsController, presentation, transport = bridgeTransportStore, onRefreshBaseline }: Props) {
   const store = useMemo(() => controller ?? createFindingsStore(undefined, { presentation }), [controller, presentation]);
   const state = useStore(store);
   const [direction, setDirection] = useState<FindingsDirection>('all');
@@ -256,7 +259,19 @@ function FindingsSession({ baseline, controller, literalsController, presentatio
     return unsubscribe;
   }, [baseline, direction, conversation, category, view, store, transport, refreshRevision]);
   useEffect(() => () => store.actions.dispose(), [store]);
-  const result = state.binding === binding ? state.result : null;
+  const analytics = useStartupMessage('analytics');
+  const inbox = useStartupMessage('inbox');
+  const connection = useSyncExternalStore(transport.subscribe, () => {
+    const current = transport.getState();
+    if (current.protocolError?.fatal && !current.protocolError.retryable) return 'failed';
+    return current.connection === 'connected' && current.readModelState === 'realtime' ? 'ready' : 'waiting';
+  });
+  const checking = useStartupState('analytics') === 'checking';
+  const failed = connection === 'failed';
+  const startup = failed ? null : analytics ?? inbox;
+  const pending = !failed && (checking || connection === 'waiting' || publicationPending
+    || (baseline && state.binding !== binding) || state.status === 'loading');
+  const result = !failed && state.binding === binding ? state.result : null;
   const firstInsight = result !== null && state.firstInsight;
   const insightTitle = firstInsight ? 'Your first insights are ready' : 'Insights';
   const navigation = result?.view === 'grouped' ? result.navigation : null;
@@ -343,10 +358,11 @@ function FindingsSession({ baseline, controller, literalsController, presentatio
     {category && <Alert severity="info"><Typography component="h3" ref={categoryHeading} tabIndex={-1}>Selected category: {taskLabel(category.filter.task)} · {category.label}</Typography>
       <Typography>The category narrows conversation and source lists. Summaries retain the selected dates, direction and conversation population. Choosing or clearing a category returns to all conversations.</Typography>
       <Button onClick={() => selectCategory(null)}>Clear category filter</Button></Alert>}
-    {!result && (state.status === 'loading'
+    {startup && <StartupStatus message={startup} />}
+    {!startup && !result && (pending
       ? <FindingsCard title={insightTitle} busy />
       : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
-        {state.status === 'building'
+        {!failed && state.status === 'building'
           ? <OnboardingStatus tone="neutral">{state.message}</OnboardingStatus>
           : <OnboardingStatus tone="attention">Insights aren’t available right now.</OnboardingStatus>}
       </FindingsCard>)}
@@ -359,14 +375,14 @@ function FindingsSession({ baseline, controller, literalsController, presentatio
         {conversation && !result.conversation_page.items.some((item) => item.conversation_ref === conversation) && <MenuItem value={conversation}>Selected conversation</MenuItem>}
         {result.conversation_page.items.map((item, index) => <MenuItem key={item.conversation_ref} value={item.conversation_ref}>Conversation {result.conversation_page.offset + index + 1} · {formatCount(item.eligible_messages)} eligible messages</MenuItem>)}
       </TextField>
-      <Typography variant="body2">Conversation numbers identify this saved list; source messages provide the conversation context. The list counts messages before the conversation filter.</Typography>
+      <Typography variant="body2">Conversation numbers identify this saved list. Source messages provide the conversation context. The list counts messages before the conversation filter.</Typography>
       <Typography>Conversations {formatCount(result.conversation_page.offset + (result.conversation_page.items.length ? 1 : 0))}–{formatCount(result.conversation_page.offset + result.conversation_page.items.length)} of {formatCount(result.conversation_page.total)}.</Typography>
       <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
         <Button size="small" variant="outlined" disabled={unpinned || result.conversation_page.offset === 0} onClick={() => void store.actions.read(0, Math.max(0, result.conversation_page.offset - result.conversation_page.limit))}>Previous conversations</Button>
         <Button size="small" variant="outlined" disabled={unpinned || !result.conversation_page.has_more || result.conversation_page.offset + result.conversation_page.limit > 1_000_000} onClick={() => void store.actions.read(0, result.conversation_page.offset + result.conversation_page.limit)}>Next conversations</Button>
       </Stack>
       {navigation && <Typography variant="body2">{navigation.availability === 'available'
-        ? 'Groups and categories can overlap. Group support counts each supporting message once; shares do not add to a distribution.'
+        ? 'Groups and categories can overlap. Group support counts each supporting message once. Shares do not add to a distribution.'
         : 'Declared category groups are unavailable for this saved analysis. Categories remain listed below.'}</Typography>}
       {unpinned && <Box><Typography>Use a flat view to browse additional source or conversation pages.</Typography>
         <Button onClick={() => { store.actions.invalidate(); setView(null); }}>Use flat categories</Button></Box>}

@@ -11,6 +11,8 @@ import {
 import type { ReactNode } from 'react';
 
 import type { AnalyticsReadState } from '../../analytics';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { quitAndOpen, startupCopy } from '../../services/startupCopy';
 import { componentTokens } from '../../theme';
 import { ReservedNotice, ReservedRegion } from '../ui/ReservedRegion';
 import { AnalyticsSummarySkeleton } from '../ui/Skeletons';
@@ -48,16 +50,19 @@ export interface AnalyticsStateFrameProps {
 }
 
 export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsStateFrameProps) {
-  if (state.status === 'loading') {
+  const startup = useStartupMessage('analytics');
+  if (state.status === 'loading' && !startup) {
     return <AnalyticsSummarySkeleton message={state.message} />;
   }
 
-  if (state.status === 'building' && state.data === null) {
+  if (startup || (state.status === 'building' && state.data === null)) {
     return (
-      <StateCard data-visual="analytics-empty-state" role="status">
+      <StateCard data-visual="analytics-empty-state" role="status" aria-live="polite">
         <Typography component="h2" variant="h6">
-          Getting your analytics ready…
+          {startup === startupCopy.analytics.unavailable && <ErrorOutlineRoundedIcon color="warning" sx={{ mr: 1, verticalAlign: 'middle' }} />}
+          {startup?.replace(' ' + quitAndOpen, '') ?? startupCopy.analytics.starting}
         </Typography>
+        {startup === startupCopy.analytics.unavailable && <Typography>{quitAndOpen}</Typography>}
       </StateCard>
     );
   }

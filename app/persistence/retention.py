@@ -96,7 +96,7 @@ class CreatorVaultRetention:
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
         current = self._clock()
         now = _iso(current)
-        with self.database.transaction() as connection:
+        with self.database.deletion_transaction(creator_account_id) as connection:
             self._ensure_policy(connection, creator_account_id, now)
             revision = int(connection.execute(
                 "SELECT policy_revision FROM archive_policies WHERE creator_account_id=?",
@@ -157,11 +157,14 @@ class CreatorVaultRetention:
     def delete_all(self, creator_account_id: str, *, provenance: str = "creator_delete") -> int:
         return self._delete_scope(creator_account_id, "account", "*", provenance)
 
+    def now(self) -> datetime:
+        return self._clock()
+
     def enforce(self, creator_account_id: str, *, now: datetime | None = None) -> list[str]:
-        current = now or self._clock()
+        current = now or self.now()
         if current.tzinfo is None or current.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
-        with self.database.transaction() as connection:
+        with self.database.deletion_transaction(creator_account_id) as connection:
             return self._enforce_in_transaction(connection, creator_account_id, current)
 
     def _enforce_in_transaction(
@@ -211,8 +214,6 @@ class CreatorVaultRetention:
                            (creator_account_id, cutoff))
         connection.execute("DELETE FROM committed_snapshots WHERE creator_account_id=? AND committed_at<?",
                            (creator_account_id, cutoff))
-        if expired:
-            self._queue_reseed(connection, creator_account_id, _iso(current))
         return expired
 
     def import_message(self, creator_account_id: str, *, action_ref: str,
@@ -274,14 +275,13 @@ class CreatorVaultRetention:
         if not provenance.strip():
             raise RetentionPolicyError("deletion provenance is required")
         now = self._clock()
-        with self.database.transaction() as connection:
+        with self.database.deletion_transaction(creator_account_id) as connection:
             from app.core.lifecycle_receipts import begin_canonical, end_canonical, enabled
             begin_canonical(connection, creator_account_id, "creator_vault", f"{scope_kind}:{scope_key}")
             self._ensure_policy(connection, creator_account_id, _iso(now))
             revision = self._record_barrier(connection, creator_account_id, scope_kind,
                                             scope_key, provenance, now)
             self._purge_scope(connection, creator_account_id, scope_kind, scope_key)
-            self._queue_reseed(connection, creator_account_id, _iso(now))
             if enabled():
                 head = connection.execute(
                     "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
@@ -305,6 +305,9 @@ class CreatorVaultRetention:
     def _record_barrier(connection: sqlite3.Connection, creator_account_id: str,
                         scope_kind: ScopeKind, scope_key: str, provenance: str,
                         now: datetime) -> int:
+        conversations = CreatorVaultRetention._deletion_conversations(
+            connection, creator_account_id, scope_kind, scope_key
+        )
         revision = int(connection.execute(
             "SELECT COALESCE(MAX(deletion_revision),0)+1 FROM deletion_barriers WHERE creator_account_id=?",
             (creator_account_id,),
@@ -318,7 +321,48 @@ class CreatorVaultRetention:
                    provenance=excluded.provenance""",
             (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
         )
+        if conversations is not None:
+            CreatorVaultRetention._scope_barrier_replay(connection, creator_account_id, conversations, _iso(now))
         return revision
+
+    @staticmethod
+    def _deletion_conversations(connection, account, kind, key):
+        if kind == "account":
+            return None
+        if kind == "conversation":
+            return [key]
+        if kind == "message":
+            rows = connection.execute(
+                "SELECT chat_id FROM account_messages WHERE creator_account_id=? AND message_id=?",
+                (account, key),
+            )
+        else:
+            rows = connection.execute(
+                """SELECT chat_id FROM account_chats WHERE creator_account_id=? AND platform_user_id=?
+                   UNION
+                   SELECT chat_id FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?""",
+                (account, key, account, key),
+            )
+        return [row[0] for row in rows]
+
+    @staticmethod
+    def _scope_barrier_replay(connection, account, conversations, now):
+        # The barrier trigger allocates a fresh canonical revision in this transaction.
+        revision = connection.execute(
+            "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
+            (account,),
+        ).fetchone()[0]
+        connection.execute(
+            """DELETE FROM projection_work
+               WHERE creator_account_id=? AND canonical_revision=?
+                 AND work_kind='reseed' AND conversation_id IS NULL AND completed_at IS NULL""",
+            (account, revision),
+        )
+        connection.executemany(
+            """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,conversation_id,created_at)
+               VALUES (?,?,'entity',?,?)""",
+            [(account, revision, conversation, now) for conversation in conversations or [None]],
+        )
 
     @staticmethod
     def _purge_scope(connection: sqlite3.Connection, creator_account_id: str,

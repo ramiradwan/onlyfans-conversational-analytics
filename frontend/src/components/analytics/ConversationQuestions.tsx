@@ -5,10 +5,12 @@ import { useStore } from 'zustand';
 import { QuestionSourceDialog } from './QuestionSourceDialog';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { Panel } from '../ui';
 import { LoadingCaption } from '../ui/Skeletons';
+import { StartupText } from '../ui/StartupStatus';
 
 const labels: Record<QuestionId, string> = {
   'no_later_creator_reply.v1': 'No later reply from you',
@@ -41,10 +43,11 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const enabled = state.catalog?.questions.find((item) => item.question === question)?.enabled === true;
   const busy = state.status === 'running' || state.status === 'loading';
   const pricingUnavailable = state.catalog?.questions.some((item) => item.question === 'pricing_discussions.v1' && !item.enabled);
-  const feedback = validation ?? (busy
+  const startup = useStartupMessage('analytics');
+  const feedback = startup ?? validation ?? (busy
     ? state.status === 'running' ? 'Checking saved conversations…' : 'Loading available questions…'
     : state.message);
-  const feedbackError = Boolean(validation) || state.status === 'error';
+  const feedbackError = !startup && (Boolean(validation) || state.status === 'error');
   const result = state.result;
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
@@ -122,7 +125,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             data-question-status="feedback"
             sx={feedback ? { lineHeight: 1.5 } : { display: 'none' }}
           >
-            {state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
+            {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
           </Typography>
         </Stack>
         <Typography variant="caption" color="text.secondary">
@@ -130,7 +133,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             ? 'Compares participant messages in two seven-day periods. The first week needs at least five messages across two UTC dates. A conversation appears when the second week has at least three fewer messages and the count falls by half or more.'
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
-        {state.status === 'running' && (
+        {!startup && state.status === 'running' && (
           <Box
             role="status"
             aria-live="polite"

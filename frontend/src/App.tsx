@@ -1,9 +1,10 @@
 import { CssBaseline, GlobalStyles } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { BrowserRouter } from 'react-router-dom';
 
 import { getConfig } from '@/config/fastapiConfig';
+import { startReadiness } from '@services/startupReadiness';
 import { websocketService } from '@services/websocketService';
 import { analyticsStoreActions } from '@store/analyticsStore';
 import { bridgeTransportStore } from '@store/transportStore';
@@ -74,7 +75,7 @@ function RuntimeApp() {
   useEffect(() => {
     if (hasSessionIdentity) void passkeyWindow('discard_passkey_unlock');
   }, [hasSessionIdentity]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const {
       BRIDGE_AUTH_TICKET,
       CREATOR_ID,
@@ -94,12 +95,16 @@ function RuntimeApp() {
         setEndedSession(error);
       }
     });
+    const stopReadiness = startReadiness(() => bridgeTransportStore.setProtocolError({
+      code: 'unauthorized', fatal: true, retryable: false, related_message_id: null, detail: 'Session ended',
+    }));
     function stopSession() {
       if (!active) return;
       active = false;
       unsubscribe();
       websocketService.disconnect();
       analyticsStoreActions.deactivate();
+      stopReadiness();
       useUserStore.getState().actions.setUserRole(null);
     }
     websocketService.connect(FASTAPI_WS_URL, creatorAccountId, BRIDGE_AUTH_TICKET);

@@ -1,3 +1,4 @@
+import { checkConnectionReadiness, readiness, subscribeReadiness } from './startupReadiness';
 import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
@@ -13,6 +14,8 @@ import {
   bridgeTransportStore,
   type BridgeTransportStore,
 } from '../store/transportStore';
+
+import { CONNECTION_GRACE_MS } from '../utils/connectionGrace';
 
 const OPEN = 1;
 const DEFAULT_URL = 'ws://bridge.localhost:17871/ws/bridge';
@@ -70,7 +73,9 @@ function normalizeUrl(url: string): string {
 
 export class BridgeWebSocketService {
   private socket: WebSocketLike | null = null;
+  private stopWaiting: (() => void) | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private graceTimer: ReturnType<typeof setTimeout> | null = null;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private url: string;
   private creatorAccountId: string;
@@ -133,7 +138,11 @@ export class BridgeWebSocketService {
   disconnect(): void {
     this.manuallyStopped = true;
     this.reconnectAllowed = false;
+    this.stopWaiting?.();
+    this.stopWaiting = null;
+    this.reconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.clearGraceTimer();
     this.clearPresenceTimer();
     const socket = this.socket;
     this.socket = null;
@@ -162,7 +171,29 @@ export class BridgeWebSocketService {
     return true;
   }
 
+  private watchReadiness(): void {
+    if (this.stopWaiting || !readiness()) return;
+    let waiting = readiness()?.inbox !== 'ready';
+    this.stopWaiting = subscribeReadiness(() => {
+      if (readiness()?.inbox !== 'ready') {
+        waiting = true;
+        this.store.setConnection('connecting');
+      } else {
+        this.clearReconnectTimer();
+        if (waiting) this.reconnectAttempt = 0;
+        this.openSocket(!waiting && this.store.getState().connection === 'reconnecting');
+      }
+    });
+  }
+
   private openSocket(reconnecting: boolean): void {
+    const startup = readiness();
+    if (startup && startup.inbox !== 'ready') {
+      this.watchReadiness();
+      return;
+    }
+    this.stopWaiting?.();
+    this.stopWaiting = null;
     this.store.setConnection(reconnecting ? 'reconnecting' : 'connecting');
     const socket = this.webSocketFactory(this.url);
     this.socket = socket;
@@ -186,7 +217,8 @@ export class BridgeWebSocketService {
     };
     socket.onmessage = (event) => this.handleRawMessage(socket, event.data);
     socket.onerror = () => {
-      if (this.socket === socket) this.store.setConnection('error');
+      // Browsers report a refused upgrade as an opaque error followed by close.
+      if (this.socket === socket && !readiness()) this.store.setConnection('error');
     };
     socket.onclose = () => this.handleClose(socket);
   }
@@ -324,8 +356,28 @@ export class BridgeWebSocketService {
     if (this.socket !== socket) return;
     this.socket = null;
     this.clearPresenceTimer();
-    this.store.markDisconnected();
-    if (!this.manuallyStopped && this.reconnectAllowed) this.scheduleReconnect();
+    if (this.manuallyStopped || !this.reconnectAllowed) {
+      this.store.markDisconnected();
+      return;
+    }
+    this.watchReadiness();
+    const startup = readiness();
+    const state = this.store.getState();
+    if (startup?.inbox === 'ready' && state.session && state.readModelState === 'realtime'
+      && state.viewRevision !== null && !state.protocolError?.fatal) {
+      this.clearGraceTimer();
+      this.graceTimer = this.scheduler.setTimeout(() => {
+        this.graceTimer = null;
+        this.store.endReconnectGrace();
+      }, CONNECTION_GRACE_MS);
+      this.store.markDisconnected(true);
+    } else if (!startup || state.session) {
+      this.store.markDisconnected(Boolean(startup && state.reconnectGrace));
+    }
+    const quiet = Boolean(startup && (startup.inbox !== 'ready' || state.viewRevision === null));
+    this.store.setConnection(quiet ? 'connecting' : 'reconnecting');
+    this.scheduleReconnect();
+    checkConnectionReadiness();
   }
 
   private scheduleReconnect(): void {
@@ -336,11 +388,15 @@ export class BridgeWebSocketService {
     );
     const jittered = Math.max(0, Math.round(exponential * (0.5 + this.random())));
     this.reconnectAttempt += 1;
-    this.store.setConnection('reconnecting');
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.manuallyStopped) this.openSocket(true);
+      if (!this.manuallyStopped) this.openSocket(this.store.getState().connection === 'reconnecting');
     }, jittered);
+  }
+
+  private clearGraceTimer(): void {
+    if (this.graceTimer !== null) this.scheduler.clearTimeout(this.graceTimer);
+    this.graceTimer = null;
   }
 
   private clearReconnectTimer(): void {

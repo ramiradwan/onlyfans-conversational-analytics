@@ -65,11 +65,7 @@ def _erase_report_range(db, ref, after, through, live, retired):
     statuses = db.execute("DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id IN "
         f"(SELECT message_id FROM nlp_report_sources WHERE {bounds} LIMIT ?) RETURNING status",
         (ref, *params, PAGE_SIZE)).fetchall()
-    if statuses:
-        db.execute("UPDATE nlp_report_state SET publication_id=?,publication_revision=publication_revision+1,"
-                   "earliest_expiry=(SELECT min(valid_until) FROM nlp_report_sources WHERE account_ref=?),"
-                   "invalid_count=invalid_count-? WHERE account_ref=?",
-                   (uuid4().hex, ref, sum(row[0] == 'invalid' for row in statuses), ref))
+    _publish_retraction(db, ref, statuses)
     if len(statuses) == PAGE_SIZE:
         return True
     if (db.execute("SELECT 1 FROM nlp_report_sources WHERE " + bounds + " LIMIT 1", params).fetchone()
@@ -78,6 +74,14 @@ def _erase_report_range(db, ref, after, through, live, retired):
                             "AND s.message_id=f.message_id) LIMIT 1", params_in_window).fetchone()):
         raise ValueError("nlp_erasure_retry")
     return False
+
+
+def _publish_retraction(db, ref, statuses):
+    if statuses:
+        db.execute("UPDATE nlp_report_state SET publication_id=?,publication_revision=publication_revision+1,"
+                   "earliest_expiry=(SELECT min(valid_until) FROM nlp_report_sources WHERE account_ref=?),"
+                   "invalid_count=invalid_count-? WHERE account_ref=?",
+                   (uuid4().hex, ref, sum(row[0] == 'invalid' for row in statuses), ref))
 
 
 class FindingsErasure:
@@ -106,7 +110,8 @@ class FindingsErasure:
                 raise ValueError("nlp_erasure_retry")
             yield db
 
-    def step(self, account_id, target_revision, *, account_wide, deadline=None, acknowledge_absence=None):
+    def step(self, account_id, target_revision, *, account_wide, deadline=None, acknowledge_absence=None,
+             startup=False):
         deadline = deadline if deadline is not None else time.monotonic() + 5.0
         check_deadline(deadline)
         ref = account_ref(account_id)
@@ -153,6 +158,10 @@ class FindingsErasure:
         if state["account_wide"] != int(account_wide):
             raise ValueError("nlp_erasure_target_changed")
         if state["phase"] == "scan":
+            if startup and state["cursor"] == "[]":
+                receipt = self._erase_tracked_message(account_id, state, deadline)
+                if receipt is not None:
+                    return receipt
             self._scan(account_id, state, deadline)
             return None
         if state["phase"] != "erase":
@@ -163,6 +172,96 @@ class FindingsErasure:
     def _receipt(db, ref, target, covered):
         store = db.execute("SELECT store_id FROM projection_store_identity WHERE singleton=1").fetchone()[0]
         return dict(account_ref=ref, target_revision=target, store_identity=store, account_revision=covered)
+
+    def _tracked_message(self, account, target, store, report, queue):
+        from app.analytics.nlp_report_maintenance import CONTRACT, ReportMaintenance, effective_selection, verify_tracking
+
+        with self.source.history.database.read_snapshot() as db:
+            verify_tracking(db, None)
+            pair = ReportMaintenance._pair(db)
+            selection, _ = effective_selection(db, account, pair[2])
+            heads = db.execute("SELECT * FROM analytics_change_heads WHERE creator_account_id=?", (account,)).fetchone()
+            barrier = db.execute(
+                """SELECT scope_key FROM deletion_barriers
+                   WHERE creator_account_id=? AND deletion_revision=? AND scope_kind='message'""",
+                (account, target),
+            ).fetchone()
+            if heads is None or barrier is None:
+                return None
+            if (not report['complete'] or report['invalid_count'] or report['availability'] != 'available'
+                    or report['contract'] != CONTRACT or report['queue_completion_revision'] is not None
+                    or (report['canonical_store_id'], report['pair_incarnation']) != pair[:2]
+                    or (report['selection_version'], report['selection_state'], report['enrollment_id'],
+                        report['profile_sha256'], report['selection_installation_id']) != selection
+                    or report['applied_change_revision'] != heads['findings_applied_revision']
+                    or report['applied_contribution_revision'] != heads['contribution_revision']
+                    or not queue['initialized'] or queue['sweep'] != 'null' or queue['receipts'] != '[]'
+                    or queue['canonical_pair'] != encoded(pair).decode()
+                    or queue['selection'] != encoded(selection).decode()
+                    or queue['applied_revision'] != queue['covered_revision']
+                    or queue['applied_revision'] != heads['queue_ack_revision']
+                    or queue['store_id'] != store or heads['queue_store_id'] != store
+                    or heads['findings_store_id'] != store or heads['queue_retirement_pending']
+                    or heads['dirty_count'] != 1 or heads['queue_dirty_count'] != 1):
+                return None
+            message = barrier[0]
+            scopes = [tuple(row) for row in db.execute(
+                """SELECT consumer,scope_kind,scope_key,last_change_revision FROM analytics_dirty_scopes
+                   WHERE creator_account_id=? ORDER BY consumer LIMIT 3""", (account,),
+            )]
+            if scopes != [('findings', 'message', message, heads['change_revision']),
+                          ('queue', 'message', message, heads['queue_revision'])]:
+                return None
+            if (heads['change_revision'] <= heads['findings_applied_revision']
+                    or heads['queue_revision'] <= heads['queue_ack_revision']
+                    or db.execute("""SELECT 1 FROM account_messages
+                                     WHERE creator_account_id=? AND message_id=? AND is_deleted=0""",
+                                  (account, message)).fetchone()):
+                return None
+            return message
+
+    def _erase_tracked_message(self, account, state, deadline):
+        """Use both consumer receipts when tracking proves a single deleted source changed."""
+        from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
+
+        ref = state['account_ref']
+        identity = self.source.erasure_source_identity(account)
+        with self.database.read_snapshot() as db:
+            store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
+            report = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
+            queue = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
+        if report is None or queue is None:
+            return None
+        report, queue = dict(report), dict(queue)
+        try:
+            message = self._tracked_message(account, state['target_revision'], store, report, queue)
+        except ReportMaintenanceRefused:
+            return None
+        if message is None or identity != self.source.erasure_source_identity(account):
+            return None
+        check_deadline(deadline)
+        with self._write(state) as db:
+            now = self.clock().timestamp()
+            current_report = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
+            current_queue = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
+            if (dict(current_report or ()) != report or dict(current_queue or ()) != queue
+                    or db.execute('SELECT 1 FROM nlp_report_sources WHERE account_ref=? AND (valid_until<=? '
+                                  'OR (message_id=? AND contribution_id IS NOT NULL)) LIMIT 1',
+                                  (ref, now, message)).fetchone()
+                    or db.execute('SELECT 1 FROM nlp_sources WHERE account_ref=? '
+                                  'AND (queue_valid_until IS NULL OR queue_valid_until<=?) LIMIT 1',
+                                  (ref, now)).fetchone()):
+                return None
+            statuses = db.execute('DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=? RETURNING status',
+                                  (ref, message)).fetchall()
+            _publish_retraction(db, ref, statuses)
+            db.execute('DELETE FROM nlp_sources WHERE account_ref=? AND message_id=?', (ref, message))
+            db.execute('DELETE FROM nlp_jobs WHERE account_ref=? AND NOT EXISTS ('
+                       'SELECT 1 FROM nlp_sources s WHERE s.account_ref=nlp_jobs.account_ref '
+                       'AND s.source_ref=nlp_jobs.source_ref AND s.source_version=nlp_jobs.source_version)', (ref,))
+            if identity != self.source.erasure_source_identity(account):
+                raise ValueError('nlp_erasure_source_changed')
+            return self._finish(db, state, deadline)
 
     def _retired_members(self, account, ref, live):
         # A still-live sibling may have lost its entire multi-message contribution.
@@ -283,31 +382,33 @@ class FindingsErasure:
                     (ref, ref, *args, PAGE_SIZE))
                 if removed.rowcount == PAGE_SIZE:
                     return None
-            # A sweep or an unacknowledged receipt can name a deleted message.
-            db.execute("DELETE FROM nlp_queue_positions WHERE account_ref=?", (ref,))
-            if state["account_wide"]:
-                db.execute(
-                    "INSERT INTO nlp_epoch_ledger SELECT account_ref,selection_epoch FROM nlp_accounts WHERE account_ref=? "
-                    "ON CONFLICT(account_ref) DO UPDATE SET selection_epoch=max(selection_epoch,excluded.selection_epoch)",
-                    (ref,),
-                )
-                db.execute("DELETE FROM nlp_accounts WHERE account_ref=?", (ref,))
-                if _has_payload(db, ref):
-                    return None
-            else:
-                db.execute(
-                    "UPDATE nlp_jobs SET state='pending',owner=NULL,expires_at=NULL WHERE account_ref=? AND state='running'",
-                    (ref,),
-                )
-                db.execute(
-                    "UPDATE nlp_accounts SET scan_complete=0 "
-                    "WHERE account_ref=?", (ref,))
-            check_deadline(deadline)
-            covered = max(state["covered_account_revision"], state["account_wide"])
-            receipt = self._receipt(db, ref, state["target_revision"], covered)
+            return self._finish(db, state, deadline)
+
+    def _finish(self, db, state, deadline):
+        ref = state["account_ref"]
+        # A sweep or an unacknowledged receipt can name a deleted message.
+        db.execute("DELETE FROM nlp_queue_positions WHERE account_ref=?", (ref,))
+        if state["account_wide"]:
             db.execute(
-                "UPDATE nlp_erasure_state SET phase='complete',cursor='[]',identity='',due_at=NULL,"
-                "receipt=?,covered_account_revision=? WHERE account_ref=?",
-                (encoded(receipt).decode(), covered, ref),
+                "INSERT INTO nlp_epoch_ledger SELECT account_ref,selection_epoch FROM nlp_accounts WHERE account_ref=? "
+                "ON CONFLICT(account_ref) DO UPDATE SET selection_epoch=max(selection_epoch,excluded.selection_epoch)",
+                (ref,),
             )
+            db.execute("DELETE FROM nlp_accounts WHERE account_ref=?", (ref,))
+            if _has_payload(db, ref):
+                return None
+        else:
+            db.execute(
+                "UPDATE nlp_jobs SET state='pending',owner=NULL,expires_at=NULL WHERE account_ref=? AND state='running'",
+                (ref,),
+            )
+            db.execute("UPDATE nlp_accounts SET scan_complete=0 WHERE account_ref=?", (ref,))
+        check_deadline(deadline)
+        covered = max(state["covered_account_revision"], state["account_wide"])
+        receipt = self._receipt(db, ref, state["target_revision"], covered)
+        db.execute(
+            "UPDATE nlp_erasure_state SET phase='complete',cursor='[]',identity='',due_at=NULL,"
+            "receipt=?,covered_account_revision=? WHERE account_ref=?",
+            (encoded(receipt).decode(), covered, ref),
+        )
         return receipt

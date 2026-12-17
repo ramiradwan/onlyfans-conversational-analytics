@@ -59,6 +59,7 @@ class _DefaultRuntimeConfiguration:
     findings_navigation: NavigationRegistry | None
     canonical_database: CanonicalSQLite | None = None
     dependencies: DependencyConfiguration | None = None
+    require_startup_validation: bool = False
 
 
 _RUNTIMES: dict[int, AnalyticsRuntime] = {}
@@ -100,6 +101,7 @@ def configure_default_analytics_runtime(
     findings: FindingsConfiguration | None = None,
     findings_navigation: NavigationRegistry | None = None,
     dependencies: DependencyConfiguration | None = None,
+    require_startup_validation: bool = False,
 ) -> AnalyticsRuntime:
     """Configure the default runtime from bootstrap-owned dependencies."""
 
@@ -128,6 +130,7 @@ def configure_default_analytics_runtime(
         findings=findings,
         findings_navigation=findings_navigation,
         dependencies=dependencies,
+        require_startup_validation=require_startup_validation,
     )
     global _DEFAULT_CONFIGURATION, _STARTUP_TASK, _STARTUP_TASK_SOURCE_KEY
     with _RUNTIME_LOCK:
@@ -205,6 +208,8 @@ def _runtime_for_source_locked(
     if existing is not None and not _abort_runtime(existing):
         raise ProjectionCoordinatorClosed()
     pipeline = _build_pipeline(source, configuration=configuration)
+    if configuration is not None and configuration.backend == "sqlite" and configuration.require_startup_validation:
+        pipeline.projections.require_startup_validation()
     findings = None
     if configuration is not None and configuration.findings is not None:
         def authorize(account):
@@ -277,7 +282,7 @@ def analytics_pipeline(
 
 
 def reconcile_findings_erasure(
-    account_id, target_revision, *, account_wide, deadline=None, acknowledge_absence=None
+    account_id, target_revision, *, account_wide, deadline=None, acknowledge_absence=None, startup=False
 ):
     """Use the existing storage owner without activating optional analysis."""
     from app.analytics.opaque_refs import account_ref
@@ -306,7 +311,7 @@ def reconcile_findings_erasure(
         return FindingsErasure(
             runtime.source, store, clock=runtime.pipeline._retention_clock
         ).step(
-            account_id, target_revision, account_wide=account_wide, deadline=deadline
+            account_id, target_revision, account_wide=account_wide, deadline=deadline, startup=startup
         )
 
 
@@ -316,14 +321,17 @@ def projection_scheduler(
     return analytics_runtime(source).scheduler
 
 
-async def start_default_analytics_runtime() -> InProcessProjectionScheduler:
+async def start_default_analytics_runtime(*, defer_rebuild: bool = False) -> InProcessProjectionScheduler:
     """Start the configured scheduler and recover projections."""
 
     runtime = analytics_runtime()
     if runtime.questions is not None:
         runtime.questions.start()
     scheduler = runtime.scheduler
-    await scheduler.start(recover=True)
+    if defer_rebuild:
+        await scheduler.start(recover=True, defer_rebuild=True)
+    else:
+        await scheduler.start(recover=True)
     if runtime.dependencies is not None:
         runtime.dependencies.start()
     if runtime.findings is not None:
@@ -331,24 +339,21 @@ async def start_default_analytics_runtime() -> InProcessProjectionScheduler:
     return scheduler
 
 
+def startup_services_bound(runtime: AnalyticsRuntime) -> bool:
+    return all(service is None or service.bound for service in (runtime.dependencies, runtime.findings))
+
+
 def launch_default_analytics_runtime() -> asyncio.Task[None]:
     """Launch derived-state recovery."""
 
     global _STARTUP_TASK, _STARTUP_TASK_SOURCE_KEY
-    scheduler = projection_scheduler()
+    projection_scheduler()
     if _STARTUP_TASK is not None and not _STARTUP_TASK.done():
         return _STARTUP_TASK
 
     async def start() -> None:
-        runtime = analytics_runtime()
-        if runtime.questions is not None:
-            runtime.questions.start()
         try:
-            await scheduler.start(recover=True)
-            if runtime.dependencies is not None:
-                runtime.dependencies.start()
-            if runtime.findings is not None:
-                runtime.findings.start(scheduler)
+            await start_default_analytics_runtime()
         except (ProjectionCoordinatorClosed, ProjectionStorageUnavailable):
             LOGGER.warning(
                 "analytics_scheduler_event "

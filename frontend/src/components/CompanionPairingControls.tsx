@@ -8,17 +8,20 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 
 import { BrowserExtensionControls } from './BrowserExtensionControls';
 import { Panel, quietNoteSx, SectionHeader, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
-import { OnboardingStatus } from './ui/OnboardingCard';
-import { ReservedRegion } from './ui/ReservedRegion';
-import { usePermissions } from '../hooks/usePermissions';
-import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import {
   companionPairingApi,
   type CompanionPairingAction,
   type CompanionPairingApi,
   type CompanionPairingStatus,
 } from '../services/companionPairingApi';
+import { startupCopy } from '../services/startupCopy';
+import { OnboardingStatus } from './ui/OnboardingCard';
+import { ReservedRegion } from './ui/ReservedRegion';
+import { StartupStatus } from './ui/StartupStatus';
+import { usePermissions } from '../hooks/usePermissions';
+import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import { desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens } from '../theme';
 import {
@@ -41,6 +44,7 @@ function remainingLabel(seconds: number): string {
 }
 
 interface PairingListFeedback {
+  unavailable: boolean;
   failed: boolean;
   busy: boolean;
   retry: () => void;
@@ -280,6 +284,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
           : status.state === 'revoked' ? 'This browser extension was disconnected.'
             : status.state === 'declined' ? 'Connection declined.'
               : 'Connection cancelled.' : starting && !manualRecovery && !pairingFeedback ? 'Waiting for the extension…' : null;
+  const unavailable = listFeedback?.unavailable || browserFeedback === startupCopy.inbox.unavailable;
   const feedback = [...new Set([
     browserFeedback,
     listFeedback?.failed ? "Connected extensions couldn't be checked." : null,
@@ -351,7 +356,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
           sx={{ minHeight: '1.25rem', flexWrap: 'wrap', alignItems: 'flex-start' }}>
           {attemptFeedback && <Typography data-region-content variant="body2" role="status"
             sx={{ color: 'text.secondary', lineHeight: '1.25rem', overflowWrap: 'anywhere' }}>{attemptFeedback}</Typography>}
-          {feedback && <Button data-region-content size="small" onClick={() => setShowFeedback(true)}
+          {unavailable ? <StartupStatus message={startupCopy.inbox.unavailable} /> : feedback && <Button data-region-content size="small" onClick={() => setShowFeedback(true)}
             sx={{ minWidth: 0, minHeight: '1.25rem', p: 0, lineHeight: '1.25rem', color: 'text.secondary' }}>Browser alert</Button>}
         </Stack>
       </Box>
@@ -456,7 +461,8 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onCou
   const operation = useRef<AbortController | null>(null);
   const { isCreator } = usePermissions();
   const retry = useCallback(() => setRevision((value) => value + 1), []);
-  useEffect(() => { onFeedback({ failed, busy, retry }); }, [failed, busy, retry, onFeedback]);
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => { onFeedback({ failed, unavailable, busy, retry }); }, [failed, unavailable, busy, retry, onFeedback]);
   useEffect(() => () => onFeedback(null), [onFeedback]);
   const browser = useSyncExternalStore(
     bridgeTransportStore.subscribe,
@@ -494,14 +500,18 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onCou
     setBusy(true);
     setConfirming(null);
     try {
+      setUnavailable(false);
       await api.revoke(pin.pairing_id, pin.version, controller.signal);
       if (controller.signal.aborted) return;
       const next = pins.filter((value) => value.pairing_id !== pin.pairing_id);
       setPins(next);
       onCount(next.length);
       setFailed(false);
-    } catch { if (!controller.signal.aborted) setFailed(true); }
-    finally { if (!controller.signal.aborted) setBusy(false); }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof InboxCommandRefused && error.reason === 'unavailable') setUnavailable(true);
+      else setFailed(true);
+    } finally { if (!controller.signal.aborted) setBusy(false); }
   };
   useEffect(() => {
     onMenu(pins.length === 0 ? null : pins.map((pin, index) => ({

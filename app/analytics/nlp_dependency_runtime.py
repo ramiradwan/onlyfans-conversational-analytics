@@ -203,6 +203,10 @@ class DependencyRuntime:
     def binding(self):
         return self._binding
 
+    @property
+    def bound(self) -> bool:
+        return self._binding is not None and not self._failed and not self._stopping
+
     def bind(self, *, before_start=None, before_clear=None):
         with self._lock:
             if self._stopping:

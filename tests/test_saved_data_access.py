@@ -1,5 +1,6 @@
 """OFF-04. Prove the saved-data authority cannot mint a full-runtime session."""
 from datetime import timedelta
+from functools import partial
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -99,6 +100,23 @@ def test_saved_owner_can_view_export_delete_beyond_grace(workspace, monkeypatch)
     store.revoke(RevocationKey(RevocationScopeType.WEBAUTHN_CREDENTIAL, CREDENTIAL_ID), reason="owner removed passkey")
     assert client.post(api + "/export", headers=csrf).status_code == 403
     assert client.post(api + "/login/begin").status_code == 403
+
+
+def test_export_uses_the_retention_clock(workspace, monkeypatch):
+    client, _, key, clock = workspace
+    monkeypatch.setattr(saved_data, "CreatorVaultExporter", partial(
+        saved_data.CreatorVaultExporter, clock=lambda: clock[0] + timedelta(days=400),
+    ))
+    api = saved_data.PREFIX
+    challenge = client.post(api + "/login/begin").json()["challenge"]
+    signed = client.post(api + "/login/finish", json=_authentication_payload(key, challenge, counter=2))
+    assert signed.status_code == 200
+    csrf = {"x-csrf-token": signed.json()["csrf_token"]}
+
+    export = client.post(api + "/export", headers=csrf)
+    assert export.status_code == 200
+    assert len(export.json()["messages"]) == 2
+    assert export.json()["manifest"]["generated_at"] == clock[0].isoformat()
 
 
 def test_challenges_are_bound_to_their_purpose_and_original_key(workspace):

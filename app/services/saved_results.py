@@ -1,8 +1,5 @@
 """Read committed local analysis through its ordinary source and retention checks."""
-from app.analytics.factory import create_contribution_reader
 from app.persistence.committed_results import ResultReader
-from app.persistence.text_analysis_authority import TextAnalysisAuthorityStore
-from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.security.runtime_policy import AuthContext, IdentityAccountAuthority, RuntimePolicy
 
 
@@ -15,6 +12,8 @@ def saved_result_page(database, owner, after=""):
 
 
 def saved_result_document(database, authentication, auth_db, owner, identifier, kind):
+    from app.analytics.factory import create_contribution_reader
+
     # The existing readers require an immutable identity scope. It carries zero
     # execution references and exists only inside this verified read operation.
     policy = RuntimePolicy(
@@ -26,6 +25,9 @@ def saved_result_document(database, authentication, auth_db, owner, identifier, 
     reader = create_contribution_reader(database, clock=authentication._now)
     if kind == "Full":
         return reader.export_document(identifier, policy=policy)
+    from app.persistence.text_analysis_authority import TextAnalysisAuthorityStore
+    from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
+
     preview = TextAnalysisPreviewStore(reader)
     with database.transaction() as db:
         output = preview.read_shown_in(db, identifier, policy=policy)

@@ -5,6 +5,7 @@ import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
 import { readRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
 import { ReadingRate } from '../analytics/recurringReadingRate';
+import { analyticsDeadline } from '../services/startupReadiness';
 import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore } from '../store/transportStore';
@@ -120,7 +121,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
       retryPage.current = null;
       const attempt = new AbortController();
       const finish = () => {
-        clearTimeout(timer);
+        cancelDeadline();
         controller.signal.removeEventListener('abort', cancel);
       };
       const cancel = () => {
@@ -132,7 +133,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         cancel();
         if (!controller.signal.aborted) { setFirst(null); retryPage.current = load; }
       };
-      const timer = setTimeout(failed, 12_000);
+      const cancelDeadline = analyticsDeadline(failed);
       controller.signal.addEventListener('abort', cancel, { once: true });
       void (async () => {
         if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;

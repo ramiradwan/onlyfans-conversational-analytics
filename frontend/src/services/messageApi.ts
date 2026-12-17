@@ -1,3 +1,4 @@
+import { readStoreData } from './startupReadiness';
 import type { MessagePageResponse } from '../protocol';
 import {
   array,
@@ -75,7 +76,7 @@ export function createMessageApi(options: MessageApiOptions = {}): MessageApi {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
         throw new MessageApiError('Message page size must be between 1 and 100.');
       }
-      const response = await request(endpoint(baseUrl, conversationId, before, limit), {
+      const response = await readStoreData('inbox', request, endpoint(baseUrl, conversationId, before, limit), {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' },
         method: 'GET',

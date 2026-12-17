@@ -279,13 +279,31 @@ async def _serve_fixture(selected):
     if len(positions) != 1:
         raise RuntimeError('text_analysis_fixture_shutdown_handler_unavailable')
     original_shutdown = callbacks[positions[0]]
+    original_history = application._start_durable_history
+    original_transport = application.new_transport
+    original_activate = application.activate_runtime
+    original_refresh = application.start_grant_refresh
+    owner = None
+
+    async def start_fixture_history(cancel):
+        await original_history(cancel, analytics_after_bridge=True)
+
+    def fixture_transport(repositories):
+        nonlocal owner
+        owner = install_fixture(application, _fixture_paths, selected, _fixture_marker)
+        original_activate()
+        owner.refresh.start()
+        return original_transport(repositories)
+
     async def observed_shutdown(*args, **kwargs):
         _shutdown_phase("application_shutdown_entered")
         result = await original_shutdown(*args, **kwargs)
         _shutdown_phase("application_shutdown_returned")
         return result
     callbacks[positions[0]] = observed_shutdown
-    owner = install_fixture(application, _fixture_paths, selected, _fixture_marker)
+    application._start_durable_history = start_fixture_history
+    application.new_transport = fixture_transport
+    application.activate_runtime = application.start_grant_refresh = lambda: None
     server = _FixtureServer(uvicorn.Config(app, host='127.0.0.1', port=17871,
         workers=1, access_log=False, log_level='warning', loop=uvicorn_loop()))
     command = {'valid': False}
@@ -305,7 +323,12 @@ async def _serve_fixture(selected):
             await server.serve()
             _shutdown_phase("server_returned")
         finally:
-            drained = await owner.close()
+            callbacks[positions[0]] = original_shutdown
+            application._start_durable_history = original_history
+            application.new_transport = original_transport
+            application.activate_runtime = original_activate
+            application.start_grant_refresh = original_refresh
+            drained = owner is not None and await owner.close()
             _shutdown_phase("owner_close_returned")
             reader.join(timeout=1)
     if (reader.is_alive() or not command['valid'] or not drained

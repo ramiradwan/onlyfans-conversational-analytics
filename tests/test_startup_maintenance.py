@@ -386,3 +386,34 @@ raise SystemExit(1)
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 43 and "configured_graph=False" in result.stdout, result.stderr
     assert snapshot(tmp_path) == before
+def test_current_retained_history_validation_can_run_at_its_store_gate(tmp_path, monkeypatch):
+    from app.persistence.auth import SQLiteAuthenticationStore
+    from app.persistence.factory import create_canonical_repositories
+    from app.persistence.migrations import MigrationRunner
+    from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores
+
+    canonical = tmp_path / "canonical.sqlite3"
+    projection = tmp_path / "projections.sqlite3"
+    auth = tmp_path / "auth.sqlite3"
+    SQLiteAuthenticationStore(auth)
+    create_canonical_repositories("sqlite", canonical_path=canonical, projection_path=projection)
+    stores = (
+        UpgradeStore(auth.name, "auth", Path("app/persistence/auth_sql")),
+        UpgradeStore(canonical.name, "canonical", Path("app/persistence/sql")),
+        UpgradeStore(projection.name, "projection", Path("app/persistence/projection_sql")),
+    )
+    checked = []
+    original = MigrationRunner._validate_database
+
+    def record(connection):
+        checked.append(Path(connection.execute("PRAGMA database_list").fetchone()[2]).name)
+        original(connection)
+
+    monkeypatch.setattr(MigrationRunner, "_validate_database", staticmethod(record))
+    deferred = {}
+    assert maintain_existing_stores(tmp_path, stores, release_id="synthetic", deferred_checks=deferred) is False
+    assert checked == [auth.name]
+    assert set(deferred) == {canonical.name, projection.name}
+    for path in (canonical, projection):
+        deferred[path.name]()
+    assert checked == [auth.name, canonical.name, projection.name]

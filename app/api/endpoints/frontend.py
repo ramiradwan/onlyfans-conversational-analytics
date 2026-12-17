@@ -27,7 +27,7 @@ from app.api.security import (
     csrf_token,
     get_runtime_policy,
 )
-from app.bootstrap import transport_manager
+from app.transport.manager import InMemoryTransportManager
 from app.security.runtime_policy import RuntimePolicy
 
 router = APIRouter(tags=["Frontend"])
@@ -192,7 +192,7 @@ async def serve_frontend(
         "BRIDGE_AUTH_TICKET": (
             None
             if identity is None
-            else transport_manager.issue_bridge_ticket(
+            else InMemoryTransportManager.issue_bridge_ticket(
                 principal_id=identity.principal_id,
                 creator_account_id=identity.creator_account_id,
                 role=identity.role,

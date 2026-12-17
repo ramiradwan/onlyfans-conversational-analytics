@@ -4,6 +4,7 @@ import { Link as RouterLink } from 'react-router-dom';
 
 import type { RecurringMentionsClient } from '../../analytics/recurringMentions';
 import { useRecurringAccess, useRecurringReport } from '../../hooks/useRecurringReport';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { nlpDependenciesApi, reportModelProgress, type ReportModelProgress } from '../../services/nlpDependenciesApi';
 import { reportProgressPresentation } from '../analytics/reportProgressPresentation';
 
@@ -31,6 +32,8 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
     return () => { controller.abort(); clearTimeout(timer); };
   }, [profile]);
   const report = useRecurringReport(account, scope, profile, client, checkAccess, false);
+  const startup = useStartupMessage('report');
+  if (startup) return null;
   const summary = reportProgressPresentation(files, report);
   // Progress needs an enabled or paused enrollment. Without verified progress, a failed read shows its error.
   if (!report.current && report.kind !== 'error') return null;

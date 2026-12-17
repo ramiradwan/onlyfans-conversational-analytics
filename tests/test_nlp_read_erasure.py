@@ -88,3 +88,49 @@ def test_expiry_restarts_a_partial_scan_and_preserves_surviving_support(scan):
             assert {r[0] for r in db.execute('SELECT message_id FROM ' + table)} == {'a2', 'a4'}
         assert not db.execute("SELECT 1 FROM nlp_report_findings WHERE message_id IN ('a1','a3')").fetchone()
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
+
+
+@pytest.mark.parametrize('fault', [None, 'queue-revision', 'findings-revision', 'receipts-false',
+                                   'receipts-null', 'receipts-invalid', 'sweep-false', 'sweep-invalid'])
+def test_startup_message_erasure_requires_both_consumer_receipts(env, monkeypatch, fault):
+    x = env(messages=MESSAGES[:4])
+    assert x.runner.process_batch(ACCOUNT, maximum=1)
+    maintained(x, x.cut)
+    with x.f.stores.database.read() as db:
+        reports = list(db.execute('SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'))
+    deleted = next(row[0] for row in reports if row[1] is None)
+    expected = [tuple(row) for row in reports if row[0] != deleted]
+    retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    target = retention.delete_message(ACCOUNT, deleted)
+    owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.f.clock.now)
+    assert owner.step(ACCOUNT, target, account_wide=0, startup=True) is None
+    if fault:
+        mutations = {
+            'queue-revision': "UPDATE nlp_queue_positions SET applied_revision=applied_revision-1",
+            'findings-revision': "UPDATE nlp_report_state SET applied_change_revision=applied_change_revision-1",
+            'receipts-false': "UPDATE nlp_queue_positions SET receipts='false'",
+            'receipts-null': "UPDATE nlp_queue_positions SET receipts='null'",
+            'receipts-invalid': "UPDATE nlp_queue_positions SET receipts='['",
+            'sweep-false': "UPDATE nlp_queue_positions SET sweep='false'",
+            'sweep-invalid': "UPDATE nlp_queue_positions SET sweep='['",
+        }
+        with x.f.stores.database.transaction() as db:
+            db.execute(mutations[fault])
+    old_scan = owner._scan
+    scans = []
+
+    def scan(account, state, deadline):
+        scans.append(1)
+        return old_scan(account, state, deadline)
+
+    monkeypatch.setattr(owner, '_scan', scan)
+    receipt = owner.step(ACCOUNT, target, account_wide=0, startup=True)
+    if fault is None:
+        assert not scans and receipt['target_revision'] == target
+        with x.f.stores.database.read() as db:
+            assert [tuple(row) for row in db.execute(
+                'SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'
+            )] == expected
+            assert not db.execute('SELECT 1 FROM nlp_sources WHERE message_id=?', (deleted,)).fetchone()
+    else:
+        assert scans and receipt is None, 'invalid receipt took the startup shortcut'

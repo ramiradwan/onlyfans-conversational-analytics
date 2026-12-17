@@ -180,8 +180,10 @@ def run_brain() -> int:
             return 1
         from app.onboarding import timing
         timing.record_to(state.root)
+        history_checks = {}
         try:
-            admit_retained_schemas(state, should_cancel=status.cancelled, on_phase=status.maintenance_phase)
+            admit_retained_schemas(state, should_cancel=status.cancelled, on_phase=status.maintenance_phase,
+                                   deferred_checks=history_checks)
         except StartupRefused:
             if stopped.is_set():
                 return 1
@@ -194,6 +196,8 @@ def run_brain() -> int:
         # The supervisor still bounds validating to 300 s and all startup to 900 s.
         with status.heartbeats():
             application = select_brain_application(provisioning_completion_exit=complete_setup)
+            if history_checks:
+                application.state.retained_history_checks = history_checks
             if stopped.is_set():
                 return 1
 
@@ -203,15 +207,20 @@ def run_brain() -> int:
                 from app.packaged_transition import SetupRuntimeTransition
 
                 async def load_runtime():
+                    checks = {}
+
                     def validate():
                         configured = inspect_retained_state(state.root)
                         if configured.mode != "configured":
                             raise StartupRefused("retained_configuration_missing")
-                        admit_retained_schemas(configured, should_cancel=stopped.is_set)
+                        admit_retained_schemas(configured, should_cancel=stopped.is_set, deferred_checks=checks)
                         if stopped.is_set():
                             raise StartupRefused("startup_cancelled")
                     await asyncio.to_thread(validate)
-                    return select_brain_application()
+                    application = select_brain_application()
+                    if checks:
+                        application.state.retained_history_checks = checks
+                    return application
 
                 transition = SetupRuntimeTransition(application,
                     load_runtime=load_runtime, exit_for_restart=request_exit)

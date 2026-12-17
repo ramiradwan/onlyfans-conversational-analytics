@@ -28,7 +28,7 @@ class DerivedDeletionService:
             monotonic,
         )
 
-    def reconcile(self, account_id):
+    def reconcile(self, account_id, *, startup_cancel=None):
         target = self.operations.target(account_id)
         if target is None:
             return True
@@ -44,9 +44,11 @@ class DerivedDeletionService:
                 json.dumps(value, sort_keys=True, separators=(",", ":")),
             )
 
+        startup_options = {} if startup_cancel is None else {'startup': True}
         for _ in range(self.max_steps):
             if (
-                self.monotonic() >= deadline
+                (startup_cancel is not None and startup_cancel())
+                or self.monotonic() >= deadline
                 or self.operations.target(account_id) != target
             ):
                 return False
@@ -57,9 +59,10 @@ class DerivedDeletionService:
                     account_wide=wide,
                     deadline=deadline,
                     acknowledge_absence=acknowledge_absence,
+                    **startup_options,
                 )
             except ValueError as error:
-                if str(error) == "nlp_findings_deadline":
+                if str(error) in {"nlp_erasure_source_changed", "nlp_findings_deadline"}:
                     return False
                 raise
             if receipt is not None:
@@ -85,16 +88,19 @@ class DerivedDeletionService:
             json.dumps(receipt, sort_keys=True, separators=(",", ":")),
         )
 
-    async def finish(self, account_id, operation_id=None):
+    async def finish(self, account_id, operation_id=None, *, startup_cancel=None, background=False):
         failed = False
         try:
-            await self.project_committed(account_id)
+            if background:
+                await asyncio.wait_for(self.project_committed(account_id), self.budget_seconds)
+            else:
+                await self.project_committed(account_id)
         except Exception:
             failed = True
         try:
             from app.services.retention_maintenance import _owned
 
-            complete = await _owned(asyncio.to_thread(self.reconcile, account_id))
+            complete = await _owned(asyncio.to_thread(self.reconcile, account_id, startup_cancel=startup_cancel))
         except Exception:
             complete = False
             LOGGER.warning(
@@ -117,6 +123,10 @@ class DerivedDeletionService:
             )
         return self.operations.get(account_id, operation_id)
 
-    async def run_pending(self):
-        for account_id in self.operations.pending_accounts():
-            await self.finish(account_id)
+    async def run_pending(self, *, startup_cancel=None):
+        limit = 4 if startup_cancel is None else -1
+        accounts = await asyncio.to_thread(self.operations.pending_accounts, limit=limit)
+        for account_id in accounts:
+            if startup_cancel is not None and startup_cancel():
+                return
+            await self.finish(account_id, startup_cancel=startup_cancel, background=True)

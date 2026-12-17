@@ -1,6 +1,8 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
+import { useStartupMessage } from '../../hooks/useStartupMessage';
 
 import type { FindingsState, FindingsStore } from '../../store/findingsStore';
+import { StartupStatus } from '../ui/StartupStatus';
 
 const contextTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
@@ -17,6 +19,7 @@ export function MentionEvidenceDialog({ state, actions }: {
   state: Pick<FindingsState, 'source' | 'sourceLoading' | 'sourceError' | 'retrySource'> & Partial<Pick<FindingsState, 'sourceContext' | 'contextLoading' | 'contextError'>>;
   actions: Pick<FindingsStore['actions'], 'closeSource'> & Partial<Pick<FindingsStore['actions'], 'showContext'>>;
 }) {
+  const startup = useStartupMessage('report');
   const source = state.source;
   const span = source?.browser_span;
   return <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource}
@@ -26,7 +29,8 @@ export function MentionEvidenceDialog({ state, actions }: {
     <DialogContent dividers tabIndex={state.sourceContext ? 0 : undefined} sx={theme => ({ scrollbarGutter: 'stable',
       '& mark': { color: 'inherit', backgroundColor: `color-mix(in oklch, ${theme.vars.palette.chart.categorical7} 24%, transparent)` },
     })}>
-      {state.sourceLoading && <Typography role="status">Opening quote…</Typography>}
+      {startup && <StartupStatus message={startup} />}
+      {!startup && state.sourceLoading && <Typography role="status">Opening quote…</Typography>}
       {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
       {source && <Stack spacing={2}>
         <Typography>{source.direction === 'inbound' ? 'Received' : 'Sent'}{' \u00b7 '}{new Date(source.reference.sent_at).toLocaleString()}</Typography>
@@ -35,7 +39,7 @@ export function MentionEvidenceDialog({ state, actions }: {
         </Box>}
         <Typography variant="body2">Checked against the saved message when opened.{span && ' The highlight shows the exact phrase.'}</Typography>
         {actions.showContext && !state.sourceContext && <Button onClick={actions.showContext} disabled={state.contextLoading}>Show surrounding messages</Button>}
-        {state.contextLoading && <Typography role="status">Opening nearby messages…</Typography>}
+        {!startup && state.contextLoading && <Typography role="status">Opening nearby messages…</Typography>}
         {state.contextError && <Alert severity="warning">{state.contextError}</Alert>}
         {state.sourceContext && <Stack spacing={2} aria-label="Surrounding saved messages">
           <Typography variant="h6">Surrounding saved messages</Typography>

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timezone
 from statistics import mean
+from typing import TYPE_CHECKING
 
 from app.analytics.errors import (
     CanonicalAccountNotFound,
@@ -21,9 +22,7 @@ from app.analytics.metrics import (
     priority_score,
 )
 from app.analytics.opaque_refs import conversation_ref, message_ref
-from app.analytics.pipeline import CanonicalReadModelSource
 from app.analytics.provenance import stable_config_digest
-from app.analytics.runtime import AnalyticsRuntime, analytics_runtime
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
     AnalysisMode,
@@ -47,6 +46,16 @@ from app.models.insights import (
     TopicMetricsCollection,
     TopicMetricsResponse,
 )
+
+if TYPE_CHECKING:
+    from app.analytics.pipeline import CanonicalReadModelSource
+    from app.analytics.runtime import AnalyticsRuntime
+
+
+def analytics_runtime(source=None):
+    from app.analytics.runtime import analytics_runtime as configured_runtime
+
+    return configured_runtime(source)
 RESPONSE_TIME_REVISION = "response_time.baseline.v2"
 RESPONSE_TIME_PROVENANCE = MetricProvenance(
     metric_name="response_time",

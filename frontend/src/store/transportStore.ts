@@ -64,6 +64,7 @@ export interface ConversationMessageState {
 
 export interface BridgeTransportState {
   connection: BridgeConnectionState;
+  reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'>;
   creatorAccountId: string | null;
   session: BridgeSessionPayload | null;
   readModelState: ReadModelState;
@@ -108,7 +109,8 @@ export interface BridgeTransportStore {
   setSystem(system: SystemStatePayload): void;
   setCompanion(companion: CompanionStatePayload): void;
   setProtocolError(error: ProtocolErrorPayload): void;
-  markDisconnected(): void;
+  markDisconnected(holdStatus?: boolean): void;
+  endReconnectGrace(): void;
   reset(): void;
 }
 
@@ -375,6 +377,7 @@ export function createBridgeTransportStore(): BridgeTransportStore {
 
       publish({
         conversations,
+        reconnectGrace: undefined,
         analytics: cloneAnalytics(snapshot.analytics),
         coverage,
         projection,
@@ -674,8 +677,14 @@ export function createBridgeTransportStore(): BridgeTransportStore {
         connection: error.fatal ? 'error' : state.connection,
       });
     },
-    markDisconnected() {
+    endReconnectGrace() {
+      if (state.reconnectGrace) publish({ reconnectGrace: undefined });
+    },
+    markDisconnected(holdStatus = false) {
       publish({
+        reconnectGrace: holdStatus ? state.reconnectGrace ?? {
+          agent: state.agent, catchupFreshness: state.catchupFreshness,
+        } : undefined,
         connection: 'disconnected',
         session: null,
         readModelState: state.viewRevision === null ? 'empty' : 'degraded',

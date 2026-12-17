@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { inboxCommand, InboxCommandRefused } from './startupReadiness';
+
 const pairingId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const statusSchema = z.strictObject({
   pairing_id: pairingId,
@@ -99,6 +101,7 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
     path: string,
     body: object | undefined,
     signal?: AbortSignal,
+    send = request,
   ): Promise<unknown> => {
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -113,7 +116,7 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
       if (controller.signal.aborted) throw new CompanionPairingApiError('cancelled');
       const csrf = body === undefined ? null : csrfToken();
       if (body !== undefined && !csrf) throw new CompanionPairingApiError('csrf');
-      const response = await request(path, {
+      const response = await send(path, {
         method: body === undefined ? 'GET' : 'POST',
         credentials: 'same-origin',
         redirect: 'error',
@@ -131,7 +134,7 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
     } catch (error) {
       if (timedOut) throw new CompanionPairingApiError('timeout');
       if (signal?.aborted) throw new CompanionPairingApiError('cancelled');
-      if (error instanceof CompanionPairingApiError) throw error;
+      if (error instanceof CompanionPairingApiError || error instanceof InboxCommandRefused) throw error;
       // Neither native fetch errors nor parser diagnostics are a public API surface.
       throw new CompanionPairingApiError('response');
     } finally {
@@ -166,7 +169,8 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
     },
     async revoke(id, version, signal) {
       if (!pairingId.safeParse(id).success) throw new CompanionPairingApiError('request');
-      const value = parseStatus(await invoke(`/api/v1/companion/pins/${id}/revoke`, { version }, signal));
+      const value = parseStatus(await inboxCommand(request,
+        send => invoke(`/api/v1/companion/pins/${id}/revoke`, { version }, signal, send), signal));
       if (value.pairing_id !== id || value.state !== 'revoked') throw new CompanionPairingApiError('response');
       return value;
     },

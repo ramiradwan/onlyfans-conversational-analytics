@@ -15,11 +15,13 @@ import {
   Switch,
   TextField,
 } from '@mui/material';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { VaultRowsSkeleton } from './ui/Skeletons';
+import { StartupStatus } from './ui/StartupStatus';
 import { usePermissions } from '../hooks/usePermissions';
 import {
   creatorVaultApi as defaultCreatorVaultApi,
@@ -77,7 +79,10 @@ export function CreatorVaultControls({
   const [archiveChoice, setArchiveChoice] = useState<ArchiveChoice>('finite');
   const archiveTitleId = useId();
   const archiveChoiceId = useId();
-  useRevealHold(loading);
+  const startup = useStartupMessage('inbox');
+  const download = useRef<AbortController | null>(null);
+  useEffect(() => () => download.current?.abort(), [api, isCreator]);
+  useRevealHold(loading && !startup);
 
   useEffect(() => {
     if (!isCreator) {
@@ -145,8 +150,11 @@ export function CreatorVaultControls({
     setBusy(true);
     setError(null);
     setNotice(null);
+    const controller = new AbortController();
+    download.current = controller;
     try {
-      const document = await api.exportDocument();
+      const document = await api.exportDocument(controller.signal);
+      if (controller.signal.aborted) return;
       onDownload(document);
       const recovery = document.manifest.copy_domains.managed_recovery;
       setNotice(
@@ -155,8 +163,10 @@ export function CreatorVaultControls({
           : 'Download started.',
       );
     } catch {
+      if (controller.signal.aborted) return;
       setError("Your messages couldn't be downloaded. Try again.");
     } finally {
+      download.current = null;
       setBusy(false);
     }
   };
@@ -206,7 +216,7 @@ export function CreatorVaultControls({
       <Stack data-journey-state="desktop.stored_messages" spacing={0}>
         <SectionHeader icon={<Inventory2Outlined />} sx={{ pb: 1.5 }} summary="Saved only on this computer." title="Stored messages" />
 
-        {loading && <VaultRowsSkeleton />}
+        {loading && (startup ? <StartupStatus message={startup} /> : <VaultRowsSkeleton />)}
 
         {!loading && status !== null && (
           <>
@@ -262,11 +272,11 @@ export function CreatorVaultControls({
         {!loading && (
           <Box sx={{ display: 'flex', gap: 1 }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              <StatusLine
+              {startup ? <StartupStatus message={startup} /> : <StatusLine
                 id="vault-feedback"
                 tone={error ? 'error' : 'secondary'}
                 text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? "Deleting isn't finished. The messages are gone, but some of your numbers still include them." : null)}
-              />
+              />}
             </Box>
             {api.retryDeletion && status?.deletion_operation && (
               <Button sx={{ alignSelf: 'flex-start' }} color="inherit" disabled={busy} onClick={() => void retryDeletion()} size="small" variant="outlined">
@@ -303,7 +313,7 @@ export function CreatorVaultControls({
             ) : (
               daysField
             )}
-            <StatusLine id="archive-feedback" text={error} tone="error" />
+            {startup ? <StartupStatus message={startup} /> : <StatusLine id="archive-feedback" text={error} tone="error" />}
           </Stack>
         </DialogContent>
         <DialogActions>

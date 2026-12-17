@@ -5,6 +5,7 @@ import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceE
 import { findingsRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
+import { analyticsDeadline, readStoreData } from '../services/startupReadiness';
 
 export class FindingsClientError extends Error {
   constructor(readonly state: 'building' | 'unavailable' | 'error', message: string) { super(message); }
@@ -45,7 +46,7 @@ export async function readBoundedFindingsJson(response: Response, limitBytes = 1
   } finally { reader.releaseLock(); }
 }
 export async function readFindingsPublication(account: string, signal: AbortSignal) {
-  const response = await fetch(FINDINGS + '/publication', {
+  const response = await readStoreData('analytics', fetch, FINDINGS + '/publication', {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
   if (response.status === 503) {
@@ -70,9 +71,9 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
       const controller = new AbortController(); const abort = () => controller.abort();
       if (signal?.aborted) controller.abort();
       signal?.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(abort, 12_000);
+      const cancelDeadline = analyticsDeadline(abort);
       try {
-        const result = await fetcher(buildFindingsUrl(request), { method: 'GET', credentials: 'same-origin',
+        const result = await readStoreData('analytics', fetcher, buildFindingsUrl(request), { method: 'GET', credentials: 'same-origin',
           cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: controller.signal });
         const value = await readBoundedFindingsJson(result);
         if (!result.ok) {
@@ -92,7 +93,7 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
         if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
         if (error instanceof FindingsClientError || error instanceof FindingsContractError) throw error;
         throw new FindingsClientError('error', 'The app could not be reached.');
-      } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+      } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
     },
   };
 }

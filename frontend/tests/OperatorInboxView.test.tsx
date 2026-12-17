@@ -19,6 +19,7 @@ import type {
   StateSnapshotPayload,
 } from '../src/protocol';
 import type { MessageApi } from '../src/services/messageApi';
+import { recheck, startReadiness } from '../src/services/startupReadiness';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import OperatorInboxView from '../src/views/OperatorInboxView';
@@ -1050,13 +1051,15 @@ it.each([503, 404])('keeps an open quote and all rows when a background preview 
   } finally { fixture.dispose(); }
 });
 
-it('keeps loaded fan pages and scroll when the publication changes', async () => {
+it.each([false, true])('keeps loaded fan pages and scroll when the publication changes, hidden %s', async hidden => {
   const f = await reviewedSubjectsFixture();
   const next = { ...f.publication, publication_revision: f.publication.publication_revision + 1,
     publication_id: '11111111111141118111111111111111' };
   const continuations: string[] = [];
+  let stop: (() => void) | undefined;
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') return f.evidence(init);
+    if (url.endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', analytics: 'ready' });
     const publication = url.includes(next.publication_id) ? next : f.publication;
     const second = url.includes('row_cursor=');
     const spelling = publication === next ? 'MORE' : 'More';
@@ -1074,6 +1077,13 @@ it('keeps loaded fan pages and scroll when the publication changes', async () =>
     await screen.findByRole('heading', { name: 'More' });
     const pane = container.querySelector('[data-reserved-region="conversation-subjects-content"]')!;
     pane.scrollTop = 67;
+    if (hidden) {
+      await act(async () => { stop = startReadiness(vi.fn()); });
+      act(() => recheck('inbox', 'starting'));
+      const grid = pane.closest('[aria-busy="true"]')!;
+      expect(getComputedStyle(grid).display).not.toBe('none');
+      expect(getComputedStyle(grid).visibility).toBe('hidden');
+    }
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       const phrase = this.querySelector('h3')?.textContent;
       const top = !this.hasAttribute('data-subject') ? 50 : phrase === 'More' ? 45 : phrase === 'MORE' ? 90 : -100;
@@ -1082,17 +1092,44 @@ it('keeps loaded fan pages and scroll when the publication changes', async () =>
     act(() => f.analyticsStore.setState({ publication: next }));
     await waitFor(() => expect(continuations).toEqual([f.publication.publication_id, next.publication_id]));
     expect(pane.isConnected).toBe(true);
+    await screen.findByText('MORE');
+    if (stop) act(stop);
     await screen.findByRole('heading', { name: 'MORE' });
     rect.mockRestore();
     expect(pane.scrollTop).toBe(112);
     expect(screen.getAllByText('Nothing from you in the next 20 messages')).toHaveLength(2);
-  } finally { vi.restoreAllMocks(); f.dispose(); }
+  } finally { vi.restoreAllMocks(); f.dispose(); stop?.(); }
 });
 
 function narrowInbox() {
   vi.stubGlobal('matchMedia', (media: string) => ({ matches: media.includes('max-width'), media,
     addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn() }));
 }
+
+it('hides fan rows without moving focus from the back button while reopening', async () => {
+  const f = await reviewedSubjectsFixture();
+  narrowInbox();
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/startup/readiness')
+    ? Response.json({ inbox: 'ready', analytics: 'ready' }) : Response.json(f.saved)));
+  const stop = startReadiness(vi.fn());
+  try {
+    await act(async () => {});
+    f.analyticsStore.setState({ publication: f.publication });
+    f.render();
+    fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
+    fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
+    const heading = await screen.findByRole('heading', { name: 'Ping' });
+    const pane = heading.closest('[data-reserved-region="conversation-subjects-content"]')!;
+    const back = screen.getByRole('button', { name: 'Back to conversations' });
+    back.focus();
+    expect(getComputedStyle(pane).visibility).toBe('visible');
+    act(() => recheck('inbox', 'starting'));
+    expect(document.activeElement).toBe(back);
+    expect(getComputedStyle(back).visibility).toBe('visible');
+    expect(getComputedStyle(pane).visibility).toBe('hidden');
+    expect(pane.isConnected).toBe(true);
+  } finally { stop(); f.dispose(); }
+});
 
 it('keeps the toggle above the scrolling fan pane', async () => {
   const f = await reviewedSubjectsFixture();
@@ -1186,4 +1223,23 @@ it('cancels the old expiry and protects the replacement from a queued callback',
     await act(async () => f.finish());
     expect(await screen.findByText(/Nothing found in messages read/)).toBeTruthy();
   } finally { vi.restoreAllMocks(); f.dispose(); }
+});
+
+it('keeps focus on a conversation without announcing a stale unread count', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+    renderInbox(store, apiFor({ sample: page('sample', []) }), false);
+    const row = await screen.findByRole('button', { name: /Conversation with Example, 3 unread/ });
+    row.focus();
+    act(() => recheck('inbox', 'starting'));
+    expect(document.activeElement).toBe(row);
+    expect(row.getAttribute('aria-label')).toBe('Conversation with Example');
+    expect(getComputedStyle(within(row).getByText('3')).visibility).toBe('hidden');
+    expect(screen.getByRole('button', { name: 'Unread' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'All' })).toBeTruthy();
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
 });

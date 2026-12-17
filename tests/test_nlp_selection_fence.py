@@ -182,20 +182,34 @@ def test_enrollment_leaves_withdrawn_or_removed_only_by_a_new_selection(ready, s
 
 
 @pytest.mark.asyncio
-async def test_selection_after_account_erasure_never_reuses_the_erased_epoch(ready):
+async def test_selection_after_account_erasure_never_reuses_the_erased_epoch(ready, monkeypatch):
+    from app.analytics import nlp_erasure
     from tests.test_findings_erasure import delete_all, drain, resources as erasure
     fixture, findings = ready.fixture, ready.runner.findings
     bound = ready.resources.findings(ready.policy, ready.request).evidence_page.items[0].reference
     ref = account_ref(ACCOUNT)
     erased = findings.state(ACCOUNT)['selection_epoch']
-    _, _, service = erasure(fixture, max_steps=1)
+    neighbor = 'unaffected-account'
+    findings.select(neighbor, ready.profile)
+    neighbor_state = findings.state(neighbor)
+    cleanup, operations, service = erasure(fixture, max_steps=1)
     operation = delete_all(fixture)
     fixture.repositories.projection.catch_up(ACCOUNT)
+    target, account_revision = operations.target(ACCOUNT)
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
+    assert cleanup.step(ACCOUNT, target, account_wide=account_revision) is None
+    with pytest.raises(ValueError, match='nlp_erasure_target_changed'):
+        cleanup.step(ACCOUNT, target, account_wide=0)
+    assert cleanup.step(ACCOUNT, target, account_wide=account_revision) is None
+    assert findings.state(ACCOUNT)['selection_epoch'] == erased
+    assert findings.state(neighbor) == neighbor_state
+
     await drain(service, operation)
     with fixture.stores.database.read() as db:
-        assert db.execute('SELECT count(*) FROM nlp_accounts').fetchone()[0] == 0
+        assert db.execute('SELECT 1 FROM nlp_accounts WHERE account_ref=?', (ref,)).fetchone() is None
         assert db.execute('SELECT selection_epoch FROM nlp_epoch_ledger WHERE account_ref=?',
                           (ref,)).fetchone()[0] == erased
+    assert findings.state(neighbor) == neighbor_state
     findings.select(ACCOUNT, ready.profile)
     state = findings.state(ACCOUNT)
     assert state['selection_epoch'] == erased + 1
@@ -224,7 +238,7 @@ SELECTION_WRITERS = {
     ('app/analytics/nlp_findings_store.py', 'FindingsStore._select_in'),
     ('app/analytics/nlp_findings_store.py', 'FindingsStore.withdraw_profile'),
     ('app/analytics/nlp_findings_store.py', 'FindingsStore._mode_in'),
-    ('app/analytics/nlp_erasure.py', 'FindingsErasure._erase'),
+    ('app/analytics/nlp_erasure.py', 'FindingsErasure._finish'),
     ('app/analytics/sql/0028_nlp_erasure.sql', None),
 }
 _SELECTION_WRITE = re.compile(

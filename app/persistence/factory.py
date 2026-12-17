@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache
 from app.persistence.contributions import ContributionRepository
 from app.persistence.history import HistoryRepository, ProjectionRepository
 from app.persistence.migrations import MigrationRunner
@@ -41,6 +41,46 @@ class CanonicalRepositories:
     temporary_directory: TemporaryDirectory[str] | None = None
 
 
+class _CanonicalMigrationRunner(MigrationRunner):
+    @staticmethod
+    def _validate_database(connection) -> None:
+        with canonical_validation_cache(connection):
+            MigrationRunner._validate_database(connection)
+
+
+def open_canonical_history(
+    path: str | Path, *, migrations_dir: str | Path | None = None,
+    busy_timeout_ms: int = 5_000,
+) -> HistoryRepository:
+    database = CanonicalSQLite(path, busy_timeout_ms=busy_timeout_ms)
+    _CanonicalMigrationRunner(database, migrations_dir=migrations_dir).run()
+    return HistoryRepository(database)
+
+
+def open_bridge_repositories(
+    history: HistoryRepository, projection_path: str | Path, *,
+    temporary_directory: TemporaryDirectory[str] | None = None,
+    verified_database: ProjectionsSQLite | None = None,
+) -> CanonicalRepositories:
+    database = history.database
+    projection_database = (ProjectionRepository.open_database(projection_path)
+                           if verified_database is None else verified_database)
+    projection = ProjectionRepository(projection_database, history)
+    return CanonicalRepositories(
+        history=history,
+        projection=projection,
+        configuration=(InMemoryAgentConfigRepository() if temporary_directory is not None
+                       else SQLiteAgentConfigRepository(database)),
+        commands=(InMemoryCommandRepository() if temporary_directory is not None
+                  else SQLiteCommandRepository(database)),
+        database=database,
+        projection_database=projection.database,
+        projection_activation=SQLiteProjectionActivationRepository(database),
+        contributions=ContributionRepository(database),
+        temporary_directory=temporary_directory,
+    )
+
+
 def create_canonical_repositories(
     backend: CanonicalBackend = "memory",
     *,
@@ -63,26 +103,7 @@ def create_canonical_repositories(
     if projection_path is None:
         canonical_file = Path(canonical_path).expanduser().resolve()
         projection_path = canonical_file.with_name("projections.sqlite3")
-    database = CanonicalSQLite(canonical_path, busy_timeout_ms=busy_timeout_ms)
-    MigrationRunner(database, migrations_dir=migrations_dir).run()
-    history = HistoryRepository(database)
-    projection = ProjectionRepository.create(projection_path, history)
-    return CanonicalRepositories(
-        history=history,
-        projection=projection,
-        configuration=(
-            InMemoryAgentConfigRepository()
-            if backend == "memory"
-            else SQLiteAgentConfigRepository(database)
-        ),
-        commands=(
-            InMemoryCommandRepository()
-            if backend == "memory"
-            else SQLiteCommandRepository(database)
-        ),
-        database=database,
-        projection_database=projection.database,
-        projection_activation=SQLiteProjectionActivationRepository(database),
-        contributions=ContributionRepository(database),
-        temporary_directory=temporary_directory,
+    history = open_canonical_history(
+        canonical_path, migrations_dir=migrations_dir, busy_timeout_ms=busy_timeout_ms,
     )
+    return open_bridge_repositories(history, projection_path, temporary_directory=temporary_directory)

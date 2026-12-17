@@ -1,3 +1,4 @@
+import { recheck, startReadiness } from '../src/services/startupReadiness';
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
@@ -541,7 +542,7 @@ function workspace(reply: () => Response | Promise<Response>,
   return { fetcher, reads: () => fetcher.mock.calls.filter(([input]) => input === progressPath).length,
     root: () => screen.getByRole('tabpanel').firstElementChild as HTMLElement };
 }
-const controls = () => screen.queryByRole('button', { name: 'Check module access' });
+const controls = () => screen.queryByRole('button', { name: 'Check report access' });
 
 // Lets queued work finish without moving fake timers.
 async function settle() {
@@ -602,7 +603,7 @@ describe('recurring mentions workspace', () => {
     const x = workspace(() => new Promise<Response>(() => {}));
     await waitFor(() => expect(x.reads()).toBe(1));
     expect(screen.getByRole('tab', { name: 'Recurring mentions' }).getAttribute('aria-selected')).toBe('true');
-    expect(x.root().contains(screen.getByText('Check module access'))).toBe(true);
+    expect(x.root().contains(screen.getByText('Check report access'))).toBe(true);
     expect(controls()).toBeNull();
     expect(getComputedStyle(x.root()).visibility).toBe('hidden');
   });
@@ -796,4 +797,47 @@ it('reports denied progress without denying a successful saved read', async () =
   expect(client.report).toHaveBeenCalledOnce();
   expect(screen.getByText("We couldn't check report progress.")).toBeTruthy();
   expect(screen.queryByText(/don't have access/)).toBeNull();
+});
+
+it('removes the whole overview report section when analytics starts again', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await settle();
+    open(progress, 'overview');
+    const section = await screen.findByRole('region', { name: 'Report preparation' });
+    expect(within(section).getByRole('link', { name: 'View progress' })).toBeTruthy();
+    act(() => recheck('analytics', 'starting'));
+    expect(section.isConnected).toBe(false);
+    expect(screen.queryByRole('region', { name: 'Report preparation', hidden: true })).toBeNull();
+    expect(screen.queryByText('Getting your report ready…')).toBeNull();
+  } finally { cleanup(); stop(); }
+});
+
+it('holds the saved report until analytics opens', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'starting' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await settle();
+    workspace(() => new Response(null, { status: 404 }), { canProcess: false });
+    await settle();
+    expect(screen.queryByText('Saved report')).toBeNull();
+    expect(screen.getByText('Getting your report ready…').closest('[aria-live="polite"]')).toBeTruthy();
+    expect(controls()).toBeNull();
+  } finally { cleanup(); stop(); }
+});
+
+it('retains the paid progress footprint while waiting again', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await settle();
+    workspace(() => Response.json(progress));
+    const progressCard = await screen.findByRole('region', { name: 'Making your full report' });
+    act(() => recheck('analytics', 'starting'));
+    expect(progressCard.isConnected).toBe(true);
+    expect(getComputedStyle(progressCard).visibility).toBe('hidden');
+    expect(screen.getByText('Getting your report ready…')).toBeTruthy();
+    expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
+  } finally { cleanup(); stop(); }
 });
