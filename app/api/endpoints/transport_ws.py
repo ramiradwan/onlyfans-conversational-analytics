@@ -579,17 +579,19 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             parent_session_id = None
             native = getattr(websocket.app.state, "account_passkey_authority", None)
             if native is not None:
-                identity = connection_runtime_policy(websocket).identity
-                store = native.store
-                if (
-                    identity is None
-                    or not identity.session_id
-                    or identity.creator_account_id != hello.payload.requested_creator_account_id
-                    or not store.desktop_session_is_open(identity.session_id)
-                ):
-                    raise AuthenticationError("The desktop session has ended")
-                parent_session_id = identity.session_id
-                websocket.state.desktop_session_is_open = lambda: store.desktop_session_is_open(parent_session_id)
+                def desktop_session():
+                    identity = connection_runtime_policy(websocket).identity
+                    if (
+                        identity is None
+                        or not identity.session_id
+                        or identity.creator_account_id != hello.payload.requested_creator_account_id
+                        or not native.store.desktop_session_is_open(identity.session_id)
+                    ):
+                        raise AuthenticationError("The desktop session has ended")
+                    return identity.session_id
+
+                parent_session_id = await asyncio.to_thread(desktop_session)
+                websocket.state.desktop_session_is_open = lambda: native.store.desktop_session_is_open(parent_session_id)
             principal_id, account_id = transport_manager.authenticate(
                 hello.payload.auth_ticket,
                 hello.payload.requested_creator_account_id,

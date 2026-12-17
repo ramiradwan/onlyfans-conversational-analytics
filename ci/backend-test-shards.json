@@ -376,6 +376,7 @@
     "tests/test_analytics_source_tokens.py": 3,
     "tests/test_append_materialization_work.py": 4,
     "tests/test_attestation_package_qualification.py": 1,
+    "tests/test_auth_request_validation.py": 3,
     "tests/test_auth_store.py": 2,
     "tests/test_authoritative_backup.py": 3,
     "tests/test_authoritative_pair.py": 1,
@@ -392,6 +393,7 @@
     "tests/test_companion_onboarding_progress.py": 1,
     "tests/test_companion_pairing_persistence.py": 1,
     "tests/test_config_identity_sqlite_migration.py": 2,
+    "tests/test_configured_startup_imports.py": 3,
     "tests/test_continuation_finalization.py": 3,
     "tests/test_continuous_analytics.py": 4,
     "tests/test_continuous_recovery.py": 1,
@@ -537,6 +539,7 @@
     "tests/test_sqlite_projection_store.py": 2,
     "tests/test_stale_reference_revision.py": 3,
     "tests/test_startup_maintenance.py": 2,
+    "tests/test_startup_review_regressions.py": 3,
     "tests/test_streamed_conversation_pending.py": 4,
     "tests/test_targeted_visibility_benchmark.py": 2,
     "tests/test_text_analysis_client.py": 4,
@@ -634,6 +637,10 @@
       {
         "selector": "tests/test_attestation_package_qualification.py",
         "reason": "Native Windows packaging, process, path, cryptography or durable SQLite contract; retain all default cases in this family."
+      },
+      {
+        "selector": "tests/test_auth_request_validation.py",
+        "reason": "Windows file identity, replacement and committed WAL handling govern reuse of authentication store validation."
       },
       {
         "selector": "tests/test_auth_store.py",
@@ -1286,6 +1293,7 @@
     "tests/test_analysis_restart_offline.py": 2,
     "tests/test_analytics_qualification_storage.py": 3,
     "tests/test_attestation_package_qualification.py": 1,
+    "tests/test_auth_request_validation.py": 3,
     "tests/test_auth_store.py": 3,
     "tests/test_authoritative_backup.py": 1,
     "tests/test_authoritative_pair.py": 1,

@@ -428,6 +428,67 @@ async def test_scheduler_recovery_publishes_sqlite_once_through_owned_executor(
     assert await scheduler.close(timeout=2)
 
 
+@pytest.mark.asyncio
+async def test_publication_storage_failure_does_not_strand_startup_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+
+    canonical_path = tmp_path / "canonical.sqlite3"
+    repositories = prepare_empty_canonical(canonical_path)
+    source = history_source_for(repositories)
+    (account, revision), = source.account_revisions()
+    stores = create_analytics_stores(
+        "sqlite",
+        projections_path=tmp_path / "analytics-projections.sqlite3",
+        canonical_path=canonical_path,
+        activation=repositories.projection_activation,
+        canonical_identity_reader=identity_reader(repositories),
+        lazy=True,
+    )
+    storage = stores.projections
+    scheduler = InProcessProjectionScheduler(
+        AnalyticsPipeline(source, projections=storage, graph=stores.graph), reconciliation_interval=0,
+    )
+    attempts = 0
+    publish = RetentionBoundSQLiteAnalyticsProjectionStore.publish_generation
+
+    def fail_first_publish(store, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return publish(store, *args, **kwargs)
+
+    monkeypatch.setattr(RetentionBoundSQLiteAnalyticsProjectionStore, "publish_generation", fail_first_publish)
+    try:
+        await scheduler.reconcile_once()
+        worker_results = await asyncio.gather(*scheduler._workers, return_exceptions=True)
+        failure = scheduler.state(account)
+        assert storage.database is None
+
+        for _ in range(2):
+            await scheduler.reconcile_once()
+            await asyncio.gather(*scheduler._workers)
+        assert storage.startup_readiness() == "ready"
+        after_rescans = (scheduler.startup_readiness(account), scheduler.startup_readiness("empty"))
+
+        await scheduler.request_recovery(account, revision)
+        await scheduler._recovery_task
+        await scheduler.schedule(account, revision, force=True)
+        await asyncio.gather(*scheduler._workers)
+
+        assert (scheduler.startup_readiness(account), scheduler.startup_readiness("empty")) == ("ready", "ready")
+        assert after_rescans == ("ready", "ready")
+        assert worker_results == [None]
+        assert failure.reason_code == "analytics_projection_storage_unavailable"
+        assert attempts == 3
+        assert scheduler.retained_account_count == scheduler.pending_worker_count == 0
+        assert not scheduler._pending
+    finally:
+        assert await scheduler.close()
+
+
 def test_projection_and_graph_survive_restart_with_exact_completed_witness(
     tmp_path: Path,
 ) -> None:

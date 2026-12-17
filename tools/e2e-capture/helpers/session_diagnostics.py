@@ -128,9 +128,9 @@ def install_session_diagnostics(endpoint, *, emit=print, limit=24):
     original_serve = getattr(endpoint, "_serve", None)
     if original_serve is not None:
         @wraps(original_serve)
-        async def serve(channel, pin):
+        async def serve(channel, pin, **kwargs):
             try:
-                return await original_serve(channel, pin)
+                return await original_serve(channel, pin, **kwargs)
             except Exception as error:
                 record("session.serve", error)
                 raise

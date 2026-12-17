@@ -5,6 +5,7 @@ import asyncio
 import os
 import time
 from functools import lru_cache
+from importlib import import_module
 from threading import Event
 from typing import Literal
 
@@ -340,6 +341,15 @@ async def _check_retained_store(name: str):
         await asyncio.to_thread(check)
 
 
+async def _start_signing_parameter_service():
+    try:
+        owner = await asyncio.to_thread(import_module, "app.services.signing_parameters")
+        await owner.start_signing_parameters(_capability_license_store)
+        return owner
+    except Exception:
+        logger.error("startup_store_event store=signing_parameters status=error")
+
+
 async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
     from app.analytics.errors import ProjectionStorageUnavailable
     from app.persistence import sqlite_api
@@ -356,17 +366,23 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
                 await asyncio.sleep(.2)
         else:
             return
+        owner = await asyncio.to_thread(_analytics_runtime)
         await asyncio.to_thread(prepare_optional_analytics)
         await start_optional_dependencies()
         runtime = configure_analytics_runtime()
         projections = runtime.pipeline.projections
-        owner = _analytics_runtime()
 
         def storage_state():
             state = projections.startup_readiness()
-            return "starting" if state == "ready" and not owner.startup_services_bound(runtime) else state
+            if state != "ready" or owner.startup_services_bound(runtime):
+                return state
+            services = (runtime.dependencies, runtime.findings)
+            if any(service is not None and not service.bound and service.failure for service in services):
+                return "unavailable"
+            return "starting"
 
         analytics_source.storage_state = storage_state
+        app.state.analytics_scheduler = runtime.scheduler
         while not cancel.is_set():
             try:
                 await asyncio.to_thread(projections.ensure_ready)
@@ -377,13 +393,8 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
                 if projections.initial_validation_failed:
                     raise
                 await asyncio.sleep(.2)
-        else:
-            return
-        while not cancel.is_set():
-            if owner.startup_services_bound(runtime):
-                analytics_source.value = canonical_store.require()
-                return
-            await asyncio.sleep(.05)
+        if not cancel.is_set():
+            analytics_source.value = canonical_store.require()
     except Exception:
         analytics_source.failed = True
         logger.error("startup_store_event store=analytics status=error")
@@ -490,6 +501,7 @@ async def startup_event():
         analytics_source.value = None
         analytics_source.storage_state = None
         analytics_source.account_fenced = None
+        app.state.analytics_scheduler = None
         bridge_store.account_fenced = None
         app.state.history_transport = None
         app.state.history_cancel = Event()
@@ -497,8 +509,11 @@ async def startup_event():
             _start_durable_history(app.state.history_cancel), name="history-startup",
         )
     start_grant_refresh()
-    from app.services.signing_parameters import start_signing_parameters
-    await start_signing_parameters(_capability_license_store)
+    app.state.signing_parameters_startup = asyncio.create_task(
+        _start_signing_parameter_service(), name="signing-parameter-startup",
+    )
+    if disposable:
+        await app.state.signing_parameters_startup
     if hasattr(app.state, "desktop_coordinator"):
         app.state.desktop_coordinator.start()
     saved_data.start_account_passkey_withdrawals(app)
@@ -544,8 +559,21 @@ async def shutdown_event():
             dependency_drained = await asyncio.to_thread(dependencies.close, max(0, deadline-time.monotonic()))
         except Exception:
             logger.warning('nlp_dependency_event reason_code=shutdown_drain_failed')
-    from app.services.signing_parameters import stop_signing_parameters
-    await stop_signing_parameters()
+    signing_startup = getattr(app.state, "signing_parameters_startup", None)
+    signing_drained = True
+    if signing_startup is not None:
+        done, _ = await asyncio.wait((signing_startup,), timeout=max(0, deadline - time.monotonic()))
+        if not done:
+            logger.warning("startup_store_event store=signing_parameters status=shutdown_timeout")
+            signing_startup.cancel()
+            signing_drained = False
+        elif not signing_startup.cancelled() and (owner := signing_startup.result()) is not None:
+            try:
+                await owner.stop_signing_parameters()
+            except Exception:
+                signing_drained = False
+                logger.warning("startup_store_event store=signing_parameters status=shutdown_failed")
+        app.state.signing_parameters_startup = None
     if hasattr(app.state, "desktop_coordinator"):
         await app.state.desktop_setup_core.close()
     if _grant_refresh is not None:
@@ -562,8 +590,8 @@ async def shutdown_event():
         )
     await broadcast.disconnect()
     from app.core.lifecycle_receipts import finish
-    finish(drained and dependency_drained)
-    app.state.runtime_shutdown_drained = bool(drained and dependency_drained)
+    finish(drained and dependency_drained and signing_drained)
+    app.state.runtime_shutdown_drained = bool(drained and dependency_drained and signing_drained)
 
 # -------------------------------------------------
 # Health Check
@@ -587,7 +615,10 @@ async def startup_readiness(
 ) -> dict[Literal["inbox", "analytics"], StartupStoreState]:
     account = account_bound_to_session(policy, None)
     response.headers["Cache-Control"] = "no-store"
-    return {"inbox": bridge_store.readiness(account), "analytics": analytics_source.readiness(account)}
+    analytics = analytics_source.readiness(account)
+    if analytics == "ready" and (scheduler := getattr(app.state, "analytics_scheduler", None)) is not None:
+        analytics = scheduler.startup_readiness(account)
+    return {"inbox": bridge_store.readiness(account), "analytics": analytics}
 
 
 # Keep the SPA catch-all last so explicit health/API routes always win.

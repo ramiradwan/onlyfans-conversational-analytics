@@ -136,8 +136,6 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
     if _DEFAULT_INFLIGHT:
         raise RuntimeError("retention_maintenance_not_drained")
     from app.bootstrap import bridge_store, transport_manager
-    from app.analytics.runtime import invalidate_question_sources
-    from app.analytics.runtime import reconcile_findings_erasure
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.services.derived_deletion import DerivedDeletionService
 
@@ -149,8 +147,15 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
             manager.schedule_projection(account_id)
 
     def source_changed(account_id):
+        from app.analytics.runtime import invalidate_question_sources
+
         invalidate_question_sources(account_id)
         loop.call_soon_threadsafe(replay_expiry, account_id)
+
+    def reconcile_findings(account_id, revision, **kwargs):
+        from app.analytics.runtime import reconcile_findings_erasure
+
+        return reconcile_findings_erasure(account_id, revision, **kwargs)
 
     maintenance = RetentionMaintenance(
         transport_manager.canonical_database,
@@ -165,7 +170,7 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
     deletions = DerivedDeletionService(
         operations,
         project_committed=project_committed,
-        reconcile_findings=reconcile_findings_erasure,
+        reconcile_findings=reconcile_findings,
     )
 
     # Startup does not become ready until current expiry obligations have been

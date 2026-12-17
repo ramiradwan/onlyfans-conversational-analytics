@@ -6,6 +6,7 @@ from app.persistence.catchup_events import capture_authority_change
 
 import hashlib
 import json
+import os
 import re
 import secrets
 from contextlib import contextmanager, nullcontext
@@ -14,11 +15,16 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Iterable, Literal, Protocol
 from uuid import UUID, uuid4
 
+from app.core.lifecycle_receipts import startup_span
 from app.persistence.database import AuthSQLite
-from app.persistence.migrations import MigrationRunner
+from app.persistence.migrations import (
+    MigrationRunner, _parse_migration_sources, _validate_catalog_sequence, read_migration_sources,
+)
+from app.persistence.private_files import file_sha256
 from app.security.grant_types import (
     ACCOUNT_AUTHORITY_GRANT_TYPES,
     AGENT_PAIRING_GRANT_TYPES,
@@ -779,6 +785,38 @@ class AccountBindingRefused(AuthenticationStateError):
 _SHA256_TEXT = re.compile(r"[0-9a-f]{64}")
 
 
+def _auth_file_observation(path: Path):
+    database = path.stat()
+    wal = path.with_name(path.name + "-wal")
+    try:
+        if wal.stat().st_size:
+            return None
+    except FileNotFoundError:
+        pass
+    return (database.st_dev, database.st_ino, database.st_size, database.st_mtime_ns)
+
+
+def _auth_file_identity(database, connection):
+    """Hash the ciphertext only when the pinned snapshot needs no WAL frames."""
+    try:
+        before = _auth_file_observation(database.path)
+        if before is None:
+            return None
+        with startup_span("startup.migration_auth_ciphertext", store="auth"):
+            digest = file_sha256(database.path)
+        if before != _auth_file_observation(database.path):
+            return None
+        if database._restrict_permissions() != connection._secured_file_identity:
+            return None
+    except OSError:
+        return None
+    return connection._secured_file_identity, digest
+
+
+_bridge_validation_lock = Lock()
+_bridge_validation = None
+
+
 class SQLiteAuthenticationStore:
     """SQLite authentication authority with transactional one-time consumers."""
 
@@ -790,17 +828,67 @@ class SQLiteAuthenticationStore:
         clock: Callable[[], datetime] | None = None,
         migrations_dir: str | Path | None = None,
     ) -> None:
+        self._initialize(path, busy_timeout_ms=busy_timeout_ms, clock=clock, migrations_dir=migrations_dir)
+        self._migration_runner.run()
+
+    def _initialize(self, path, *, busy_timeout_ms=5000, clock=None, migrations_dir=None):
         self.database = AuthSQLite(path, busy_timeout_ms=busy_timeout_ms)
         migration_path = Path(
             migrations_dir or Path(__file__).with_name("auth_sql")
         )
-        MigrationRunner(
+        self._migration_runner = MigrationRunner(
             self.database,
             migrations_dir=migration_path,
             lock_path=self.database.path.parent / ".auth-migration.lock",
             backups_dir=self.database.path.parent / "backups",
-        ).run()
+        )
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    @classmethod
+    def read_current_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
+        """Read a live session after admitting its exact database snapshot."""
+        # Closing a raw descriptor can release this process's SQLite locks on POSIX.
+        if os.name != "nt" or not Path(path).is_file():
+            return cls(path).read_bridge_session(session_value)
+        store = cls.__new__(cls)
+        store._initialize(path)
+        with store.database.read_snapshot() as connection:
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            if store._validate_bridge_snapshot(connection):
+                session = store._read_bridge_session(connection, session_value)
+                # Another connection may change authorization during the read.
+                connection.rollback()
+                if connection.execute("PRAGMA data_version").fetchone()[0] == version:
+                    return session
+        store._migration_runner.run()
+        return store.read_bridge_session(session_value)
+
+    def _validate_bridge_snapshot(self, connection) -> bool:
+        global _bridge_validation
+        if not connection.execute("PRAGMA user_version").fetchone()[0]:
+            return False
+        file_identity = _auth_file_identity(self.database, connection)
+        if file_identity is None:
+            return False
+        with startup_span("startup.migration_auth_catalog_bytes", store="auth"):
+            sources = read_migration_sources(self._migration_runner.migrations_dir)
+        identity = (self.database.path, file_identity, sources)
+        with _bridge_validation_lock:
+            if _bridge_validation == identity:
+                return True
+            if connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'"
+            ).fetchone() is None:
+                return False
+            with startup_span("startup.migration_ledger_validation", store="auth"):
+                catalog = _validate_catalog_sequence(_parse_migration_sources(sources))
+                if len(MigrationRunner._validate_applied(connection, catalog)) != len(catalog):
+                    return False
+            self._migration_runner._validate_database(connection)
+            if file_identity != _auth_file_identity(self.database, connection):
+                return False
+            _bridge_validation = identity
+            return True
 
     def build_runtime_policy(
         self,
@@ -2310,37 +2398,40 @@ class SQLiteAuthenticationStore:
         self, session_value: str, *, csrf_value: str | None = None
     ) -> ActiveBridgeSession | None:
         with self.database.read() as connection:
-            now = self._now()
-            row = connection.execute(
-                """
-                SELECT * FROM bridge_sessions WHERE secret_digest = ?
-                """,
-                (_secret_digest(session_value),),
-            ).fetchone()
-            if row is None or row["revoked_at"] is not None:
-                return None
-            if csrf_value is not None and row["csrf_digest"] != _secret_digest(csrf_value):
-                return None
-            policy = self._runtime_policy(
-                connection,
-                identity=AuthContext(
-                    principal_id=row["principal_id"],
-                    creator_account_id=row["creator_account_id"],
-                    role=row["role"],
-                    session_id=row["session_id"],
-                    session_expires_at=int(_parse_time(row["expires_at"]).timestamp()),
-                ),
-                expires_at=_parse_time(row["expires_at"]),
-                revocations=self._object_revocations(
-                    connection, "bridge_session", row["session_id"]
-                ),
-                grant_reference_ids=self._session_grants(
-                    connection, row["session_id"]
-                ),
-            )
-            if not self._policy_is_current(connection, policy, now):
-                return None
-            return ActiveBridgeSession(row["session_id"], policy)
+            return self._read_bridge_session(connection, session_value, csrf_value=csrf_value)
+
+    def _read_bridge_session(self, connection, session_value, *, csrf_value=None):
+        now = self._now()
+        row = connection.execute(
+            """
+            SELECT * FROM bridge_sessions WHERE secret_digest = ?
+            """,
+            (_secret_digest(session_value),),
+        ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        if csrf_value is not None and row["csrf_digest"] != _secret_digest(csrf_value):
+            return None
+        policy = self._runtime_policy(
+            connection,
+            identity=AuthContext(
+                principal_id=row["principal_id"],
+                creator_account_id=row["creator_account_id"],
+                role=row["role"],
+                session_id=row["session_id"],
+                session_expires_at=int(_parse_time(row["expires_at"]).timestamp()),
+            ),
+            expires_at=_parse_time(row["expires_at"]),
+            revocations=self._object_revocations(
+                connection, "bridge_session", row["session_id"]
+            ),
+            grant_reference_ids=self._session_grants(
+                connection, row["session_id"]
+            ),
+        )
+        if not self._policy_is_current(connection, policy, now):
+            return None
+        return ActiveBridgeSession(row["session_id"], policy)
 
     def issue_ticket(self, issue: TicketIssue) -> IssuedTicket:
         return self._issue_ticket(issue)

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI
@@ -38,7 +39,8 @@ def report_client(x, path, monkeypatch, *, organization=None, navigation=None):
             scope['organization_id'] = organization
         identity = make_identity_fixture(path, creator_account_id=ACCOUNT, now=x.f.clock.now, scope=scope)
         patch.setattr(settings, 'auth_database_path', identity.auth.database.path)
-        patch.setattr(security, 'SQLiteAuthenticationStore', lambda _: identity.auth)
+        patch.setattr(security, 'SQLiteAuthenticationStore', Mock(return_value=identity.auth,
+            read_current_bridge_session=lambda _, value: identity.auth.read_bridge_session(value)))
         patch.setattr(licensed_pipeline, '_auth_store', lambda _: identity.auth)
         scheduled = []
         resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda: x.f.clock.now,

@@ -392,3 +392,24 @@ def test_previous_catalog_rejects_source_scoped_database_and_backup(tmp_path, mo
         MigrationRunner.inspect(connection)
     with pytest.raises(SQLiteBackupError, match="catalog differs"):
         verify_backup(backup, expected_store="canonical")
+def test_catalog_scan_uses_directory_entries_and_still_checks_current_bytes(tmp_path, monkeypatch):
+    from app.persistence.migrations import load_migration_catalog
+
+    migration_file = tmp_path / "0001_fixture.sql"
+    migration_file.write_bytes(b"SELECT 1;\n")
+    (tmp_path / "0002_directory.sql").mkdir()
+    (tmp_path / "README.txt").write_text("Fixture", encoding="utf-8")
+    separate_status_calls = []
+    is_file = Path.is_file
+
+    def observe(path, *args, **kwargs):
+        separate_status_calls.append(path)
+        return is_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", observe)
+    first, = load_migration_catalog(tmp_path)
+    migration_file.write_bytes(b"SELECT 2;\n")
+    second, = load_migration_catalog(tmp_path)
+    assert first.checksum != second.checksum
+    assert second.sql == "SELECT 2;\n"
+    assert separate_status_calls == []

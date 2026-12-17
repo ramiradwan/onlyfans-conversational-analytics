@@ -399,6 +399,59 @@ def test_parameter_feed_failure_is_typed_and_keeps_real_authenticated_channel_he
         assert config["status"] == 200
 
 
+@pytest.mark.asyncio
+async def test_parameter_rpc_reports_pending_then_rechecks_authority(monkeypatch):
+    from app.services import signing_parameters
+
+    account = "synthetic-account"
+    installation = str(uuid4())
+    release = asyncio.Event()
+    checked = []
+
+    def validate(*args):
+        checked.append(True)
+
+    authority = SimpleNamespace(
+        validate_config=validate,
+        current_policy=lambda: SimpleNamespace(identity=SimpleNamespace(role="agent", creator_account_id=account)),
+    )
+    rpc = companion_session.SessionRPC(authority, SimpleNamespace(creator_account_id=account))
+    rpc.auth_ticket = "synthetic-session-ticket"
+    rpc.capabilities = {"signing.parameters.v1"}
+
+    async def resolve(_request):
+        assert release.is_set()
+        return "resolved"
+
+    monkeypatch.setattr(signing_parameters, "signing_parameter_service", lambda: SimpleNamespace(resolve=resolve))
+    params = {"operation": "agent.signing-rule.resolve", "protocol_version": "2",
+              "auth_ticket": rpc.auth_ticket, "agent_installation_id": installation,
+              "creator_account_id": account,
+              "request": {"schema": "signing-parameter-request/v1", "engine": "onlyfans-sha1-checksum/v1",
+                          "parameter_schema": "local-packaged-signing-rule/v1", "source_revision": "revision-A",
+                          "catalog_sequence": 0, "keyset_sequence": 0, "object_sha256": None}}
+    async def setup():
+        await release.wait()
+        return signing_parameters
+
+    startup = asyncio.create_task(setup())
+
+    def wait_for_setup(task):
+        assert task is startup and len(checked) == 1
+        release.set()
+        return asyncio.shield(task)
+
+    monkeypatch.setattr(companion_session, "asyncio", SimpleNamespace(
+        to_thread=asyncio.to_thread, shield=wait_for_setup, timeout=asyncio.timeout,
+    ))
+    try:
+        assert await rpc.resolve_signing_parameters(params, startup=startup) == "resolved"
+        assert len(checked) == 2
+    finally:
+        release.set()
+        await startup
+
+
 @pytest.mark.parametrize("bad", ["no-capability", "account", "installation", "extra-inner", "extra-wrapper", "boolean-sequence"])
 def test_parameter_rpc_requires_negotiated_capability_and_exact_current_tuple(route, bad):
     with _client(route) as client, client.websocket_connect("/ws/agent", headers={"Host": "127.0.0.1:17871", "Origin": ORIGIN}) as socket:
