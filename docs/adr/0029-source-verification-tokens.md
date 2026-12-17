@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Amended: 2026-12-14 (account verification and single-source admission).
+- Amended: 2026-12-17 (current source scope coverage).
 
 <!-- CODE-VERIFY: Check source_tokens.py, canonical_source.py, pipeline.py, projection_activation.py, persistence/sql/0010_analytics_source_tokens.sql, legacy_analytics_v9/0009_analytics_source_tokens.sql, and migrations.py before changing source-proof or upgrade claims. -->
 
@@ -20,6 +21,12 @@ An automatic licensed child under ADR 0057 uses the exact message as its input. 
 Use an indexed date filter to select range evidence and all latest-message timestamp ties for reply questions. Verify exact instants after the coarse SQL filter. Keep inferred ordering, unknown message kinds, and history coverage explicit. Bound returned source records and SQL execution time; do not raise existing query limits.
 
 Persist a small, immutable projection metadata row for question reads. Database triggers derive it from the projection document and reject inconsistent writes. Its lifetime follows the owning generation. Full graph and document validation remain required for publication.
+
+Question preparation rechecks its prepared identity through the same token proof before the store confirms currentness. Ordinary proof checks keep the deadline of a resident entry. Publication renews the scalar entry only after the candidate's proof matches the live token. The publication gates retain their independent canonical authority checks.
+
+## Current source scope coverage
+
+The account token signals invalidation at account scope. The findings and queue inventories serve their own consumers, which can acknowledge and remove their entries. A chat display-name edit affects the canonical conversation document and rotates the token without recording a dirty scope or an inbox work item. Even a recorded append can coincide with such an edit elsewhere in the account. The implementation therefore continues to scan canonical content after a token change. Question preparation can populate the bounded conversation catalog during that scan.
 
 ## Consequences
 

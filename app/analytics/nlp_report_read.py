@@ -110,6 +110,21 @@ def _report_database(resources, account, budget):
         return store.database
 
 
+@contextmanager
+def _report_snapshot(resources, account, budget):
+    projections = resources.pipeline.projections
+    snapshot = getattr(projections, 'report_read_snapshot', None)
+    if callable(snapshot):
+        with snapshot() as db, bounded_sql(db, budget):
+            yield db
+        return
+    database = _report_database(resources, account, budget)
+    with database.read_snapshot() as db, bounded_sql(db, budget):
+        yield db
+    if database is not _report_database(resources, account, budget):
+        raise ReportReadUnavailable('report_store_changed', maintain=True)
+
+
 def _report_state(db, ref, canonical, now):
     try:
         require_erasure_idle(db, ref)
@@ -157,7 +172,7 @@ _acceptance = ContextVar('report_acceptance', default=None)
 
 @contextmanager
 def check_response_expiry():
-    """Carry the deadline through the worker and response serialization."""
+    """Carry response checks through the worker and serialization."""
     checks = []
     token = _acceptance.set(checks)
     try:
@@ -181,10 +196,11 @@ def _accept(resources, deadline, *, evidence):
     check()
     checks = _acceptance.get()
     if checks is not None:
-        checks.append(check)
+        # Context can add another expiry after the report read.
+        checks.insert(0, check)
 
 
-def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence=False,
+def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence_reference=None,
                 recheck_publication=False):
     """Bracket one report cut with fresh account and authority observations.
 
@@ -198,6 +214,10 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
     ref = account_ref(account)
     profiles = {}
     canonical = resources.source.history.database
+    checks = _acceptance.get()
+    check_registration = None
+    if evidence_reference is not None and checks is not None:
+        check_registration = resources.evidence.report_registration_check(evidence_reference)
     try:
         budget.check()
         authentication = _auth_store(str(settings.auth_database_path.resolve()))
@@ -208,15 +228,12 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                 _check_scope(authority, before)
                 if prepare is not None:
                     prepare(c, account)
-        database = _report_database(resources, account, budget)
-        with database.read_snapshot() as db, bounded_sql(db, budget):
+        with _report_snapshot(resources, account, budget) as db:
             state = _report_state(db, ref, before, resources.report_clock())
             result = query(db, state, before)
-        if database is not _report_database(resources, account, budget):
-            raise ReportReadUnavailable('report_store_changed', maintain=True)
         if recheck_publication:
             # Context keeps its stronger second publication check after selecting neighbors.
-            with database.read_snapshot() as db, bounded_sql(db, budget):
+            with _report_snapshot(resources, account, budget) as db:
                 if _report_state(db, ref, before, resources.report_clock())['publication_id'] != state['publication_id']:
                     raise EvidenceUnavailable()
         with canonical.read_snapshot() as c, bounded_sql(c, budget):
@@ -234,7 +251,22 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
             ReportMaintenanceRefused, KeyError, TypeError, ValueError):
         raise ReportReadUnavailable('report_read_unavailable') from None
     budget.check()  # Closing the last authority snapshot is part of the read.
-    _accept(resources, state['earliest_expiry'], evidence=evidence)
+    if check_registration is not None:
+        def check_invalidation():
+            try:
+                with canonical.read_snapshot(existing_only=True) as c:
+                    c.execute('PRAGMA busy_timeout=0')
+                    live = c.execute(
+                        'SELECT safety_revision FROM analytics_change_heads WHERE creator_account_id=?', (account,)
+                    ).fetchone()
+            except (sqlite_api.Error, SQLiteConfigurationError):
+                raise EvidenceUnavailable() from None
+            if live is None or live[0] != after.safety:
+                raise EvidenceUnavailable()
+            check_registration()
+
+        checks.append(check_invalidation)
+    _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
     return result
 
 
@@ -298,7 +330,7 @@ def resolve_report(resources, policy, reference, *, cancellation_check):
                 raise EvidenceUnavailable()
             return message
 
-        return read_report(resources, policy, budget, pinned, verify=verify, evidence=True)
+        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref)
 
     return resources.evidence.resolve(policy, reference, report_read=exact, cancellation_check=cancellation_check)
 

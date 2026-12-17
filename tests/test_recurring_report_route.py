@@ -147,6 +147,117 @@ def _pin(client):
     return {'expected_publication_id': reference['publication_id'], 'request_version': 'analytics-findings-request.v1'}
 
 
+@pytest.mark.parametrize('action', ['delete_and_discard', 'delete', 'discard'])
+def test_invalidated_evidence_is_refused_at_response_acceptance(env, tmp_path, monkeypatch, action):
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        page = client.get(REPORT, params=_pin(client))
+        assert page.status_code == 200
+        reference = page.json()['evidence_page']['items'][0]['reference']
+        first = client.post(EVIDENCE, json=reference)
+        assert first.status_code == 200
+        message = first.json()['location']['message_id']
+        resolve = insights_service.resolve_question_evidence
+
+        async def late(policy, ref):
+            result = await resolve(policy, ref)
+            if action != 'discard':
+                retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+                retention.delete_message(ACCOUNT, message)
+            if action != 'delete':
+                insights_service.analytics_runtime().questions.discard(ACCOUNT)
+            return result
+
+        with monkeypatch.context() as during_serialization:
+            during_serialization.setattr(insights_service, 'resolve_question_evidence', late)
+            response = client.post(EVIDENCE, json=reference)
+        assert response.status_code == 404
+        assert 'text' not in response.json()
+        assert client.post(EVIDENCE, json=reference).status_code != 200
+
+
+@pytest.mark.parametrize('kind', ['quote', 'context'], ids=['expiry-quote', 'expiry-context'])
+def test_report_deletion(env, tmp_path, monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        pin = _pin(client)
+        ref = client.get(REPORT, params=pin).json()['evidence_page']['items'][0]['reference']
+        first = client.post(EVIDENCE, json=ref)
+        assert first.status_code == 200
+        message = first.json()['location']['message_id']
+        owner = insights_service.analytics_runtime().questions
+        path, data, method = EVIDENCE, ref, 'resolve_question_evidence'
+        if kind == 'context':
+            path, data, method = EVIDENCE + '/context', dict(pin, reference=ref), 'resolve_evidence_context'
+        assert client.post(path, json=data).status_code == 200
+        resolve = getattr(insights_service, method)
+        clock = owner.report_clock
+        done = []
+
+        def erase():
+            retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+            assert retention.delete_message(ACCOUNT, message) is not None
+            owner.discard(ACCOUNT)
+            done.append(True)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+            def at_expiry():
+                if not done:
+                    pool.submit(erase).result(timeout=30)
+                return clock()
+
+            async def accept(*args, **kwargs):
+                result = await resolve(*args, **kwargs)
+                patch.setattr(owner, 'report_clock', at_expiry)
+                return result
+
+            patch.setattr(insights_service, method, accept)
+            response = client.post(path, json=data)
+        assert done == [True]
+        assert client.post(path, json=data).status_code != 200
+        assert response.status_code == 404
+        assert 'text' not in response.json() and 'items' not in response.json()
+
+
+def test_unrelated_discard(env, tmp_path, monkeypatch):
+    from tests.test_analytics_evidence import OTHER, policy
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, identity):
+        ref = client.get(REPORT, params=_pin(client)).json()['evidence_page']['items'][0]['reference']
+        owner = insights_service.analytics_runtime().questions
+        other = policy(OTHER)
+        assert OTHER != ACCOUNT and other.identity.principal_id != identity.policy.identity.principal_id
+        owner._remember(other)
+        assert client.post(EVIDENCE, json=ref).status_code == 200
+        resolve = insights_service.resolve_question_evidence
+        done = []
+
+        async def accept(*args, **kwargs):
+            result = await resolve(*args, **kwargs)
+            insights_service.clear_question_evidence(other)
+            done.append(True)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(insights_service, 'resolve_question_evidence', accept)
+            response = client.post(EVIDENCE, json=ref)
+        assert done == [True]
+        assert client.post(EVIDENCE, json=ref).status_code == 200
+        assert response.status_code == 200
+
+
 def test_stale_page_does_not_cancel_current_read_or_revoke_its_quote(env, tmp_path, monkeypatch):
     from app.models.recurring_mentions import RecurringMentionsRequest
 

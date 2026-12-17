@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.generation_reference import GenerationReference
+from app.analytics.source_tokens import SourceIdentityProof
 from app.analytics.graph_analysis_facts import AnalysisArtifact, build_analysis
 from app.analytics.errors import (
     CanonicalAccountNotFound,
@@ -329,11 +330,11 @@ class AnalyticsPipeline:
         )
 
     def _source_identity_matches(
-        self, account_id: str, identity: CanonicalIdentity, proof: object | None
+        self, account_id: str, identity: CanonicalIdentity, proof: object | None, *, renew=False
     ) -> bool:
         verify = getattr(self.source, "verify_identity_proof", None)
         if proof is not None and callable(verify):
-            matched = verify(account_id, identity, proof)
+            matched = verify(account_id, identity, proof, **({"renew": True} if renew else {}))
             if matched is not None:
                 return bool(matched)
         return source_identity(self.source, account_id) == identity
@@ -505,6 +506,7 @@ class AnalyticsPipeline:
             candidate.creator_account_id,
             expected_identity,
             candidate.source_identity_proof,
+            renew=candidate.staged_generation_id is not None,
         ):
             raise CanonicalRevisionChanged()
 
@@ -518,14 +520,17 @@ class AnalyticsPipeline:
                     source_identity_proof=candidate.source_identity_proof,
                     cancellation_check=candidate.publication_cancelled,
                 )
-                refresh = getattr(self.source, "refresh_identity_cache", None)
-                if callable(refresh):
-                    try:
+                try:
+                    verify = getattr(self.source, "verify_identity_proof", None)
+                    refreshed = (verify(candidate.creator_account_id, expected_identity,
+                                        candidate.source_identity_proof, renew=True)
+                                 if callable(verify) and candidate.source_identity_proof is not None else None)
+                    refresh = getattr(self.source, "refresh_identity_cache", None)
+                    if refreshed is None and callable(refresh):
                         refresh(candidate.creator_account_id)
-                    except Exception:
-                        # Optional cache warming cannot undo a completed publication.
-                        # Reads still verify current tokens and fail closed on a miss.
-                        pass
+                except Exception:
+                    # Optional cache warming cannot undo a completed publication.
+                    pass
                 return PipelineRun(
                     _artifact=artifact,
                     _artifact_reader=candidate.artifact if artifact is None else None,
@@ -651,20 +656,36 @@ class AnalyticsPipeline:
         """Prepare identity before reporting readiness, without a question budget."""
         prepare = getattr(self.source, "prepare_question_identity", None)
         check_cancelled(cancellation_check)
+        verify = getattr(self.source, "verify_identity_proof", None)
+        proof = None
 
         def read():
+            nonlocal proof
             check_cancelled(cancellation_check)
+            if proof is not None:
+                matched = verify(creator_account_id, proof.identity, proof)
+                if matched is not None:
+                    return proof.identity if matched else None
             if not callable(prepare):
                 return source_identity(self.source, creator_account_id)
             with startup_span("startup.canonical_identity", account_ref=account_ref(creator_account_id)):
-                return prepare(creator_account_id, cancellation_check=cancellation_check)
+                options = {"return_proof": True} if callable(verify) else {}
+                prepared = prepare(creator_account_id, cancellation_check=cancellation_check, **options)
+            if isinstance(prepared, SourceIdentityProof):
+                proof = prepared
+                return proof.identity
+            return prepared
+
+        def confirm(identity):
+            return proof is None or read() == identity
 
         return self._projection_currentness_with_identity(
             creator_account_id, requested_revision, read, cancellation_check=cancellation_check,
+            confirm_prepared=confirm if callable(verify) else None,
         )
 
     def _projection_currentness_with_identity(self, creator_account_id, requested_revision, read,
-                                              *, cancellation_check=None):
+                                              *, cancellation_check=None, confirm_prepared=None):
         if not self.source.account_exists(creator_account_id):
             return False
         identity = read()
@@ -677,21 +698,18 @@ class AnalyticsPipeline:
             # verification without making the keyword mandatory for all stores.
             import inspect
             try:
-                parameters = inspect.signature(currentness).parameters.values()
-                cancellable = any(
-                    item.name == "cancellation_check"
-                    or item.kind == inspect.Parameter.VAR_KEYWORD
-                    for item in parameters
-                )
+                parameters = inspect.signature(currentness).parameters
             except (TypeError, ValueError):
-                cancellable = False
-            args = (
+                parameters = {}
+            keywords = any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+            options = {}
+            if "cancellation_check" in parameters or keywords:
+                options["cancellation_check"] = cancellation_check
+            if confirm_prepared is not None and ("confirm_identity" in parameters or keywords):
+                options["confirm_identity"] = lambda: confirm_prepared(identity)
+            current = currentness(
                 creator_account_id, identity, self.pipeline_revision,
-                self.pipeline_config_digest, self._retention_clock,
-            )
-            current = (
-                currentness(*args, cancellation_check=cancellation_check)
-                if cancellable else currentness(*args)
+                self.pipeline_config_digest, self._retention_clock, **options,
             )
         else:
             projection = self.projections.get(creator_account_id, canonical_identity=identity)

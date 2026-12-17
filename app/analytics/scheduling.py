@@ -918,6 +918,9 @@ class InProcessProjectionScheduler:
         creator_account_id: str,
         canonical_revision: int,
     ) -> bool:
+        with self._state_lock:
+            if creator_account_id in self._work:
+                return False
         return await self._run_owned(
             functools.partial(
                 self.pipeline.prepare_questions,

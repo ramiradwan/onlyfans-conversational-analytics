@@ -78,6 +78,23 @@ def ready(stored, tmp_path, monkeypatch):
             stores.projections.close_retention_scheduler()
 
 
+@pytest.mark.parametrize('stored', ['sqlite'], indirect=True)
+def test_first_question_after_publication_near_cache_expiry(ready, monkeypatch):
+    x = ready
+    now = [0.0]
+    monkeypatch.setattr(x.source._identity_cache, '_clock', lambda: now[0])
+    x.source._identity_cache.clear()
+    monkeypatch.setattr(x.stores.projections, 'canonical_identity_reader', x.source.read_identity)
+    with x.stored.database.transaction() as db:
+        db.execute('UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?',
+                   (ACCOUNT,))
+    candidate = x.pipeline.build_candidate(ACCOUNT)
+    now[0] = 59.0
+    assert x.pipeline.publish_candidate(candidate).changed
+    now[0] = 61.0
+    assert x.client.post('/api/v1/insights/questions', json=plan()).status_code == 200
+
+
 def plan(**updates):
     return {"question": "no_later_creator_reply.v1", "timezone": "UTC",
             "start": (SOURCE_NOW-timedelta(days=1)).isoformat(), "end": SOURCE_NOW.isoformat(),

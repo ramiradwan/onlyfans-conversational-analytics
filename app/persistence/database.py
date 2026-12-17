@@ -538,12 +538,14 @@ class LocalSQLite:
         if len(self._encryption_key) != 32:
             raise SQLiteConfigurationError("SQLite encryption key must contain 32 bytes")
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, existing_only: bool = False) -> sqlite3.Connection:
+        location = f"{self.path.as_uri()}?mode=rw" if existing_only else self.path
         lifecycle, transition = _connection_locks(self.path)
         with lifecycle:
             with transition:
                 connection = sqlite3.connect(
-                    self.path,
+                    location,
+                    uri=existing_only,
                     timeout=self.busy_timeout_ms / 1000,
                     isolation_level=None,
                     check_same_thread=False,
@@ -570,7 +572,8 @@ class LocalSQLite:
                 self._configure_cipher(connection)
                 connection.row_factory = sqlite3.Row
                 connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-                journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                journal = "PRAGMA journal_mode" if existing_only else "PRAGMA journal_mode = WAL"
+                journal_mode = connection.execute(journal).fetchone()[0]
                 if os.name == "nt":
                     # A new or converted database defers opening the WAL until
                     # its first read. Pin it before another connection can close.
@@ -687,9 +690,10 @@ class LocalSQLite:
             yield connection
 
     @contextmanager
-    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+    def read_snapshot(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
-        with closing(self.connect()) as connection:
+        connection = self.connect(existing_only=True) if existing_only else self.connect()
+        with closing(connection):
             connection.execute("PRAGMA query_only=ON")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
                 raise SQLiteConfigurationError("SQLite query-only mode was refused")

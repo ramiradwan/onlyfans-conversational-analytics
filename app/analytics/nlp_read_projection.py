@@ -73,6 +73,21 @@ def _groups(db, window, navigation, tasks):
 
 def report_coverage(db, window, profile, scan_complete):
     where, params = window
+    if where == 's.account_ref=:account':
+        account = params['account']
+        coverage = report_readiness_coverage(db, account, profile, scan_complete)
+        low, high = db.execute(
+            'SELECT min(sent_at) FROM nlp_report_sources INDEXED BY nlp_report_sources_time WHERE account_ref=?',
+            (account,),
+        ).fetchone()[0], db.execute(
+            'SELECT max(sent_at) FROM nlp_report_sources INDEXED BY nlp_report_sources_time WHERE account_ref=?',
+            (account,),
+        ).fetchone()[0]
+        return coverage, AnalyticsWindow(
+            scope=WindowScope.EFFECTIVE,
+            start=datetime.fromtimestamp(low, timezone.utc) if low is not None else None,
+            end=datetime.fromtimestamp(high, timezone.utc) if high is not None else None,
+        )
     coverage = {'message_topics': Counter(), 'concept_mentions': Counter()}
     first, last = [], []
     for topic, mention, size, low, high in db.execute(

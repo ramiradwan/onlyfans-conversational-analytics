@@ -1,6 +1,7 @@
 # ADR 0041: Compose graph identity from verified segment digests
 
 - Status: accepted
+- Amended: 2026-12-17 (selected analysis blocks and logical verification).
 
 See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
@@ -14,11 +15,9 @@ Legacy pipeline revisions keep the existing canonical-byte graph SHA-256 definit
 
 ## Incremental reuse
 
-An eligible incremental build may reuse an unchanged predecessor segment's verified digest, count, category counts and chunk digest without opening that segment's canonical chunk solely to construct the final graph root.
+The original segment-storage implementation could compose a root from the complete candidate segment manifest. It reused verified digests for eligible unchanged segments and recomputed canonical record hashes for changed buckets.
 
-Changed buckets still open any required predecessor chunk, apply additions/removals, recompute canonical record hashes, recompute the segment digest and write a replacement immutable segment.
-
-The final root is computed from the complete candidate segment manifest. A one-conversation update therefore reads graph bytes only for affected buckets plus bounded manifest metadata.
+The current analysis layout reconstructs and hashes logical graph records across the selected facts. The manifest binds the selection and does not limit the work of logical digest construction or persisted verification.
 
 ## Verification and fallback
 
@@ -30,9 +29,15 @@ Endpoint closure, graph account scope, generation ownership, canonical witness c
 
 Clean rebuilds must produce the same segment root as incremental construction.
 
+## Selected analysis blocks
+
+The analysis layout keeps a digest of each encoded fact block and a digest of the ordered selection. The published `graph.segment-root.v1` value still comes from the logical graph records. An analysis-block digest covers facts and mentions. Lookup coverage, cross-block endpoints, aggregates and the logical records have independent checks.
+
+The present analysis layout uses full logical verification. Staging shares verified blocks from the unchanged prefix of an edited conversation. It encodes the suffix beginning at the first affected block. A reclaimed prefix block is encoded again if its digest is no longer present when staging writes the selection. The existing canonical tracking does not supply complete conversation scope across a token change, as described in [ADR 0029](0029-source-verification-tokens.md#current-source-scope-coverage).
+
 ## Consequences
 
-Incremental graph identity construction is proportional to changed segment bytes plus the bounded segment manifest instead of total graph bytes.
+Current graph identity construction and verification still process the selected logical graph. The staging optimization reduces fact encoding for reusable prefixes and leaves the public digest definition unchanged.
 
 The first build after adopting the new pipeline revision is a normal rebuild because the pipeline identity changes. Existing stored generations retain their legacy digest semantics.
 
