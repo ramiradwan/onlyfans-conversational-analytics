@@ -60,7 +60,7 @@ class Workload:
             self.f = SimpleNamespace(repositories=repositories, source=source, stores=stores,
                                      pipeline=pipeline, analyzers=analyzers, clock=SimpleNamespace(now=self.clock))
         else:
-            self.f = make_fixture(directory, conversations=101, messages=0)
+            self.f = make_fixture(directory, conversations=101, messages=0, initial_revision=0)
             self.f.clock.now = self.clock
             with self.f.repositories.database.transaction() as db:
                 for index in range(size):

@@ -537,7 +537,22 @@ class MigrationRunner:
             raise SchemaCompatibilityError(
                 f"PRAGMA user_version {user_version} conflicts with ledger {ledger_version}"
             )
+        if 30 in applied and by_version[30].name == "canonical_change_record":
+            MigrationRunner._validate_change_record(connection, by_version[30])
         return applied
+
+    @staticmethod
+    def _validate_change_record(connection: sqlite3.Connection, migration: Migration) -> None:
+        definitions = re.findall(
+            r"^(CREATE (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b.*?);(?=\n\n|\n?\Z)",
+            migration.sql, re.MULTILINE | re.DOTALL,
+        )
+        expected = {name: sql for sql, name in definitions}
+        installed = dict(connection.execute(
+            "SELECT name,sql FROM sqlite_master WHERE name GLOB 'canonical_change_*'"
+        ))
+        if not expected or installed != expected:
+            raise MigrationChecksumError("canonical change record definitions differ from migration 0030")
 
     def _backup(
         self,
@@ -610,7 +625,9 @@ class MigrationRunner:
         """
         try:
             connection.executescript(script)
-            if migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
+            if migration.name == "canonical_change_record":
+                MigrationRunner._validate_change_record(connection, migration)
+            elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
                 from app.persistence.contributions import ContributionRepository
                 try:
                     # Later migrations have not run yet. Verify the values in the creating transaction.

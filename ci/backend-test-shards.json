@@ -384,6 +384,7 @@
     "tests/test_bounded_publication.py": 4,
     "tests/test_build_extension_identity.py": 3,
     "tests/test_build_windows.py": 3,
+    "tests/test_canonical_change_record.py": 3,
     "tests/test_canonical_migration_lineages.py": 2,
     "tests/test_canonical_repository_contract.py": 3,
     "tests/test_capability_license_persistence.py": 3,

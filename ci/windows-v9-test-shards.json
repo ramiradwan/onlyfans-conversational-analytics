@@ -166,6 +166,7 @@
     "tests/test_browser_task_waiting.py": 7,
     "tests/test_build_extension_identity.py": 3,
     "tests/test_build_windows.py": 3,
+    "tests/test_canonical_change_record.py": 8,
     "tests/test_canonical_migration_lineages.py": 3,
     "tests/test_canonical_repository_contract.py": 6,
     "tests/test_capability_license_customer_api.py": 7,
@@ -673,36 +674,32 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "af5817d396899aac1547ed21162bbf939f775759870ac9753271d087020c6ebc",
+    "inventory_sha256": "4a1d18d2c3cebb9ea39ab5d77143f10f4ea640dbc541c421b56ebe489bd2ff8e",
     "changes": {
       "full": {
         "added": [
-          "tests/test_auth_request_validation.py",
-          "tests/test_configured_startup_imports.py",
-          "tests/test_startup_review_regressions.py"
+          "tests/test_canonical_change_record.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 2103,
+          "1": 2108,
           "2": 1363,
-          "3": 1568,
-          "4": 4114,
-          "5": 2024,
+          "3": 1571,
+          "4": 4129,
+          "5": 2025,
           "6": 2071,
-          "7": 989,
-          "8": 971
+          "7": 1005,
+          "8": 1039
         }
       },
       "platform": {
-        "added": [
-          "tests/test_auth_request_validation.py"
-        ],
+        "added": [],
         "removed": [],
         "modeled_load": {
           "1": 550,
-          "2": 563,
-          "3": 645,
-          "4": 546,
+          "2": 569,
+          "3": 651,
+          "4": 547,
           "5": 686
         }
       },
@@ -710,8 +707,8 @@
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 273,
-          "2": 481
+          "1": 274,
+          "2": 482
         }
       }
     },

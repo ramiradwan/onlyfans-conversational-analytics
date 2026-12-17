@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-17 (canonical change record and reader position).
 - Supersedes: the protocol-v1 and monolithic-snapshot compatibility statements in ADRs 0004, 0005, 0006, and 0009
 
 ## Context
@@ -58,6 +59,20 @@ Agent creates the as-of snapshot incrementally with a durable scan cursor and co
 `canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, stream membership, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model's analytics and LPG rows remain in `projections.sqlite3`; the analytics projection and its graph live in `analytics-projections.sqlite3`.**
 
 Snapshot commit changes canonical truth and appends one coarse projection-reseed item in one canonical transaction. Projection rows are account-scoped and stored in exactly two slots. Canonical activation identifies the visible generation, which deterministically resolves to one slot; every read-model query includes that slot. Projection work is replayed in bounded batches into the other slot while the activated slot remains readable. The second slot is seeded once with a set-based SQLite copy, subsequently catches up from its own projected revision, and is fully rebuilt only when a reseed intervenes. Committing the building slot does not expose it. Canonical activation switches visibility to the committed generation, after which the former active slot becomes the next building slot. A crash before activation therefore continues serving the prior valid generation, and restart completes the durable activation without a third slot. Each activation is followed by a fresh `state.snapshot`.
+
+### Canonical change record
+
+A reader's position for one account is the pair `(epoch, canonical_revision)`. Migration 0030 assigns each existing head a fresh random epoch. Creating or deleting a head, moving its revision backwards, changing its account ID or restoring a store starts a new epoch and clears the affected stamps. A change of account ID affects both accounts.
+
+Triggers record the latest revision for each changed scope. A conversation scope covers its chat, messages, coverage members, participant deletion mappings and removals with a known conversation. A move stamps both conversations. A conversation's stamp survives its removal within the epoch.
+
+Account scope covers the account head, active coverage selection, coverage generations, account and participant deletion barriers, and message barriers or tombstones without a known conversation. Gaining or losing the location of a removal changes the account scope as well as the affected conversation. An account stamp covers only the account rows. Advancing the revision alone does not stamp the account.
+
+The canonical transaction publishes pending scopes at its final revision, advancing the head if needed. Commit fails while any scope remains pending. Rollback discards both the source changes and the stamps.
+
+`read_canonical_changes` returns the current position and the scopes changed after the supplied revision through the current head. Read the record and source in the same snapshot. A missing or different epoch, missing head or invalid revision range requires full verification before adopting the current position. An empty set means no changed scopes. Reading leaves the record intact and does not acknowledge projection work.
+
+Latest stamps cannot reconstruct past intervals. They do not capture movement of the 90-day boundary, question cutoffs, coverage relative to `as_of` or analyzer configuration. A restore can retain the same revision, so revision alone cannot establish continuity.
 
 ### Bounded Bridge state and settings
 

@@ -32,7 +32,7 @@ from app.persistence.backup import (
     _witnesses,
     verify_backup,
 )
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, finish_canonical_change_record
 from app.persistence.managed_recovery import (
     managed_recovery_is_current,
     prune_managed_recovery_files,
@@ -211,56 +211,25 @@ def _merge_authority(
         )
         if changed.rowcount:
             retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
-    connection.execute(
-        """
-        DELETE FROM account_messages
-        WHERE lifecycle_origin='ordinary' AND EXISTS (
-            SELECT 1 FROM deletion_barriers b
-            WHERE b.creator_account_id=account_messages.creator_account_id
-              AND ((b.scope_kind='account' AND b.scope_key='*')
-                OR (b.scope_kind='conversation' AND b.scope_key=account_messages.chat_id)
-                OR (b.scope_kind='message' AND b.scope_key=account_messages.message_id)
-                OR (b.scope_kind='participant' AND b.scope_key=account_messages.sender_platform_user_id))
-        )
-        """
-    )
-    connection.execute(
-        """
-        DELETE FROM account_messages
-        WHERE lifecycle_origin='creator_import' AND EXISTS (
-            SELECT 1 FROM deletion_barriers b
-            WHERE b.creator_account_id=account_messages.creator_account_id
-              AND b.deleted_at>=account_messages.lifecycle_started_at
-              AND ((b.scope_kind='account' AND b.scope_key='*')
-                OR (b.scope_kind='conversation' AND b.scope_key=account_messages.chat_id)
-                OR (b.scope_kind='message' AND b.scope_key=account_messages.message_id)
-                OR (b.scope_kind='participant' AND b.scope_key=account_messages.sender_platform_user_id))
-        )
-        """
-    )
-    connection.execute(
-        """
-        DELETE FROM account_chats
-        WHERE lifecycle_origin='ordinary' AND EXISTS (
-            SELECT 1 FROM deletion_barriers b
-            WHERE b.creator_account_id=account_chats.creator_account_id
-              AND ((b.scope_kind='account' AND b.scope_key='*')
-                OR (b.scope_kind='conversation' AND b.scope_key=account_chats.chat_id))
-        )
-        """
-    )
-    connection.execute(
-        """
-        DELETE FROM account_chats
-        WHERE lifecycle_origin='creator_import' AND EXISTS (
-            SELECT 1 FROM deletion_barriers b
-            WHERE b.creator_account_id=account_chats.creator_account_id
-              AND b.deleted_at>=account_chats.lifecycle_started_at
-              AND ((b.scope_kind='account' AND b.scope_key='*')
-                OR (b.scope_kind='conversation' AND b.scope_key=account_chats.chat_id))
-        )
-        """
-    )
+    # Drive erasure from the retained barriers and seek each matching lifecycle range.
+    for table, kind, key_match in (
+        ("account_messages", "account", "AND b.scope_key='*'"),
+        ("account_messages", "conversation", "AND item.chat_id=b.scope_key"),
+        ("account_messages", "message", "AND item.message_id=b.scope_key"),
+        ("account_messages", "participant", "AND item.sender_platform_user_id=b.scope_key"),
+        ("account_chats", "account", "AND b.scope_key='*'"),
+        ("account_chats", "conversation", "AND item.chat_id=b.scope_key"),
+    ):
+        connection.execute(f"""DELETE FROM {table} WHERE rowid IN (
+            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
+            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
+              AND item.lifecycle_origin='ordinary'
+            UNION ALL
+            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
+            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
+              AND item.lifecycle_origin='creator_import' AND item.lifecycle_started_at<=b.deleted_at
+        )""", (kind, kind))
+    finish_canonical_change_record(connection, restored=True)
     return removed
 
 

@@ -14,6 +14,7 @@ from app.analytics.query_contracts import QuestionPlan
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionLimitExceeded
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
+from app.persistence.database import finish_canonical_change_record
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.test_analytics_evidence import stored, ACCOUNT, OTHER, NOW
 from tests.test_analytics_query_endpoints import ready
@@ -290,8 +291,10 @@ def test_coverage_changes_invalidate_catalog_and_proof_without_revision_change(c
     source = HistoryAnalyticsSource(covered.history)
     before = source.analytics_snapshot(ACCOUNT)
     other = source.analytics_snapshot(OTHER)
+    # Simulate restore publication at the same revision without changing the source token separately.
     with covered.database.transaction() as db:
         db.execute(sql, (ACCOUNT,))
+        finish_canonical_change_record(db, restored=True)
     after = source.analytics_snapshot(ACCOUNT)
     assert before.identity.revision == after.identity.revision
     assert before.identity != after.identity
