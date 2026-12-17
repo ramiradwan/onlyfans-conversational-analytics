@@ -1,15 +1,16 @@
-import { Alert, Box, Button, MenuItem, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material';
+import { Alert, Box, Button, MenuItem, Stack, TableBody, TableCell, TableContainer, TableRow, TextField, Typography } from '@mui/material';
 import { useEffect, useMemo, useState } from 'react';
 import { useStore } from 'zustand';
 
 import { QuestionSourceDialog } from './QuestionSourceDialog';
+import { ReadingTable } from './ReadingTable';
+import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { Panel } from '../ui';
-import { LoadingCaption } from '../ui/Skeletons';
 import { StartupText } from '../ui/StartupStatus';
 
 const labels: Record<QuestionId, string> = {
@@ -123,7 +124,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             color={feedbackError ? 'error.main' : 'text.secondary'}
             tabIndex={feedback ? 0 : undefined}
             data-question-status="feedback"
-            sx={feedback ? { lineHeight: 1.5 } : { display: 'none' }}
+            sx={{ lineHeight: '1.25rem', minHeight: '1.25rem' }}
           >
             {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
           </Typography>
@@ -133,50 +134,34 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             ? 'Compares participant messages in two seven-day periods. The first week needs at least five messages across two UTC dates. A conversation appears when the second week has at least three fewer messages and the count falls by half or more.'
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
-        {!startup && state.status === 'running' && (
-          <Box
-            role="status"
-            aria-live="polite"
-            sx={{
-              bgcolor: 'surface.subtle',
-              border: '1px solid',
-              borderColor: 'divider',
-              borderRadius: 1.5,
-              px: 2,
-              py: 1.75,
-            }}
-          >
-            <LoadingCaption>Checking saved conversations…</LoadingCaption>
-          </Box>
-        )}
         {result && <Stack spacing={1.5} data-journey-state="questions.results" aria-live="polite">
-          <Typography variant="caption" color="text.secondary">Checked {new Date(result.checked_at).toLocaleString()}. {activityResult ? 'Activity compared' : 'Follow-up checked'} through {new Date(result.question.cutoff).toLocaleString()}.</Typography>
-          {result.question.selection_clipped_by_retention && <Alert severity="info">Only messages within the available 90-day analysis history were checked.</Alert>}
-          {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages checked.</Alert>}
+          <Typography variant="caption" color="text.secondary">Checked {formatMessageTime(result.checked_at)}. {activityResult ? 'Activity compared' : 'Follow-up checked'} through {formatMessageTime(result.question.cutoff)}.</Typography>
+          {result.question.selection_clipped_by_retention && <Alert severity="info">Only messages within the available 90-day analysis history were read.</Alert>}
+          {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
           {undetermined > 0 && <Alert severity="warning" data-journey-state="questions.undetermined">
             {activityResult ? 'Activity' : result.question.plan.question === 'pricing_discussions.v1' ? 'Pricing status' : 'Reply status'} could not be determined for {undetermined} {undetermined === 1 ? 'conversation.' : 'conversations.'} Only confirmed matches are counted.
           </Alert>}
           {result.page.rows.length === 0 && <Typography variant="body2" color="text.secondary">
             {activityResult && result.page.coverage.history !== 'complete' && result.page.evaluated_conversation_count === 0
               ? 'There is too little saved history to compare these weeks.'
-              : undetermined > 0 ? 'No confirmed matches. Some conversations could not be assessed.' : 'No matches in the messages checked.'}
+              : undetermined > 0 ? 'No confirmed matches.' : 'No matches in the messages read.'}
           </Typography>}
-          {result.page.truncated && <Alert severity="warning">Only part of the data was checked. This is not a complete result.</Alert>}
+          {result.page.truncated && <Alert severity="warning">Only part of the data was read. This is not a complete result.</Alert>}
           {result.page.rows.length > 0 && <>
-            <Typography variant="subtitle2">{result.page.total_matching_conversations ?? result.page.rows.length} {result.page.total_matching_conversations == null ? 'matches on this page' : 'matching conversations'}</Typography>
-            <TableContainer><Table size="small" aria-label="Conversation question results">
-              <TableHead><TableRow><TableCell>Conversation</TableCell>{activityResult
-                ? <><TableCell align="right">Earlier week</TableCell><TableCell align="right">Recent week</TableCell></>
-                : <TableCell>Matching message</TableCell>}<TableCell>Source</TableCell></TableRow></TableHead>
+            <Typography variant="subtitle2">{result.page.total_matching_conversations ?? result.page.rows.length} {result.page.total_matching_conversations == null
+              ? result.page.rows.length === 1 ? 'match on this page' : 'matches on this page'
+              : result.page.total_matching_conversations === 1 ? 'matching conversation' : 'matching conversations'}</Typography>
+            <TableContainer><ReadingTable title="Conversation question results" labels={activityResult
+              ? ['Conversation', 'Earlier week', 'Recent week', 'Source'] : ['Conversation', 'Matching message', 'Source']}>
               <TableBody>{result.page.rows.map((row, index) => <TableRow key={row.conversation_ref}>
-                <TableCell>Conversation {index + 1}
+                <TableCell><span>Conversation {index + 1}</span>
                   {row.reason !== 'participant_activity_decline' && (
                     <Typography variant="caption" color="text.secondary" component="p">{row.reason === 'pricing_discussion' ? 'Pricing discussion' : 'No later reply in saved messages'}</Typography>
                   )}
                 </TableCell>
                 {row.reason === 'participant_activity_decline'
                   ? <><TableCell align="right">{row.earlier_messages}</TableCell><TableCell align="right">{row.recent_messages}</TableCell></>
-                  : <TableCell>{new Date(row.latest_evidence_at).toLocaleString()}</TableCell>}
+                  : <TableCell>{formatMessageTime(row.latest_evidence_at)}</TableCell>}
                 <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined"
                   aria-label={activityResult ? undefined : `View source ${n + 1} for conversation ${index + 1}`} onClick={() => void questions.actions.openSource(reference)}>
                   {activityResult
@@ -184,9 +169,9 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
                     : row.evidence.length > 1 ? `Message ${n + 1}` : 'View message'}
                 </Button>)}{row.evidence_truncated && <Typography variant="caption" color="text.secondary">Some matching messages are not shown.</Typography>}</TableCell>
               </TableRow>)}</TableBody>
-            </Table></TableContainer>
+            </ReadingTable></TableContainer>
           </>}
-          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+          <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
             <Button size="small" variant="outlined" disabled={state.pageNumber <= 1} onClick={() => void questions.actions.previous()}>Previous page</Button>
             <Typography variant="body2" color="text.secondary">Page {state.pageNumber}</Typography>
             <Button size="small" variant="outlined" disabled={!result.next_cursor || state.pageNumber >= 50} onClick={() => void questions.actions.next()}>Next page</Button>

@@ -44,8 +44,23 @@ export function sentimentLabel(value: number | null): 'Positive' | 'Neutral' | '
   return 'Neutral';
 }
 
-export function formatDateLabel(value: string): string {
+const sizeNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+export function formatFileSize(bytes: number) {
+  if (bytes > 0 && bytes < 10_000) return '<' + sizeNumber.format(0.01) + ' MB';
+  return bytes >= 1_000_000_000 ? sizeNumber.format(bytes / 1_000_000_000) + ' GB'
+    : sizeNumber.format(bytes / 1_000_000) + ' MB';
+}
+
+const messageTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+export function formatMessageTime(value: string | null | undefined) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : messageTime.format(date);
+}
+
+export function formatDateLabel(value: string, timeZone?: string): string {
   return new Intl.DateTimeFormat(undefined, {
+    timeZone,
     month: 'short',
     day: 'numeric',
     year: 'numeric',

@@ -18,15 +18,16 @@ type Props = { account: string; scope: string; profile: string; files: ReportMod
   client: RecurringMentionsClient; checkAccess: () => void;
   /** Called once the report has a state to show. */
   onReady?: () => void;
+  uncertain?: boolean;
   /** Each change reads progress again at once. */
   wake?: number };
 type Quote = { key: string; source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
 
-export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, wake = 0 }: Props) {
+export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, uncertain, wake = 0 }: Props) {
   const startup = useStartupMessage('report');
   const data = useRecurringReport(account, scope, profile, client, checkAccess);
   const { baseline, page, pageKey, current, complete } = data;
-  const frame = reportProgressPresentation(files, data);
+  const frame = reportProgressPresentation(files, data, uncertain);
   // The report stays open for its enrollment after Show all or completion, until Back to progress.
   const [held, setHeld] = useState<string | null>(null);
   if (complete && current && held !== current.enrollment_id) setHeld(current.enrollment_id);
@@ -73,7 +74,9 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const findings = page?.row_page.items.map(row => ({ id: String(row.subject_id), phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
   const showSaved = !current && data.kind !== undefined;
   const saved = <RecurringMentionsReport account={account} baseline={showReport && !page ? null : baseline} client={client}
-    onRefreshBaseline={analyticsStoreActions.refreshFindings} initialPage={page} />;
+    onRefreshBaseline={analyticsStoreActions.refreshFindings} initialPage={page}
+    progressMessage={data.kind === 'error' ? 'Couldn’t check progress. The app keeps trying.'
+      : data.kind === 'denied' ? 'We couldn’t check report progress.' : undefined} />;
   const partialCount = frame.meter.progress || !frame.meter.value ? frame.meter.label : `${frame.meter.value} ${frame.meter.label}`;
 
   return <Box id="recurring-report" ref={focus} tabIndex={-1} sx={{ width: '100%', maxWidth: 840, mx: 'auto', minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
@@ -86,8 +89,6 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       {saved}
     </Stack> : <>
       {/* Progress needs an enabled or paused enrollment. */}
-      {!startup && data.kind === 'error' && <Typography variant="caption" component="p" role="status">Couldn&apos;t check progress. The app keeps trying.</Typography>}
-      {!startup && data.kind === 'denied' && <Typography role="status">We couldn&apos;t check report progress.</Typography>}
       {data.kind === 'current' && <Box sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined }}>
         <RecurringReportProgressCard {...frame} scope={JSON.stringify([scope, profile, current?.enrollment_id])}
           findings={findings} totalFindings={page?.row_page.total}

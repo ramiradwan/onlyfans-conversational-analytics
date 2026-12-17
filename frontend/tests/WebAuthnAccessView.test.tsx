@@ -140,10 +140,10 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     expect(await screen.findByText('Messages: 3', {}, { timeout: 3000 })).toBeTruthy();
     expect(metrics).toBe(2);
   }
+  await waitFor(() => expect(subscribe).toHaveBeenCalledWith('access', expect.any(Function)));
   if (action === 'Lock saved data') {
     fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
   } else {
-    await waitFor(() => expect(subscribe).toHaveBeenCalledWith('access', expect.any(Function)));
     await act(async () => { events.dispatchEvent(new MessageEvent('access', { data: '{"access":"locked"}' })); });
   }
   expect(await screen.findByRole('button', { name: 'Unlock saved data' })).toBeTruthy();
@@ -919,7 +919,7 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   if (mode === 'lock') fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
   state = mode === 'unavailable' ? 'storage_unavailable' : 'ready';
   await advance(1000);
-  if (mode === 'unavailable') expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
+  if (mode === 'unavailable') expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
   if (mode === 'recover' || mode === 'wait') expect(screen.getByText(kind === 'single' ? 'Message deleted.' : 'Saved data deleted.')).toBeTruthy();
   if (mode === 'second') expect(screen.queryByText('Opening your inbox…')).toBeNull();
   state = 'ready';

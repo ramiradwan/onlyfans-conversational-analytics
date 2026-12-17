@@ -301,7 +301,18 @@ export async function processingCommand(page, action, { unknown = false, beforeC
   await dialog.getByRole('button', { name: 'Confirm processing change', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   if (unknown) return;
-  await expect(panel.getByText(`Processing: ${action === 'pause' ? 'paused' : action === 'retire' ? 'not enrolled' : 'enabled'}.`, { exact: true })).toBeVisible();
+  if (action === 'pause') {
+    const resume = panel.getByRole('button', { name: 'Resume processing', exact: true });
+    const ready = panel.getByText('Processing is paused. Select Resume processing to continue.', { exact: true });
+    const missing = panel.getByText('To resume processing, you need the original analysis files.', { exact: true });
+    const blocked = panel.getByText('Resume processing is unavailable right now.', { exact: true })
+      .or(panel.getByText('More requests need checking. Select Next retained requests.', { exact: true }));
+    await expect(ready.or(missing).or(blocked)).toBeVisible();
+    if (await ready.isVisible()) await expect(resume).toBeEnabled();
+    else await expect(resume).toBeDisabled();
+    return;
+  }
+  await expect(panel.getByText(`Processing: ${action === 'retire' ? 'not enrolled' : 'enabled'}.`, { exact: true })).toBeVisible();
 }
 export async function preparePreview(x, scenario = x.scenario) {
   await ready(x.page, x.log, '/analytics');
@@ -357,11 +368,11 @@ export async function assertSummary(page, envelope, scenario) {
     await expect(section.getByText(`${kind === 'mention_category' ? 'Exact mentions' : 'Topics'}: ${wanted.display_label}`, { exact: true })).toBeVisible();
     await expect(section.getByText(`${wanted.supporting_conversations} supporting conversations · ${wanted.supporting_messages} distinct messages${kind === 'mention_category' ? ` · ${wanted.occurrences} exact occurrences` : ''}.`, { exact: true })).toBeVisible();
     if (wanted.additional_categories === null) {
-      await expect(section.getByText(/additional .* categories in the fully assessed frozen scope/)).toHaveCount(0);
-      await expect(section.getByText('The ranking uses observed support in the assessed messages. A full ranking is unavailable.', { exact: true })).toBeVisible();
+      await expect(section.getByText(/additional .* categories in the sample read in full/)).toHaveCount(0);
+      await expect(section.getByText('Not all messages were fully read.', { exact: true })).toBeVisible();
     } else {
-      await expect(section.getByText(`+${wanted.additional_categories} additional ${kind === 'mention_category' ? 'mention' : 'topic'} categories in the fully assessed frozen scope.`, { exact: true })).toBeVisible();
-      await expect(section.getByText('Ranked across the entire frozen scope.', { exact: true })).toBeVisible();
+      await expect(section.getByText(`+${wanted.additional_categories} additional ${kind === 'mention_category' ? 'mention' : 'topic'} categories in the sample read in full.`, { exact: true })).toBeVisible();
+      await expect(section.getByText('Ranked across the whole sample.', { exact: true })).toBeVisible();
     }
   }
 }

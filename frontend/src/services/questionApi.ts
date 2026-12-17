@@ -17,9 +17,9 @@ export class QuoteTimeoutError extends QuestionApiError {
   constructor() { super('error', 'Opening this quote took too long. Try again.'); }
 }
 
-export function quoteFailure(error: unknown, retrySource?: () => void, fallback = "We couldn't open this quote.") {
+export function quoteFailure(error: unknown, retrySource?: () => void, fallback = 'We couldn’t open this quote.') {
   if (error instanceof QuoteTimeoutError) {
-    return { sourceError: retrySource ? error.message : "This quote can't be opened right now.", retrySource };
+    return { sourceError: retrySource ? error.message : 'This quote can’t be opened right now.', retrySource };
   }
   return { sourceError: fallback, retrySource: undefined };
 }

@@ -38,7 +38,7 @@ p { max-width: 58ch; margin: 0 0 20px; }
 .task-status { position: relative; color: var(--dipsy-color-text-secondary); padding-inline-start: 26px; overflow-wrap: anywhere; }
 #task-status { min-block-size: 4.65em; margin-block: 8px 16px; max-inline-size: none; }
 .task-status[data-tone="error"] { color: var(--dipsy-color-error); }
-.task-status[data-tone="warning"] { color: var(--dipsy-color-warning); }
+.task-status[data-tone="warning"] { color: var(--dipsy-color-text-secondary); }
 .task-status[data-tone="success"] { color: var(--dipsy-color-success); }
 .task-status[data-tone="progress"] { color: var(--dipsy-color-text); }
 .task-status[data-tone]:not([data-tone="neutral"]):not([data-tone="none"])::before { content: ""; position: absolute; inset-inline-start: 0; inset-block-start: .35em; inline-size: 15px; block-size: 15px; border: 1.5px solid currentColor; border-radius: 50%; }

@@ -96,6 +96,18 @@ beforeEach(() => {
 afterEach(() => { cleanup(); useUserStore.setState({ role: null, roleResolved: false }); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Account processing controls', () => {
+  it('explains missing files once and keeps Resume disabled', async () => {
+    const x = fixture();
+    x.api.current.mockResolvedValue(parseEnrollmentView({
+      current: { ...viewExample.current, state: 'paused', capsule_available: false }, profile: null,
+    }, ACCOUNT));
+    render(x.view());
+    await screen.findByText('To resume processing, you need the original analysis files.');
+    expect(screen.getAllByText(/you need the original analysis files/)).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Resume processing' }).hasAttribute('disabled')).toBe(true);
+  });
+
+
   it('reviews cold-profile enablement and waits for a durable intent acknowledgement before the command', async () => {
     const x = fixture(), acknowledgement = deferred<ClientIntentRecord>();
     x.api.retain.mockReturnValue(acknowledgement.promise);

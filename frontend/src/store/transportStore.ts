@@ -392,6 +392,7 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     applyDelta(delta) {
       assertAccount(delta.creator_account_id);
+      if (state.readModelState === 'loading') return 'gap';
       const currentRevision = state.viewRevision;
       if (currentRevision !== null && delta.view_revision <= currentRevision) return 'duplicate';
       if (

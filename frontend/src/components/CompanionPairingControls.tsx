@@ -287,7 +287,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const unavailable = listFeedback?.unavailable || browserFeedback === startupCopy.inbox.unavailable;
   const feedback = [...new Set([
     browserFeedback,
-    listFeedback?.failed ? "Connected extensions couldn't be checked." : null,
+    listFeedback?.failed ? 'Connected extensions couldn’t be checked.' : null,
     pairingFeedback?.message ?? entryError,
     failed && !manualRecovery ? 'The app can’t check the connection right now.' : null,
   ].filter((text): text is string => text !== null))].join(' ') || null;

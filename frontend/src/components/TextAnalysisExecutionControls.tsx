@@ -99,7 +99,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           : current.state === 'enabled'
             ? { label: 'Enabled', tone: 'success' }
             : current.state === 'paused'
-              ? { label: 'Paused', tone: 'warning' }
+              ? { label: current.capsule_available && !blocked ? 'Paused' : 'Needs attention', tone: 'default' }
               : { label: 'Retired', tone: 'default' };
   useReportedStatus(onStatus, headerStatus);
   function open(action: EnrollmentCommand['action']) { setReview(store.actions.buildCommand(action, selected?.profile_sha256)); }
@@ -107,7 +107,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
     <SectionHeader
       icon={<AutoModeOutlined />}
       title={preferredProfile ? 'Full report processing' : 'Account text processing'}
-      summary={preferredProfile ? 'Run the model on this computer and keep the report current as new messages arrive.' : "Analyze this account's new messages automatically."}
+      summary={preferredProfile ? 'Keep your report up to date by analyzing new messages on this computer.' : 'Analyze this account’s new messages automatically.'}
       status={headerStatus}
       statusLabels={PROCESSING_STATUS_LABELS}
     />
@@ -132,8 +132,13 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           }}
         >
           <Box>
-            <Typography variant="body2" sx={{ fontWeight: 500 }}>
-              Processing: {current.enrollment_id === null ? 'not enrolled' : current.state}.
+            <Typography variant="body2" sx={{ fontWeight: 500, lineHeight: '1.25rem', minHeight: { xs: '3.75rem', sm: '5rem', md: '3.75rem' } }}>
+              {current.state === 'paused' ? !current.capsule_available
+                ? 'To resume processing, you need the original analysis files.'
+                : state.nextAfter ? 'More requests need checking. Select Next retained requests.'
+                  : blocked ? 'Resume processing is unavailable right now.'
+                  : 'Processing is paused. Select Resume processing to continue.'
+                : `Processing: ${current.enrollment_id === null ? 'not enrolled' : current.state}.`}
             </Typography>
           </Box>
           <Box>
@@ -142,14 +147,12 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
               {state.view?.profile ? `${state.view.profile.profile_id} · ${state.view.profile.revision}` : 'Unavailable'}
             </Typography>
           </Box>
-          <Box>
+          {state.view?.profile && <Box>
             <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>Supported language & tasks</Typography>
             <Typography variant="body2">
-              {state.view?.profile
-                ? `English · ${state.view.profile.tasks.map((task) => task.task === 'message_topics' ? 'Topics' : 'Exact mentions').join(', ')}`
-                : 'Resuming requires the original verified profile.'}
+              {`English · ${state.view.profile.tasks.map((task) => task.task === 'message_topics' ? 'Topics' : 'Exact mentions').join(', ')}`}
             </Typography>
-          </Box>
+          </Box>}
         </Box>
         {!preferredProfile && <TextField
           select
@@ -162,7 +165,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           <MenuItem value="">Choose a profile</MenuItem>
           {profiles.map((entry) => <MenuItem key={entry.profile_sha256} value={entry.profile_sha256}>{entry.profile_id} · {entry.revision}</MenuItem>)}
         </TextField>}
-        {preferredProfile && !selected && <Typography variant="body2" color="text.secondary">Prepare the recurring mentions model to enable processing.</Typography>}
+        {preferredProfile && !selected && current.enrollment_id === null && <Typography variant="body2" color="text.secondary">Prepare the analysis files to start processing.</Typography>}
         {!preferredProfile && profiles.length === 0 && (
           <Typography variant="body2" sx={{ color: 'text.secondary' }}>
             No approved profiles are available.
@@ -188,7 +191,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
             p: 2,
           }}
         >
-          <Typography variant="body2">Processing request {index + 1}: {item.state === 'resolved' ? 'recorded; current state shown separately' : item.state === 'absent' ? 'no recorded outcome' : 'outcome needs checking'}.</Typography>
+          <Typography variant="body2">Request {index + 1} · {item.state === 'resolved' ? 'recorded. See the current status above' : item.state === 'absent' ? 'no result recorded' : 'check the result'}.</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.recover(item.locator)}>Check original command</Button>
             {item.state !== 'resolved' && item.intent && <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.retry(item)}>Retry exact command</Button>}

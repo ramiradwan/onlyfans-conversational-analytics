@@ -1,12 +1,12 @@
 import { keyframes } from '@emotion/react';
 import ErrorOutlineOutlined from '@mui/icons-material/ErrorOutlineOutlined';
-import { Alert, Box, Button, Dialog, DialogContent, DialogTitle, Typography, type SxProps, type Theme } from '@mui/material';
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Alert, Box, Button, Dialog, DialogContent, DialogTitle, Popover, Typography, type SxProps, type Theme } from '@mui/material';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { RevealGroup } from './RevealGroup';
 import { SettingsSectionSkeleton } from './Skeletons';
-import { StartupStatus } from './StartupStatus';
 import { VisuallyHidden } from './VisuallyHidden';
+import { quitAndOpen } from '../../services/startupCopy';
 import { componentTokens } from '../../theme';
 
 const sizes = componentTokens.reserved;
@@ -61,10 +61,30 @@ const probeStyle = { position: 'absolute', inset: 0, visibility: 'hidden', conta
 const detailStyle = { maxHeight: '60vh', overflow: 'auto', overflowWrap: 'anywhere' } as const;
 
 export interface NoticeContent { title: string; body: string; severity: 'info' | 'warning' | 'error'; details?: string }
-export function ReservedNotice({ id, notice, essential = false, status }: { id: string; notice: NoticeContent | null; essential?: boolean; status?: string | null }) {
-  const [open, setOpen] = useState(false);
-  const { probe, overflow } = useContentFit(notice);
-  const details = Boolean(notice?.details) || overflow;
+export function ReservedNotice({ id, label = 'Status', notice, essential = false, status, shortStatus }: {
+  id: string; label?: string; notice: NoticeContent | null; essential?: boolean; status?: string | null; shortStatus?: string;
+}) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const popover = useId();
+  const unavailable = status?.endsWith(quitAndOpen);
+  const title = status?.replace(' ' + quitAndOpen, '') || notice?.title;
+  const body = unavailable ? quitAndOpen : notice?.body;
+  const { probe, overflow } = useContentFit(title);
+  const compact = unavailable || (overflow && shortStatus);
+  const details = Boolean(body || notice?.details || (title && overflow));
+  const open = Boolean(details && anchor);
+  const fallback = useRef<HTMLDivElement>(null);
+  const triggerFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (details) return;
+    if (anchor || triggerFocused.current) {
+      const area = fallback.current?.closest('section, [role="tabpanel"], main') ?? fallback.current?.parentElement?.parentElement;
+      const control = area?.querySelector<HTMLElement>('button:not(:disabled), a[href], [tabindex="0"]');
+      (control?.getClientRects().length ? control : fallback.current)?.focus({ preventScroll: true });
+    }
+    triggerFocused.current = false;
+    setAnchor(null);
+  }, [details, anchor]);
   const alertStyle = { height: '100%', p: '12px', '& .MuiAlert-message': { p: 0, minWidth: 0 }, '& p': { lineHeight: '1.25rem', overflowWrap: 'anywhere' } };
   const copy = <><Typography variant="subtitle2" component="p" sx={essential ? { minHeight: { xs: '2.5rem', sm: '1.25rem' } } : undefined}>{notice?.title}</Typography><Typography variant="body2">{notice?.body}</Typography></>;
   if (essential) return <Box data-reserved-region={id} sx={{ minHeight: { xs: `${sizes.essentialNotice.narrow / 16}rem`, sm: `${sizes.essentialNotice.wide / 16}rem` }, minWidth: 0 }}>
@@ -73,14 +93,42 @@ export function ReservedNotice({ id, notice, essential = false, status }: { id: 
     </Alert>}
   </Box>;
   return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }}>
-    {status !== undefined && <StartupStatus message={status} variant="body2" sx={{ position: 'absolute', inset: 0 }} />}
-    <Box ref={probe} aria-hidden sx={probeStyle}><Alert role="presentation" severity={notice?.severity ?? 'info'} sx={alertStyle}><Typography variant="subtitle2" component="p" data-fit-text={notice?.title} /><Typography variant="body2" data-fit-text={notice?.body} /></Alert></Box>
-    <Alert data-region-content severity={notice?.severity ?? 'info'} sx={{ ...alertStyle, visibility: notice ? 'visible' : 'hidden' }}>
-      {details ? <><Typography variant="body2">Details available</Typography><Button size="small" onClick={() => setOpen(true)}>Show details</Button></> : copy}
-    </Alert>
-    <Dialog open={open && notice !== null} onClose={() => setOpen(false)}><DialogTitle>Details</DialogTitle><DialogContent sx={detailStyle}>
-      <Typography variant="subtitle2">{notice?.title}</Typography><Typography>{notice?.body}</Typography>{notice?.details && <Typography>{notice.details}</Typography>}
-    </DialogContent><Button onClick={() => setOpen(false)}>Close</Button></Dialog>
+    {/* Leave room for the warning icon and Details when measuring the title. */}
+    <Box ref={probe} aria-hidden sx={unavailable ? { ...probeStyle, insetInlineEnd: '4.5rem' } : probeStyle}>
+      <Typography variant="body2" noWrap data-fit-text={title} sx={{ lineHeight: '1.25rem' }} />
+    </Box>
+    <Box data-region-content ref={fallback} tabIndex={-1} role="group" aria-label={label + ' updates'}
+      sx={{ display: 'flex', alignItems: 'center', height: '100%', gap: 1 }}>
+      <Box role="status" aria-live="polite" aria-atomic="true" sx={{ display: 'flex', alignItems: 'center', minWidth: 0, gap: 0.5, '&:empty': { mr: -1 } }}>
+        {status ? <>
+          {unavailable && <ErrorOutlineOutlined color="warning" aria-hidden sx={{ fontSize: '1rem' }} />}
+          {compact && <VisuallyHidden>{status}</VisuallyHidden>}
+          <Typography variant="body2" aria-hidden={compact ? true : undefined} noWrap sx={{ lineHeight: '1.25rem' }}>
+            {compact ? unavailable && !overflow ? title : shortStatus ?? title : status}
+          </Typography>
+        </> : notice?.severity === 'info' && <>
+          <Typography variant="body2" noWrap sx={{ lineHeight: '1.25rem' }}>{title}</Typography>
+          {body && <VisuallyHidden>{body}</VisuallyHidden>}
+        </>}
+      </Box>
+      {!status && notice && notice.severity !== 'info' && <Box role="alert" sx={{ display: 'flex', alignItems: 'center', gap: 0.5, minWidth: 0 }}>
+        <ErrorOutlineOutlined color={notice.severity} aria-hidden sx={{ fontSize: '1rem' }} />
+        <Typography variant="body2" noWrap sx={{ lineHeight: '1.25rem' }}>{title}</Typography>
+        {body && <VisuallyHidden>{body}</VisuallyHidden>}
+      </Box>}
+      {details && <Button size="small" aria-label={label + ' details'} aria-haspopup="dialog"
+        onFocus={() => { triggerFocused.current = true; }} onBlur={() => { triggerFocused.current = false; }} aria-expanded={open}
+        aria-controls={open ? popover : undefined} onClick={event => setAnchor(event.currentTarget)}
+        sx={{ p: 0, color: 'text.primary', textDecoration: 'underline', textUnderlineOffset: '0.18em', minWidth: 0, flex: 'none', lineHeight: '1.25rem' }}>Details</Button>}
+    </Box>
+    <Popover id={popover} disableRestoreFocus={!details} open={open} anchorEl={anchor} onClose={() => setAnchor(null)} disableScrollLock
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+      slotProps={{ paper: { role: 'dialog', 'aria-label': 'Details', sx: { ...detailStyle, p: 2, width: '22rem' } } }}>
+      {(!body || (compact && overflow)) && <Typography variant="subtitle2">{title}</Typography>}
+      {body && <Typography variant="body2">{body}</Typography>}
+      {notice?.details && <Typography variant="body2">{notice.details}</Typography>}
+      <Button size="small" onClick={() => setAnchor(null)}>Close</Button>
+    </Popover>
   </ReservedRegion>;
 }
 
@@ -118,7 +166,7 @@ export function StatusLine({ id, text, tone = 'secondary', essential = false, si
   const summaryText = summary ?? 'Details available';
   // A quiet summary is announced but not shown, since the section's status chip already says it and carries its tone.
   const quiet = details && quietSummary;
-  return <><ReservedRegion id={id} size={{ xs: sizes.statusLine.narrow, sm: sizes.statusLine.wide }}>
+  return <><ReservedRegion id={id} size={size ?? { xs: sizes.statusLine.narrow, sm: sizes.statusLine.wide }}>
     <Box ref={probe} aria-hidden sx={probeStyle}><Typography variant="body2" data-fit-text={text} sx={{ lineHeight: '1.25rem', overflowWrap: 'anywhere', paddingInlineStart: tone === 'error' ? errorIconSpace : 0 }} /></Box>
     <Box data-region-content sx={{ display: 'flex', columnGap: 1, rowGap: 0, alignItems: 'flex-start', visibility: text ? 'visible' : 'hidden' }}>
       {tone === 'error' && !quiet && <ErrorOutlineOutlined aria-hidden focusable="false" sx={{ ...errorIconStyle, mr: -0.5 }} />}

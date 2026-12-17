@@ -114,18 +114,18 @@ afterEach(() => { cleanup(); useUserStore.setState({ role: null, roleResolved: f
 describe('Text analysis preview controls', () => {
   it('reviews explicit preview Engine setup independently of preview execution and model acquisition', async () => {
     const engine = engineFixture(), x = fixture(false, engine); render(x.view());
-    await screen.findByText('Engine installation has not been requested.');
+    await screen.findByText('Installation hasn’t started.');
     expect(document.querySelector('[data-journey-state="textanalysis.engine_controls"]')).toBeTruthy();
     expect(engine.status).toHaveBeenCalledOnce(); expect(engine.review).not.toHaveBeenCalled(); expect(engine.start).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Review Engine installation' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Review Engine installation' });
+    fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Review installation' });
     expect(dialog.querySelector('[data-journey-state="textanalysis.engine_review"]')).toBeTruthy();
     expect(within(dialog).getByText('Setup choice: Preview.')).toBeTruthy();
     expect(engine.start).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Install reviewed Engine' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Install text analysis' }));
     await waitFor(() => expect(engine.start).toHaveBeenCalledExactlyOnceWith(engine.quote.review_digest, expect.any(AbortSignal)));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(await screen.findByText('Windows is installing the Engine.')).toBeTruthy();
+    expect(await screen.findByText('Windows is installing text analysis.')).toBeTruthy();
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled(); expect(x.api.retain).not.toHaveBeenCalled();
     expect(x.dependencies.command).not.toHaveBeenCalled();
     await openSaved();
@@ -135,7 +135,7 @@ describe('Text analysis preview controls', () => {
   it('keeps saved preview evidence readable when Engine setup cannot be checked', async () => {
     const engine = engineFixture(); engine.status.mockRejectedValue(new Error('unavailable'));
     const x = fixture(false, engine); render(x.view());
-    await screen.findByText(/Engine setup could not be verified/); await openSaved();
+    await screen.findByText(/We couldn’t confirm setup/); await openSaved();
     expect(engine.review).not.toHaveBeenCalled(); expect(engine.start).not.toHaveBeenCalled();
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled(); expect(x.dependencies.command).not.toHaveBeenCalled();
   });
@@ -144,8 +144,8 @@ describe('Text analysis preview controls', () => {
     const engine = engineFixture(), review = deferred<Awaited<ReturnType<EngineAcquisitionApi['review']>>>();
     engine.review.mockReturnValue(review.promise);
     const x = fixture(false, engine), rendered = render(x.view());
-    await screen.findByText('Engine installation has not been requested.');
-    fireEvent.click(screen.getByRole('button', { name: 'Review Engine installation' }));
+    await screen.findByText('Installation hasn’t started.');
+    fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
     await waitFor(() => expect(engine.review).toHaveBeenCalledOnce());
     const signal = engine.review.mock.calls[0][0];
     act(() => {
@@ -167,9 +167,9 @@ describe('Text analysis preview controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Prepare preview scope' }));
     await screen.findByText('Original preview: ready for confirmation.');
     expect(screen.getByText('Frozen sample: 1 messages, up to 32, received and sent.')).toBeTruthy();
-    expect(screen.getByText(/Retention window: after/)).toBeTruthy();
+    expect(screen.getByText(/Period checked/)).toBeTruthy();
     expect(screen.getByText('Supported language: English. Tasks: Topics, Exact mentions.')).toBeTruthy();
-    expect(screen.getByText(/Preparation has not started inference/)).toBeTruthy();
+    expect(screen.getByText(/Analysis hasn’t started/)).toBeTruthy();
     expect(document.querySelector('[data-journey-state="textanalysis.preview_scope"]')).toBeTruthy();
     expect(x.api.prepare).toHaveBeenCalledOnce(); expect(x.api.confirm).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm original preview' }));
@@ -244,10 +244,10 @@ describe('Text analysis preview controls', () => {
     expect(within(topic).getByText('Topics: topic.synthetic')).toBeTruthy();
     expect(within(mention).getByText('Exact mentions: concept.synthetic')).toBeTruthy();
     expect(within(mention).getByText('1 supporting conversations · 1 distinct messages · 2 exact occurrences.')).toBeTruthy();
-    expect(within(topic).getByText('+0 additional topic categories in the fully assessed frozen scope.')).toBeTruthy();
-    expect(within(mention).getByText('+0 additional mention categories in the fully assessed frozen scope.')).toBeTruthy();
+    expect(within(topic).getByText('+0 additional topic categories in the sample read in full.')).toBeTruthy();
+    expect(within(mention).getByText('+0 additional mention categories in the sample read in full.')).toBeTruthy();
     expect(result.getAllByText('Display label unavailable. Showing the original category ID.')).toHaveLength(2);
-    expect(result.getAllByText(/Eligible: 1 · Completely assessed: 1 · Partial: 0/)).toHaveLength(2);
+    expect(result.getAllByText(/Eligible: 1 · Fully read: 1 · Partial: 0/)).toHaveLength(2);
     expect(result.getByText(/Topics and literal mentions do not establish requests/)).toBeTruthy();
     expect(document.querySelector('[data-journey-state="textanalysis.preview_results"]')).toBeTruthy();
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
@@ -262,11 +262,12 @@ describe('Text analysis preview controls', () => {
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
     expect(mention.getByText('1 supporting conversations · 1 distinct messages · 1 exact occurrences.')).toBeTruthy();
     expect(mention.getByText('Complete / partial supporting messages: 0 / 1.')).toBeTruthy();
-    expect(mention.getByText('The ranking uses observed support in the assessed messages. A full ranking is unavailable.')).toBeTruthy();
-    expect(mention.getByText('Share of completely assessed messages: Unavailable. This is support, not model accuracy.')).toBeTruthy();
+    expect(mention.getByText('Not all messages were fully read.')).toBeTruthy();
+    expect(result.getByText('Ranked across the whole sample.')).toBeTruthy();
+    expect(mention.getByText('Share of fully read messages: Unavailable. This share measures how often the result appears.')).toBeTruthy();
     expect(mention.queryByText(/additional mention categories/)).toBeNull();
-    expect(result.getByText('+0 additional topic categories in the fully assessed frozen scope.')).toBeTruthy();
-    expect(result.getByText(/Eligible: 1 · Completely assessed: 0 · Partial: 1/)).toBeTruthy();
+    expect(result.getByText('+0 additional topic categories in the sample read in full.')).toBeTruthy();
+    expect(result.getByText(/Eligible: 1 · Fully read: 0 · Partial: 1/)).toBeTruthy();
   });
 
   it('opens each repeated Unicode occurrence with its exact source reference and UTF16 highlight', async () => {
@@ -297,7 +298,7 @@ describe('Text analysis preview controls', () => {
     const result = within(await openSaved());
     const summary = within(result.getByRole('region', { name: 'Recurring mention preview' }));
     expect(summary.getByRole('heading', { name: 'echo' })).toBeTruthy();
-    expect(summary.getByText('2 senders · 2 messages')).toBeTruthy();
+    expect(summary.getByText('2 fans · 2 messages')).toBeTruthy();
     expect(summary.queryByText(/more recurring/)).toBeNull();
     expect(summary.getAllByRole('button', { name: /Open quote/ })).toHaveLength(4);
     expect((screen.getByRole('button', { name: 'Review preview sample' }) as HTMLButtonElement).disabled).toBe(true);

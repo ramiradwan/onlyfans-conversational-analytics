@@ -78,9 +78,9 @@ describe('Installed text analysis acquisition', () => {
     expect(x.adopt).not.toHaveBeenCalled();
     fireEvent.click(button);
     await waitFor(() => expect(x.adopt).toHaveBeenCalledOnce());
-    expect(screen.queryByText('You’ve activated the text analysis module on this computer.')).toBeNull();
+    expect(screen.queryByText('Text analysis is active on this computer.')).toBeNull();
     rendered.rerender(x.view(true));
-    await screen.findByText(paid ? 'You’ve activated the text analysis module on this computer.' : 'One preview is available on this computer.');
+    await screen.findByText(paid ? 'Text analysis is active on this computer.' : 'One preview is available on this computer.');
     expect(x.paths().filter((p) => p.endsWith('/prepare'))).toHaveLength(1);
     expect(x.paths().filter((p) => p.endsWith('/submit'))).toHaveLength(1);
   });

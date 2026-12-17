@@ -36,7 +36,7 @@ const accessCopy = {
   granted: 'Allowed for OnlyFans.',
   reload: 'Site access needs attention.',
   approval: 'Needs your approval.',
-  unchecked: "Site access hasn't been checked.",
+  unchecked: 'Site access hasn’t been checked.',
 } as const;
 const captureDescriptions = Object.values(captureCopy);
 const accessDescriptions = Object.values(accessCopy);
@@ -133,8 +133,8 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
 
   const captureFailure = recoveryClass(captureRecovery, pending?.status);
   const feedbackText = notice === 'unavailable' ? startupCopy.inbox.unavailable : browser === null ? null
-    : captureFailure === 'outcome_unknown' ? "Your change hasn't been confirmed."
-      : captureFailure === 'authorization_refused' ? "The app couldn't change collection of OnlyFans activity."
+    : captureFailure === 'outcome_unknown' ? 'Your change hasn’t been confirmed.'
+      : captureFailure === 'authorization_refused' ? 'The app couldn’t change collection of OnlyFans activity.'
         : captureFailure === 'browser_disconnected' || notice === 'unreachable' ? 'The browser extension is not connected right now.'
           : reviewFeedback?.message ?? (notice === 'failed' ? 'The change was not confirmed.' : null);
   useEffect(() => { onFeedback?.(feedbackText); }, [feedbackText, onFeedback]);

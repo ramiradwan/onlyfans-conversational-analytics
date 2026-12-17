@@ -57,7 +57,7 @@ describe('browser extension controls', () => {
     mount();
     await act(async () => fireEvent.click(collect()));
     await act(async () => vi.advanceTimersByTimeAsync(10_000));
-    expect(screen.getByRole('alert').textContent).toContain("hasn't been confirmed");
+    expect(screen.getByRole('alert').textContent).toContain('hasn’t been confirmed');
     expect(collect()).toHaveProperty('disabled', true);
     expect(collect().checked).toBe(true);
   });
@@ -141,7 +141,7 @@ describe('browser extension controls', () => {
   it('waits for a connected extension to report its settings', () => {
     mount({ browser: null });
     expect(screen.getByText('Waiting for extension settings.')).toBeTruthy();
-    expect(screen.getByText("Site access hasn't been checked.")).toBeTruthy();
+    expect(screen.getByText('Site access hasn’t been checked.')).toBeTruthy();
     expect(screen.queryByText('Waiting for browser permissions.')).toBeNull();
     expect(screen.queryAllByRole('button')).toHaveLength(0);
     expect(screen.queryAllByRole('switch')).toHaveLength(0);
@@ -296,7 +296,7 @@ it('reports the exact scoped refusal without claiming that resume happened', asy
   h.rerender({ browser: { ...browser, capture_control: { ...scope, receipt: {
     operation_id: request.operation_id, action: 'resume', previous_consent_epoch: epoch, outcome: 'refused',
   } } } });
-  expect(screen.getByRole('alert').textContent).toContain("couldn't change");
+  expect(screen.getByRole('alert').textContent).toContain('couldn’t change');
   expect(screen.getByText(PAUSED)).toBeTruthy();
   expect(collect().checked).toBe(false);
   expect(h.api.setCapture).toHaveBeenCalledOnce();
@@ -326,8 +326,8 @@ it('keeps capture pending through a restart and shows inbox unavailability witho
     expect(screen.queryByRole('alert')).toBeNull();
     inbox = 'unavailable';
     await advance(1000);
-    expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
-    expect(screen.queryByText(/hasn't been confirmed/)).toBeNull();
+    expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(screen.queryByText(/hasn’t been confirmed/)).toBeNull();
     expect(request).toHaveBeenCalledOnce();
   } finally { stop(); vi.unstubAllGlobals(); }
 });

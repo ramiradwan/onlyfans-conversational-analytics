@@ -64,7 +64,7 @@ describe('NlpDependencyControls', () => {
     const other = { ...profile, profile_id: 'other-profile', profile_sha256: 'c'.repeat(64) };
     const api = fixture({ ...status, profiles: [other, profile], acquisitions: [{ ...observation, profile_sha256: other.profile_sha256 }] });
     render(<ThemeProvider theme={theme}><ModelDownloadControls account="account-one" api={api} preferredProfile={profile.profile_sha256} /></ThemeProvider>);
-    const reviewButton = await screen.findByRole('button', { name: 'Review model download' });
+    const reviewButton = await screen.findByRole('button', { name: 'Review file download' });
     expect(screen.queryByText('other-profile · one')).toBeNull();
     expect(api.observe).not.toHaveBeenCalled(); expect(api.command).not.toHaveBeenCalled();
     fireEvent.click(reviewButton);
@@ -88,7 +88,7 @@ describe('NlpDependencyControls', () => {
     await act(async () => pending.reject(failure));
     expect(screen.queryByText('Downloading. 2 verified files retained.')).toBeNull();
     expect(screen.getByText('Last confirmed progress: 2 verified files. Current state is unknown.')).toBeTruthy();
-    expect(screen.queryByText('Prepared for this session; available offline while the engine is ready')).toBeNull();
+    expect(screen.queryByText('Analysis files are ready for offline use in this session.')).toBeNull();
     expect(screen.getByRole('button', { name: 'Pause download' })).toHaveProperty('disabled', true);
     expect(screen.getByRole('button', { name: 'Cancel download' })).toHaveProperty('disabled', true);
     if (failure instanceof NlpDependenciesHttpError && failure.status === 401) {
@@ -113,9 +113,9 @@ describe('NlpDependencyControls', () => {
     render(view(api));
     api.get.mockResolvedValueOnce({ ...status, profiles: [{ ...profile, installed: true, prepared: true }] });
     fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
-    await screen.findByText('Prepared for this session; available offline while the engine is ready');
+    await screen.findByText('Analysis files are ready for offline use in this session.');
     await act(async () => { if (result === 'success') initial.resolve(unavailable); else initial.reject(new NlpDependenciesHttpError(401)); });
-    expect(screen.getByText('Prepared for this session; available offline while the engine is ready')).toBeTruthy();
+    expect(screen.getByText('Analysis files are ready for offline use in this session.')).toBeTruthy();
     expect(within(feedbackRegion()).queryByRole('alert')).toBeNull();
     expect(api.command).not.toHaveBeenCalled();
   });
@@ -132,7 +132,7 @@ describe('NlpDependencyControls', () => {
     expect(signal?.aborted).toBe(true);
     await act(async () => { if (result === 'success') pending.resolve({ ...observation, verified_files: 3 }); else pending.reject(new NlpDependenciesHttpError(401)); });
     await act(async () => refreshed.resolve({ ...status, profiles: [{ ...profile, installed: true, prepared: true }] }));
-    expect(screen.getByText('Prepared for this session; available offline while the engine is ready')).toBeTruthy();
+    expect(screen.getByText('Analysis files are ready for offline use in this session.')).toBeTruthy();
     expect(screen.queryByText(/verified files/)).toBeNull();
     expect(within(feedbackRegion()).queryByRole('alert')).toBeNull();
     expect(api.command).not.toHaveBeenCalled();
@@ -162,10 +162,10 @@ describe('NlpDependencyControls', () => {
     render(view(api));
     await screen.findByText('Last confirmed progress: 9 verified files. Current state is unknown.');
     expect(screen.queryByText(/Download complete/)).toBeNull();
-    expect(screen.queryByText('Prepared for this session; available offline while the engine is ready')).toBeNull();
+    expect(screen.queryByText('Analysis files are ready for offline use in this session.')).toBeNull();
     api.get.mockResolvedValueOnce({ ...prepared, acquisitions: [{ ...observation, state: 'complete', in_flight: false, verified_files: 9 }] });
     fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
-    await screen.findByText('Prepared for this session; available offline while the engine is ready');
+    await screen.findByText('Analysis files are ready for offline use in this session.');
     expect(screen.queryByText(/Last confirmed progress:/)).toBeNull();
     expect(api.observe).toHaveBeenCalledTimes(1);
     expect(api.command).not.toHaveBeenCalled();
@@ -195,10 +195,10 @@ describe('NlpDependencyControls', () => {
     api.get.mockResolvedValue({ ...status, profiles: [{ ...profile, installed: true, prepared: true }] });
     act(() => { if (change === 'account') bridgeTransportStore.bindAccount('account-two'); else connect('2'); });
     if (change === 'account') rendered.rerender(view(api, 'account-two'));
-    await screen.findByText('Prepared for this session; available offline while the engine is ready');
+    await screen.findByText('Analysis files are ready for offline use in this session.');
     await act(async () => pending.reject(new NlpDependenciesHttpError(401)));
     expect(signal?.aborted).toBe(true);
-    expect(screen.getByText('Prepared for this session; available offline while the engine is ready')).toBeTruthy();
+    expect(screen.getByText('Analysis files are ready for offline use in this session.')).toBeTruthy();
     expect(within(feedbackRegion()).queryByRole('alert')).toBeNull();
     expect(screen.queryByText(/Last confirmed progress:/)).toBeNull();
     expect(api.command).not.toHaveBeenCalled();
@@ -233,11 +233,11 @@ describe('NlpDependencyControls', () => {
     const signal = request === 'command' ? api.command.mock.calls[0][1] : api.get.mock.calls[1][0];
     const replacement = fixture({ ...status, profiles: [{ ...profile, installed: true, prepared: true }] });
     rendered.rerender(view(replacement));
-    await screen.findByText('Prepared for this session; available offline while the engine is ready');
+    await screen.findByText('Analysis files are ready for offline use in this session.');
     expect(signal?.aborted).toBe(true);
     expect(screen.getByRole('button', { name: 'Check status' })).toHaveProperty('disabled', false);
     await act(async () => { if (request === 'command') command.resolve({ operation: quote, status }); else read.reject(new NlpDependenciesHttpError(401)); });
-    expect(screen.getByText('Prepared for this session; available offline while the engine is ready')).toBeTruthy();
+    expect(screen.getByText('Analysis files are ready for offline use in this session.')).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(within(feedbackRegion()).queryByRole('alert')).toBeNull();
     expect(replacement.command).not.toHaveBeenCalled();
@@ -283,7 +283,7 @@ describe('NlpDependencyControls', () => {
     expect(signal?.aborted).toBe(true);
     expect(screen.queryByRole('dialog', { name: 'Review download costs' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Review download for topics-and-mentions' })).toBeNull();
-    await readFeedback(/Text analysis is unavailable until/);
+    await readFeedback(/Text analysis needs compatible files/);
     expect(api.command).toHaveBeenCalledTimes(1);
   });
   it('clears expanded failure feedback when the connection changes', async () => {
@@ -297,7 +297,7 @@ describe('NlpDependencyControls', () => {
     api.get.mockResolvedValue(unavailable);
     act(() => bridgeTransportStore.markDisconnected());
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull());
-    await readFeedback('Text analysis is unavailable until a qualified profile and compatible installed engine are available.');
+    await readFeedback('Text analysis needs compatible files and setup on this computer.');
     expect(api.command).not.toHaveBeenCalled();
   });
   it('keeps shared Engine review separate when no qualified profile service is configured', async () => {
@@ -308,11 +308,11 @@ describe('NlpDependencyControls', () => {
       review: vi.fn().mockResolvedValue({ availability: 'unavailable', reason: 'optional_quote_unavailable' }),
       start: vi.fn(), cancel: vi.fn() };
     render(view(api, 'account-one', engineApi));
-    expect(await screen.findByText('Engine installation has not been requested.')).toBeTruthy();
+    expect(await screen.findByText('Installation hasn’t started.')).toBeTruthy();
     await waitFor(() => expect(document.querySelector('[data-journey-state="textanalysis.unavailable"]')).toBeTruthy());
-    await readFeedback(/Text analysis is unavailable until a qualified profile/);
-    fireEvent.click(screen.getByRole('button', { name: 'Review Engine installation' }));
-    expect(await screen.findByText('Engine installation isn’t available right now.')).toBeTruthy();
+    await readFeedback(/Text analysis needs compatible files/);
+    fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
+    expect(await screen.findByText('Installation isn’t available right now.')).toBeTruthy();
     expect(engineApi.review).toHaveBeenCalledOnce(); expect(engineApi.start).not.toHaveBeenCalled();
     expect(api.command).not.toHaveBeenCalled();
   });
@@ -412,7 +412,7 @@ describe('NlpDependencyControls', () => {
   it('preserves the unavailable baseline without automatic setup actions', async () => {
     const api = fixture(unavailable); render(view(api));
     await waitFor(() => expect(document.querySelector('[data-journey-state="textanalysis.unavailable"]')).toBeTruthy());
-    await readFeedback(/Text analysis is unavailable until/);
+    await readFeedback(/Text analysis needs compatible files/);
     expect(screen.getByText('Find topics and mentions in your messages.')).toBeTruthy();
     expect(api.get).toHaveBeenCalledTimes(1); expect(api.command).not.toHaveBeenCalled(); expect(api.observe).not.toHaveBeenCalled();
     fireEvent.click(await screen.findByRole('button', { name: 'Check status' }));
@@ -421,9 +421,11 @@ describe('NlpDependencyControls', () => {
   });
   it('requires exact cost review before acquiring files', async () => {
     const api = fixture(); render(view(api)); await review();
-    for (const [label, amount] of [['Download now', 512], ['Installed size', 4096], ['Estimated temporary space for model files', 1152], ['Rollback space', 2048], ['Peak memory during transition', 8192]] as const) expect(screen.getByText(`${label}: ${new Intl.NumberFormat().format(amount)} bytes`, { normalizer: (text) => text })).toBeTruthy();
     const number = new Intl.NumberFormat();
-    expect(screen.getByText(`Minimum free space to start: ${number.format(6.21)} GiB (${number.format(6_667_734_902)} bytes)`, { normalizer: (text) => text })).toBeTruthy();
+    for (const label of ['Download now', 'Installed size', 'Estimated temporary space for analysis files', 'Rollback space', 'Peak memory during transition']) {
+      expect(screen.getByText(`${label}: <${number.format(0.01)} MB`)).toBeTruthy();
+    }
+    expect(screen.getByText(`Minimum free space to start: ${number.format(6.67)} GB`)).toBeTruthy();
     expect(api.command.mock.calls.map(([input]) => input.action)).toEqual(['plan']);
     fireEvent.click(screen.getByRole('button', { name: 'Download reviewed files' }));
     await waitFor(() => expect(api.command).toHaveBeenCalledWith({ action: 'acquire', profile_id: profile.profile_id, revision: profile.revision, operation_id: quote.operation_id }, expect.any(AbortSignal)));
@@ -463,7 +465,7 @@ describe('NlpDependencyControls', () => {
     act(() => bridgeTransportStore.bindAccount('account-two')); rendered.rerender(view(api, 'account-two'));
     await act(async () => resolve({ operation: quote, status }));
     expect(signal?.aborted).toBe(true); expect(screen.queryByRole('dialog')).toBeNull();
-    await readFeedback(/Text analysis is unavailable until/);
+    await readFeedback(/Text analysis needs compatible files/);
     expect(api.command).toHaveBeenCalledTimes(1);
   });
   it('does not observe or display an acquisition returned after an account switch', async () => {
@@ -477,13 +479,13 @@ describe('NlpDependencyControls', () => {
   });
   it('distinguishes installed files from prepared profiles and hides exception text', async () => {
     const api = fixture({ ...status, profiles: [{ ...profile, installed: true }] }); render(view(api));
-    expect(await screen.findByText(/Files installed; preparation required/)).toBeTruthy();
+    expect(await screen.findByText(/Files installed. Prepare them/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Use topics-and-mentions' })).toBeNull();
     api.command.mockRejectedValueOnce(new Error('untrusted server secret'));
     fireEvent.click(screen.getByRole('button', { name: 'Prepare topics-and-mentions' }));
     expect(await screen.findByRole('alert')).toBeTruthy(); expect(screen.queryByText(/untrusted server secret/)).toBeNull();
     await readFeedback(/Text analysis settings could not be updated/);
-    expect(screen.queryByText(/Files installed; preparation required/)).toBeNull();
+    expect(screen.queryByText(/Files installed. Prepare them/)).toBeNull();
     expect(api.command).toHaveBeenCalledWith({ action: 'prepare', profile_sha256: profile.profile_sha256 }, expect.any(AbortSignal));
   });
   it('rediscovers interrupted downloads without automatically resuming them', async () => {
@@ -518,7 +520,7 @@ describe('NlpDependencyControls', () => {
     const api = fixture({ ...unavailable, selected: { profile_id: profile.profile_id, revision: profile.revision, profile_sha256: profile.profile_sha256, mode: 'paused', selection_epoch: 1, admission_epoch: 1 } });
     render(view(api));
     await waitFor(() => expect(document.querySelector('[data-journey-state="textanalysis.unavailable"]')).toBeTruthy());
-    await readFeedback(/Text analysis is unavailable until/);
+    await readFeedback(/Text analysis needs compatible files/);
     expect(screen.queryByText(/Saved selection:/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Enable processing' })).toBeNull();
     expect(api.command).not.toHaveBeenCalled();
@@ -543,7 +545,7 @@ describe('NlpDependencyControls', () => {
     const api = fixture(unavailable);
     const engineApi = { selection: 'preview' as const, supported: vi.fn(() => true), status: vi.fn(), review: vi.fn(), start: vi.fn(), cancel: vi.fn() };
     render(view(api, 'account-one', engineApi));
-    expect(screen.getByText(/Engine setup selection could not be verified/)).toBeTruthy();
+    expect(screen.getByText(/We couldn’t confirm your setup choice/)).toBeTruthy();
     expect(engineApi.status).not.toHaveBeenCalled(); expect(engineApi.review).not.toHaveBeenCalled();
     expect(engineApi.start).not.toHaveBeenCalled(); expect(engineApi.cancel).not.toHaveBeenCalled(); expect(api.command).not.toHaveBeenCalled();
   });

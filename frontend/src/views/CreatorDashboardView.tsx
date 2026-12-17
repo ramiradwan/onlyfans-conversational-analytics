@@ -511,7 +511,6 @@ export default function CreatorDashboardView({
           {startup && <StartupStatus message={startup} sx={{ pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 }} />}
           {showOverview && <Box sx={obscured} data-region-content style={{ paddingBlockStart: 20 }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
-              reportProgress={<ReportOverviewRow />}
               messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}
@@ -547,6 +546,7 @@ export default function CreatorDashboardView({
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}
         </Box>
+        {showOverview && <Box sx={obscured}><ReportOverviewRow /></Box>}
       </Stack>
     </Box>
   );

@@ -90,7 +90,7 @@ export function createAnalyticsStore(
   let sourceKey = '';
   const currentSourceKey = () => {
     const value = source.getState();
-    return value.connection === 'connected' && value.viewRevision !== null
+    return value.connection === 'connected' && !value.reconnectGrace && value.viewRevision !== null
       ? `${value.creatorAccountId}:${value.projection.canonical_revision}:${value.projection.projected_revision}:${value.projection.status}:${value.coverage.generation_id}:${value.coverage.status}` : '';
   };
 
@@ -137,7 +137,7 @@ export function createAnalyticsStore(
 
       const message =
         error instanceof AnalyticsContractError
-          ? "We couldn't open these results. Try again."
+          ? 'We couldn’t open these results. Try again.'
           : error instanceof AnalyticsClientError ? error.message : 'Check your connection and try again.';
       if (error instanceof AnalyticsClientError) {
         if (error.status === 401 || error.status === 403) {
@@ -285,7 +285,7 @@ export function createAnalyticsStore(
       }
     };
 
-    const stopPublications = () => {
+    const stopPublications = (keepPublication = false) => {
       cancelReportTimer();
       reportDelay = 2000;
       reportPending = false;
@@ -294,28 +294,56 @@ export function createAnalyticsStore(
       metricsReady = false;
       waitingForMetrics = false;
       initialFindingsRetry = true;
-      set({ publication: null, publicationStatus: 'pending' });
+      if (!keepPublication) set({ publication: null, publicationStatus: 'pending' });
       publicationSequence += 1;
       closePublications?.();
       closePublications = null;
       publicationScope = '';
     };
 
+    let heldScope = '';
+    let revision: number | undefined;
+    let awaitingSnapshot = false;
+    let frameAccount = source.getState().creatorAccountId;
+    const stopMetrics = () => {
+      if (refreshTimer !== null) clearTimeout(refreshTimer);
+      refreshTimer = null;
+      pendingInvalidation = false;
+      pendingDelay = 1000;
+      sourceKey = '';
+      invalidate();
+    };
     const reconcilePublications = () => {
       const value = source.getState();
-      const scope = value.connection === 'connected' && value.creatorAccountId
-        ? JSON.stringify([value.creatorAccountId, value.session]) : '';
-      if (scope === publicationScope) return;
-      const previous = publicationScope;
-      stopPublications();
+      const owner = JSON.stringify([value.creatorAccountId, value.session?.bridge_session_id]);
+      const realtime = value.connection === 'connected' && value.readModelState === 'realtime';
+      const changedAccount = frameAccount !== value.creatorAccountId;
+      frameAccount = value.creatorAccountId;
+      if (changedAccount) {
+        stopMetrics();
+        set({ state: loadingState() });
+        awaitingSnapshot = false;
+      }
+      const grace = value.reconnectGrace && !changedAccount && !value.protocolError?.fatal;
+      if (grace && publicationScope) {
+        heldScope = publicationScope;
+        awaitingSnapshot = true;
+        stopPublications(true);
+        stopMetrics();
+      }
+      if (grace && heldScope && (!value.session || owner === heldScope) && !realtime) return;
+      if (realtime) awaitingSnapshot = false;
+      const scope = !awaitingSnapshot && value.connection === 'connected' && frameAccount ? owner : '';
+      const previousRevision = revision;
+      if (realtime) revision = value.projection.canonical_revision;
+      if (!heldScope && scope === publicationScope) return;
+      const resuming = realtime && scope === heldScope && previousRevision === revision;
+      const previous = publicationScope || heldScope;
+      heldScope = '';
+      stopPublications(resuming);
       if (previous) {
-        if (refreshTimer !== null) clearTimeout(refreshTimer);
-        refreshTimer = null;
-        pendingInvalidation = false;
-        pendingDelay = 1000;
-        invalidate();
-        // Never retain an account's saved frame across a change of session.
-        if (scope) set({ state: loadingState() });
+        stopMetrics();
+        if (!resuming) set({ state: loadingState() });
       }
       if (!scope) return;
       publicationScope = scope;
@@ -365,7 +393,7 @@ export function createAnalyticsStore(
         sourceKey = currentSourceKey();
         unsubscribe = source.subscribe(() => {
           reconcilePublications();
-          const next = currentSourceKey();
+          const next = awaitingSnapshot ? '' : currentSourceKey();
           if (!next) { sourceKey = ''; return; }
           if (next === sourceKey) return;
           sourceKey = next;
@@ -378,6 +406,9 @@ export function createAnalyticsStore(
       },
       deactivate() {
         active = false;
+        heldScope = '';
+        revision = undefined;
+        awaitingSnapshot = false;
         unsubscribe?.(); unsubscribe = null;
         stopPublications();
         if (refreshTimer !== null) clearTimeout(refreshTimer);

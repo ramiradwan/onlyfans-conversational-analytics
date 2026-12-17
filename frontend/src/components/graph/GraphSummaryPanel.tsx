@@ -96,7 +96,7 @@ function CountList({ values }: { values: Readonly<Record<string, number>> }) {
     return (
       <Typography sx={{
         color: 'text.secondary'
-      }}>No projected classes.</Typography>
+      }}>No groups to show.</Typography>
     );
   }
   return (
@@ -139,7 +139,7 @@ export function GraphSummaryPanel({
               {
                 label: 'Graph nodes',
                 value: formatCount(summary.nodeCount),
-                supportingText: `Canonical revision ${formatCount(summary.sourceRevision)}`,
+                supportingText: 'Items in this graph',
                 icon: <HubOutlinedIcon />,
                 tone: 'primary',
                 windowSource,
@@ -147,7 +147,7 @@ export function GraphSummaryPanel({
               {
                 label: 'Graph edges',
                 value: formatCount(summary.edgeCount),
-                supportingText: 'Engine-neutral projected relations',
+                supportingText: 'Connections found in your data',
                 icon: <AccountTreeOutlinedIcon />,
                 tone: 'connection',
                 windowSource,
@@ -169,7 +169,7 @@ export function GraphSummaryPanel({
         </>
       ) : (
         <Alert severity="info">
-          A relationship graph summary is not available for the current canonical projection.
+          No summary is available for this graph.
         </Alert>
       )}
 
@@ -179,14 +179,14 @@ export function GraphSummaryPanel({
           <Typography variant="body2" sx={{
             color: 'text.secondary'
           }}>
-            Natural-language graph queries require a bounded, engine-neutral query API.
+            Explore how the items in this graph connect.
           </Typography>
         </Box>
         <QueryStage>
           <AssistantBubble>
             <Typography variant="body2">
               {queryGate.enabled
-                ? 'Enter a bounded relationship question.'
+                ? 'Ask about a connection.'
                 : queryGate.reason}
             </Typography>
           </AssistantBubble>

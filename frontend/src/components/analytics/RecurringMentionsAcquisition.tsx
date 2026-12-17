@@ -111,17 +111,17 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
   return <Panel component="section" id={paid ? 'unlock' : undefined} tabIndex={paid ? -1 : undefined} aria-label={paid ? 'Full report purchase' : 'Preview access'}>
     <SectionHeader title={paid ? 'Full report on recurring mentions' : 'One free preview'} />
     <Stack spacing={1.5}>
-      {available ? <Typography role="status">{paid ? 'You’ve activated the text analysis module on this computer.' : 'One preview is available on this computer.'}</Typography> : <>
+      {available ? <Typography role="status">{paid ? 'Text analysis is active on this computer.' : 'One preview is available on this computer.'}</Typography> : <>
         {(!flow || terminal || state === 'prepared') && (paid ? <>
           <Typography>This one-time €9.99 test purchase covers version 1 of the text analysis module, including updates to that version. Use test payment details in Stripe. No real money is charged.</Typography>
-          <Typography variant="body2">After checkout, return to the app to activate the module on this computer. You can read your saved reports without activating it. If you choose to download a model, the app asks you to confirm that separately.</Typography>
+          <Typography variant="body2">After checkout, come back here to activate text analysis on this computer. You can read saved reports without activation. The app asks separately before downloading analysis files.</Typography>
         </> : <Typography>Sign in, then confirm in the app to allow one preview on this computer. Your preview counts the first time the app shows you a usable result. If there’s nothing to show, you keep your preview.</Typography>)}
         {state === 'awaiting_browser' && <Typography role="status">{paid ? 'Finish the test checkout in your browser. Then return here and choose Check payment.' : 'Complete sign-in in your browser, then check preview access here.'}</Typography>}
         {state === 'confirmation_required' && flow?.review && <Typography role="status">
-          {paid ? 'Your test payment is confirmed. Activate the module to run new analyses on this computer.' : 'You can now authorize one preview on this computer.'}
+          {paid ? 'Your test payment is confirmed. Activate text analysis to run new reports on this computer.' : 'Confirm to allow one preview on this computer.'}
         </Typography>}
-        {(state === 'confirming' || state === 'authorized') && <Typography role="status">The request is being verified. Check its outcome to finish.</Typography>}
-        {state === 'adopted' && <Typography role="status">Access was saved on this computer. Check report access for its current availability.</Typography>}
+        {(state === 'confirming' || state === 'authorized') && <Typography role="status">Select {checkLabel} to see whether your request is complete.</Typography>}
+        {state === 'adopted' && <Typography role="status">Access was saved on this computer.</Typography>}
         {terminal && <Typography role="status">{paid ? 'The checkout request' : 'The preview request'} {state === 'expired' ? 'expired.' : 'was cancelled.'}</Typography>}
         {(failed || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>

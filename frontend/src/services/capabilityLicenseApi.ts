@@ -41,13 +41,13 @@ function defaultCsrfToken(): string | null {
 
 function exactObject(value: unknown, fields: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new CapabilityLicenseApiError("Activation couldn't be checked.");
+    throw new CapabilityLicenseApiError('Activation couldn’t be checked.');
   }
   const documentValue = value as Record<string, unknown>;
   const keys = Object.keys(documentValue).sort();
   const expected = [...fields].sort();
   if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) {
-    throw new CapabilityLicenseApiError("Activation couldn't be checked.");
+    throw new CapabilityLicenseApiError('Activation couldn’t be checked.');
   }
   return documentValue;
 }
@@ -55,18 +55,18 @@ function exactObject(value: unknown, fields: readonly string[]): Record<string, 
 function parseRedemption(value: unknown): CapabilityLicenseRedemptionAccepted {
   const root = exactObject(value, ['state']);
   if (root.state !== 'checking') {
-    throw new CapabilityLicenseApiError("Activation couldn't be checked.");
+    throw new CapabilityLicenseApiError('Activation couldn’t be checked.');
   }
   return { state: 'checking' };
 }
 
 const WRONG_SETUP = 'This code was made for a different computer or account.';
-const RESTART = "The desktop app couldn't finish activating. " + quitAndOpen;
-const UNREACHABLE = "Activation couldn't be confirmed.";
+const RESTART = 'The desktop app couldn’t finish activating. ' + quitAndOpen;
+const UNREACHABLE = 'Activation couldn’t be confirmed.';
 
 const REFUSAL_MESSAGES: Record<string, string> = {
   redemption_expired: 'This code has expired.',
-  redemption_invalid: "This code wasn't recognized. Enter a valid activation code.",
+  redemption_invalid: 'This code wasn’t recognized. Enter a valid activation code.',
   redemption_conflict: 'This code has already been used.',
   redemption_unauthorized: WRONG_SETUP,
   redemption_mismatch: WRONG_SETUP,
@@ -91,10 +91,10 @@ function redemptionFailure(status: number, detail: unknown): CapabilityLicenseAp
     return new CapabilityLicenseApiError('The activation request could not be verified.', status);
   }
   if (status === 409) {
-    return new CapabilityLicenseApiError("Activation couldn't be finished with this code.", status);
+    return new CapabilityLicenseApiError('Activation couldn’t be finished with this code.', status);
   }
   if (status === 503) return new CapabilityLicenseApiError(UNREACHABLE, status);
-  return new CapabilityLicenseApiError("Activation couldn't be checked.", status);
+  return new CapabilityLicenseApiError('Activation couldn’t be checked.', status);
 }
 
 async function refusalDetail(response: Response): Promise<unknown> {
@@ -121,7 +121,7 @@ export function createCapabilityLicenseApi(
       }
       const csrf = await getCsrfToken();
       if (!csrf) {
-        throw new CapabilityLicenseApiError("Activation couldn't start on this page.", null, 'not_sent');
+        throw new CapabilityLicenseApiError('Activation couldn’t start on this page.', null, 'not_sent');
       }
       let response: Response;
       try {
@@ -148,7 +148,7 @@ export function createCapabilityLicenseApi(
         return parseRedemption(await response.json());
       } catch (error) {
         if (error instanceof CapabilityLicenseApiError) throw error;
-        throw new CapabilityLicenseApiError("Activation couldn't be checked.");
+        throw new CapabilityLicenseApiError('Activation couldn’t be checked.');
       }
     },
   };

@@ -23,6 +23,7 @@ export type ReportProgressFinding = {
 export type RecurringReportProgressProps = {
   scope: string;
   liveStatus: string;
+  heading?: string;
   steps: Record<ReportProgressStepId, ReportProgressStep>;
   meter: {
     label: string;
@@ -59,8 +60,7 @@ function StepIcon({ status }: { status: ReportProgressStep['status'] }) {
   return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">
     {status === 'done' ? <path fill="currentColor"
       d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2m-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8z" />
-      : status === 'waiting' ? <path fill="currentColor"
-        d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.98-.7 2.83l1.46 1.46A7.95 7.95 0 0 0 20 12c0-4.42-3.58-8-8-8m0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.98.7-2.83L5.24 7.71A7.95 7.95 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4z" />
+      : status === 'waiting' ? <path fill="currentColor" d="M6 4h4v16H6zM14 4h4v16h-4z" />
         : <circle cx="12" cy="12" r={status === 'current' ? 8 : 7.5}
           fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
           strokeDasharray={status === 'current' ? '33.5 50.3' : undefined} />}
@@ -199,16 +199,17 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
   </section>;
 }
 
-export function RecurringReportProgressCard({ scope, liveStatus, steps, meter, findings, totalFindings, findingSummary,
+export function RecurringReportProgressCard({ scope, liveStatus, heading, steps, meter, findings, totalFindings, findingSummary,
   onOpenPhrase, onShowAll, footer, recovery }: RecurringReportProgressProps) {
   const title = useId();
+  const ready = steps.files.status === 'done' && steps.unlock.status === 'done';
   const currentStep = stepOrder.find(id => steps[id].status === 'current');
   return <section className="recurring-progress" aria-labelledby={title} data-journey-state="textanalysis.report_progress">
     <VisuallyHidden role="status">{liveStatus}</VisuallyHidden>
     <header className="recurring-progress__header">
       <ReportMark complete={steps.finish.status === 'done'} />
       <div>
-        <h2 id={title}>Making your full report</h2>
+        <h2 id={title}>{heading ?? 'Making your full report'}</h2>
         <p>The app reads your saved fan messages. Open any phrase to read it in context.</p>
       </div>
     </header>
@@ -216,7 +217,8 @@ export function RecurringReportProgressCard({ scope, liveStatus, steps, meter, f
     <div className="recurring-progress__body">
       <ol className="recurring-progress__steps" aria-label="Progress">
         {stepOrder.map(id => {
-          const step = steps[id];
+          if (id === 'unlock' && ready) return null;
+          const step = ready && id === 'files' ? { ...steps.files, label: 'Ready', detail: undefined } : steps[id];
           return <li key={id} data-state={step.status} data-step={id}
             aria-current={id === currentStep ? 'step' : undefined}>
             <span className="recurring-progress__step-icon"><StepIcon status={step.status} /></span>

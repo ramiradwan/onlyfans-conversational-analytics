@@ -128,7 +128,7 @@ export function ConversationInsightsPanel({
       )}
 
       {analyticsState.status === 'unavailable' && (
-        <Alert severity="info">Insights aren&apos;t available yet.</Alert>
+        <Alert severity="info">Insights aren’t available yet.</Alert>
       )}
 
       {analyticsState.status === 'error' && (

@@ -31,13 +31,20 @@ function AfterAnalyticsOpen({ children, fallback }: { children: ReactNode; fallb
   return opened ? children : fallback ?? null;
 }
 
-function RecurringWorkspace({ account, scope, client, access, checkAccess, selection, baseline }: {
+function AccessRetry({ retry }: { retry: () => void }) {
+  return <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+    <Typography variant="body2" role="status">We couldn’t confirm access to new reports.</Typography>
+    <Button size="small" onClick={retry}>Retry access check</Button>
+  </Stack>;
+}
+
+function RecurringWorkspace({ account, scope, client, access, checkAccess, selection, baseline, uncertain }: {
+  uncertain?: boolean;
   account: string; scope: string; client: RecurringMentionsClient; access: PaidInsightsCapability;
   checkAccess: () => void; selection: { current: string | null }; baseline: FindingsScope | null;
 }) {
   const [files, setFiles] = useState<ReportModelProgress>({ phase: 'checking', operation: null });
-  // The workspace appears once, with the report in its first state, so nothing below it moves. An account that
-  // can't process shows at once, and a slow read shows the workspace after 4 seconds.
+  // Keep the report above setup so changes to the controls leave it in place.
   const opening = useStartupMessage('report');
   const [shown, setShown] = useState(!access.can_process || Boolean(opening));
   if (!shown && !access.can_process) setShown(true);
@@ -55,12 +62,13 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
         <header><Typography variant="h6" component="h2">Recurring mentions</Typography>
           <Typography variant="body2" color="text.secondary">Exact phrases that two or more fans used in messages to you.</Typography></header>
         <PaidRecurringReport account={account} scope={scope} profile={access.profile_sha256}
-          client={client} files={files} checkAccess={checkAccess} onReady={show} wake={enrollment} />
+          client={client} files={files} uncertain={uncertain} checkAccess={checkAccess} onReady={show} wake={enrollment} />
       </Stack> : <Panel component="section" aria-label="Recurring mentions">
         <SectionHeader title="Recurring mentions" summary="Exact phrases that two or more fans used in messages to you." />
       </Panel>}
       <AfterAnalyticsOpen fallback={!access.can_process && opening && <StartupStatus message={opening} />}>
-        <Button sx={{ alignSelf: 'flex-start' }} onClick={checkAccess}>Check report access</Button>
+        {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
+        {uncertain ? <AccessRetry retry={checkAccess} /> : <>
         <ModelDownloadControls key={access.profile_sha256} account={account} preferredProfile={access.profile_sha256} onReportProgress={setFiles} />
         <RecurringMentionsAcquisition kind="preview" scope={scope} account={account} canAcquire={access.can_acquire_preview} acquired={access.can_preview}
           onAdopt={checkAccess} />
@@ -70,14 +78,14 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
           onAdopt={checkAccess} />
         {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'}
           onEnrollmentChange={() => setEnrollment(value => value + 1)} />}
-        {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
+        </>}
       </AfterAnalyticsOpen>
     </Stack>
   );
 }
 
 export default function AnalyticsView() {
-  const { account, scope, client, access, checkAccess } = useRecurringAccess();
+  const { account, scope, client, access, checkAccess, uncertain } = useRecurringAccess();
   const selection = useMemo(() => ({ current: null as string | null }), [scope]);
   const state = useAnalyticsStore(store => store.state);
   const dateRange = useAnalyticsStore(store => store.dateRange);
@@ -87,10 +95,11 @@ export default function AnalyticsView() {
     <AnalyticsPresentation
       questions={<ConversationQuestions />}
       findings={<><TaskFindings publicationPending={publicationPending} baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refreshFindings} />
-        {!access && <AfterAnalyticsOpen key={scope}><TextAnalysisPreviews creatorAccountId={account} /></AfterAnalyticsOpen>}</>}
-      recurringMentions={access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
+        {!access && uncertain && <AccessRetry retry={checkAccess} />}
+        {!access && !uncertain && <AfterAnalyticsOpen key={scope}><TextAnalysisPreviews creatorAccountId={account} /></AfterAnalyticsOpen>}</>}
+      recurringMentions={!access && uncertain ? <AccessRetry retry={checkAccess} /> : access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
         account={account} scope={scope} client={client} access={access} checkAccess={checkAccess}
-        selection={selection} baseline={baseline} />}
+        selection={selection} baseline={baseline} uncertain={uncertain} />}
       wideRecurringReport={access?.can_process === true}
       state={state}
       dateRange={dateRange}
