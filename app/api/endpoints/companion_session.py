@@ -148,8 +148,11 @@ class SessionRPC:
         if startup is None:
             with suppress(ImportError):
                 owner = await asyncio.to_thread(import_module, "app.services.signing_parameters")
-        elif startup.done() and not startup.cancelled():
-            owner = await startup
+        elif not startup.cancelled():
+            # Leave room for resolution and the authority recheck within dispatch.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    owner = await asyncio.shield(startup)
         service = owner.signing_parameter_service() if owner is not None else None
         result = ({"schema": "signing-parameter-resolution/v1", "status": "unavailable", "keyset": None,
                    "catalog": None, "reason": "storage", "retry_after_ms": RETRY_MS}

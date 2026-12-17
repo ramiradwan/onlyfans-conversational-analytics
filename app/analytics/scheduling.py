@@ -28,6 +28,7 @@ from app.analytics.pipeline import (
 )
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import AvailabilityStatus
+from app.security.runtime_policy import RuntimeAuthorizationDenied
 
 
 _Result = TypeVar("_Result")
@@ -1053,6 +1054,8 @@ class InProcessProjectionScheduler:
                 raise
             except ProjectionBuildCancelled:
                 reason_code = "analytics_projection_cancelled"
+            except RuntimeAuthorizationDenied:
+                reason_code = "analytics_projection_failed" if force_attempted else "analytics_projection_not_admitted"
             except AnalyticsError as error:
                 reason_code = error.code
             except Exception:
@@ -1137,7 +1140,9 @@ class InProcessProjectionScheduler:
                 or self._checking_recovery is not None
             ):
                 return "starting"
-            if self._reconciliation_failed or account in self._failures:
+            # Admission for new analysis does not gate access to saved data.
+            failure = self._failures.get(account)
+            if self._reconciliation_failed or (failure and failure.reason_code != "analytics_projection_not_admitted"):
                 return "unavailable"
             return "ready"
 

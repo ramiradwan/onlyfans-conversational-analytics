@@ -435,15 +435,21 @@ async def test_parameter_rpc_reports_pending_then_rechecks_authority(monkeypatch
         return signing_parameters
 
     startup = asyncio.create_task(setup())
+
+    def wait_for_setup(task):
+        assert task is startup and len(checked) == 1
+        release.set()
+        return asyncio.shield(task)
+
+    monkeypatch.setattr(companion_session, "asyncio", SimpleNamespace(
+        to_thread=asyncio.to_thread, shield=wait_for_setup, timeout=asyncio.timeout,
+    ))
     try:
-        pending = await rpc.resolve_signing_parameters(params, startup=startup)
-        assert pending["status"] == "unavailable"
+        assert await rpc.resolve_signing_parameters(params, startup=startup) == "resolved"
         assert len(checked) == 2
     finally:
         release.set()
         await startup
-    assert await rpc.resolve_signing_parameters(params, startup=startup) == "resolved"
-    assert len(checked) == 4
 
 
 @pytest.mark.parametrize("bad", ["no-capability", "account", "installation", "extra-inner", "extra-wrapper", "boolean-sequence"])
