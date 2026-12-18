@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-18 (message expiry and raw event references).
 - Amended: 2026-12-17 (canonical change record and reader position).
 - Supersedes: the protocol-v1 and monolithic-snapshot compatibility statements in ADRs 0004, 0005, 0006, and 0009
 
@@ -59,6 +60,14 @@ Agent creates the as-of snapshot incrementally with a durable scan cursor and co
 `canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, stream membership, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model's analytics and LPG rows remain in `projections.sqlite3`; the analytics projection and its graph live in `analytics-projections.sqlite3`.**
 
 Snapshot commit changes canonical truth and appends one coarse projection-reseed item in one canonical transaction. Projection rows are account-scoped and stored in exactly two slots. Canonical activation identifies the visible generation, which deterministically resolves to one slot; every read-model query includes that slot. Projection work is replayed in bounded batches into the other slot while the activated slot remains readable. The second slot is seeded once with a set-based SQLite copy, subsequently catches up from its own projected revision, and is fully rebuilt only when a reseed intervenes. Committing the building slot does not expose it. Canonical activation switches visibility to the committed generation, after which the former active slot becomes the next building slot. A crash before activation therefore continues serving the prior valid generation, and restart completes the durable activation without a third slot. Each activation is followed by a fresh `state.snapshot`.
+
+### Message expiry and deletion
+
+The retention pass uses the original source instant in UTC, including microseconds. The working purpose lasts 30 days. A finite archive purpose lasts for its configured period. A valid indefinite purpose remains active until deletion. A message expires as soon as no purpose remains valid, including at the exact limit. Marking a message deleted upstream hides it without resetting its clock or exempting its stored content from expiry.
+
+Expiry and creator deletion keep durable deletion barriers. Ordinary deltas, snapshots, replay and restore must respect them. A deliberate creator import starts a separate lifecycle. Removal clears the canonical row, affected snapshot uploads, stream membership and matching raw events in the same transaction.
+
+Each retained raw event owns a distinct set of references under its account, installation, stream and event identity. References include every occurrence of `message_id`, `chat_id`, `conversation_id`, `sender_platform_user_id` and `platform_user_id` at any nesting depth, using the text value from the JSON tree. Null values cannot match. A barrier or a mapped participant chat removes all matching events. A matching later delivery retains only the redacted payload and replay metadata. References follow replacement and removal of the event. An unreadable event prevents the index from being installed.
 
 ### Canonical change record
 

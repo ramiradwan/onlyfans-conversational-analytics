@@ -557,3 +557,126 @@ def test_startup_message_erasure_requires_both_consumer_receipts(env, monkeypatc
             assert not db.execute('SELECT 1 FROM nlp_sources WHERE message_id=?', (deleted,)).fetchone()
     else:
         assert scans and receipt is None, 'invalid receipt took the startup shortcut'
+
+
+@pytest.mark.parametrize('action', ['expiry', 'message', 'conversation', 'participant'])
+def test_retention_receipt_binds_the_new_safety_identity(processed, action):
+    from app.analytics.nlp_report_maintenance import verify_tracking
+    from app.persistence.deletion_operations import deletion_evidence
+
+    x, retention = processed
+    erasure, operations, _ = resources(x.f)
+    database = x.repository.database
+
+    def safety(db):
+        return tuple(db.execute(
+            "SELECT safety_revision,safety_identity FROM analytics_change_heads WHERE creator_account_id=?",
+            (ACCOUNT,)).fetchone())
+
+    with database.read() as db:
+        previous_revision, previous_identity = safety(db)
+        chat, participant = db.execute(
+            "SELECT c.chat_id,c.platform_user_id FROM account_chats c JOIN account_messages m "
+            "USING(creator_account_id,chat_id) WHERE m.creator_account_id=? AND m.message_id='a1'",
+            (ACCOUNT,)).fetchone()
+    if action == 'expiry':
+        assert retention.enforce(ACCOUNT) == ['a1']
+    elif action == 'message':
+        retention.delete_message(ACCOUNT, 'a1')
+    elif action == 'conversation':
+        retention.delete_conversation(ACCOUNT, chat)
+    else:
+        retention.delete_participant(ACCOUNT, participant)
+
+    target, wide = operations.target(ACCOUNT, pending_only=True)
+    with database.transaction() as db:
+        revision, identity = safety(db)
+        assert revision > previous_revision
+        assert len(identity) == 16 and identity != previous_identity
+        assert not db.execute("SELECT 1 FROM account_messages WHERE message_id='a1'").fetchone()
+        assert {r[0] for r in db.execute(
+            "SELECT consumer FROM analytics_dirty_scopes WHERE creator_account_id=? AND change_flags&8",
+            (ACCOUNT,))} == {'findings', 'queue'}
+        verify_tracking(db, None)
+        # Isolate the identity from the revision, target and store in a stale proof.
+        db.execute("SAVEPOINT prior_identity")
+        db.execute("UPDATE analytics_change_heads SET safety_identity=? WHERE creator_account_id=?",
+                   (previous_identity, ACCOUNT))
+        stale_evidence = deletion_evidence(db, ACCOUNT, target)
+        db.execute("ROLLBACK TO prior_identity")
+        db.execute("RELEASE prior_identity")
+
+    for _ in range(16):
+        receipt = erasure.step(ACCOUNT, target, account_wide=wide)
+        if receipt is not None:
+            break
+    assert receipt and receipt['deletion_evidence'] == operations.evidence(ACCOUNT, target)
+    stale = dict(receipt, deletion_evidence=stale_evidence)
+    assert not operations.acknowledge(ACCOUNT, target, receipt['store_identity'], json.dumps(stale))
+    assert operations.target(ACCOUNT, pending_only=True) == (target, wide)
+    assert operations.acknowledge(ACCOUNT, target, receipt['store_identity'], json.dumps(receipt))
+    assert operations.target(ACCOUNT, pending_only=True) is None
+
+
+def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monkeypatch):
+    x, retention = processed
+    erasure, operations, service = resources(x.f, max_steps=2)
+    database = x.repository.database
+    with database.transaction() as db:
+        now = x.f.clock.now.isoformat()
+        db.execute("INSERT INTO ingest_streams VALUES (?,'installation','stream',?)", (ACCOUNT, now))
+        db.execute("INSERT INTO stream_message_membership SELECT creator_account_id,'installation','stream',"
+                   "message_id,chat_id,1 FROM account_messages WHERE message_id='a1'")
+        db.execute("INSERT INTO raw_ingest_events VALUES (?,'installation','stream','event',1,'passive',?,?,?,?)",
+                   (ACCOUNT, now, 'fingerprint', json.dumps({'nested': [{'message_id': 'a1'}]}), now))
+        assert db.execute("SELECT 1 FROM raw_ingest_events").fetchone()
+        assert db.execute("SELECT 1 FROM stream_message_membership WHERE message_id='a1'").fetchone()
+    with x.f.stores.database.read() as db:
+        source = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a1'").fetchone()[0]
+        assert db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
+
+    purge, acknowledge, write = retention._purge_scope, operations.acknowledge, erasure._write
+    observed = []
+
+    def during_purge(db, account, kind, key):
+        assert (kind, key) == ('message', 'a1')
+        assert db.execute("SELECT 1 FROM account_messages WHERE message_id=?", (key,)).fetchone()
+        assert db.execute("SELECT 1 FROM deletion_barriers WHERE scope_key=?", (key,)).fetchone()
+        # A separate reader cannot see the target in the middle of the canonical pass.
+        assert operations.target(account, pending_only=True) is None
+        service.reconcile(account)
+        assert not observed
+        observed.append('purging')
+        purge(db, account, kind, key)
+
+    def at_ack(*args):
+        with database.read() as db:
+            for table, field in (('account_messages', 'message_id'), ('archive_membership', 'message_id'),
+                                 ('stream_message_membership', 'message_id'), ('raw_event_references', 'scope_key')):
+                assert not db.execute(f"SELECT 1 FROM {table} WHERE {field}='a1'").fetchone()
+            assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_id='event'").fetchone()
+        with x.f.stores.database.read() as db:
+            for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources'):
+                assert not db.execute(f"SELECT 1 FROM {table} WHERE message_id='a1'").fetchone()
+            assert not db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
+        observed.append('acknowledged')
+        return acknowledge(*args)
+
+    @contextmanager
+    def retain_one_job(current):
+        with write(current) as db:
+            db.execute("CREATE TEMP TRIGGER keep_job BEFORE DELETE ON nlp_jobs BEGIN SELECT RAISE(IGNORE); END")
+            yield db
+
+    monkeypatch.setattr(operations, 'acknowledge', at_ack)
+    monkeypatch.setattr(retention, '_purge_scope', during_purge)
+    assert retention.enforce(ACCOUNT) == ['a1']
+    with monkeypatch.context() as fault:
+        fault.setattr(erasure, '_write', retain_one_job)
+        with pytest.raises(ValueError, match='nlp_erasure_retry'):
+            service.reconcile(ACCOUNT)
+    assert observed == ['purging'] and state(x)['receipt'] is None
+    assert operations.target(ACCOUNT, pending_only=True)
+    assert service.reconcile(ACCOUNT)
+    assert observed == ['purging', 'acknowledged']
+    assert operations.target(ACCOUNT, pending_only=True) is None

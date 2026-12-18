@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
@@ -406,3 +407,43 @@ def test_fresh_installation_snapshot_cannot_resurrect_deleted_message() -> None:
 
     asyncio.run(exercise())
     assert_source_absent(repositories, expect_redacted_event=False)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize("expire", [False, True])
+def test_removal_scrubs_every_copy_and_fences_replay(marked, expire):
+    repositories = create_canonical_repositories("memory")
+    key = StreamKey(ACCOUNT, INSTALLATION, STREAM)
+    commit_snapshot(repositories, key)
+    repo = repositories.history
+    assert repo.commit_delta(key, delta(key, sequence=1, origin="passive")).status == "accepted"
+    other = StreamKey(ACCOUNT, REINSTALLATION, REINSTALL_STREAM)
+    upload = uuid4()
+    assert repo.begin_snapshot(other, snapshot_begin(other, upload)).status == "accepted"
+    assert repo.add_snapshot_chunk(other, snapshot_chunk(other, upload, 0, "chat")).status == "accepted"
+    assert repo.add_snapshot_chunk(other, snapshot_chunk(other, upload, 1, "message")).status == "accepted"
+    db = repositories.database
+    with db.transaction() as cx:
+        if marked:
+            cx.execute("UPDATE account_messages SET is_deleted=1")
+        for table in ("account_messages", "snapshot_message_records", "stream_message_membership",
+                      "raw_ingest_events"):
+            assert cx.execute(f"SELECT 1 FROM {table}").fetchone()
+    now = datetime.fromisoformat(message()["sent_at"]) + timedelta(days=30)
+    retention = CreatorVaultRetention(db, clock=lambda: now)
+    assert retention.enforce(ACCOUNT, now=now - timedelta(microseconds=1)) == []
+    if expire:
+        assert retention.enforce(ACCOUNT) == ["message-1"]
+    else:
+        retention.delete_message(ACCOUNT, "message-1")
+    assert_source_absent(repositories, expect_redacted_event=False)
+    with db.read() as cx:
+        assert not cx.execute("SELECT 1 FROM snapshot_message_records").fetchone()
+    replay = delta(key, sequence=2, origin="passive")
+    assert repo.commit_delta(key, replay).status == "accepted"
+    assert repo.commit_delta(key, replay).status == "duplicate"
+    assert repo.checkpoint(key) == 2
+    assert_source_absent(repositories, expect_redacted_event=True)
+    commit_snapshot(repositories, StreamKey(ACCOUNT, INSTALLATION, REPAIR_STREAM),
+                    inspect_barriered_staging=True)
+    assert_source_absent(repositories, expect_redacted_event=True)

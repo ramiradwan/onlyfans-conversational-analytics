@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -40,7 +41,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -57,6 +58,7 @@ _DURABLE_CATALOG_SHA256 = {
     29: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
     30: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
     31: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
+    32: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -184,6 +186,12 @@ def open_encrypted_sqlite(
         raise
 
 
+def retention_utc_us(timestamp: str) -> int:
+    """Preserve the exact instant, including offsets and fractional seconds."""
+    instant = datetime.fromisoformat(timestamp)
+    return (instant - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+
+
 def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:
     connection.execute("PRAGMA foreign_keys = ON")
     if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
@@ -202,6 +210,7 @@ def _configure_connection_cipher(
     from app.persistence.json_header import configure_json_functions
 
     configure_json_functions(connection)
+    connection.create_function("retention_utc_us", 1, retention_utc_us, deterministic=True)
     key_hex = encryption_key.hex()
     connection.execute(f'PRAGMA key = "x\'{key_hex}\'"')
     sqlite3.require_cipher(connection)

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, retention_utc_us
 
 WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
@@ -119,7 +119,7 @@ class CreatorVaultRetention:
                            creator_account_id,message_id,source_event_at,working_purpose,
                            vault_purpose,vault_policy_revision,updated_at)
                        SELECT creator_account_id,message_id,sent_at,1,1,?,?
-                       FROM account_messages WHERE creator_account_id=? AND is_deleted=0
+                       FROM account_messages WHERE creator_account_id=?
                        ON CONFLICT(creator_account_id,message_id) DO UPDATE SET
                            vault_purpose=1,vault_policy_revision=excluded.vault_policy_revision,
                            updated_at=excluded.updated_at""",
@@ -182,31 +182,29 @@ class CreatorVaultRetention:
         policy = self._policy(row)
         if policy.policy_type == "indefinite_until_delete" and not self._indefinite_gate():
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
-        messages = connection.execute(
-            """SELECT m.message_id,a.source_event_at,a.working_purpose,a.vault_purpose
-               FROM archive_membership a JOIN account_messages m
-               ON m.creator_account_id=a.creator_account_id AND m.message_id=a.message_id
-               WHERE a.creator_account_id=? AND m.is_deleted=0""",
-            (creator_account_id,),
-        ).fetchall()
-        for message in messages:
-            source_at = datetime.fromisoformat(message["source_event_at"])
-            working_valid = bool(message["working_purpose"]) and (
-                source_at + timedelta(days=WORKING_RAW_MAX_DAYS) > current
-            )
-            vault_valid = False
-            if bool(message["vault_purpose"]) and policy.enabled:
+        now_us = retention_utc_us(_iso(current))
+        for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            horizon = WORKING_RAW_MAX_DAYS if working else 0
+            if vault and policy.enabled:
                 if policy.policy_type == "indefinite_until_delete":
-                    vault_valid = True
-                elif policy.policy_type == "finite":
+                    continue
+                if policy.policy_type == "finite":
                     assert policy.finite_horizon_days is not None
-                    vault_valid = source_at + timedelta(days=policy.finite_horizon_days) > current
-            if not working_valid and not vault_valid:
+                    horizon = max(horizon, policy.finite_horizon_days)
+            # With no valid purpose even a future-dated message must be removed.
+            cutoff = now_us - horizon * 86_400_000_000 if horizon else 2**63 - 1
+            due = connection.execute(
+                """SELECT message_id FROM archive_membership
+                   WHERE creator_account_id=? AND working_purpose=? AND vault_purpose=?
+                     AND retention_utc_us(source_event_at)<=?
+                   ORDER BY retention_utc_us(source_event_at),message_id""",
+                (creator_account_id, working, vault, cutoff),
+            ).fetchall()
+            for (message_id,) in due:
                 self._record_barrier(connection, creator_account_id, "message",
-                                     str(message["message_id"]), "retention_expiry", current)
-                self._purge_scope(connection, creator_account_id, "message",
-                                  str(message["message_id"]))
-                expired.append(str(message["message_id"]))
+                                     message_id, "retention_expiry", current)
+                self._purge_scope(connection, creator_account_id, "message", message_id)
+                expired.append(message_id)
         cutoff = _iso(current - timedelta(days=MANAGED_RECOVERY_MAX_DAYS))
         connection.execute("DELETE FROM raw_ingest_events WHERE creator_account_id=? AND committed_at<?",
                            (creator_account_id, cutoff))
@@ -341,9 +339,14 @@ class CreatorVaultRetention:
             )
         else:
             rows = connection.execute(
-                """SELECT chat_id FROM account_chats WHERE creator_account_id=? AND platform_user_id=?
-                   UNION
-                   SELECT chat_id FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?""",
+                # Deduplicate after both seeks. A merge of the two sets can scan the account in chat order.
+                """SELECT DISTINCT chat_id FROM (
+                       SELECT chat_id FROM account_chats
+                       WHERE creator_account_id=? AND platform_user_id=?
+                       UNION ALL
+                       SELECT chat_id FROM account_messages
+                       WHERE creator_account_id=? AND sender_platform_user_id=?
+                   ) ORDER BY chat_id""",
                 (account, key, account, key),
             )
         return [row[0] for row in rows]
@@ -373,58 +376,18 @@ class CreatorVaultRetention:
         from app.persistence.contributions import retire_scope
         retire_scope(connection, creator_account_id, scope_kind, scope_key)
         if scope_kind == "account":
-            message_ids = [str(row[0]) for row in connection.execute(
-                "SELECT message_id FROM account_messages WHERE creator_account_id=?",
-                (creator_account_id,))]
-        elif scope_kind == "conversation":
-            message_ids = [str(row[0]) for row in connection.execute(
-                "SELECT message_id FROM account_messages WHERE creator_account_id=? AND chat_id=?",
-                (creator_account_id, scope_key))]
-        elif scope_kind == "participant":
-            message_ids = [str(row[0]) for row in connection.execute(
-                "SELECT message_id FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?",
-                (creator_account_id, scope_key))]
-        else:
-            message_ids = [scope_key]
-        if scope_kind == "account":
-            connection.execute("DELETE FROM raw_ingest_events WHERE creator_account_id=?", (creator_account_id,))
-            connection.execute("DELETE FROM snapshot_uploads WHERE creator_account_id=?", (creator_account_id,))
-            connection.execute("DELETE FROM committed_snapshots WHERE creator_account_id=?", (creator_account_id,))
-        else:
-            snapshot_ids: set[tuple[str, str, str]] = set()
-            if message_ids:
-                marks = ",".join("?" for _ in message_ids)
-                for row in connection.execute(
-                    f"""SELECT DISTINCT agent_installation_id,agent_stream_id,snapshot_id
-                        FROM snapshot_message_records WHERE creator_account_id=?
-                        AND message_id IN ({marks})""", (creator_account_id, *message_ids)):
-                    snapshot_ids.add((str(row[0]), str(row[1]), str(row[2])))
-            if scope_kind == "conversation":
-                for row in connection.execute(
-                    """SELECT DISTINCT agent_installation_id,agent_stream_id,snapshot_id
-                       FROM snapshot_chat_records WHERE creator_account_id=? AND chat_id=?""",
-                    (creator_account_id, scope_key)):
-                    snapshot_ids.add((str(row[0]), str(row[1]), str(row[2])))
-            for installation_id, stream_id, snapshot_id in snapshot_ids:
-                connection.execute(
-                    """DELETE FROM snapshot_uploads WHERE creator_account_id=?
-                       AND agent_installation_id=? AND agent_stream_id=? AND snapshot_id=?""",
-                    (creator_account_id, installation_id, stream_id, snapshot_id))
-                connection.execute(
-                    """DELETE FROM committed_snapshots WHERE creator_account_id=?
-                       AND agent_installation_id=? AND agent_stream_id=? AND snapshot_id=?""",
-                    (creator_account_id, installation_id, stream_id, snapshot_id))
-        if message_ids:
-            marks = ",".join("?" for _ in message_ids)
-            connection.execute(
-                f"DELETE FROM account_messages WHERE creator_account_id=? AND message_id IN ({marks})",
-                (creator_account_id, *message_ids))
+            connection.execute("DELETE FROM account_messages WHERE creator_account_id=?", (creator_account_id,))
+            connection.execute("DELETE FROM account_chats WHERE creator_account_id=?", (creator_account_id,))
+            return
+        column = {"message": "message_id", "conversation": "chat_id",
+                  "participant": "sender_platform_user_id"}[scope_kind]
+        connection.execute(
+            f"DELETE FROM account_messages WHERE creator_account_id=? AND {column}=?",
+            (creator_account_id, scope_key),
+        )
         if scope_kind == "conversation":
             connection.execute("DELETE FROM account_chats WHERE creator_account_id=? AND chat_id=?",
                                (creator_account_id, scope_key))
-        elif scope_kind == "account":
-            connection.execute("DELETE FROM account_messages WHERE creator_account_id=?", (creator_account_id,))
-            connection.execute("DELETE FROM account_chats WHERE creator_account_id=?", (creator_account_id,))
 
     @staticmethod
     def _queue_reseed(connection: sqlite3.Connection, creator_account_id: str, now: str) -> None:
