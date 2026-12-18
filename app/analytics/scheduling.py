@@ -22,9 +22,11 @@ from app.analytics.errors import (
     ProjectionCoordinatorClosed,
     ProjectionStorageUnavailable,
 )
+from app.analytics.historical_derivation import ROLL_LEAD, projection_boundary
 from app.analytics.pipeline import (
     AnalyticsPipeline,
     ProjectionCandidate,
+    ProjectionCutChanged,
 )
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import AvailabilityStatus
@@ -60,6 +62,7 @@ class _CancellationToken:
 class _AccountWork:
     requested_revision: int
     force_requested: int = 0
+    refresh_revision: int | None = None
     attempted_revision: int | None = None
     cancellation: _CancellationToken | None = None
     rebuild_scope: _RebuildScope | None = None
@@ -443,6 +446,9 @@ class InProcessProjectionScheduler:
                     or work.attempted_revision is None or work.cancellation is None
                     or work.cancellation.cancelled()):
                 return None
+            # A same-revision refresh can use the normal verified reader.
+            if not work.force_requested and work.refresh_revision == work.attempted_revision:
+                return None
             return self._scheduler_owner_id, self._publication_epoch, work.attempted_revision
 
 
@@ -742,7 +748,9 @@ class InProcessProjectionScheduler:
         delay = 0 if immediate else self.reconciliation_interval
         while not self.closed:
             if delay:
-                await asyncio.sleep(delay)
+                now = self.pipeline._retention_clock()
+                until_roll = (projection_boundary(now) - ROLL_LEAD - now).total_seconds()
+                await asyncio.sleep(min(delay, until_roll))
             try:
                 await self.reconcile_once()
                 await self._run_owned(self.pipeline.passive_projection_checkpoint)
@@ -807,6 +815,9 @@ class InProcessProjectionScheduler:
     async def _reconcile_accounts(self) -> None:
         await self._ensure_projection_storage()
         await self._ensure_publication_epoch()
+        reconcile = getattr(self.pipeline.projections, "reconcile_retention", None)
+        if callable(reconcile):
+            await self._run_owned(reconcile)
         revisions = await self._run_owned(self.pipeline.source.account_revisions)
         for creator_account_id, revision in revisions:
             while not self.closed:
@@ -827,13 +838,14 @@ class InProcessProjectionScheduler:
                     self._record_available_locked(creator_account_id, revision)
                 continue
             with self._state_lock:
-                self._available.pop(creator_account_id, None)
+                previous = self._available.pop(creator_account_id, None)
             while not self.closed:
                 try:
                     await self.schedule(
                         creator_account_id,
                         revision,
                         retry_failed=True,
+                        refresh_revision=previous,
                     )
                     break
                 except ProjectionBackpressure:
@@ -847,6 +859,7 @@ class InProcessProjectionScheduler:
         canonical_revision: int,
         *,
         retry_failed: bool = False,
+        refresh_revision: int | None = None,
         force: bool = False,
         rebuild_scope: _RebuildScope | None = None,
     ) -> None:
@@ -908,7 +921,7 @@ class InProcessProjectionScheduler:
             self._available.pop(creator_account_id, None)
             self._work[creator_account_id] = _AccountWork(
                 requested_revision=canonical_revision, force_requested=int(force),
-                rebuild_scope=rebuild_scope
+                rebuild_scope=rebuild_scope, refresh_revision=refresh_revision,
             )
             self._pending.append(creator_account_id)
             self._launch_workers_locked(loop)
@@ -1029,7 +1042,9 @@ class InProcessProjectionScheduler:
         creator_account_id: str,
         work: _AccountWork,
     ) -> None:
+        retried_cut = False
         while True:
+            cut_changed = False
             with self._state_lock:
                 if self._publication_closed.is_set() or self._work.get(creator_account_id) is not work:
                     self._work.pop(creator_account_id, None)
@@ -1080,6 +1095,9 @@ class InProcessProjectionScheduler:
                             functools.partial(self._publish_for_attempt, candidate, rebuild_scope)
                         )
                         published = True
+                    except ProjectionCutChanged as error:
+                        cut_changed = True
+                        reason_code = error.code
                     except AnalyticsError as error:
                         reason_code = error.code
                     except Exception:
@@ -1122,6 +1140,10 @@ class InProcessProjectionScheduler:
                          active_publications=self._active_publications)
                     return
                 if work.requested_revision > attempted_revision or work.force_requested > force_attempted:
+                    continue
+                if cut_changed and not retried_cut and reason_code == ProjectionCutChanged.code:
+                    retried_cut = True
+                    work.rebuild_scope = rebuild_scope
                     continue
                 self._work.pop(creator_account_id, None)
                 self._record_failure_locked(

@@ -394,7 +394,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             with pytest.raises(ProjectionUnavailable):
                 await insights_service.fetch_findings(stale, request)
             assert (await insights_service.fetch_findings(x.http_policy(), request)).processing_mode == 'paused'
-            for field, value in (('pipeline_revision', 'analytics.pipeline.invalid'),
+            for field, value in (('_base_revision', 'analytics.pipeline.invalid'),
                                  ('pipeline_config_digest', 'sha256:'+'f'*64)):
                 with monkeypatch.context() as changed:
                     changed.setattr(owned.pipeline, field, value)

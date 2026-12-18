@@ -176,8 +176,8 @@ def _rich_regression_account() -> AccountReadModel:
                 "unread_count": 2,
                 "last_message_at": None,
                 "messages": [
-                    {"message_id": "m1", "source_ordinal": 0, "text": TEXTS[1], "sent_at": "2026-06-03T12:00:01+00:00", "direction": "inbound"},
-                    {"message_id": "m2", "source_ordinal": 1, "text": TEXTS[1], "sent_at": "2026-06-03T12:10:00+00:00", "direction": "outbound"},
+                    {"message_id": "m1", "source_ordinal": 0, "text": TEXTS[1], "sent_at": "2026-06-04T00:00:01+00:00", "direction": "inbound"},
+                    {"message_id": "m2", "source_ordinal": 1, "text": TEXTS[1], "sent_at": "2026-06-04T00:10:00+00:00", "direction": "outbound"},
                     {"message_id": "m3", "source_ordinal": 2, "text": TEXTS[3], "sent_at": "2026-08-31T12:00:00+00:00", "direction": "inbound"},
                 ],
             },
@@ -188,7 +188,7 @@ def _rich_regression_account() -> AccountReadModel:
                 "unread_count": 0,
                 "last_message_at": None,
                 "messages": [
-                    {"message_id": "expired", "source_ordinal": 0, "text": TEXTS[0], "sent_at": "2026-06-03T12:00:00+00:00", "direction": "inbound"},
+                    {"message_id": "expired", "source_ordinal": 0, "text": TEXTS[0], "sent_at": "2026-06-04T00:00:00+00:00", "direction": "inbound"},
                 ],
             },
             # This is a tombstoned conversation's post-delete canonical shape:

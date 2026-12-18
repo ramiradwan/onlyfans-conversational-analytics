@@ -9,7 +9,7 @@ import time
 
 from app.analytics.cancellation import check_cancelled
 from app.analytics.identity import CanonicalIdentity
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, same_pipeline
 from app.analytics.opaque_refs import account_ref
 from app.analytics.validation_receipt import content_stamp, generation_binding
 
@@ -38,7 +38,7 @@ class GenerationCurrentness:
             if (row is None or db._secured_file_identity != store._opening_file_identity
                     or row['canonical_revision'] != identity.revision
                     or row['canonical_content_digest'] != identity.content_digest
-                    or row['pipeline_revision'] != revision or row['pipeline_config_digest'] != config):
+                    or not same_pipeline(row['pipeline_revision'], revision) or row['pipeline_config_digest'] != config):
                 return None
             if '+nlp.snapshot.v1' in row['pipeline_revision']:
                 return None

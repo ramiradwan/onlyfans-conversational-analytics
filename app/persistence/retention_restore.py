@@ -11,7 +11,7 @@ from app.analytics.opaque_refs import (
 )
 from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
-from app.analytics.retention_store import BOUNDED_PIPELINE_PREFIX
+from app.analytics.retention_store import BOUNDED_PIPELINE_PREFIX, generation_retention
 from app.models.analytics import AnalyticsProjection
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.backup import (
@@ -253,6 +253,8 @@ def _projection_retention_is_current(
     *,
     now: datetime,
 ) -> bool:
+    if any(expired for _, expired, _ in generation_retention(projection, now, detached_restore=True)):
+        return False
     cutoff = _utc(now) - timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     accounts = {
         analytics_account_ref(str(row["creator_account_id"])): str(row["creator_account_id"])

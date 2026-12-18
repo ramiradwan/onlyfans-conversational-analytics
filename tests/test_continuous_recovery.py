@@ -191,3 +191,454 @@ async def test_periodic_recovery_survives_an_initial_storage_failure(ready, monk
     finally:
         assert await scheduler.close(timeout=10)
     assert scheduler._reconciliation_task.done()
+
+
+def test_window_cut_excludes_midnight_and_preserves_exact_source_bound(ready):
+    from app.analytics.historical_derivation import historical_retention_cutoff
+
+    midnight = NOW.replace(hour=0) - timedelta(days=89)
+    exact = NOW - timedelta(days=90)
+    with ready.repositories.database.transaction() as db:
+        for index, instant in enumerate((exact, exact + timedelta(microseconds=1), midnight,
+                                          midnight + timedelta(microseconds=1))):
+            insert_message(db, 'chat-0', f'boundary-{index}', instant)
+    assert historical_retention_cutoff(NOW) == exact
+    from app.analytics.pipeline import AnalyticsPipeline
+    cold = AnalyticsPipeline(ready.source, clock=lambda: NOW)
+    snapshot = ready.source.account_read_model(ACCOUNT)
+    built = cold._build(ACCOUNT, snapshot, projection_generation=1)
+    assert all(item.sent_at > exact for item in built.projection.message_enrichments)
+    artifact = ready.pipeline.project_account(ACCOUNT).artifact
+    first = min(item.sent_at for item in artifact.projection.message_enrichments)
+    assert first > exact
+    assert first == midnight + timedelta(microseconds=1)
+    assert ready.stores.projections.retention_due_at(ACCOUNT) == first + timedelta(days=90)
+    cold_equal(ready, artifact)
+
+
+def _assert_window_private(ready):
+    from app.analytics.graph_analysis_facts import instant
+
+    cutoff = ready.clock.now - timedelta(days=90)
+    with ready.stores.database.read() as db:
+        rows = db.execute("""SELECT status, min(sent_at) FROM projection_generations
+            JOIN generation_analysis_blocks USING(generation_id)
+            JOIN analysis_messages USING(block_id)
+            WHERE status IN ('active', 'retired') GROUP BY status""").fetchall()
+    assert rows and all(instant(row[1]) > cutoff for row in rows)
+    projection = ready.stores.projections.get(ACCOUNT)
+    assert projection is not None
+    assert all(item.sent_at > cutoff for item in projection.message_enrichments)
+    return projection
+
+
+@pytest.mark.asyncio
+async def test_window_roll_serves_until_activation_and_retires_on_time(ready, monkeypatch):
+    from app.analytics import retention_store
+    from app.services.insights_service import _projection_is_current
+
+    boundary = NOW.replace(hour=0) + timedelta(days=1)
+    roll = boundary - timedelta(hours=1)
+    oldest = boundary - timedelta(days=90) + timedelta(minutes=15)
+    with ready.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'oldest', oldest)
+        insert_message(db, 'chat-1', 'midnight', boundary - timedelta(days=89))
+
+    class Timer:
+        def __init__(self, delay, callback, args):
+            self.when = ready.clock.now + timedelta(seconds=delay)
+            self.fire = lambda: callback(*args)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(retention_store, 'Timer', Timer)
+    store = ready.stores.projections
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    try:
+        ready.clock.now = roll - timedelta(microseconds=1)
+        await scheduler.start()
+        await scheduler.wait(ACCOUNT)
+        first = _assert_window_private(ready)
+        assert first.creator_metrics.message_count == 11
+        ready.source.loaded.clear()
+        publish = store.publish_generation
+        served = []
+
+        def observe(*args, **kwargs):
+            active = _assert_window_private(ready)
+            assert _projection_is_current(active, ready, active.source_revision)
+            served.append(active.projection_digest)
+            assert not ready.pipeline._pending_questions.is_pending(ACCOUNT)
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'publish_generation', observe)
+        ready.clock.now = roll
+        timer = store._retention_timers[ACCOUNT]
+        if timer.when <= roll:
+            timer.fire()
+        await scheduler.reconcile_once()
+        assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        assert served == [first.projection_digest]
+        assert ready.source.loaded == ['chat-0', 'chat-1']
+        current = _assert_window_private(ready)
+        assert current.creator_metrics.message_count == 9
+        assert current.projection_generation > first.projection_generation
+        assert current.pipeline_revision != first.pipeline_revision
+        assert current.source_revision == first.source_revision
+        cold_equal(ready, store.get_artifact(ACCOUNT))
+        # A cancelled predecessor wake can arrive after the swap.
+        timer.fire()
+        assert store._retention_timers[ACCOUNT].when == oldest + timedelta(days=90)
+        for now in (boundary, oldest + timedelta(days=90), roll - timedelta(days=1)):
+            ready.clock.now = now
+            timer = store._retention_timers[ACCOUNT]
+            if timer.when <= now:
+                timer.fire()
+            assert _assert_window_private(ready).projection_digest == current.projection_digest
+            await scheduler.reconcile_once()
+            await scheduler.wait(ACCOUNT)
+            assert served == [first.projection_digest]
+    finally:
+        assert await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_window_late_roll_refuses_clears_and_recovers(ready):
+    from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
+
+    with ready.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'expired', NOW - timedelta(days=89))
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    try:
+        await scheduler.start()
+        await scheduler.wait(ACCOUNT)
+        assert _assert_window_private(ready).creator_metrics.message_count == 10
+        ready.clock.now += timedelta(days=2)
+        assert ready.stores.projections.get(ACCOUNT) is None
+        assert ready.stores.database.active_generation(ACCOUNT).pipeline_revision == CLEAR_PIPELINE_REVISION
+        await scheduler.reconcile_once()
+        await scheduler.wait(ACCOUNT)
+        assert _assert_window_private(ready).creator_metrics.message_count == 9
+    finally:
+        assert await scheduler.close()
+
+
+_ROLL = NOW.replace(hour=23)
+_DUE = _ROLL + timedelta(minutes=75)
+_TICK = timedelta(microseconds=1)
+
+
+@pytest.fixture
+def roll_account(ready):
+    ready.clock.now = _ROLL - _TICK
+    with ready.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'edge', _DUE - timedelta(days=90), 8)
+    return ready
+
+
+def _expired_rows(database, now):
+    from app.analytics.graph_analysis_facts import instant
+
+    with database.read() as db:
+        rows = db.execute("""SELECT status, min(sent_at) FROM projection_generations
+            JOIN generation_analysis_blocks USING(generation_id)
+            JOIN analysis_messages USING(block_id)
+            WHERE status IN ('active', 'retired') GROUP BY status""")
+        return [status for status, first in rows if instant(first) + timedelta(days=90) <= now]
+
+
+@pytest.fixture
+async def roll_runtime(roll_account, monkeypatch):
+    from app.services import insights_service
+
+    f = roll_account
+    f.scheduler = InProcessProjectionScheduler(f.pipeline)
+    monkeypatch.setattr(insights_service, 'analytics_runtime', lambda source=None: f)
+    try:
+        await f.scheduler.start()
+        assert (await f.scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        yield f
+    finally:
+        assert await f.scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_roll_summary_survives_selection_swap(roll_runtime, monkeypatch):
+    from app.services.insights_service import build_analytics_update
+
+    f = roll_runtime
+    f.clock.now = _ROLL
+    candidate = f.pipeline.build_candidate(ACCOUNT, publication_epoch=f.scheduler._publication_epoch)
+    select = f.stores.projections._matching_active_generation
+    selections = []
+
+    def activate_after_selection(*args, **kwargs):
+        generation = select(*args, **kwargs)
+        selections.append(generation)
+        if len(selections) == 1:
+            f.scheduler._publish_if_open(candidate)
+        return generation
+
+    monkeypatch.setattr(f.stores.projections, '_matching_active_generation', activate_after_selection)
+    update = await build_analytics_update(ACCOUNT, None, None)
+    assert 1 <= len(selections) <= 2
+    assert len(update.message_enrichments) in (9, 10)
+    assert len((await build_analytics_update(ACCOUNT, None, None)).message_enrichments) == 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('loses_message', [True, False])
+async def test_roll_arrival_crosses_cut_without_reconciliation(roll_runtime, monkeypatch, loses_message):
+    from app.services.insights_service import build_analytics_update
+
+    f = roll_runtime
+    with f.repositories.database.transaction() as db:
+        if not loses_message:
+            db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='edge'", (NOW.isoformat(),))
+        insert_message(db, 'chat-0', 'arrival', f.clock.now, 9)
+        advance(db)
+    build = f.pipeline.build_candidate
+    cuts = []
+
+    def cross(*args, **kwargs):
+        candidate = build(*args, **kwargs)
+        cuts.append(candidate.pipeline_revision)
+        f.clock.now = _ROLL
+        return candidate
+
+    monkeypatch.setattr(f.pipeline, 'build_candidate', cross)
+    await f.scheduler.schedule(ACCOUNT, f.source.account_revision(ACCOUNT))
+    assert (await f.scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+    assert len(cuts) == 2 and cuts[0] != cuts[1] == f.pipeline.pipeline_revision
+    update = await build_analytics_update(ACCOUNT, None, None)
+    assert len(update.message_enrichments) == (10 if loses_message else 11)
+    cold_equal(f, f.stores.projections.get_artifact(ACCOUNT))
+
+
+@pytest.mark.parametrize('hour, newer', [(12, False), (12, True), (22, False)])
+def test_roll_question_uses_published_cut(tmp_path, hour, newer):
+    import json
+    from datetime import datetime, timezone
+    from app.analytics.evidence import EvidenceUnavailable
+    from app.analytics.query_runtime import QuestionResources
+    from tests.continuous_analytics_fixture import make_fixture
+    from tests.test_analytics_evidence import policy
+    from tests.test_history_kind_adoption import synthetic_kind
+
+    now = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    f = make_fixture(tmp_path, now=now, messages=0)
+    at = now - timedelta(days=89, hours=18)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'edge', at)
+        db.execute("UPDATE account_messages SET event_kind_json=? WHERE message_id='edge'",
+                   (json.dumps(synthetic_kind()),))
+        if newer:
+            insert_message(db, 'chat-1', 'newer', now - timedelta(days=1))
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: f.clock.now)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        request = dict(question='no_later_creator_reply.v1', timezone='UTC',
+                       start=at-timedelta(hours=1), end=at+timedelta(hours=1), cutoff=now)
+        who = policy(ACCOUNT)
+        if hour == 22:
+            f.clock.now = now.replace(hour=23)
+        result = resources.execute(who, request)
+        assert result.question.retention_cutoff_exclusive == now.replace(hour=0) - timedelta(days=89)
+        assert result.question.selection_clipped_by_retention == (hour == 12)
+        assert len(result.page.rows) == int(hour == 22)
+        if hour == 22:
+            reference = result.page.rows[0].evidence[0]
+            assert reference.sent_at == at
+            resources.resolve(who, reference)
+            f.clock.now = at + timedelta(days=90)
+            with pytest.raises(EvidenceUnavailable):
+                resources.resolve(who, reference)
+    finally:
+        resources.close()
+        f.stores.projections.close()
+
+
+def test_roll_restore_excludes_expired_predecessor(roll_account, tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.persistence.backup import backup_canonical_database, backup_projections_database
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+    f = roll_account
+    f.pipeline.project_account(ACCOUNT)
+    f.clock.now = _ROLL
+    assert f.pipeline.project_account(ACCOUNT).changed
+    assert _expired_rows(f.stores.database, _DUE) == ['retired']
+    canonical, projections = tmp_path / 'c.backup', tmp_path / 'p.backup'
+    backup_canonical_database(f.repositories.database, canonical)
+    backup_projections_database(f.stores.database, projections)
+    target = tmp_path / 'restored' / 'analytics.sqlite3'
+    _, manifest = restore_backup_pair_with_deletion_barriers(
+        canonical, target.with_name('canonical.sqlite3'), projections_backup=projections,
+        projections_destination=target, now=_DUE)
+    if manifest is None:
+        assert not target.exists()
+    else:
+        assert not _expired_rows(ProjectionsDatabase(target), _DUE)
+
+
+@pytest.mark.asyncio
+async def test_roll_reconcile_purges_without_timer_or_read(roll_runtime):
+    f = roll_runtime
+    f.clock.now = _ROLL
+    await f.scheduler.reconcile_once()
+    await f.scheduler.wait(ACCOUNT)
+    assert _expired_rows(f.stores.database, _DUE) == ['retired']
+    f.clock.now = _DUE
+    await f.scheduler.reconcile_once()
+    await f.scheduler.wait(ACCOUNT)
+    assert not _expired_rows(f.stores.database, _DUE)
+
+
+@pytest.mark.asyncio
+async def test_roll_summary_rechecks_after_assembly(roll_runtime, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.services import insights_service
+
+    f = roll_runtime
+    f.clock.now = _DUE - _TICK
+    assemble = insights_service._analytics_update_from_projection
+    calls = []
+
+    def expire(*args, **kwargs):
+        result = assemble(*args, **kwargs)
+        calls.append(True)
+        f.clock.now = _DUE
+        timer = f.stores.projections._retention_timers[ACCOUNT]
+        timer.function(*timer.args)
+        return result
+
+    monkeypatch.setattr(insights_service, '_analytics_update_from_projection', expire)
+    with pytest.raises(ProjectionUnavailable):
+        await insights_service.build_analytics_update(ACCOUNT, None, None)
+    assert calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_roll_expiry_after_canonical_advance(roll_runtime):
+    f = roll_runtime
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'arrival', f.clock.now, 9)
+        advance(db)
+    f.clock.now = _DUE
+    timer = f.stores.projections._retention_timers[ACCOUNT]
+    timer.function(*timer.args)
+    assert not _expired_rows(f.stores.database, _DUE)
+    await f.scheduler.reconcile_once()
+    assert (await f.scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+    assert f.stores.projections.get(ACCOUNT).creator_metrics.message_count == 10
+
+
+def test_roll_startup_purges_orphan_after_validation(roll_account, monkeypatch):
+    from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
+
+    f = roll_account
+
+    def interrupt(point, generation):
+        if point == 'validated':
+            raise RuntimeError('interrupted')
+
+    f.stores.projections.crash_hook = interrupt
+    with pytest.raises(RuntimeError, match='interrupted'):
+        f.pipeline.project_account(ACCOUNT)
+    f.stores.projections.close()
+    f.clock.now = _DUE
+    monkeypatch.setattr('app.analytics.sqlite_projection_store.process_is_definitely_dead', lambda pid: True)
+    revived = RetentionBoundSQLiteAnalyticsProjectionStore(
+        f.stores.database.path, activation=f.repositories.projection_activation,
+        canonical_identity_reader=f.source.read_identity, clock=lambda: f.clock.now)
+    try:
+        assert not _expired_rows(revived.database, _DUE)
+        assert revived.get(ACCOUNT) is None
+    finally:
+        revived.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['stage', 'purge', 'delete_on_retry'])
+async def test_roll_summary_reverifies_same_generation(roll_runtime, monkeypatch, operation):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.services.insights_service import build_analytics_update
+
+    f = roll_runtime
+    store = f.stores.projections
+    f.clock.now = _ROLL
+    if operation == 'purge':
+        await f.scheduler.reconcile_once()
+        await f.scheduler.wait(ACCOUNT)
+        f.clock.now = _DUE - _TICK
+        assert _expired_rows(store.database, _DUE) == ['retired']
+
+    active = store.database.active_generation(ACCOUNT).generation_id
+    verify = store._verified_publication_is_live
+    attempts = []
+    staged = None
+
+    def interleave(publication, *args, **kwargs):
+        nonlocal staged
+        attempts.append(publication[0]['generation_id'])
+        if len(attempts) == 1:
+            if operation == 'purge':
+                f.clock.now = _DUE
+                store.reconcile_retention()
+            else:
+                # Staging performs its own read outside the Summary retry.
+                with monkeypatch.context() as staging:
+                    staging.setattr(store, '_verified_publication_is_live', verify)
+                    staged = f.pipeline.build_candidate(ACCOUNT, publication_epoch=f.scheduler._publication_epoch)
+        elif operation == 'delete_on_retry':
+            CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-1-1')
+        return verify(publication, *args, **kwargs)
+
+    monkeypatch.setattr(store, '_verified_publication_is_live', interleave)
+    try:
+        if operation == 'delete_on_retry':
+            with pytest.raises(ProjectionUnavailable):
+                await build_analytics_update(ACCOUNT, None, None)
+        else:
+            update = await build_analytics_update(ACCOUNT, None, None)
+            assert len(update.message_enrichments) == (9 if operation == 'purge' else 10)
+        assert attempts == [active, active]
+    finally:
+        if staged is not None:
+            f.pipeline.discard_candidate(staged)
+
+
+@pytest.mark.parametrize('interruption', ['validated', 'intent_reserved', 'canonical_completed'])
+def test_roll_restore_rejects_expired_interrupted_publication(roll_account, tmp_path, interruption):
+    from app.persistence.backup import backup_canonical_database, backup_projections_database
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+    f = roll_account
+    store = f.stores.projections
+
+    def interrupt(point, generation):
+        if point == interruption:
+            raise InterruptedError(generation)
+
+    store.crash_hook = interrupt
+    with pytest.raises(InterruptedError) as stopped:
+        f.pipeline.project_account(ACCOUNT)
+    generation = stopped.value.args[0]
+    canonical, projections = tmp_path / 'c.backup', tmp_path / 'p.backup'
+    backup_canonical_database(f.repositories.database, canonical)
+    backup_projections_database(store.database, projections)
+
+    f.clock.now = _DUE
+    store.reconcile_retention()
+    expected = 'validated' if interruption == 'validated' else 'activation_pending'
+    assert store._generation(generation)['status'] == expected
+    target = tmp_path / 'restored' / 'analytics.sqlite3'
+    _, manifest = restore_backup_pair_with_deletion_barriers(
+        canonical, target.with_name('canonical.sqlite3'), projections_backup=projections,
+        projections_destination=target, now=_DUE)
+    assert manifest is None
+    assert not target.exists()
