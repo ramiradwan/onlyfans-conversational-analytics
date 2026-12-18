@@ -20,8 +20,8 @@ describe('GraphExplorerView projection truthfulness', () => {
     );
 
     expect(screen.getByRole('heading', { name: 'Graph explorer' })).toBeTruthy();
-    expect(screen.getByRole('alert').textContent).toContain('Not ready yet');
-    expect(screen.getByRole('alert').textContent).not.toMatch(/prepared|preparing|will/iu);
+    expect(screen.getByRole('status').textContent).toContain('Not ready yet');
+    expect(screen.getByRole('status').textContent).not.toMatch(/prepared|preparing|will/iu);
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryByText(/AliceFan|BobSubscriber|engagement score/i)).toBeNull();
   });
@@ -82,7 +82,7 @@ describe('GraphExplorerView projection truthfulness', () => {
       </ThemeProvider>,
     );
 
-    expect(screen.getByRole('alert').textContent).toContain('Not available yet');
+    expect(screen.getByRole('status').textContent).toContain('Not available yet');
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 
@@ -142,9 +142,9 @@ describe('GraphExplorerView projection truthfulness', () => {
       </ThemeProvider>,
     );
 
-    const alert = screen.getByRole('alert');
+    const alert = screen.getByRole('status');
     expect(alert.textContent).toContain('Not ready yet');
-    expect(alert.textContent).not.toMatch(/prepared|preparing|couldn't|will/iu);
+    expect(alert.textContent).not.toMatch(/prepared|preparing|couldn’t|will/iu);
     expect(alert.textContent).not.toContain('projection_degraded');
   });
 });

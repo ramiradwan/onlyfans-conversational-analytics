@@ -44,8 +44,8 @@ describe('Recurring mentions', () => {
     }
     render(<ThemeProvider theme={theme}><Report /></ThemeProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
-    if (shouldRefresh) await screen.findByText('2 senders · 2 messages');
-    else await screen.findByText(/couldn't open the saved report/);
+    if (shouldRefresh) await screen.findByText('2 fans · 2 messages');
+    else await screen.findByText(/couldn’t open the saved report/);
     const pins = fetcher.mock.calls.map(([url]) => new URL(String(url), location.origin).searchParams.get('expected_publication_id'));
     expect(pins).toEqual(shouldRefresh ? [findingsBaselineFixture.publication_id, updated.publication_id] : [findingsBaselineFixture.publication_id]);
   });
@@ -56,7 +56,7 @@ describe('Recurring mentions', () => {
     render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
       client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
-    await screen.findByText(/couldn't open the saved report/);
+    await screen.findByText(/couldn’t open the saved report/);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(refresh).toHaveBeenCalledTimes(2);
   });
@@ -180,7 +180,17 @@ describe('Recurring mentions', () => {
       client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
     expect(client.report).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
-    await screen.findByText('2 senders · 2 messages');
+    await screen.findByText('2 fans · 2 messages');
+    const toggle = screen.getByRole('button', { name: 'Show quotes for item' });
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(document.activeElement).toBe(toggle);
+    const hide = await screen.findByRole('button', { name: 'Hide quotes for item' });
+    expect(hide).toBe(toggle);
+    fireEvent.click(hide);
+    expect(document.activeElement).toBe(toggle);
+    expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Open quote 1/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Show quotes for item' }));
     fireEvent.click(await screen.findByRole('button', { name: /^Open quote 1/ }));
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
@@ -194,7 +204,7 @@ describe('Recurring mentions', () => {
     expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ subjectId, normalization });
     client.evidence.mockImplementation(async (ref) => ({ ...findingsSource(ref), direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Open quote 2/ }));
-    await screen.findByText(/couldn't open this quote/);
+    await screen.findByText(/couldn’t open this quote/);
     expect(screen.queryByRole('blockquote')).toBeNull();
     expect(refresh).toHaveBeenCalledTimes(1);
   });
@@ -227,7 +237,7 @@ describe('Recurring mentions', () => {
     rendered.rerender(view('another-test-account'));
     expect(client.report.mock.calls[0][1].aborted).toBe(true);
     done(reportFixture());
-    expect(screen.queryByText('2 senders · 2 messages')).toBeNull();
+    expect(screen.queryByText('2 fans · 2 messages')).toBeNull();
   });
 });
 
@@ -250,7 +260,7 @@ it('opens a long phrase without overflowing and keeps timeout feedback in the qu
   fireEvent.click(screen.getByRole('button', { name: /^Open quote 1/ }));
   expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+  expect(await screen.findByText('This quote can’t be opened right now.')).toBeTruthy();
 });
 
 it('offers a local retry only after the saved report lookup is unavailable', async () => {

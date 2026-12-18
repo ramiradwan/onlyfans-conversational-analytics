@@ -13,8 +13,7 @@ import type { ReactNode } from 'react';
 import type { AnalyticsReadState } from '../../analytics';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { quitAndOpen, startupCopy } from '../../services/startupCopy';
-import { componentTokens } from '../../theme';
-import { ReservedNotice, ReservedRegion } from '../ui/ReservedRegion';
+import { ReservedNotice } from '../ui/ReservedRegion';
 import { AnalyticsSummarySkeleton } from '../ui/Skeletons';
 
 const StateCard = styled(Paper)(({ theme }) => ({
@@ -85,7 +84,7 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
           <ErrorOutlineRoundedIcon fontSize="small" />
         </StateIcon>
         <Typography component="h2" variant="h6">
-          Analytics couldn&apos;t load
+          Analytics couldn’t load
         </Typography>
         <Typography variant="body2" sx={{ color: 'text.secondary' }}>
           {state.message}
@@ -117,7 +116,7 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
       : state.status === 'error'
         ? {
             severity: 'error' as const,
-            title: "Couldn't refresh",
+            title: 'Couldn’t refresh',
             detail: `${state.message} ${
               isBaselineFrame ? 'The early estimates below are still available.' : 'Your last results are shown below.'
             }`,
@@ -131,17 +130,13 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
           : null;
 
   return (
-    <Stack spacing={2} aria-busy={state.isRefreshing}>
+    <Stack spacing={2}>
       {/* The notice and the progress bar keep their space, so a refresh or a notice moves no results. */}
-      {state.isRefreshing ? (
-        <ReservedRegion id="analytics-notice" size={{ xs: componentTokens.reserved.notice.narrow, sm: componentTokens.reserved.notice.wide }}>
-          <Typography role="status" variant="body2">
-            {isBaselineFrame ? 'Your last results are early estimates.' : 'Your last results are shown below.'}
-          </Typography>
-        </ReservedRegion>
-      ) : <ReservedNotice id="analytics-notice" notice={notice ? { title: notice.title, body: notice.detail, severity: notice.severity } : null} />}
+      <ReservedNotice id="analytics-notice" label="Analytics" shortStatus={isBaselineFrame ? 'Last estimates' : 'Last results'}
+        status={state.isRefreshing ? isBaselineFrame ? 'Your last results are early estimates.' : 'Your last results are shown below.' : null}
+        notice={!state.isRefreshing && notice ? { title: notice.title, body: notice.detail, severity: notice.severity } : null} />
       <Box sx={{ height: 4, visibility: state.isRefreshing ? 'visible' : 'hidden' }}><LinearProgress aria-label="Refreshing analytics" /></Box>
-      <Box sx={{ position: 'relative' }}>{children}</Box>
+      <Box aria-busy={state.isRefreshing} sx={{ position: 'relative' }}>{children}</Box>
     </Stack>
   );
 }

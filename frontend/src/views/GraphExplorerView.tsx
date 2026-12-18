@@ -23,8 +23,8 @@ export default function GraphExplorerView() {
       <Stack spacing={3}>
         <Typography component="h1" variant="h4">Graph explorer</Typography>
 
-        <ReservedNotice id="graph-notice" notice={projectionCurrent ? {
-          severity: 'info', title: 'Not available yet', body: "Exploring how your fans and conversations connect isn't available in this version.",
+        <ReservedNotice id="graph-notice" label="Graph" notice={projectionCurrent ? {
+          severity: 'info', title: 'Not available yet', body: 'Exploring how your fans and conversations connect isn’t available in this version.',
         } : {
           severity: state.projection.status === 'unavailable' ? 'error' : 'info', title: 'Not ready yet',
           body: humanizeProjectionReason(state.projection.reason, ''),

@@ -3,7 +3,7 @@ import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuIte
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
-import { Panel, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
+import { Panel, ReservedText, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
@@ -25,6 +25,19 @@ export interface TextAnalysisControlProps {
   /** Called when a later verified view in this session shows another enrollment or state. */
   onEnrollmentChange?: () => void;
 }
+const pauseCopy = {
+  files: 'To continue, the report needs the files it started with.',
+  earlier: 'Earlier changes still need checking. Select Check next.',
+  blocked: 'Resume processing is unavailable right now.',
+  resume: 'Processing is paused. Select Resume processing to continue.',
+};
+const reportCopy = {
+  enabled: 'Keeps your report up to date as new messages arrive.',
+  download: 'To start, finish the download card above.',
+  setup: 'Keep your report up to date by analyzing new messages on this computer.',
+};
+const accountSummary = 'Analyze this account’s new messages automatically.';
+const reviewLabels = ['Review enablement', 'Review profile replacement'] as const;
 const PROCESSING_STATUS_LABELS = ['Needs attention', 'Checking…', 'Not enrolled', 'Enabled', 'Paused', 'Retired'] as const;
 export const approvedTextAnalysisProfile =(profile: NlpDependencyProfile) => profile.catalogued && !profile.withdrawn
   && profile.languages?.includes('en') && profile.tasks !== null && profile.tasks.length > 0
@@ -99,15 +112,21 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           : current.state === 'enabled'
             ? { label: 'Enabled', tone: 'success' }
             : current.state === 'paused'
-              ? { label: 'Paused', tone: 'warning' }
+              ? { label: current.capsule_available && !blocked ? 'Paused' : 'Needs attention', tone: 'default' }
               : { label: 'Retired', tone: 'default' };
   useReportedStatus(onStatus, headerStatus);
   function open(action: EnrollmentCommand['action']) { setReview(store.actions.buildCommand(action, selected?.profile_sha256)); }
+  const summary = current?.state === 'paused'
+    ? !current.capsule_available ? pauseCopy.files : state.nextAfter ? pauseCopy.earlier : blocked ? pauseCopy.blocked : pauseCopy.resume
+    : !preferredProfile ? accountSummary
+      : current?.state === 'enabled' ? reportCopy.enabled
+        : current?.enrollment_id === null && !selected && !modelPrepared ? reportCopy.download : reportCopy.setup;
+  const summaries = [...Object.values(pauseCopy), ...preferredProfile ? Object.values(reportCopy) : [accountSummary]];
   return <Panel component="section" aria-label="Account text processing">
     <SectionHeader
       icon={<AutoModeOutlined />}
       title={preferredProfile ? 'Full report processing' : 'Account text processing'}
-      summary={preferredProfile ? 'Run the model on this computer and keep the report current as new messages arrive.' : "Analyze this account's new messages automatically."}
+      summary={<ReservedText reserve={summaries} text={summary} />}
       status={headerStatus}
       statusLabels={PROCESSING_STATUS_LABELS}
     />
@@ -127,29 +146,22 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
             borderRadius: 1.5,
             display: 'grid',
             gap: 1.5,
-            gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(3, minmax(0, 1fr))' },
+            gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))' },
             p: 2,
           }}
         >
-          <Box>
-            <Typography variant="body2" sx={{ fontWeight: 500 }}>
-              Processing: {current.enrollment_id === null ? 'not enrolled' : current.state}.
-            </Typography>
-          </Box>
           <Box>
             <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>Retained profile</Typography>
             <Typography variant="body2" sx={{ fontWeight: 500 }}>
               {state.view?.profile ? `${state.view.profile.profile_id} · ${state.view.profile.revision}` : 'Unavailable'}
             </Typography>
           </Box>
-          <Box>
+          {state.view?.profile && <Box>
             <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>Supported language & tasks</Typography>
             <Typography variant="body2">
-              {state.view?.profile
-                ? `English · ${state.view.profile.tasks.map((task) => task.task === 'message_topics' ? 'Topics' : 'Exact mentions').join(', ')}`
-                : 'Resuming requires the original verified profile.'}
+              {`English · ${state.view.profile.tasks.map((task) => task.task === 'message_topics' ? 'Topics' : 'Exact mentions').join(', ')}`}
             </Typography>
-          </Box>
+          </Box>}
         </Box>
         {!preferredProfile && <TextField
           select
@@ -162,14 +174,15 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           <MenuItem value="">Choose a profile</MenuItem>
           {profiles.map((entry) => <MenuItem key={entry.profile_sha256} value={entry.profile_sha256}>{entry.profile_id} · {entry.revision}</MenuItem>)}
         </TextField>}
-        {preferredProfile && !selected && <Typography variant="body2" color="text.secondary">Prepare the recurring mentions model to enable processing.</Typography>}
         {!preferredProfile && profiles.length === 0 && (
           <Typography variant="body2" sx={{ color: 'text.secondary' }}>
             No approved profiles are available.
           </Typography>
         )}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={blocked || !selected} onClick={() => open(current.enrollment_id === null ? 'enable' : 'replace')}>{current.enrollment_id === null ? 'Review enablement' : 'Review profile replacement'}</Button>
+          <Button size="small" variant="outlined" disabled={blocked || !selected} onClick={() => open(current.enrollment_id === null ? 'enable' : 'replace')}>
+            <ReservedText reserve={reviewLabels} text={current.enrollment_id === null ? reviewLabels[0] : reviewLabels[1]} />
+          </Button>
           <Button size="small" variant="outlined" disabled={blocked || !current.enrollment_id || current.state !== 'enabled'} onClick={() => open('pause')}>Pause processing</Button>
           <Button size="small" variant="outlined" disabled={blocked || current.state !== 'paused' || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
           <Button size="small" color="error" disabled={blocked || !current.enrollment_id || current.state === 'retired'} onClick={() => open('retire')}>Retire processing</Button>
@@ -188,7 +201,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
             p: 2,
           }}
         >
-          <Typography variant="body2">Processing request {index + 1}: {item.state === 'resolved' ? 'recorded; current state shown separately' : item.state === 'absent' ? 'no recorded outcome' : 'outcome needs checking'}.</Typography>
+          <Typography variant="body2">Earlier change {index + 1} · {item.state === 'resolved' ? 'checked' : item.state === 'absent' ? 'no result' : 'needs checking'}</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.recover(item.locator)}>Check original command</Button>
             {item.state !== 'resolved' && item.intent && <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.retry(item)}>Retry exact command</Button>}
@@ -197,7 +210,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
       ))}
       {state.nextAfter && (
         <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(state.nextAfter!)}>
-          Next retained requests
+          Check next
         </Button>
       )}
     </Stack>

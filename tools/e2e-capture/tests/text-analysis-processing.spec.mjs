@@ -70,7 +70,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
     const firstRecovery = x.page.locator('[data-journey-state="textanalysis.processing_recovery"]');
     await expect(firstRecovery).toHaveCount(1);
     await firstRecovery.getByRole('button', { name: 'Check original command', exact: true }).click();
-    await expect(x.page.getByText('Processing: enabled.', { exact: true })).toBeVisible();
+    await expect(x.page.getByText('Enabled', { exact: true })).toBeVisible();
     await expect.poll(async () => (await stats(x.page)).canonical.sealed_results,
       { message: 'The licensed worker must seal every frozen source.' }).toBe(fixture.messages.length);
     const computed = await stats(x.page);
@@ -193,7 +193,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
     await expect(recovery).toHaveCount(4);
     await recovery.last().getByRole('button', { name: 'Check original command', exact: true }).click();
     const current = x.page.getByRole('region', { name: 'Account text processing', exact: true });
-    await expect(current.getByText('Processing: not enrolled.', { exact: true })).toBeVisible();
+    await expect(current.getByText('Not enrolled', { exact: true })).toBeVisible();
     const retainedReceipt = await readJson(x.page, `/api/v1/nlp/execution/commands/${original.body.command_key}`);
     check(retainedReceipt.status === 200 && sameMeaning(retainedReceipt.value.receipt, firstReceipt.value.receipt)
       && retainedReceipt.value.current.state === 'retired' && retainedReceipt.value.current.enrollment_id === null

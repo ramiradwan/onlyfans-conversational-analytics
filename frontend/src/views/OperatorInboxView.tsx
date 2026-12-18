@@ -43,6 +43,7 @@ import {
   StaleMessageCursorError,
   type MessageApi,
 } from '../services/messageApi';
+import { quitAndOpen } from '../services/startupCopy';
 import { useAnalyticsStore } from '../store/analyticsStore';
 import {
   bridgeTransportStore,
@@ -50,7 +51,6 @@ import {
   type BridgeTransportState,
 } from '../store/transportStore';
 import { effectTokens } from '../theme';
-import { humanizeProjectionReason } from '../utils/dataReadiness';
 import {
   extensionConnection,
   protocolErrorText,
@@ -64,6 +64,7 @@ const InboxRoot = styled(Box)(({ theme }) => ({
   flex: 1,
   flexDirection: 'column',
   minHeight: 0,
+  minWidth: 0,
 }));
 
 const InboxGrid = styled(Box, {
@@ -111,13 +112,17 @@ const BACK_BUTTON_SX = {
   '&:focus-visible': { outlineOffset: '-' + effectTokens.focus.width },
 } as const;
 
-function getIssue(state: ReturnType<OperatorInboxStore['getState']>): StatusMessage | null {
-  if (state.protocolError !== null) {
-    return {
-      detail: protocolErrorText(state.protocolError),
-      severity: state.protocolError.fatal ? 'error' : 'warning',
-      title: 'Connection problem',
-    };
+function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: boolean): StatusMessage | null {
+  if (state.protocolError?.fatal) {
+    return { detail: protocolErrorText(state.protocolError), severity: 'error', title: 'The connection stopped.' };
+  }
+  if (state.system?.readiness === 'unavailable' || state.projection.status === 'unavailable') {
+    return { detail: quitAndOpen,
+      severity: 'error', title: 'Conversations didn’t load.' };
+  }
+  if (opening) return null;
+  if (state.protocolError) {
+    return { detail: protocolErrorText(state.protocolError), severity: 'warning', title: 'We couldn’t get updates.' };
   }
   if (state.readModelState === 'resyncing') {
     return {
@@ -129,9 +134,9 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>): StatusMess
   if (state.readModelState === 'degraded' && state.connection === 'connected') {
     return state.viewRevision === null
       ? {
-          detail: '',
+          detail: 'The app tries to reconnect automatically. Check your connection if conversations don’t appear.',
           severity: 'warning',
-          title: 'Conversations unavailable',
+          title: 'Conversations didn’t load.',
         }
       : {
           detail: state.conversations.length === 0 ? '' : 'Showing your last conversations.',
@@ -144,16 +149,9 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>): StatusMess
     (state.connection === 'disconnected' || state.connection === 'error')
   ) {
     return {
-      detail: '',
+      detail: 'The app tries to reconnect automatically. Check your connection if conversations don’t appear.',
       severity: 'error',
-      title: 'Conversations unavailable',
-    };
-  }
-  if (state.system?.readiness === 'unavailable' || state.projection.status === 'unavailable') {
-    return {
-      detail: humanizeProjectionReason(state.projection.reason, ''),
-      severity: 'error',
-      title: 'Conversations unavailable',
+      title: 'Conversations didn’t load.',
     };
   }
   if (state.viewRevision === null) return null;
@@ -162,7 +160,7 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>): StatusMess
       ? null
       : {
           detail: 'Recent conversations are shown.',
-          severity: 'info',
+          severity: state.session ? 'warning' : 'info',
           title: state.coverage.reason === 'consent_revoked'
             ? 'Message history is off'
             : 'History not started',
@@ -174,10 +172,10 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>): StatusMess
         state.coverage.phase === 'paused' && state.coverage.reason === 'history_sync_paused'
           ? 'Older messages may be missing. Resume history sync in Settings.'
           : 'Older messages may be missing.',
-      severity: 'info',
+      severity: state.coverage.phase === 'blocked' || state.coverage.phase === 'paused' ? 'warning' : 'info',
       title: state.coverage.reason === 'consent_revoked'
         ? 'Message history is off'
-        : state.coverage.phase === 'paused'
+        : state.coverage.phase === 'paused' && state.coverage.reason === 'history_sync_paused'
           ? 'History paused'
           : state.coverage.phase === 'not_started'
             ? 'History not started'
@@ -342,9 +340,13 @@ function Inbox({
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
-  const startup = useStartupMessage('inbox');
-  const issue = startup ? null : getIssue(state);
+  const opening = useStartupMessage('inbox');
+  const issue = getIssue(state, Boolean(opening));
+  const startup = issue ? null : opening;
   const showSetup = hasSnapshot && setupIncomplete(state.coverage) && conversations.length === 0;
+  const pane = issue?.severity === 'error' ? 'failed' : startup && (!hasSnapshot || showSetup) ? 'opening'
+    : !hasSnapshot && issue && issue.severity !== 'info' ? 'failed'
+    : showSetup ? 'setup' : hasSnapshot ? 'ready' : 'loading';
   const isOnline =
     selectedConversation !== null &&
     selectedConversation.platform_user_id !== null &&
@@ -360,6 +362,14 @@ function Inbox({
   const inboxGridRef = useRef<HTMLDivElement | null>(null);
   const backButtonRef = useRef<HTMLButtonElement | null>(null);
   const restoreListFocus = useRef(false);
+  const notice = useRef<HTMLDivElement>(null);
+  const gridFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (pane === 'failed' && gridFocused.current) {
+      gridFocused.current = false;
+      notice.current?.querySelector('button')?.focus();
+    }
+  }, [pane]);
   const pageRecoveryKey =
     activeConversationId !== null &&
     state.viewRevision !== null &&
@@ -419,7 +429,7 @@ function Inbox({
           );
           return;
         }
-        store.failMessagePage(activeConversationId, "Messages couldn't load. Try again.");
+        store.failMessagePage(activeConversationId, 'Messages couldn’t load. Try again.');
       }
     },
     [activeConversationId, messageApi, pageRecoveryKey, store],
@@ -503,20 +513,21 @@ function Inbox({
   const [layout, setLayout] = useState({ key: readingKey, column: recurringWorkspace, fan: false });
   if (layout.key !== readingKey) setLayout({ key: readingKey, column: recurringWorkspace, fan: false });
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
-  const fanSegment = useRef<HTMLButtonElement>(null);
-  const messagesControl = useRef<HTMLButtonElement>(null);
+  const segments = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (isNarrow && !recurringWorkspace && (layout.fan || document.activeElement === fanSegment.current)) {
+    if (isNarrow && !recurringWorkspace && (layout.fan || segments.current?.contains(document.activeElement))) {
       setLayout(previous => ({ ...previous, fan: false }));
-      messagesControl.current?.focus();
+      backButtonRef.current?.focus();
     }
   }, [isNarrow, layout.fan, recurringWorkspace]);
   const fanControl = canViewAnalytics && account && activeConversationId && (isNarrow ? (
-    <ToggleButtonGroup size="small" exclusive value={layout.fan ? 'fan' : 'messages'} aria-label="Conversation view"
-      sx={{ visibility: recurringWorkspace || layout.column ? 'visible' : 'hidden' }}
+    <ToggleButtonGroup ref={segments} size="small" exclusive value={layout.fan ? 'fan' : 'messages'} aria-label="Conversation view"
+      sx={recurringWorkspace ? undefined : {
+        visibility: 'hidden',
+      }}
       onChange={(_, view) => { if (view) setLayout({ ...layout, column: true, fan: view === 'fan' }); }}>
-      <ToggleButton ref={messagesControl} value="messages">Messages</ToggleButton>
-      <ToggleButton ref={fanSegment} value="fan" sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }}>Fan</ToggleButton>
+      <ToggleButton value="messages">Messages</ToggleButton>
+      <ToggleButton value="fan" sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }}>Fan</ToggleButton>
     </ToggleButtonGroup>
   ) : (
     <Button size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }} aria-expanded={hasSubjects}
@@ -535,7 +546,7 @@ function Inbox({
   const subjects = recurringWorkspace && account && activeConversationId
     ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId}
         baseline={publication} readiness={publicationStatus} />
-    : <FanReportCard><Typography role="status" variant="body2">This fan&apos;s report isn&apos;t available right now.</Typography></FanReportCard>;
+    : <FanReportCard><Typography role="status" variant="body2">This fan’s report isn’t available right now.</Typography></FanReportCard>;
 
   const sidePane = hasSubjects && !isNarrow ? (
     <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable',
@@ -549,7 +560,7 @@ function Inbox({
   const stream = (
     <MessageStreamPane
       conversation={selectedConversation}
-      isLoading={!hasSnapshot}
+      isLoading={pane === 'loading'}
       isOnline={isOnline}
       messageState={messageState}
       onLoadOlder={() => void loadPage('prepend')}
@@ -566,22 +577,23 @@ function Inbox({
       </Typography>
 
       {/* Always mounted at its reserved size, so a notice arriving moves nothing below it. */}
-      <Box sx={{ flexShrink: 0, mb: 2 }}>
+      <Box ref={notice} sx={{ flexShrink: 0, mb: 2 }}>
         <ReservedNotice
-          id="inbox-notice"
+          id="inbox-notice" label="Inbox"
           status={startup}
           notice={issue ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
         />
       </Box>
 
       <Box data-reserved-region="inbox-content" data-region-role="scroll" sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      {startup && (!hasSnapshot || showSetup) ? null : showSetup ? (
+      {pane === 'opening' || pane === 'failed' ? null : pane === 'setup' ? (
         <SetupPrompt
           extensionConnected={extensionConnection(state.agent) === 'connected'}
           title="Finish setup to see your conversations"
         />
       ) : (
-        <InboxGrid ref={inboxGridRef} aria-busy={!hasSnapshot || Boolean(startup)}
+        <InboxGrid ref={inboxGridRef} onFocusCapture={() => { gridFocused.current = true; }}
+          onBlurCapture={() => { gridFocused.current = false; }} aria-busy={pane === 'loading' || Boolean(startup)}
           $withInsights={(!isNarrow && hasSubjects) || analyticsState !== undefined}
           sx={startup ? {
             // Keep a focused control in place while hiding the previous reading areas.
@@ -591,7 +603,7 @@ function Inbox({
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
               conversations={conversations}
-              isLoading={!hasSnapshot}
+              isLoading={pane === 'loading'}
               onSelectConversation={selectConversation}
               selectedConversationId={activeConversationId}
             />

@@ -208,12 +208,12 @@ describe('CreatorVaultControls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete all messages' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete all' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(await screen.findByText(/Deleting isn't finished/)).toBeTruthy();
+    expect(await screen.findByText(/Deleting isn’t finished/)).toBeTruthy();
     expect(screen.queryByText('Messages deleted.')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Finish deleting' }));
     await waitFor(() => expect(retryDeletion).toHaveBeenCalledWith('operation-1'));
     expect(await screen.findByText('Messages deleted.')).toBeTruthy();
-    expect(screen.queryByText(/Deleting isn't finished/)).toBeNull();
+    expect(screen.queryByText(/Deleting isn’t finished/)).toBeNull();
   });
 
   it('shows the indefinite option only when the backend capability permits it', async () => {
@@ -325,7 +325,7 @@ it('replaces a pending processing check with unavailable analytics in settings',
     expect(current).toHaveBeenCalledOnce();
     expect(screen.getAllByText('Checking…').length).toBeGreaterThan(0);
     act(() => recheck('analytics', 'unavailable'));
-    expect(screen.getByText(/couldn't open your analytics/).closest('[aria-live="polite"]')).toBeTruthy();
+    expect(screen.getByText(/couldn’t open your analytics/).closest('[aria-live="polite"]')).toBeTruthy();
     expect(screen.queryAllByText('Checking…')).toHaveLength(0);
     expect(current).toHaveBeenCalledOnce();
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
@@ -371,7 +371,7 @@ it('shows unavailable in the open archive dialog instead of a generic save failu
     fireEvent.click(archiveSwitch());
     const dialog = within(screen.getByRole('dialog'));
     fireEvent.click(dialog.getByRole('button', { name: 'Turn on archive' }));
-    expect(await dialog.findByText(/couldn't open your inbox/)).toBeTruthy();
-    expect(dialog.queryByText(/couldn't be saved/)).toBeNull();
+    expect(await dialog.findByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(dialog.queryByText(/couldn’t be saved/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }
 });

@@ -1,5 +1,5 @@
 import { Box, Stack, Tab, Tabs, Typography, styled } from '@mui/material';
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
 import { AnalyticsStateFrame } from './AnalyticsStateFrame';
@@ -96,6 +96,13 @@ export function AnalyticsPresentation({
   const activeTab = (tab === 'questions' && !questions) || (tab === 'findings' && !findings)
     || (tab === 'recurring' && !recurringMentions) ? 'summary' : tab;
   const canOpenReport = Boolean(recurringMentions);
+  const focused = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (focused.current && !focused.current.isConnected && document.activeElement === document.body) {
+      document.getElementById(tabsId + '-' + activeTab)?.focus({ preventScroll: true });
+      focused.current = null;
+    }
+  }, [recurringMentions, activeTab, tabsId]);
   useEffect(() => {
     function openUnlockCard() {
       if (['#unlock', '#recurring-report'].includes(window.location.hash) && canOpenReport) {
@@ -180,7 +187,8 @@ export function AnalyticsPresentation({
           )}
         </ControlBar>
 
-        <Box id={hasTabs ? tabsId : undefined} role={hasTabs ? 'tabpanel' : undefined}
+        <Box id={hasTabs ? tabsId : undefined} onFocusCapture={event => { focused.current = event.target; }}
+          onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }} role={hasTabs ? 'tabpanel' : undefined}
           aria-labelledby={hasTabs ? `${tabsId}-${activeTab}` : undefined}>
         {activeTab === 'questions' ? (
           questions

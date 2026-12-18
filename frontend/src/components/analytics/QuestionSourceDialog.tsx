@@ -1,6 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
 
 import { quoteDialogSlots } from './MentionEvidenceDialog';
+import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
 import { StartupStatus } from '../ui/StartupStatus';
@@ -9,7 +10,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
   const analytics = useStartupMessage('analytics');
   const inbox = useStartupMessage('inbox');
   const { source, thread, threadPhase } = state;
-  const phaseMessage = threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening quote…';
+  const phaseMessage = threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
   return (
     <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
       slotProps={quoteDialogSlots}
@@ -19,11 +20,10 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
         {state.sourceLoading && <StartupStatus message={phaseMessage} />}
         {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
         {source && <Stack spacing={2}>
-          <Typography variant="subtitle2">Matching message · {source.direction === 'inbound' ? 'Received' : 'Sent'} · {new Date(source.reference.sent_at).toLocaleString()}</Typography>
+          <Typography variant="subtitle2">Matching message · {source.direction === 'inbound' ? 'Received' : 'Sent'} · {formatMessageTime(source.reference.sent_at)}</Typography>
           <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
             {source.text || 'This message has no text.'}
           </Box>
-          <Typography variant="body2" color="text.secondary">This is the saved message used by the result. Conversation pages below show your saved history.</Typography>
           <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
             <Box component="span" sx={{ display: 'grid' }}>
               <Box component="span" aria-hidden={Boolean(thread)} sx={{ gridArea: '1 / 1', visibility: thread ? 'hidden' : 'visible' }}>Open conversation</Box>
@@ -38,7 +38,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
             <Stack component="ol" spacing={1.5} sx={{ pl: 2 }} aria-label="Saved messages">
               {thread.items.map((message) => <Box component="li" key={message.message_id} sx={{ overflowWrap: 'anywhere' }}>
                 <Typography variant="caption" color="text.secondary">
-                  {message.direction === 'inbound' ? 'Received' : 'Sent'} · {new Date(message.sent_at).toLocaleString()}
+                  {message.direction === 'inbound' ? 'Received' : 'Sent'} · {formatMessageTime(message.sent_at)}
                 </Typography>
                 <Typography sx={{ whiteSpace: 'pre-wrap' }}>{message.text || 'This message has no text.'}</Typography>
               </Box>)}

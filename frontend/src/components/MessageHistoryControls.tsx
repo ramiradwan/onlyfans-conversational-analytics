@@ -86,7 +86,7 @@ interface PermissionReturn {
   delivered: boolean;
 }
 
-const CHANGE_UNCONFIRMED = "Your change hasn't been confirmed.";
+const CHANGE_UNCONFIRMED = 'Your change hasn’t been confirmed.';
 
 function sameEffect(change: HistoryChange, next: HistorySettings): boolean {
   const before = change.before;
@@ -228,7 +228,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         if (change.desired === 'revoked') store.clearMessageCache();
       } else if (refused && settingsIdentity(next) === settingsIdentity(change.before)) {
         setRefusedIdentity(settingsIdentity(next));
-        setError("The app couldn't change message history settings.");
+        setError('The app couldn’t change message history settings.');
       } else {
         setError('Message history settings changed.');
       }
@@ -253,7 +253,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       if (journal.restoredBaseline(savedChange, settings) && journal.clear(savedChange)) {
         // Current settings are authoritative, but the previous outcome is not.
         // A new explicit change still uses the same owner revision guard.
-        setError("Your previous change wasn't confirmed. These are your current settings.");
+        setError('Your previous change wasn’t confirmed. These are your current settings.');
       } else setError(CHANGE_UNCONFIRMED);
       return;
     }
@@ -337,7 +337,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
             timer = setTimeout(load, 1000 * 2 ** (attempts - 1));
             return;
           }
-          setError("Message history settings couldn't be loaded.");
+          setError('Message history settings couldn’t be loaded.');
           setLoading(false);
         },
       );
@@ -492,7 +492,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         if (refused) {
           journal.clear(change);
           setRefusedIdentity(settingsIdentity(settings));
-          setError("The app couldn't change message history settings.");
+          setError('The app couldn’t change message history settings.');
         } else {
           if (!saved) setPendingChange(change);
           setError(CHANGE_UNCONFIRMED);
@@ -719,7 +719,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       : quiet ? 'Waiting for messages'
         : offer ? paused ? 'Message history is paused' : 'Add older conversations'
           : permissionNeeded ? 'Add older conversations' : acquisitionTitle;
-  const detail = (pendingChange !== null || pendingScopeCheck) && ready ? "Your change hasn't been confirmed."
+  const detail = (pendingChange !== null || pendingScopeCheck) && ready ? 'Your change hasn’t been confirmed.'
     : offer ? paused ? 'Resume adding older messages when you’re ready.'
       : HISTORY_PURPOSE
       : permissionNeeded && ready ? PERMISSION_PURPOSE

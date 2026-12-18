@@ -117,7 +117,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
         : value.state === 'absent' ? 'The original request has no recorded outcome. You may explicitly retry that exact request.'
           : 'The preview outcome is unknown. Check the original request or explicitly retry its retained meaning.' });
     } catch {
-      if (lifetime.active()) store.setState({ saved: null, outcome: null, message: "We couldn't open this preview. Check its status before continuing." });
+      if (lifetime.active()) store.setState({ saved: null, outcome: null, message: 'We couldn’t open this preview. Check its status before continuing.' });
     } finally { if (lifetime.active()) store.setState({ busy: false }); }
   }
   function prepare(profile: string, version: 'text-analysis-preview-prepare.v1' | 'text-analysis-preview-prepare.v2' = 'text-analysis-preview-prepare.v1') {
@@ -152,7 +152,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       if (!lifetime.active()) return;
       if (!output.output.summaries.every((summary) => summary.evidence.every((entry) => entry.reference.account_ref === expected))) throw new Error('Account changed');
       store.setState({ saved: output });
-    } catch { if (lifetime.active()) store.setState({ message: "We couldn't open this saved preview." }); }
+    } catch { if (lifetime.active()) store.setState({ message: 'We couldn’t open this saved preview.' }); }
     finally { if (lifetime.active()) store.setState({ busy: false }); }
   }
   async function openSource(reference: QuestionEvidence, retried = false) {

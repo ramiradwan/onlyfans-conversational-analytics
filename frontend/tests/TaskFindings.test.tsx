@@ -15,10 +15,11 @@ import { parseLiterals } from '../src/analytics/literalsContract';
 import { AnalyticsPresentation } from '../src/components/analytics/AnalyticsPresentation';
 import { TaskFindings } from '../src/components/analytics/TaskFindings';
 import { FINDINGS } from '../src/config/endpoints';
+import { recheck, startReadiness } from '../src/services/startupReadiness';
 import { analyticsStore, createAnalyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
-import { bridgeTransportStore } from '../src/store/transportStore';
+import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
 import { identity, findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSourceText, findingsSubsetResponse, groupedFindingsResponse } from '../src/story-only/findingsFixtures';
 import { storyBaselineState, storyDateRange } from '../src/story-only/analyticsFixtures';
 import { literalsResponse } from '../src/story-only/literalsFixtures';
@@ -76,7 +77,7 @@ describe('TaskFindings', () => {
     expect(loading.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
     expect(within(loading).queryByText('Loading saved text analysis…')).toBeNull();
     expect(within(loading).queryByRole('progressbar')).toBeNull();
-    expect(within(loading).queryByText(/fully checked|\d\s*%|updates by itself/)).toBeNull();
+    expect(within(loading).queryByText(/fully read|\d\s*%|updates by itself/)).toBeNull();
     expect(screen.queryByText('Your first insights are ready')).toBeNull();
     expect(screen.queryByRole('button', { name: 'See all topics' })).toBeNull();
     await act(async () => { release(); await pending; });
@@ -85,10 +86,10 @@ describe('TaskFindings', () => {
 
   it('uses complete topic support and keeps saved-window evidence and uncertainty', async () => {
     setup({ read: async request => parseFindings(pricingFinding(request), request) });
-    const headline = await screen.findByRole('heading', { name: /^One topic appears in 50\s*% of fully checked messages$/ });
+    const headline = await screen.findByRole('heading', { name: /^One topic appears in 50\s*% of fully read messages$/ });
     expect(headline).toBeTruthy();
     expect(screen.getByText(/Available message dates:.*All directions/)).toBeTruthy();
-    expect(screen.getAllByText(/Unassessed or uncertain messages do not count as confirmed absence/)).toHaveLength(4);
+    expect(screen.getAllByText(/A missing result doesn’t mean the topic or phrase was absent/)).toHaveLength(4);
     expect(screen.getByRole('button', { name: /Topics source .*Pricing questions/ })).toBeTruthy();
     const summary = screen.getByRole('region', { name: 'Your first insights are ready' });
     const head = within(summary).getByRole('heading', { name: 'Your first insights are ready' }).closest('.onboarding-surface-head');
@@ -96,8 +97,9 @@ describe('TaskFindings', () => {
     expect(summary.getAttribute('data-composition')).toBe('first-value');
     expect(within(summary).getByText(/^50\s*%$/)).toBeTruthy();
     expect(within(summary).getByText(/Available message dates:.*All directions.*All conversations/)).toBeTruthy();
-    expect(within(summary).getByText('Topics are based on 2 fully checked messages.')).toBeTruthy();
+    expect(within(summary).getByText('Topics are based on 2 fully read messages.')).toBeTruthy();
     expect(within(summary).getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
+    expect(within(summary).getByText(/original analysis files to resume processing/)).toBeTruthy();
   });
 
   it('keeps previous-only findings and unknown coverage without showing first value', async () => {
@@ -120,7 +122,7 @@ describe('TaskFindings', () => {
     expect(within(screen.getByRole('table', { name: 'Topics findings' })).getByText('Unavailable')).toBeTruthy();
     expect(screen.queryByText('Not enough messages yet')).toBeNull();
     const summary = screen.getByRole('region', { name: 'Insights' });
-    expect(within(summary).queryByText(/fully checked|\d\s*%/)).toBeNull();
+    expect(within(summary).queryByText(/fully read|\d\s*%/)).toBeNull();
     expect(within(summary).queryByRole('progressbar')).toBeNull();
     expect(summary.querySelector('[data-visual="finding-bar"]')).toBeNull();
   });
@@ -140,6 +142,8 @@ describe('TaskFindings', () => {
       ...baseline.requested_window, end: '2026-09-20T23:59:59.999Z' } }} controller={store}
       literalsController={literalStore} transport={h.transport} /></ThemeProvider>);
     await screen.findByRole('table', { name: 'Topics findings' });
+    const endDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date('2026-09-20'));
+    expect(screen.getByText(/^Requested dates:/).textContent).toContain(endDate);
     const sameOwner = screen.getByRole('region', { name: 'Insights', exact: true });
     expect(getComputedStyle(sameOwner).backgroundImage).not.toContain('surface-glow');
     expect(getComputedStyle(sameOwner.querySelector<HTMLElement>('[data-visual="finding-bar"]')!).animation).not.toContain('240ms');
@@ -174,7 +178,7 @@ describe('TaskFindings', () => {
     trigger.focus();
     fireEvent.click(trigger, { detail: 0 });
     const dialog = await screen.findByRole('dialog', { name: 'All topics' });
-    expect(within(dialog).getByText('Based on 2 fully checked messages.')).toBeTruthy();
+    expect(within(dialog).getByText('Based on 2 fully read messages.')).toBeTruthy();
     expect(within(dialog).getByRole('heading', { name: 'Mentions', exact: true })).toBeTruthy();
     expect(within(dialog).getByRole('table', { name: 'Topics findings · Subjects' })).toBeTruthy();
     expect(within(dialog).getByRole('table', { name: 'Topics findings · Formats café 😀' })).toBeTruthy();
@@ -308,7 +312,7 @@ describe('TaskFindings', () => {
     const card = within(screen.getByRole('region', { name: 'Insights', exact: true }));
     expect(card.getByRole('status').contains(status)).toBe(true);
     expect(card.queryByRole('progressbar')).toBeNull();
-    expect(card.queryByText(/\d\s*%|fully checked|updates by itself|being updated|tries again/i)).toBeNull();
+    expect(card.queryByText(/\d\s*%|fully read|updates by itself|being updated|tries again/i)).toBeNull();
     expect(status.closest('[data-visual="findings-summary"]')?.querySelector('[data-visual="finding-bar"]')).toBeNull();
     expect(screen.queryByRole('table', { name: 'Topics findings' })).toBeNull();
     expect(screen.queryByText('Your first insights are on the way')).toBeNull();
@@ -338,7 +342,7 @@ describe('TaskFindings', () => {
     expect(refreshBaseline).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledTimes(1);
     await act(async () => { release(); await pending; });
-    await screen.findByText('Processing was paused when these findings were saved.');
+    await screen.findByRole('table', { name: 'Topics findings' });
     expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
     expect(read.mock.calls.slice(1).every(([request]) => request.baseline.publication_revision === nextBaseline.publication_revision)).toBe(true);
   });
@@ -498,6 +502,19 @@ describe('TaskFindings', () => {
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ evidence_offset: 1 }), expect.any(AbortSignal));
     expect(read.mock.calls.at(-1)![0].expected_navigation_sha256).toBeUndefined();
   });
+  it('keeps the phrase filter focused across delayed evidence reads', async () => {
+    setup();
+    fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
+    const button = await screen.findByRole('button', { name: 'Show quotes for item · Row 1' });
+    button.focus();
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(button);
+    const reset = await screen.findByRole('button', { name: 'Show all quotes instead of item · Row 1' });
+    expect(reset).toBe(button);
+    fireEvent.click(reset);
+    expect(document.activeElement).toBe(button);
+    expect(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' })).toBe(button);
+  });
   it('keeps activated literal reads live across direction, conversation and category changes', async () => {
     const { literalApi } = setup();
     expect(literalApi.read).not.toHaveBeenCalled();
@@ -556,14 +573,14 @@ describe('TaskFindings', () => {
     expect(within(topics).getByText('Example topic')).toBeTruthy();
     expect(within(mentions).getByText('synthetic-mention')).toBeTruthy();
     expect(within(mentions).getByText('No name is available for this category.')).toBeTruthy();
-    expect(within(mentions).getByRole('columnheader', { name: 'Exact occurrences' })).toBeTruthy();
-    expect(within(topics).queryByRole('columnheader', { name: 'Exact occurrences' })).toBeNull();
+    expect(within(mentions).getByRole('columnheader', { name: 'Mentions' })).toBeTruthy();
+    expect(within(topics).queryByRole('columnheader', { name: 'Mentions' })).toBeNull();
     expect(screen.getAllByText(/Failed: 1 · Unsupported: 1 · Uncertain: 1/)).toHaveLength(2);
     expect(screen.getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
     expect(api.evidence).not.toHaveBeenCalled();
     expect(screen.getByRole('table', { name: 'Previous Topics findings' })).toBeTruthy();
-    expect(screen.getAllByText(/No fully checked messages in this saved result/)).toHaveLength(2);
-    expect(screen.queryByText(/Shares use only the 0 completely assessed messages/)).toBeNull();
+    expect(screen.getAllByText(/No fully read messages in this saved result/)).toHaveLength(2);
+    expect(screen.queryByText(/Shares use only the 0 fully read messages/)).toBeNull();
   });
   it('opens only the selected repeated Unicode mention occurrence', async () => {
     const { api } = setup();
@@ -579,7 +596,7 @@ describe('TaskFindings', () => {
     const { api } = setup({ read: async (request) => parseFindings(findingsSubsetResponse(request), request) });
     const topics = await screen.findByRole('region', { name: 'Topics' });
     expect(within(topics).getByText('Topics are unavailable for this analysis profile.')).toBeTruthy();
-    expect(within(topics).queryByText(/Eligible:|Assessment pending|No supported categories/)).toBeNull();
+    expect(within(topics).queryByText(/Eligible:|Waiting to read|No supported categories/)).toBeNull();
     expect(within(topics).queryByRole('table')).toBeNull();
     expect(screen.queryByRole('table', { name: 'Topics findings' })).toBeNull();
     expect(screen.queryByRole('table', { name: 'Previous Topics findings' })).toBeNull();
@@ -593,7 +610,7 @@ describe('TaskFindings', () => {
   it('clears sources and results on account change', async () => {
     const { update } = setup();
     fireEvent.click(await screen.findByRole('button', { name: /Mentions source 1:/ }));
-    await screen.findByText(/Checked against the saved message/);
+    await within(await screen.findByRole('dialog')).findByText(/^Received · /);
     act(() => update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();
@@ -619,6 +636,159 @@ describe('TaskFindings', () => {
     expect(screen.getByText('Profile findings panel')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Topics' })).toBeNull();
   });
+});
+
+function realtimeInbox() {
+  const transport = createBridgeTransportStore();
+  const account = context().creatorAccountId;
+  const session = { creator_account_id: account, connection_id: 'first', bridge_session_id: 'session',
+    negotiated_protocol_version: '2' as const, server_version: 'example' };
+  const time = '2026-09-20T12:00:00Z';
+  function snapshot(revision = 7) {
+    const metric = { value: 0, basis: 'synced_subset' as const, observed_range: { start: null, end: time },
+      complete_range: null, sample_size: 0, as_of: time, projection_revision: revision };
+    expect(transport.applySnapshot({ creator_account_id: account, generated_at: time, conversations: [], view_revision: revision,
+      projection: { ...context().projection, canonical_revision: revision, projected_revision: revision },
+      analytics: { total_conversations: metric, total_messages: metric, inbound_messages: metric, outbound_messages: metric },
+      coverage: context().coverage, live_freshness: context().liveFreshness })).toBe(true);
+  }
+  transport.bindAccount(account);
+  transport.acceptSession(session);
+  snapshot();
+  return { transport, snapshot, handshake() {
+    transport.markDisconnected(true);
+    transport.acceptSession({ ...session, connection_id: 'second' });
+  } };
+}
+
+it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results with a %s snapshot and delayed publication', async mode => {
+  const { transport, handshake, snapshot } = realtimeInbox();
+  const readPublication = vi.fn().mockResolvedValueOnce(identity).mockImplementation(() => new Promise(() => {}));
+  const analytics = createAnalyticsStore({ source: transport, fetchUpdate: async () => analyticsUpdateFixture(),
+    readPublication, subscribePublications: () => () => undefined });
+  store = createFindingsStore({ read: async request => parseFindings(findingsResponse(request), request),
+    evidence: async reference => findingsSource(reference) });
+  literalStore = createLiteralsStore({ read: async request => parseLiterals(literalsResponse(request), request),
+    evidence: async reference => findingsSource(reference) });
+  function Findings() {
+    const current = useStore(analytics, value => value.publication);
+    return <ThemeProvider theme={theme}><TaskFindings controller={store} literalsController={literalStore}
+      transport={transport} baseline={current && baseline} /></ThemeProvider>;
+  }
+  render(<Findings />);
+  try {
+    await act(async () => { await analytics.getState().actions.activate(); });
+    const table = await screen.findByRole('table', { name: 'Topics findings' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' }));
+    await screen.findByRole('button', { name: 'Show all quotes' });
+    const reference = literalStore.getState().result!.evidence_page.items[0].reference;
+    await act(async () => { await literalStore.actions.openSource(reference); });
+    expect(literalStore.getState().source).toBeTruthy();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    act(handshake);
+    expect(table.isConnected).toBe(true);
+    expect(literalStore.getState().source).toBeTruthy();
+    expect(readPublication).toHaveBeenCalledTimes(1);
+    if (mode === 'delta') {
+      const current = transport.getState();
+      act(() => {
+        expect(transport.applyDelta({ creator_account_id: current.creatorAccountId!, view_revision: current.viewRevision! + 1,
+          committed_at: '2026-09-20T12:01:00Z', changes: [{ type: 'coverage.replace', coverage: current.coverage }] })).toBe('gap');
+        transport.beginResync();
+      });
+      expect(transport.getState().readModelState).toBe('resyncing');
+      expect(readPublication).toHaveBeenCalledTimes(1);
+    }
+    const expired = mode === 'expired' || mode === 'delta';
+    act(() => { if (expired) transport.endReconnectGrace(); else snapshot(mode === 'changed' ? 8 : 7); });
+    if (mode === 'matching') {
+      expect(table.isConnected).toBe(true);
+      expect(literalStore.getState().source).toBeTruthy();
+      expect(screen.getByRole('dialog')).toBeTruthy();
+    } else {
+      expect(analytics.getState().publication).toBeNull();
+      expect(table.isConnected).toBe(false);
+      expect(store.getState().result).toBeNull();
+      expect(literalStore.getState().result).toBeNull();
+      expect(literalStore.getState().source).toBeNull();
+    }
+    expect(readPublication).toHaveBeenCalledTimes(expired ? 1 : 2);
+  } finally { act(() => analytics.getState().actions.deactivate()); }
+});
+
+it('replaces an interrupted metrics refresh once after the matching realtime snapshot', async () => {
+  vi.useFakeTimers();
+  const { transport, handshake, snapshot } = realtimeInbox();
+  const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture())
+    .mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(analyticsUpdateFixture());
+  const analytics = createAnalyticsStore({ source: transport, fetchUpdate,
+    readPublication: async () => identity, subscribePublications: () => () => undefined });
+  try {
+    await analytics.getState().actions.activate();
+    void analytics.getState().actions.refresh();
+    handshake();
+    await vi.advanceTimersByTimeAsync(1500);
+    snapshot();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(analytics.getState().state.isRefreshing).toBe(false);
+    expect(fetchUpdate).toHaveBeenCalledTimes(3);
+    transport.markDisconnected(true);
+    transport.endReconnectGrace();
+    transport.bindAccount('another-synthetic-account');
+    expect(analytics.getState().state.data).toBeNull();
+  } finally { analytics.getState().actions.deactivate(); vi.useRealTimers(); }
+});
+
+it('keeps visible findings through reconnect grace and clears them on expiry', async () => {
+  const session = { creator_account_id: context().creatorAccountId, connection_id: 'first', bridge_session_id: 'session',
+    negotiated_protocol_version: '2' as const, server_version: 'example' };
+  let state: ReturnType<typeof bridgeTransportStore.getState> = { ...context(), session };
+  const listeners = new Set<() => void>();
+  const transport = { getState: () => state, subscribe: (listener: () => void) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  } };
+  const publish = (next: typeof state) => act(() => { state = next; listeners.forEach(listener => listener()); });
+  const analytics = createAnalyticsStore({ source: transport, fetchUpdate: async () => analyticsUpdateFixture(),
+    readPublication: async () => identity, subscribePublications: () => () => undefined });
+  const read = vi.fn(async (request: FindingsRequest) => parseFindings(findingsResponse(request), request));
+  store = createFindingsStore({ read, evidence: vi.fn(async reference => findingsSource(reference)) });
+  function Findings() {
+    const current = useStore(analytics, value => value.publication);
+    return <ThemeProvider theme={theme}><TaskFindings controller={store} transport={transport}
+      baseline={current && baseline} /></ThemeProvider>;
+  }
+  render(<Findings />);
+  try {
+    await act(async () => { await analytics.getState().actions.activate(); });
+    const table = await screen.findByRole('table', { name: 'Topics findings' });
+    const dropped = { ...state, session: null, connection: 'disconnected' as const, readModelState: 'degraded' as const,
+      reconnectGrace: { agent: state.agent, catchupFreshness: state.catchupFreshness } };
+    publish(dropped);
+    expect(table.isConnected).toBe(true);
+    expect(screen.getByRole('button', { name: 'Show phrases' })).toBeTruthy();
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+    const restored = { ...context(), session: { ...session, connection_id: 'second' } };
+    publish({ ...dropped, ...restored, readModelState: 'loading' });
+    expect(table.isConnected).toBe(true);
+    publish(restored);
+    expect(table.isConnected).toBe(true);
+    expect(read).toHaveBeenCalledTimes(1);
+    publish(dropped);
+    publish({ ...dropped, reconnectGrace: undefined });
+    expect(table.isConnected).toBe(false);
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+  } finally { act(() => analytics.getState().actions.deactivate()); }
+});
+
+it('retires held findings immediately when the account changes during grace', async () => {
+  const x = setup();
+  const table = await screen.findByRole('table', { name: 'Topics findings' });
+  const held = { ...context(), reconnectGrace: { agent: null, catchupFreshness: null } };
+  act(() => x.update({ ...held, creatorAccountId: 'other-synthetic-account' }));
+  expect(table.isConnected).toBe(false);
+  expect(store.getState().result).toBeNull();
 });
 
 it('waits for the inbox connection and publication before declaring insights unavailable', () => {
@@ -692,4 +862,19 @@ it('ends the findings wait on a terminal connection failure', () => {
     expect(screen.queryByText('Checking insights…')).toBeNull();
     expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
   } finally { cleanup(); bridgeTransportStore.reset(); analyticsStore.setState(prior); }
+});
+
+it.each([true, false])('keeps the findings frame on restart with pending=%s', async pending => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await act(async () => {});
+    setup(pending ? { read: () => new Promise(() => {}) } : {});
+    const frame = pending ? await screen.findByRole('region', { name: 'Insights', busy: true })
+      : await screen.findByRole('button', { name: 'Show phrases' });
+    if (!pending) frame.focus();
+    act(() => recheck('analytics', 'starting'));
+    expect(frame.isConnected).toBe(true);
+    if (!pending) expect(document.activeElement).toBe(screen.getByText('Getting your analytics ready…'));
+  } finally { cleanup(); stop(); }
 });

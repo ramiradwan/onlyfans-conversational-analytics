@@ -7,7 +7,7 @@ import { reportPin, type FindingsScope } from '../analytics/findingsPublication'
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { quoteFailure } from '../services/questionApi';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
 export interface FindingsState {
   status: 'unavailable' | 'loading' | 'ready' | 'building' | 'stale' | 'error';
   binding: string;
@@ -59,6 +59,9 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const presentation = options.presentation ?? createFindingsPresentation();
   const view = options.view === undefined ? (api ? null : 'grouped') : options.view;
   const store = createStore<FindingsState>(() => ({ ...initial }));
+  let sessionId: string | undefined;
+  let revision: number | undefined;
+  let held = false;
   let contextKey = '';
   let account: string | null = null;
   let selected: FindingsRequest | null = null;
@@ -97,20 +100,30 @@ export function createFindingsStore(api?: FindingsClient, options: {
       store.setState({ result, status: 'ready', message: null, established: true, firstInsight: presentation.admit(result) });
     } catch (error) {
       if (current(run.id)) store.setState({ result: null, status: error instanceof FindingsClientError ? error.state : 'error',
-        message: error instanceof FindingsClientError ? error.message : "We couldn't open these results." });
+        message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these results.' });
     }
   }
   function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null,
     category: FindingsCategoryFilter | null = null, selectedView = view) {
     const binding = findingsBinding(baseline, direction, conversation, category, selectedView);
-    const key = JSON.stringify([binding, next.creatorAccountId, next.session,
+    const nextSession = next.session?.bridge_session_id;
+    if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
+      && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
+      held = true;
+      return;
+    }
+    const changed = held && revision !== next.projection.canonical_revision;
+    held = false;
+    revision = next.projection.canonical_revision;
+    sessionId = nextSession;
+    const key = JSON.stringify([binding, next.creatorAccountId, nextSession,
       next.connection, next.readModelState]);
-    if (key === contextKey) return;
-    const nextBaseline = JSON.stringify([baseline, next.creatorAccountId, next.session, selectedView]);
+    if (!changed && key === contextKey) return;
+    const nextBaseline = JSON.stringify([baseline, next.creatorAccountId, nextSession, selectedView]);
     if (nextBaseline !== baselineKey) navigationPin = null;
     baselineKey = nextBaseline;
     invalidate(); snapshot = null; contextKey = key; account = next.creatorAccountId;
-    selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
+    selected = !changed && baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
       ? { baseline, direction, evidence_offset: 0, evidence_limit: 50, conversation_ref: conversation, conversation_offset: 0, conversation_limit: 50,
         category_filter: category ? { task: category.task, category_id: category.category_id } : null,
         ...(selectedView === 'grouped' ? { view: 'grouped' as const } : {}) } : null;
@@ -131,7 +144,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
     } catch (error) {
       if (current(run.id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false,
         ...quoteFailure(error, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); },
-          "We couldn't open this message. It may have changed or been removed.") });
+          'We couldn’t open this message. It may have changed or been removed.') });
     }
   }
   async function showContext() {
@@ -151,7 +164,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
   }
   function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function reload() { navigationPin = null; snapshot = null; return read(); }
-  function dispose() { invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
+  function dispose() { held = false; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
   return { ...store, view, actions: { setContext, read, reload, invalidate, openSource, showContext, closeSource, dispose } };
 }
 export type FindingsStore = ReturnType<typeof createFindingsStore>;

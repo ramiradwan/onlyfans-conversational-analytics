@@ -1171,8 +1171,8 @@ export const componentTokens = {
       "maxGraphemes": 32
     },
     "notice": {
-      "narrow": 128,
-      "wide": 88
+      "narrow": 20,
+      "wide": 20
     },
     "preview": {
       "lines": 2,
@@ -1288,6 +1288,18 @@ export const componentTokens = {
     "statusLineBlockNarrow": 40,
     "taskHeadingSize": "1.625rem",
     "workspaceWidth": "49rem"
+  },
+  "statusWarning": {
+    "dark": {
+      "dark": "oklch(57% 0.09 45)",
+      "light": "oklch(85% 0.07 45)",
+      "main": "oklch(80% 0.10 45)"
+    },
+    "light": {
+      "dark": "oklch(38% 0.08 45)",
+      "light": "oklch(64% 0.10 45)",
+      "main": "oklch(51% 0.12 45)"
+    }
   }
 } as const;
 

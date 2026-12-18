@@ -46,7 +46,7 @@ afterEach(() => {
 });
 
 describe('report progress card', () => {
-  it('renders the five linked stages, exact progress, real phrase actions, and the neutral footer', () => {
+  it('combines finished setup checks and renders the remaining stages, exact progress, real phrase actions, and the neutral footer', () => {
     const open = vi.fn();
     const all = vi.fn();
     render(card({ onOpenPhrase: open, onShowAll: all, totalFindings: 24 }));
@@ -54,8 +54,8 @@ describe('report progress card', () => {
     expect(panel.getAttribute('data-journey-state')).toBe('textanalysis.report_progress');
     expect(within(panel).getByText('The app reads your saved fan messages. Open any phrase to read it in context.')).toBeTruthy();
     const steps = within(screen.getByRole('list', { name: 'Progress' })).getAllByRole('listitem');
-    expect(steps.map(step => step.getAttribute('data-step'))).toEqual(['unlock', 'files', 'scan', 'read', 'finish']);
-    expect(steps[3]?.getAttribute('aria-current')).toBe('step');
+    expect(steps.map(step => step.getAttribute('data-step'))).toEqual(['files', 'scan', 'read', 'finish']);
+    expect(steps[2]?.getAttribute('aria-current')).toBe('step');
     expect(screen.getByRole('status').textContent).toBe('Reading each message');
     expect(screen.getByText('42%')).toBeTruthy();
     const meter = screen.getByRole('progressbar', { name: 'Messages processed' });

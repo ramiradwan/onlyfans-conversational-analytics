@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -182,7 +183,7 @@ function renderInbox(
 ) {
   return render(
     <ThemeProvider theme={theme} defaultMode="light">
-      <OperatorInboxView messageApi={messageApi} store={store} recurringWorkspace={recurringWorkspace} />
+      <MemoryRouter><OperatorInboxView messageApi={messageApi} store={store} recurringWorkspace={recurringWorkspace} /></MemoryRouter>
     </ThemeProvider>,
   );
 }
@@ -197,6 +198,38 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('OperatorInboxView summary and REST-page integration', () => {
+  it('shows only the connection issue when the initial inbox read fails', () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.setConnection('error');
+    renderInbox(store, apiFor({}));
+    expect(screen.getByRole('alert').textContent).toContain('Conversations didn’t load.');
+    expect(screen.queryByRole('status', { name: 'Loading conversations' })).toBeNull();
+    expect(screen.queryByText('Loading messages…')).toBeNull();
+    expect(screen.queryByText('No conversations to show')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Inbox details/i }));
+    expect(screen.getByRole('dialog').textContent).toContain('connection');
+  });
+
+  it.each(['resync', 'empty', 'setup', 'terminal'])('prioritizes an unavailable inbox over %s', mode => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    if (mode !== 'resync') {
+      const current = snapshot([]);
+      if (mode === 'setup') current.coverage = { ...current.coverage, phase: 'not_started' };
+      store.applySnapshot(current);
+    } else store.beginResync();
+    if (mode === 'terminal') store.setProtocolError({
+      code: 'validation_failed', fatal: true, retryable: false, detail: 'Unavailable', related_message_id: null,
+    });
+    else store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'resyncing',
+      readiness: 'unavailable', updated_at: AS_OF, detail: null });
+    renderInbox(store, apiFor({}));
+    expect(screen.getByRole('alert').textContent).toMatch(/didn’t load|connection stopped/);
+    expect(screen.queryByText(/Refreshing conversations|Finish setup to see|No conversations to show|Loading conversations/)).toBeNull();
+    expect(screen.queryByRole('list', { name: 'Conversation list' })).toBeNull();
+  });
+
   it('renders loading state before the bounded state snapshot exists', () => {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
@@ -399,12 +432,13 @@ describe('OperatorInboxView projection reason presentation', () => {
     renderInbox(store, apiFor({}));
 
     const alert = screen.getByRole('alert');
-    expect(alert.textContent).toBe('Conversations unavailable');
+    expect(alert.textContent).toContain('Conversations didn’t load.');
+    expect(alert.textContent).toContain('Quit the app from its tray icon');
     expect(alert.textContent).not.toContain(reason);
     expect(screen.queryByRole('button', { name: /Check|Retry|Connect/iu })).toBeNull();
   });
 
-  it('does not promise a completion time or automatic recovery for a cold read', () => {
+  it('explains the next connection attempt after a failed first read', () => {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
     const messageApi = apiFor({});
@@ -412,9 +446,9 @@ describe('OperatorInboxView projection reason presentation', () => {
 
     renderInbox(store, messageApi);
 
-    expect(screen.getByRole('alert').textContent).toBe('Refreshing conversations');
+    expect(screen.getByText('Refreshing conversations').closest('[role="status"]')?.textContent).toBe('Refreshing conversations');
     act(() => store.markDisconnected());
-    expect(screen.getByRole('alert').textContent).toBe('Conversations unavailable');
+    expect(screen.getByRole('alert').textContent).toContain('The app tries to reconnect automatically.');
     expect(messageApi.getPage).not.toHaveBeenCalled();
   });
 
@@ -433,9 +467,13 @@ describe('OperatorInboxView projection reason presentation', () => {
     expect(await screen.findByText('Retained message')).toBeTruthy();
 
     act(() => store.beginResync());
-    const refreshing = screen.getByRole('alert');
+    const refreshing = screen.getByText('Refreshing conversations').closest('[role="status"]')!;
     expect(refreshing.textContent).toContain('Refreshing conversations');
     expect(refreshing.textContent).toContain('Showing your last conversations.');
+    fireEvent.click(screen.getByRole('button', { name: 'Inbox details' }));
+    expect(within(screen.getByRole('dialog')).getByText('Showing your last conversations.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByText('Retained message')).toBeTruthy();
 
     act(() => {
@@ -463,7 +501,7 @@ describe('OperatorInboxView projection reason presentation', () => {
       });
       renderInbox(store, apiFor({}));
 
-      expect(screen.getByRole('alert').textContent).toBe(
+      expect(screen.getByText('Updates unavailable').closest('[role="status"]')?.textContent).toBe(
         'Updates unavailable',
       );
       expect(screen.getByText('No conversations to show')).toBeTruthy();
@@ -492,7 +530,7 @@ describe('OperatorInboxView projection reason presentation', () => {
         ...ready,
         projection: { ...ready.projection, status, canonical_revision: 8, reason: 'projection_lag' },
       }));
-      const alert = screen.getByRole('alert');
+      const alert = screen.getByText('Updates unavailable').closest('[role="status"]')!;
       expect(alert.textContent).toContain('Updates unavailable');
       expect(alert.textContent).toContain('Showing your last conversations.');
       expect(alert.textContent).not.toMatch(/being added|updating|will/iu);
@@ -509,7 +547,7 @@ describe('OperatorInboxView projection reason presentation', () => {
     renderInbox(store, messageApi);
 
     act(() => store.beginResync());
-    expect(screen.getByRole('alert').textContent).toBe('Refreshing conversations');
+    expect(screen.getByText('Refreshing conversations').closest('[role="status"]')?.textContent).toBe('Refreshing conversations');
     expect(screen.getByText('No conversations to show')).toBeTruthy();
     act(() => {
       store.markDisconnected();
@@ -522,6 +560,22 @@ describe('OperatorInboxView projection reason presentation', () => {
 });
 
 describe('OperatorInboxView confirmed history phase', () => {
+  it('announces missing history in a live inbox without removing the conversation', async () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.acceptSession({ creator_account_id: ACCOUNT_ID, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    const recent = message('recent', 'History preview', AS_OF);
+    const ready = snapshot([conversation('history', 'History Fan', AS_OF, recent)]);
+    store.applySnapshot({ ...ready, coverage: { ...ready.coverage, phase: 'not_started', status: 'unknown',
+      generation_id: null, discovered_conversations: null, as_of: null, reason: null } });
+    renderInbox(store, apiFor({ history: page('history', [recent]) }));
+    expect(await screen.findByRole('article')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('History not started');
+    expect(screen.getByRole('button', { name: 'Inbox details' })).toBeTruthy();
+  });
+
+
   it.each([
     ['blocked', 'configuration_not_applied', 'History incomplete', false],
     ['not_started', 'configuration_not_applied', 'History not started', false],
@@ -543,7 +597,7 @@ describe('OperatorInboxView confirmed history phase', () => {
     renderInbox(store, messageApi);
 
     expect(await screen.findByText('Available recent message')).toBeTruthy();
-    const alert = screen.getByRole('alert');
+    const alert = screen.getByText(title).closest('[role="status"],[role="alert"]')!;
     expect(alert.textContent).toContain(title);
     expect(alert.textContent).not.toMatch(/still syncing|Turn on|will/iu);
     expect(alert.textContent?.includes('Resume history sync in Settings.')).toBe(canResume);
@@ -600,6 +654,12 @@ it('shows saved subjects without graph insights and advances by the returned cur
     renderInbox(store, apiFor({ alice: page('alice', []) }), true);
     const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
     expect(await within(subjects).findByRole('heading', { name: 'Custom video' })).toBeTruthy();
+    const { formatDateLabel } = await import('../src/analytics/formatAnalytics');
+    const day = formatDateLabel(AS_OF);
+    expect(within(subjects).getByText(/^1 time · last /u).textContent).toBe('1 time · last ' + day);
+    const quote = within(subjects).getByRole('button', { name: /^Custom video ·/u });
+    expect(quote.textContent).toBe('Custom video · ' + day);
+    expect(quote.getAttribute('aria-label')).toBe('Custom video · ' + day + ' · Quote 1');
     expect(within(subjects).getByRole('button', { name: /^Next from you after Custom video/ })).toBeTruthy();
     expect(await within(subjects).findByText('The next saved message.')).toBeTruthy();
     fireEvent.click(within(subjects).getByRole('button', { name: /^Next from you after Custom video/ }));
@@ -761,7 +821,7 @@ it('reserves the subjects column and scrolling height across loading, empty and 
 it.each([
   ['participant_unavailable', 'The fan for this conversation could not be identified.'],
   ['no_saved_sources', 'No saved messages are available for this conversation.'],
-  ['assessment_incomplete', 'Too few messages have been checked to show what this fan mentioned.'],
+  ['assessment_incomplete', 'Too few messages have been read to show what this fan mentioned.'],
 ])('shows coverage for %s instead of an empty result', async (unavailable_reason, copy) => {
   const fixture = await reviewedSubjectsFixture();
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({
@@ -825,7 +885,7 @@ it('shows unavailable readiness in the reserved report workspace without loading
   fixture.analyticsStore.setState({ publication: null, publicationStatus: 'unavailable' });
   try {
     const { container } = fixture.render(true);
-    expect(await screen.findByText("We can't show phrases for this report.")).toBeTruthy();
+    expect(await screen.findByText('We can’t show phrases for this report.')).toBeTruthy();
     expect(screen.queryByText('This fills in once your report is ready.')).toBeNull();
     expect(container.querySelector('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
   } finally { fixture.dispose(); }
@@ -946,7 +1006,7 @@ describe('inbox workspace hint', () => {
       await act(async () => answer(false));
       expect(rail.isConnected).toBe(true);
       expect(within(rail).getByRole('heading', { name: 'What this fan raised' })).toBeTruthy();
-      expect(column()?.textContent).toContain("This fan's report isn't available right now.");
+      expect(column()?.textContent).toContain('This fan’s report isn’t available right now.');
       expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
       expect(inboxList()).toBe(listItem);
       expect(localStorage.getItem(hint)).toBe('false');
@@ -994,7 +1054,7 @@ it('keeps the fan report after a preview or quote timeout and distinguishes each
     expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
     expect(fixture.refresh).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+    expect(await screen.findByText('This quote can’t be opened right now.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   } finally { fixture.dispose(); }
 });
@@ -1144,7 +1204,8 @@ it('keeps the toggle above the scrolling fan pane', async () => {
   } finally { f.dispose(); }
 });
 
-it.each([false, true])('returns keyboard focus to Messages after a late no with selected=%s', async selected => {
+it.each(['Messages', 'Fan', 'selected'])('returns keyboard focus to Back after a late no with %s', async focused => {
+  const selected = focused === 'selected';
   const f = await reviewedSubjectsFixture();
   narrowInbox();
   const hint = workspaceHintKey(ACCOUNT_ID);
@@ -1154,13 +1215,12 @@ it.each([false, true])('returns keyboard focus to Messages after a late no with 
     f.renderCheckingAccess();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
     const fan = screen.getByRole('button', { name: 'Fan' });
-    fan.focus();
+    (focused === 'Messages' ? screen.getByRole('button', { name: 'Messages' }) : fan).focus();
     if (selected) fireEvent.click(fan);
     expect(fan.getAttribute('aria-pressed')).toBe(String(selected));
     await act(async () => answer(false));
-    const messages = screen.getByRole('button', { name: 'Messages' });
-    expect(messages.getAttribute('aria-pressed')).toBe('true');
-    expect(document.activeElement).toBe(messages);
+    expect(screen.queryByRole('button', { name: 'Messages' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to conversations' }));
     expect(screen.queryByRole('button', { name: 'Fan' })).toBeNull();
     expect(document.querySelector('[data-message-scroll]')?.closest('[hidden]')).toBeNull();
   } finally { localStorage.removeItem(hint); f.dispose(); }
@@ -1241,5 +1301,29 @@ it('keeps focus on a conversation without announcing a stale unread count', asyn
     expect(getComputedStyle(within(row).getByText('3')).visibility).toBe('hidden');
     expect(screen.getByRole('button', { name: 'Unread' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'All' })).toBeTruthy();
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
+});
+
+it.each(['fatal', 'unavailable'])('prioritizes %s over startup and moves focus outside the grid', async mode => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+    renderInbox(store, apiFor({ sample: page('sample', []) }), false);
+    const row = await screen.findByRole('button', { name: /Conversation with Example/ });
+    row.focus();
+    act(() => {
+      recheck('inbox', 'starting');
+      if (mode === 'fatal') store.setProtocolError({ code: 'validation_failed', fatal: true, retryable: false, detail: 'Unavailable', related_message_id: null });
+      else store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'resyncing', readiness: 'unavailable', updated_at: AS_OF, detail: null });
+    });
+    expect(row.isConnected).toBe(false);
+    expect(screen.queryByText('Opening your inbox…')).toBeNull();
+    const details = screen.getByRole('button', { name: 'Inbox details' });
+    expect(document.activeElement).toBe(details);
+    fireEvent.click(details);
+    expect((await screen.findByRole('dialog')).textContent).not.toContain('Conversations didn’t load.');
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
 });

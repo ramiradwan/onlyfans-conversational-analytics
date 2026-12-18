@@ -272,6 +272,64 @@ for (const width of [390, 1440]) {
   });
 }
 
+for (const width of [320, 390]) test('All topics keeps headings and actions on one line at ' + width, async () => {
+  const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    await prepareFindings(page);
+    await page.goto(harness.base + '?stability=findings&mode=light');
+    await page.getByRole('button', { name: 'See all topics' }).click();
+    const area = page.getByRole('group', { name: 'Topics findings · Subjects scroll area' });
+    await area.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const layout = await area.evaluate(node => {
+      const lines = element => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        return new Set([...range.getClientRects()].filter(r => r.width).map(r => r.y)).size;
+      };
+      const first = node.querySelector('td');
+      const action = node.querySelector('td button');
+      return {
+        firstColumnVisible: first.getBoundingClientRect().right <= node.getBoundingClientRect().right,
+        actionVisibleAtEnd: action.getBoundingClientRect().left - node.getBoundingClientRect().left >= node.scrollWidth - node.clientWidth,
+        headers: [...node.querySelectorAll('th')].map(lines),
+        actions: [...node.querySelectorAll('td button')].map(lines),
+        category: lines(node.querySelector('td')),
+      };
+    });
+    assert(layout.headers.length && layout.headers.every(n => n === 1), 'Headings must fit on one line');
+    assert(layout.actions.length && layout.actions.every(n => n === 1), 'Actions must fit on one line');
+    assert(layout.category <= 2, 'The two-word category must not split inside a word');
+    assert(layout.firstColumnVisible, 'Show the full first category before scrolling');
+    assert(layout.actionVisibleAtEnd, 'Show the full source button at the end of the scroll area');
+  } finally { await page.close(); }
+});
+
+test('notice keeps the message visible at 320 with larger text', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 900 } });
+  try {
+    await page.goto(harness.base + '?stability=notice&mode=light');
+    await page.evaluate(() => { document.documentElement.style.fontSize = '125%'; });
+    await page.evaluate(() => document.fonts.ready);
+    await settle(page);
+    const band = page.locator('[data-reserved-region="notice"]');
+    const before = await band.boundingBox();
+    const title = 'Your last results are early estimates.';
+    for (const detail of [title, title.repeat(12)]) {
+      await page.evaluate(value => window.dispatchEvent(new CustomEvent('notice-fixture', { detail: value })), detail);
+      await settle(page);
+      const visible = await band.locator('p').filter({ visible: true }).innerText();
+      if (detail === title) assert.equal(visible, title);
+      else assert(visible.startsWith('Your last') && visible.endsWith('…'));
+      assert.deepEqual(await band.boundingBox(), before);
+      await band.getByRole('button').press('Enter');
+      assert((await page.getByRole('dialog').innerText()).includes(detail));
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    }
+  } finally { await page.close(); }
+});
+
 test('watcher ignores transparent decorative text but detects the same clipping when visible', async () => {
   const page = await browser.newPage();
   try {
@@ -684,7 +742,7 @@ for (const width of [320, 390, 600]) test(`essential activation content stays se
     await notice.waitFor();
     await page.evaluate(() => document.fonts.ready);
     await settle(page);
-    assert.equal(await notice.innerText(), "New messages aren't being analyzed");
+    assert.equal(await notice.innerText(), "New messages aren’t being analyzed");
     assert.equal(await section.getByRole('button').count(), 0, 'A confirmed analysis block must not offer a status retry that cannot resolve it');
     const geometry = await section.evaluate((node) => {
       const bounds = node.getBoundingClientRect();

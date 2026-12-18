@@ -70,8 +70,8 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     : null;
   const defaults: Record<AnalyticsHttpStatus, { code: string; message: string }> = {
     401: { code: 'authentication_failed', message: 'Your session ended. Reload the page to sign in again.' },
-    403: { code: 'account_binding_mismatch', message: "This account can't view these analytics." },
-    404: { code: 'analytics_unavailable', message: "Analytics aren't available for this account yet." },
+    403: { code: 'account_binding_mismatch', message: 'This account can’t view these analytics.' },
+    404: { code: 'analytics_unavailable', message: 'Analytics aren’t available for this account yet.' },
     422: { code: 'analytics_request_invalid', message: 'Choose a valid date range.' },
     503: { code: 'analytics_unavailable', message: 'Analytics are unavailable right now.' },
   };
@@ -117,7 +117,7 @@ export async function fetchAnalyticsUpdate(
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
     throw new AnalyticsClientError({
       code: 'analytics_network_error',
-      message: "The app couldn't be reached. Check that it's running.",
+      message: 'The app couldn’t be reached. Check that it’s running.',
       retryable: true,
     });
   }

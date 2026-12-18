@@ -19,6 +19,7 @@ import { createBridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
 import { theme } from '../src/theme';
 import CreatorDashboardView from '../src/views/CreatorDashboardView';
+import * as report from '../src/components/dashboard/ReportOverviewRow';
 import { desktopFixture } from './desktopOnboardingFixture';
 import type { BrowserControlApi } from '../src/services/browserControlApi';
 import type { HistorySettingsApi } from '../src/services/historySettingsApi';
@@ -204,6 +205,18 @@ afterEach(() => {
 });
 
 describe('CreatorDashboardView', () => {
+  it('keeps report progress after every dashboard reading region when it arrives', async () => {
+    const row = vi.spyOn(report, 'ReportOverviewRow').mockReturnValue(<section aria-label="Report preparation" />);
+    try {
+      const { container } = await renderDashboard(readyStore());
+      const card = screen.getByRole('region', { name: 'Report preparation' });
+      for (const id of ['overview', 'basis', 'recent', 'setup']) {
+        const region = container.querySelector('[data-reserved-region="dashboard-' + id + '"]')!;
+        expect(region.contains(card)).toBe(false);
+        expect(region.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+    } finally { row.mockRestore(); }
+  });
   it('reviews the shared Full analytics offer over the dashboard without accepting it', async () => {
     const store = readyStore();
     const source = readinessSource(false);
@@ -802,7 +815,7 @@ describe('CreatorDashboardView', () => {
 
   it('shows the saved chat count after history completes', async () => {
     await renderDashboard(readyStore());
-    expect(overview().getByText('History saved for 1 chats')).toBeTruthy();
+    expect(overview().getByText('History saved for 1 chat')).toBeTruthy();
     expect(overview().queryByRole('progressbar')).toBeNull();
   });
   it('shows available metrics while setup readiness remains unknown', () => {

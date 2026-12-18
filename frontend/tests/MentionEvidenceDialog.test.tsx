@@ -1,3 +1,4 @@
+import { formatMessageTime } from '../src/analytics/formatAnalytics';
 import { ThemeProvider } from '@mui/material/styles';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -21,12 +22,14 @@ it('opens saved context and renders its cited highlight and retained-history ind
     expect(scroll).toHaveBeenCalledWith({ block: 'center' });
   } finally { HTMLElement.prototype.scrollIntoView = original; }
   expect(screen.queryByRole('button', { name: 'Show surrounding messages' })).toBeNull();
-  expect(screen.getByText(/Checked against the saved message/).textContent).not.toContain(';');
+  expect(screen.queryByText(/Checked against the saved message/)).toBeNull();
+  expect(screen.queryByText(/messages after this|Later messages not shown/)).toBeNull();
   expect(screen.getByText(/Some messages may be missing/)).toBeTruthy();
   const neighborhood = screen.getByLabelText('Surrounding saved messages');
-  expect(within(neighborhood).getByText('More earlier saved messages exist.')).toBeTruthy();
+  expect(within(neighborhood).getByText('Earlier messages not shown.')).toBeTruthy();
   expect(neighborhood.closest('[tabindex]')?.getAttribute('tabindex')).toBe('0');
   const label = within(neighborhood).getByText(/^This quote · Received · /);
+  expect(screen.getByText(/^Received · /).textContent).toBe(label.textContent?.replace('This quote · ', ''));
   expect(label.textContent).not.toMatch(/\d+:\d+:\d+/);
   expect(neighborhood.querySelector('mark')?.textContent).toBe(source.text.slice(source.browser_span!.start, source.browser_span!.end));
 });
@@ -35,11 +38,11 @@ it('keeps the same reading area while a quote opens', () => {
   const { rerender } = render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source: null, sourceError: null, sourceLoading: true }}
     actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
   expect(screen.getByRole('dialog', { name: 'Saved message' })).toBeTruthy();
-  expect(screen.getByRole('status').textContent).toBe('Opening quote…');
+  expect(screen.getByRole('status').textContent).toBe('Opening message…');
   function bounds() {
     const style = getComputedStyle(screen.getByRole('dialog'));
-    expect(style.minHeight).toBe('min(13rem, calc(100% - 64px))');
-    expect(style.maxHeight).toBe('min(36rem, calc(100% - 64px))');
+    expect(style.minHeight).toBe('min(31rem, calc(100% - 64px))');
+    expect(style.maxHeight).toBe('calc(100% - 64px)');
     expect(style.height).toBe('auto');
   }
   bounds();
@@ -48,4 +51,10 @@ it('keeps the same reading area while a quote opens', () => {
     actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
   expect(screen.getByRole('blockquote')).toBeTruthy();
   bounds();
+});
+
+it('leaves a missing message timestamp blank', () => {
+  expect(formatMessageTime(null)).toBe('');
+  expect(formatMessageTime(undefined)).toBe('');
+  expect(formatMessageTime('')).toBe('');
 });

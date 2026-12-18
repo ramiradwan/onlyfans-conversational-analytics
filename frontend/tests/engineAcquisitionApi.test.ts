@@ -72,7 +72,7 @@ describe('Engine acquisition API', () => {
     await expect(api.review(controller.signal)).rejects.toThrow(); expect(invoke).toHaveBeenCalledOnce();
   });
   it('exposes only a bounded failure category', () => {
-    expect(new EngineAcquisitionError('ownership').message).toBe('Engine setup could not be verified.');
+    expect(new EngineAcquisitionError('ownership').message).toBe('We couldn’t confirm setup.');
   });
   it('captures immutable selection and transport without accepting omitted or unknown selection', async () => {
     const invoke = vi.fn().mockResolvedValue({ ...quote, explicit_selection: 'preview' });

@@ -91,7 +91,7 @@ export function summarizeMetricEvidence(
 
 const COVERAGE_REASON_TEXT: Record<string, string> = {
   consent_revoked: 'Message history sync was turned off.',
-  configuration_not_applied: "The browser extension hasn't applied your latest settings yet.",
+  configuration_not_applied: 'The browser extension hasn’t applied your latest settings yet.',
   history_sync_paused: 'Message history sync is paused.',
 };
 
@@ -124,7 +124,7 @@ export function coverageProgressPercent(coverage: HistoricalCoverage): number | 
 }
 
 export function coverageProgressLabel(coverage: HistoricalCoverage): string {
-  if (coverage.status === 'complete') return coverage.discovered_conversations === null ? 'History saved.' : `History saved for ${new Intl.NumberFormat('en-US').format(coverage.complete_conversations)} chats`;
+  if (coverage.status === 'complete') return coverage.discovered_conversations === null ? 'History saved.' : `History saved for ${new Intl.NumberFormat('en-US').format(coverage.complete_conversations)} ${coverage.complete_conversations === 1 ? 'chat' : 'chats'}`;
   if (coverage.phase === 'paused') return 'History paused';
   if (coverage.phase === 'blocked') return 'History needs attention';
   if (coverage.phase === 'not_started') return 'History not started';
