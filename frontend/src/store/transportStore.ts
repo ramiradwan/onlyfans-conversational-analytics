@@ -14,6 +14,7 @@ import type {
   PresenceStatePayload,
   ProjectionState,
   ProtocolErrorPayload,
+  StateChange,
   StateDeltaPayload,
   StateSnapshotPayload,
   SystemStatePayload,
@@ -84,9 +85,11 @@ export interface BridgeTransportState {
   protocolError: ProtocolErrorPayload | null;
 }
 
+export type TransportListener = (changes?: readonly StateChange[]) => void;
+
 export interface BridgeTransportStore {
   getState(): Readonly<BridgeTransportState>;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: TransportListener): () => void;
   bindAccount(accountId: string): void;
   setConnection(connection: BridgeConnectionState): void;
   acceptSession(session: BridgeSessionPayload): void;
@@ -268,11 +271,11 @@ export function createBridgeTransportStore(): BridgeTransportStore {
   let messageCacheOrder: string[] = [];
   let activeConversationId: string | null = null;
   let messageProjectionEpoch = 0;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<TransportListener>();
 
-  const publish = (patch: Partial<BridgeTransportState>) => {
+  const publish = (patch: Partial<BridgeTransportState>, changes?: readonly StateChange[]) => {
     state = { ...state, ...patch };
-    listeners.forEach((listener) => listener());
+    listeners.forEach((listener) => listener(changes));
   };
 
   const assertAccount = (accountId: string) => {
@@ -539,7 +542,7 @@ export function createBridgeTransportStore(): BridgeTransportStore {
         messagePages,
         viewRevision: delta.view_revision,
         readModelState: 'realtime',
-      });
+      }, delta.changes);
       return 'applied';
     },
     beginResync() {

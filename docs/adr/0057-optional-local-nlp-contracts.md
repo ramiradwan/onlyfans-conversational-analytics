@@ -9,6 +9,7 @@
 - Amended: 2026-12-14 (independent publication and authenticated report reads).
 - Amended: 2026-12-15 (account subjects and cursor-based recurring mentions reads).
 - Amended: 2026-12-16 (profile references for full-analysis records).
+- Amended: 2026-12-18 (clarify the projection window).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -117,6 +118,8 @@ Preview has two initial kinds: `topic_category` and `mention_category`. Each sho
 The recurring mentions report reads the current saved local publication. It uses incoming human messages from the 90 days ending at the saved generation and includes rows that generation saved with a later source timestamp. The reported period ends at the later of the generation cut and the newest saved incoming message. The message sender must match the known counterpart in that account's conversation. The report ranks subjects used by at least two distinct senders. It orders by sender count, then message count, both descending, then subject key in Unicode code point order. The newest incoming mention supplies each row's exact spelling. Evidence retains the exact spelling at each span. Opening or exporting a saved report reads stored data and binds the publication and exact source versions.
 
 The version 2 preview uses the same phrase rule with the latest 100 eligible incoming messages in the 90 days ending at preparation. The customer confirms the frozen sample before execution. The selected profile must independently declare and verify only concept mentions. One preview shows the highest-ranked qualifying phrase with every observed supporting span. It discloses the number of additional qualifying phrases only when every selected message received a complete assessment. With partial assessment, the ranking covers the assessed portion. An empty, unrepresentable or oversized result leaves the existing preview permission available. A shown result spends the same single-use permission in the transaction that saves it. Existing category previews retain their original selection and saved evidence.
+
+Summary and the relationship graph use a separate projection. Its build selects messages sent strictly after a UTC cutoff. To find the cutoff, add one hour to the build time, take the next UTC midnight strictly after that time, then subtract 90 days. At build time the window spans 88 days 23 hours to just under 89 days 23 hours. It never exceeds 90 days. The preceding projection may continue to serve while its replacement builds. It stops serving as soon as its oldest source reaches 90 days. Report evidence and preview eligibility keep their existing source-time checks.
 
 Preview uses a separate versioned canonical representation. Retain selected summaries, supporting assignments or exact occurrences, source and chat references, coverage, permitted counts and immutable provenance. Declared taxonomy and input inventory remain input metadata. Examination metadata must not reveal discarded positives. Unshown findings and full candidate records remain bounded transient state, including before commitment. Ordinary full-record staging is unsuitable. Evidence overflow ends before output rather than truncating evidence or substituting another category.
 

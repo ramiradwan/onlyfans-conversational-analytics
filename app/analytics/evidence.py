@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -16,6 +17,7 @@ from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, EvidenceSource,
     ResolvedEvidence,
 )
+from app.analytics.identity import CanonicalIdentity
 from app.analytics.historical_derivation import (
     PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff,
 )
@@ -42,6 +44,9 @@ class _Locator:
     expires_at: datetime
     deadline: float
     source_state_token: str | None
+    source_cut: tuple | None = None
+    generation_id: str | None = None
+    identity: CanonicalIdentity | None = None
 
 
 @contextmanager
@@ -54,11 +59,15 @@ def _safe_errors():
         raise EvidenceUnavailable() from None
 
 
+_pending = ContextVar("question_registrations", default=None)
+
+
 class EvidenceResolver:
     def __init__(
         self, source: EvidenceSource, *, max_entries: int = 4096,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         monotonic: Callable[[], float] = time.monotonic,
+        projections=None,
         request_refresh: Callable[[str], None] | None = None,
     ) -> None:
         if type(max_entries) is not int or not 1 <= max_entries <= 32_768:
@@ -66,6 +75,7 @@ class EvidenceResolver:
         self._source, self._capacity = source, max_entries
         self._clock, self._monotonic = clock, monotonic
         self._request_refresh = request_refresh
+        self._projections = projections
         self._entries: OrderedDict[str, _Locator] = OrderedDict()
         self._lock = RLock()
         self._epoch = 0
@@ -103,7 +113,9 @@ class EvidenceResolver:
             if value is None:
                 raise EvidenceUnavailable()
             message = EvidenceMessage.model_validate(value)
-            if message.reference(reference.span) != reference:
+            if (message.source_revision < reference.source_revision
+                    or message.reference(reference.span).model_copy(
+                        update={"source_revision": reference.source_revision}) != reference):
                 raise EvidenceUnavailable()
             if reference.span is not None and reference.span.end > len(message.text):
                 raise EvidenceUnavailable()
@@ -113,13 +125,11 @@ class EvidenceResolver:
             budget.check()
             return message
 
-    def _invalidate(self, account: str) -> None:
-        scoped = account_ref(account)
+    def _invalidate(self, account, reference, entry=None):
+        key = digest(reference.model_dump(mode="json"))
         with self._lock:
-            self._epoch += 1
-            for key, entry in list(self._entries.items()):
-                if entry.account == scoped:
-                    del self._entries[key]
+            if entry is not None and self._entries.get(key) is entry:
+                del self._entries[key]
         if self._request_refresh is not None:
             try:
                 self._request_refresh(account)
@@ -143,7 +153,7 @@ class EvidenceResolver:
             try:
                 message = self._read_exact(account, ref, target, budget)
             except EvidenceUnavailable:
-                self._invalidate(account)
+                self._invalidate(account, ref)
                 raise
             now = utc_instant(self._clock())
             expiry = min(utc_instant(valid_until), now + timedelta(minutes=15),
@@ -155,7 +165,27 @@ class EvidenceResolver:
                              message.source_state_token)
             self._register([(ref, entry)], now, budget, epoch)
 
+    @contextmanager
+    def registrations(self):
+        """Install the page's locators only when its own read succeeds."""
+        pending = []
+        token = _pending.set(pending)
+        try:
+            yield
+        finally:
+            _pending.reset(token)
+        for args in pending:
+            self._install(*args)
+
     def _register(self, entries, now, budget, epoch):
+        pending = _pending.get()
+        if pending is None:
+            self._install(entries, now, budget, epoch)
+        else:
+            budget.check()
+            pending.append((entries, now, budget, epoch))
+
+    def _install(self, entries, now, budget, epoch):
         keyed = [(digest(ref.model_dump(mode='json')), entry) for ref, entry in entries]
         with self._lock:
             budget.check()
@@ -163,7 +193,12 @@ class EvidenceResolver:
                 raise EvidenceUnavailable()
             self._prune(now)
             for key, entry in keyed:
-                self._entries[key] = entry
+                previous = self._entries.get(key)
+                if (previous is None or previous.location != entry.location
+                        or previous.source_state_token != entry.source_state_token
+                        or previous.source_cut != entry.source_cut
+                        or previous.generation_id != entry.generation_id):
+                    self._entries[key] = entry
                 self._entries.move_to_end(key)
             while len(self._entries) > self._capacity:
                 self._entries.popitem(last=False)
@@ -187,7 +222,7 @@ class EvidenceResolver:
 
         return check
 
-    def bind_report(self, policy, bindings, now, budget, epoch):
+    def bind_report(self, policy, bindings, now, budget, epoch, *, source_cut=None, snapshot=None):
         # The whole page was verified on the same canonical snapshot.
         account = authorized_account(policy, None)
         entries = []
@@ -199,8 +234,26 @@ class EvidenceResolver:
             if expiry <= now or ref.account_ref != account_ref(account):
                 raise EvidenceUnavailable()
             entries.append((ref, _Locator(ref.account_ref, location, now, expiry,
-                                          tick + (expiry - now).total_seconds(), None)))
+                                          tick + (expiry - now).total_seconds(), None, source_cut,
+                                          snapshot.generation_id if snapshot else None,
+                                          CanonicalIdentity(snapshot.source_revision,
+                                              snapshot.canonical_content_digest) if snapshot else None)))
         self._register(entries, now, budget, epoch)
+
+    def _check_store(self, entry, account, budget):
+        if entry.source_cut is None:
+            return
+        from app.analytics.source_tokens import publication_cut
+
+        budget.check()
+        if entry.generation_id is not None:
+            snapshot, _, _ = self._projections.question_snapshot(account, entry.identity, budget)
+            if snapshot.generation_id != entry.generation_id:
+                raise EvidenceUnavailable()
+        with self._source.history.database.read_snapshot() as db:
+            current = publication_cut(db, account)
+            if current is None or current[:8] != entry.source_cut[:8]:
+                raise EvidenceUnavailable()
 
     def resolve(
         self, policy: RuntimePolicy, reference: object, *,
@@ -223,8 +276,9 @@ class EvidenceResolver:
                 if report_read is not None:
                     message = report_read(ref, entry.location, budget)
                 else:
+                    self._check_store(entry, account, budget)
                     message = self._read_exact(account, ref, entry.location, budget)
-                    if message.source_state_token != entry.source_state_token:
+                    if entry.source_state_token is not None and message.source_state_token != entry.source_state_token:
                         raise EvidenceUnavailable()
                 browser_span = None
                 if ref.span is not None:
@@ -234,11 +288,12 @@ class EvidenceResolver:
                     )
                 if report_read is None:
                     current = self._read_exact(account, ref, entry.location, budget)
-                    if current.source_state_token != entry.source_state_token:
+                    self._check_store(entry, account, budget)
+                    if entry.source_state_token is not None and current.source_state_token != entry.source_state_token:
                         raise EvidenceUnavailable()
             except EvidenceUnavailable:
                 if report_read is None:
-                    self._invalidate(account)
+                    self._invalidate(account, ref, entry)
                 raise
             checked_at = utc_instant(self._clock())
             with self._lock:

@@ -235,11 +235,12 @@ describe('saved report progress', () => {
     expect(await screen.findByRole('button', { name: 'Show quotes for item' })).toBeTruthy();
   });
 
-  it('withholds old phrases when the scan has a newer source revision', async () => {
+  it('shows published phrases when the scan has a newer source revision', async () => {
     const { client } = open({ ...progress, source_revision: baseline.source_revision + 1 });
     await screen.findByText('2 of 3 messages');
-    expect(screen.queryByRole('button', { name: /item.*2 fans/ })).toBeNull();
-    expect(client.report).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
+    expect(client.report).toHaveBeenCalled();
+    expect(screen.queryByText('Your full report is ready.')).toBeNull();
   });
 
   it('links Overview to live progress without reading a report page during processing', async () => {
@@ -430,7 +431,7 @@ async function openFullReport() {
 }
 
 describe('an opened full report', () => {
-  it('stays open without earlier rows while a new baseline is read', async () => {
+  it('keeps earlier rows while a new baseline is read', async () => {
     const x = await openFullReport();
     const page = deferred<void>();
     x.client.report.mockImplementation(async request => { await page.promise; return finishedReport(request, 'gift'); });
@@ -438,7 +439,7 @@ describe('an opened full report', () => {
     x.fetcher.mockImplementation(async () => Response.json({ ...restarted, source_revision: next.source_revision }));
     const reads = x.fetcher.mock.calls.length;
     act(() => analyticsStore.setState({ publication: next }));
-    expect(screen.queryByText('item')).toBeNull();
+    expect(screen.getByText('item')).toBeTruthy();
     // The new publication wakes a progress read.
     await waitFor(() => expect(x.fetcher.mock.calls.length).toBeGreaterThan(reads));
     expect(await screen.findByText('2 messages read so far. Counts can still change.')).toBeTruthy();
@@ -447,7 +448,7 @@ describe('an opened full report', () => {
     expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBe(x.region);
     await waitFor(() => expect(x.client.report).toHaveBeenCalledWith(expect.objectContaining({
       baseline: expect.objectContaining({ publication_id: next.publication_id }) }), expect.anything()));
-    expect(screen.queryByText('item')).toBeNull();
+    expect(screen.getByText('item')).toBeTruthy();
     x.fetcher.mockImplementation(async () => Response.json({ ...finished, source_revision: next.source_revision }));
     await act(async () => { page.resolve(); x.hook.value?.retry(); });
     expect(await screen.findByText('Your full report is ready.')).toBeTruthy();
@@ -523,24 +524,25 @@ describe('an early quote', () => {
     expect(client.evidence).toHaveBeenCalledTimes(1);
   });
 
-  it('closes at once when the saved snapshot changes and stays closed after the new page loads', async () => {
+  it('keeps an open quote until the visible rows change', async () => {
     const { client } = open(progress);
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
     await screen.findByRole('blockquote');
     expect(document.body.textContent).toContain(findingsSourceText);
     const page = deferred<void>();
     changeSnapshot(client, page.promise);
-    expect(document.body.textContent).not.toContain(findingsSourceText);
-    // The dialog element stays until its close transition ends. The next page is still held.
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(client.report).toHaveBeenCalledWith(
+      expect.objectContaining({ baseline: expect.objectContaining({ publication_id: later.publication_id }) }), expect.anything()));
+    expect(screen.getByRole('blockquote').textContent).toContain(findingsSourceText);
     await act(async () => { page.resolve(); });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     // Found by its text, because an open dialog would hide the phrase button from role queries.
     expect(await screen.findByText('“gift”')).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(document.body.textContent).not.toContain(findingsSourceText);
   });
 
-  it('cancels its pending request when the saved snapshot changes', async () => {
+  it('cancels a pending quote only when the visible rows change', async () => {
     const { client } = open(progress);
     const answer = deferred<void>();
     client.evidence.mockImplementationOnce(async ref => { await answer.promise; return findingsSource(ref); });
@@ -548,13 +550,29 @@ describe('an early quote', () => {
     expect(screen.getByRole('dialog')).toBeTruthy();
     const signal = client.evidence.mock.calls[0][1];
     expect(signal.aborted).toBe(false);
-    changeSnapshot(client);
-    expect(signal.aborted).toBe(true);
+    const page = deferred<void>();
+    changeSnapshot(client, page.promise);
+    expect(signal.aborted).toBe(false);
+    await act(async () => { page.resolve(); });
+    await waitFor(() => expect(signal.aborted).toBe(true));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await act(async () => { answer.resolve(); });
     await waitFor(() => expect(client.evidence).toHaveBeenCalledTimes(1));
     await settle();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('aborts pending evidence when publication eligibility is lost', async () => {
+    const { client } = open(progress);
+    const reply = deferred<void>();
+    client.evidence.mockImplementationOnce(async ref => { await reply.promise; return findingsSource(ref); });
+    fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+    const signal = client.evidence.mock.calls[0][1];
+    act(() => analyticsStore.setState({ publication: null, publicationStatus: 'pending' }));
+    expect(signal.aborted).toBe(true);
+    await act(async () => { reply.resolve(); });
+    expect(document.body.textContent).not.toContain(findingsSourceText);
+    expect(screen.queryByText('“item”')).toBeNull();
   });
 
   it('cancels a pending phrase page on unmount before requesting the source', async () => {
@@ -1047,4 +1065,21 @@ it('retains the paid progress footprint while waiting again', async () => {
     expect(screen.getByText('Getting your report ready…')).toBeTruthy();
     expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
   } finally { cleanup(); stop(); }
+});
+
+it.each(['unavailable', 'pending', 'refused'])('removes the old phrase and quote on a %s publication', async state => {
+  const { client } = open(progress);
+  fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+  await screen.findByRole('blockquote');
+  expect(document.body.textContent).toContain(findingsSourceText);
+  if (state === 'refused') {
+    client.report.mockRejectedValue(new Error('report_expired'));
+    act(() => analyticsStore.setState({ publication: later }));
+    await waitFor(() => expect(client.report.mock.calls.length).toBeGreaterThan(1));
+  } else {
+    act(() => analyticsStore.setState({ publication: null, publicationStatus: state }));
+  }
+  await waitFor(() => expect(screen.queryByRole('blockquote')).toBeNull());
+  expect(document.body.textContent).not.toContain(findingsSourceText);
+  expect(screen.queryByText('“item”')).toBeNull();
 });

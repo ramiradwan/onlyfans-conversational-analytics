@@ -20,8 +20,9 @@ async function bounds(locator) {
   });
 }
 try {
-  for (const width of [1280, 375]) {
+  for (const width of [375, 1280]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, timezoneId: 'Europe/Helsinki' });
+    page.setDefaultTimeout(15_000);
     await page.clock.setFixedTime(new Date('2026-09-19T12:00:00Z'));
     let mode = 'rows';
     const delayed = new Map();
@@ -81,6 +82,7 @@ try {
         kind = 'evidence';
         json = await page.evaluate(async () => (await import('/tests/questionFixture.ts')).evidence());
         json.reference = route.request().postDataJSON();
+        if (mode === 'refused') status = 404;
       } else if (url.pathname.includes('/conversations/')) {
         kind = 'history';
         json = await page.evaluate(async () => (await import('/tests/questionFixture.ts')).thread());
@@ -100,7 +102,10 @@ try {
     const catalogWait = hold('catalog');
     await page.goto('http://127.0.0.1:5187/tests/question-browser.html');
     await catalogWait.entered;
-    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})));
+    });
     const run = page.locator('button[type="submit"]');
     async function controls() {
       return { question: await bounds(page.getByRole('combobox', { name: 'Question' })),
@@ -129,6 +134,16 @@ try {
     unchanged(initialControls, await controls(), 'answer ready');
     await page.screenshot({ path: path.join(output, `questions-${width}.png`), fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-offline')));
+    await page.getByText('Questions are unavailable while the app connects.').waitFor();
+    assert.equal(await run.isDisabled(), true);
+    assert.equal(await page.getByRole('table').isVisible(), true);
+    unchanged(initialControls, await controls(), 'reconnecting');
+    await page.screenshot({ path: path.join(output, `reconnecting-${width}.png`), fullPage: true });
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-online')));
+    await page.waitForFunction(() => !document.querySelector('button[type="submit"]').disabled);
+    assert.equal(await page.getByRole('table').isVisible(), true);
+    unchanged(initialControls, await controls(), 'reconnected');
     mode = 'error';
     const errorWait = hold('answer');
     await run.click();
@@ -142,6 +157,7 @@ try {
     await run.click();
     await page.getByText(/source messages are no longer available/).waitFor();
     unchanged(initialControls, await controls(), 'longest request guidance');
+    assert.equal(await page.locator('[data-question-status]').evaluate(el => getComputedStyle(el).overflow), 'clip');
     mode = 'rows';
     await run.click();
     await page.getByRole('table').waitFor();
@@ -153,7 +169,7 @@ try {
     const dialog = page.getByRole('dialog');
     await dialog.waitFor();
     async function dialogControls(includeHistory = false) {
-      const value = { dialog: await bounds(dialog), title: await bounds(dialog.getByRole('heading', { name: 'Source conversation' })),
+      const value = { dialog: await bounds(dialog), title: await bounds(dialog.getByRole('heading', { name: 'Saved message', exact: true })),
         close: await bounds(dialog.getByRole('button', { name: 'Close', exact: true })) };
       if (includeHistory) value.history = await bounds(dialog.getByRole('button', { name: /^(Open conversation|Show latest messages)$/ }));
       return value;
@@ -184,7 +200,37 @@ try {
     await page.addScriptTag({ content: axeSource });
     const audit = await page.evaluate(() => globalThis.axe.run(document, { runOnly: ['wcag2a', 'wcag2aa'] }));
     assert.deepEqual(audit.violations.map((v) => v.id), []);
+    const history = dialog.getByRole('list', { name: 'Saved messages' });
+    const recheck = hold('evidence');
     await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-change')));
+    await recheck.entered;
+    assert.equal(await dialog.locator('blockquote, ol').count(), 2);
+    unchanged(historyControls, await dialogControls(true), 'checking source after arrival');
+    await page.screenshot({ path: path.join(output, `checking-source-${width}.png`), fullPage: true });
+    const checked = page.waitForEvent('requestfinished', request => request.url().endsWith('/questions/evidence'));
+    recheck.release();
+    await checked;
+    unchanged(historyControls, await dialogControls(true), 'messages arrived');
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-resync')));
+    await history.waitFor({ state: 'hidden' });
+    assert.equal(await dialog.locator('blockquote, ol').count(), 0);
+    unchanged(sourceControls, await dialogControls(), 'resync');
+    await page.screenshot({ path: path.join(output, `resync-${width}.png`), fullPage: true });
+    const fresh = hold('evidence');
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-online')));
+    await fresh.entered;
+    assert.equal(await dialog.locator('blockquote, ol').count(), 0);
+    unchanged(sourceControls, await dialogControls(), 'rechecking hidden source');
+    fresh.release();
+    await history.waitFor();
+    unchanged(historyControls, await dialogControls(true), 'history after resync');
+    mode = 'refused';
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-change')));
+    await dialog.getByText('We couldn’t open this quote.').waitFor();
+    assert.equal(await dialog.locator('blockquote, ol').count(), 0);
+    unchanged(sourceControls, await dialogControls(), 'recheck refused');
+    await page.screenshot({ path: path.join(output, `refused-${width}.png`), fullPage: true });
+    await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-switch')));
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     assert.equal(await page.getByRole('table').count(), 0);
     mode = 'unknown';
@@ -193,7 +239,7 @@ try {
     await page.getByText(/Reply status could not be determined/).waitFor();
     await page.screenshot({ path: path.join(output, `undetermined-${width}.png`), fullPage: true });
     results.push({ width, pagination: true, source: true, conversation: true,
-      changedSourceCleared: true, noPageOverflow: true, accessibilityViolations: audit.violations.length, geometry });
+      arrivalPreserved: true, reconnectPreserved: true, accountSwitchCleared: true, noPageOverflow: true, accessibilityViolations: audit.violations.length, geometry });
     await page.close();
   }
   await writeFile(path.join(output, 'report.json'), JSON.stringify({ synthetic: true, results }, null, 2));

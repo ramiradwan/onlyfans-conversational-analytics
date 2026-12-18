@@ -1,4 +1,6 @@
-"""Read publication metadata for questions answered from live canonical facts."""
+"""Read the question's witnessed projection and its stored facts."""
+
+import json
 
 from contextlib import nullcontext
 from datetime import timedelta
@@ -15,18 +17,43 @@ def published_snapshot(store, account, identity, budget, *, connection=None):
     budget.check()
     with store.database.read() if connection is None else nullcontext(connection) as db:
         with bounded_sql(db, budget):
-            generation = db.execute("SELECT * FROM projection_generations "
-                "WHERE creator_account_id=? AND status='active'", (partition,)).fetchone()
+            scope = identity if getattr(identity, "published", False) else None
+            if scope is not None and getattr(scope, "pinned", None) is not None:
+                generation = scope.pinned
+            else:
+                if scope is not None and connection is not None:
+                    # A live statement pins this read-only connection's snapshot.
+                    scope.pin = db.execute("SELECT generation_id FROM projection_generations "
+                                           "WHERE creator_account_id=? AND status='active'", (partition,))
+                generation = db.execute("SELECT * FROM projection_generations "
+                    "WHERE creator_account_id=? AND status='active'", (partition,)).fetchone()
             if generation is None or '+nlp.snapshot.v1' in generation['pipeline_revision']:
                 raise ProjectionUnavailable()
-            if generation["canonical_revision"] != identity.revision:
-                raise ProjectionUnavailable()
-            if generation["canonical_content_digest"] != identity.content_digest:
-                raise ProjectionUnavailable(availability="building")
             intent = store.activation.get(generation["generation_id"])
             if (not store._intent_matches(generation, intent, require_completed=True)
                     or intent.creator_account_id != account):
                 raise ProjectionUnavailable()
+            watermark = json.loads(generation["canonical_high_water_json"])
+            cut = watermark.get("cut")
+            if scope is not None and cut:
+                from app.analytics.query_canonical import retained_membership
+                from app.analytics.source_tokens import check_published_cut
+                check_published_cut(scope.connection, account, generation["canonical_revision"], cut,
+                    conversation=scope.conversation, budget=budget,
+                    membership=retained_membership(db, generation["generation_id"], account, budget))
+                scope.pinned, scope.analytics = generation, db
+                scope.removals = watermark.get("removals", ())
+                scope.cut = tuple(cut)
+            else:
+                current = scope.identity if scope is not None else identity
+                if (current is None or generation["canonical_revision"] != current.revision
+                        or generation["canonical_content_digest"] != current.content_digest):
+                    raise ProjectionUnavailable(availability="building")
+            if scope is not None and getattr(scope, "metadata", None) is not None:
+                if db.execute("SELECT 1 FROM projection_generations WHERE creator_account_id=? "
+                        "AND generation_id=? AND status='active'", (partition, generation["generation_id"])).fetchone() is None:
+                    raise ProjectionUnavailable()
+                return scope.metadata
             row = db.execute("""SELECT projection_digest AS content_digest,
                 projection_generation AS sequence, source_message_count AS messages, first_source
                 FROM projection_query_metadata WHERE creator_account_id=? AND generation_id=?""",
@@ -34,15 +61,25 @@ def published_snapshot(store, account, identity, budget, *, connection=None):
             if row is None or row["content_digest"] != generation["projection_digest"]:
                 raise ProjectionUnavailable(availability="error")
             budget.check()
-            snapshot = QuestionSnapshot(account_ref=partition, source_revision=identity.revision,
+            messages = row["messages"]
+            if scope is not None and scope.conversation and cut:
+                from app.analytics.graph_analysis_facts import binary
+                messages = db.execute("""SELECT coalesce(sum(b.message_count),0)
+                    FROM generation_analysis_blocks g JOIN analysis_blocks b USING(block_id)
+                    WHERE g.generation_id=? AND g.conversation_ref=?""",
+                    (generation["generation_id"], binary(scope.conversation))).fetchone()[0]
+            snapshot = QuestionSnapshot(account_ref=partition, source_revision=generation["canonical_revision"],
                 projection_generation=row["sequence"], generation_id=generation["generation_id"],
                 canonical_content_digest=generation["canonical_content_digest"],
                 projection_digest=generation["projection_digest"],
-                derived_at=generation["started_at"], source_message_count=row["messages"],
+                derived_at=generation["activated_at"], source_message_count=messages,
                 retention_due_at=(utc_instant(row["first_source"])
                     + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)) if row["first_source"] else None)
     budget.check()
-    return snapshot, generation["pipeline_revision"], generation["pipeline_config_digest"]
+    result = snapshot, generation["pipeline_revision"], generation["pipeline_config_digest"]
+    if scope is not None and cut:
+        scope.metadata = result
+    return result
 
 def published_pricing(store, account, snapshot, references, budget):
     """Read stored topic relationships without classifying text during a query."""

@@ -39,6 +39,36 @@ class QuestionFactsSession(QuestionReadSession, Protocol):
 
     def evidence(self, message: QuestionMessage, budget: QuestionBudget
                  ) -> tuple[QuestionEvidence, EvidenceLocation]: ...
+
+
+
+def capture_questions(db, account, chat, fact, check):
+    """Persist only classification, coverage and opaque evidence bindings."""
+    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES, _transaction_message
+    from app.analytics.opaque_refs import message_ref
+    from app.analytics.source_coverage import AcquisitionCoverage
+    from pydantic import ValidationError
+
+    coverage = AcquisitionCoverage(db, account).conversation(chat)
+    if coverage:
+        coverage.pop("generation_id")
+    sources = {}
+    for row in db.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.message_id,m.rowid,
+            m.event_kind_json,c.platform_user_id FROM {_EVIDENCE_TABLES}
+            WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0""", (account, chat)):
+        check()
+        kind = imported_history_kind(row[11], chat)
+        role = "creator" if row[3] == "outbound" else "participant" if row[4] == row[12] else "unknown"
+        version = None
+        try:
+            location = EvidenceLocation(conversation_id=chat, message_id=row[9])
+            version = _transaction_message(account, location, row).reference().source_version_digest
+        except ValidationError:
+            pass
+        sources[message_ref(account, chat, row[9])] = (kind, role, row[10], version)
+    return coverage, tuple(sources[item.enrichment.message_ref] for item, _ in fact.rows)
+
+
 def imported_history_kind(document, conversation):
     if isinstance(document, str):
         try:

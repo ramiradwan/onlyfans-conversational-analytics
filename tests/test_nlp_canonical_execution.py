@@ -428,13 +428,14 @@ def test_terminal_receipt_and_disposable_counter_do_not_create_saved_records(exe
 
 
 @pytest.mark.parametrize('change',['delete','change'])
-def test_report_refuses_erased_or_changed_source_origin(execution, change, tmp_path, monkeypatch):
+def test_report_metadata_refuses_erasure_and_allows_text_lag(execution, change, tmp_path, monkeypatch):
     from app.analytics.nlp_report_read import ReportReadUnavailable
     from app.persistence.retention import CreatorVaultRetention
     x=execution()
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     publication, _ = report_reader(x, tmp_path, monkeypatch)
-    assert publication()
+    original = publication()
+    assert original
     with x.repository.database.transaction() as db:
         db.execute('INSERT INTO text_analysis_account_current VALUES(?,?,?,?,?)',
             (x.context.installation_id,ACCOUNT,x.context.principal_id,1,x.enrollment.enrollment_id))
@@ -443,8 +444,11 @@ def test_report_refuses_erased_or_changed_source_origin(execution, change, tmp_p
     else:
         with x.repository.database.transaction() as db:
             db.execute("UPDATE account_messages SET text='changed',content_hash='changed' WHERE creator_account_id=? AND message_id='m-0-0'",(ACCOUNT,))
-    with pytest.raises(ReportReadUnavailable):
-        publication()
+    if change == 'delete':
+        with pytest.raises(ReportReadUnavailable):
+            publication()
+    else:
+        assert publication() == original
 
 
 @pytest.mark.parametrize('kind',['joint','split'])
@@ -858,7 +862,6 @@ def test_report_read_completes_during_steady_writes(execution, tmp_path, monkeyp
 
 
 def test_edit_during_report_capture_does_not_acknowledge_newer_work(execution, monkeypatch, tmp_path):
-    from app.analytics.nlp_report_read import ReportReadUnavailable
     x = execution()
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     publication, _ = report_reader(x, tmp_path, monkeypatch)
@@ -875,8 +878,7 @@ def test_edit_during_report_capture_does_not_acknowledge_newer_work(execution, m
     with monkeypatch.context() as patch:
         patch.setattr(x.maintenance, '_apply', edit)
         assert x.maintenance.run(ACCOUNT).outcome == 'applied'
-    with pytest.raises(ReportReadUnavailable):
-        publication()
+    assert publication()
     with x.repository.database.read() as db:
         heads = db.execute('SELECT change_revision,findings_applied_revision,dirty_count FROM analytics_change_heads '
                            'WHERE creator_account_id=?', (ACCOUNT,)).fetchone()

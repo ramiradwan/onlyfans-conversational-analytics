@@ -49,17 +49,19 @@ class CanonicalReport:
     safety: int
     acknowledged: int
     report_store: str | None
+    revision: int
 
     def fence(self):
-        return self.pair, self.selection, self.scope, self.mode, self.safety, self.report_store
+        return self.pair, self.selection, self.scope, self.mode, self.report_store
 
 
 def _canonical(db, account, profiles):
     verify_tracking(db, None)
     capacity_values(db, 'canonical_capacity')
     pair = ReportMaintenance._pair(db)
-    heads = db.execute('SELECT change_revision,safety_revision,findings_applied_revision,findings_store_id '
-                       'FROM analytics_change_heads WHERE creator_account_id=?', (account,)).fetchone()
+    heads = db.execute('SELECT change_revision,safety_revision,findings_applied_revision,findings_store_id,canonical_revision '
+                       'FROM analytics_change_heads LEFT JOIN account_heads USING(creator_account_id) '
+                       'WHERE creator_account_id=?', (account,)).fetchone()
     if heads is None:
         raise ReportReadUnavailable('report_waiting_for_capture')
     selection, row = effective_selection(db, account, pair.installation, capsule=True)
@@ -141,7 +143,9 @@ def _report_state(db, ref, canonical, now):
         raise ReportReadUnavailable('report_selection_changed', maintain=True)
     if ((state['canonical_store_id'], state['pair_incarnation']) != canonical.pair[:2]
             or store[0] != canonical.report_store or state['applied_change_revision'] < canonical.acknowledged
-            or state['applied_safety_revision'] != canonical.safety or not state['complete']):
+            or (state['applied_safety_revision'] != canonical.safety
+                and (not state.get('source_cut') or state['source_revision'] == canonical.revision))
+            or not state['complete']):
         raise ReportReadUnavailable('report_waiting_for_capture', maintain=True)
     if state['earliest_expiry'] is not None and state['earliest_expiry'] <= now.timestamp():
         raise ReportReadUnavailable('report_expired', maintain=True)
@@ -200,12 +204,46 @@ def _accept(resources, deadline, *, evidence):
         checks.insert(0, check)
 
 
+def _check_removals(db, canonical, account, state, conversation, budget, *, opening, exact_evidence):
+    from app.analytics.query_canonical import LIVE_MESSAGE
+    from app.analytics.query_facts import imported_history_kind
+    from app.analytics.source_tokens import check_published_cut
+
+    def present(c, chat, ref):
+        rows = db.execute("SELECT message_id FROM nlp_report_sources WHERE account_ref=? AND conversation_id=?",
+                          (state["account_ref"], chat))
+        for (message,) in rows:
+            budget.consume()
+            live = c.execute("""SELECT m.event_kind_json FROM account_messages m JOIN account_chats c USING(creator_account_id,chat_id)
+                    WHERE m.creator_account_id=? AND m.chat_id=? AND m.message_id=?
+                    AND c.is_deleted=0 AND m.is_deleted=0""" + LIVE_MESSAGE, (account, chat, message)).fetchone()
+            if live is None or imported_history_kind(live[0], chat) == 'system':
+                return False
+        return True
+
+    try:
+        if state.get("source_cut"):
+            cut = json.loads(state["source_cut"])
+            changed = check_published_cut(canonical, account, state["source_revision"], cut,
+                                          conversation=conversation, budget=budget, membership=present,
+                                          exact_evidence=exact_evidence)
+            if conversation and changed:
+                state['restrict_navigation'] = True
+        else:
+            safety = canonical.execute("SELECT safety_revision FROM analytics_change_heads WHERE creator_account_id=?",
+                                       (account,)).fetchone()
+            if not safety or state["applied_safety_revision"] != safety[0]:
+                raise ProjectionUnavailable()
+    except ProjectionUnavailable:
+        reason = "report_waiting_for_capture" if opening else "report_canonical_changed"
+        raise ReportReadUnavailable(reason, maintain=True) from None
+
+
 def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence_reference=None,
-                recheck_publication=False):
+                conversation=None):
     """Bracket one report cut with fresh account and authority observations.
 
-    Only safety and selection changes invalidate the captured population. An
-    append or a later publication can coexist with the point read here.
+    Appends can coexist with the selected publication until it retires.
     """
     from app.analytics.licensed_pipeline import _auth_store
     from app.core.config import settings
@@ -223,25 +261,33 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
         authentication = _auth_store(str(settings.auth_database_path.resolve()))
         with authentication.database.read_snapshot() as auth, bounded_sql(auth, budget):
             authority = _authority(authentication, auth, policy, resources.report_clock())
+        with _report_snapshot(resources, account, budget) as db:
             with canonical.read_snapshot() as c, bounded_sql(c, budget):
                 before = _canonical(c, account, profiles)
                 _check_scope(authority, before)
                 if prepare is not None:
                     prepare(c, account)
-        with _report_snapshot(resources, account, budget) as db:
-            state = _report_state(db, ref, before, resources.report_clock())
+                state = _report_state(db, ref, before, resources.report_clock())
+                _check_removals(db, c, account, state, conversation, budget, opening=True,
+                                exact_evidence=evidence_reference is not None)
             result = query(db, state, before)
-        if recheck_publication:
-            # Context keeps its stronger second publication check after selecting neighbors.
-            with _report_snapshot(resources, account, budget) as db:
-                if _report_state(db, ref, before, resources.report_clock())['publication_id'] != state['publication_id']:
+            with canonical.read_snapshot() as c, bounded_sql(c, budget):
+                after = _canonical(c, account, profiles)
+                if before.fence() != after.fence() or state['applied_change_revision'] > after.change:
+                    raise ReportReadUnavailable('report_canonical_changed', maintain=True)
+                _check_removals(db, c, account, state, conversation, budget, opening=False,
+                                exact_evidence=evidence_reference is not None)
+                if verify is not None:
+                    result = verify(c, account, state, result)
+        with _report_snapshot(resources, account, budget) as closing:
+            require_erasure_idle(closing, ref)
+            if closing.execute("""SELECT 1 FROM nlp_report_state, projection_store_identity
+                    WHERE account_ref=? AND publication_id=? AND complete=1
+                    AND singleton=1 AND store_id=?""", (ref, state['publication_id'], after.report_store)).fetchone() is None:
+                _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
+                if evidence_reference is not None:
                     raise EvidenceUnavailable()
-        with canonical.read_snapshot() as c, bounded_sql(c, budget):
-            after = _canonical(c, account, profiles)
-            if before.fence() != after.fence() or state['applied_change_revision'] > after.change:
-                raise ReportReadUnavailable('report_canonical_changed', maintain=True)
-            if verify is not None:
-                result = verify(c, account, state, result)
+                raise ReportReadUnavailable('report_publication_changed')
         with authentication.database.read_snapshot() as auth, bounded_sql(auth, budget):
             current = _authority(authentication, auth, policy, resources.report_clock())
             _check_scope(current, after)
@@ -273,20 +319,28 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
 def read_page(resources, policy, request, budget, query, present):
     """Check only the displayed locations, in bounded batches on the closing snapshot."""
     epoch = resources.evidence.binding_epoch()
+    report = None
 
     def pinned(db, state, selected):
+        nonlocal report
+        report = db
         if request.expected_publication_id != state['publication_id']:
             raise ReportReadUnavailable('report_publication_changed')
         return query(db, state, selected)
 
     def verify(c, account, state, page):
+        if state.get('restrict_navigation') and 'conversation_page' in page:
+            from app.analytics.nlp_read_projection import _conversations
+            page['conversation_page'] = _conversations(report, state['account_ref'], request, all_conversations=False)
         hits = page.pop('evidence')
-        locations = [EvidenceLocation(conversation_id=h['conversation_id'], message_id=h['message_id']) for h in hits]
+        spellings = state.pop('spellings', [])
+        checked = [*hits, *spellings]
+        locations = [EvidenceLocation(conversation_id=h['conversation_id'], message_id=h['message_id']) for h in checked]
         live = {}
         for start in range(0, len(locations), 64):
             live.update(read_report_evidence(c, account, locations[start:start + 64], budget))
         bindings = []
-        for hit, loc in zip(hits, locations, strict=True):
+        for index, (hit, loc) in enumerate(zip(checked, locations, strict=True)):
             budget.check()
             current = live.get((loc.conversation_id, loc.message_id))
             if current is None or ('recurring_subject' in hit.keys() and not current[1]):
@@ -298,12 +352,18 @@ def read_page(resources, policy, request, budget, query, present):
             if ((span is not None and span.end > len(message.text)) or original.message_ref != hit['source_ref']
                     or original.source_version_digest != 'sha256:' + hit['source_version']):
                 raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+            if index >= len(hits):
+                from app.nlp.normalization import normalize_literal_key
+                if span is None or normalize_literal_key(message.text[span.start:span.end]) != hit['literal_key']:
+                    raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+                continue
             reference = ReportEvidenceReference(**original.model_dump(exclude={'source_revision'}),
                 source_revision=state['source_revision'], report_publication=state['publication_id'])
             bindings.append((reference, loc, _instant(hit['valid_until'])))
         return page, hits, bindings
 
-    page, hits, bindings = read_report(resources, policy, budget, pinned, verify=verify)
+    page, hits, bindings = read_report(resources, policy, budget, pinned, verify=verify,
+        conversation=getattr(request, "conversation_ref", None))
     try:
         response = present(page, hits, [ref for ref, _, _ in bindings])
     except (ValueError, KeyError, TypeError):
@@ -330,7 +390,7 @@ def resolve_report(resources, policy, reference, *, cancellation_check):
                 raise EvidenceUnavailable()
             return message
 
-        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref)
+        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref, conversation=ref.conversation_ref)
 
     return resources.evidence.resolve(policy, reference, report_read=exact, cancellation_check=cancellation_check)
 
@@ -428,12 +488,13 @@ def _evidence(db, account, subject, position, limit):
         position = (hit['sent_at'], hit['message_id'], hit['span_start'], hit['span_end'])
 
 
-def _display_spelling(db, account, subject):
-    return db.execute(
-        'SELECT literal_key FROM nlp_report_findings INDEXED BY nlp_report_subject_evidence '
-        'WHERE account_ref=? AND subject_id=? AND participant=1 AND subject_id IS NOT NULL '
-        'ORDER BY sent_at DESC,message_id,span_start,span_end LIMIT 1', (account, subject)
-    ).fetchone()[0]
+def _display_spelling(db, account, subject, spellings):
+    hit = next(_evidence(db, account, subject, None, 1), None)
+    if hit is None:
+        raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+    if spellings is not None:
+        spellings.append(hit)
+    return hit['literal_key']
 
 
 def _evidence_position(db, account, token, selected):
@@ -476,7 +537,7 @@ def _cursor_page(items, total, limit, cursor, next_cursor):
                 has_more=next_cursor is not None)
 
 
-def _read_pages(db, account, request):
+def _read_pages(db, account, request, *, spellings=None):
     total = db.execute('SELECT recurring,occurrences FROM nlp_subject_totals WHERE account_ref=?', (account,)).fetchone()
     recurring, occurrences = total if total is not None else (0, 0)
     after = None
@@ -484,7 +545,7 @@ def _read_pages(db, account, request):
         identifier, = _position(request.row_cursor, (int,))
         after = _ranked_subject(db, account, identifier)
     ranked = list(_ranked(db, account, after, request.row_limit + 1))
-    rows = [dict(subject_id=r['id'], literal_key=_display_spelling(db, account, r['id']),
+    rows = [dict(subject_id=r['id'], literal_key=_display_spelling(db, account, r['id'], spellings),
                  supporting_senders=r['senders'], supporting_messages=r['messages'], occurrences=r['occurrences'])
             for r in ranked[:request.row_limit]]
     rank_cursor = _cursor([rows[-1]['subject_id']]) if len(ranked) > request.row_limit else None

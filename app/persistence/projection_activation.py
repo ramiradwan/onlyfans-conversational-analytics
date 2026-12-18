@@ -605,6 +605,17 @@ class SQLiteProjectionActivationRepository:
                 connection, publication_epoch, capability_digest
             )
 
+    def accepts_cut(self, account, identity, proof):
+        from app.analytics.source_tokens import allows_publication
+        with self.database.read_snapshot() as db:
+            from app.analytics.source_tokens import publication_cut
+            if publication_cut(db, account) != proof.cut:
+                return False
+            token = self._verified_sources.token(db, account)
+            if token and token.revision > identity.revision:
+                return allows_publication(db, account, identity, proof, token)
+            return None
+
     def reserve(
         self,
         *,
@@ -995,9 +1006,13 @@ def _sqlite_identity_matches(
     proof: object | None,
 ) -> bool:
     if proof is not None:
-        from app.analytics.source_tokens import verify_source_identity_proof
+        from app.analytics.source_tokens import allows_publication, publication_cut, verify_source_identity_proof
 
         token = cache.token(connection, creator_account_id)
+        if allows_publication(connection, creator_account_id, expected, proof, token):
+            return True
+        if getattr(proof, "cut", None) is not None and publication_cut(connection, creator_account_id) != proof.cut:
+            return False
         matched = verify_source_identity_proof(
             creator_account_id, expected, proof, token
         )

@@ -431,6 +431,29 @@ async def _canonical_account(
         raise ProjectionUnavailable(availability="unavailable") from error
 
 
+def _read_published(runtime, account, consume):
+    read = getattr(runtime.pipeline.projections, "published_read", None)
+    if read is None or not getattr(runtime.pipeline, "_uses_analysis_facts", False):
+        return None
+
+    def accept(projection):
+        if (not same_pipeline(projection.pipeline_revision, runtime.pipeline.pipeline_revision)
+                or projection.pipeline_config_digest != runtime.pipeline.pipeline_config_digest
+                or runtime.pipeline._expired(projection)):
+            raise ProjectionUnavailable(availability="building")
+        return consume(projection)
+
+    try:
+        return read(account, accept)
+    except ProjectionStorageUnavailable:
+        return None
+
+
+async def _published(runtime, account, consume):
+    run = getattr(getattr(runtime, "scheduler", None), "_run_owned", None)
+    return await run(lambda: _read_published(runtime, account, consume)) if run else None
+
+
 async def active_projection(
     creator_account_id: str,
     *,
@@ -439,6 +462,8 @@ async def active_projection(
     """Return current active state without mutating coordinator or projections."""
 
     runtime = analytics_runtime(source)
+    if (published := await _published(runtime, creator_account_id, lambda value: value)) is not None:
+        return published
     account = await _canonical_account(runtime, creator_account_id)
     try:
         projection = await runtime.scheduler.active_projection(
@@ -468,7 +493,18 @@ def saved_metrics(account_id: str) -> dict | None:
     """Read the existing account metrics without scheduling a build or recovery."""
     from app.analytics.identity import source_identity
 
+    def metrics(projection):
+        return projection.model_dump(mode="json", include={
+            "source_revision", "projection_generation", "projection_digest",
+            "creator_metrics", "conversation_metrics",
+        })
+
     runtime = analytics_runtime()
+    try:
+        if (published := _read_published(runtime, account_id, metrics)) is not None:
+            return published
+    except ProjectionUnavailable:
+        return None
     identity = source_identity(runtime.source, account_id)
     if identity is None:
         return None
@@ -477,14 +513,18 @@ def saved_metrics(account_id: str) -> dict | None:
         return None
     if not _projection_is_current(projection, runtime, identity.revision):
         return None
-    result = projection.model_dump(mode="json", include={
-        "source_revision", "projection_generation", "projection_digest",
-        "creator_metrics", "conversation_metrics",
-    })
+    result = metrics(projection)
     if (source_identity(runtime.source, account_id) != identity
             or runtime.pipeline._expired(projection)):
         return None
     return result
+
+
+async def _aggregate(account, source, consume):
+    result = await _published(analytics_runtime(source), account, consume)
+    if result is not None:
+        return result
+    return consume(await active_projection(account, source=source))
 
 
 async def fetch_topic_metrics(
@@ -494,24 +534,26 @@ async def fetch_topic_metrics(
     *,
     source: CanonicalReadModelSource | None = None,
 ) -> TopicMetricsCollection:
-    projection = await active_projection(creator_account_id, source=source)
-    window = _window(projection, start_date, end_date)
-    messages = _messages_in_window(projection, window)
-    return TopicMetricsCollection(
-        account_ref=projection.account_ref,
-        topics=_topic_metrics(messages, window),
-        window=window,
-        provenance=_range_analyzer_provenance(projection, 1, messages),
-        source_revision=projection.source_revision,
-        projection_generation=projection.projection_generation,
-        projection_digest=projection.content_digest,
-        canonical_content_digest=projection.canonical_content_digest,
-        graph_digest=projection.graph_digest,
-        pipeline_revision=projection.pipeline_revision,
-        pipeline_config_digest=projection.pipeline_config_digest,
-        pipeline_identity_digest=projection.pipeline_identity_digest,
-        range_provenance=_message_slice_provenance(projection, window, messages),
-    )
+    def aggregate(projection):
+        window = _window(projection, start_date, end_date)
+        messages = _messages_in_window(projection, window)
+        return TopicMetricsCollection(
+            account_ref=projection.account_ref,
+            topics=_topic_metrics(messages, window),
+            window=window,
+            provenance=_range_analyzer_provenance(projection, 1, messages),
+            source_revision=projection.source_revision,
+            projection_generation=projection.projection_generation,
+            projection_digest=projection.content_digest,
+            canonical_content_digest=projection.canonical_content_digest,
+            graph_digest=projection.graph_digest,
+            pipeline_revision=projection.pipeline_revision,
+            pipeline_config_digest=projection.pipeline_config_digest,
+            pipeline_identity_digest=projection.pipeline_identity_digest,
+            range_provenance=_message_slice_provenance(projection, window, messages),
+        )
+
+    return await _aggregate(creator_account_id, source, aggregate)
 
 
 async def fetch_sentiment_trend(
@@ -521,13 +563,15 @@ async def fetch_sentiment_trend(
     *,
     source: CanonicalReadModelSource | None = None,
 ) -> SentimentTrendResponse:
-    projection = await active_projection(creator_account_id, source=source)
-    window = _window(projection, start_date, end_date)
-    return _sentiment_trend(
-        projection,
-        _messages_in_window(projection, window),
-        window,
-    )
+    def aggregate(projection):
+        window = _window(projection, start_date, end_date)
+        return _sentiment_trend(
+            projection,
+            _messages_in_window(projection, window),
+            window,
+        )
+
+    return await _aggregate(creator_account_id, source, aggregate)
 
 
 async def fetch_response_time_metrics(
@@ -537,13 +581,15 @@ async def fetch_response_time_metrics(
     *,
     source: CanonicalReadModelSource | None = None,
 ) -> ResponseTimeMetricsResponse:
-    projection = await active_projection(creator_account_id, source=source)
-    window = _window(projection, start_date, end_date)
-    return _response_metrics(
-        projection,
-        _messages_in_window(projection, window),
-        window,
-    )
+    def aggregate(projection):
+        window = _window(projection, start_date, end_date)
+        return _response_metrics(
+            projection,
+            _messages_in_window(projection, window),
+            window,
+        )
+
+    return await _aggregate(creator_account_id, source, aggregate)
 
 
 def _analytics_update_from_projection(
@@ -681,6 +727,10 @@ async def build_analytics_update(
     source: CanonicalReadModelSource | None = None,
 ) -> AnalyticsUpdate:
     runtime = analytics_runtime() if source is None else analytics_runtime(source)
+    result = await _published(runtime, creator_account_id,
+        lambda projection: _analytics_update_from_projection(projection, start_date, end_date))
+    if result is not None:
+        return result
     projection = await active_projection(creator_account_id, source=source)
     result = _analytics_update_from_projection(projection, start_date, end_date)
     first = projection.creator_metrics.active_from
@@ -924,13 +974,10 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
     except (ProjectionUnavailable, ProjectionStorageUnavailable, EvidenceUnavailable) as error:
         if (findings or context
                 or (evidence and isinstance(value, dict) and 'report_publication' in value)):
-            if not findings:
-                resources.discard(account)
             if getattr(error, 'maintain', False) and not runtime.scheduler.closed:
                 runtime.scheduler.request_report_maintenance(account)
             raise
         refresh = resources.take_refresh(account) or not isinstance(error, EvidenceUnavailable)
-        resources.discard(account)
         if not refresh:
             raise
         state = runtime.scheduler.state(account)
@@ -988,8 +1035,6 @@ async def rebuild_projection(policy):
     runtime = analytics_runtime()
     revision = await runtime.scheduler.canonical_revision(account)
     await runtime.scheduler.schedule(account, revision, retry_failed=True, force=True, **options)
-    if runtime.questions is not None:
-        runtime.questions.discard(account)
 
 
 async def resolve_question_evidence(policy, reference):

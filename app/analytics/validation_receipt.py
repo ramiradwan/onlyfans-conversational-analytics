@@ -45,6 +45,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     42: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
     43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     44: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
+    45: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
@@ -137,9 +138,10 @@ class ValidationReceipts:
 def publication_receipt(db, stamp, binding):
     """Bind the verified selection to this file and catalog across a restart."""
     identity = db._secured_file_identity
-    if not identity or not identity[1] or db.execute("PRAGMA user_version").fetchone()[0] != 44:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not identity or not identity[1] or version not in (44, 45):
         return None
-    data = json.dumps([44, identity, stamp, binding], separators=(',', ':')).encode()
+    data = json.dumps([version, identity, stamp, binding], separators=(',', ':')).encode()
     return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()
 
 

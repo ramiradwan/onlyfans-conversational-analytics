@@ -5,7 +5,7 @@ import pytest
 from app.analytics.query_reader import PublishedQuestionReader
 from app.analytics.query_service import AnalyticsQuestionService,RegisteredQuestion
 from app.analytics.query_runtime import QuestionResources
-from app.analytics.errors import InvalidAnalyticsRequest,ProjectionUnavailable
+from app.analytics.errors import InvalidAnalyticsRequest
 from app.analytics.query_execution import QuestionCancelled,QuestionResultInvalid
 from app.analytics.query_cursor import InvalidQuestionCursor
 from tests.test_analytics_question_service import policy,plan,NOW,ACCOUNT
@@ -26,10 +26,9 @@ def test_preparing_response_follows_request_and_cursor_validation():
     with pytest.raises(InvalidAnalyticsRequest):engine.execute(policy(),plan(timezone='invalid'))
     with pytest.raises(InvalidQuestionCursor):engine.execute(policy(),plan(cursor='broken'))
     with pytest.raises(QuestionCancelled):engine.execute(policy(),plan(),cancellation_check=lambda:True)
-    with pytest.raises(ProjectionUnavailable) as result:engine.execute(policy(),plan())
-    assert result.value.code=='analytics_projection_building'
-    source.open_question_scope.assert_not_called()
-    evidence.clear_account.assert_called_once()
+    with pytest.raises(QuestionResultInvalid):engine.execute(policy(),plan())
+    source.open_question_scope.assert_called_once()
+    evidence.clear_account.assert_not_called()
 
 
 def test_foreign_account_is_rejected_before_read_or_pending_notice():
@@ -40,10 +39,10 @@ def test_foreign_account_is_rejected_before_read_or_pending_notice():
 
 def test_pending_cannot_supply_an_answer_after_update_ends():
     flag=[True];engine,source,evidence=service(lambda account:flag[0])
-    with pytest.raises(ProjectionUnavailable):engine.execute(policy(),plan())
+    with pytest.raises(QuestionResultInvalid):engine.execute(policy(),plan())
     flag[0]=False
     with pytest.raises(QuestionResultInvalid):engine.execute(policy(),plan())
-    source.open_question_scope.assert_called_once()
+    assert source.open_question_scope.call_count == 2
 
 
 @pytest.mark.parametrize('force_requested', [0, 1])

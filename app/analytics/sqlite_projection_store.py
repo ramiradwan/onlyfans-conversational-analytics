@@ -516,6 +516,62 @@ class SQLiteAnalyticsProjectionStore:
             cancellation_check=cancellation_check, confirm_identity=confirm_identity,
         )
 
+    def _validate_read(self, row, account, db, witness, first):
+        from app.analytics.errors import ProjectionUnavailable
+        from app.analytics.query_canonical import retained_membership
+        from app.analytics.source_tokens import check_published_cut
+
+        generation = row["generation_id"]
+        cut = json.loads(row["canonical_high_water_json"])["cut"]
+        if (not self._intent_matches(row, witness, require_completed=True)
+                or witness.creator_account_id != account or self.activation.get(generation) != witness
+                or self.database._restrict_permissions() != self._opening_file_identity
+                or not self._startup_retention_valid(first, getattr(self, "_retention_clock", None))):
+            raise ProjectionUnavailable()
+        with self.database.read() as fresh:
+            if fresh.execute("SELECT 1 FROM projection_generations WHERE generation_id=? "
+                             "AND creator_account_id=? AND status='active'",
+                             (generation, account_ref(account))).fetchone() is None:
+                raise ProjectionUnavailable()
+        with self.activation.database.read_snapshot() as canonical:
+            check_published_cut(canonical, account, row["canonical_revision"], cut,
+                membership=retained_membership(db, generation, account))
+
+    def published_read(self, account, consume):
+        """Keep the selected generation alive through the final safety check."""
+        from app.analytics.errors import ProjectionUnavailable
+        from app.analytics.query_contracts import utc_instant
+
+        partition = account_ref(account)
+        with self.database.read() as db:
+            db.execute("BEGIN")
+            row = self._startup_active_row(db, partition)
+            if row is None:
+                return None
+            cut = json.loads(row["canonical_high_water_json"]).get("cut")
+            if not cut:
+                return None
+            generation = row["generation_id"]
+            meta = db.execute("SELECT first_source FROM projection_query_metadata WHERE generation_id=?",
+                              (generation,)).fetchone()
+            if meta is None:
+                raise ProjectionUnavailable()
+            first = utc_instant(meta[0]) if meta[0] else None
+            witness = self.activation.get(generation)
+
+            self._validate_read(row, account, db, witness, first)
+            with self._startup_lock:
+                entry = self._startup_projections.get(partition)
+            if entry and self._startup_verification_matches(db, row, witness, entry[0]):
+                projection = _materialize_verified_projection(db, row, lambda: None)
+            else:
+                values = recompute_generation(db, generation)
+                verify_generation_values(row, values)
+                projection = values["projection"]
+            result = consume(projection)
+            self._validate_read(row, account, db, witness, first)
+            return result
+
     def get(
         self,
         creator_account_id: str,
@@ -645,6 +701,13 @@ class SQLiteAnalyticsProjectionStore:
             cancellation_check=cancellation_check,
         )
 
+    def _accepts_candidate(self, account, identity, proof):
+        if getattr(proof, "cut", None) is not None:
+            allowed = self.activation.accepts_cut(account, identity, proof)
+            if allowed is not None:
+                return allowed
+        return self.canonical_identity_reader(account) == identity
+
     def stage_built_artifact(self, artifact, **kwargs):
         """Validate a privately owned build without cloning its complete graph."""
 
@@ -659,6 +722,8 @@ class SQLiteAnalyticsProjectionStore:
         publication_epoch: str | None = None,
         cancellation_check: CancellationCheck | None = None,
         _copy_graph: bool = True,
+        source_identity_proof=None,
+        removals=(),
     ) -> str:
         """Persist and validate an inactive generation from one canonical snapshot."""
 
@@ -675,7 +740,7 @@ class SQLiteAnalyticsProjectionStore:
             raise ProjectionValidationError("canonical and projection revisions differ")
         if projection.canonical_content_digest != canonical_identity.content_digest:
             raise ProjectionValidationError("canonical projection identity differs")
-        if self.canonical_identity_reader(creator_account_id) != canonical_identity:
+        if not self._accepts_candidate(creator_account_id, canonical_identity, source_identity_proof):
             raise ProjectionActivationConflict("canonical identity changed")
         current_pipeline = None
         if analysis:
@@ -792,6 +857,8 @@ class SQLiteAnalyticsProjectionStore:
                         {
                             "view_revision": canonical_identity.revision,
                             "content_digest": canonical_identity.content_digest,
+                            **({"cut": source_identity_proof.cut, "removals": removals}
+                               if getattr(source_identity_proof, "cut", None) else {}),
                         }
                     ),
                     projection.pipeline_revision,
@@ -1001,9 +1068,7 @@ class SQLiteAnalyticsProjectionStore:
         self._require_live_owner(generation)
         self._require_generation_identity(generation, canonical_identity)
         # The final activation gate verifies stored content before changing visibility.
-        if self.canonical_identity_reader(creator_account_id) != (
-            canonical_identity
-        ):
+        if not self._accepts_candidate(creator_account_id, canonical_identity, source_identity_proof):
             raise ProjectionActivationConflict("canonical identity changed")
         with self.database.read() as connection:
             epoch = connection.execute(
@@ -1081,12 +1146,14 @@ class SQLiteAnalyticsProjectionStore:
         if completed.state != "completed":
             raise ProjectionActivationConflict("canonical completion failed")
         self._checkpoint("canonical_completed", generation_id)
-        check_cancelled(cancellation_check)
         try:
+            check_cancelled(cancellation_check)
             changed = self._activate_completed_generation(
                 generation_id,
                 creator_account_id=creator_account_id,
                 canonical_identity=canonical_identity,
+                source_identity_proof=source_identity_proof,
+                cancellation_check=cancellation_check,
             )
         except BaseException:
             try:
@@ -1206,6 +1273,22 @@ class SQLiteAnalyticsProjectionStore:
                 """
             ).fetchall()
 
+    def _recoverable_cut(self, row, account, identity):
+        from app.analytics.errors import ProjectionUnavailable
+        from app.analytics.source_tokens import check_published_cut
+
+        cut = json.loads(row["canonical_high_water_json"]).get("cut")
+        if cut:
+            try:
+                from app.analytics.query_canonical import retained_membership
+                with self.activation.database.read_snapshot() as db, self.database.read() as analytics:
+                    check_published_cut(db, account, identity.revision, cut,
+                        membership=retained_membership(analytics, row["generation_id"], account))
+            except ProjectionUnavailable:
+                return False
+            return True
+        return self.canonical_identity_reader(account) == identity
+
     def _reuse_publication(self, generation, intent):
         from app.analytics.historical_derivation import same_pipeline
         from app.analytics.projection_verification import read_projection_model
@@ -1257,8 +1340,7 @@ class SQLiteAnalyticsProjectionStore:
             valid = (
                 self._intent_matches(generation, intent, require_completed=True)
                 and intent is not None
-                and self.canonical_identity_reader(intent.creator_account_id)
-                == identity
+                and self._recoverable_cut(generation, intent.creator_account_id, identity)
             )
             if valid:
                 try:
@@ -1608,6 +1690,8 @@ class SQLiteAnalyticsProjectionStore:
         creator_account_id: str,
         canonical_identity: CanonicalIdentity,
         require_current_owner: bool = True,
+        source_identity_proof=None,
+        cancellation_check=None,
     ) -> bool:
         generation = self._generation(generation_id)
         if generation is None:
@@ -1626,9 +1710,7 @@ class SQLiteAnalyticsProjectionStore:
             )
         ):
             raise ProjectionActivationConflict("publication epoch revoked")
-        if self.canonical_identity_reader(creator_account_id) != (
-            canonical_identity
-        ):
+        if not self._accepts_candidate(creator_account_id, canonical_identity, source_identity_proof):
             raise ProjectionActivationConflict("canonical identity changed")
         now = _timestamp(_now())
         with self.database.transaction() as connection, generation_verification_cache(connection):
@@ -1701,6 +1783,10 @@ class SQLiteAnalyticsProjectionStore:
                 raise ProjectionReconciliationError("activation witness CAS differs")
             if candidate["publication_epoch"] in self._locally_fenced_epochs:
                 raise ProjectionActivationConflict("publication epoch revoked")
+            if (getattr(source_identity_proof, "cut", None) is not None
+                    and self.activation.accepts_cut(creator_account_id, canonical_identity, source_identity_proof) is False):
+                raise ProjectionActivationConflict("source changed during activation")
+            check_cancelled(cancellation_check)
             with generation_retirement_cache(connection):
                 self._retire_active_generation(
                     connection,

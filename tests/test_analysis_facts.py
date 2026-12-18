@@ -115,7 +115,7 @@ async def test_metric_responses_match_base(reference, persisted, monkeypatch):
             return fixture.stores.projections.get(account, canonical_identity=fixture.source.read_identity(account))
 
         monkeypatch.setattr(insights, "active_projection", projection)
-        monkeypatch.setattr(insights, "analytics_runtime", lambda: SimpleNamespace(
+        monkeypatch.setattr(insights, "analytics_runtime", lambda source=None: SimpleNamespace(
             source=fixture.source, pipeline=fixture.pipeline,
         ))
         responses.append([
@@ -334,7 +334,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 44
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 45
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -505,7 +505,7 @@ def test_retirement_keeps_verified_publication(tmp_path, pre_retirement_catalog,
             pipeline.close_projection_storage()
 
 
-@pytest.mark.parametrize("version", (42, 43))
+@pytest.mark.parametrize("version", (42, 43, 44))
 def test_prior_backup_checks_surviving_analysis_facts(tmp_path, pre_retirement_catalog, version):
     from app.persistence.backup import SQLiteBackupError, _verify_database
 
@@ -568,7 +568,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 44
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 45
     finally:
         assert await scheduler.close(timeout=15)
 
@@ -1008,7 +1008,7 @@ def selection(db, generation):
 def copy_selection(db, row, generation):
     fields = dict(row)
     fields["generation_id"] = generation
-    db.execute("INSERT INTO generation_analysis_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(fields.values()))
+    db.execute("INSERT INTO generation_analysis_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(fields.values()))
 
 
 def recompute(db, generation):

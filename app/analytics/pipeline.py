@@ -226,6 +226,7 @@ class AnalyticsPipeline:
             config={
                 "enrichment_config_digest": enrichment_config_digest,
                 "graph_projector": "relationship_graph.v1",
+                "question_facts": "published.v1",
                 "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
                 "timestamp_policy": "aware_utc_stable_source_order",
                 "participant_retention_days": PARTICIPANT_ANALYTICS_MAX_DAYS,
@@ -351,6 +352,9 @@ class AnalyticsPipeline:
     def _source_identity_matches(
         self, account_id: str, identity: CanonicalIdentity, proof: object | None, *, renew=False
     ) -> bool:
+        if getattr(proof, "cut", None) is not None:
+            if self.source.build_still_valid(account_id, identity, proof):
+                return True
         verify = getattr(self.source, "verify_identity_proof", None)
         if proof is not None and callable(verify):
             matched = verify(account_id, identity, proof, **({"renew": True} if renew else {}))
@@ -378,77 +382,85 @@ class AnalyticsPipeline:
             predecessor_reader = getattr(self.projections, "predecessor_update_reuse_prepared", None)
             force = force or full_rebuild
             for attempt in range(1, self.max_revision_retries + 1):
-                check_cancelled(cancellation_check)
-                account = self._capture_source(creator_account_id, cancellation_check)
-                account_identity = snapshot_identity(account)
-                source_proof = getattr(account, "identity_proof", None)
-                check_cancelled(cancellation_check)
-                verified_predecessor = (
-                    not force and callable(predecessor_reader)
-                    and predecessor_reader(creator_account_id, account_identity, self.pipeline_revision,
-                                           self.pipeline_config_digest, self._retention_clock)
-                )
-                current = None
-                if not verified_predecessor:
-                    current = self.projections.get(
-                        creator_account_id,
-                        canonical_identity=account_identity,
+                from contextlib import nullcontext
+                pin = getattr(self.source, "build_snapshot", None)
+                with pin() if self._uses_analysis_facts and callable(pin) else nullcontext():
+                    check_cancelled(cancellation_check)
+                    account = self._capture_source(creator_account_id, cancellation_check)
+                    account_identity = snapshot_identity(account)
+                    source_proof = getattr(account, "identity_proof", None)
+                    check_cancelled(cancellation_check)
+                    verified_predecessor = (
+                        not force and callable(predecessor_reader)
+                        and predecessor_reader(creator_account_id, account_identity, self.pipeline_revision,
+                                               self.pipeline_config_digest, self._retention_clock)
                     )
-                if current is not None and self._expired(current):
-                    self.projections.clear(creator_account_id)
                     current = None
-                existing = current
-                if existing is None and not verified_predecessor and not self._uses_analysis_facts:
-                    existing = self.projections.get(creator_account_id)
-                graph_revision = (None if force else self.graph.partition_revision(
-                    account_ref(creator_account_id)
-                ))
-                if (
-                    not force
-                    and current is not None
-                    and current.source_revision == account.view_revision
-                    and same_pipeline(current.pipeline_revision, self.pipeline_revision)
-                    and not self._needs_roll(current)
-                    and current.pipeline_config_digest
-                    == self.pipeline_config_digest
-                    and graph_revision == account.view_revision
-                ):
-                    return self._candidate(
-                        self._artifact(current, creator_account_id),
-                        creator_account_id=creator_account_id,
-                        canonical_snapshot=account_identity,
-                        source_identity_proof=source_proof,
-                        publication_epoch=publication_epoch,
-                        staged_generation_id=None,
-                        reset_derived=False,
-                        requires_publication=False,
-                        attempts=attempt,
-                    )
+                    if not verified_predecessor:
+                        current = self.projections.get(
+                            creator_account_id,
+                            canonical_identity=account_identity,
+                        )
+                    if current is not None and self._expired(current):
+                        self.projections.clear(creator_account_id)
+                        current = None
+                    existing = current
+                    if existing is None and not verified_predecessor and not self._uses_analysis_facts:
+                        existing = self.projections.get(creator_account_id)
+                    graph_revision = (None if force else self.graph.partition_revision(
+                        account_ref(creator_account_id)
+                    ))
+                    if (
+                        not force
+                        and current is not None
+                        and current.source_revision == account.view_revision
+                        and same_pipeline(current.pipeline_revision, self.pipeline_revision)
+                        and not self._needs_roll(current)
+                        and current.pipeline_config_digest
+                        == self.pipeline_config_digest
+                        and graph_revision == account.view_revision
+                    ):
+                        return self._candidate(
+                            self._artifact(current, creator_account_id),
+                            creator_account_id=creator_account_id,
+                            canonical_snapshot=account_identity,
+                            source_identity_proof=source_proof,
+                            publication_epoch=publication_epoch,
+                            staged_generation_id=None,
+                            reset_derived=False,
+                            requires_publication=False,
+                            attempts=attempt,
+                        )
 
-                reset_derived = force or (
-                    existing is not None
-                    and (
-                        existing.source_revision > account.view_revision
-                        or existing.pipeline_revision != self.pipeline_revision
-                        or existing.pipeline_config_digest
-                        != self.pipeline_config_digest
+                    reset_derived = force or (
+                        existing is not None
+                        and (
+                            existing.source_revision > account.view_revision
+                            or existing.pipeline_revision != self.pipeline_revision
+                            or existing.pipeline_config_digest
+                            != self.pipeline_config_digest
+                        )
                     )
-                )
-                generation = self._next_generation(existing, account.view_revision)
-                next_generation = getattr(
-                    self.projections, "next_projection_generation", None
-                )
-                if existing is None and callable(next_generation):
-                    generation = next_generation(creator_account_id)
-                try:
-                    with self._analysis_reuse(not full_rebuild):
-                        if cancellation_check is None:
-                            artifact = self._build(creator_account_id, account, projection_generation=generation)
-                        else:
-                            artifact = self._build(creator_account_id, account, projection_generation=generation,
-                                                   cancellation_check=cancellation_check)
-                except CanonicalRevisionChanged:
-                    continue
+                    generation = self._next_generation(existing, account.view_revision)
+                    next_generation = getattr(
+                        self.projections, "next_projection_generation", None
+                    )
+                    if existing is None and callable(next_generation):
+                        generation = next_generation(creator_account_id)
+                    try:
+                        with self._analysis_reuse(not full_rebuild):
+                            if cancellation_check is None:
+                                artifact = self._build(creator_account_id, account, projection_generation=generation)
+                            else:
+                                artifact = self._build(creator_account_id, account, projection_generation=generation,
+                                                       cancellation_check=cancellation_check)
+                    except CanonicalRevisionChanged:
+                        continue
+                    publication = {}
+                    if getattr(source_proof, "cut", None):
+                        from app.analytics.query_canonical import capture_removals
+                        publication = dict(source_identity_proof=source_proof,
+                            removals=capture_removals(account.question_db, creator_account_id))
                 check_cancelled(cancellation_check)
                 if not self._source_identity_matches(
                     creator_account_id, account_identity, source_proof
@@ -465,6 +477,7 @@ class AnalyticsPipeline:
                     artifact,
                     creator_account_id=creator_account_id,
                     canonical_identity=account_identity,
+                    **publication,
                     publication_epoch=publication_epoch,
                     cancellation_check=cancellation_check,
                 )
@@ -534,13 +547,18 @@ class AnalyticsPipeline:
             if candidate.requires_publication and projection.pipeline_revision != self.pipeline_revision:
                 raise ProjectionCutChanged()
             if candidate.staged_generation_id is not None:
+                def cancelled():
+                    if projection.pipeline_revision != self.pipeline_revision:
+                        raise ProjectionCutChanged()
+                    return candidate.publication_cancelled is not None and candidate.publication_cancelled()
+
                 startup_count("product_publications")
                 changed = self.projections.publish_generation(
                     candidate.staged_generation_id,
                     creator_account_id=candidate.creator_account_id,
                     canonical_identity=expected_identity,
                     source_identity_proof=candidate.source_identity_proof,
-                    cancellation_check=candidate.publication_cancelled,
+                    cancellation_check=cancelled,
                 )
                 try:
                     verify = getattr(self.source, "verify_identity_proof", None)

@@ -10,10 +10,10 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
   const analytics = useStartupMessage('analytics');
   const inbox = useStartupMessage('inbox');
   const { source, thread, threadPhase } = state;
-  const phaseMessage = threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
+  const phaseMessage = !state.canRun ? analytics ?? state.message : threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
   return (
     <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
-      slotProps={quoteDialogSlots}
+      slotProps={{ ...quoteDialogSlots, paper: { sx: { ...quoteDialogSlots.paper.sx, height: 'calc(100% - 64px)' } } }}
       aria-labelledby="question-source-title" data-journey-state="questions.source">
       <DialogTitle id="question-source-title">Saved message</DialogTitle>
       <DialogContent dividers sx={{ scrollbarGutter: 'stable' }}>

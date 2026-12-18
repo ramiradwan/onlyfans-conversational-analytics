@@ -43,7 +43,7 @@ async def test_creator_rebuild_revalidates_admitted_agent_authority(admitted):
     assert creator.identity.role == "creator"
     runtime.scheduler.canonical_revision.assert_awaited_once_with(ACCOUNT)
     runtime.scheduler.schedule.assert_awaited_once_with(ACCOUNT, 7, retry_failed=True, force=True)
-    runtime.questions.discard.assert_called_once_with(ACCOUNT)
+    runtime.questions.discard.assert_not_called()
 
 
 @pytest.mark.asyncio

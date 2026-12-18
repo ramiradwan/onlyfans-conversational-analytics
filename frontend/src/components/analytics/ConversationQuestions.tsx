@@ -9,7 +9,7 @@ import { activityWeekMs, type QuestionId } from '../../analytics/questionContrac
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
-import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
+import { bridgeTransportStore, type BridgeTransportStore, type TransportListener } from '../../store/transportStore';
 import { Panel } from '../ui';
 import { StartupText } from '../ui/StartupStatus';
 
@@ -36,7 +36,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
     ? chosenTime.value : localMinute(coverageTime);
   const activity = question === 'participant_activity_decline.v1';
   useEffect(() => {
-    const sync = () => questions.actions.setContext(transport.getState());
+    const sync: TransportListener = changes => questions.actions.setContext(transport.getState(), changes);
     const unsubscribe = transport.subscribe(sync);
     sync();
     return () => { unsubscribe(); questions.actions.dispose(); };
@@ -45,11 +45,13 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const busy = state.status === 'running' || state.status === 'loading';
   const pricingUnavailable = state.catalog?.questions.some((item) => item.question === 'pricing_discussions.v1' && !item.enabled);
   const startup = useStartupMessage('analytics');
-  const feedback = startup ?? validation ?? (busy
+  const feedback = startup ?? (!state.canRun ? state.message : validation ?? (busy
     ? state.status === 'running' ? 'Checking saved conversations…' : 'Loading available questions…'
-    : state.message);
-  const feedbackError = !startup && (Boolean(validation) || state.status === 'error');
+    : state.message));
+  const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
   const result = state.result;
+  const throughDate = result && (Date.parse(result.question.cutoff) < Date.parse(result.question.snapshot.derived_at)
+    ? result.question.cutoff : result.question.snapshot.derived_at);
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
   function submit(event: React.FormEvent) {
@@ -82,7 +84,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             label="Question"
             value={question}
             sx={{ maxWidth: 440 }}
-            helperText={pricingUnavailable ? pricingNotice : undefined}
+            helperText={pricingUnavailable ? pricingNotice : ' '}
             onChange={(event) => {
               setQuestion(event.target.value as QuestionId);
               setValidation(null);
@@ -124,7 +126,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             color={feedbackError ? 'error.main' : 'text.secondary'}
             tabIndex={feedback ? 0 : undefined}
             data-question-status="feedback"
-            sx={{ lineHeight: '1.25rem', minHeight: '1.25rem' }}
+            sx={{ lineHeight: '1.25rem', height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}
           >
             {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
           </Typography>
@@ -135,7 +137,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
         {result && <Stack spacing={1.5} data-journey-state="questions.results" aria-live="polite">
-          <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(result.question.cutoff)}.</Typography>
+          <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(throughDate!)}.</Typography>
           {result.question.selection_clipped_by_retention && <Alert severity="info">Messages older than 90 days were not read.</Alert>}
           {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
           {undetermined > 0 && <Alert severity="warning" data-journey-state="questions.undetermined">
@@ -156,7 +158,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
               <TableBody>{result.page.rows.map((row, index) => <TableRow key={row.conversation_ref}>
                 <TableCell><span>Conversation {index + 1}</span>
                   {row.reason !== 'participant_activity_decline' && (
-                    <Typography variant="caption" color="text.secondary" component="p">{row.reason === 'pricing_discussion' ? 'Pricing discussion' : 'No later reply in saved messages'}</Typography>
+                    <Typography variant="caption" color="text.secondary" component="p">{row.reason === 'pricing_discussion' ? 'Pricing discussion' : 'No later reply'}</Typography>
                   )}
                 </TableCell>
                 {row.reason === 'participant_activity_decline'

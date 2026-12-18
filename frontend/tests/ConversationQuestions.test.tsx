@@ -1,5 +1,7 @@
 import { startReadiness } from '../src/services/startupReadiness';
 import { webcrypto } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -7,16 +9,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConversationQuestions } from '../src/components/analytics/ConversationQuestions';
 import { activityWeekMs, parseQuestionResult } from '../src/analytics/questionContract';
+import { formatMessageTime } from '../src/analytics/formatAnalytics';
 import type { QuestionApi } from '../src/services/questionApi';
 import { QuestionApiError } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
+import type { StateDeltaPayload, StateSnapshotPayload } from '../src/protocol';
+import { createBridgeTransportStore, type BridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import { answer, catalog, context, evidence, NOW, thread, limitedQuestions } from './questionFixture';
 
 let controller: QuestionStore;
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto); vi.setSystemTime(NOW); });
 afterEach(() => { cleanup(); controller?.actions.dispose(); vi.useRealTimers(); vi.unstubAllGlobals(); });
-function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () => thread())) {
+function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () => thread()), bridge?: BridgeTransportStore) {
   const api: QuestionApi = { catalog: vi.fn(async () => catalog), answer: vi.fn(async (p) => answer(p)),
     evidence: vi.fn(async () => evidence()), clear: vi.fn(async () => undefined), ...overrides };
   controller = createQuestionStore(api, { getPage });
@@ -25,7 +30,7 @@ function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () =>
   const transport = { getState: () => state, subscribe: (listener: () => void) => {
     listeners.add(listener); return () => { listeners.delete(listener); };
   } };
-  render(<ThemeProvider theme={theme} defaultMode="light"><ConversationQuestions controller={controller} transport={transport} /></ThemeProvider>);
+  render(<ThemeProvider theme={theme} defaultMode="light"><ConversationQuestions controller={controller} transport={bridge ?? transport} /></ThemeProvider>);
   return { api, update: (next: typeof state) => { state = next; listeners.forEach((listener) => listener()); } };
 }
 async function run() {
@@ -34,6 +39,86 @@ async function run() {
   await screen.findByText(/^Messages up to /);
 }
 describe('Conversation questions', () => {
+  it.each(['quote', 'history', 'conversation'])('hides a deleted %s immediately even without an inbox page', async target => {
+    const bridge = createBridgeTransportStore();
+    const file = resolve(process.cwd(), '../shared/fixtures/protocol/v2/state.snapshot.json');
+    const snapshot: StateSnapshotPayload = JSON.parse(readFileSync(file, 'utf8')).payload;
+    const { conversation_id, message_id } = evidence().location;
+    snapshot.creator_account_id = context().creatorAccountId;
+    snapshot.view_revision = 7;
+    snapshot.projection = context().projection;
+    snapshot.conversations[0].conversation_id = conversation_id;
+    bridge.bindAccount(snapshot.creator_account_id);
+    bridge.setConnection('connected');
+    expect(bridge.applySnapshot(snapshot)).toBe(true);
+    function apply(view_revision: number, change: StateDeltaPayload['changes'][number]) {
+      act(() => {
+        expect(bridge.applyDelta({ creator_account_id: snapshot.creator_account_id,
+          view_revision, committed_at: NOW.toISOString(), changes: [change] })).toBe('applied');
+      });
+    }
+    const page = thread();
+    page.items[0].message_id = 'other-visible';
+    const { api } = setup({}, vi.fn(async () => page), bridge);
+    await run();
+    fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Open conversation' }));
+    const history = await within(dialog).findByRole('list', { name: 'Saved messages' });
+    const check = vi.mocked(api.evidence).mockClear();
+    let pass!: () => void;
+    let refuse!: () => void;
+    check.mockImplementationOnce(() => new Promise(resolve => { pass = () => resolve(evidence()); }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { refuse = () => reject(new Error()); }));
+    apply(8, { type: 'message.tail.delete', conversation_id, message_id: 'unrelated' });
+    await waitFor(() => expect(check).toHaveBeenCalledOnce());
+    expect(dialog.contains(history)).toBe(true);
+    apply(9, target === 'conversation' ? { type: 'conversation.delete', conversation_id }
+      : { type: 'message.tail.delete', conversation_id, message_id: target === 'quote' ? message_id : page.items[0].message_id });
+    expect(dialog.querySelector('blockquote, ol')).toBeNull();
+    expect(check.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => pass());
+    expect(dialog.querySelector('blockquote, ol')).toBeNull();
+    await act(async () => refuse());
+    expect(await within(dialog).findByText('We couldn’t open this quote.')).toBeTruthy();
+    expect(dialog.querySelector('blockquote, ol')).toBeNull();
+    expect(controller.getState().result).toBeTruthy();
+  });
+
+  it.each([true, false])('dates the answer by the earlier instant, published first %s', async publishedFirst => {
+    const value = answer();
+    if (!publishedFirst) value.question.snapshot.derived_at = '2026-09-19T13:00:00Z';
+    setup({ answer: async () => value });
+    await run();
+    const instant = publishedFirst ? value.question.snapshot.derived_at : value.question.cutoff;
+    expect(screen.getByText('Messages up to ' + formatMessageTime(instant) + '.')).toBeTruthy();
+    expect(screen.getByText('No later reply')).toBeTruthy();
+  });
+  it('shows startup first and then explains that the app is connecting', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', analytics: 'starting' })));
+    let stop!: () => void;
+    await act(async () => { stop = startReadiness(vi.fn()); });
+    try {
+      setup();
+      act(() => controller.actions.setContext({ ...context(), connection: 'connecting', readModelState: 'loading' }));
+      expect(screen.getByText('Getting your analytics ready…')).toBeTruthy();
+      expect(screen.queryByText(/Questions are unavailable/)).toBeNull();
+    } finally { act(stop); }
+    expect(screen.getByText('Questions are unavailable while the app connects.')).toBeTruthy();
+  });
+  it('clips long errors in the same fixed status row without scrolling', async () => {
+    const message = 'Try a shorter range. '.repeat(30).trim();
+    setup({ answer: async () => { throw new QuestionApiError('error', message); } });
+    const run = screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement;
+    await waitFor(() => expect(run.disabled).toBe(false));
+    const status = document.querySelector<HTMLElement>('[data-question-status]')!;
+    const height = getComputedStyle(status).height;
+    fireEvent.click(run);
+    await screen.findByText(message);
+    expect(document.querySelector('[data-question-status]')).toBe(status);
+    expect(getComputedStyle(status).height).toBe(height);
+    expect(getComputedStyle(status).overflow).toBe('clip');
+  });
   it('announces checking a question only once', async () => {
     setup({ answer: () => new Promise(() => {}) });
     const run = screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement;
@@ -117,6 +202,20 @@ describe('Conversation questions', () => {
     act(() => update({ ...context(), creatorAccountId: 'synthetic-other' }));
     await waitFor(() => expect(screen.queryByText(evidence().text)).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();
+  });
+  it('shows reconnect status even while dates are invalid or changing', async () => {
+    setup(); await run();
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-19' } });
+    fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-09-18' } });
+    const button = screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement;
+    fireEvent.click(button);
+    expect(screen.getByText(/Choose an end date/)).toBeTruthy();
+    act(() => controller.actions.setContext({ ...context(), connection: 'disconnected' }));
+    expect(button.disabled).toBe(true);
+    const notice = 'Questions are unavailable while the app connects.';
+    expect(screen.getByText(notice)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-16' } });
+    expect(screen.getByText(notice)).toBeTruthy();
   });
   it('clears results when dates change and displays invalid-range guidance', async () => {
     setup(); await run();

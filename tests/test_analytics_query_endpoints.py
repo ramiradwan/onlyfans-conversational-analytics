@@ -62,7 +62,7 @@ def ready(stored, tmp_path, monkeypatch):
     scheduler = InProcessProjectionScheduler(pipeline)
     scheduler.request_recovery = AsyncMock()
     runtime = AnalyticsRuntime(source, pipeline, scheduler, resources)
-    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: runtime)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda *args: runtime)
     app = FastAPI()
     app.include_router(insights.router)
     app.dependency_overrides[get_authenticated_account_session] = policy
@@ -165,7 +165,7 @@ def test_production_coverage_survives_publication_without_known_kinds(ready):
     assert page["coverage"]["history"] == "complete"
 
 
-def test_coverage_change_refuses_old_cursor_and_clears_source_links(ready):
+def test_coverage_change_keeps_published_cursor_and_source_links(ready):
     from tests.analytics_coverage_fixture import seed_coverage
 
     with ready.stored.database.transaction() as db:
@@ -176,12 +176,11 @@ def test_coverage_change_refuses_old_cursor_and_clears_source_links(ready):
     reference = first["page"]["rows"][0]["evidence"][0]
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE coverage_members SET history_started_at=NULL WHERE creator_account_id=?", (ACCOUNT,))
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 404
-    assert not ready.resources.evidence._entries
-    stale = ready.client.post("/api/v1/insights/questions", json=plan(page_size=1, cursor=first["next_cursor"]))
-    assert stale.status_code == 503 and "rows" not in stale.json()
-    assert not ready.resources.evidence._entries
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 404
+    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 200
+    pinned = ready.client.post("/api/v1/insights/questions", json=plan(page_size=1, cursor=first["next_cursor"]))
+    assert pinned.status_code == 200 and pinned.json()["page"]["coverage"]["history"] == "complete"
+    ready.pipeline.project_account(ACCOUNT)
+    assert ready.client.post("/api/v1/insights/questions", json=plan()).json()["page"]["coverage"]["history"] == "partial"
 
 
 def test_pricing_gate_is_not_a_query_option(ready):
@@ -348,16 +347,15 @@ def test_real_pagination_and_source_invalidation(ready):
     assert first["page"]["rows"][0]["conversation_ref"] != second.json()["page"]["rows"][0]["conversation_ref"]
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE account_heads SET canonical_revision=8 WHERE creator_account_id=?", (ACCOUNT,))
-    stale = ready.client.post("/api/v1/insights/questions", json=plan(page_size=1, cursor=cursor))
-    assert stale.status_code == 503 and "rows" not in stale.json()
-    ready.scheduler.request_recovery.assert_awaited_with(ACCOUNT, 8)
+    pinned = ready.client.post("/api/v1/insights/questions", json=plan(page_size=1, cursor=cursor))
+    assert pinned.status_code == 200 and pinned.json()["page"] == second.json()["page"]
 
 
-def test_changed_content_without_revision_is_not_a_current_projection(ready):
+def test_changed_content_leaves_published_counts_available(ready):
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='synthetic edited source' WHERE creator_account_id=?", (ACCOUNT,))
     response = ready.client.post("/api/v1/insights/questions", json=plan())
-    assert response.status_code == 503
+    assert response.status_code == 200
     assert "synthetic edited source" not in response.text
 
 
@@ -443,13 +441,13 @@ def test_origin_and_authenticated_account_are_required(ready, monkeypatch):
     assert ready.client.get("/api/v1/insights/questions").status_code == 401
 
 
-def test_source_change_hook_clears_navigation_without_reading(ready, monkeypatch):
+def test_source_change_hook_keeps_unrelated_navigation(ready, monkeypatch):
     from app.analytics import runtime as registry
     ready.client.post("/api/v1/insights/questions", json=plan())
     assert ready.resources.evidence._entries
     monkeypatch.setattr(registry, "_RUNTIMES", {1: SimpleNamespace(questions=ready.resources)})
     registry.invalidate_question_sources(ACCOUNT)
-    assert not ready.resources.evidence._entries
+    assert ready.resources.evidence._entries
     ready.scheduler.request_recovery.assert_not_called()
 
 
@@ -477,8 +475,8 @@ def test_retention_cleanup_notifies_only_accounts_with_expired_sources(tmp_path)
 
 
 def test_refresh_failure_does_not_disclose_storage_errors(ready):
-    with ready.stored.database.transaction() as db:
-        db.execute("UPDATE account_heads SET canonical_revision=8 WHERE creator_account_id=?", (ACCOUNT,))
+    from app.persistence.retention import CreatorVaultRetention
+    CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
     ready.scheduler.request_recovery.side_effect = RuntimeError("synthetic private failure")
     response = ready.client.post("/api/v1/insights/questions", json=plan())
     assert response.status_code == 503
@@ -598,13 +596,10 @@ def test_unsupported_body_encoding_is_refused(ready, headers):
     ready.scheduler.request_recovery.assert_not_called()
 
 
-def test_cold_question_requests_owned_preparation_before_returning_answers(ready):
+def test_cold_question_reads_the_publication_without_preparation(ready):
     ready.source._identity_cache.clear()
     response = ready.client.post("/api/v1/insights/questions", json=plan())
-    assert response.status_code == 503
-    ready.scheduler.request_recovery.assert_awaited_once()
-    assert ready.pipeline.prepare_questions(ACCOUNT, ready.source.account_revision(ACCOUNT))
-    response = ready.client.post("/api/v1/insights/questions", json=plan())
+    ready.scheduler.request_recovery.assert_not_called()
     assert response.status_code == 200, response.text
     assert len(response.json()["page"]["rows"]) == 2
 
@@ -1092,3 +1087,399 @@ def test_budget_stopped_read_outside_an_sql_scope_raises_the_budget_error(lazy_r
             _stopped_read(connection, lambda: now.append(2.0), seen)
     assert seen == ['SQLITE_INTERRUPT']
     assert (store._store is opened, store._needs_recovery, len(told)) == (True, False, 0)
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_published_flow_keeps_question_until_retirement(ready, monkeypatch):
+    from app.analytics.query_reader import _QuestionSession
+
+    first = ready.resources.execute(policy(), plan())
+    before = first.question.snapshot
+    ref = first.page.rows[0].evidence[0]
+    ready.resources._pending_questions = SimpleNamespace(is_pending=lambda _: True)
+    with ready.stored.database.transaction() as db:
+        _append_reply(db)
+    original = _QuestionSession.assert_current
+
+    replacement = ready.pipeline.build_candidate(ACCOUNT)
+
+    def publish(session, snapshot, budget):
+        ready.pipeline.publish_candidate(replacement)
+        original(session, snapshot, budget)
+
+    from app.analytics.errors import ProjectionUnavailable
+    observed = ready.resources.execute(policy(), plan())
+    assert observed.question.snapshot == before and observed.page == first.page
+    assert ready.resources.resolve(policy(), ref).reference == ref
+    with monkeypatch.context() as patch:
+        patch.setattr(_QuestionSession, "assert_current", publish)
+        _question_clock(patch)
+        with pytest.raises(ProjectionUnavailable):
+            ready.resources.execute(policy(), plan())
+    with pytest.raises(EvidenceUnavailable):
+        ready.resources.resolve(policy(), ref)
+    newest = ready.resources.execute(policy(), plan())
+    assert newest.question.snapshot.source_revision == before.source_revision + 1
+    assert newest.page.total_matching_conversations == 1
+
+
+def _append_reply(db):
+    db.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,
+        sender_platform_user_id,text,sent_at,direction,content_hash,winning_stream_epoch,
+        winning_source_seq,updated_at)
+        VALUES (?,'extra','synthetic-chat-a','self','reply',?,'outbound','extra',1,3,?)""",
+        (ACCOUNT, (SOURCE_NOW - timedelta(minutes=5)).isoformat(), SOURCE_NOW.isoformat()))
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_behind_build_publishes_only_its_start_revision(ready, monkeypatch):
+    original = ready.pipeline._build
+    seen = []
+
+    def advance_during_build(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not seen:
+            with ready.stored.database.transaction() as db:
+                _append_reply(db)
+            seen.append(True)
+        return result
+
+    start = ready.source.account_revision(ACCOUNT)
+    monkeypatch.setattr(ready.pipeline, "_build", advance_during_build)
+    candidate = ready.pipeline.build_candidate(ACCOUNT, force=True)
+    assert candidate.source_revision == start and candidate.attempts == 1
+    assert ready.pipeline.publish_candidate(candidate).changed
+    assert ready.resources.execute(policy(), plan()).question.snapshot.source_revision == start
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_scoped_deletion_fences_the_pinned_generation(ready, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.opaque_refs import conversation_ref
+    from app.analytics.query_reader import _QuestionSession
+    from app.persistence.retention import CreatorVaultRetention
+
+    a, b = [plan(filters={"conversation_ref": conversation_ref(ACCOUNT, "synthetic-chat-" + key)})
+            for key in ("a", "b")]
+    ref = ready.resources.execute(policy(), a).page.rows[0].evidence[0]
+    previous = ready.resources.execute(policy(), b)
+    original = _QuestionSession.assert_current
+
+    def delete(session, snapshot, budget):
+        CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+        original(session, snapshot, budget)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_QuestionSession, "assert_current", delete)
+        with pytest.raises(ProjectionUnavailable):
+            ready.resources.execute(policy(), a)
+    with pytest.raises(EvidenceUnavailable):
+        ready.resources.resolve(policy(), ref)
+    for request in (a, plan()):
+        with pytest.raises(ProjectionUnavailable):
+            ready.resources.execute(policy(), request)
+    assert ready.client.get("/api/v1/insights/full").status_code == 503
+    assert ready.resources.execute(policy(), b).page == previous.page
+    ready.pipeline.project_account(ACCOUNT)
+    assert not ready.resources.execute(policy(), a).page.rows
+    assert ready.client.get("/api/v1/insights/full").status_code == 200
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_edit_keeps_counts_and_refuses_old_text_until_replaced(ready):
+    first = ready.resources.execute(policy(), plan())
+    ref = first.page.rows[0].evidence[0]
+    prior = ready.resources.resolve(policy(), ref)
+    before = ready.client.get("/api/v1/insights/full").json()
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE account_messages SET text=? WHERE creator_account_id=? AND message_id=?",
+                   ("changed", ACCOUNT, prior.location.message_id))
+    with pytest.raises(EvidenceUnavailable):
+        ready.resources.resolve(policy(), ref)
+    stale = ready.resources.execute(policy(), plan())
+    assert stale.page == first.page and prior.text not in stale.model_dump_json()
+    with pytest.raises(EvidenceUnavailable):
+        ready.resources.resolve(policy(), stale.page.rows[0].evidence[0])
+    summary = ready.client.get("/api/v1/insights/full")
+    assert summary.status_code == 200 and summary.json() == before
+    ready.pipeline.project_account(ACCOUNT)
+    updated = ready.resources.execute(policy(), plan())
+    assert updated.question.snapshot.source_revision > first.question.snapshot.source_revision
+    current = updated.page.rows[0].evidence[0]
+    assert current.source_version_digest != ref.source_version_digest
+    assert ready.resources.resolve(policy(), current).text == "changed"
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_pinned_expiry_or_restore_at_return(ready, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.query_reader import _QuestionSession
+    from app.persistence.database import finish_canonical_change_record
+
+    original = _QuestionSession.assert_current
+
+    def expire(session, snapshot, budget):
+        ready.resources.clock = lambda: snapshot.retention_due_at
+        original(session, snapshot, budget)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_QuestionSession, "assert_current", expire)
+        with pytest.raises(ProjectionUnavailable):
+            ready.resources.execute(policy(), plan())
+    ready.resources.clock = lambda: NOW
+    with ready.stored.database.transaction() as db:
+        finish_canonical_change_record(db, restored=True)
+    with pytest.raises(ProjectionUnavailable):
+        ready.resources.execute(policy(), plan())
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_cut_roll_during_activation_redoes_the_candidate(ready, monkeypatch):
+    from app.analytics.pipeline import ProjectionCutChanged
+
+    store = ready.stores.projections
+    pipeline = ready.pipeline
+    candidate = pipeline.build_candidate(ACCOUNT, force=True)
+    clock = pipeline._retention_clock
+
+    def advance(stage, generation):
+        if stage == "canonical_completed":
+            monkeypatch.setattr(pipeline, "_retention_clock", lambda: clock() + timedelta(days=1))
+
+    monkeypatch.setattr(store, "crash_hook", advance)
+    with pytest.raises(ProjectionCutChanged):
+        pipeline.publish_candidate(candidate)
+    pipeline.discard_candidate(candidate)
+    retry = pipeline.build_candidate(ACCOUNT, force=True)
+    assert retry.pipeline_revision != candidate.pipeline_revision
+    assert pipeline.publish_candidate(retry).changed
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_deletion_after_build_cannot_activate(ready):
+    from app.analytics.errors import CanonicalRevisionChanged
+    from app.persistence.projection_activation import ProjectionActivationConflict
+    from app.persistence.retention import CreatorVaultRetention
+
+    candidate = ready.pipeline.build_candidate(ACCOUNT, force=True)
+    CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+    with pytest.raises((CanonicalRevisionChanged, ProjectionActivationConflict)):
+        ready.pipeline.publish_candidate(candidate)
+    ready.pipeline.discard_candidate(candidate)
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_findings_survive_rebuild_admission(ready, monkeypatch):
+    import asyncio
+    from app.analytics import nlp_report_read, recurring_mentions, runtime
+
+    owner = AnalyticsRuntime(ready.source, ready.pipeline, ready.scheduler, ready.resources)
+    monkeypatch.setattr(runtime, "analytics_runtime", lambda source: owner)
+    reference = ready.resources.execute(policy(), plan()).page.rows[0].evidence[0]
+
+    assert recurring_mentions.read_report is nlp_report_read.read_report
+
+    def admit(resources, session, budget, query):
+        asyncio.run(runtime.request_projection_rebuild(ACCOUNT, source=ready.source))
+        budget.check()
+        return True
+
+    monkeypatch.setattr(nlp_report_read, "read_report", admit)
+    assert ready.resources.findings(policy(), None)
+    assert ready.resources.resolve(policy(), reference).reference == reference
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_session_change_before_summary_returns(ready, monkeypatch):
+    from app.api import security
+    from app.core.config import settings
+
+    ready.app.dependency_overrides.pop(get_authenticated_account_session)
+    ready.client.cookies.set(settings.bridge_session_cookie_name, "synthetic")
+    active = [policy()]
+    monkeypatch.setattr(security, "connection_runtime_policy", lambda request: active[0])
+    original = insights_service.build_analytics_update
+
+    async def switched(*args):
+        result = await original(*args)
+        active[0] = policy(OTHER)
+        return result
+
+    monkeypatch.setattr(insights_service, "build_analytics_update", switched)
+    assert ready.client.get("/api/v1/insights/full").status_code == 401
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_deletion_during_build_retries_from_clean_snapshot(ready, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+
+    original = ready.pipeline._build
+    attempts = []
+
+    def remove(account, snapshot, **options):
+        attempts.append(snapshot.view_revision)
+        if len(attempts) == 1:
+            CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+        return original(account, snapshot, **options)
+
+    monkeypatch.setattr(ready.pipeline, "_build", remove)
+    candidate = ready.pipeline.build_candidate(ACCOUNT, force=True)
+    assert attempts == [candidate.source_revision - 1, candidate.source_revision]
+    assert ready.pipeline.publish_candidate(candidate).changed
+    assert ready.resources.execute(policy(), plan()).page.total_matching_conversations == 1
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_deletion_during_topic_aggregation(ready, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+    from app.services import insights_service
+
+    original = insights_service._topic_metrics
+
+    def remove(*args):
+        data = original(*args)
+        CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+        return data
+
+    monkeypatch.setattr(insights_service, "_topic_metrics", remove)
+    assert ready.client.get("/api/v1/insights/topics").status_code == 503
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_deletion_blocks_saved_totals(ready):
+    from app.persistence.retention import CreatorVaultRetention
+
+    assert ready.client.get("/api/v1/insights/full").status_code == 200
+    CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+    assert ready.client.get("/api/v1/insights/full").status_code == 503
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("step", ["witness", "evidence"])
+def test_closing_removal_after_last_lookup(ready, monkeypatch, step):
+    _question_clock(monkeypatch)
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.query_reader import _QuestionSession
+    from app.persistence.retention import CreatorVaultRetention
+
+    original = _QuestionSession.assert_current
+    first = ready.resources.execute(policy(), plan(page_size=1))
+    quoted = ready.resources.resolve(policy(), first.page.rows[0].evidence[0])
+    other = "synthetic-m2" if quoted.location.message_id == "synthetic-m1" else "synthetic-m1"
+    removed = []
+
+    def close(session, snapshot, budget):
+        target, method = ((ready.stores.projections.activation, "get") if step == "witness"
+                          else (ready.source, "read_evidence_message"))
+        lookup = getattr(target, method)
+
+        def remove(*args, **kwargs):
+            result = lookup(*args, **kwargs)
+            if not removed:
+                CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, other)
+                removed.append(True)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(target, method, remove)
+            original(session, snapshot, budget)
+
+    monkeypatch.setattr(_QuestionSession, "assert_current", close)
+    with pytest.raises(ProjectionUnavailable):
+        ready.resources.execute(policy(), plan(page_size=1))
+    assert removed
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("activity", [False, True])
+def test_scoped_question_count_keeps_account_deadline(ready, activity):
+    from app.analytics.opaque_refs import conversation_ref
+    from app.persistence.retention import CreatorVaultRetention
+
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE account_messages SET sent_at=? WHERE creator_account_id=? AND message_id=?",
+                   ((SOURCE_NOW - timedelta(hours=5)).isoformat(), ACCOUNT, "synthetic-m1"))
+    ready.pipeline.project_account(ACCOUNT)
+    full = ready.resources.execute(policy(), plan(page_size=1))
+    assert full.next_cursor and full.question.snapshot.source_message_count == 2
+    second = ready.resources.execute(policy(), plan(page_size=1, cursor=full.next_cursor))
+    assert second.question.snapshot == full.question.snapshot
+    CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
+    request = plan(page_size=1, filters={"conversation_ref": conversation_ref(ACCOUNT, "synthetic-chat-b")})
+    if activity:
+        request.update(question="participant_activity_decline.v1", start=(NOW - timedelta(days=14)).isoformat(),
+                       end=NOW.isoformat())
+    scoped = ready.resources.execute(policy(), request).question.snapshot
+    assert scoped.retention_due_at == full.question.snapshot.retention_due_at
+    assert scoped.source_message_count == 1
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("surface", ["question", "quote", "summary", "closing_witness"])
+def test_purged_publication_refuses(ready, monkeypatch, surface):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.opaque_refs import account_ref
+    from app.analytics.query_reader import _QuestionSession
+
+    store = ready.stores.projections
+    store.rollback_retention = 0
+    _question_clock(monkeypatch)
+    first = ready.resources.execute(policy(), plan())
+    before = first.question.snapshot.generation_id
+    replacement = ready.pipeline.build_candidate(ACCOUNT, force=True)
+
+    def replace_generation():
+        ready.pipeline.publish_candidate(replacement)
+        store.collect_garbage(account_ref(ACCOUNT))
+        assert store.database.generation(before) is None
+
+    if surface == "quote":
+        replace_generation()
+        with pytest.raises(EvidenceUnavailable):
+            ready.resources.resolve(policy(), first.page.rows[0].evidence[0])
+    elif surface == "summary":
+        with pytest.raises(ProjectionUnavailable):
+            store.published_read(ACCOUNT, lambda projection: (replace_generation(), projection)[1])
+    else:
+        original = _QuestionSession.assert_current
+
+        get = store.activation.get
+        switched = False
+
+        def replace_after_witness(*args, **kwargs):
+            nonlocal switched
+            witness = get(*args, **kwargs)
+            if not switched:
+                switched = True
+                replace_generation()
+            return witness
+
+        def purge(*args):
+            if surface == "closing_witness":
+                monkeypatch.setattr(store.activation, "get", replace_after_witness)
+            else:
+                replace_generation()
+            original(*args)
+
+        monkeypatch.setattr(_QuestionSession, "assert_current", purge)
+        with pytest.raises(ProjectionUnavailable):
+            ready.resources.execute(policy(), plan())
+        assert switched == (surface == "closing_witness")
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_saved_metrics_during_append(ready):
+    previous = insights_service.saved_metrics(ACCOUNT)
+    assert previous is not None
+    with ready.stored.database.transaction() as db:
+        _append_reply(db)
+    assert insights_service.saved_metrics(ACCOUNT) == previous
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_question_reports_publication_instant(ready):
+    from app.analytics.query_contracts import utc_instant
+    snapshot = ready.resources.execute(policy(), plan()).question.snapshot
+    with ready.stores.database.read() as db:
+        activated, = db.execute("SELECT activated_at FROM projection_generations WHERE generation_id=?",
+                                (snapshot.generation_id,)).fetchone()
+    assert snapshot.derived_at == utc_instant(activated)

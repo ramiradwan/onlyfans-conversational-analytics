@@ -1088,7 +1088,6 @@ class InProcessProjectionScheduler:
                     eligible = (
                         not self._publication_closed.is_set()
                         and self._work.get(creator_account_id) is work
-                        and candidate.source_revision >= work.requested_revision
                     )
                 if eligible:
                     try:

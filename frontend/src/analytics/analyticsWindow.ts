@@ -49,8 +49,8 @@ export function formatCalendarRange(start: string, end: string): string {
 export function analyticsWindowLabel(source: AnalyticsWindowSource): string {
   const window = source.provenance.effective_window;
   if (window.start && window.end) {
-    return `Messages available: ${formatRange(new Date(window.start), new Date(window.end))}`;
+    return `Covers ${formatRange(new Date(window.start), new Date(window.end))}`;
   }
-  if (source.window.scope === 'requested') return 'No messages in these dates';
-  return 'No messages yet';
+  if (source.window.scope === 'requested') return 'No results for these dates';
+  return 'No results yet';
 }
