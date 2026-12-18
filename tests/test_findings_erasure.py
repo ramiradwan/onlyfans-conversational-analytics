@@ -830,6 +830,10 @@ def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_sto
         _seed_previous_catalog(fixture, prior_erasure_store)
     else:
         run_report(fixture)
+        if not whole:
+            # Exercise scan recovery even when the message barrier is tracked.
+            with fixture.stores.database.transaction() as db:
+                db.execute("UPDATE nlp_queue_positions SET initialized=0")
     if whole:
         delete_all(fixture)
     else:

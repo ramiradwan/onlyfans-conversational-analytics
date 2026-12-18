@@ -286,7 +286,8 @@ def test_deletion_fence_follows_transaction_outcome(tmp_path: Path, monkeypatch)
             assert db.deletion_fenced(ACCOUNT)
         raise RuntimeError("synthetic post-commit failure")
 
-    receipt = json.dumps({"target_revision": revision, "account_revision": revision, "store_identity": "synthetic-store"})
+    receipt = json.dumps({"target_revision": revision, "account_revision": revision, "store_identity": "synthetic-store",
+                          "deletion_evidence": ManagedDeletionOperations(db).evidence(ACCOUNT, revision)})
     with monkeypatch.context() as fault:
         fault.setattr(db, "transaction", fail_after_commit)
         with pytest.raises(RuntimeError, match="synthetic post-commit failure"):
