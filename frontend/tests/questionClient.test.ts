@@ -68,7 +68,7 @@ describe('Question client', () => {
     const api = createQuestionApi({ fetcher: async () => new Response(JSON.stringify(catalog)) });
     expect((await api.catalog()).questions[1].enabled).toBe(false);
     const huge = createQuestionApi({ fetcher: async () => new Response('x'.repeat(1_048_577)) });
-    await expect(huge.catalog()).rejects.toThrow("couldn't open");
+    await expect(huge.catalog()).rejects.toThrow('couldn’t open');
   });
 });
 describe('Question calendar windows', () => {

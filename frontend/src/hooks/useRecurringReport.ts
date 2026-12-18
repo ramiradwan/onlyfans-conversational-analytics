@@ -19,20 +19,30 @@ export function useRecurringAccess() {
   const client = useMemo(() => createRecurringMentionsClient(), []);
   const [revision, setRevision] = useState(0);
   const checkAccess = useCallback(() => setRevision(value => value + 1), []);
-  const [pilot, setPilot] = useState<{ scope: string; value: PaidInsightsCapability | null } | null>(null);
+  useEffect(() => {
+    const onReturn = () => { if (!document.hidden) checkAccess(); };
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
+    return () => {
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onReturn);
+    };
+  }, [checkAccess]);
+  const [pilot, setPilot] = useState<{ scope: string; value: PaidInsightsCapability | null; uncertain?: boolean } | null>(null);
   useEffect(() => {
     if (!textAnalysisScopeReady(bridgeTransportStore.getState(), role, account)) return;
     const controller = new AbortController();
     void client.capability(controller.signal).then(value => {
       if (!controller.signal.aborted) setPilot({ scope, value });
     }).catch(() => {
-      if (!controller.signal.aborted) setPilot(previous => previous?.scope === scope && previous.value
-        ? { scope, value: { ...previous.value, can_acquire_preview: false, can_preview: false, can_purchase: false, can_process: false } }
-        : { scope, value: null });
+      if (!controller.signal.aborted) setPilot(previous => ({
+        scope, value: previous?.scope === scope ? previous.value : null, uncertain: true,
+      }));
     });
     return () => controller.abort();
   }, [account, client, revision, role, scope]);
-  return { account, scope, client, access: pilot?.scope === scope ? pilot.value : null, checkAccess };
+  const current = pilot?.scope === scope ? pilot : null;
+  return { account, scope, client, access: current?.value ?? null, checkAccess, uncertain: current?.uncertain };
 }
 
 export function useFindingsScope() {

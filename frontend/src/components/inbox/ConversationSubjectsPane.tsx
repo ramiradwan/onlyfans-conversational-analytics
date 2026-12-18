@@ -6,6 +6,7 @@ import {
   createConversationSubjectsClient, type ConversationSubjectMention, type ConversationSubjectsReport,
 } from '../../analytics/conversationSubjects';
 import { samePublication, type FindingsPublication } from '../../analytics/findingsPublication';
+import { formatDateLabel } from '../../analytics/formatAnalytics';
 import { literalKey, subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { savedPhraseGroupingUnavailable, savedReportReadError } from '../../analytics/recurringMentions';
@@ -21,9 +22,7 @@ type Subject = ConversationSubjectsReport['row_page']['items'][number];
 type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
   readiness: AnalyticsStoreState['publicationStatus'] };
 type SourceSelection = { source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
-const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 const number = new Intl.NumberFormat();
-const formatDate = (at: string) => date.format(new Date(at));
 const nextStatus = {
   none_yet: 'Nothing from you after this in saved messages',
   not_within: 'Nothing from you in the next 20 messages',
@@ -33,7 +32,7 @@ const nextStatus = {
 const unavailableStatus = {
   participant_unavailable: 'The fan for this conversation could not be identified.',
   no_saved_sources: 'No saved messages are available for this conversation.',
-  assessment_incomplete: 'Too few messages have been checked to show what this fan mentioned.',
+  assessment_incomplete: 'Too few messages have been read to show what this fan mentioned.',
   task_not_declared: savedPhraseGroupingUnavailable,
   not_prepared: savedPhraseGroupingUnavailable,
   capacity: savedPhraseGroupingUnavailable,
@@ -284,16 +283,16 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       {subjects.map(row => <Stack data-subject={subjectKey(row.label)} key={row.subject_id} spacing={0.5} sx={{ mb: 1 }}>
         <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.label}</Typography>
         <Typography variant="body2" color="text.secondary">
-          {number.format(row.occurrences)} {row.occurrences === 1 ? 'time' : 'times'} · last {formatDate(row.last_seen)}
+          {number.format(row.occurrences)} {row.occurrences === 1 ? 'time' : 'times'} · last {formatDateLabel(row.last_seen)}
         </Typography>
         <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0 }}>
           {row.mentions.map((mention, index) => {
             const { state, reference: ref } = mention.next;
             const preview = ref ? following.get(evidenceKey(ref)) : undefined;
             return <Box component="li" key={evidenceKey(mention.reference)} sx={{ minWidth: 0, mb: 1 }}>
-              <Button size="small" aria-label={`${mention.literal_key} · ${formatDate(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
+              <Button size="small" aria-label={`${mention.literal_key} · ${formatDateLabel(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
                 onClick={() => void openSource(mention.reference, mention)}>
-                {mention.literal_key} · {formatDate(mention.sent_at)}
+                {mention.literal_key} · {formatDateLabel(mention.sent_at)}
               </Button>
               {ref ? <>
                 <Button size="small" aria-label={`Next from you after ${mention.literal_key} · Quote ${index + 1}`} onClick={() => void openSource(ref)}>Next from you</Button>
@@ -306,8 +305,8 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
         </Box>
       </Stack>)}
       {report?.availability === 'available' && start && (
-        subjects.length === 0 ? <Typography variant="body2">Nothing found in messages read since {formatDate(start)}</Typography>
-          : <Typography variant="body2" color="text.secondary">Covers messages since {formatDate(start)}</Typography>
+        subjects.length === 0 ? <Typography variant="body2">Nothing found in messages read since {formatDateLabel(start)}</Typography>
+          : <Typography variant="body2" color="text.secondary">Covers messages since {formatDateLabel(start)}</Typography>
       )}
       {report?.row_page.has_more && <Button disabled={loading} onClick={() => void showMore()}>{loading ? 'Loading…' : 'Show more'}</Button>}
     </Box>

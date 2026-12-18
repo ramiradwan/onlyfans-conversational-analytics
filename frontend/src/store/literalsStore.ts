@@ -9,7 +9,7 @@ import { literalKey, subjectKey, literalsSnapshot, type LiteralFindings, type Li
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { quoteFailure } from '../services/questionApi';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
 export interface LiteralsState {
   status: 'idle' | 'loading' | 'ready' | 'building' | 'unavailable' | 'error'; binding: string; result: LiteralFindings | null; message: string | null;
   sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
@@ -20,6 +20,9 @@ export const literalsBinding = (baseline: FindingsScope | null, direction: Findi
   JSON.stringify([baseline, direction, conversation, category?.task ?? null, category?.category_id ?? null]);
 export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()) {
   const store = createStore<LiteralsState>(() => ({ ...initial }));
+  let sessionId: string | undefined;
+  let revision: number | undefined;
+  let held = false;
   let selected: LiteralsRequest | null = null; let account: string | null = null; let contextKey = ''; let sequence = 0;
   let controller: AbortController | null = null; let snapshot: string | null = null; let activated = false;
   const abort = () => { sequence += 1; controller?.abort(); controller = null; };
@@ -30,7 +33,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     const prior = store.getState().result;
     const request: LiteralsRequest = { ...selected, row_offset: rowOffset, evidence_offset: evidenceOffset, subject_id: subject, category_id: category };
     const accountId = account; abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ status: 'loading', result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
+    store.setState({ status: 'loading', result: prior && snapshot && prior.row_page.offset === rowOffset ? prior : null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
     try {
       const expected = await expectedAccountRef(accountId); if (!current(id)) return;
       if (expected !== request.baseline.account_ref) throw new Error('Account changed');
@@ -44,15 +47,25 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
       store.setState({ status: 'ready', result, message: null });
     } catch (error) {
       if (current(id)) store.setState({ result: null, status: error instanceof FindingsClientError ? error.state : 'error',
-        message: error instanceof FindingsClientError ? error.message : "We couldn't open these phrases. Try again." });
+        message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these phrases. Try again.' });
     }
   }
   function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null, category: FindingsCategoryFilter | null = null) {
     const binding = literalsBinding(baseline, direction, conversation, category);
-    const key = JSON.stringify([binding, next.creatorAccountId, next.session, next.connection, next.readModelState]);
-    if (key === contextKey) return;
+    const nextSession = next.session?.bridge_session_id;
+    if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
+      && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
+      held = true;
+      return;
+    }
+    const changed = held && revision !== next.projection.canonical_revision;
+    held = false;
+    revision = next.projection.canonical_revision;
+    sessionId = nextSession;
+    const key = JSON.stringify([binding, next.creatorAccountId, nextSession, next.connection, next.readModelState]);
+    if (!changed && key === contextKey) return;
     invalidate(); contextKey = key; snapshot = null; account = next.creatorAccountId;
-    selected = baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
+    selected = !changed && baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
       ? { baseline: structuredClone(baseline), direction, conversation_ref: conversation, category_filter: category ? { ...category } : null,
         row_offset: 0, row_limit: 50, evidence_offset: 0, evidence_limit: 50, subject_id: null, category_id: null, expected_normalization_sha256: null } : null;
     store.setState({ ...initial, binding, status: selected ? 'idle' : 'unavailable', message: selected ? null : 'Phrases are unavailable for this selection.' });
@@ -100,7 +113,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     }
   }
   function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
-  function dispose() { invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
+  function dispose() { held = false; invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, load, pageRows, pageEvidence, selectValue, openSource, showContext, closeSource, invalidate, dispose } };
 }
 export type LiteralsStore = ReturnType<typeof createLiteralsStore>;

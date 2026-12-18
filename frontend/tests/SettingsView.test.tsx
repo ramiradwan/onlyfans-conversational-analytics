@@ -428,7 +428,7 @@ describe('history change reconciliation', () => {
     expect(await screen.findByText(PERMISSION_PURPOSE)).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByRole('button', { name: 'Allow browser access' })).toHaveProperty('disabled', false);
-    expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+    expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
     expect(screen.queryByText('Message history settings changed.')).toBeNull();
     expect(api.update).toHaveBeenCalledOnce();
     expect(api.get).toHaveBeenCalledTimes(2);
@@ -468,7 +468,7 @@ it('keeps an unconfirmed write disabled until a later authoritative revision is 
   fireEvent.click(dialog.getByRole('checkbox', { name: CONSENT_LABEL }));
   vi.useFakeTimers();
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Turn on message history' })));
-  expect(consentDialog().getByText("Your change hasn't been confirmed.")).toBeTruthy();
+  expect(consentDialog().getByText('Your change hasn’t been confirmed.')).toBeTruthy();
   expect(consentDialog().getByRole('button', { name: 'Turn on message history' })).toHaveProperty('disabled', true);
   for (let i = 0; i < 4; i++) await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
   expect(api.get).toHaveBeenCalledTimes(5);
@@ -479,7 +479,7 @@ it('keeps an unconfirmed write disabled until a later authoritative revision is 
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(historySwitch().checked).toBe(true);
-  expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+  expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
   expect(api.update).toHaveBeenCalledOnce();
 });
 
@@ -499,7 +499,7 @@ it('reconciles an already revoked receipt without issuing a second revocation', 
   // Turning off never reopens the consent dialog.
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Message history options' })).toBeNull();
-  expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+  expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
   expect(api.update).not.toHaveBeenCalled();
 });
 
@@ -519,7 +519,7 @@ it('discards an interrupted change when the creator account changes', async () =
   expect((api.update.mock.calls[0] as unknown as [number, unknown, AbortSignal])[2].aborted).toBe(true);
   expect(screen.queryByRole('switch', { name: 'Add older messages', checked: true, hidden: true })).toBeNull();
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+  expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
   expect(api.update).toHaveBeenCalledOnce();
 });
 
@@ -531,7 +531,7 @@ it.each([401, 403, 422])('does not repeat a definite history settings read refus
   render(<ThemeProvider theme={theme}><SettingsView api={api} /></ThemeProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
   expect(api.get).toHaveBeenCalledOnce();
-  expect(screen.getByText("Message history settings couldn't be loaded.")).toBeTruthy();
+  expect(screen.getByText('Message history settings couldn’t be loaded.')).toBeTruthy();
   expect(api.update).not.toHaveBeenCalled();
 });
 
@@ -544,8 +544,8 @@ it('does not lock a definitely refused history change as an unknown write', asyn
   fireEvent.click(dialog.getByRole('checkbox', { name: CONSENT_LABEL }));
   vi.useFakeTimers();
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Turn on message history' })));
-  expect(consentDialog().getByText("The app couldn't change message history settings.")).toBeTruthy();
-  expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+  expect(consentDialog().getByText('The app couldn’t change message history settings.')).toBeTruthy();
+  expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
   expect(consentDialog().getByRole('button', { name: 'Turn on message history' })).toHaveProperty('disabled', true);
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
@@ -599,7 +599,7 @@ describe('history recovery after renderer restart', () => {
     const nextApi = { get: vi.fn().mockResolvedValue(initial), update: vi.fn(), revoke: vi.fn() };
     render(<ThemeProvider theme={theme}><SettingsView api={nextApi} browserApi={browserApi}
       desktopApi={owner.api} recoveryJournal={restarted} /></ThemeProvider>);
-    expect(await screen.findByText("Your previous change wasn't confirmed. These are your current settings.")).toBeTruthy();
+    expect(await screen.findByText('Your previous change wasn’t confirmed. These are your current settings.')).toBeTruthy();
     // Nothing is replayed: history reads as off, and turning it on asks again.
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(historySwitch().checked).toBe(false);
@@ -657,7 +657,7 @@ describe('history recovery after renderer restart', () => {
     expect(api.get).toHaveBeenCalledOnce();
     expect(api.update).not.toHaveBeenCalled();
     expect(api.revoke).not.toHaveBeenCalled();
-    expect(screen.queryByText("Your change hasn't been confirmed.")).toBeNull();
+    expect(screen.queryByText('Your change hasn’t been confirmed.')).toBeNull();
   });
 
   it.each(['policy', 'journey', 'account'] as const)('invalidates stored consent on a changed %s', async changed => {
@@ -730,8 +730,8 @@ it('shows inbox unavailability on a refused history change without uncertain rec
     render(<ThemeProvider theme={theme}><SettingsView api={{ ...api, get }} /></ThemeProvider>);
     const toggle = await screen.findByRole('switch', { name: 'Add older messages' });
     fireEvent.click(toggle);
-    expect(await screen.findByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(await screen.findByText(/couldn’t open your inbox/)).toBeTruthy();
     expect(get).toHaveBeenCalledOnce();
-    expect(screen.queryByText(/change hasn't been confirmed/)).toBeNull();
+    expect(screen.queryByText(/change hasn’t been confirmed/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }
 });

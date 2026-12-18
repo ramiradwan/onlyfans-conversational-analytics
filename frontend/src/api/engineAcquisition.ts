@@ -45,7 +45,7 @@ type Command = 'desktop_engine_acquisition_status' | 'desktop_engine_acquisition
 type Invoke = (command: Command, args?: Record<string, string>) => Promise<unknown>;
 export class EngineAcquisitionError extends Error {
   constructor(readonly kind: 'stale_review' | 'ownership' | 'unavailable') {
-    super('Engine setup could not be verified.');
+    super('We couldn’t confirm setup.');
   }
 }
 function nativeCore() {

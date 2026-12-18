@@ -3,17 +3,16 @@ import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { Panel, SectionHeader, quietNoteSx, useReportedStatus, type SectionStatus } from './ui';
+import { formatFileSize } from '../analytics/formatAnalytics';
 
 import { engineAcquisitionApi, EngineAcquisitionError, type EngineAcquisitionApi, type EngineReview, type EngineSelection, type EngineStatus } from '../api/engineAcquisition';
 
-const ENGINE_STATUS_LABELS = ['Unavailable', 'Needs attention', 'Installed', 'Updating…', 'Not installed'] as const;
-const number = new Intl.NumberFormat();
-const bytes = (value: number) => `${number.format(value)} bytes`;
+const ENGINE_STATUS_LABELS = ['Unavailable', 'Needs attention', 'Installed', 'Installing…', 'Checking…', 'Cancelling…', 'Not installed'] as const;
 const states: Record<EngineStatus['state'], string> = {
-  not_requested: 'Engine installation has not been requested.', checking: 'Checking Engine installation.',
-  acquiring: 'Windows is installing the Engine.', cancelling: 'Cancellation requested. Waiting for Windows.',
-  installed: 'Engine installation verified.', failed: 'Engine installation did not complete.',
-  recovery_pending: 'Engine installation needs attention. Another installation cannot start.',
+  not_requested: 'Installation hasn’t started.', checking: 'Checking installation…',
+  acquiring: 'Windows is installing text analysis.', cancelling: 'Cancellation requested. Waiting for Windows.',
+  installed: 'Installation complete.', failed: 'Installation didn’t finish.',
+  recovery_pending: 'Setup needs attention.',
 };
 type ControlContext = { account: string | null; api: EngineAcquisitionApi; selection: EngineSelection };
 type Fence = { kind: 'ownership'; recovery: { context: ControlContext; operationId: string } | null }
@@ -127,56 +126,54 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
     catch { if (current(signal)) { setError(true); setFence({ kind: 'ownership', recovery: null }); } }
     finally { if (current(signal)) setBusy(false); }
   };
+  const phase = status?.cancel_requested && status.in_flight ? 'cancelling' : status?.state;
   const headerStatus: SectionStatus<(typeof ENGINE_STATUS_LABELS)[number]> = !matches
     ? { label: 'Unavailable', tone: 'error' }
     : !supported || !account
       ? { label: 'Unavailable', tone: 'default' }
       : error
         ? { label: 'Needs attention', tone: 'warning' }
-        : status?.state === 'installed'
-          ? { label: 'Installed', tone: 'success' }
-          : status?.state === 'acquiring' || status?.state === 'cancelling' || busy
-            ? { label: 'Updating…', tone: 'info' }
-            : status?.state === 'failed' || status?.state === 'recovery_pending' || fence !== null
-              ? { label: 'Needs attention', tone: 'warning' }
-              : { label: 'Not installed', tone: 'default' };
+        : phase === 'cancelling' ? { label: 'Cancelling…', tone: 'info' }
+          : phase === 'acquiring' ? { label: 'Installing…', tone: 'info' }
+            : phase === 'checking' || busy ? { label: 'Checking…', tone: 'info' }
+              : phase === 'installed' ? { label: 'Installed', tone: 'success' }
+                : phase === 'failed' || phase === 'recovery_pending' || fence !== null
+                  ? { label: 'Needs attention', tone: 'warning' }
+                  : { label: 'Not installed', tone: 'default' };
   useReportedStatus(onStatus, headerStatus);
-  return <Panel component="section" aria-label="Text analysis Engine" data-journey-state="textanalysis.engine_controls">
+  return <Panel component="section" aria-label="Text analysis setup" data-journey-state="textanalysis.engine_controls">
     <SectionHeader
       icon={<MemoryOutlined />}
-      title="Text analysis Engine"
+      title="Text analysis setup"
       summary="Runs text analysis on this computer."
       status={headerStatus}
       statusLabels={ENGINE_STATUS_LABELS}
     />
-    {!matches ? <Alert severity="error">Engine setup selection could not be verified. No installation was requested.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Engine installation is available in the Windows desktop app.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review Engine installation.</Alert> : <Stack spacing={1.5}>
-      {busy && <Typography role="status" variant="body2" sx={{ color: 'text.secondary' }}>Updating Engine setup status...</Typography>}
-      {error && <Alert severity="error">Engine setup could not be verified. Check status before another request.</Alert>}
-      {fence !== null && <Alert severity="warning">Another installation request is unavailable while ownership or servicing remains unresolved.</Alert>}
-      {status && <Stack role="status" spacing={0.5}>
-        {/* A requested cancellation reads as one even while Windows still reports the transfer. */}
-        <Typography variant="body2">{states[status.cancel_requested && status.in_flight ? 'cancelling' : status.state]}</Typography>
-        {status.deadline_reached && <Typography variant="body2" sx={{ color: 'text.secondary' }}>The time budget was reached. Windows settlement may take longer.</Typography>}
-      </Stack>}
-      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-        <Button size="small" variant="outlined" disabled={busy} onClick={() => { void check(); }}>Check Engine status</Button>
-        <Button size="small" variant="outlined" disabled={busy || !status || Boolean(blocked) || status.state === 'installed'} onClick={() => { void review(); }}>Review Engine installation</Button>
-        {status?.in_flight && <Button size="small" color="error" disabled={busy || status.cancel_requested || !status.operation_id} onClick={() => { void cancel(); }}>Cancel Engine installation</Button>}
+    {!matches ? <Alert severity="error">Setup couldn’t start.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Use the Windows desktop app to set up text analysis.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review the installation.</Alert> : <Stack spacing={1.5}>
+      {error && <Alert severity="error">We couldn’t confirm setup. Check installation status before trying again.</Alert>}
+      {fence !== null && <Alert severity="warning">{status?.in_flight ? 'An earlier setup hasn’t finished. You can’t start another one yet.'
+        : 'You can’t start another installation until the current setup is resolved.'}</Alert>}
+      <Stack spacing={0.5}>
+        <Typography variant="body2" sx={{ lineHeight: '1.25rem', minHeight: { xs: '2.5rem', sm: '1.25rem' } }}>
+          {phase && ['acquiring', 'cancelling'].includes(phase) ? states[phase] : busy ? 'Checking setup…' : phase && states[phase]}
+        </Typography>
+        {status?.deadline_reached && <Typography variant="body2" sx={{ color: 'text.secondary' }}>The app stopped waiting. Windows may still be finishing setup.</Typography>}
       </Stack>
-      {quote?.availability === 'unavailable' && <Alert severity="info" sx={quietNoteSx}>Engine installation isn’t available right now.</Alert>}
+      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', '& > :last-child': { minWidth: '9rem' } }}>
+        <Button size="small" variant="outlined" disabled={busy} onClick={() => { void check(); }}>Check installation status</Button>
+        {status?.in_flight && !fence
+          ? <Button size="small" color="error" disabled={busy || status.cancel_requested || !status.operation_id} onClick={() => { void cancel(); }}>Cancel installation</Button>
+          : <Button size="small" variant="outlined" disabled={busy || !status || Boolean(blocked) || status.state === 'installed'} onClick={() => { void review(); }}>Review installation</Button>}
+      </Stack>
+      {quote?.availability === 'unavailable' && <Alert severity="info" sx={quietNoteSx}>Installation isn’t available right now.</Alert>}
     </Stack>}
     <Dialog open={matches && quote?.availability === 'available' && quote.explicit_selection === selection} onClose={() => setQuote(null)} aria-labelledby="engine-install-review-title">
-      <DialogTitle id="engine-install-review-title">Review Engine installation</DialogTitle>
+      <DialogTitle id="engine-install-review-title">Review installation</DialogTitle>
       <DialogContent data-journey-state="textanalysis.engine_review">{quote?.availability === 'available' && <Stack spacing={1}>
-        <Typography variant="body2">Setup choice: {selection === 'preview' ? 'Preview' : 'Module'}.</Typography>
-        <Typography variant="body2">Engine version: {quote.engine_package_version}</Typography>
-        <Typography variant="body2">Expected complete signed package: {bytes(quote.expected_complete_package_bytes)}</Typography>
-        <Typography variant="body2">Declared installed space budget: {bytes(quote.declared_disk.installed_space_budget_bytes)}</Typography>
-        <Typography variant="body2">Declared temporary space budget: {bytes(quote.declared_disk.temporary_space_budget_bytes)}</Typography>
-        <Typography variant="body2">Declared rollback space budget: {bytes(quote.declared_disk.rollback_space_budget_bytes)}</Typography>
-        <Typography variant="body2">Declared required free space: {bytes(quote.declared_disk.required_free_space_bytes)}</Typography>
+        <Typography variant="body2">Full download size: {formatFileSize(quote.expected_complete_package_bytes)}</Typography>
+        <Typography variant="body2">Free space required: {formatFileSize(quote.declared_disk.required_free_space_bytes)}</Typography>
       </Stack>}</DialogContent>
-      <DialogActions><Button size="small" onClick={() => setQuote(null)}>Back</Button><Button size="small" variant="contained" disabled={busy || Boolean(blocked) || quote?.availability !== 'available'} onClick={() => { void start(); }}>Install reviewed Engine</Button></DialogActions>
+      <DialogActions><Button size="small" onClick={() => setQuote(null)}>Back</Button><Button size="small" variant="contained" disabled={busy || Boolean(blocked) || quote?.availability !== 'available'} onClick={() => { void start(); }}>Install text analysis</Button></DialogActions>
     </Dialog>
   </Panel>;
 }

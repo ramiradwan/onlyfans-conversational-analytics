@@ -133,7 +133,7 @@ it('keeps the popover action pending and shows unavailable when the inbox cannot
     expect(button).toHaveProperty('disabled', true);
     inbox = 'unavailable';
     await act(() => vi.advanceTimersByTimeAsync(1000));
-    expect(view.getByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(view.getByText(/couldn’t open your inbox/)).toBeTruthy();
     expect(view.queryByRole('alert')).toBeNull();
     expect(request.mock.calls.filter(([url]) => url.endsWith('/open'))).toHaveLength(1);
   } finally { stop(); meta.remove(); vi.unstubAllGlobals(); }

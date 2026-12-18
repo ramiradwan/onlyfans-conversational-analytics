@@ -9,7 +9,7 @@ export function StartupText({ message }: { message: string }) {
 }
 
 export function StartupStatus({ message, ...props }: TypographyProps & { message: string | null }) {
-  return <Typography role="status" aria-live="polite" {...props}>
+  return <Typography variant="body2" role="status" aria-live="polite" {...props}>
     {message && <StartupText message={message} />}
   </Typography>;
 }

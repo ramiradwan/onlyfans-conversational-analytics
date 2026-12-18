@@ -164,7 +164,7 @@ describe('companion pairing controls', () => {
     await act(async () => {});
     expect(screen.queryByRole('button', { name: 'Browser extension options' })).toBeNull();
     await click('Browser alert');
-    expect(screen.getByRole('alert').textContent).toBe("Connected extensions couldn't be checked.");
+    expect(screen.getByRole('alert').textContent).toBe('Connected extensions couldn’t be checked.');
   });
 
   it('keeps simultaneous browser and connection-list errors in one feedback region with an explicit scoped retry', async () => {
@@ -189,7 +189,7 @@ describe('companion pairing controls', () => {
     await click('Browser alert');
     const feedback = screen.getByRole('alert');
     expect(feedback.textContent).toContain('The browser extension is not connected right now.');
-    expect(feedback.textContent).toContain("Connected extensions couldn't be checked.");
+    expect(feedback.textContent).toContain('Connected extensions couldn’t be checked.');
     expect(feedback.textContent).not.toContain('private response');
     const retry = screen.getByRole('button', { name: 'Retry checking connected extensions' });
     retry.focus();
@@ -437,7 +437,7 @@ it('shows inbox unavailability when disconnect cannot be admitted', async () => 
     fireEvent.click(screen.getByRole('menuitem', { name: 'Disconnect browser extension' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Disconnect' }));
     await act(() => vi.advanceTimersByTimeAsync(300));
-    expect(screen.getByText(/couldn't open your inbox/)).toBeTruthy();
+    expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
     expect(request).toHaveBeenCalledOnce();
   } finally { stop(); vi.unstubAllGlobals(); }
 });

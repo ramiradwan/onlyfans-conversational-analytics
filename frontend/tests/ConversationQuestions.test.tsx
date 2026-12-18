@@ -31,9 +31,18 @@ function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () =>
 async function run() {
   await waitFor(() => expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Run question' }));
-  await screen.findByText(/Checked /);
+  await screen.findByText(/^Messages up to /);
 }
 describe('Conversation questions', () => {
+  it('announces checking a question only once', async () => {
+    setup({ answer: () => new Promise(() => {}) });
+    const run = screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement;
+    await waitFor(() => expect(run.disabled).toBe(false));
+    const live = document.querySelector('[data-question-status]');
+    fireEvent.click(run);
+    expect(screen.getAllByText('Checking saved conversations…')).toHaveLength(1);
+    expect(document.querySelector('[data-question-status]')).toBe(live);
+  });
   it('compares two fixed weeks, opens the saved source and clears it on an account switch', async () => {
     const { update } = setup({ answer: async (p) => {
       expect(p.question).toBe('participant_activity_decline.v1');
@@ -87,11 +96,12 @@ describe('Conversation questions', () => {
     setup({ answer: async (p) => { const value = answer(p); value.page.rows = []; value.page.undetermined_conversation_count = 1; value.page.total_matching_conversations = 0; return value; } });
     await run();
     expect(screen.getByText(/Reply status could not be determined/)).toBeTruthy();
-    expect(screen.queryByText('No matches in the messages checked.')).toBeNull();
+    expect(screen.getByText('No confirmed matches.')).toBeTruthy();
+    expect(screen.queryByText('No matches in the messages read.')).toBeNull();
   });
   it('shows an honest empty state when no conversations match', async () => {
     setup({ answer: async (p) => { const value = answer(p); value.page.rows = []; value.page.total_matching_conversations = 0; return value; } });
-    await run(); expect(screen.getByText('No matches in the messages checked.')).toBeTruthy();
+    await run(); expect(screen.getByText('No matches in the messages read.')).toBeTruthy();
   });
   it.each(['building', 'unavailable', 'error'] as const)('shows the %s state without old results', async (state) => {
     setup({ answer: async () => { throw new QuestionApiError(state, `Synthetic ${state} message`); } });
@@ -147,7 +157,7 @@ it('keeps question results available for another attempt after a quote timeout',
   expect(controller.getState().result).not.toBeNull();
   expect(controller.getState().source).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText("This quote can't be opened right now.")).toBeTruthy();
+  expect(await screen.findByText('This quote can’t be opened right now.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
 });
 
@@ -176,11 +186,11 @@ it('announces the store for the current conversation read phase', async () => {
   await act(async () => { stop = startReadiness(vi.fn()); });
   try {
     const dialog = within(screen.getByRole('dialog'));
-    expect(dialog.getByText(/couldn't open your analytics/)).toBeTruthy();
+    expect(dialog.getByText(/couldn’t open your analytics/)).toBeTruthy();
     expect(dialog.queryByText('Opening your inbox…')).toBeNull();
     expect(dialog.queryByText('Loading saved messages…')).toBeNull();
     await act(async () => { finish(evidence()); });
     expect(dialog.getByText('Opening your inbox…')).toBeTruthy();
-    expect(dialog.queryByText(/couldn't open your analytics/)).toBeNull();
+    expect(dialog.queryByText(/couldn’t open your analytics/)).toBeNull();
   } finally { act(stop); }
 });

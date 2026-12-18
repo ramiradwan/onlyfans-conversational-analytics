@@ -332,7 +332,7 @@ export function MessageStreamPane({
         ) : messageState?.status === 'error' && messages.length === 0 ? (
           <CenteredState key="error" sx={{ gap: 2 }}>
             <Alert severity="warning" sx={{ minWidth: 0, overflowWrap: 'anywhere', maxHeight: '100%', overflowY: 'auto' }}>
-              {messageState.error ?? "Messages couldn't load. Try again."}
+              {messageState.error ?? 'Messages couldn’t load. Try again.'}
             </Alert>
             <Button onClick={onReloadLatest} variant="outlined">Try again</Button>
           </CenteredState>

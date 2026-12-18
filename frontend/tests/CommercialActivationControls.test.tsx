@@ -483,12 +483,12 @@ describe('native commercial activation', () => {
   it('preserves the optional code after an uncertain outcome without resubmitting on owner updates', async () => {
     const fixture = desktopFixture();
     const code = 'clr1.' + 'A'.repeat(43);
-    const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError("Activation couldn't be confirmed.")) });
+    const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError('Activation couldn’t be confirmed.')) });
     mount(api, fixture.api);
     fireEvent.click(await screen.findByRole('button', { name: 'Use an activation code' }));
     fireEvent.change(screen.getByLabelText('Activation code'), { target: { value: code } });
     fireEvent.click(screen.getByRole('button', { name: 'Activate', exact: true }));
-    await screen.findByText("Activation couldn't be confirmed.");
+    await screen.findByText('Activation couldn’t be confirmed.');
     await act(async () => fixture.publish());
     expect(api.redeem).toHaveBeenCalledExactlyOnceWith(code, expect.any(AbortSignal));
     expect((screen.getByLabelText('Activation code') as HTMLInputElement).value).toBe(code);
@@ -650,7 +650,7 @@ describe('native commercial activation', () => {
     fixture.readiness(null);
     const api = makeApi();
     mount(api, fixture.api);
-    expect(screen.getByText("Activation couldn't be checked.")).toBeTruthy();
+    expect(screen.getByText('Activation couldn’t be checked.')).toBeTruthy();
     await act(async () => fixture.readiness(required));
     expect(screen.getByText('Off')).toBeTruthy();
     expect(api.readiness).not.toHaveBeenCalled();
@@ -677,7 +677,7 @@ describe('native commercial activation', () => {
     const fixture = desktopFixture();
     fixture.readiness({ ...active, analysis_admission: 'blocked' });
     mount(makeApi(), fixture.api);
-    expect(await screen.findByText("New messages aren't being analyzed")).toBeTruthy();
+    expect(await screen.findByText('New messages aren’t being analyzed')).toBeTruthy();
     expect(screen.getByText('Needs attention')).toBeTruthy();
     expect(screen.queryByText('On')).toBeNull();
   });
@@ -830,7 +830,7 @@ it('allows only a different code after a definite code refusal', async () => {
 
 it('never carries an uncertain code into a different creator account', async () => {
   const fixture = desktopFixture();
-  const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError("Activation couldn't be confirmed.")) });
+  const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError('Activation couldn’t be confirmed.')) });
   mount(api, fixture.api);
   fireEvent.click(await screen.findByRole('button', { name: 'Use an activation code' }));
   fireEvent.change(screen.getByLabelText('Activation code'), { target: { value: 'clr1.' + 'A'.repeat(43) } });
@@ -849,7 +849,7 @@ it('never carries an uncertain code into a different creator account', async () 
 
 it('does not promote a separate activation code while a current commercial offer is available', async () => {
   const fixture = withDecision();
-  const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError("Activation couldn't be confirmed.")) });
+  const api = makeApi({ redeem: vi.fn().mockRejectedValue(new CapabilityLicenseApiError('Activation couldn’t be confirmed.')) });
   mount(api, fixture.api);
   expect(await screen.findByRole('button', { name: 'Review offer' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Use an activation code' })).toBeNull();

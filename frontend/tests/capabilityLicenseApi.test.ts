@@ -52,7 +52,7 @@ describe('capability license customer API', () => {
       fetch: request as unknown as typeof fetch,
       getCsrfToken: () => null,
     });
-    await expect(api.redeem(CONTINUATION)).rejects.toThrow("Activation couldn't start on this page.");
+    await expect(api.redeem(CONTINUATION)).rejects.toThrow('Activation couldn’t start on this page.');
     expect(request).not.toHaveBeenCalled();
   });
 
@@ -66,7 +66,7 @@ describe('capability license customer API', () => {
       getCsrfToken: () => 'csrf-token',
     });
 
-    await expect(api.redeem(CONTINUATION)).rejects.toThrow("couldn't be checked");
+    await expect(api.redeem(CONTINUATION)).rejects.toThrow('couldn’t be checked');
   });
 
   it('has only explicit redemption and no readiness fallback transport', () => {
@@ -77,11 +77,11 @@ describe('capability license customer API', () => {
   });
 
   it.each([
-    [410, "Activation couldn't be confirmed."],
-    [404, "Activation couldn't be confirmed."],
+    [410, 'Activation couldn’t be confirmed.'],
+    [404, 'Activation couldn’t be confirmed.'],
     [403, 'could not be verified'],
-    [409, "couldn't be finished with this code"],
-    [503, "Activation couldn't be confirmed."],
+    [409, 'couldn’t be finished with this code'],
+    [503, 'Activation couldn’t be confirmed.'],
   ])('keeps redemption failure %i customer-safe and actionable', async (status, message) => {
     const api = createCapabilityLicenseApi({
       fetch: vi.fn(async () => jsonResponse({ detail: 'internal-provider-detail' }, status)) as unknown as typeof fetch,
@@ -97,7 +97,7 @@ describe('capability license customer API', () => {
     ['redemption_conflict', 409, 'already been used'],
     ['redemption_mismatch', 403, 'different computer or account'],
     ['installation_key_unavailable', 503, 'Quit the app from its tray icon, then open it to try again.'],
-    ['hosted_unavailable', 503, "Activation couldn't be confirmed."],
+    ['hosted_unavailable', 503, 'Activation couldn’t be confirmed.'],
   ])('names the recovery step for the %s refusal', async (detail, status, message) => {
     const api = createCapabilityLicenseApi({
       fetch: vi.fn(async () => jsonResponse({ detail }, status)) as unknown as typeof fetch,

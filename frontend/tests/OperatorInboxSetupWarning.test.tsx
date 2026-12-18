@@ -147,7 +147,7 @@ describe('OperatorInboxView setup state', () => {
       </ThemeProvider>,
     );
 
-    const alert = screen.getByRole('alert');
+    const alert = screen.getByText('History not started').closest('[role="status"]')!;
     expect(alert.textContent).toContain('History not started');
     expect(alert.textContent).toContain('Recent conversations are shown.');
     expect(alert.textContent).not.toMatch(/is off|Turn on|Settings|will/iu);

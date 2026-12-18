@@ -118,7 +118,7 @@ describe('analytics presentation states', () => {
       status: 'unavailable',
       data: null,
       isRefreshing: false,
-      message: "Analytics aren't available for this account yet.",
+      message: 'Analytics aren’t available for this account yet.',
     });
     expect(screen.getByText('Analytics are unavailable')).toBeTruthy();
   });
@@ -150,7 +150,7 @@ describe('analytics presentation states', () => {
       message: 'Check your connection and try again.',
       previousStatus: 'model',
     });
-    expect(screen.getByRole('alert').textContent).toContain("Couldn't refresh");
+    expect(screen.getByRole('alert').textContent).toContain('Couldn’t refresh');
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
   });
 
@@ -163,7 +163,7 @@ describe('analytics presentation states', () => {
       previousStatus: 'baseline',
     });
     const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain("Couldn't refresh");
+    expect(alert.textContent).toContain('Couldn’t refresh');
     expect(alert.textContent).toContain('The early estimates below are still available.');
     expect(screen.queryByText('Early estimates')).toBeNull();
   });
@@ -355,7 +355,9 @@ it('keeps results legible while updating and leaves the date row in place', () =
   analytics({ ...storyAvailableState, isRefreshing: true });
   expect(screen.getByRole('progressbar', { name: 'Refreshing analytics' })).toBeTruthy();
   expect(screen.queryByText('Updating…')).toBeNull();
-  expect(screen.getByText('Your last results are shown below.').getAttribute('role')).toBe('status');
+  expect(screen.getByText('Your last results are shown below.').closest('[aria-busy="true"]')).toBeNull();
+  expect(screen.getByText('Your replies').closest('[aria-busy="true"]')).toBeTruthy();
+  expect(screen.getByText('Your last results are shown below.').closest('[role="status"]')?.getAttribute('role')).toBe('status');
   expect(screen.getByText('Your last results are shown below.').closest('[data-reserved-region]')?.getAttribute('data-reserved-region')).toBe('analytics-notice');
   for (let node: HTMLElement | null = screen.getByText('Your replies'); node; node = node.parentElement) {
     expect(Number(getComputedStyle(node).opacity || 1)).toBe(1);

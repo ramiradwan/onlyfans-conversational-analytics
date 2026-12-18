@@ -5,8 +5,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { nativePasskeyPresentation, openPasskeySettings, passkeyPermissionMessage, passkeyWindow } from '../../shared-setup/passkey-window.js';
 import { savedDataEntry } from '../../shared-setup/saved-data-entry';
 import { requestLocalAssertion, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
+import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
-import { StartupStatus } from '../components/ui/StartupStatus';
+import { ReservedNotice } from '../components/ui/ReservedRegion';
 import { getConfig } from '../config/fastapiConfig';
 import { exportSavedJson } from '../services/savedDataExport';
 import { startupCopy } from '../services/startupCopy';
@@ -251,18 +252,21 @@ export function SavedDataView() {
     <Paper variant="outlined" sx={{ p: { xs: 2, sm: 4 } }}>
       <Stack spacing={2}>
         <Typography component="h1" variant="h4">Saved data</Typography>
+        <ReservedNotice id="saved-data-status" label="Saved data" status={waiting} notice={null}
+          shortStatus={waiting === startupCopy.analytics.starting ? 'Opening results…'
+            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.analytics.unavailable ? 'Can’t open analytics' : 'Can’t open inbox'} />
         {archive ? <>
           <Typography component="h2" variant="h6">Saved messages</Typography>
           {archive.messages.length ? <List aria-label="Saved messages">
-            {archive.messages.map(message => <ListItem key={message.id} disableGutters>
-              <ListItemText primary={message.text || 'Message without text'} secondary={message.sent_at}
+            {archive.messages.map(message => <ListItem key={message.id} disableGutters sx={{ flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' } }}>
+              <ListItemText primary={message.text || 'Message without text'} secondary={formatMessageTime(message.sent_at)}
                 sx={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} />
               <Button color="error" disabled={busy} onClick={() => setConfirming({ message: message.id })}>Delete message</Button>
             </ListItem>)}
           </List> : <Typography>No saved messages.</Typography>}
           {archive.next && <Button disabled={busy} onClick={() => void act('more')}>Show more messages</Button>}
           <Typography component="h2" variant="h6">Saved analysis</Typography>
-          <Stack direction="row" spacing={1}>
+          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
             <Button disabled={busy} onClick={() => void act('metrics')}>View saved metrics</Button>
             <Button disabled={busy} onClick={() => void act('export-metrics')}>Export saved metrics</Button>
           </Stack>
@@ -283,7 +287,7 @@ export function SavedDataView() {
           {shownResult && <Typography component="pre" aria-label="Saved analysis result"
             sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{shownResult}</Typography>}
           {archive.deletion_pending && <Alert severity="info">Deletion still needs to finish on this computer.</Alert>}
-          <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap', gap: 1 }}>
+          <Stack direction={{ xs: 'column', sm: 'row' }} useFlexGap sx={{ flexWrap: 'wrap', gap: 1 }}>
             <Button variant="outlined" disabled={busy} onClick={() => void act('export')}>Export saved data</Button>
             <Button color="error" disabled={busy}
               onClick={() => setConfirming('all')}>{archive.deletion_pending ? 'Finish deletion' : 'Delete saved data'}</Button>
@@ -296,7 +300,6 @@ export function SavedDataView() {
           </Button>
           {permission && nativePresentation && !busy && <Button onClick={() => void openPasskeySettings()}>Open Windows settings</Button>}
         </>}
-        {waiting && <StartupStatus message={waiting} />}
         {notice && <Typography role="status">{notice}</Typography>}
         {session && !archive && lockButton}
         <Link href="/">Back to the dashboard</Link>

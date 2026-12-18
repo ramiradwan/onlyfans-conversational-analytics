@@ -347,7 +347,7 @@ it('keeps internal verification details out of the analytics failure card', asyn
   const store = createAnalyticsStore({ fetchUpdate });
   try {
     await store.getState().actions.activate();
-    expect(store.getState().state).toMatchObject({ status: 'error', message: "We couldn't open these results. Try again." });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: 'We couldn’t open these results. Try again.' });
   } finally { store.getState().actions.deactivate(); }
 });
 

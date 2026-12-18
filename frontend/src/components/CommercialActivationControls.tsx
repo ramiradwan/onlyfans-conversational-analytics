@@ -57,7 +57,7 @@ function dismissIntent(scope: string) {
 }
 
 function safeMessage(error: unknown): string {
-  return error instanceof CapabilityLicenseApiError ? error.message : "Activation couldn't be checked.";
+  return error instanceof CapabilityLicenseApiError ? error.message : 'Activation couldn’t be checked.';
 }
 
 /** Native offer review and explicit consent; readiness remains Brain-owned. */
@@ -120,7 +120,7 @@ export function CommercialActivationControls({
   const previousReviewScope = useRef<string | null>(null);
   const desktop = useSyncExternalStore(onboarding.subscribe, onboarding.getState, onboarding.getState);
   const { value: readiness, checking, availability } = selectAnalysisReadiness(desktop, creatorAccountId);
-  const error = !checking && desktop.connected && availability !== 'current' ? "Activation couldn't be checked." : null;
+  const error = !checking && desktop.connected && availability !== 'current' ? 'Activation couldn’t be checked.' : null;
   const snapshot = desktop.snapshot;
   const ownerCreator = snapshot?.analysis_readiness.creator_account_id;
   const sameCreator = Boolean(ownerCreator && (creatorAccountId === undefined || ownerCreator === creatorAccountId));
@@ -263,7 +263,7 @@ export function CommercialActivationControls({
       if (!controller.signal.aborted) {
         setEntryError(cause instanceof Error && cause.message === 'browser_unavailable'
           ? 'The browser action could not be confirmed.' : action === 'activation.confirm' ? 'Activation could not be confirmed.'
-            : action === 'activation.review' ? "The activation offer couldn't be prepared." : 'Sign-in could not be opened.');
+            : action === 'activation.review' ? 'The activation offer couldn’t be prepared.' : 'Sign-in could not be opened.');
       }
     } finally {
       if (entryOperation.current === controller) {
@@ -314,7 +314,7 @@ export function CommercialActivationControls({
     if (codeOperation.current && (!desktop.connected || codePresentation.current !== reviewScope)) {
       codeOperation.current.abort(); codeOperation.current = null;
       setCodeBusy(false); setCodeUnconfirmed(true);
-      setCodeError("Activation couldn't be confirmed.");
+      setCodeError('Activation couldn’t be confirmed.');
     }
   }, [ownerScope, reviewScope, desktop.connected, ownerCreator, creatorAccountId]);
 
@@ -388,8 +388,8 @@ export function CommercialActivationControls({
                     : decisionStatus === 'unavailable' || activationOutcome?.reason === 'activation_unavailable' || reviewRefused ? 'Full analytics activation could not be prepared.'
                       : unprojectedOperation ? 'Waiting for a desktop action to finish.'
                         : checking && !decision ? 'Checking activation…'
-              : activeButBlocked ? "New messages aren't being analyzed"
-                : activationUnavailable || readiness === null ? "Activation couldn't be checked." : null);
+              : activeButBlocked ? 'New messages aren’t being analyzed'
+                : activationUnavailable || readiness === null ? 'Activation couldn’t be checked.' : null);
   const showOfferDialog = Boolean(offer && offerOpen && sameCreator && !fullReady);
   const showCodeDialog = codeOpen && !fullReady && (codeCreator.current === null
     || ((creatorAccountId === undefined || codeCreator.current === creatorAccountId)

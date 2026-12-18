@@ -2,7 +2,7 @@ import { ThemeProvider } from '@mui/material/styles';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { StatusLine } from '../src/components/ui/ReservedRegion';
+import { ReservedNotice, StatusLine } from '../src/components/ui/ReservedRegion';
 import { theme } from '../src/theme';
 
 afterEach(cleanup);
@@ -53,4 +53,20 @@ describe('StatusLine', () => {
     expect(screen.getByRole('alert').textContent).toBe(fullText);
     expect(screen.queryByRole('button', { name: 'Show details' })).toBeNull();
   });
+});
+
+it('keeps the announcement mounted and returns focus if the notice clears while open', async () => {
+  const panel = (show: boolean) => <ThemeProvider theme={theme}><section><button>Search inbox</button>
+    <ReservedNotice id="inbox-notice" label="Inbox" notice={show ? { title: 'Updating', body: 'Waiting', severity: 'info' } : null} />
+  </section></ThemeProvider>;
+  const x = render(panel(true));
+  const live = screen.getByRole('status');
+  const target = screen.getByRole('button', { name: 'Search inbox' });
+  target.getClientRects = () => [target.getBoundingClientRect()] as unknown as DOMRectList;
+  fireEvent.click(screen.getByRole('button', { name: 'Inbox details' }));
+  await screen.findByRole('dialog');
+  x.rerender(panel(false));
+  await waitFor(() => expect(document.activeElement).toBe(target));
+  expect(screen.getByRole('status')).toBe(live);
+  expect(live.textContent).toBe('');
 });

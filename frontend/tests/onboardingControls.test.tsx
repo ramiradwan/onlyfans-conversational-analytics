@@ -90,14 +90,14 @@ describe('owner-driven onboarding controls', () => {
     render(<ThemeProvider theme={theme}><CommercialActivationControls api={api} onboarding={desktop.api} /></ThemeProvider>);
     await act(async () => {});
     expect(api.readiness).not.toHaveBeenCalled();
-    expect(screen.getByText("New messages aren't being analyzed")).toBeTruthy();
+    expect(screen.getByText('New messages aren’t being analyzed')).toBeTruthy();
     await act(async () => desktop.readiness({ schema: 'ofca-analysis-readiness/v1', commercial_authority: 'active', analysis_admission: 'admitted' }));
-    expect(screen.queryByText("New messages aren't being analyzed")).toBeNull();
+    expect(screen.queryByText('New messages aren’t being analyzed')).toBeNull();
     expect(screen.getByText('On')).toBeTruthy();
     expect(api.readiness).not.toHaveBeenCalled();
     await act(async () => desktop.publish({ connected: false }));
     expect(api.readiness).not.toHaveBeenCalled();
-    expect(screen.queryByText("New messages aren't being analyzed")).toBeNull();
+    expect(screen.queryByText('New messages aren’t being analyzed')).toBeNull();
     expect(screen.getByText('Activation status could not be received.')).toBeTruthy();
   });
 

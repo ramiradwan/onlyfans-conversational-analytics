@@ -171,11 +171,11 @@ it('returns to starting on a message read and repeats the read only after readin
 it('uses unavailable copy only for a reported failure and recovers from it', async () => {
   stores = { inbox: 'unavailable', analytics: 'unavailable' };
   await open();
-  status("We couldn't open your inbox. Quit the app from its tray icon, then open it to try again.");
-  const heading = screen.getByRole('heading', { name: "We couldn't open your analytics." });
+  status('We couldn’t open your inbox. Quit the app from its tray icon, then open it to try again.');
+  const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
   const region = heading.closest('[role="status"][aria-live="polite"]');
   expect(region?.textContent).toContain('Quit the app from its tray icon, then open it to try again.');
-  status("We couldn't open your report. Quit the app from its tray icon, then open it to try again.", 2);
+  status('We couldn’t open your report. Quit the app from its tray icon, then open it to try again.', 2);
   expect(sockets).toHaveLength(0);
   stores = { inbox: 'ready', analytics: 'ready' };
   await advance(8000);
@@ -324,8 +324,8 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
       void createMessageApi().getPage({ conversationId: 'sample', signal: abort.signal }).catch(() => null);
     }
     await advance();
-    status(analyticsFailure ? "We couldn't open your analytics."
-      : "We couldn't open your inbox. Quit the app from its tray icon, then open it to try again.");
+    status(analyticsFailure ? 'We couldn’t open your analytics.'
+      : 'We couldn’t open your inbox. Quit the app from its tray icon, then open it to try again.');
     expect(screen.queryByText(detail)).toBeNull();
     abort.abort();
     await advance(2000);

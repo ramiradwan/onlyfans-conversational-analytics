@@ -61,7 +61,7 @@ const EXTENSION_ISSUES: Record<Exclude<ExtensionConnection, 'connected'>, Status
   },
   settings_problem: {
     title: 'Browser extension needs attention',
-    detail: "It couldn't apply your latest settings, so new messages may be delayed.",
+    detail: 'It couldn’t apply your latest settings, so new messages may be delayed.',
     severity: 'warning',
   },
 };
@@ -94,8 +94,8 @@ export function protocolErrorText(error: Pick<ProtocolErrorPayload, 'code' | 'fa
   if (classification === 'authentication_required') return 'Your session ended. Sign in to continue.';
   if (classification === 'version_incompatible') return 'The app and this page use different versions.';
   return error.fatal
-    ? "The app couldn't continue the connection."
-    : "We couldn't open the latest update.";
+    ? 'The app couldn’t continue the connection.'
+    : 'We couldn’t open the latest update.';
 }
 
 /** True until the creator has started message history for the first time. */

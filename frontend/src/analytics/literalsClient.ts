@@ -49,7 +49,7 @@ export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: (
       if (!response.ok) {
         const code = value && typeof value === 'object' && 'detail' in value && value.detail && typeof value.detail === 'object' && 'code' in value.detail ? value.detail.code : null;
         if (code === 'analytics_projection_building') throw new FindingsClientError('building', 'Phrases aren’t ready yet. Try again.');
-        if (code === 'analytics_literals_invalid') throw new FindingsClientError('error', "We couldn't open the saved phrases. Try again.");
+        if (code === 'analytics_literals_invalid') throw new FindingsClientError('error', 'We couldn’t open the saved phrases. Try again.');
         if (response.status === 401 || response.status === 403) throw new FindingsClientError('unavailable', 'Your session changed. Reload the app to sign in again.');
         if (response.status === 503) throw new FindingsClientError('unavailable', 'Phrases are unavailable for these messages.');
         throw new FindingsClientError('error', 'Phrases could not be loaded. Check your filters and try again.');

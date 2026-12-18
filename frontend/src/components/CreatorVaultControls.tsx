@@ -99,7 +99,7 @@ export function CreatorVaultControls({
       },
       () => {
         if (controller.signal.aborted) return;
-        setError("Stored message settings couldn't be loaded. Reload the page to try again.");
+        setError('Stored message settings couldn’t be loaded. Reload the page to try again.');
         setLoading(false);
       },
     );
@@ -119,8 +119,8 @@ export function CreatorVaultControls({
       }
     } catch {
       setError(command.action.startsWith('delete_')
-        ? "Messages couldn't be deleted. Try again."
-        : "Your change couldn't be saved. Try again.");
+        ? 'Messages couldn’t be deleted. Try again.'
+        : 'Your change couldn’t be saved. Try again.');
     } finally {
       setBusy(false);
     }
@@ -140,7 +140,7 @@ export function CreatorVaultControls({
       });
       setNotice(result.status === 'complete' ? 'Messages deleted.' : null);
     } catch {
-      setError("Deleting couldn't be finished. Try again.");
+      setError('Deleting couldn’t be finished. Try again.');
     } finally {
       setBusy(false);
     }
@@ -164,7 +164,7 @@ export function CreatorVaultControls({
       );
     } catch {
       if (controller.signal.aborted) return;
-      setError("Your messages couldn't be downloaded. Try again.");
+      setError('Your messages couldn’t be downloaded. Try again.');
     } finally {
       download.current = null;
       setBusy(false);
@@ -275,7 +275,7 @@ export function CreatorVaultControls({
               {startup ? <StartupStatus message={startup} /> : <StatusLine
                 id="vault-feedback"
                 tone={error ? 'error' : 'secondary'}
-                text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? "Deleting isn't finished. The messages are gone, but some of your numbers still include them." : null)}
+                text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? 'Deleting isn’t finished. The messages are gone, but some of your numbers still include them.' : null)}
               />}
             </Box>
             {api.retryDeletion && status?.deletion_operation && (

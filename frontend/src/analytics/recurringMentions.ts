@@ -121,8 +121,8 @@ export function parseRecurringReport(value: unknown, request: RecurringReportReq
 
 export class ReportPublicationChanged extends Error {}
 
-export const savedPhraseGroupingUnavailable = "We can't show phrases for this report.";
-export const savedReportReadError = "We couldn't open the saved report.";
+export const savedPhraseGroupingUnavailable = 'We can’t show phrases for this report.';
+export const savedReportReadError = 'We couldn’t open the saved report.';
 
 const changedPublication = z.object({ detail: z.object({ code: z.literal('report_publication_changed') }) });
 
@@ -137,7 +137,7 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
     async capability(signal: AbortSignal): Promise<PaidInsightsCapability | null> {
       // Access determines which report to show while the data is opening.
       const response = await get('/api/v1/nlp/paid-insights', signal, true);
-      if (response.status === 404) return null;
+      if (response.status === 401 || response.status === 403 || response.status === 404) return null;
       check(response.ok);
       return paidInsightsCapability.parse(await readBoundedFindingsJson(response));
     },

@@ -34,7 +34,6 @@ import { conversationLatestMessage } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { BoundedSummary, ReservedValue } from '../ui/ReservedRegion';
-import { LoadingDot } from '../ui/Skeletons';
 
 const Pane = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.paper,
@@ -171,14 +170,11 @@ export function ChatListPane({
           Conversations
         </Typography>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          {isLoading && <LoadingDot />}
           <Typography
             variant="caption"
             sx={{ visibility: hideCounts ? 'hidden' : undefined, color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}
           >
-            {isLoading ? (
-              <ReservedValue id="chat-count" value={undefined} />
-            ) : hasActiveFilters ? (
+            {isLoading ? null : hasActiveFilters ? (
               `${filteredConversations.length} of ${conversations.length}`
             ) : (
               <ReservedValue id="chat-count" value={conversations.length} />

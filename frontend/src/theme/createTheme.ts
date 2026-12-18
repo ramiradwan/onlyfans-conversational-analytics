@@ -40,7 +40,7 @@ function buildPalette(scheme: SchemeTokens, contrastThreshold: number): PaletteO
     accent: scheme.legacy.accent,
     calm: scheme.legacy.calm,
     success: scheme.feedback.success,
-    warning: scheme.feedback.warning,
+    warning: { ...scheme.feedback.warning, ...componentTokens.statusWarning[scheme === semanticIntents.dark ? 'dark' : 'light'] },
     error: scheme.feedback.error,
     info: scheme.feedback.info,
     measurement: scheme.measurement,
