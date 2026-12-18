@@ -162,13 +162,16 @@ class AnalyticsQuestionService:
                 ):
                     raise StaleQuestionCursor()
                 clean_plan = plan.model_copy(update={"cursor": None, "cutoff": cutoff})
+                retention_cutoff = historical_retention_cutoff(now)
+                projection_cutoff = getattr(session, "projection_cutoff", None)
+                if projection_cutoff is not None:
+                    retention_cutoff = max(retention_cutoff, projection_cutoff)
                 resolved = ResolvedQuestion(
                     plan=clean_plan,
                     account_ref=account,
                     cutoff=cutoff,
-                    retention_cutoff_exclusive=historical_retention_cutoff(now),
-                    selection_clipped_by_retention=plan.start
-                    <= historical_retention_cutoff(now),
+                    retention_cutoff_exclusive=retention_cutoff,
+                    selection_clipped_by_retention=plan.start <= retention_cutoff,
                     definition_digest=registration.definition_digest,
                     snapshot=snapshot,
                 )

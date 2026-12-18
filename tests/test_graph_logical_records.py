@@ -61,7 +61,18 @@ EXCLUDED = {"old", "boundary", "m003"}
 REFERENCE = Path(__file__).with_name("fixtures") / "graph_logical_records.json"
 
 
-def source_rows():
+class FrozenGraphPipeline(AnalyticsPipeline):
+    """Keep the original evaluation cut and revision for byte comparisons with BASE."""
+
+    def _build_cutoff(self):
+        return CUTOFF
+
+    @property
+    def pipeline_revision(self):
+        return self._base_revision
+
+
+def source_rows(*, frozen=False):
     long = [("old", CUTOFF - timedelta(microseconds=1), PROSE[0]),
             ("boundary", CUTOFF, PROSE[0])]
     for index in range(263):
@@ -70,7 +81,7 @@ def source_rows():
         if index == 3:
             at = FIRST + timedelta(minutes=2)
         long.append((f"m{index:03}", at, PROSE[index % len(PROSE)]))
-    return {
+    rows = {
         ACCOUNT: {
             LONG: ("gardener", long),
             "workshop": ("gardener", [("first", FIRST, PROSE[0]), ("last", FIRST + timedelta(hours=5), PROSE[1])]),
@@ -80,6 +91,13 @@ def source_rows():
         OTHER: {LONG: ("gardener", [("m000", FIRST, PROSE[0]), ("m001", NOW, PROSE[7])])},
         EMPTY: {},
     }
+    if not frozen:
+        # Keep the same eligible messages when exercising the current UTC selector.
+        for chats in rows.values():
+            for _, messages in chats.values():
+                messages[:] = [(key, at + timedelta(hours=12) if FIRST <= at < NOW else at, text)
+                               for key, at, text in messages]
+    return rows
 
 
 @pytest.fixture(scope="module")
@@ -90,8 +108,9 @@ def reference(tmp_path_factory):
 def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", **pipeline_options):
     owned = layout == "owned"
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
+    pipeline_type = FrozenGraphPipeline if rows is None else AnalyticsPipeline
     if rows is None:
-        rows = source_rows()
+        rows = source_rows(frozen=True)
     now = NOW.isoformat()
     with repositories.database.transaction() as db:
         for account, conversations in rows.items():
@@ -139,8 +158,8 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
         projections = RetentionBoundSQLiteAnalyticsProjectionStore(database, clock=lambda: NOW, **options)
         stores = AnalyticsStores(projections, projections.graph, database)
     try:
-        pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
-        caller = AnalyticsPipeline(source, clock=lambda: NOW) if owned else None
+        pipeline = pipeline_type(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
+        caller = pipeline_type(source, clock=lambda: NOW) if owned else None
         artifacts = {}
         for account in rows if project else ():
             if caller is None:
@@ -644,8 +663,12 @@ def incremental_signature(path, *, insertion):
         observed = [analyzer.calls - previous for analyzer, previous in zip(fixture.analyzers, calls, strict=True)]
         limit = 2 if insertion else 1
         assert all(0 < count <= limit for count in observed), observed
+        # Recompute the historical signature without the new cut in the revision.
+        projection = artifact.projection.model_copy(update={"pipeline_revision": fixture.pipeline._base_revision})
+        projection.pipeline_identity_digest = pipeline_identity_digest(projection)
+        projection.projection_digest = projection_digest(projection)
         return {"graph": graph_signatures(artifact.nodes, artifact.edges),
-                "projection": projection_signatures(artifact.projection)}
+                "projection": projection_signatures(projection)}
     finally:
         cleanup(fixture)
 

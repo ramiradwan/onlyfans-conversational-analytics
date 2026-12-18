@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
+from app.analytics.historical_derivation import published_cutoff, same_pipeline
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionResultInvalid
 
@@ -22,9 +23,9 @@ class PublishedQuestionReader:
         if read is None:
             raise ProjectionUnavailable(reason_code="analytics_question_store_unavailable")
         snapshot, revision, config = read(self.account, scope.identity, budget)
-        if revision != self.pipeline_revision or config != self.config_digest:
+        if not same_pipeline(revision, self.pipeline_revision) or config != self.config_digest:
             raise ProjectionUnavailable(reason_code="analytics_question_pipeline_changed")
-        return snapshot
+        return snapshot, published_cutoff(revision)
 
     @contextmanager
     def open(self, partition, budget):
@@ -57,8 +58,9 @@ class PublishedQuestionReader:
 
 
 class _QuestionSession:
-    def __init__(self, owner, scope, snapshot, publication_read=None):
-        self.owner, self.scope, self.snapshot = owner, scope, snapshot
+    def __init__(self, owner, scope, publication, publication_read=None):
+        self.owner, self.scope = owner, scope
+        self.snapshot, self.projection_cutoff = publication
         self.publication_read = publication_read
 
     def assert_current(self, snapshot, budget):
@@ -66,7 +68,7 @@ class _QuestionSession:
         if callable(close_cursors):
             close_cursors()
         self.scope.check(budget)
-        if self.owner.publication(self.scope, budget, self.publication_read) != snapshot:
+        if self.owner.publication(self.scope, budget, self.publication_read) != (snapshot, self.projection_cutoff):
             raise ProjectionUnavailable(availability="building")
         self.scope.check(budget)
 

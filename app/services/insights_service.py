@@ -16,6 +16,7 @@ from app.analytics.errors import (
     ProjectionStorageUnavailable,
     ProjectionUnavailable,
 )
+from app.analytics.historical_derivation import historical_retention_cutoff, same_pipeline
 from app.analytics.metrics import (
     CONVERSATION_METRICS_PROVENANCE,
     PRIORITY_SCORE_PROVENANCE,
@@ -414,7 +415,7 @@ def _projection_is_current(
     return bool(
         projection is not None
         and projection.source_revision == source_revision
-        and projection.pipeline_revision == runtime.pipeline.pipeline_revision
+        and same_pipeline(projection.pipeline_revision, runtime.pipeline.pipeline_revision)
         and projection.pipeline_config_digest
         == runtime.pipeline.pipeline_config_digest
     )
@@ -679,8 +680,13 @@ async def build_analytics_update(
     *,
     source: CanonicalReadModelSource | None = None,
 ) -> AnalyticsUpdate:
+    runtime = analytics_runtime() if source is None else analytics_runtime(source)
     projection = await active_projection(creator_account_id, source=source)
-    return _analytics_update_from_projection(projection, start_date, end_date)
+    result = _analytics_update_from_projection(projection, start_date, end_date)
+    first = projection.creator_metrics.active_from
+    if first is not None and first <= historical_retention_cutoff(runtime.pipeline._retention_clock()):
+        raise ProjectionUnavailable(reason_code="analytics_projection_expired")
+    return result
 
 
 def _conversations_from_snapshot(

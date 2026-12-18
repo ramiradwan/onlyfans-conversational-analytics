@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -11,6 +11,7 @@ from app.models.analytics import AnalyticsProjection
 
 
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
+ROLL_LEAD = timedelta(hours=1)
 HISTORICAL_DERIVATION_SCHEMA = "historical-derivation.v1"
 RETENTION_BASIS = "canonical_message_sent_at"
 
@@ -69,6 +70,33 @@ class HistoricalDerivationProvenance(BaseModel):
         if self.retention_due_at != expected_due:
             raise ValueError("historical_derivation_retention_due_invalid")
         return self
+
+
+def projection_boundary(now: datetime) -> datetime:
+    """First UTC midnight strictly after the preparation interval."""
+    return (_utc(now) + ROLL_LEAD).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+
+def published_cutoff(revision: str) -> datetime | None:
+    """Read the exact UTC cut recorded by a daily publication."""
+    _, marker, day = revision.rpartition("+cut.")
+    if marker:
+        try:
+            parsed = date.fromisoformat(day)
+            if parsed.isoformat() == day:
+                return datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def pipeline_rules(revision: str) -> str:
+    return revision.rpartition("+cut.")[0] if published_cutoff(revision) is not None else revision
+
+
+def same_pipeline(stored: str, expected: str) -> bool:
+    """Allow a still-valid publication from the preceding cut or an earlier build."""
+    return stored == expected or pipeline_rules(stored) == pipeline_rules(expected)
 
 
 def historical_retention_cutoff(derived_at: datetime) -> datetime:
