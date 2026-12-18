@@ -733,10 +733,126 @@ def _reader(x, tmp_path, monkeypatch, *, authentication=None):
             assert db.in_transaction and state['account_ref'] == account_ref(ACCOUNT)
             assert selected.profile == x.profile
             interrupt()
+            assert db.execute('SELECT publication_id FROM nlp_report_state WHERE account_ref=?',
+                              (account_ref(ACCOUNT),)).fetchone()[0] == state['publication_id']
             return state['publication_id']
         return read(resources, policy, QuestionBudget(QuestionLimits(wall_clock_ms=10000)), query)
 
     return publication, identity
+
+
+def test_report_reads_committed_cut_while_maintenance_owns_store(env, tmp_path, monkeypatch):
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+
+    x = env()
+    maintained(x, x.cut)
+    owner = LazySQLiteAnalyticsProjectionStore(
+        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
+        canonical_identity_reader=x.f.source.read_identity,
+    )
+    owner.ensure_ready()
+    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    first = publication()
+
+    class HeldLock:
+        def acquire(self, **kwargs):
+            pytest.fail('published report read tried to acquire the lifecycle lock')
+
+    try:
+        with owner.lifecycle_store() as store, store.database.transaction() as writer:
+            writer.execute('UPDATE nlp_report_state SET complete=0 WHERE account_ref=?', (account_ref(ACCOUNT),))
+            with monkeypatch.context() as held:
+                held.setattr(owner, '_lock', HeldLock())
+                assert publication() == first
+            writer.rollback()
+        assert publication() == first
+    finally:
+        owner.close()
+
+
+def test_report_reads_one_cut_during_publication(env, tmp_path, monkeypatch):
+    from app.analytics import nlp_report_read as read
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+
+    x = env()
+    maintained(x, x.cut)
+    owner = LazySQLiteAnalyticsProjectionStore(
+        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
+        canonical_identity_reader=x.f.source.read_identity,
+    )
+    owner.ensure_ready()
+    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    database = owner.database
+    previous = publication()
+    next_id = uuid4().hex
+    report_state = read._report_state
+
+    def publish(db, ref, canonical, now):
+        result = report_state(db, ref, canonical, now)
+        with database.transaction() as writer:
+            writer.execute('UPDATE nlp_report_state SET publication_id=? WHERE account_ref=?', (next_id, ref))
+        return result
+
+    try:
+        with monkeypatch.context() as concurrent:
+            concurrent.setattr(read, '_report_state', publish)
+            assert publication() == previous
+        assert publication() == next_id
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize('field', ['store_id', 'user_version'])
+def test_report_refuses_live_identity_change_after_snapshot(env, tmp_path, monkeypatch, field):
+    from app.analytics.nlp_report_read import ReportReadUnavailable
+    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+
+    x = env()
+    maintained(x, x.cut)
+    owner = LazySQLiteAnalyticsProjectionStore(
+        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
+        canonical_identity_reader=x.f.source.read_identity,
+    )
+    owner.ensure_ready()
+    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    database = owner.database
+
+    def change_identity():
+        with database.transaction() as writer:
+            if field == 'store_id':
+                writer.execute('UPDATE projection_store_identity SET store_id=?', (uuid4().hex,))
+            else:
+                version = writer.execute('PRAGMA user_version').fetchone()[0]
+                writer.execute(f'PRAGMA user_version={version + 1}')
+
+    try:
+        assert publication()
+        with pytest.raises(ReportReadUnavailable):
+            publication(change_identity)
+    finally:
+        owner.close()
+
+
+def test_deletion_during_report_read_refuses_prior_cut(env, tmp_path, monkeypatch):
+    from app.analytics.nlp_report_read import ReportReadUnavailable
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    assert publication()
+    message_id = MESSAGES[0][1]
+    retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+
+    with pytest.raises(ReportReadUnavailable) as error:
+        publication(lambda: retention.delete_message(ACCOUNT, message_id))
+    assert error.value.code == 'report_canonical_changed'
+    with pytest.raises(ReportReadUnavailable):
+        publication()
 
 
 @contextmanager
@@ -1471,6 +1587,7 @@ IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', '
             'analytics_change_heads', 'analytics_dirty_scopes', 'analytics_change_limits', 'analytics_change_selection_order'}
 READ_GUARDS = {'knowledge_meter', 'knowledge_retiring'}
 NO_INPUT = {
+    'canonical_change_epochs', 'canonical_change_record', 'canonical_change_unpublished',
     'account_coverage_heads', 'analytics_insert_notes', 'analytics_projection_activation_intents',
     'analytics_projection_publication_epochs', 'analytics_projection_witness_sequences',
     'analytics_source_tokens', 'archive_membership', 'archive_policies', 'canonical_capacity',
@@ -2233,6 +2350,27 @@ def test_last_reference_delete_does_not_scan_other_findings(tmp_path):
             _, steps = _measured_sqlite(db, lambda: db.execute(
                 'DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=?', (ref, message)))
             assert db.execute('SELECT 1 FROM nlp_subjects WHERE id=?', (target,)).fetchone() is None
+            measured.append(steps)
+    assert max(measured) <= 1.25 * min(measured), measured
+
+
+def test_full_report_uses_maintained_assessment_counts(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_read_projection import report_coverage
+    from datetime import datetime, timezone
+
+    measured = []
+    for size in (1_000, 5_000):
+        with ProjectionsDatabase(tmp_path / f'coverage-{size}.sqlite3').transaction() as db:
+            ref = _synthetic_subjects(db, size)
+            db.execute("DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id='m-000000'", (ref,))
+            window = ('s.account_ref=:account', {'account': ref})
+            (counts, span), steps = _measured_sqlite(db, lambda: report_coverage(db, window, _profile(), True))
+            assert {task: count['complete_messages'] for task, count in counts.items()} == {
+                'concept_mentions': size - 1, 'message_topics': size - 1,
+            }
+            assert span.start == datetime.fromtimestamp(1, timezone.utc)
+            assert span.end == datetime.fromtimestamp(size - 1, timezone.utc)
             measured.append(steps)
     assert max(measured) <= 1.25 * min(measured), measured
 

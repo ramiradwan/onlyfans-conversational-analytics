@@ -2729,7 +2729,7 @@ async def test_rebuild_sanitizes_repository_and_validation_failures(
         "sqlite", canonical_path=database_path
     )
     payload = await seed(repositories, "creator-beta")
-    with encrypted_canonical_connection(database_path) as connection:
+    with repositories.database.transaction() as connection:
         # account_messages.direction has a CHECK constraint restricting it to
         # inbound/outbound; disable enforcement on this connection to
         # reproduce a row that was corrupted by some other means (a manual

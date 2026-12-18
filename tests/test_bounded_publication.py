@@ -276,13 +276,14 @@ def test_deferred_result_requires_its_completed_witness(fixture):
 
 
 def test_direct_snapshot_survives_a_source_change_during_optional_refresh(fixture, monkeypatch):
-    refresh = fixture.source.refresh_identity_cache
     before = fixture.source.read_identity(ACCOUNT)
-    def change(account):
-        with fixture.repositories.database.transaction() as db:
-            db.execute("UPDATE account_messages SET text='Changed after activation'")
-        refresh(account)
-    monkeypatch.setattr(fixture.source, "refresh_identity_cache", change)
+
+    def change(phase, _):
+        if phase == 'activated':
+            with fixture.repositories.database.transaction() as db:
+                db.execute("UPDATE account_messages SET text='Changed after activation'")
+
+    monkeypatch.setattr(fixture.stores.projections, "crash_hook", change)
     result = fixture.pipeline.project_account(ACCOUNT)
     assert result.artifact.projection.canonical_content_digest == before.content_digest
     assert fixture.stores.projections.get(ACCOUNT) is None

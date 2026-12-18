@@ -40,11 +40,12 @@ class OwnedGraphProjector(RelationshipGraphProjector):
     """Use the caller-supplied graph route in storage tests."""
 
 
-def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW, owned=False):
+def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW, owned=False,
+                 initial_revision=1):
     repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path/'canonical.sqlite3')
     with repositories.database.transaction() as db:
         db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)',
-                   (ACCOUNT, 1, now.isoformat()))
+                   (ACCOUNT, initial_revision, now.isoformat()))
         for chat in range(conversations):
             db.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,
                 platform_user_id,display_name,content_hash,winning_stream_epoch,winning_source_seq,

@@ -203,7 +203,7 @@ def make_acquisition_fixture(http, monkeypatch, *, kind="preview", schemas=None)
                 lambda _policy, selected_kind, registered: selected_kind == kind and registered == binding),
                                              payment_mode="test", clock=lambda: source.clock[0])
 
-    monkeypatch.setattr(endpoint, "native_text_analysis_acquisition", reopen)
+    monkeypatch.setattr("app.services.text_analysis_native_acquisition.native_text_analysis_acquisition", reopen)
     return source, client, state
 
 

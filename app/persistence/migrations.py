@@ -195,23 +195,35 @@ class InstallationMigrationLock:
         handle.close()
 
 
-def _read_migrations(directory: Path) -> list[Migration]:
-    migrations: list[Migration] = []
+def read_migration_sources(directory: Path) -> tuple[tuple[str, bytes], ...]:
     if not directory.is_dir():
         raise MigrationError(f"migration directory is missing: {directory}")
-    for path in sorted(directory.iterdir()):
-        if not path.is_file():
-            continue
-        match = MIGRATION_NAME.fullmatch(path.name)
+    with os.scandir(directory) as entries:
+        filenames = sorted(entry.name for entry in entries if entry.is_file())
+    sources = []
+    for filename in filenames:
+        match = MIGRATION_NAME.fullmatch(filename)
         if match is None:
-            if path.suffix == ".sql":
-                raise MigrationError(f"invalid migration filename: {path.name}")
+            if Path(filename).suffix == ".sql":
+                raise MigrationError(f"invalid migration filename: {filename}")
             continue
-        raw = path.read_bytes()
+        sources.append((filename, (directory / filename).read_bytes()))
+    return tuple(sources)
+
+
+def _read_migrations(directory: Path) -> list[Migration]:
+    return _parse_migration_sources(read_migration_sources(directory))
+
+
+def _parse_migration_sources(sources: tuple[tuple[str, bytes], ...]) -> list[Migration]:
+    migrations: list[Migration] = []
+    for filename, raw in sources:
+        match = MIGRATION_NAME.fullmatch(filename)
+        assert match is not None
         sql = raw.decode("utf-8")
         if TRANSACTION_CONTROL.search(sql):
             raise MigrationError(
-                f"migration {path.name} must not manage its own transaction"
+                f"migration {filename} must not manage its own transaction"
             )
         migrations.append(
             Migration(
@@ -525,7 +537,22 @@ class MigrationRunner:
             raise SchemaCompatibilityError(
                 f"PRAGMA user_version {user_version} conflicts with ledger {ledger_version}"
             )
+        if 30 in applied and by_version[30].name == "canonical_change_record":
+            MigrationRunner._validate_change_record(connection, by_version[30])
         return applied
+
+    @staticmethod
+    def _validate_change_record(connection: sqlite3.Connection, migration: Migration) -> None:
+        definitions = re.findall(
+            r"^(CREATE (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b.*?);(?=\n\n|\n?\Z)",
+            migration.sql, re.MULTILINE | re.DOTALL,
+        )
+        expected = {name: sql for sql, name in definitions}
+        installed = dict(connection.execute(
+            "SELECT name,sql FROM sqlite_master WHERE name GLOB 'canonical_change_*'"
+        ))
+        if not expected or installed != expected:
+            raise MigrationChecksumError("canonical change record definitions differ from migration 0030")
 
     def _backup(
         self,
@@ -598,7 +625,9 @@ class MigrationRunner:
         """
         try:
             connection.executescript(script)
-            if migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
+            if migration.name == "canonical_change_record":
+                MigrationRunner._validate_change_record(connection, migration)
+            elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
                 from app.persistence.contributions import ContributionRepository
                 try:
                     # Later migrations have not run yet. Verify the values in the creating transaction.

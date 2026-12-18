@@ -157,9 +157,28 @@ def test_one_message_deletion_preserves_neighbor_and_checks_origin(workspace, mo
     assert client.post(api + "/metrics", headers={**csrf, "Origin": "https://different.example"}).status_code == 403
     assert client.post(api + "/metrics", headers=csrf).json() == {"creator_metrics": {"message_count": 2}}
     assert seen == [ACCOUNT_ID]
+    from threading import get_ident
+
+    loop_thread = client.portal.call(get_ident)
+    delete_message = CreatorVaultRetention.delete_message
+
+    def delete_off_loop(*args, **kwargs):
+        assert get_ident() != loop_thread
+        return delete_message(*args, **kwargs)
+
+    monkeypatch.setattr(CreatorVaultRetention, "delete_message", delete_off_loop)
+    projected = []
+
+    async def project_committed_state(account):
+        projected.append(account)
+
+    monkeypatch.setattr(saved_data.creator_vault.transport_manager, "project_committed_state", project_committed_state)
     target = api + "/messages/delete?message_id=message-1"
     assert client.post(target, headers={**csrf, "Origin": "https://different.example"}).status_code == 403
-    assert client.post(target, headers=csrf).json() == {"deleted": True}
+    deletion = client.post(target, headers=csrf)
+    assert deletion.status_code == 200
+    assert deletion.json() == {"deleted": True}
+    assert projected == [ACCOUNT_ID]
     assert client.post(target, headers=csrf).status_code == 404
     assert [m["text"] for m in client.post(api + "/export", headers=csrf).json()["messages"]] == [
         "OFF-04 neighboring item"]

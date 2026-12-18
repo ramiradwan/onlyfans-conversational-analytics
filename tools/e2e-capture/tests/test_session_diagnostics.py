@@ -217,3 +217,21 @@ async def test_session_task_diagnostic_preserves_success_cancellation_and_sink_f
         with pytest.raises(type(error)) as caught:
             await target._serve(None, error)
         assert caught.value is error
+
+
+@pytest.mark.asyncio
+async def test_session_diagnostics_forward_pending_signing_setup():
+    import asyncio
+
+    class RPC:
+        def call(self, method, params):
+            return params
+
+    async def serve(channel, pin, *, signing_startup):
+        assert not signing_startup.done()
+        return signing_startup
+
+    target = SimpleNamespace(SessionRPC=RPC, _serve=serve)
+    load_module().install_session_diagnostics(target)
+    setup = asyncio.get_running_loop().create_future()
+    assert await target._serve(None, None, signing_startup=setup) is setup

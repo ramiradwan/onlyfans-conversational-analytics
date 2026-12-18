@@ -226,7 +226,8 @@ def test_history_settings_require_publication_before_writing(monkeypatch, method
 
 @pytest.mark.parametrize("failure", [
     "none", "canonical", "bridge", "analytics", "pending_lookup", "expired",
-    "manager", "binding", "operational", "retirement", "retirement_failure", "retirement_compaction_failure",
+    "manager", "binding", "operational", "retirement", "retirement_rebuild",
+    "retirement_failure", "retirement_compaction_failure",
 ])
 def test_durable_history_startup_gates_allow_shell_before_checks(tmp_path, failure):
     env = dict(os.environ, CANONICAL_PERSISTENCE_BACKEND="sqlite",
@@ -263,6 +264,8 @@ retirement = failure.startswith('retirement')
 migration_entered, migration_release = Event(), Event()
 compaction_entered, compaction_release = Event(), Event()
 retry_retirement = Event()
+scan_entered, scan_release = Event(), Event()
+build_entered, build_release = Event(), Event()
 if retirement:
     from dataclasses import replace
     from app.analytics.database import ProjectionsDatabase
@@ -301,6 +304,30 @@ if retirement:
 
 wall = datetime.now(timezone.utc)
 periodic = Event()
+if failure == 'retirement_rebuild':
+    import asyncio
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from tests.test_analytics_backend_rework import seed_canonical_snapshot, snapshot
+
+    seed_canonical_snapshot(repositories.history, replace(
+        snapshot("creator-alpha"), creator_account_id=DEV_ACCOUNT_ID,
+    ))
+    check_current = InProcessProjectionScheduler._projection_is_current
+    build = InProcessProjectionScheduler._build_observed
+
+    async def held_scan(self, account, revision):
+        scan_entered.set()
+        assert await asyncio.to_thread(scan_release.wait, 15)
+        return await check_current(self, account, revision)
+
+    def held_build(self, account, *args):
+        build_entered.set()
+        assert build_release.wait(15)
+        return build(self, account, *args)
+
+    InProcessProjectionScheduler._projection_is_current = held_scan
+    InProcessProjectionScheduler._build_observed = held_build
+
 if failure == 'expired':
     from tests.test_creator_vault_retention import seed_message
     seed_message(repositories.database, sent_at=datetime.now(timezone.utc) - timedelta(days=366))
@@ -395,7 +422,7 @@ def readiness(client, inbox, analytics):
     reply = client.get(readiness_url)
     assert reply.status_code == 200, 'readiness did not answer during startup'
     assert reply.headers['Cache-Control'] == 'no-store'
-    assert reply.json() == {'inbox': inbox, 'analytics': analytics}, 'readiness gate state mismatch'
+    assert reply.json() == {'inbox': inbox, 'analytics': analytics}, reply.json()
 
 def wait_status(client, path, status, detail=None):
     deadline = monotonic() + 10
@@ -483,7 +510,7 @@ with TestClient(app) as client:
                 if failure == 'binding':
                     from app.bootstrap import analytics_source
                     assert binding_entered.wait(5)
-                    assert analytics_source.value is None, 'analytics gate opened before configured services bound'
+                    assert analytics_source.readiness() == 'starting'
                     readiness(client, 'ready', 'starting')
                     assert client.get(analytics_url).status_code == 503, 'analytics served before configured services bound'
                     binding_release.set()
@@ -497,9 +524,39 @@ with TestClient(app) as client:
                         readiness(client, 'ready', 'starting')
                         assert client.get(analytics_url).json()['detail']['availability'] == 'building'
                         compaction_release.set()
-                failed_retirement = retirement and failure != 'retirement'
+                if failure == 'retirement_rebuild':
+                    assert scan_entered.wait(5)
+                    wait_status(client, analytics_url, 200)
+                    readiness(client, 'ready', 'starting')
+                    scan_release.set()
+                    assert build_entered.wait(5)
+                    readiness(client, 'ready', 'starting')
+                    saved_cookie = client.cookies.get(settings.bridge_session_cookie_name)
+                    client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
+                        DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
+                    )))
+                    readiness(client, 'ready', 'starting')
+                    client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
+                    build_release.set()
+                failed_retirement = failure in {'retirement_failure', 'retirement_compaction_failure'}
                 want = 'unavailable' if failure == 'analytics' or failed_retirement else 'ready'
                 wait_readiness(client, 'ready', want)
+                if failure == 'retirement_rebuild':
+                    wait_status(client, '/api/v1/insights/projection', 200)
+                    client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
+                        DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
+                    )))
+                    readiness(client, 'ready', 'ready')
+                    client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
+                    scan_entered.clear()
+                    scan_release.clear()
+                    scheduler = runtime.projection_scheduler()
+                    revision = client.portal.call(scheduler.canonical_revision, DEV_ACCOUNT_ID)
+                    client.portal.call(scheduler.request_recovery, DEV_ACCOUNT_ID, revision)
+                    assert scan_entered.wait(5)
+                    readiness(client, 'ready', 'starting')
+                    scan_release.set()
+                    wait_readiness(client, 'ready', 'ready')
                 if failure == 'analytics':
                     LazySQLiteAnalyticsProjectionStore._open_checked_store = open_analytics
                     store = runtime.analytics_runtime().pipeline.projections
@@ -541,6 +598,8 @@ with TestClient(app) as client:
         binding_release.set()
         migration_release.set()
         compaction_release.set()
+        scan_release.set()
+        build_release.set()
 """
     child = subprocess.run([sys.executable, "-c", script, failure], env=env,
                            capture_output=True, text=True, timeout=45)
@@ -892,8 +951,16 @@ def test_selective_delete_commands_call_canonical_retention_authority(
     target_id: str,
     seed_kwargs: dict,
 ) -> None:
+    from app.persistence.retention import CreatorVaultRetention
+
     seed_message(**seed_kwargs)
+    with transport_manager.canonical_database.transaction() as connection:
+        connection.execute("UPDATE account_heads SET canonical_revision=1 WHERE creator_account_id=?", (DEV_ACCOUNT_ID,))
+        CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+    transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
     with TestClient(app) as client:
+        path = "/api/v1/conversations/chat-1/messages"
+        assert [row["message_id"] for row in client.get(path).json()["items"]] == ["message-1"]
         enabled = post_command(
             client,
             {"action": "enable_finite", "finite_horizon_days": 365},
@@ -908,6 +975,167 @@ def test_selective_delete_commands_call_canonical_retention_authority(
         assert deleted.status_code == 200
         assert deleted.json()["deletion_revision"] == 1
         assert message_exists("message-1") is False
+        page = client.get(path)
+        if action == "delete_message":
+            assert page.status_code == 200
+            assert page.json()["items"] == []
+        else:
+            assert page.status_code == 404
+
+
+def _seed_message_page_for_deletion():
+    from app.persistence.retention import CreatorVaultRetention
+
+    for index in (1, 2):
+        seed_message(message_id=f"message-{index}")
+    database = transport_manager.canonical_database
+    with database.transaction() as connection:
+        transport_manager.history._canonical_revision(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+        CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+    transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
+    return transport_manager.projection
+
+
+def _delete_newest(client):
+    return post_command(client, {"action": "delete_message", "target_id": "message-2"}, csrf=creator_csrf())
+
+
+def test_message_page_rejects_erasure_during_cursor_encoding(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.api.endpoints import history
+
+    _seed_message_page_for_deletion()
+    encoding, resume = Event(), Event()
+    original = type(history.cursor_codec).encode
+
+    def held(codec, cursor):
+        encoding.set()
+        assert resume.wait(10)
+        return original(codec, cursor)
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(type(history.cursor_codec), "encode", held)
+        page = pool.submit(client.get, "/api/v1/conversations/chat-1/messages?limit=1")
+        try:
+            assert encoding.wait(10)
+            assert _delete_newest(client).status_code == 200
+        finally:
+            resume.set()
+        assert page.result().status_code == 409
+
+
+def test_message_page_rejects_erasure_after_building_response(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.api.endpoints.history import MessagePageResponse
+
+    _seed_message_page_for_deletion()
+    built, resume = Event(), Event()
+    validate = MessagePageResponse.model_validate_json
+
+    def hold_response(cls, *args, **kwargs):
+        page = validate(*args, **kwargs)
+        built.set()
+        assert resume.wait(10)
+        return page
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(MessagePageResponse, "model_validate_json", classmethod(hold_response))
+        pending = pool.submit(client.get, "/api/v1/conversations/chat-1/messages?limit=1")
+        try:
+            assert built.wait(10)
+            assert _delete_newest(client).status_code == 200
+        finally:
+            resume.set()
+        assert pending.result().status_code == 409
+
+
+def test_deletion_confirms_while_an_inflight_page_body_is_held():
+    import asyncio
+    import httpx
+
+    _seed_message_page_for_deletion()
+    path = "/api/v1/conversations/chat-1/messages"
+
+    async def exercise():
+        sending, resume = asyncio.Event(), asyncio.Event()
+
+        async def wrapped(scope, receive, send):
+            async def hold_body(event):
+                if scope["path"] == path and event["type"] == "http.response.body":
+                    sending.set()
+                    await resume.wait()
+                await send(event)
+
+            await app(scope, receive, hold_body)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped), base_url="http://testserver",
+        ) as client:
+            page = asyncio.create_task(client.get(path, params={"limit": 1}))
+            try:
+                await asyncio.wait_for(sending.wait(), 10)
+                command = await asyncio.wait_for(client.post(
+                    "/api/v1/settings/creator-vault/commands",
+                    json={"action": "delete_message", "target_id": "message-2"},
+                    headers={"X-CSRF-Token": creator_csrf()},
+                ), 5)
+                assert command.status_code == 200
+                assert not page.done()
+            finally:
+                resume.set()
+                sent_page = await page
+            assert sent_page.status_code == 200
+            assert [item["message_id"] for item in sent_page.json()["items"]] == ["message-2"]
+
+    with TestClient(app) as client:
+        client.portal.call(exercise)
+        assert [item["message_id"] for item in client.get(path).json()["items"]] == ["message-1"]
+
+
+def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch):
+    from app.analytics import runtime
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.services.derived_deletion import DerivedDeletionService
+
+    projection = _seed_message_page_for_deletion()
+    database = transport_manager.canonical_database
+    operations = ManagedDeletionOperations(database)
+    attempts = []
+
+    def fail_replay(account):
+        attempts.append(account)
+        raise RuntimeError("replay interrupted")
+
+    def reconcile(account, revision, **kwargs):
+        return dict(account_ref=account_ref(account), target_revision=revision, store_identity="synthetic", account_revision=0)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(runtime, "reconcile_findings_erasure", reconcile)
+        with monkeypatch.context() as immediate_replay:
+            immediate_replay.setattr(projection, "catch_up", fail_replay)
+            response = _delete_newest(client)
+        assert attempts == [DEV_ACCOUNT_ID]
+        with database.read() as connection:
+            assert not database.deletion_pending_in(connection, DEV_ACCOUNT_ID)
+            assert database.projection_deletion_pending_in(connection, DEV_ACCOUNT_ID)
+        assert response.status_code == 200
+        assert response.json()["deletion_revision"] == 1
+        assert response.json()["deletion_operation"] is None
+        path = "/api/v1/conversations/chat-1/messages"
+        assert client.get(path).status_code == 503
+        assert DEV_ACCOUNT_ID in operations.pending_accounts()
+
+        worker = DerivedDeletionService(
+            operations, project_committed=transport_manager.project_committed_state, reconcile_findings=reconcile,
+        )
+        client.portal.call(worker.run_pending)
+        assert DEV_ACCOUNT_ID not in operations.pending_accounts()
+        page = client.get(path)
+        assert page.status_code == 200
+        assert [item["message_id"] for item in page.json()["items"]] == ["message-1"]
 
 
 def test_delete_all_and_unlink_require_explicit_archive_treatment() -> None:

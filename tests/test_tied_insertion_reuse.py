@@ -9,7 +9,7 @@ pytestmark = [pytest.mark.ci_tier("integration")]
 
 
 def insertion_fixture(path):
-    f=make_fixture(path, conversations=3, messages=0)
+    f=make_fixture(path, conversations=3, messages=0, initial_revision=0)
 
     with f.repositories.database.transaction() as db:
         for chat,count in ((0,1024),(1,500),(2,2)):

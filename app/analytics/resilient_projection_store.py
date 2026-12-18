@@ -177,6 +177,40 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise ProjectionStorageUnavailable()
             yield self._store
 
+    @contextmanager
+    def report_read_snapshot(self):
+        """Read an open report store without taking the report writer's lifecycle lock."""
+        store, file_identity, identity = self._store, self._file_identity, self._store_identity
+
+        def check_owner():
+            if (store is None or store is not self._store or self._closed or self._needs_recovery
+                    or self._initial_validation_failed):
+                raise ProjectionStorageUnavailable()
+            try:
+                unchanged = file_identity == self._file_identity_for_path()
+            except _STORAGE_FAILURES:
+                raise ProjectionStorageUnavailable() from None
+            if not unchanged:
+                raise ProjectionStorageUnavailable()
+
+        def check_identity(db):
+            row = db.execute(
+                "SELECT schema_identity,store_id FROM projection_store_identity WHERE singleton=1"
+            ).fetchone()
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if (db._secured_file_identity != file_identity or row is None
+                    or identity is None or (version, *row) != identity[:3]):
+                raise ProjectionStorageUnavailable()
+
+        check_owner()
+        with store.database.read_snapshot(existing_only=True) as db:
+            check_identity(db)
+            yield db
+            db.rollback()
+            db.execute("BEGIN")
+            check_identity(db)
+            check_owner()
+
     @startup_timed("startup.storage_open")
     def ensure_ready(self) -> None:
         """Scheduler-only mutation seam that opens, repairs, or recreates storage."""

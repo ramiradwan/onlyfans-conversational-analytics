@@ -151,7 +151,7 @@ class HistoryAnalyticsSource:
             ),
         )
 
-    def verify_identity_proof(self, account_id: str, identity, proof):
+    def verify_identity_proof(self, account_id: str, identity, proof, *, renew=False):
         """Rebind a scanned identity to the current token without rescanning content."""
 
         if self.connection is not None:
@@ -161,7 +161,7 @@ class HistoryAnalyticsSource:
         with self._read() as connection:
             current = self._identity_cache.token(connection, account_id)
         matched = verify_source_identity_proof(account_id, identity, proof, current)
-        if matched:
+        if matched and (renew or self._identity_cache.get(account_id, current) is None):
             self._identity_cache.put(account_id, current, identity)
         return matched
 

@@ -499,6 +499,32 @@ def test_retirement_preserves_source_and_retention_erasure(execution, kind):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
 
 
+def test_message_barrier_retires_results_only_from_the_covered_lifecycle(execution):
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = execution(one=True)
+    started = x.f.clock.now
+    with x.repo.database.transaction() as db:
+        db.execute("""UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=?
+                       WHERE creator_account_id=? AND message_id='m-0-0'""", (started.isoformat(), ACCOUNT))
+    identity = x.f.source.read_identity(ACCOUNT)
+    x.members = [member.model_copy(update={'source_revision': identity.revision}) for member in x.members]
+    x.plan = x.plan.model_copy(update={'input': x.plan.input.model_copy(update={
+        'canonical_revision': identity.revision,
+        'canonical_content_sha256': identity.content_digest.removeprefix('sha256:'),
+        'inventory_sha256': inventory_digest(x.members),
+    })})
+    _, _, child = enrolled_child(x)
+    seal_child(x, child)
+    with x.repo.database.transaction() as db:
+        for days in (2, 1, 0):
+            CreatorVaultRetention._record_barrier(
+                db, ACCOUNT, 'message', 'm-0-0', 'creator_delete', started - timedelta(days=days),
+            )
+            kept = db.execute('SELECT 1 FROM knowledge_seals WHERE job_id=?', (child.job_id,)).fetchone()
+            assert (kept is not None) == (days > 0)
+
+
 def canonical_rows(database):
     with database.read() as db:
         tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
@@ -642,9 +668,9 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == [24, 25, 26, 27, 28]
+    assert MigrationRunner(database).run() == [24, 25, 26, 27, 28, 29, 30]
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 28
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 30
         assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE terminal_profile IS NOT NULL '
                               'OR retry_sha256 IS NOT NULL').fetchone()
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):

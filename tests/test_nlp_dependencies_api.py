@@ -25,7 +25,7 @@ def client(env, monkeypatch):
     app.include_router(endpoint.router)
     app.dependency_overrides[require_activated_runtime] = lambda: None
     app.dependency_overrides[get_authenticated_account_session] = lambda: policy
-    monkeypatch.setattr(endpoint, 'dependency_service', lambda: env.service)
+    monkeypatch.setattr('app.services.nlp_dependencies.dependency_service', lambda: env.service)
     monkeypatch.setattr(security, '_development_context_allowed', lambda: False)
     monkeypatch.setattr(security.settings, 'bridge_origin', 'http://testserver')
     with TestClient(app) as http:
@@ -81,7 +81,7 @@ def test_commands_require_origin_csrf_and_session_scope(client, env, fault):
 
 
 def test_default_service_absence_has_no_authority_or_mutation(client, monkeypatch):
-    monkeypatch.setattr(endpoint, 'dependency_service', lambda: None)
+    monkeypatch.setattr('app.services.nlp_dependencies.dependency_service', lambda: None)
     read = client.get('/api/v1/nlp/dependencies')
     assert read.status_code == 200 and read.json()['profiles'] == []
     assert read.json()['selected'] is None

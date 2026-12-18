@@ -53,6 +53,54 @@ def test_question_verification_cancels_before_materializing_or_installing_proof(
     assert not store._startup_projections
 
 
+def test_append_reuses_the_predecessor_checked_by_question_preparation(fixture, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import NOW, advance, insert_message
+
+    store = fixture.stores.projections
+    assert fixture.pipeline.prepare_questions(ACCOUNT, 1)
+    predecessor = store.database.active_generation(ACCOUNT).generation_id
+    calls = []
+    recompute = storage.recompute_generation
+
+    def observe(db, generation, **kwargs):
+        if generation == predecessor:
+            calls.append(generation)
+        return recompute(db, generation, **kwargs)
+
+    monkeypatch.setattr(storage, 'recompute_generation', observe)
+    with fixture.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'new-tail', NOW, 2)
+        advance(db)
+    candidate = fixture.pipeline.build_candidate(ACCOUNT)
+    assert fixture.pipeline.publish_candidate(candidate).changed
+    assert not calls
+
+
+def test_preparation_does_not_reverify_an_older_active_revision(fixture, monkeypatch):
+    from tests.continuous_analytics_fixture import NOW, advance, insert_message
+
+    original = fixture.stores.projections
+    activation, path = original.activation, original.database.path
+    original.close()
+    from app.analytics.factory import create_analytics_stores
+    reopened = create_analytics_stores(
+        'sqlite', projections_path=path, activation=activation,
+        canonical_identity_reader=fixture.source.read_identity, retention_clock=lambda: NOW,
+    ).projections
+    try:
+        verify = Mock(wraps=reopened._validate_persisted_generation)
+        monkeypatch.setattr(reopened, '_validate_persisted_generation', verify)
+        monkeypatch.setattr(fixture.pipeline, 'projections', reopened)
+        with fixture.repositories.database.transaction() as db:
+            insert_message(db, 'chat-0', 'new-tail', NOW, 2)
+            advance(db)
+        assert not fixture.pipeline.prepare_questions(ACCOUNT, 2)
+        verify.assert_not_called()
+    finally:
+        reopened.close()
+
+
 def test_unchanged_reconciliation_does_not_verify_the_graph_twice(fixture):
     assert current(fixture) and current(fixture)
     assert fixture.reads.call_count == 1

@@ -11,7 +11,7 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 
 def dominant_fixture(path):
-    f = make_fixture(path, conversations=3, messages=0)
+    f = make_fixture(path, conversations=3, messages=0, initial_revision=0)
     with f.repositories.database.transaction() as db:
         for i in range(1024):
             insert_message(db, 'chat-0', f'dominant-{i}', NOW - timedelta(hours=2) + timedelta(seconds=i), i)

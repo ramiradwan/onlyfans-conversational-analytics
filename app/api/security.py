@@ -118,9 +118,9 @@ def connection_runtime_policy(request: HTTPConnection) -> RuntimePolicy:
         session_value = session_reference.removeprefix(
             _DURABLE_WEBAUTHN_SESSION_PREFIX
         )
-        active = SQLiteAuthenticationStore(
-            settings.auth_database_path
-        ).read_bridge_session(session_value)
+        active = SQLiteAuthenticationStore.read_current_bridge_session(
+            settings.auth_database_path, session_value
+        )
         if active is None or active.policy.identity is None:
             return _invalid_session_policy(request, "Authenticated session is invalid")
         durable_identity = active.policy.identity

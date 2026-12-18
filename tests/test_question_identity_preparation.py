@@ -13,6 +13,7 @@ from app.analytics.identity import canonical_identity
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionLimitExceeded
 from app.analytics.query_contracts import QuestionPlan
 from app.analytics.scheduling import InProcessProjectionScheduler
+from app.persistence.database import finish_canonical_change_record
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, cleanup, make_fixture
 from tests.analytics_coverage_fixture import seed_coverage
 
@@ -93,6 +94,8 @@ def test_coverage_cache_stays_with_its_scope_and_source_identity(source_fixture)
         assert {row.coverage for row in scope.conversations(question, budget)} == {"complete"}
     with f.repositories.database.transaction() as db:
         db.execute("UPDATE coverage_members SET history_started_at=NULL WHERE creator_account_id=?", (ACCOUNT,))
+        # Model a restore with different coverage at the same revision.
+        finish_canonical_change_record(db, restored=True)
     with pytest.raises(ProjectionUnavailable):
         with bounded_scope(f.source):
             pass
@@ -215,6 +218,30 @@ async def test_query_recovery_prepares_without_rebuilding(source_fixture, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('admitted_revision', [1, 2])
+async def test_reconciliation_coalesces_with_admitted_update(source_fixture, monkeypatch, admitted_revision):
+    from tests.continuous_analytics_fixture import advance, insert_message
+
+    f = source_fixture
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'new-tail', NOW, 2)
+        advance(db)
+    scheduler = InProcessProjectionScheduler(f.pipeline)
+    monkeypatch.setattr(scheduler, '_launch_workers_locked', Mock())
+    prepare = Mock(wraps=f.pipeline.prepare_questions)
+    monkeypatch.setattr(f.pipeline, 'prepare_questions', prepare)
+    try:
+        await scheduler.start(recover=False)
+        await scheduler.schedule(ACCOUNT, admitted_revision, force=admitted_revision < 2)
+        await scheduler.reconcile_once()
+        assert scheduler._work[ACCOUNT].requested_revision == 2
+        prepare.assert_not_called()
+    finally:
+        assert await scheduler.close(timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_scheduler_close_cancels_identity_scan(source_fixture, monkeypatch):
     f = source_fixture
     f.pipeline.project_account(ACCOUNT)
@@ -307,6 +334,44 @@ def test_changed_token_after_scan_cannot_publish_prepared_identity(source_fixtur
         f.source.prepare_question_identity(ACCOUNT)
     assert f.scan.call_count == 1 and len(calls) == 2
     assert f.source._identity_cache.get(ACCOUNT, calls[0]) is None
+
+
+def test_question_preparation_rebinds_scan_after_identity_cache_expiry(source_fixture, monkeypatch):
+    f = source_fixture
+    f.pipeline.project_account(ACCOUNT)
+    revision = f.source.account_revision(ACCOUNT)
+    store = f.stores.projections
+    original = store._validate_persisted_generation
+
+    def expire(*args, **kwargs):
+        result = original(*args, **kwargs)
+        f.now[0] += 61
+        return result
+
+    monkeypatch.setattr(store, "_validate_persisted_generation", expire)
+    f.now[0] += 61
+    f.scan.reset_mock()
+    assert f.pipeline.prepare_questions(ACCOUNT, revision)
+    assert f.scan.call_count == 1
+
+
+def test_preparation_proof_keeps_the_store_authority_check(source_fixture, monkeypatch):
+    from dataclasses import replace
+
+    f = source_fixture
+    f.pipeline.project_account(ACCOUNT)
+    store = f.stores.projections
+    identity = f.source.read_identity(ACCOUNT)
+    verify = store._validate_persisted_generation
+
+    def change(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        monkeypatch.setattr(store, 'canonical_identity_reader',
+                           lambda _: replace(identity, content_digest='sha256:' + '0' * 64))
+        return result
+
+    monkeypatch.setattr(store, '_validate_persisted_generation', change)
+    assert not f.pipeline.prepare_questions(ACCOUNT, identity.revision)
 
 
 def test_readiness_rechecks_the_prepared_identity_after_publication_validation(source_fixture, monkeypatch):

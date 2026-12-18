@@ -17,7 +17,6 @@ from app.models.text_analysis_preview_execution import (
     SavedPreview,
     PreviewSavedPage,
 )
-from app.services.text_analysis_preview import preview_service
 from app.security.text_analysis_contract import parse_json
 
 router = APIRouter(prefix='/api/v1/nlp/previews', dependencies=[Depends(require_activated_runtime)])
@@ -25,7 +24,13 @@ router = APIRouter(prefix='/api/v1/nlp/previews', dependencies=[Depends(require_
 
 def _service(policy):
     require_analytics_account(account_bound_to_session(policy, None))
-    service = preview_service()
+    try:
+        from app.services.text_analysis_preview import preview_service
+    except ImportError:
+        service = None
+    else:
+        service = preview_service()
+
     if service is None:
         raise HTTPException(503, detail={'code': 'text_analysis_preview_unavailable'})
     return service
@@ -89,8 +94,11 @@ async def saved_evidence(contribution_id: str, request: Request, response: Respo
         reference = await asyncio.wait_for(read(), timeout=2)
     except (ValueError, UnicodeError, RecursionError, TimeoutError):
         raise HTTPException(422, detail={'code': 'text_analysis_preview_evidence_invalid'}, headers=headers) from None
+    def resolve():
+        return _service(policy).read_saved_evidence(policy, contribution_id, reference)
+
     try:
-        return await run_in_threadpool(_service(policy).read_saved_evidence, policy, contribution_id, reference)
+        return await run_in_threadpool(resolve)
     except ValueError:
         raise HTTPException(409, detail={'code': 'text_analysis_preview_refused'}, headers=headers) from None
 

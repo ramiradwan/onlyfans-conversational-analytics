@@ -35,7 +35,8 @@ class GenerationCurrentness:
             db.execute('BEGIN')
             row = db.execute("""SELECT * FROM projection_generations
                 WHERE creator_account_id=? AND status='active'""", (account_ref(account),)).fetchone()
-            if (row is None or row['canonical_revision'] != identity.revision
+            if (row is None or db._secured_file_identity != store._opening_file_identity
+                    or row['canonical_revision'] != identity.revision
                     or row['canonical_content_digest'] != identity.content_digest
                     or row['pipeline_revision'] != revision or row['pipeline_config_digest'] != config):
                 return None
@@ -47,17 +48,28 @@ class GenerationCurrentness:
                 return None
             stamp = content_stamp(db)
             binding = generation_binding(row)
-            return row['generation_id'], binding, stamp
+            return row['generation_id'], binding, stamp, witness
+
+    def checked_predecessor(self, key, snapshot, retention_clock):
+        """Share the exact verified binding with a subsequent candidate build."""
+        if snapshot[2] is None:
+            return False
+        with self.lock:
+            proof = self.entries.get(key)
+            return (proof is not None and proof.snapshot == snapshot
+                    and self.clock() < proof.expires_at
+                    and (proof.source_due_at is None or proof.source_due_at > retention_clock()))
 
     def matches(self, store, account: str, identity: CanonicalIdentity, revision: str,
                 config: str, retention_clock: Callable[[], datetime], *,
-                cancellation_check=None) -> bool:
+                cancellation_check=None, confirm_identity=None) -> bool:
         """Reuse a checked positive result only while its actual storage stamp matches."""
 
         check_cancelled(cancellation_check)
         startup_reader = getattr(store, '_startup_projection', None)
         startup = (startup_reader(account, identity, retention_clock, materialize=False,
-                                  cancellation_check=cancellation_check) if callable(startup_reader) else None)
+                                  cancellation_check=cancellation_check,
+                                  confirm_identity=confirm_identity) if callable(startup_reader) else None)
         snapshot = self._snapshot(store, account, identity, revision, config)
         if snapshot is None:
             return False
@@ -81,7 +93,8 @@ class GenerationCurrentness:
             snapshot[0], materialize_projection=False, cancellation_check=cancellation_check,
             capture_publication=True,
         )
-        if not store._verified_publication_is_live(values['publication'], account, identity):
+        if not store._verified_publication_is_live(values['publication'], account, identity,
+                                                   confirm_identity=confirm_identity):
             return False
         first = values['first_source_at']
         due = first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) if first else None
@@ -89,7 +102,7 @@ class GenerationCurrentness:
             return False
         after = self._snapshot(store, account, identity, revision, config)
         check_cancelled(cancellation_check)
-        if after is None or after[:2] != snapshot[:2]:
+        if after is None or after[:2] != snapshot[:2] or after[3] != snapshot[3]:
             return False
         if after == snapshot and snapshot[2] is not None:
             with self.lock:

@@ -855,3 +855,45 @@ def test_source_seed_queues_real_projection_work_without_opening_engine(tmp_path
     assert reopened.projection.active_generation(owner.account) == activated
     assert reopened.projection.state(owner.account) == snapshot['projection']
     assert reopened.projection.catch_up(owner.account) is None
+
+
+@pytest.mark.asyncio
+async def test_seeded_store_opens_without_admission_for_new_analysis(tmp_path, monkeypatch):
+    from app.analytics import licensed_pipeline
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from app.analytics.factory import create_analytics_stores
+    from app.analytics.identity import source_identity
+    from app.analytics.scheduling import InProcessProjectionScheduler
+    from app.models.analytics import AvailabilityStatus
+    from app.persistence.factory import create_canonical_repositories
+
+    configured = configuration(tmp_path)
+    monkeypatch.setattr(licensed_pipeline, 'settings', configured)
+    repositories = create_canonical_repositories('sqlite', canonical_path=configured.canonical_database_path,
+                                                 projection_path=configured.projection_database_path)
+    owner = fixture_module().FixtureOwner.__new__(fixture_module().FixtureOwner)
+    owner.canonical = repositories.database
+    owner.account = fixture_module().source_fixture()['account_id']
+    owner._seed_sources()
+    repositories.projection.catch_up(owner.account)
+    source = HistoryAnalyticsSource(repositories.history)
+    stores = create_analytics_stores(
+        'sqlite', projections_path=configured.analytics_projection_database_path,
+        canonical_database=owner.canonical, activation=repositories.projection_activation,
+        canonical_identity_reader=lambda account: source_identity(source, account), lazy=True,
+    )
+    pipeline = licensed_pipeline.LicensedAnalyticsPipeline(source, projections=stores.projections, graph=stores.graph)
+    scheduler = InProcessProjectionScheduler(pipeline, reconciliation_interval=0)
+    try:
+        await scheduler.start()
+        result = await scheduler.wait(owner.account)
+        assert stores.projections.startup_readiness() == 'ready'
+        assert result.availability != AvailabilityStatus.AVAILABLE
+        assert scheduler.startup_readiness(owner.account) == 'ready'
+        assert result.reason_code == 'analytics_projection_not_admitted'
+        assert stores.projections.database.active_generation(owner.account) is None
+        await scheduler.schedule(owner.account, 1, force=True)
+        await scheduler.wait(owner.account)
+        assert scheduler.startup_readiness(owner.account) == 'unavailable'
+    finally:
+        assert await scheduler.close()

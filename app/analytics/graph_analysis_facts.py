@@ -99,6 +99,7 @@ class AnalysisConversation:
     input_digest: bytes
     cutoff: str
     rows: tuple[tuple[_OrderedAnalysisInput, bytes], ...]
+    reusable_blocks: tuple[tuple[bytes, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +269,21 @@ def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, pr
     item, digest = tail.rows[0]
     rows = previous.rows + ((replace(item, position=count), digest),)
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    return replace(tail, metrics=metrics, rows=rows)
+    blocks = _reusable_prefix_blocks(previous.reusable_blocks, count, len(rows))
+    return replace(tail, metrics=metrics, rows=rows, reusable_blocks=blocks)
+
+
+def _reusable_prefix_blocks(blocks, verified_count, row_count):
+    reusable = []
+    end = 0
+    for identity, count in blocks:
+        end += count
+        if end > verified_count:
+            break
+        if end == verified_count and end < row_count and count < BLOCK_MESSAGES:
+            break
+        reusable.append((identity, count))
+    return tuple(reusable)
 
 
 def _bounded_candidate_graph(partition, facts, metrics, check):
@@ -337,14 +352,24 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
         (stage.sentiment, stage.topics_entities, stage.engagement), stage._descriptors, cancellation,
         reuse=reuse_at if previous_rows else None)
     rows = []
+    verified_prefix = 0
     for position, ((message, outputs), (reference, digest, length)) in enumerate(zip(analyzed, inputs, strict=True)):
         sentiment, topics, engagement = outputs
+        if position == verified_prefix and matched[position] == position:
+            old_item, old_digest = previous_rows[position]
+            old = old_item.enrichment
+            if (digest == old_digest and length == old_item.character_count
+                    and sentiment is old.sentiment and topics is old.topic_entities and engagement is old.engagement):
+                rows.append(previous_rows[position])
+                verified_prefix += 1
+                continue
         result = FactEnrichment(account_ref=account_key, conversation_ref=chat_key, participant_ref=participant,
             message_ref=reference, source_ordinal=message.source_ordinal, sent_at=message.sent_at,
             direction=message.direction, sentiment=sentiment, topic_entities=topics, engagement=engagement)
         rows.append((_OrderedAnalysisInput(result, length, position), digest))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows))
+    blocks = _reusable_prefix_blocks(previous.reusable_blocks, verified_prefix, len(rows)) if previous else ()
+    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows), blocks)
 
 
 def _same_context(matched, index, position, previous_count, policy):
@@ -440,9 +465,10 @@ def lookup_entries(nodes, edges):
                 yield family, selector, prefix(reference)
 
 
-def _blocks(conversation, check):
+def _blocks(conversation, check, *, first=0, stop=None):
     block, size = [], 0
-    for item, input_digest in conversation.rows:
+    for index in range(first, len(conversation.rows) if stop is None else stop):
+        item, input_digest = conversation.rows[index]
         check()
         row, mentions = encode_fact(item, input_digest)
         payload = fact_payload(row, mentions)
@@ -456,6 +482,21 @@ def _blocks(conversation, check):
     yield block
 
 
+def _block_write_plan(conversation, config, check):
+    first = 0
+    for identity, count in conversation.reusable_blocks:
+        check()
+        yield first, count, identity, None
+        first += count
+    if first < len(conversation.rows):
+        for block in _blocks(conversation, check, first=first):
+            digest = block_hasher(conversation.metrics, config)
+            for _, _, _, payload in block:
+                digest.update(payload)
+            yield first, len(block), digest.digest(), block
+            first += len(block)
+
+
 def write_analysis(writer, conversations, config, check):
     account, generation = writer.partition_key, writer.generation_id
     selection = selection_hasher(generation, account)
@@ -465,13 +506,10 @@ def write_analysis(writer, conversations, config, check):
             raise ValueError("analysis_account_mismatch")
         cref = binary(metrics.conversation_ref)
         participant = binary(metrics.participant_ref)
-        for block_ordinal, block in enumerate(_blocks(conversation, check)):
+        for block_ordinal, (first_sequence, count, identity, block) in enumerate(
+            _block_write_plan(conversation, config, check)
+        ):
             check()
-            digest = block_hasher(metrics, config)
-            for _, _, _, payload in block:
-                digest.update(payload)
-            identity = digest.digest()
-            first_sequence = block[0][0].position if block else 0
             selection.update(fact_payload(
                 (cref, ordinal, participant, conversation.input_digest, conversation.cutoff,
                  block_ordinal, first_sequence), (identity,),
@@ -482,6 +520,9 @@ def write_analysis(writer, conversations, config, check):
                     (account, identity),
                 ).fetchone()
                 if existing is None:
+                    if block is None:
+                        # Re-encode the slice if its predecessor was reclaimed.
+                        block = next(_blocks(conversation, check, first=first_sequence, stop=first_sequence + count))
                     block_id = db.execute(
                         """INSERT INTO analysis_blocks(owner_generation,creator_account_id,conversation_ref,
                                digest,schema_version,message_count,mention_count,fact_bytes,first_sent_at,last_sent_at)
@@ -640,12 +681,12 @@ def header_records(metrics, *, emit_node=None, emit_edge=None):
 def read_verified_conversation(db, generation, metrics, descriptors, check, *, materialize=True):
     """Materialize one conversation inside its already verified read snapshot."""
     blocks = db.execute(
-        """SELECT s.*,b.creator_account_id AS block_account,b.conversation_ref AS block_conversation
+        """SELECT s.*,b.creator_account_id AS block_account,b.conversation_ref AS block_conversation,b.digest
            FROM generation_analysis_blocks AS s JOIN analysis_blocks AS b USING(block_id)
            WHERE s.generation_id=? AND s.conversation_ref=? ORDER BY s.block_ordinal""",
         (generation, binary(metrics.conversation_ref)),
     )
-    rows = []
+    rows, reusable_blocks = [], []
     binding = None
     decode = decode_fact if materialize else fact_values
     for block in blocks:
@@ -653,12 +694,15 @@ def read_verified_conversation(db, generation, metrics, descriptors, check, *, m
                 or block["block_conversation"] != block["conversation_ref"]):
             raise ValueError("analysis_block_selection_invalid")
         binding = (block["input_digest"], block["retention_cutoff"])
+        first = len(rows)
         mentions = dict(checked_mentions(db, block["block_id"], metrics.account_ref))
         for row in db.execute("SELECT * FROM analysis_messages WHERE block_id=? ORDER BY slot",
                               (block["block_id"],)):
             check()
             item = decode(metrics, descriptors, decode_message_row(row), mentions.get(row["slot"], ()), len(rows))
             rows.append((item, row["input_digest"]))
+        if not materialize:
+            reusable_blocks.append((block["digest"], len(rows) - first))
     if binding is None or len(rows) != metrics.message_count:
         raise ValueError("analysis_conversation_coverage_invalid")
-    return AnalysisConversation(metrics, *binding, tuple(rows))
+    return AnalysisConversation(metrics, *binding, tuple(rows), tuple(reusable_blocks))

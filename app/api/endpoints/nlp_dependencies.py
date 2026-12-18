@@ -8,7 +8,6 @@ from app.api.activation import require_activated_runtime
 from app.api.dependencies import get_authenticated_account_session, account_bound_to_session
 from app.api.security import verify_csrf_token, verify_same_origin
 from app.nlp.contracts import Contract, Identifier
-from app.services.nlp_dependencies import dependency_service
 
 router = APIRouter(prefix='/api/v1/nlp/dependencies', dependencies=[Depends(require_activated_runtime)])
 
@@ -26,6 +25,8 @@ class DependencyAction(Contract):
 def status(operation_id: Annotated[str | None, Field(pattern=r'^[0-9a-f]{32}$')] = None,
            policy=Depends(get_authenticated_account_session)):
     account = account_bound_to_session(policy, None)
+    from app.services.nlp_dependencies import dependency_service
+
     service = dependency_service()
     if service is not None:
         try:
@@ -43,6 +44,8 @@ def act(body: DependencyAction, request: Request, policy=Depends(get_authenticat
     verify_same_origin(request)
     verify_csrf_token(policy, request.headers.get('x-csrf-token'))
     account = account_bound_to_session(policy, None)
+    from app.services.nlp_dependencies import dependency_service
+
     service = dependency_service()
     if service is None:
         raise HTTPException(503, detail={'code': 'nlp_unavailable'})
