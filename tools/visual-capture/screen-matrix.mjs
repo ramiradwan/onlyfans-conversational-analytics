@@ -17,19 +17,13 @@ const openPairingComparison = async page => {
   await page.getByRole('dialog').getByRole('button', { name: 'Compare connection codes', exact: true }).click();
 };
 
-const findingHeadline = 'One topic appears in 50% of fully read messages';
+const findingHeadline = 'What your fans talk about';
 const longFinding = 'Custom content requests, pricing details, and delivery expectations for scheduled sessions';
 const findingsDialog = page => page.getByRole('dialog', { name: 'All topics', exact: true });
 const findingsTrigger = page => page.getByRole('button', { name: 'See all topics', exact: true });
 
-export async function prepareFindings(page, longCopy = false) {
-  await page.route('**/src/story-only/findingsFixtures.ts*', async route => {
-    const response = await route.fetch();
-    const source = await response.text();
-    if (!source.includes('Example topic')) throw new Error('Synthetic findings label is missing');
-    const body = source.replace('Example topic', 'Pricing questions');
-    await route.fulfill({ response, body: longCopy ? body.replaceAll('Second category', longFinding) : body });
-  });
+export async function prepareFindings(page, doubleNarrow = true) {
+  if (!doubleNarrow) return;
   await page.addInitScript(() => {
     if (innerWidth === 320) {
       const root = new MutationObserver(() => {
@@ -51,9 +45,7 @@ async function assertFindingTitle(locator, viewport) {
       width: node.clientWidth, font: css.fontFamily, fontSize: parseFloat(css.fontSize), clamp: css.webkitLineClamp };
   });
   if (!layout.font.includes('Inter Variable') || layout.clamp !== 'none') throw new Error('Finding title lost its wrapping or font');
-  if (viewport.width === 1440 && layout.lines !== 1) {
-    throw new Error(`Finding title uses ${layout.lines} lines in ${layout.width}px and has a one-line budget`);
-  }
+  if (viewport.width === 1440 && layout.lines > 2) throw new Error('Headline must fit the title column in two lines');
   if (viewport.width === 320 && (layout.lines < 2 || layout.fontSize < 48)) throw new Error('Finding title did not wrap at 2×');
 }
 
@@ -90,35 +82,43 @@ export async function measureFindingCopy(page, viewport, state = 'first') {
   const title = await measure(heading);
   check(title, 'Findings title', 1);
   if (state === 'pending') {
-    const status = await measure(card.getByText('Saved findings aren’t ready yet.', { exact: true }));
+    const status = await measure(card.getByText('Your topics aren’t ready yet.', { exact: true }));
     check(status, 'Pending findings status', 1);
     assert.equal(await card.locator('[data-visual="finding-bar"], [role="progressbar"]').count(), 0);
     assert.doesNotMatch(await card.innerText(), /\d\s*%|fully read|being updated|updates by itself/i);
     return { title, status };
   }
   const finding = await measure(card.getByText(longFinding, { exact: true }));
-  check(finding, 'Long finding', 2);
+  check(finding, 'Long finding', 5);
   const headline = card.getByRole('heading', { name: findingHeadline, exact: true });
   await assertFindingTitle(headline, viewport);
-  const scope = await measure(card.getByText(/^Available message dates:.*All directions.*All conversations$/));
-  const basis = await measure(card.getByText('Topics are based on 2 fully read messages.', { exact: true }));
-  const status = await measure(card.getByText('Processing was paused when these findings were saved.', { exact: true }));
-  check(scope, 'Saved findings scope', 2);
-  check(basis, 'Saved findings basis', 2);
-  check(status, 'Saved findings status', 1);
-  for (const paragraph of [scope, basis, status]) {
-    assert.equal(paragraph.color, title.color, 'Saved metadata must use secondary ink');
-  }
-  for (const [before, after] of [[scope, basis], [basis, status]]) {
-    const gap = after.y - before.y - before.height;
-    assert(gap > before.lineHeight - before.fontSize, 'Saved metadata needs more space between paragraphs than between lines');
-  }
-  if (viewport.width === 1440) assert(scope.lines + basis.lines <= 2, 'Saved scope and basis exceed two lines');
+  const basis = await measure(card.locator('[data-visual="counting-line"]'));
+  check(basis, 'Messages counted', 3);
+  assert.match(basis.text, /^Based on 1,284 messages from fans[.] How this is counted$/);
+  assert.equal(basis.color, title.color);
   if (viewport.width === 320) assert(finding.lines > 2 && finding.fontSize >= 24, 'Long finding did not wrap at 2×');
-  const row = card.getByRole('listitem').filter({ hasText: longFinding });
-  const share = await row.getByText('50%', { exact: true }).boundingBox();
-  assert(share && finding.x + finding.width <= share.x + 0.5, 'Long finding overlaps its saved share');
-  return { title, headline: await measure(headline), finding, scope, basis, status };
+  const share = await card.getByRole('listitem').filter({ hasText: longFinding }).locator('[aria-hidden] + .MuiTypography-root').first().boundingBox();
+  assert(share && (finding.x + finding.width <= share.x + 0.5 || finding.y + finding.height <= share.y + 0.5), 'Long finding overlaps its share');
+  return { title, headline: await measure(headline), finding, basis };
+}
+
+export async function checkAllTopics(page) {
+  const dialog = findingsDialog(page);
+  const first = dialog.getByRole('radio', { name: 'Topics', exact: true });
+  await first.waitFor();
+  assert(await first.evaluate(el => el === document.activeElement), 'All topics must focus its first control');
+  assert.match(await dialog.locator('[data-visual="counting-line"]').innerText(), /Based on 1,284 messages from fans[.]/);
+  assert.equal(await dialog.locator('table').count(), 0);
+  assert.deepEqual(await dialog.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => {
+    const css = getComputedStyle(n);
+    return css.visibility !== 'hidden' && n.clientWidth > 1 && (n.scrollWidth > n.clientWidth + 1
+      || css.textOverflow === 'ellipsis' && n.scrollWidth > n.clientWidth || css.webkitLineClamp !== 'none');
+  }).map(n => n.tagName)), [], 'Clipped or scrolling text');
+  await page.keyboard.press('Shift+Tab');
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  assert(await close.evaluate(node => node === document.activeElement && node.matches(':focus-visible')), 'Tab must stay in the dialog');
+  await page.keyboard.press('Tab');
+  assert(await first.evaluate(node => node === document.activeElement && node.matches(':focus-visible')));
 }
 
 /** Each screen names the locator that proves its state rendered before capture. */
@@ -126,7 +126,7 @@ export function createScreens({ assertMaxWidth, assertCentered, assertLoadingGeo
 return [
   {
     workspace: 'findings', state: 'first-insights', viewports: ['desktop', 'narrow', 'narrow-2x'],
-    query: { stability: 'findings' }, prepare: page => prepareFindings(page, true),
+    query: { stability: 'findings', state: 'long' }, prepare: page => prepareFindings(page),
     ready: page => page.getByRole('heading', { name: findingHeadline, exact: true }),
     assert: async (page, viewport) => {
       await measureFindingCopy(page, viewport);
@@ -134,9 +134,23 @@ return [
         animation: getComputedStyle(node).animationName,
         fill: node.getBoundingClientRect().width / node.parentElement.getBoundingClientRect().width,
       }));
-      if (bar.animation !== 'none' || Math.abs(bar.fill - 0.5) > 0.005) throw new Error('Finding bar missed its reduced-motion end state');
+      if (bar.animation !== 'none' || Math.abs(bar.fill - 310 / 1284) > 0.005) throw new Error('Finding bar missed its reduced-motion end state');
     },
   },
+  ...Object.entries({ normal: 'Fans talk most about Custom requests', reading: 'So far, fans talk most about Custom requests',
+    partly: 'Fans talk most about Custom requests', empty: 'No topics found in these messages', failed: 'Insights aren’t available right now.' })
+    .map(([state, name]) => ({ workspace: 'findings', state, query: { stability: 'findings' },
+      viewports: ['desktop', 'narrow', 'narrow-2x'], prepare: page => prepareFindings(page),
+      ready: page => state === 'failed' ? page.getByText(name, { exact: true }) : page.getByRole('heading', { name, exact: true }),
+      assert: async page => {
+        if (state !== 'failed') {
+          const line = await page.locator('[data-visual="counting-line"]').innerText();
+          const totals = { normal: '1,284', empty: '38', reading: '412 of 1,284', partly: '1,180 of 1,284' };
+          assert(line.includes('Based on ' + totals[state] + ' messages from fans.'));
+        }
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      },
+    })),
   {
     workspace: 'findings', state: 'all-topics', viewports: ['desktop', 'narrow', 'narrow-2x'],
     query: { stability: 'findings' }, prepare: page => prepareFindings(page),
@@ -152,36 +166,7 @@ return [
       await page.keyboard.press('Enter');
     },
     ready: findingsDialog,
-    assert: async (page, viewport) => {
-      const dialog = findingsDialog(page);
-      const basis = dialog.getByText('Based on 2 fully read messages.', { exact: true });
-      await basis.waitFor({ state: 'visible' });
-      await dialog.getByRole('heading', { name: 'Mentions', exact: true }).waitFor({ state: 'visible' });
-      const close = dialog.getByRole('button', { name: 'Close', exact: true });
-      if (Math.abs((await close.boundingBox()).x - (await basis.boundingBox()).x) > 1) {
-        throw new Error('All topics actions and content lost their shared left edge');
-      }
-      const tableArea = dialog.getByRole('group', { name: 'Topics findings · Subjects scroll area', exact: true });
-      const table = await tableArea.evaluate(node => {
-        const header = node.querySelector('thead').getBoundingClientRect();
-        const data = node.querySelector('tbody tr').getBoundingClientRect();
-        const view = node.getBoundingClientRect();
-        return { horizontal: node.scrollWidth > node.clientWidth, headerHeight: header.height,
-          visibleRow: data.top >= header.bottom && data.top < view.bottom };
-      });
-      if (!table.visibleRow) throw new Error(`All topics header (${table.headerHeight}px) obscures the first data row`);
-      if (viewport.width <= 390) {
-        if (!table.horizontal) throw new Error('All topics table lost its horizontal scroll area');
-        await tableArea.press('ArrowRight');
-        await page.waitForFunction(node => node.scrollLeft > 0, await tableArea.elementHandle(), { timeout: 3000 });
-        await tableArea.evaluate(node => { node.scrollLeft = 0; });
-        await dialog.focus();
-      }
-      await page.keyboard.press('Shift+Tab');
-      if (!await close.evaluate(node => node === document.activeElement && node.matches(':focus-visible'))) {
-        throw new Error('All topics did not show keyboard focus on Close');
-      }
-    },
+    assert: checkAllTopics,
   },
   ...['current', 'pending', 'unavailable', 'degraded'].map((state) => ({ workspace: 'graph', state,
     ready: heading('Graph explorer'), act: (page) => page.evaluate((status) => window.__workspaceFixture.projection(status), state) })),

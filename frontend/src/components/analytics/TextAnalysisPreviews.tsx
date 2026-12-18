@@ -195,8 +195,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
           {state.saved.output.tasks.map((task) => <Stack key={task.task} spacing={0.5}>
             <Typography component="h3" variant="subtitle2">{taskLabel(task.task)} examination</Typography>
             <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-              {task.failed > 0 ? <>Eligible: {task.eligible} · Fully read: {task.assessed} · Partial: {task.partial} · Uncertain: {task.uncertain} · Unsupported: {task.unsupported} · Failed: {task.failed} · Unprocessed: {task.unprocessed}.</>
-                : <>{number.format(task.assessed)} of {number.format(task.eligible)} messages fully read.</>}
+              {number.format(task.assessed)} of {number.format(task.eligible)} messages fully read.{task.failed > 0 && <> {number.format(task.failed)} couldn’t be read.</>}
             </Typography>
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>Uncertain, unsupported and unprocessed messages do not establish absence.</Typography>
             {!state.saved!.output.summaries.some((item) => item.kind === 'recurring_mention' ? task.task === 'concept_mentions' : item.label.task_contract === `${task.task}.v1`) && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No showable category is retained for this task. Check its examination coverage.</Typography>}

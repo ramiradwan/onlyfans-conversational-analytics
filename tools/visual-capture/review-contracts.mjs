@@ -271,12 +271,26 @@ async function textLines(locator) {
   });
 }
 
+export async function checkReadingPositions(page) {
+  const card = page.locator('[data-visual="findings-summary"]');
+  const row = card.getByRole('button', { name: /^Custom requests / });
+  await row.waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const position = () => row.evaluate(el => el.getBoundingClientRect().top + scrollY);
+  const initial = await position();
+  for (const [detail, text] of [['reading', '412 of'], ['partly', '1,180 of'], ['normal', 'Based on 1,284 messages']]) {
+    await page.evaluate(state => window.dispatchEvent(new CustomEvent('findings:publish', { detail: state })), detail);
+    await card.locator('[data-visual="counting-line"]').filter({ hasText: text }).waitFor();
+    assert.equal(await position(), initial, 'First topic moved during ' + detail);
+  }
+}
+
 export async function measureFindingsStates(page, base, mode, viewport) {
   const open = async state => {
     await page.goto(`${base}?stability=findings&state=${state}&mode=${mode}`);
     await page.evaluate(() => document.fonts.ready);
   };
-  await open('saved');
+  await open('long');
   const first = await measureFindingCopy(page, viewport);
   const card = page.locator('[data-visual="findings-summary"]');
   const cardAnchor = () => card.evaluate(node => {
@@ -284,17 +298,18 @@ export async function measureFindingsStates(page, base, mode, viewport) {
     return { x, y: y + scrollY, width };
   });
   const firstCard = await cardAnchor();
-  const refresh = page.getByRole('button', { name: 'Refresh saved findings', exact: true });
-  await refresh.press('Enter');
+  const publish = state => page.evaluate(detail => window.dispatchEvent(new CustomEvent('findings:publish', { detail })), state);
+  await publish('long');
   const seen = await measureFindingCopy(page, viewport, 'seen');
-  assert(await refresh.evaluate(node => node === document.activeElement && node.matches(':focus-visible')));
   const seenCard = await cardAnchor();
   for (const axis of ['x', 'y', 'width']) near(seenCard[axis], firstCard[axis], `Seen findings card ${axis}`);
   for (const part of Object.keys(first)) {
     near(seen[part].x, first[part].x, `Seen findings ${part} x`);
-    if (viewport.width === 1440) near(seen[part].y, first[part].y, `Seen findings ${part} y`);
+    near(seen[part].y, first[part].y, `Seen findings ${part} y`);
   }
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await open('normal');
+  await checkReadingPositions(page);
   await open('pending');
   const pending = await measureFindingCopy(page, viewport, 'pending');
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

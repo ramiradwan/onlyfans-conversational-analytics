@@ -98,7 +98,7 @@ describe('analytics presentation states', () => {
     expect(screen.queryByRole('tab', { name: 'Recurring mentions' })).toBeNull();
     mounted.rerender(view(true)); fireEvent.click(screen.getByRole('tab', { name: 'Recurring mentions' }));
     expect(screen.getByRole('tabpanel').textContent).toBe('Recurring report contents');
-    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     expect(screen.getByRole('tabpanel').textContent).toBe('Saved findings');
     fireEvent.click(screen.getByRole('tab', { name: 'Recurring mentions' }));
     mounted.rerender(view()); expect(screen.getByRole('tab', { name: 'Summary' }).getAttribute('aria-selected')).toBe('true');

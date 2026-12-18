@@ -637,7 +637,7 @@
         {
           "to": "findings.controls",
           "by": "user",
-          "action": "Refresh saved findings or choose another analytics window"
+          "action": "Choose another analytics window"
         }
       ],
       "evidence": [

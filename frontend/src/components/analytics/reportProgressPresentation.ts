@@ -21,8 +21,8 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
   const paused = current?.mode === 'paused';
   const heading = paused ? 'Report paused' : files.phase === 'paused' ? 'Download paused' : undefined;
   const footer = { title: paused ? 'See Full report processing below.' : 'This updates by itself', detail: '', estimated: false };
-  let meter: Frame['meter'] = { label: paused && files.phase === 'missing' ? 'The report needs its download first.'
-    : paused ? 'Analysis files are needed for processing' : 'Reading starts after the analysis files are ready' };
+  let meter: Frame['meter'] = { label: paused && ['missing', 'acquiring', 'interrupted', 'paused'].includes(files.phase) ? 'The report needs its download first.'
+    : paused ? 'The report needs its files first.' : 'Reading starts after the analysis files are ready' };
   if (files.phase !== 'ready') {
     const op = files.operation;
     if (files.phase !== 'checking' && files.phase !== 'acquiring' && !(files.phase === 'interrupted' && op?.retry_scheduled)) {

@@ -1,0 +1,166 @@
+import type { FindingsDirection, FindingsResponse, FindingsTask, NavigationGroupRow } from './findingsContract';
+import { formatCount as n, formatDateLabel, formatMessageTime } from './formatAnalytics';
+
+export type Topic = FindingsTask['rows'][number];
+export const HEADLINE_LABEL_LIMIT = 40;
+export const CARD_ROWS = 3;
+export const MESSAGES_PER_PAGE = 10;
+export const from = { inbound: 'Fans', outbound: 'You', all: 'Both' };
+export const labels = {
+  tab: 'Topics', direction: 'Messages from', show: 'Show', groups: 'Groups', all: 'All',
+  first: 'Your first insights are ready', seen: 'Insights', checking: 'Checking insights…',
+  unavailable: 'Insights aren’t available right now.', waiting: 'Your topics aren’t ready yet.',
+  count: 'How this is counted', retry: 'Try again', close: 'Close', next: 'Next', previous: 'Previous',
+  nextMessages: 'Next messages', previousMessages: 'Previous messages', opening: 'Opening messages…',
+  noMessages: 'No messages to show.', failed: 'We couldn’t open these messages.',
+  partial: 'Partly read', repeat: 'Same message', one: 'All from one conversation',
+  partly: 'Only in partly read messages', denominator: 'Percentages count the messages read in full.',
+  include: 'Message counts also include partly read messages.',
+  summary: 'The Summary tab uses its own list of topics, so the two can differ.',
+};
+export const taskWords = {
+  message_topics: { title: 'Topics', action: 'See all topics', all: 'All topics', missing: 'Unnamed topic',
+    list: 'Most common topics', ranked: 'Topics, most common first',
+    overlap: 'A message can be about more than one topic, so percentages can add up to more than 100%.' },
+  concept_mentions: { title: 'Mentions', action: 'See all mentions', all: 'All mentions', missing: 'Unnamed mention',
+    list: 'Most common mentions', ranked: 'Mentions, most common first',
+    overlap: 'A message can mention more than one thing, so percentages can add up to more than 100%.' },
+};
+const mentions = (task: FindingsTask) => task.task === 'concept_mentions';
+export const nameOf = (task: FindingsTask, row: Topic) => row.label_status === 'resolved' ? row.display_label : taskWords[task.task].missing;
+const byName = (a: Topic, b: Topic) => a.display_label.localeCompare(b.display_label);
+export const rankRows = (task: FindingsTask) => task.rows.filter(row => row.supporting_messages > 0).sort((a, b) =>
+  b.complete_supporting_messages - a.complete_supporting_messages || b.supporting_messages - a.supporting_messages || byName(a, b));
+export const notFound = (task: FindingsTask) => task.rows.filter(r => !r.supporting_messages && r.label_status === 'resolved').sort(byName);
+export const notFoundTitle = (task: FindingsTask) => task.availability === 'current' ? 'Didn’t come up'
+  : task.availability === 'pending' ? 'Not found so far' : 'Not found in the messages read';
+
+export function shownTask({ tasks }: FindingsResponse) {
+  const hasFull = (task: FindingsTask) => task.rows.some(row => row.complete_supporting_messages > 0);
+  return tasks.find(t => !mentions(t) && hasFull(t)) ?? tasks.find(hasFull)
+    ?? tasks.find(t => t.rows.some(row => row.supporting_messages > 0)) ?? tasks[0];
+}
+
+export function headline(result: FindingsResponse, task: FindingsTask, pending = task.availability === 'pending') {
+  const { direction } = result;
+  if (!task.eligible_messages) {
+    if (!task.scan_complete) return 'No messages found yet for these dates';
+    return direction === 'inbound' ? 'No messages from fans in these dates'
+      : direction === 'outbound' ? 'No messages from you in these dates' : 'No messages in these dates';
+  }
+  const [leader, second] = rankRows(task);
+  const noun = mentions(task) ? 'mentions' : 'topics';
+  if (!leader) {
+    if (!task.complete_messages) return pending ? `No ${noun} yet` : 'These messages couldn’t be read in full';
+    if (pending) return `No ${noun} found so far`;
+    return task.availability === 'current' ? `No ${noun} found in these messages` : `No ${noun} found in the messages read`;
+  }
+  const name = leader.display_label;
+  if (!leader.complete_supporting_messages || leader.complete_supporting_messages === second?.complete_supporting_messages
+    || leader.label_status !== 'resolved' || Array.from(name).length > HEADLINE_LABEL_LIMIT) {
+    const title = mentions(task) ? 'What gets mentioned' : direction === 'inbound' ? 'What your fans talk about'
+      : direction === 'outbound' ? 'What you talk about' : 'What you and your fans talk about';
+    return title + (pending ? ' so far' : '');
+  }
+  if (mentions(task)) return (pending ? 'Mentioned most so far: ' : 'Mentioned most: ') + name;
+  const lead = direction === 'inbound' ? 'Fans talk most about ' : direction === 'outbound' ? 'You talk most about ' : 'The most common topic is ';
+  return (pending ? 'So far, ' + lead.toLowerCase() : lead) + name;
+}
+
+function noun(direction: FindingsDirection, count: number) {
+  return (count === 1 ? 'message' : 'messages') + (direction === 'inbound' ? ' from fans' : direction === 'outbound' ? ' you sent' : '');
+}
+export function lineReserve(task: FindingsTask) {
+  const total = n(task.eligible_messages);
+  return 'Based on ' + total + ' of ' + total + ' messages from fans.';
+}
+export function countingLine({ direction, processing_mode }: FindingsResponse, task: FindingsTask) {
+  const { availability, complete_messages: c, eligible_messages: e, pending_messages: w } = task;
+  const paused = availability === 'pending' && processing_mode === 'paused';
+  if (!e && paused) return { text: 'Reading was paused. To continue, go to Settings.', icon: 'pause' };
+  if (!e && task.scan_complete) return null;
+  const total = n(e) + ' ' + noun(direction, e);
+  if (availability === 'current') return { text: 'Based on ' + total + '.', icon: null };
+  const counted = 'Based on ' + n(c) + ' of ' + total + '.';
+  if (availability === 'partial') return { icon: 'info', text: c ? counted : 'None of the ' + total + ' could be read in full.' };
+  const text = c ? task.scan_complete ? counted : 'Based on the ' + n(c) + ' ' + noun(direction, c) + ' read so far.'
+    : w ? n(w) + ' ' + noun(direction, w) + (w === 1 ? ' is' : ' are') + ' waiting to be read.'
+      : paused ? 'No messages have been read in full yet.' : 'Messages are still being found.';
+  return paused ? { icon: 'pause', text: text + (c ? ' Reading was paused. To read the rest, go to Settings.'
+    : ' Reading was paused. To read them, go to Settings.') } : { icon: 'clock', text };
+}
+
+const rounded = (share: number) => Math.round(share * 100);
+export const percentLabel = (share: number) => share > 0 && !rounded(share) ? '<1%' : n(rounded(share)) + '%';
+export const rowShare = (row: Topic) => row.complete_supporting_messages ? row.share_of_complete_messages : null;
+export const rowTag = (row: Topic) => row.supporting_messages > 1 && row.supporting_conversations === 1 ? 'one-conversation'
+  : !row.complete_supporting_messages && row.supporting_messages > 0 ? 'partly-read-only' : null;
+const previous = (result: FindingsResponse, task: FindingsTask) => result.comparison.tasks.find(t => t.task === task.task);
+export function rowTrend(result: FindingsResponse, task: FindingsTask, row: Topic) {
+  const prior = previous(result, task);
+  const period = result.comparison.requested_window;
+  const share = rowShare(row);
+  if (result.comparison.availability !== 'available' || task.availability === 'pending' || prior?.availability === 'pending'
+    || !prior?.complete_messages || !period?.end || !period.start || share === null) return null;
+  const other = prior.rows.find(r => r.category_id === row.category_id);
+  const before = other?.share_of_complete_messages;
+  if (before == null || (!before && other?.supporting_messages)) return null;
+  const days = Math.round((Date.parse(period.end) - Date.parse(period.start)) / 86400000);
+  if (!days) return null;
+  const when = days === 1 ? 'the day before' : 'the ' + n(days) + ' days before';
+  if (rounded(share) === rounded(before)) return { direction: 'same', spoken: 'about the same as before', sentence: 'About the same as in ' + when + '.' };
+  if (before === 0) return { direction: 'up', spoken: 'didn’t come up in ' + when, sentence: 'It didn’t come up in ' + when + '.' };
+  const up = share > before;
+  const change = (up ? 'Up' : 'Down') + ' from ' + percentLabel(before);
+  return { direction: up ? 'up' : 'down', spoken: change.toLowerCase(), sentence: change + ' in ' + when + '.' };
+}
+export const spokenShare = (trend: ReturnType<typeof rowTrend>) => ' of messages' + (trend ? ', ' + trend.spoken : '') + '.';
+
+export function messagesSentence(task: FindingsTask, row: Topic) {
+  const { supporting_messages: m, supporting_conversations: c, occurrences: o } = row;
+  if (!m) return labels.noMessages;
+  const prefix = mentions(task) ? n(o) + (o === 1 ? ' mention' : ' mentions') + ' in ' : '';
+  return prefix + n(m) + (m === 1 ? ' message' : ' messages') + (c > 1 ? (mentions(task) ? ' across ' : ' in ') + n(c) + ' conversations'
+    : m > 1 && c === 1 ? ', all in one conversation' : '') + '.';
+}
+export const messageTitle = (task: FindingsTask['task'], name: string) => (task === 'message_topics' ? 'Messages about ' : 'Messages that mention ') + name;
+export const closeMessages = (name: string) => 'Close messages about ' + name;
+export const openMessage = (at: string) => 'Open the message from ' + formatMessageTime(at);
+export const pageRange = (page: FindingsResponse['evidence_page']) => n(page.offset + 1) + '–' + n(page.offset + page.items.length) + ' of ' + n(page.total);
+export function countLines(task: FindingsTask) {
+  return [
+    { label: task.scan_complete ? 'Messages' : 'Messages found so far', count: task.eligible_messages },
+    { label: 'Read in full', count: task.complete_messages },
+    { label: 'Partly read', count: task.partial_messages },
+    { label: 'Waiting to be read', count: task.pending_messages },
+    { label: 'Couldn’t be read', count: task.failed_messages },
+    { label: 'The app can’t read', count: task.unsupported_messages },
+    { label: 'Unclear results', count: task.uncertain_messages },
+  ].filter((line, index) => index < 2 || line.count > 0);
+}
+export function groupSentence(task: FindingsTask, group: Pick<NavigationGroupRow, 'share_of_complete_messages'>) {
+  const share = group.share_of_complete_messages;
+  return share === null ? null : percentLabel(share) + (mentions(task) ? ' of messages mention at least one of these.' : ' of messages are about at least one of these.');
+}
+
+const dates = (period: FindingsResponse['effective_window']) => period.start && period.end
+  ? formatDateLabel(period.start) + ' – ' + formatDateLabel(period.end) : null;
+export function dateLine(result: FindingsResponse) {
+  const period = dates(result.effective_window);
+  return period ? (result.direction === 'outbound' ? 'Messages you sent' : result.direction === 'inbound' ? 'Messages from fans' : 'Messages') + ', ' + period + '.' : null;
+}
+export function compareNote(result: FindingsResponse, task: FindingsTask) {
+  const { requested_window, unavailable_reason } = result.comparison;
+  if (unavailable_reason) return {
+    unbounded_window: 'To see what is rising, choose a start and an end date.',
+    zero_width_window: 'To see what is rising, choose a longer date range.',
+    window_out_of_range: 'These dates start too early to compare with the time before.',
+  }[unavailable_reason];
+  const prior = previous(result, task);
+  if (!prior || !requested_window) return null;
+  if (prior.availability === 'pending' || (task.availability === 'pending' && prior.complete_messages)) return 'Arrows show once every message is read.';
+  const period = dates(requested_window);
+  if (!prior.complete_messages) return 'No messages from ' + period + ' were read in full, so there is nothing to compare.';
+  return 'Arrows compare with ' + period + ', the same length of time just before.' + (prior.availability === 'partial'
+    ? ' ' + n(prior.complete_messages) + ' of ' + n(prior.eligible_messages) + ' messages from then were read.' : '');
+}

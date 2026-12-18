@@ -115,12 +115,12 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
         {(!flow || terminal || state === 'prepared') && (paid ? <>
           <Typography>This one-time €9.99 test purchase covers version 1 of the text analysis module, including updates to that version. Use test payment details in Stripe. No real money is charged.</Typography>
           <Typography variant="body2">{needsDownload ? 'After checkout, come back here to turn on your full report. It needs a download first.'
-            : 'After checkout, come back here to activate text analysis on this computer. You can read saved reports without activation. The app asks separately before downloading analysis files.'}</Typography>
+            : 'After checkout, come back here to turn on your full report.'}</Typography>
         </> : <Typography>Sign in, then confirm in the app to allow one preview on this computer. Your preview counts the first time the app shows you a usable result. If there’s nothing to show, you keep your preview.</Typography>)}
         {state === 'awaiting_browser' && <Typography role="status">{paid ? 'Finish the test checkout in your browser. Then return here and choose Check payment.' : 'Complete sign-in in your browser, then check preview access here.'}</Typography>}
         {state === 'confirmation_required' && flow?.review && <Typography role="status">
           {paid ? eligible && !failed ? 'Test payment confirmed. Select Activate on this computer to finish.'
-            : 'Your test payment is confirmed. Activate text analysis to run new reports on this computer.' : 'Confirm to allow one preview on this computer.'}
+            : 'Test payment confirmed.' : 'Confirm to allow one preview on this computer.'}
         </Typography>}
         {(state === 'confirming' || state === 'authorized') && <Typography role="status">Select {checkLabel} to continue.</Typography>}
         {state === 'adopted' && <Typography role="status">{failed ? 'Access was saved on this computer.' : 'Done.'}</Typography>}
