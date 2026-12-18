@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 import json
+import random
+import shutil
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
+from app.persistence import history, sqlite_api as sqlite3
 from app.persistence.backup import backup_canonical_database
 from app.persistence.database import CanonicalSQLite
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.migrations import MigrationRunner
 from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+
+import test_history_v2 as snapshots
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -33,6 +40,7 @@ def seed_message(
     sender_id: str = "participant-1",
     sent_at: datetime = NOW - timedelta(days=2),
     origin: str = "ordinary",
+    deleted: bool = False,
 ) -> int:
     now = NOW.isoformat()
     with db.transaction() as connection:
@@ -54,9 +62,9 @@ def seed_message(
                    direction,upstream_updated_at,content_hash,winning_stream_epoch,
                    winning_source_seq,winning_event_id,is_deleted,updated_at,
                    lifecycle_origin,lifecycle_started_at)
-               VALUES (?,?,?,?,?,?,'inbound',NULL,'message-hash',1,1,'message-event',0,?,?,?)""",
+               VALUES (?,?,?,?,?,?,'inbound',NULL,'message-hash',1,1,'message-event',?,?,?,?)""",
             (ACCOUNT, message_id, chat_id, sender_id, "private text", sent_at.isoformat(),
-             now, origin, now),
+             int(deleted), now, origin, now),
         ).rowcount
 
 
@@ -296,13 +304,18 @@ def test_deletion_fence_follows_transaction_outcome(tmp_path: Path, monkeypatch)
     assert not ManagedDeletionOperations(db).fenced_accounts()
 
 
-def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("expiry", [False, True])
+def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path: Path, expiry) -> None:
     path = tmp_path / "canonical.sqlite3"
     db = database(path)
     seed_message(db)
     backup = tmp_path / "before-delete.backup"
     backup_canonical_database(db, backup)
-    CreatorVaultRetention(db, clock=lambda: NOW).delete_message(ACCOUNT, "message-1")
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    if expiry:
+        assert retention.enforce(ACCOUNT, now=NOW + timedelta(days=30)) == ["message-1"]
+    else:
+        retention.delete_message(ACCOUNT, "message-1")
     restore_canonical_with_deletion_barriers(backup, path, overwrite=True)
     restored = CanonicalSQLite(path)
     assert get_message(restored) is None
@@ -324,3 +337,469 @@ def test_managed_recovery_helper_prunes_complete_cohort_after_thirty_days(tmp_pa
         "old.backup", "old.backup.manifest.json", "old.backup.key.dpapi"
     }
     assert (tmp_path / "recent.backup").exists()
+
+
+@pytest.mark.parametrize("policy,days", [
+    ("disabled", None), ("finite", 7), ("finite", 365),
+    ("export_and_delete", None), ("indefinite_until_delete", None),
+])
+def test_exact_purpose_boundaries(tmp_path, policy, days):
+    db = database(tmp_path / "clock.db")
+    clock = NOW + timedelta(microseconds=543210)
+    retention = CreatorVaultRetention(db, clock=lambda: clock, indefinite_gate=lambda: True)
+    retention.set_policy(ACCOUNT, policy, finite_horizon_days=days, creator_action_ref="choose")
+    expected = set()
+    for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        horizon = max(30 * working, (days or 0) * vault)
+        for offset in (-8, 5):
+            for us in (-1, 0, 1):
+                key = f"{working}-{vault}-{offset}-{us}"
+                sent = (clock - timedelta(days=horizon, microseconds=us)).astimezone(
+                    timezone(timedelta(hours=offset, minutes=30)))
+                assert seed_message(db, message_id=key, sent_at=sent, deleted=offset < 0)
+                with db.transaction() as cx:
+                    cx.execute("UPDATE archive_membership SET working_purpose=?,vault_purpose=? "
+                               "WHERE message_id=?", (working, vault, key))
+                if vault and policy == "indefinite_until_delete":
+                    continue
+                if not horizon or us >= 0:
+                    expected.add(key)
+    assert set(retention.enforce(ACCOUNT)) == expected
+    assert {row["scope_key"] for row in retention.barriers(ACCOUNT)} == expected
+
+
+def _previous_store(root):
+    folder = root / "previous"
+    folder.mkdir()
+    for path in (Path(__file__).parents[1] / "app/persistence/sql").glob("*.sql"):
+        if int(path.name[:4]) <= 31:
+            shutil.copyfile(path, folder / path.name)
+    db = CanonicalSQLite(root / "previous.db")
+    MigrationRunner(db, migrations_dir=folder).run()
+    return db
+
+
+def _raw(cx, seq, document, stream="a", account=ACCOUNT):
+    cx.execute("INSERT OR IGNORE INTO ingest_streams VALUES (?,?,?,?)",
+               (account, "installation", stream, NOW.isoformat()))
+    cx.execute("INSERT INTO raw_ingest_events VALUES (?,?,?,?,?,'passive',?,?,?,?)",
+               (account, "installation", stream, str(seq), seq, NOW.isoformat(),
+                str(seq), document, NOW.isoformat()))
+
+
+def test_index_install_preserves_verified_safety_history(tmp_path):
+    from app.analytics.nlp_report_maintenance import verify_tracking
+
+    db = _previous_store(tmp_path)
+    seed_message(db)
+    CreatorVaultRetention(db, clock=lambda: NOW).delete_message(ACCOUNT, "message-1")
+
+    def history():
+        with db.read() as cx:
+            _, digest = verify_tracking(cx, None)
+            revision, identity = cx.execute(
+                "SELECT safety_revision,safety_identity FROM analytics_change_heads WHERE creator_account_id=?",
+                (ACCOUNT,)).fetchone()
+            assert revision > 0 and len(identity) == 16
+            return digest, revision, identity
+
+    prior = history()
+    assert MigrationRunner(db).run() == [32]
+    assert history() == prior
+
+
+def test_upgrade_expired_deleted_rows_and_missing_membership(tmp_path):
+    db = _previous_store(tmp_path)
+    for initial in (False, True):
+        assert seed_message(db, message_id=str(initial), sent_at=NOW - timedelta(days=31), deleted=initial)
+    with db.transaction() as cx:
+        cx.execute("UPDATE account_messages SET is_deleted=1")
+        _raw(cx, 1, '{"list":[{"message_id":"True"},{"message_id":"False"}]}')
+    assert MigrationRunner(db).run() == [32]
+    assert set(CreatorVaultRetention(db, clock=lambda: NOW).enforce(ACCOUNT)) == {"True", "False"}
+    with db.read() as cx:
+        for table in ("account_messages", "raw_ingest_events", "raw_event_references"):
+            assert not cx.execute(f"SELECT 1 FROM {table}").fetchall()
+
+
+def test_upgrade_refuses_unparseable_raw_and_rolls_back(tmp_path):
+    db = _previous_store(tmp_path)
+    with db.transaction() as cx:
+        _raw(cx, 1, '{"message_id":1}')
+        _raw(cx, 2, '{')
+    with pytest.raises(sqlite3.DatabaseError, match="malformed JSON"):
+        MigrationRunner(db).run()
+    with db.read() as cx:
+        assert cx.execute("PRAGMA user_version").fetchone()[0] == 31
+        assert cx.execute("SELECT COUNT(*) FROM raw_ingest_events").fetchone()[0] == 2
+        assert not cx.execute("SELECT 1 FROM sqlite_master WHERE name='raw_event_references'").fetchall()
+
+
+def test_raw_reference_lifecycle_does_not_stamp(tmp_path):
+    db = database(tmp_path / "raw.db")
+    seed_message(db)
+    CreatorVaultRetention(db, clock=lambda: NOW).delete_message(ACCOUNT, "gone")
+
+    def stamps(cx):
+        return [tuple(row) for row in cx.execute("SELECT * FROM canonical_change_record ORDER BY 1,2,3")]
+
+    with db.read() as cx:
+        before = stamps(cx)
+    with db.transaction() as cx:
+        _raw(cx, 1, '{"message_id":1,"message_id":"1"}')
+        _raw(cx, 2, '{"message_id":"gone"}')
+        assert [x[0] for x in cx.execute("SELECT scope_key FROM raw_event_references")] == ["1"]
+        cx.execute("""UPDATE raw_ingest_events SET event_json='{"chat_id":"else"}' WHERE source_seq=1""")
+        assert [x[0] for x in cx.execute("SELECT scope_key FROM raw_event_references")] == ["else"]
+        cx.execute("INSERT OR REPLACE INTO raw_ingest_events SELECT * FROM raw_ingest_events WHERE source_seq=1")
+        assert [x[0] for x in cx.execute("SELECT scope_key FROM raw_event_references")] == ["else"]
+        cx.execute("""UPDATE raw_ingest_events SET event_json='{"message_id":"gone"}' WHERE source_seq=1""")
+        assert not cx.execute("SELECT 1 FROM raw_event_references").fetchall()
+        assert all(json.loads(row[0]) == {"redacted_by_deletion_barrier": True} for row in
+                   cx.execute("SELECT event_json FROM raw_ingest_events"))
+        _raw(cx, 3, '{"conversation_id":"active"}')
+        cx.execute("DELETE FROM ingest_streams")
+        assert not cx.execute("SELECT 1 FROM raw_event_references").fetchall()
+        assert stamps(cx) == before
+    with db.read() as cx:
+        assert stamps(cx) == before
+
+
+def test_barrier_predicate_matches_previous_triggers_after_every_step(tmp_path):
+    old = _previous_store(tmp_path)
+    new = database(tmp_path / "current.db")
+    rng = random.Random(4813)
+    keys = ("message_id", "chat_id", "conversation_id", "sender_platform_user_id",
+            "platform_user_id", "other")
+    values = (7, "7", True, False, None, "participant-1", "chat-1", "message-1",
+              "unrelated", ["a"], {"k": 1})
+    events = ['{"message_id":7,"message_id":"other","v":[{"chat_id":"chat-1"}]}',
+              '{"outer":[{"conversation_id":"chat-1"}]}', '{"message_id":"message-1"}',
+              '{"message_id":["a"]}', '{"sender_platform_user_id":"participant-1"}']
+    for _ in range(60):
+        event = [{rng.choice(keys): rng.choice(values)} for _ in range(rng.randrange(1, 6))]
+        events.append(json.dumps({"a": [event, {"b": event}]}, separators=(",", ":")))
+
+    for db in (old, new):
+        seed_message(db)
+        seed_message(db, message_id="other", chat_id="other", sender_id="other")
+
+    def survivors(cx):
+        return {table: sorted(tuple(row) for row in cx.execute(f"SELECT * FROM {table}"))
+                for table in ("raw_ingest_events", "stream_message_membership", "stream_chat_membership",
+                              "participant_deletion_chat_scopes", "account_messages", "account_chats",
+                              "deletion_barriers")}
+
+    with old.transaction() as reference, new.transaction() as indexed:
+        def both(operation):
+            operation(reference)
+            operation(indexed)
+            assert survivors(reference) == survivors(indexed)
+
+        for seq, event in enumerate(events, 1):
+            for stream in ("a", "b"):
+                both(lambda cx: _raw(cx, seq, event, stream))
+        both(lambda cx: _raw(cx, 1, events[0], account="unrelated"))
+        for stream in ("a", "b"):
+            both(lambda cx: cx.execute("INSERT INTO stream_chat_membership VALUES (?,?,?,?,1)",
+                                       (ACCOUNT, "installation", stream, "chat-1")))
+            both(lambda cx: cx.execute("INSERT INTO stream_message_membership VALUES (?,?,?,?,?,1)",
+                                       (ACCOUNT, "installation", stream, "message-1", "chat-1")))
+        both(lambda cx: cx.execute("INSERT INTO deletion_barriers VALUES (?,'message','unused',1,?,'test')",
+                                   (ACCOUNT, NOW.isoformat())))
+        both(lambda cx: cx.execute("UPDATE deletion_barriers SET scope_key='other',deletion_revision=2 "
+                                   "WHERE scope_key='unused'"))
+        for revision, (kind, key) in enumerate((
+            ("message", "7"), ("message", '["a"]'), ("message", "message-1"),
+            ("participant", "participant-1"), ("conversation", "other"), ("account", "*")
+        ), 3):
+            both(lambda cx: cx.execute("INSERT INTO deletion_barriers VALUES (?,?,?,?,?,?)",
+                                       (ACCOUNT, kind, key, revision, NOW.isoformat(), "test")))
+            for event in events[:10]:
+                seq += 1
+                both(lambda cx: _raw(cx, seq, event))
+            both(lambda cx: cx.execute("UPDATE deletion_barriers SET deletion_revision=deletion_revision+1 "
+                                       "WHERE scope_kind=? AND scope_key=?", (kind, key)))
+
+
+def test_staged_upload_removal_seeks_only_matching_cohorts(tmp_path):
+    db = database(tmp_path / "uploads.db")
+    assert seed_message(db)
+
+    def upload(cx, index):
+        key = (ACCOUNT, "installation", "stream", str(index))
+        now = NOW.isoformat()
+        cx.execute("""INSERT INTO snapshot_uploads(
+                       creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,through_seq,
+                       chunk_count,expected_chats,expected_messages,expected_coverage_evidence,
+                       begin_fingerprint,state,created_at)
+                       VALUES (?,?,?,?,0,2,1,1,0,'fingerprint','staging',?)""", (*key, now))
+        for chunk, kind in enumerate(("chat", "message")):
+            cx.execute("INSERT INTO snapshot_chunks VALUES (?,?,?,?,?,?,1,'fingerprint',?)",
+                       (*key, chunk, kind, now))
+        cx.execute("""INSERT INTO snapshot_chat_records(
+                       creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,chat_id,
+                       chunk_index,record_json,is_tombstone,record_kind,content_hash)
+                       VALUES (?,?,?,?,?,0,'{}',0,'placeholder','hash')""", (*key, f"chat-{index}"))
+        cx.execute("""INSERT INTO snapshot_message_records(
+                       creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,message_id,
+                       chat_id,chunk_index,record_json,is_tombstone,sender_platform_user_id,text,
+                       sent_at,direction,content_hash)
+                       VALUES (?,?,?,?,?,?,1,'{}',0,'sender','body',?,'inbound','hash')""",
+                   (*key, f"message-{index}", f"chat-{index}", now))
+
+    def measure(cx, size):
+        counts = []
+        for scope, key in (("message", "message-1"), ("conversation", "chat-1")):
+            cx.execute("SAVEPOINT removal")
+            counts.append(0)
+
+            def tick():
+                counts[-1] += 1
+                return 0
+
+            cx.set_progress_handler(tick, 100)
+            try:
+                CreatorVaultRetention._record_barrier(cx, ACCOUNT, scope, key, "creator_delete", NOW)
+            finally:
+                cx.set_progress_handler(None, 0)
+            for table in ("snapshot_chat_records", "snapshot_message_records", "snapshot_uploads"):
+                assert cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == size - 1
+                assert not cx.execute(f"SELECT 1 FROM {table} WHERE snapshot_id='1'").fetchone()
+            cx.execute("ROLLBACK TO removal")
+            cx.execute("RELEASE removal")
+        return counts
+
+    with db.transaction() as cx:
+        upload(cx, 1)
+        measure(cx, 1)
+        small = measure(cx, 1)
+        for index in range(2, 1026):
+            upload(cx, index)
+        large = measure(cx, 1025)
+    assert all(abs(big - prior) <= 3 for prior, big in zip(small, large, strict=True)), (small, large)
+
+
+def _stage_snapshot(repo, snapshot_id, chats, messages, *, tombstones=()):
+    stream = uuid4()
+    key = history.StreamKey(snapshots.ACCOUNT_ID, snapshots.INSTALLATION_ID, stream)
+    start = snapshots.begin(snapshot_id, stream_id=stream, chats=len(chats), messages=len(messages) + len(tombstones))
+    assert repo.begin_snapshot(key, start).status == "accepted"
+    for index, (kind, items) in enumerate((("chat", chats), ("message", messages))):
+        records = [{"tombstone": False, kind: item} for item in items]
+        if kind == "message":
+            records.extend({"tombstone": True, "message_id": mid, "chat_id": chat} for mid, chat in tombstones)
+        chunk = snapshots.chunk(snapshot_id, index, kind, records, stream_id=stream)
+        assert repo.add_snapshot_chunk(key, chunk).status == "accepted"
+    return key, snapshots.commit(snapshot_id, 2, stream_id=stream)
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["insert", "update"])
+@pytest.mark.parametrize("scope", ["conversation", "sender", "mapped"])
+def test_deletion_discards_staged_canonical_identity(tmp_path, monkeypatch, scope, repeat):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = database(tmp_path / "source.db")
+    repo = history.HistoryRepository(db)
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    retention.set_policy(snapshots.ACCOUNT_ID, "finite", finite_horizon_days=365, creator_action_ref="enable")
+    original = snapshots.raw_message("shared")
+    original["sender_platform_user_id"] = "author"
+    snapshots.commit_base_snapshot(repo, messages=[original])
+
+    def remove():
+        if scope == "conversation":
+            return retention.delete_conversation(snapshots.ACCOUNT_ID, "chat-1")
+        return retention.delete_participant(snapshots.ACCOUNT_ID, "author" if scope == "sender" else "fan-chat-1")
+
+    if repeat:
+        assert remove() == 1
+        retention.import_message(snapshots.ACCOUNT_ID, action_ref="import", conversation=snapshots.chat(), message=original)
+
+    room = "chat-1" if scope == "sender" else "chat-2"
+    upload = uuid4()
+    conflict = _stage_snapshot(repo, upload, [snapshots.chat(room)], [snapshots.raw_message("shared", room)])
+    # Another stream may use the same snapshot ID.
+    other = _stage_snapshot(repo, upload, [snapshots.chat("chat-3")], [snapshots.raw_message("independent", "chat-3")])
+    backup = tmp_path / "prior.db"
+    backup_canonical_database(db, backup)
+    assert remove() == 1 + repeat
+
+    def check():
+        with db.read() as cx:
+            assert not cx.execute("SELECT 1 FROM account_messages WHERE message_id='shared'").fetchone()
+            assert not cx.execute("SELECT 1 FROM snapshot_message_records WHERE message_id='shared'").fetchone()
+        assert repo.commit_snapshot(*conflict).status == "rejected"
+        assert repo.commit_snapshot(*other).status == "accepted"
+        with db.read() as cx:
+            assert [r[0] for r in cx.execute("SELECT message_id FROM account_messages")] == ["independent"]
+
+    check()
+    restore_canonical_with_deletion_barriers(backup, db.path, overwrite=True)
+    check()
+
+
+@pytest.mark.parametrize("scope", ["chat", "sender"])
+def test_staged_only_participant_keeps_unrelated_work(tmp_path, monkeypatch, scope):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = database(tmp_path / "mixed.db")
+    repo = history.HistoryRepository(db)
+    snapshots.commit_base_snapshot(repo)
+    removed = snapshots.raw_message("affected", "chat-2")
+    removed["sender_platform_user_id"] = "author"
+    pending = _stage_snapshot(repo, uuid4(), [snapshots.chat("chat-2"), snapshots.chat("chat-3")],
+                              [removed, snapshots.raw_message("unrelated", "chat-3")])
+    participant = "fan-chat-2" if scope == "chat" else "author"
+    CreatorVaultRetention(db, clock=lambda: NOW).delete_participant(snapshots.ACCOUNT_ID, participant)
+    with db.read() as cx:
+        assert [row[0] for row in cx.execute("SELECT message_id FROM snapshot_message_records")] == ["unrelated"]
+        assert not cx.execute("SELECT 1 FROM snapshot_chat_records WHERE platform_user_id=?", (participant,)).fetchone()
+    assert repo.commit_snapshot(*pending).status == "accepted"
+    with db.read() as cx:
+        assert {r[0] for r in cx.execute("SELECT message_id FROM account_messages")} == {"message-1", "unrelated"}
+        assert not cx.execute("SELECT 1 FROM account_chats WHERE platform_user_id=?", (participant,)).fetchone()
+
+
+def test_expiry_revision_order_uses_source_instant_and_message_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = database(tmp_path / "order.db")
+    due = NOW - timedelta(days=30)
+    tied = due.astimezone(timezone(timedelta(hours=3)))
+    messages = [snapshots.raw_message("b", sent_at=due.isoformat()),
+                snapshots.raw_message("z", sent_at=(due - timedelta(microseconds=1)).isoformat()),
+                snapshots.raw_message("a", sent_at=tied.isoformat())]
+    snapshots.commit_base_snapshot(history.HistoryRepository(db), messages=messages)
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    connect = db.connect
+
+    def reversed_scans(**kwargs):
+        cx = connect(**kwargs)
+        cx.execute("PRAGMA reverse_unordered_selects=ON")
+        return cx
+
+    monkeypatch.setattr(db, "connect", reversed_scans)
+    assert retention.enforce(snapshots.ACCOUNT_ID) == ["z", "a", "b"]
+    assert [(row["deletion_revision"], row["scope_key"]) for row in retention.barriers(snapshots.ACCOUNT_ID)] == [
+        (1, "z"), (2, "a"), (3, "b"),
+    ]
+
+
+def test_participant_snapshot_work_is_independent_of_unrelated_uploads(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+
+    def cost(extra):
+        db = database(tmp_path / f"uploads-{extra}.db")
+        repo = history.HistoryRepository(db)
+        snapshots.commit_base_snapshot(repo)
+        # Keep setup on one connection while using the normal staging writers.
+        with db.transaction() as cx, monkeypatch.context() as setup:
+            setup.setattr(db, "transaction", lambda: nullcontext(cx))
+            for i in range(extra):
+                room = f"other-{i}"
+                _stage_snapshot(repo, uuid4(), [snapshots.chat(room)], [snapshots.raw_message(room, room)])
+            _stage_snapshot(repo, uuid4(), [snapshots.chat("moved")], [snapshots.raw_message("message-1", "moved")])
+            _stage_snapshot(repo, uuid4(), [snapshots.chat("chat-1")], [snapshots.raw_message("new")])
+
+        ticks = 0
+
+        def tick():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        connect = db.connect
+
+        def measured(**kwargs):
+            cx = connect(**kwargs)
+            cx.set_progress_handler(tick, 100)
+            return cx
+
+        with monkeypatch.context() as meter:
+            meter.setattr(db, "connect", measured)
+            CreatorVaultRetention(db, clock=lambda: NOW).delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1")
+        with db.read() as cx:
+            assert cx.execute("SELECT COUNT(*) FROM snapshot_message_records").fetchone()[0] == extra
+        return ticks
+
+    small, large = cost(0), cost(256)
+    assert 0 < small and abs(large - small) <= 3, (small, large)
+
+
+def _has_message_marker(db, message_id):
+    with db.read() as cx:
+        return cx.execute(
+            "SELECT 1 FROM entity_tombstones WHERE creator_account_id=? AND entity_kind='message' AND entity_id=?",
+            (snapshots.ACCOUNT_ID, message_id),
+        ).fetchone() is not None
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["insert", "update"])
+def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, upgrade):
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from app.analytics.evidence_contracts import EvidenceLocation
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = _previous_store(tmp_path) if upgrade else database(tmp_path / "source.db")
+    repo = history.HistoryRepository(db)
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    stub = {"chat_id": "chat-1", "record_kind": "placeholder", "platform_user_id": None,
+            "display_name": None, "updated_at": None}
+    outbound = snapshots.raw_message("prior") | {"direction": "outbound", "sender_platform_user_id": "author"}
+    snapshots.commit_base_snapshot(repo, chats=[stub], messages=[outbound])
+
+    def readable():
+        location = EvidenceLocation(conversation_id="chat-1", message_id="prior")
+        return HistoryAnalyticsSource(repo).read_evidence_message(
+            snapshots.ACCOUNT_ID, location, QuestionBudget(QuestionLimits())
+        ) is not None
+
+    assert readable()
+    pending = _stage_snapshot(
+        repo, uuid4(), [snapshots.chat(), snapshots.chat("other")], [snapshots.raw_message("safe", "other")],
+        tombstones=[("prior", "chat-1")],
+    )
+    if upgrade:
+        # A pending upload can predate both the first barrier and the migration.
+        assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1
+        assert MigrationRunner(db).run() == [32]
+    backup = tmp_path / "pending.db"
+    backup_canonical_database(db, backup)
+    assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1 + upgrade
+
+    def check_commit():
+        assert repo.commit_snapshot(*pending).status == "accepted"
+        with db.read() as cx:
+            assert dict(cx.execute("SELECT message_id,is_deleted FROM account_messages")) == {"prior": 1, "safe": 0}
+        assert _has_message_marker(db, "prior")
+        assert not readable()
+
+    check_commit()
+    restore_canonical_with_deletion_barriers(backup, db.path, overwrite=True)
+    check_commit()
+
+
+@pytest.mark.parametrize("scope", ["conversation", "participant"])
+def test_marker_only_chat_keeps_upload_and_blocks_replay(tmp_path, monkeypatch, scope):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = database(tmp_path / "source.db")
+    repo = history.HistoryRepository(db)
+    retention = CreatorVaultRetention(db, clock=lambda: NOW)
+    snapshots.commit_base_snapshot(repo, chats=[snapshots.chat(), snapshots.chat("kept")],
+                                   messages=[snapshots.raw_message("prior", "kept")])
+    pending = _stage_snapshot(
+        repo, uuid4(), [snapshots.chat("other")], [snapshots.raw_message("safe", "other")],
+        tombstones=[("unseen", "chat-1")],
+    )
+    assert not _has_message_marker(db, "unseen")
+    if scope == "conversation":
+        retention.delete_conversation(snapshots.ACCOUNT_ID, "chat-1")
+    else:
+        retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1")
+
+    assert repo.commit_snapshot(*pending).status == "accepted"
+    assert _has_message_marker(db, "unseen")
+    replay = _stage_snapshot(repo, uuid4(), [snapshots.chat("kept")], [snapshots.raw_message("unseen", "kept")])
+    assert repo.commit_snapshot(*replay).status == "accepted"
+    with db.read() as cx:
+        live = {row[0] for row in cx.execute("SELECT message_id FROM account_messages WHERE is_deleted=0")}
+    assert live == {"prior", "safe"}
