@@ -9,6 +9,7 @@ from app.analytics.historical_derivation import HistoricalDerivationProvenance
 from app.analytics.identity import canonical_identity
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.source_tokens import publication_cut
 from app.analytics.retention_store import (
     MAX_RETENTION_TIMER_SECONDS,
     RetentionBoundSQLiteAnalyticsProjectionStore,
@@ -113,10 +114,15 @@ def _active_provenance(
     return provenance
 
 
-def _assert_canonical_witness_unchanged(database: ProjectionsDatabase) -> None:
+def _assert_canonical_witness(repositories, database: ProjectionsDatabase) -> None:
     generation = database.active_generation(ACCOUNT)
     assert generation is not None
+    with repositories.database.read_snapshot() as db:
+        cut = publication_cut(db, ACCOUNT)
+    assert cut is not None and len(cut) == 10
     assert json.loads(generation.canonical_high_water_json) == {
+        "cut": list(cut),
+        "removals": [],
         "content_digest": generation.canonical_content_digest,
         "view_revision": generation.canonical_revision,
     }
@@ -165,7 +171,7 @@ def test_historical_ingestion_of_old_message_does_not_start_new_retention_period
         assert provenance.source_time_end == recent_at
         assert provenance.retention_due_at == recent_at + timedelta(days=90)
         assert provenance.retention_due_at != provenance.derived_at + timedelta(days=90)
-        _assert_canonical_witness_unchanged(database)
+        _assert_canonical_witness(repositories, database)
     finally:
         store.close_retention_scheduler()
 
@@ -211,7 +217,7 @@ def test_reanalysis_does_not_refresh_source_time_retention_due_at(tmp_path: Path
         assert second_provenance.retention_due_at != (
             second_provenance.derived_at + timedelta(days=90)
         )
-        _assert_canonical_witness_unchanged(database)
+        _assert_canonical_witness(repositories, database)
     finally:
         store.close_retention_scheduler()
 
@@ -235,7 +241,7 @@ def test_regeneration_after_projection_loss_uses_only_authorized_source_material
         first = first_pipeline.project_account(ACCOUNT).artifact.projection
         assert [item.sent_at for item in first.message_enrichments] == [recent_at]
         assert _active_provenance(first_store).source_time_start == recent_at
-        _assert_canonical_witness_unchanged(first_database)
+        _assert_canonical_witness(repositories, first_database)
     finally:
         first_store.close_retention_scheduler()
 
@@ -255,6 +261,6 @@ def test_regeneration_after_projection_loss_uses_only_authorized_source_material
         assert provenance.source_time_start == recent_at
         assert provenance.source_time_end == recent_at
         assert provenance.retention_due_at == recent_at + timedelta(days=90)
-        _assert_canonical_witness_unchanged(regenerated_database)
+        _assert_canonical_witness(repositories, regenerated_database)
     finally:
         regenerated_store.close_retention_scheduler()

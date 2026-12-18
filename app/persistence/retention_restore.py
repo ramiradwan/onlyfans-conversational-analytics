@@ -1,6 +1,7 @@
 """Barrier-aware restore for authoritative canonical and disposable analytics persistence."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -10,6 +11,8 @@ from app.analytics.opaque_refs import (
     message_ref as analytics_message_ref,
 )
 from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
+from app.analytics.source_tokens import publication_cut
+from app.analytics.validation_receipt import content_stamp
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.retention_store import BOUNDED_PIPELINE_PREFIX, generation_retention
 from app.models.analytics import AnalyticsProjection
@@ -311,6 +314,52 @@ def _projection_retention_is_current(
     return True
 
 
+def _restore_publication_cuts(canonical, projection, original_cuts) -> bool:
+    """Bind only verified active publications to the restored history."""
+    updates = []
+    for generation, partition, raw in projection.execute(
+        "SELECT generation_id, creator_account_id, canonical_high_water_json "
+        "FROM projection_generations WHERE status='active'"
+    ):
+        watermark = json.loads(raw)
+        if "cut" not in watermark:
+            continue
+        account, original = original_cuts[partition]
+        current = publication_cut(canonical, account)
+        if (original is None or watermark["cut"] != list(original) or current is None
+                or original[1] != current[1] or original[3:] != current[3:]):
+            return False
+        updates.append((current[0], current[2], generation))
+    if not updates:
+        return True
+
+    # Only the detached copy can change these two fields. Verify the complete
+    # trigger catalog before and after the change in one transaction.
+    projection.execute("PRAGMA foreign_keys=ON")
+    projection.execute("BEGIN IMMEDIATE")
+    try:
+        if content_stamp(projection) is None:
+            return False
+        guard = projection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='projection_generation_identity_immutable'"
+        ).fetchone()[0]
+        projection.execute("DROP TRIGGER projection_generation_identity_immutable")
+        projection.executemany(
+            "UPDATE projection_generations SET canonical_high_water_json="
+            "json_set(canonical_high_water_json, '$.cut[0]', ?, '$.cut[2]', ?) "
+            "WHERE generation_id=? AND status='active'", updates,
+        )
+        projection.execute(guard)
+        if content_stamp(projection) is None:
+            return False
+        projection.commit()
+        return True
+    finally:
+        if projection.in_transaction:
+            projection.rollback()
+
+
 def _queue_projection_reseed(
     connection: sqlite3.Connection,
     creator_account_ids: list[str],
@@ -426,11 +475,19 @@ def restore_backup_pair_with_deletion_barriers(
                 canonical_temporary,
                 canonical_manifest,
                 canonical_database,
+                _preserve_pair=projection_manifest is not None,
             )
             staged_canonical = canonical_database.open_detached(canonical_temporary)
             try:
                 staged_canonical.execute("PRAGMA foreign_keys=ON")
                 staged_canonical.execute("BEGIN IMMEDIATE")
+                original_cuts = {}
+                if projection_manifest is not None:
+                    for account in canonical_manifest.high_water["account_identities"]:
+                        original_cuts[analytics_account_ref(account)] = (
+                            account, publication_cut(staged_canonical, account),
+                        )
+                    _replace_canonical_history(staged_canonical)
                 retired = _merge_authority(staged_canonical, *authority)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged_canonical, current_time)
@@ -470,6 +527,8 @@ def restore_backup_pair_with_deletion_barriers(
                                 staged_canonical,
                                 staged_projection,
                                 now=current_time,
+                            ) and _restore_publication_cuts(
+                                staged_canonical, staged_projection, original_cuts,
                             )
                         finally:
                             staged_projection.close()

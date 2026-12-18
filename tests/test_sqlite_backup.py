@@ -15,6 +15,9 @@ from app.analytics.identity import canonical_identity
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.opaque_refs import account_ref
 from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.query_execution import QuestionBudget, QuestionLimits
+from app.analytics.source_tokens import publication_cut
+from app.analytics.validation_receipt import content_stamp
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from app.models.analytics import GraphAlgorithmBounds
 from app.persistence import backup as backup_module
@@ -285,6 +288,10 @@ async def test_matching_backup_pair_round_trips_full_completed_witness(
     projection_manifest = backup_projections_database(
         runtime.stores.database, projection_backup
     )
+    account = runtime.creator_account_id
+    with runtime.repositories.database.read_snapshot() as db:
+        original_cut = publication_cut(db, account)
+    assert original_cut is not None
     active = projection_manifest.high_water["active_generations"][0]
     witness = canonical_manifest.canonical_witnesses[0]
     for key in (
@@ -324,6 +331,39 @@ async def test_matching_backup_pair_round_trips_full_completed_witness(
     assert stores.projections.get_artifact(
         runtime.creator_account_id
     ) == runtime.artifact
+    assert stores.projections.published_read(account, lambda value: value) == runtime.artifact.projection
+    with repositories.database.read_snapshot() as db:
+        current_cut = publication_cut(db, account)
+    assert current_cut is not None
+    assert [i for i in range(10) if original_cut[i] != current_cut[i]] == [0, 2]
+    with stores.database.read() as db:
+        assert content_stamp(db) is not None
+    source = history_source_for(repositories)
+    budget = QuestionBudget(QuestionLimits())
+    with source.published_questions(), source.open_question_scope(account, budget) as scope:
+        scope.conversation = None
+        snapshot, _, _ = stores.projections.question_snapshot(account, scope, budget)
+        assert snapshot.generation_id == witness["generation_id"]
+        assert scope.cut == current_cut
+
+
+@pytest.mark.asyncio
+async def test_matching_witness_cannot_rebind_an_unrelated_history(tmp_path: Path) -> None:
+    from app.persistence.database import finish_canonical_change_record
+
+    runtime = await seeded_runtime(tmp_path / "source")
+    projection_backup = tmp_path / "projections.backup.sqlite3"
+    canonical_backup = tmp_path / "canonical.backup.sqlite3"
+    backup_projections_database(runtime.stores.database, projection_backup)
+    with runtime.repositories.database.transaction() as db:
+        finish_canonical_change_record(db, restored=True)
+    backup_canonical_database(runtime.repositories.database, canonical_backup)
+    destination = tmp_path / "pair" / "analytics-projections.sqlite3"
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical_backup, tmp_path / "pair" / "canonical.sqlite3",
+        projections_backup=projection_backup, projections_destination=destination,
+    )
+    assert restored is None and not destination.exists()
 
 
 @pytest.mark.asyncio

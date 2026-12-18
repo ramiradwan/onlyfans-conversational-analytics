@@ -134,7 +134,7 @@ def test_projection_restore_rejects_source_time_expired_generation(tmp_path: Pat
     assert projection_manifest is None and restored_canonical.exists() and not restored_projections.exists()
 
 
-def test_projection_restore_rebuilds_matching_generation_for_new_store_pair(tmp_path: Path) -> None:
+def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) -> None:
     source_dir = tmp_path / "source"
     repositories = _seed_account(source_dir / "canonical.sqlite3")
     stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
@@ -152,12 +152,10 @@ def test_projection_restore_rebuilds_matching_generation_for_new_store_pair(tmp_
     _, projection_manifest = restore_backup_pair_with_deletion_barriers(canonical_backup, restored_canonical, projections_backup=projections_backup, projections_destination=restored_projections, now=NOW)
     assert projection_manifest == expected_projection_manifest
     restored_repositories = create_canonical_repositories("sqlite", canonical_path=restored_canonical)
-    restored_stores, restored = _analytics(restored_repositories, restored_projections)
+    restored_stores, _ = _analytics(restored_repositories, restored_projections)
     try:
-        assert restored_stores.projections.get(ACCOUNT) is None
-        current = restored.project_account(ACCOUNT).artifact.projection
-        assert current.canonical_content_digest == expected.canonical_content_digest
-        assert current.creator_metrics == expected.creator_metrics
+        assert restored_stores.projections.get(ACCOUNT) == expected
+        assert restored_stores.projections.published_read(ACCOUNT, lambda value: value) == expected
     finally:
         _close(restored_stores)
 
