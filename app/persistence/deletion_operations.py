@@ -4,11 +4,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
+import hashlib
 import json
 
 from app.persistence.database import CanonicalSQLite, PROJECTION_DELETION_PENDING_SQL
 
 DeletionStatus = Literal["pending", "incomplete", "complete"]
+
+
+def deletion_evidence(db, account_id, target_revision):
+    """Bind the account's safety history without retaining source identifiers."""
+    row = db.execute(
+        """SELECT i.store_id,i.restore_incarnation,p.incarnation,p.valid,coalesce(h.safety_revision,0),
+                  hex(coalesce(h.safety_identity,zeroblob(16))),b.scope_kind,b.scope_key
+           FROM knowledge_store_identity i
+           LEFT JOIN authoritative_pair p ON p.singleton=i.singleton
+           LEFT JOIN analytics_change_heads h ON h.creator_account_id=?
+           LEFT JOIN deletion_barriers b ON b.creator_account_id=? AND b.deletion_revision=?
+           WHERE i.singleton=1""", (account_id, account_id, target_revision),
+    ).fetchone()
+    if row is None:
+        raise ValueError("nlp_erasure_source_changed")
+    return hashlib.sha256(json.dumps([account_id, target_revision, *row]).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +39,10 @@ class ManagedDeletionOperation:
 class ManagedDeletionOperations:
     def __init__(self, database: CanonicalSQLite) -> None:
         self.database = database
+
+    def evidence(self, account_id, target_revision):
+        with self.database.read() as db:
+            return deletion_evidence(db, account_id, target_revision)
 
     def get(self, creator_account_id: str, operation_id: str) -> ManagedDeletionOperation | None:
         with self.database.transaction() as connection:
@@ -101,13 +122,13 @@ class ManagedDeletionOperations:
             )
             return accounts
 
-    def target(self, account_id):
+    def target(self, account_id, *, pending_only=False):
         with self.database.read() as db:
             row = db.execute(
-                "SELECT target_revision FROM derived_deletion_work WHERE creator_account_id=?",
+                "SELECT target_revision,completed_revision FROM derived_deletion_work WHERE creator_account_id=?",
                 (account_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (pending_only and row[1] == row[0]):
                 return None
             wide = db.execute(
                 "SELECT b.deletion_revision FROM deletion_barriers b JOIN derived_deletion_work w USING(creator_account_id) "
@@ -133,6 +154,9 @@ class ManagedDeletionOperations:
                 or type(value.get("account_revision")) is not int
             ):
                 raise ValueError("deletion_receipt_invalid")
+            if (store_identity != "absent"
+                    and value.get("deletion_evidence") != deletion_evidence(db, account_id, target_revision)):
+                return False
             for row in db.execute(
                 "SELECT * FROM managed_deletion_operations WHERE creator_account_id=? AND deletion_revision<=?",
                 (account_id, target_revision),

@@ -1896,14 +1896,11 @@ def test_compact_proof_precedes_reader_decisions(compact, monkeypatch, path):
         elif path == 'erasure':
             message = member.location.message_id
 
-            @contextmanager
-            def reports():
-                yield SimpleNamespace(execute=lambda *_: [(message, spec.contribution_id)])
-
-            erasure = SimpleNamespace(database=SimpleNamespace(read=reports), clock=lambda: f.clock.now,
+            reports = SimpleNamespace(execute=lambda *_: db.execute("SELECT ?", (spec.contribution_id,)))
+            erasure = SimpleNamespace(clock=lambda: f.clock.now,
                                       source=SimpleNamespace(history=SimpleNamespace(database=repo.database)))
             monkeypatch.setattr(repo.database, 'read_snapshot', snapshot)
-            assert FindingsErasure._retired_members(erasure, ACCOUNT, member.source.account_scope, [(message,)]) == {message}
+            assert FindingsErasure._retired_member(erasure, reports, ACCOUNT, member.source.account_scope, message)
         elif path == 'pin-selection':
             fields = db.execute('PRAGMA main.table_info(knowledge_seals)').fetchall()
             columns = ','.join("'9' AS manifest_sha256" if field['name'] == 'manifest_sha256' else field['name']

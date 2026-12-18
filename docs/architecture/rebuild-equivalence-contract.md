@@ -96,7 +96,7 @@ $$\begin{aligned}
 \end{aligned}$$
 
 - Reproducibility applies only within the same pipeline and analyzer revisions.
-- Equivalence tests freeze `evaluation_clock` because the 90-day cutoff excludes `sent_at <= evaluation_clock - 90 days`.
+- Equivalence tests freeze `evaluation_clock`. Projection membership starts strictly after the first UTC midnight following `evaluation_clock + 1 hour`, minus 90 days. The cut advances at 23:00 UTC. A publication expires at its oldest source time plus exactly 90 days. A read must refuse it at or after that instant.
 - Derivation is local and deterministic. External enrichment must enter as immutable canonical input with provenance.
 
 ## 4. Field taxonomy and inventory
@@ -179,7 +179,7 @@ The analytics test harness implements nineteen mandatory invariants across deter
 | 15 | **Referential closure** | $\forall e \in \text{edges}: e.\text{source\_id} \in \text{nodes} \land e.\text{target\_id} \in \text{nodes}$ | Verify graph store raises `GraphReferentialIntegrityError` if dangling edges are inserted. | `BrokenAnalyticsAdapter`: inserts edge pointing to non-existent node; assert rejection. |
 | 16 | **Publication freshness** | Active generation in store is updated if and only if canonical witness check (`reserve`, `complete`, and CAS on `projection_generations.status='validated'`) succeeds. | Attempt publication with stale canonical revision or digest; assert `ProjectionActivationConflict` or `CanonicalRevisionChanged` is raised. | Stale worker publication attempt after newer canonical mutation succeeds. |
 | 17 | **Retry/rebuild metamorphism** | Re-running clean rebuild or applying redundant idempotent deltas yields semantically identical projection. | Build projection, apply redundant deltas, re-project; verify `changed == False` and projection is identical. | Incremental pipeline mutates projection on idempotent delta. |
-| 18 | **Clock determinism** | Rebuild with identical frozen `evaluation_clock` yields identical historical message retention window. | Rebuild twice with same frozen clock; verify retained message count and cutoff match. | Advance clock across 90-day boundary; verify message retention changes. |
+| 18 | **Clock determinism** | Rebuilds at the same frozen clock use the same daily cut. Exact expiry still follows the oldest source. | Rebuild twice and compare membership. Advance across 23:00 UTC and check that the new build excludes the outgoing day. | Keep the prior publication and advance to its exact deadline. Returning it or retaining its expired sources fails the check. |
 | 19 | **Config sensitivity** | Altering analyzer or pipeline configuration produces distinct `pipeline_config_digest` and invalidates cached projection. | Modify configuration parameter; assert cached projection is rejected and rebuild is forced. Config sensitivity requires explicit pipeline/analyzer revision/config provenance; arbitrary code edits do not automatically alter a digest without updating declared revision/configuration. | Cache hit occurs despite modified analyzer configuration. |
 
 ## 6. Deletion-focused equivalence profile

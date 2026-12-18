@@ -775,6 +775,7 @@ def erase(account, revision, *, account_wide, **kwargs):
         return None
     erased.set()
     return {'account_ref': account_ref(account), 'target_revision': revision,
+            'deletion_evidence': ManagedDeletionOperations(repositories.database).evidence(account, revision),
             'store_identity': 'synthetic-retained-analysis', 'account_revision': account_wide}
 
 async def retained_read(*args, **kwargs):
@@ -855,7 +856,8 @@ def test_readiness_follows_a_new_deletion_until_durable_acknowledgement(monkeypa
         assert operations.acknowledge(DEV_ACCOUNT_ID, current, "synthetic-store", json.dumps(receipt)) is False
         assert client.get(insights).status_code == 503
         assert client.get(READINESS).json()["analytics"] == "starting"
-        receipt.update(target_revision=newer, account_revision=newer)
+        receipt.update(target_revision=newer, account_revision=newer,
+                       deletion_evidence=operations.evidence(DEV_ACCOUNT_ID, newer))
         assert operations.acknowledge(DEV_ACCOUNT_ID, newer, "synthetic-store", json.dumps(receipt))
         assert client.get(insights).status_code == 200
         assert client.get(READINESS).json()["analytics"] == "ready"
@@ -1110,7 +1112,8 @@ def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch)
         raise RuntimeError("replay interrupted")
 
     def reconcile(account, revision, **kwargs):
-        return dict(account_ref=account_ref(account), target_revision=revision, store_identity="synthetic", account_revision=0)
+        return dict(account_ref=account_ref(account), target_revision=revision, store_identity="synthetic",
+                    account_revision=0, deletion_evidence=operations.evidence(account, revision))
 
     with TestClient(app) as client:
         monkeypatch.setattr(runtime, "reconcile_findings_erasure", reconcile)

@@ -122,7 +122,7 @@ def test_pipeline_excludes_messages_at_or_beyond_ninety_days(tmp_path: Path) -> 
 def test_sqlite_generation_expires_from_original_source_time_without_clock_reset(
     tmp_path: Path,
 ) -> None:
-    source_at = NOW - timedelta(days=89)
+    source_at = NOW - timedelta(days=89) + timedelta(microseconds=1)
     repositories = seed_messages(
         tmp_path / "canonical.sqlite3",
         [("message-1", source_at)],
@@ -187,7 +187,7 @@ def test_sqlite_generation_expires_from_original_source_time_without_clock_reset
 def test_mixed_age_generation_rebuild_keeps_recent_source_after_oldest_expires(
     tmp_path: Path,
 ) -> None:
-    old_source_at = NOW - timedelta(days=89)
+    old_source_at = NOW - timedelta(days=89) + timedelta(microseconds=1)
     recent_source_at = NOW - timedelta(days=1)
     repositories = seed_messages(
         tmp_path / "canonical.sqlite3",
@@ -287,7 +287,7 @@ def test_pre_bounded_generation_fails_closed_and_is_scrubbed_on_access(
         clock=lambda: NOW,
     )
     # Simulate a pre-bounded artifact identity while retaining otherwise valid rows.
-    legacy_pipeline.pipeline_revision = legacy_pipeline.pipeline_revision.replace(
+    legacy_pipeline._base_revision = legacy_pipeline._base_revision.replace(
         "analytics.pipeline.v3+", "analytics.pipeline.v2+"
     )
     first = legacy_pipeline.project_account(ACCOUNT)
@@ -330,7 +330,7 @@ def active_generation_row(database: ProjectionsDatabase):
 def graph_retention_case(tmp_path: Path, case: str):
     """Publish one generation and leave it in the named retention state."""
     clock = MutableClock(NOW)
-    source_at = NOW - timedelta(days=89 if case == "expired" else 1)
+    source_at = NOW - timedelta(days=89 if case == "expired" else 1) + timedelta(microseconds=1)
     repositories = seed_messages(
         tmp_path / "canonical.sqlite3",
         [] if case == "empty" else [("message-1", source_at)],
@@ -347,7 +347,7 @@ def graph_retention_case(tmp_path: Path, case: str):
         pipeline = AnalyticsPipeline(
             history_source_for(repositories), projections=legacy, graph=legacy.graph, clock=clock
         )
-        pipeline.pipeline_revision = pipeline.pipeline_revision.replace(
+        pipeline._base_revision = pipeline._base_revision.replace(
             "analytics.pipeline.v3+", "analytics.pipeline.v2+"
         )
         pipeline.project_account(ACCOUNT)

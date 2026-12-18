@@ -45,6 +45,44 @@ def _stored_time(value: str) -> datetime:
     return _utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
 
 
+def generation_retention(connection, now: datetime, *, retired_only=False, detached_restore=False):
+    """Use the generation's bound first source, including on detached restore."""
+    from app.analytics.projection_verification import read_projection_source_time
+
+    if detached_restore:
+        status = "1"
+    else:
+        status = "g.status='retired'" if retired_only else "g.status IN ('active','retired')"
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= 9:
+        rows = connection.execute(f"""
+            SELECT g.generation_id,g.creator_account_id,g.status,g.pipeline_revision,
+                   q.first_source,q.source_message_count
+              FROM projection_generations g LEFT JOIN projection_query_metadata q
+                USING(generation_id,creator_account_id)
+             WHERE {status}""")
+    else:
+        rows = connection.execute(f"""
+            SELECT g.generation_id,g.creator_account_id,g.status,p.document_json
+              FROM projection_generations g LEFT JOIN analytics_projections p
+                USING(generation_id,creator_account_id)
+             WHERE {status}""")
+    for row in rows:
+        if "document_json" in row.keys():
+            if row["document_json"] is None:
+                yield row, True, None
+                continue
+            revision, first = read_projection_source_time(row["document_json"])
+        else:
+            if row["source_message_count"] is None or (row["source_message_count"] and not row["first_source"]):
+                yield row, True, None
+                continue
+            revision = row["pipeline_revision"]
+            first = _stored_time(row["first_source"]) if row["first_source"] else None
+        expired, due = RetentionBoundSQLiteAnalyticsProjectionStore._source_retention_state(
+            revision, first, now=now)
+        yield row, expired, due
+
+
 class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStore):
     """Fail closed and replace participant-linked generations at their source-time bound."""
 
@@ -60,7 +98,7 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         self._retention_clock = clock
         self._retention_lock = RLock()
         self._expiring_accounts: set[str] = set()
-        self._retention_timers: dict[str, Timer] = {}
+        self._retention_timers: dict[str | tuple[str], Timer] = {}
         self._retention_closed = False
         super().__init__(
             database,
@@ -103,7 +141,6 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
             creator_account_id = kwargs.get("creator_account_id")
             if isinstance(creator_account_id, str) and creator_account_id:
                 self._arm_retention_timer(creator_account_id, generation_id)
-            self._purge_expired_retired_generations()
         return changed
 
     def _matching_active_generation(
@@ -145,17 +182,33 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
             timer.cancel()
 
     def _arm_existing_retention(self) -> None:
+        self.reconcile_retention(startup=True)
+
+    def reconcile_retention(self, *, startup=False) -> None:
+        """Enforce recorded deadlines even if no relative wake was delivered."""
         with self.database.read() as connection:
-            generation_ids = [
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT generation_id FROM projection_generations WHERE status='active'"
-                )
-            ]
-        for generation_id in generation_ids:
-            intent = self.activation.get(generation_id)
-            if intent is not None and intent.creator_account_id:
-                self._arm_retention_timer(intent.creator_account_id, generation_id)
+            states = list(generation_retention(connection, _utc(self._retention_clock())))
+        active = set()
+        retired = []
+        deadlines = {}
+        for row, expired, due in states:
+            partition, generation = row["creator_account_id"], row["generation_id"]
+            if row["status"] == "active":
+                active.add(partition)
+                if expired or startup:
+                    intent = self.activation.get(generation)
+                    if intent is not None and intent.creator_account_id:
+                        self._arm_retention_timer(intent.creator_account_id, generation)
+            elif expired:
+                retired.append(generation)
+            elif due is not None:
+                deadlines[partition] = min(deadlines.get(partition, due), due)
+        self._delete_retired(retired)
+        # An interrupted first build may have no canonical activation witness.
+        for partition in deadlines.keys() - active:
+            with self._retention_lock:
+                if (partition,) not in self._retention_timers and self._active_generation_row(partition) is None:
+                    self._set_retention_timer((partition,), None, deadlines[partition])
 
     def _arm_retention_timer(
         self, creator_account_id: str, generation_id: str
@@ -165,6 +218,9 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
             return
         expired, due = state
         with self._retention_lock:
+            orphan = self._retention_timers.pop((self._partition_ref(creator_account_id),), None)
+            if orphan is not None:
+                orphan.cancel()
             previous = self._retention_timers.pop(creator_account_id, None)
             if previous is not None:
                 previous.cancel()
@@ -173,8 +229,13 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         if expired:
             self._expire_active_generation(creator_account_id, generation_id)
             return
-        if due is None:
-            return
+        retired_due = self._purge_expired_retired_generations(self._partition_ref(creator_account_id))
+        if retired_due is not None and (due is None or retired_due < due):
+            due = retired_due
+        if due is not None:
+            self._set_retention_timer(creator_account_id, generation_id, due)
+
+    def _set_retention_timer(self, creator_account_id, generation_id, due):
         remaining = max(
             0.0,
             (due - _utc(self._retention_clock())).total_seconds(),
@@ -193,19 +254,20 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         timer.start()
 
     def _retention_timer_fired(
-        self, creator_account_id: str, generation_id: str
+        self, creator_account_id: str | tuple[str], generation_id: str | None
     ) -> None:
-        with self._retention_lock:
-            timer = self._retention_timers.get(creator_account_id)
-            if self._retention_closed or timer is None:
-                return
-            self._retention_timers.pop(creator_account_id, None)
         try:
-            partition_ref = self._partition_ref(creator_account_id)
-            active = self._active_generation_row(partition_ref)
-            if active is None or str(active["generation_id"]) != generation_id:
-                return
-            self._arm_retention_timer(creator_account_id, generation_id)
+            with self._retention_lock:
+                if self._retention_closed or creator_account_id not in self._retention_timers:
+                    return
+                if isinstance(creator_account_id, tuple):
+                    self._retention_timers.pop(creator_account_id)
+                    self.reconcile_retention()
+                    return
+                active = self._active_generation_row(self._partition_ref(creator_account_id))
+                if active is None or str(active["generation_id"]) != generation_id:
+                    return
+                self._arm_retention_timer(creator_account_id, generation_id)
         except Exception:
             # Every read path independently fails closed on an expired generation;
             # startup re-arms enforcement if this best-effort wake encounters I/O.
@@ -307,29 +369,33 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
             )
             if state is None or not state[0]:
                 return
-            projection = self._projection_for_generation(generation_id)
-            if projection is None:
-                return
             identity = self.canonical_identity_reader(creator_account_id)
-            if identity is None:
-                return
-            cleared = RebuildArtifact(
-                projection=empty_projection(projection),
-                nodes=[],
-                edges=[],
-            )
-            self._expiring_accounts.add(creator_account_id)
-            try:
-                super().replace_artifact(
-                    cleared,
-                    creator_account_id=creator_account_id,
-                    canonical_identity=identity,
-                    force=True,
+            published = CanonicalIdentity(active["canonical_revision"], active["canonical_content_digest"])
+            if identity != published:
+                # The obsolete generation cannot witness a clear for another identity.
+                intent = self.activation.get(generation_id)
+                if self._intent_matches(active, intent, require_completed=True):
+                    self.activation.reconcile_completed(intent)
+                self._retire(generation_id, allow_active=True)
+            else:
+                projection = self._projection_for_generation(generation_id)
+                if projection is None:
+                    return
+                cleared = RebuildArtifact(
+                    projection=empty_projection(projection),
+                    nodes=[],
+                    edges=[],
                 )
-            finally:
-                self._expiring_accounts.discard(creator_account_id)
-            # The new empty generation is now the witnessed active generation.
-            # The expired predecessor is no longer needed even for rollback.
+                self._expiring_accounts.add(creator_account_id)
+                try:
+                    super().replace_artifact(
+                        cleared,
+                        creator_account_id=creator_account_id,
+                        canonical_identity=identity,
+                        force=True,
+                    )
+                finally:
+                    self._expiring_accounts.discard(creator_account_id)
             with self.database.transaction() as connection:
                 connection.execute(
                     "DELETE FROM projection_generations WHERE generation_id=? AND status='retired'",
@@ -341,36 +407,24 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
             if timer is not None:
                 timer.cancel()
 
-    def _purge_expired_retired_generations(self) -> None:
-        from app.analytics.projection_verification import read_projection_source_time
-
-        now = _utc(self._retention_clock())
-        expired_ids: list[str] = []
+    def _purge_expired_retired_generations(self, partition: str | None = None) -> datetime | None:
+        expired_ids = []
+        earliest = None
         with self.database.read() as connection:
-            rows = connection.execute(
-                """SELECT g.generation_id,p.document_json
-                     FROM projection_generations AS g
-                     LEFT JOIN analytics_projections AS p
-                     ON p.generation_id=g.generation_id
-                     AND p.creator_account_id=g.creator_account_id
-                   WHERE g.status='retired'"""
-            )
-            for row in rows:
-                if row["document_json"] is None:
-                    expired_ids.append(str(row["generation_id"]))
-                    continue
-                revision, first = read_projection_source_time(row["document_json"])
-                expired, _ = self._source_retention_state(
-                    revision, first, now=now)
+            for row, expired, due in generation_retention(connection, _utc(self._retention_clock()), retired_only=True):
                 if expired:
-                    expired_ids.append(str(row["generation_id"]))
-        if not expired_ids:
-            return
-        with self.database.transaction() as connection:
-            for generation_id in expired_ids:
-                connection.execute(
+                    expired_ids.append(row["generation_id"])
+                elif row["creator_account_id"] == partition and due is not None:
+                    earliest = due if earliest is None else min(earliest, due)
+        self._delete_retired(expired_ids)
+        return earliest
+
+    def _delete_retired(self, expired_ids):
+        if expired_ids:
+            with self.database.transaction() as connection:
+                connection.executemany(
                     "DELETE FROM projection_generations WHERE generation_id=? AND status='retired'",
-                    (generation_id,),
+                    ((generation,) for generation in expired_ids),
                 )
 
     def _stored_retention_state(self, generation_id: str, *, now: datetime) -> tuple[bool, datetime | None] | None:
@@ -439,6 +493,9 @@ class RetentionBoundLazySQLiteAnalyticsProjectionStore(
         if isinstance(store, RetentionBoundSQLiteAnalyticsProjectionStore):
             store.close_retention_scheduler()
         super().close()
+
+    def reconcile_retention(self) -> None:
+        self._write("reconcile_retention", None)
 
     def _mark_failed_unlocked(self, failed_store, *, quarantine):
         if isinstance(failed_store, RetentionBoundSQLiteAnalyticsProjectionStore):

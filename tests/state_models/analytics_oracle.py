@@ -221,12 +221,19 @@ def _assert_graph_digest(artifact: RebuildArtifact) -> None:
         )
 
 
+def _projection_cutoff(context: ReproducibilityContext) -> datetime:
+    # Independent calendar calculation for the one-hour lead.
+    day = (context.evaluation_clock.astimezone(timezone.utc) + timedelta(hours=1)).date()
+    first = day + timedelta(days=1 - context.retention_policy[0])
+    return datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
+
+
 def expected_active_refs(
     creator_account_id: str, account: AccountReadModel, context: ReproducibilityContext
 ) -> dict[str, set[str]]:
     """Derive active canonical identity expectations without production helpers."""
 
-    cutoff = context.evaluation_clock - timedelta(days=context.retention_policy[0])
+    cutoff = _projection_cutoff(context)
     conversations: set[str] = set()
     participants: set[str] = set()
     messages: set[str] = set()
@@ -452,7 +459,7 @@ def _canonical_active_conversations(
 ) -> list[dict[str, Any]]:
     """Normalize final canonical rows with the contract's exclusive cutoff."""
 
-    cutoff = context.evaluation_clock - timedelta(days=context.retention_policy[0])
+    cutoff = _projection_cutoff(context)
     result = []
     for conversation_id in sorted(account.conversations):
         raw = account.conversations[conversation_id]

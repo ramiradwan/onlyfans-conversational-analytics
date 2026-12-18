@@ -522,23 +522,32 @@ class SQLiteAnalyticsProjectionStore:
     ) -> AnalyticsProjection | None:
         partition_ref = account_ref(creator_account_id)
         identity = canonical_identity or self.canonical_identity_reader(creator_account_id)
-        generation_id = self._matching_active_generation(
-            creator_account_id,
-            partition_ref,
-            canonical_identity=identity,
-        )
-        if generation_id is None:
+        if identity is None:
             return None
         clock = getattr(self, "_retention_clock", None)
-        startup = self._startup_projection(creator_account_id, identity, clock, materialize=True)
-        if startup is not None:
-            return startup[1] if startup[0] == generation_id else None
-        values = self._validate_persisted_generation(generation_id, capture_publication=True)
-        if not self._verified_publication_is_live(values["publication"], creator_account_id, identity):
-            return None
-        if clock is not None and not self._startup_retention_valid(values["first_source_at"], clock):
-            return None
-        return values["projection"]
+        for _ in range(2):
+            generation_id = self._matching_active_generation(
+                creator_account_id, partition_ref, canonical_identity=identity,
+            )
+            if generation_id is None:
+                return None
+            try:
+                startup = self._startup_projection(creator_account_id, identity, clock, materialize=True)
+                if startup is not None:
+                    if startup[0] == generation_id:
+                        return startup[1]
+                    continue
+                values = self._validate_persisted_generation(generation_id, capture_publication=True)
+            except ProjectionValidationError:
+                # A retired predecessor may already have been reclaimed.
+                if self._generation(generation_id) is not None:
+                    raise
+                continue
+            if self._verified_publication_is_live(values["publication"], creator_account_id, identity):
+                if not self._startup_retention_valid(values["first_source_at"], clock):
+                    return None
+                return values["projection"]
+        return None
 
     def get_artifact(
         self,

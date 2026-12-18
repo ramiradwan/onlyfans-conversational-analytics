@@ -17,6 +17,9 @@ from contextvars import ContextVar
 from app.analytics.historical_derivation import (
     HISTORICAL_DERIVATION_SCHEMA,
     historical_retention_cutoff,
+    pipeline_rules,
+    projection_boundary,
+    same_pipeline,
     source_time_is_authorized,
     PARTICIPANT_ANALYTICS_MAX_DAYS,
 )
@@ -133,6 +136,10 @@ class ProjectionCandidate:
         return RebuildArtifact.model_validate_json(self.artifact_json)
 
 
+class ProjectionCutChanged(CanonicalRevisionChanged):
+    """The staged publication crossed the daily selection boundary."""
+
+
 class AnalyticsPipeline:
     """Replay canonical account state into metrics, enrichments, and graph state."""
 
@@ -190,18 +197,26 @@ class AnalyticsPipeline:
             and type(self.graph_projector) is RelationshipGraphProjector
             and type(self.enrichment) is EnrichmentStage
         )
-        self.pipeline_revision = (
+        self._base_revision = (
             f"analytics.pipeline.v3+{self.enrichment.revision}"
             "+graph.relationship.v1+enrichment.units.v1"
             "+participant-message-kind.v1"
             f"+{GRAPH_SEGMENT_ROOT_PIPELINE_REVISION}"
         )
-        self.pipeline_config_digest = self._configuration_digest(self.pipeline_revision, self.enrichment.config_digest)
+        self.pipeline_config_digest = self._configuration_digest(self._base_revision, self.enrichment.config_digest)
         self._account_locks: dict[str, tuple[RLock, int]] = {}
         self._account_locks_guard = RLock()
         self._direct_publication_capability = secrets.token_hex(32)
         from app.analytics.pending_questions import PendingQuestions
         self._pending_questions = PendingQuestions()
+
+    def _build_cutoff(self) -> datetime:
+        return historical_retention_cutoff(projection_boundary(self._retention_clock()))
+
+    @property
+    def pipeline_revision(self) -> str:
+        cutoff = _RETENTION_CUTOFF.get() or self._build_cutoff()
+        return f"{self._base_revision}+cut.{cutoff.date().isoformat()}"
 
     @staticmethod
     def _configuration_digest(revision, enrichment_config_digest):
@@ -222,8 +237,8 @@ class AnalyticsPipeline:
     def reusable_analysis_outputs(self, previous):
         stage = self.enrichment
         descriptors = previous.analyzers
-        revision = self.pipeline_revision.replace(stage.revision, stage.revision_for(descriptors), 1)
-        if (previous.pipeline_revision != revision or previous.pipeline_config_digest !=
+        revision = self._base_revision.replace(stage.revision, stage.revision_for(descriptors), 1)
+        if (pipeline_rules(previous.pipeline_revision) != revision or previous.pipeline_config_digest !=
                 self._configuration_digest(revision, stage.config_digest_for(descriptors))):
             return (False, False, False)
         return tuple(policy is not None and stage._descriptor(analyzer) == old.model_copy(update={
@@ -270,6 +285,10 @@ class AnalyticsPipeline:
             return first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) <= self._retention_clock()
         return any(message.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
                    <= self._retention_clock() for message in projection.message_enrichments)
+
+    def _needs_roll(self, projection) -> bool:
+        first = projection.creator_metrics.active_from
+        return first is not None and first <= self._build_cutoff()
 
     def _capture_source(self, account_id, cancellation_check):
         capture = getattr(self.source, "analytics_snapshot", None)
@@ -388,7 +407,8 @@ class AnalyticsPipeline:
                     not force
                     and current is not None
                     and current.source_revision == account.view_revision
-                    and current.pipeline_revision == self.pipeline_revision
+                    and same_pipeline(current.pipeline_revision, self.pipeline_revision)
+                    and not self._needs_roll(current)
                     and current.pipeline_config_digest
                     == self.pipeline_config_digest
                     and graph_revision == account.view_revision
@@ -494,7 +514,7 @@ class AnalyticsPipeline:
             or projection.projection_generation != candidate.projection_generation
             or projection.pipeline_revision != candidate.pipeline_revision
             or projection.pipeline_config_digest != candidate.pipeline_config_digest
-            or projection.pipeline_revision != self.pipeline_revision
+            or not same_pipeline(projection.pipeline_revision, self.pipeline_revision)
             or projection.pipeline_config_digest != self.pipeline_config_digest
         ):
             raise CanonicalRevisionChanged()
@@ -511,6 +531,8 @@ class AnalyticsPipeline:
             raise CanonicalRevisionChanged()
 
         with self._account_lock(candidate.creator_account_id):
+            if candidate.requires_publication and projection.pipeline_revision != self.pipeline_revision:
+                raise ProjectionCutChanged()
             if candidate.staged_generation_id is not None:
                 startup_count("product_publications")
                 changed = self.projections.publish_generation(
@@ -681,11 +703,12 @@ class AnalyticsPipeline:
 
         return self._projection_currentness_with_identity(
             creator_account_id, requested_revision, read, cancellation_check=cancellation_check,
-            confirm_prepared=confirm if callable(verify) else None,
+            confirm_prepared=confirm if callable(verify) else None, through_boundary=True,
         )
 
     def _projection_currentness_with_identity(self, creator_account_id, requested_revision, read,
-                                              *, cancellation_check=None, confirm_prepared=None):
+                                              *, cancellation_check=None, confirm_prepared=None,
+                                              through_boundary=False):
         if not self.source.account_exists(creator_account_id):
             return False
         identity = read()
@@ -709,7 +732,9 @@ class AnalyticsPipeline:
                 options["confirm_identity"] = lambda: confirm_prepared(identity)
             current = currentness(
                 creator_account_id, identity, self.pipeline_revision,
-                self.pipeline_config_digest, self._retention_clock, **options,
+                self.pipeline_config_digest,
+                (lambda: projection_boundary(self._retention_clock())) if through_boundary else self._retention_clock,
+                **options,
             )
         else:
             projection = self.projections.get(creator_account_id, canonical_identity=identity)
@@ -717,7 +742,8 @@ class AnalyticsPipeline:
                 projection is not None
                 and not self._expired(projection)
                 and projection.source_revision >= requested_revision
-                and projection.pipeline_revision == self.pipeline_revision
+                and same_pipeline(projection.pipeline_revision, self.pipeline_revision)
+                and (not through_boundary or not self._needs_roll(projection))
                 and projection.pipeline_config_digest == self.pipeline_config_digest
             )
         # Stored-state verification can outlive the source identity cache.
@@ -782,9 +808,7 @@ class AnalyticsPipeline:
         projection_generation: int,
         cancellation_check: CancellationCheck | None = None,
     ) -> RebuildArtifact | AnalysisArtifact:
-        token = _RETENTION_CUTOFF.set(
-            historical_retention_cutoff(self._retention_clock())
-        )
+        token = _RETENTION_CUTOFF.set(self._build_cutoff())
         try:
             return self._build_inner(
                 creator_account_id,

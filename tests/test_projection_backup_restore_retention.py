@@ -117,7 +117,7 @@ def test_old_projection_cohort_cannot_resurrect_deleted_workspace_data(tmp_path:
 
 def test_projection_restore_rejects_source_time_expired_generation(tmp_path: Path) -> None:
     source_dir = tmp_path / "source"
-    repositories = _seed_account(source_dir / "canonical.sqlite3", sent_at=NOW - timedelta(days=89))
+    repositories = _seed_account(source_dir / "canonical.sqlite3", sent_at=NOW - timedelta(days=89) + timedelta(microseconds=1))
     stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
     try:
         pipeline.project_account(ACCOUNT)

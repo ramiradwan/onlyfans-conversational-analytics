@@ -171,7 +171,7 @@ def test_historical_ingestion_of_old_message_does_not_start_new_retention_period
 
 
 def test_reanalysis_does_not_refresh_source_time_retention_due_at(tmp_path: Path) -> None:
-    source_at = NOW - timedelta(days=89)
+    source_at = NOW - timedelta(days=89) + timedelta(microseconds=1)
     repositories = _seed_account(
         tmp_path / "canonical.sqlite3",
         [("source", source_at)],
