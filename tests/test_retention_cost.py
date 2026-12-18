@@ -19,7 +19,7 @@ from app.persistence.history import HistoryRepository, ProjectionRepository, Str
 from app.persistence.migrations import MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.services.retention_maintenance import RetentionMaintenance
-from test_history_v2 import ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, begin, chat, chunk, commit, delta, raw_message
+from tests.test_history_v2 import ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, begin, chat, chunk, commit, delta, raw_message
 
 pytestmark = [pytest.mark.ci_tier("scale"), pytest.mark.slow]
 

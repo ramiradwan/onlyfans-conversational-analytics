@@ -18,7 +18,7 @@ from app.persistence.migrations import MigrationRunner
 from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 
-import test_history_v2 as snapshots
+from tests import test_history_v2 as snapshots
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
