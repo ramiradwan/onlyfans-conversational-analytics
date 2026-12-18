@@ -115,7 +115,9 @@ class SQLiteAnalyticsProjectionStore:
         gc_batch_size: int = 8,
         busy_timeout_ms: int = 5_000,
         contributions=None,
+        startup_pipeline: tuple[str, str] | None = None,
     ) -> None:
+        self._startup_pipeline = startup_pipeline
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         if rollback_retention < 0 or gc_batch_size <= 0:
@@ -1204,6 +1206,38 @@ class SQLiteAnalyticsProjectionStore:
                 """
             ).fetchall()
 
+    def _reuse_publication(self, generation, intent):
+        from app.analytics.historical_derivation import same_pipeline
+        from app.analytics.projection_verification import read_projection_model
+        from app.analytics.validation_receipt import content_stamp, matches_publication
+
+        if self._startup_pipeline is None:
+            return False
+        revision, config = self._startup_pipeline
+        if (not same_pipeline(generation["pipeline_revision"], revision)
+                or generation["pipeline_config_digest"] != config
+                or "startup_receipt" not in generation.keys() or not generation["startup_receipt"]
+                or generation["graph_layout"] != "analysis"):
+            return False
+        with self.database.read() as db:
+            db.execute("BEGIN")
+            row = self._startup_active_row(db, generation["creator_account_id"])
+            if (db._secured_file_identity != self._opening_file_identity
+                    or row is None or dict(row) != dict(generation)):
+                return False
+            stamp = content_stamp(db)
+            if not matches_publication(db, row, stamp) or not self.activation.is_latest_witness(intent):
+                return False
+            raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=?",
+                             (row["generation_id"],)).fetchone()
+            projection = read_projection_model(raw[0])
+            first = projection.creator_metrics.active_from
+            if not self._startup_retention_valid(first, self._retention_clock):
+                return False
+            values = dict(projection=projection, first_source_at=first)
+            self._retain_startup_verification(row, intent, stamp, values)
+            return "startup_verification" in values
+
     @startup_timed('startup.store_reconciliation')
     def _reconcile_startup_rows(self, rows) -> dict[str, int]:
         with self._startup_lock:
@@ -1227,6 +1261,12 @@ class SQLiteAnalyticsProjectionStore:
                 == identity
             )
             if valid:
+                try:
+                    if self._reuse_publication(generation, intent):
+                        startup_count("startup_publication_hits")
+                        continue
+                except Exception:
+                    startup_count("startup_publication_unavailable")
                 try:
                     self._validate_persisted_generation(generation["generation_id"],
                         materialize_projection=False, capture_startup=(dict(generation), intent))
@@ -1668,6 +1708,12 @@ class SQLiteAnalyticsProjectionStore:
                     generation["creator_account_id"],
                     now,
                 )
+            receipt_clause = ""
+            receipt_parameters = ()
+            if reused and "startup_receipt" in candidate.keys() and candidate["graph_layout"] == "analysis":
+                from app.analytics.validation_receipt import publication_receipt
+                receipt_clause = ", startup_receipt=?"
+                receipt_parameters = (publication_receipt(connection, reused.stamp, reused.binding),)
             owner_clause = """
                   AND owner_id=? AND owner_pid=?
                   AND owner_process_started_at=? AND owner_instance_nonce=?
@@ -1687,13 +1733,14 @@ class SQLiteAnalyticsProjectionStore:
             updated = connection.execute(
                 f"""
                 UPDATE projection_generations
-                SET status='active', activated_at=?
+                SET status='active', activated_at=?{receipt_clause}
                 WHERE generation_id=? AND status='activation_pending'
                   AND activation_intent_id=? AND witness_sequence=?
                   {owner_clause}
                 """,
                 (
                     now,
+                    *receipt_parameters,
                     generation_id,
                     intent.intent_id if intent is not None else "",
                     intent.witness_sequence if intent is not None else -1,

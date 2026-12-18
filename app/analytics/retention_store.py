@@ -511,6 +511,7 @@ class RetentionBoundLazySQLiteAnalyticsProjectionStore(
             rollback_retention=self.rollback_retention,
             gc_batch_size=self.gc_batch_size,
             clock=self._retention_clock,
+            startup_pipeline=self._startup_pipeline,
             busy_timeout_ms=self.busy_timeout_ms,
             contributions=self.contributions,
         )

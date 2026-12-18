@@ -44,6 +44,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     41: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
     42: 'c9b5aae83564492effc55a8c986adaeb294f6d752a29746d29ac78cf5b93b44c',
     43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
+    44: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
@@ -126,6 +127,41 @@ class ValidationReceipts:
             raise ValueError('validation_receipt_requires_transaction')
         with self.lock:
             receipt = self.entries.pop(generation['generation_id'], None)
-        return bool(receipt is not None and self.clock() < receipt.expires_at
+        if (receipt is not None and self.clock() < receipt.expires_at
             and receipt.binding == generation_binding(generation)
-            and receipt.stamp == content_stamp(connection))
+            and receipt.stamp == content_stamp(connection)):
+            return receipt
+        return None
+
+
+def publication_receipt(db, stamp, binding):
+    """Bind the verified selection to this file and catalog across a restart."""
+    identity = db._secured_file_identity
+    if not identity or not identity[1] or db.execute("PRAGMA user_version").fetchone()[0] != 44:
+        return None
+    data = json.dumps([44, identity, stamp, binding], separators=(',', ':')).encode()
+    return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()
+
+
+def matches_publication(db, generation, stamp):
+    saved = generation["startup_receipt"]
+    if not isinstance(saved, bytes) or len(saved) != 40 or stamp is None:
+        return False
+    epoch = int.from_bytes(saved[:8], 'big')
+    binding = generation_binding(dict(generation, startup_receipt=None))
+    if epoch > stamp[-1] or saved != publication_receipt(db, (*stamp[:3], epoch), binding):
+        return False
+    if epoch == stamp[-1]:
+        return True
+    # Active selections and their referenced facts are immutable under the checked triggers.
+    from app.analytics.graph_analysis_facts import selected_block_payload, selection_hasher
+
+    selection = selection_hasher(generation["generation_id"], generation["creator_account_id"])
+    rows = db.execute("""
+        SELECT s.*, b.digest FROM generation_analysis_blocks AS s
+        JOIN analysis_blocks AS b USING(block_id)
+        WHERE s.generation_id=? ORDER BY s.conversation_ordinal,s.block_ordinal
+    """, (generation["generation_id"],))
+    for block in rows:
+        selection.update(selected_block_payload(block))
+    return selection.digest() == generation["analysis_selection_digest"]

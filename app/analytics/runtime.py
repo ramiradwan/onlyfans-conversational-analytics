@@ -209,7 +209,9 @@ def _runtime_for_source_locked(
         raise ProjectionCoordinatorClosed()
     pipeline = _build_pipeline(source, configuration=configuration)
     if configuration is not None and configuration.backend == "sqlite" and configuration.require_startup_validation:
-        pipeline.projections.require_startup_validation()
+        pipeline.projections.require_startup_validation(
+            (pipeline.pipeline_revision, pipeline.pipeline_config_digest)
+        )
     findings = None
     if configuration is not None and configuration.findings is not None:
         def authorize(account):

@@ -816,7 +816,7 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     actual, recorded = read(latest)
     assert actual == previous_rows
     with latest.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 43
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 44
         assert content_stamp(db) == recorded
 
 

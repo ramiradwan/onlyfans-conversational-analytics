@@ -788,6 +788,14 @@ class SQLiteProjectionActivationRepository:
             ).fetchone()
         return None if row is None else int(row[0])
 
+    def is_latest_witness(self, intent: ProjectionActivationIntent) -> bool:
+        with self.database.read() as connection:
+            row = connection.execute(
+                "SELECT last_witness_sequence FROM analytics_projection_witness_sequences "
+                "WHERE creator_account_id=?", (intent.creator_account_id,),
+            ).fetchone()
+            return row is not None and row[0] == intent.witness_sequence
+
     def get(self, generation_id: str) -> ProjectionActivationIntent | None:
         scope = _ACTIVATION_READ_SCOPE.get()
         if (scope is not None and scope.active and scope.repository is self

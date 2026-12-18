@@ -96,6 +96,7 @@ class LazySQLiteAnalyticsProjectionStore:
         self._needs_recovery = False
         self._open_failed = False
         self._startup_validation_required = False
+        self._startup_pipeline = None
         self._initial_validation_failed = False
         self._retirement_upgrade_failed = False
         self._failure_notified = False
@@ -115,7 +116,8 @@ class LazySQLiteAnalyticsProjectionStore:
             return "ready"
         return "starting"
 
-    def require_startup_validation(self) -> None:
+    def require_startup_validation(self, pipeline=None) -> None:
+        self._startup_pipeline = pipeline
         self._startup_validation_required = True
 
     @property
