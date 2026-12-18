@@ -107,7 +107,8 @@
         "0028_knowledge_legacy_closed.sql": "f2fc63fd2836c2877b21026950be7d683b653aa49589e3c4d75fa642465f9e9f",
         "0029_indexed_message_barrier.sql": "c70c13f60d484fc42dc90c811e6fc651133f14d183a82466e3b69056fca94680",
         "0030_canonical_change_record.sql": "b66dda484936fb20e53d63b10802d97e0dc69f553f62c4570386213104e6b079",
-        "0031_erasure_safety_identity.sql": "4344316cae9801f48082a04683f46386f7cc960c66bb7a433f636efa5dc15e73"
+        "0031_erasure_safety_identity.sql": "4344316cae9801f48082a04683f46386f7cc960c66bb7a433f636efa5dc15e73",
+        "0032_indexed_retention.sql": "e0f633109f9917fe1174dd85ed638a592e05c76ea9a96fbbfbba18a712ab557c"
       }
     },
     {

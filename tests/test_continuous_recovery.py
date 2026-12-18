@@ -642,3 +642,30 @@ def test_roll_restore_rejects_expired_interrupted_publication(roll_account, tmp_
         projections_destination=target, now=_DUE)
     assert manifest is None
     assert not target.exists()
+
+
+@pytest.mark.parametrize("horizon", [90, 365])
+def test_exact_source_deadline_survives_indexed_retention(ready, horizon):
+    from datetime import timezone
+    from app.analytics.historical_derivation import historical_retention_cutoff, source_time_is_authorized
+
+    db = ready.repositories.database
+    retention = CreatorVaultRetention(db, clock=lambda: ready.clock.now)
+    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=horizon, creator_action_ref="choose")
+    sent = (NOW - timedelta(days=88) + timedelta(microseconds=123456)).astimezone(
+        timezone(timedelta(hours=5, minutes=30)))
+    with db.transaction() as cx:
+        insert_message(cx, 'chat-0', 'oldest', sent)
+        advance(cx)
+    ready.pipeline.project_account(ACCOUNT)
+    due = sent.astimezone(timezone.utc) + timedelta(days=90)
+    assert ready.stores.projections.retention_due_at(ACCOUNT) == due
+    for us in (-1, 0, 1):
+        instant = due + timedelta(microseconds=us)
+        assert source_time_is_authorized(sent, cutoff=historical_retention_cutoff(instant)) is (us < 0)
+        removed = retention.enforce(ACCOUNT, now=instant)
+        assert removed == (['oldest'] if horizon == 90 and us == 0 else [])
+    if horizon == 365:
+        with db.read() as cx:
+            assert cx.execute("SELECT 1 FROM account_messages WHERE message_id='oldest'").fetchone()
+        assert ready.stores.projections.retention_due_at(ACCOUNT) == due
