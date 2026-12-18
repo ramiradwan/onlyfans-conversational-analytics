@@ -141,7 +141,7 @@ class QuestionSnapshot(QuestionRecord):
 
     @model_validator(mode="after")
     def retention_is_known(self) -> QuestionSnapshot:
-        if (self.source_message_count == 0) != (self.retention_due_at is None):
+        if self.source_message_count and self.retention_due_at is None:
             raise ValueError("question_retention_missing")
         return self
 

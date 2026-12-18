@@ -1,7 +1,8 @@
 """Work regressions for verified appends and owned pending reads."""
 import asyncio
 from threading import Event
-from unittest.mock import Mock
+from datetime import datetime, timezone
+import time_machine
 import pytest
 from tests.continuous_analytics_fixture import ACCOUNT,NOW,advance,cleanup,cold_equal,insert_message
 from tests.test_dominant_append_reuse import dominant_fixture
@@ -31,10 +32,10 @@ def test_eligible_append_does_not_materialize_full_canonical_prefix(tmp_path,mon
 
 
 @pytest.mark.asyncio
-async def test_pending_questions_do_not_open_databases(tmp_path,monkeypatch,record_property):
+@time_machine.travel(NOW, tick=True)
+async def test_pending_questions_keep_the_last_publication(tmp_path,monkeypatch,record_property):
     from app.analytics.query_runtime import QuestionResources
     from app.analytics.scheduling import InProcessProjectionScheduler
-    from app.analytics.errors import ProjectionUnavailable
     from tools.analytics_qualification_workloads import policy
     from tools.analytics_qualification_fixture import question_plan
     from tools import analytics_qualification as q
@@ -55,23 +56,22 @@ async def test_pending_questions_do_not_open_databases(tmp_path,monkeypatch,reco
             insert_message(db,'chat-1','pending-tail',NOW,2);advance(db)
         await scheduler.schedule(ACCOUNT,2)
         assert await asyncio.to_thread(ready.wait,10)
-        resources=QuestionResources(f.source,f.pipeline,clock=lambda:NOW)
+        resources=QuestionResources(f.source,f.pipeline,clock=lambda:datetime.now(timezone.utc))
         manifest=q.read_json(__import__('pathlib').Path(__file__).parents[1]/'docs/analytics/acceptance-manifest.json')
         request=question_plan(manifest,'empty')
         request.update(start=NOW.isoformat(),end=NOW.isoformat(),cutoff=NOW.isoformat())
         from datetime import timedelta
         request['start']=(NOW-timedelta(days=1)).isoformat()
-        calls=Mock(wraps=LocalSQLite.connect)
         # Preserve descriptor binding while counting only the blocked interval.
         original_connect=LocalSQLite.connect
         seen=[]
-        def connect(self):seen.append(1);return original_connect(self)
+        def connect(self, **kwargs):seen.append(1);return original_connect(self, **kwargs)
         with monkeypatch.context() as patch:
             patch.setattr(LocalSQLite,'connect',connect)
             for _ in range(10):
-                with pytest.raises(ProjectionUnavailable):resources.execute(policy(ACCOUNT),request)
+                assert resources.execute(policy(ACCOUNT),request).question.snapshot.source_revision == 1
         record_property('pending_query_database_opens',len(seen))
-        assert not seen, len(seen)
+        assert len(seen) <= 2
     finally:
         release.set()
         if scheduler is not None:

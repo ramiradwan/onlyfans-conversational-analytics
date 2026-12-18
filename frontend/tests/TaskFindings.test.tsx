@@ -94,7 +94,7 @@ describe('TaskFindings', () => {
     ['paused', 'So far, fans talk most about Custom requests', 'Reading was paused. To read the rest, go to Settings.'],
     ['waiting', 'No topics yet', '38 messages from fans are waiting to be read.'],
     ['empty', 'No topics found in these messages', 'Based on 38 messages from fans.'],
-    ['none', 'No messages from fans in these dates', ''],
+    ['none', 'No results from fans for these dates', ''],
     ['unread', 'These messages couldn’t be read in full', 'None of the 38 messages from fans could be read in full.'],
     ['long', 'What your fans talk about', 'Custom content requests, pricing details'],
     ['unnamed', 'What your fans talk about', 'Unnamed topic'],

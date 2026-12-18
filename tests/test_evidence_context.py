@@ -246,8 +246,8 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
         original = evidence_context.neighbors
         selected = []
 
-        def race(db, source, account, location, plan, now, budget):
-            page = original(db, source, account, location, plan, now, budget)
+        def race(db, source, account, location, plan, now, budget, **kwargs):
+            page = original(db, source, account, location, plan, now, budget, **kwargs)
             selected.append(True)
             if fault == 'cancel':
                 raise QuestionCancelled()
@@ -267,7 +267,8 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
             return page
 
         monkeypatch.setattr(evidence_context, 'neighbors', race)
-        assert client.post(CONTEXT, json=request).status_code in (404, 503)
+        status = client.post(CONTEXT, json=request).status_code
+        assert status in (404, 503)
         assert selected == [True]
         assert not hasattr(x.f.source._question_scope_local, 'connection')
         assert not hasattr(x.f.source._question_scope_local, 'lease')
@@ -292,3 +293,47 @@ def test_context_timestamp_budget_caps_dense_buckets(stored):
         source.evidence_context_locations(
             db, ACCOUNT, LOCATION, 0, 20, budget, cutoff=NOW - timedelta(days=90), now=NOW)
     assert budget.records_examined <= EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+
+
+@pytest.mark.parametrize('replace', [True, False])
+def test_pinned_context_backfill_and_replacement(env, tmp_path, monkeypatch, replace):
+    from datetime import datetime
+    from tests.test_report_maintenance import CHATS, ACCOUNT as owner
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        request = dict(registered(client), before=1, after=1)
+        chat = client.post(EVIDENCE, json=request['reference']).json()['location']['conversation_id']
+        anchor = datetime.fromisoformat(request['reference']['sent_at'])
+        before = client.post(CONTEXT, json=request).json()
+        assert len(before['items']) > 1
+
+        def append():
+            with x.repository.database.transaction() as db:
+                for offset in (-1, 1):
+                    item = dict(message_id=f'arrival-{offset}', chat_id=chat, sender_platform_user_id=CHATS[chat],
+                                direction='inbound', sent_at=(anchor + timedelta(seconds=offset)).isoformat(),
+                                text='synthetic')
+                    assert x.f.repositories.history._merge_message(db, owner, item, 1, 1002+offset, None, x.now.isoformat())
+
+        if replace:
+            original = evidence_context.neighbors
+
+            def change(*args, **kwargs):
+                page = original(*args, **kwargs)
+                append()
+                maintained(x, x.cut)
+                return page
+
+            monkeypatch.setattr(evidence_context, 'neighbors', change)
+            result = client.post(CONTEXT, json=request)
+            assert _pin(client)['expected_publication_id'] != request['expected_publication_id']
+            assert result.status_code == 404
+        else:
+            append()
+            result = client.post(CONTEXT, json=request)
+            assert result.status_code == 200
+            for field in ('items', 'anchor_index', 'has_earlier_stored_items', 'has_later_stored_items'):
+                assert result.json()[field] == before[field]

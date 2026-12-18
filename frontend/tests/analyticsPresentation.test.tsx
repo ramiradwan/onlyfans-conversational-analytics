@@ -199,15 +199,15 @@ describe('analytics dates, units and accessible trend detail', () => {
     const sameMonth = analyticsWindowLabel(
       withEffectiveWindow(source, '2026-06-02T08:00:00Z', '2026-06-28T20:00:00Z'),
     );
-    expect(sameMonth).toBe(`Messages available: ${expectedCalendarRange('2026-06-02', '2026-06-28')}`);
+    expect(sameMonth).toBe(`Covers ${expectedCalendarRange('2026-06-02', '2026-06-28')}`);
     const sameDay = analyticsWindowLabel(
       withEffectiveWindow(source, '2026-06-02T08:00:00Z', '2026-06-02T20:00:00Z'),
     );
-    expect(sameDay).toBe(`Messages available: ${expectedCalendarDate('2026-06-02')}`);
-    expect(analyticsWindowLabel(withEffectiveWindow(source, null, null))).toBe('No messages in these dates');
+    expect(sameDay).toBe(`Covers ${expectedCalendarDate('2026-06-02')}`);
+    expect(analyticsWindowLabel(withEffectiveWindow(source, null, null))).toBe('No results for these dates');
     expect(
       analyticsWindowLabel(withEffectiveWindow(storyWindowSources.graph, null, null)),
-    ).toBe('No messages yet');
+    ).toBe('No results yet');
   });
 
   it('shows a shared date label once when every panel covers the same messages', () => {
@@ -322,7 +322,7 @@ describe('analytics dates, units and accessible trend detail', () => {
 
     const latest = storyAnalyticsModel.sentimentTrend.at(-1)?.value ?? 0;
     expect(screen.getByLabelText('Chart legend').textContent).toContain(
-      `Latest tone: ${sentimentLabel(latest)} ${formatSentimentScore(latest)}`,
+      `Tone: ${sentimentLabel(latest)} ${formatSentimentScore(latest)}`,
     );
     const negativeMark = screen.getByRole('button', { name: /Negative tone/ });
     expect(negativeMark.getAttribute('data-hit-target')).toBe('24');

@@ -229,7 +229,8 @@
         "0041_report_fan_assessment.sql": "c0675fea61e7e55bf17c4ad9d59f06ab4aba7d9dc01fb39a11d0d9313cd39115",
         "0042_analysis_layout.sql": "ee02b729fee5a61dbd194297f1342c5ea057072488bb6bccc3cf8baee516add4",
         "0043_retire_built_in_graph.sql": "d94e3e37a7169ef1f97d2bd9730f40dff6904b9eb91e6ff3e2b2addbb78f4d8e",
-        "0044_startup_receipt.sql": "55dd5b6485178ad181a1179b59b7e6e7a535dea114f75977196100fb9816d7a6"
+        "0044_startup_receipt.sql": "55dd5b6485178ad181a1179b59b7e6e7a535dea114f75977196100fb9816d7a6",
+        "0045_published_questions.sql": "eee77890fe0880a9bce828a52f1ae59c27e22db8c5940126cb6babbeefc2b799"
       }
     }
   ],

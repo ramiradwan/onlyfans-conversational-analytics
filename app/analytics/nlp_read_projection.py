@@ -153,8 +153,8 @@ def report_summary(db, window, profile, labels, scan_complete, budget):
     return tasks, effective
 
 
-def _conversations(db, account, request):
-    where, params = source_window(account, request, all_conversations=True)
+def _conversations(db, account, request, *, all_conversations=True):
+    where, params = source_window(account, request, all_conversations=all_conversations)
     having = ''
     if request.category_filter is not None:
         # Count every eligible message in a matching conversation.

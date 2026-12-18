@@ -24,7 +24,7 @@ type Props = { account: string; conversationId: string; baseline: FindingsPublic
 type SourceSelection = { source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
 const number = new Intl.NumberFormat();
 const nextStatus = {
-  none_yet: 'Nothing from you after this in saved messages',
+  none_yet: 'Nothing from you after this in this report',
   not_within: 'Nothing from you in the next 20 messages',
   unreadable: 'The next message from you could not be opened.',
 } as const;

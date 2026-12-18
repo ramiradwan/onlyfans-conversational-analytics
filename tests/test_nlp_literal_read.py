@@ -191,13 +191,16 @@ def test_expected_unavailability_retains_canonical_findings_and_cannot_replace_a
 
 
 @pytest.mark.parametrize('mutation', ['source', 'selection'])
-def test_live_retraction_after_literal_aggregation_clears_evidence(ready, monkeypatch, mutation):
+def test_live_retraction_after_literal_aggregation_keeps_independent_registration(ready, monkeypatch, mutation):
     from app.analytics import nlp_literal_read
     from app.analytics.evidence import EvidenceUnavailable
     from app.persistence.findings_selection import remove_in
 
     original = nlp_literal_read.aggregate_literals
-    reference = ready.resources.findings(ready.policy, plan(ready)).evidence_page.items[0].reference
+    items = ready.resources.findings(ready.policy, plan(ready)).evidence_page.items
+    reference = next(item.reference for item in items
+                     if ready.resources.resolve(ready.policy, item.reference).location.message_id == 'm-0-0')
+    prior = dict(ready.resources.evidence._entries)
     changed = False
 
     def retract(*args, **kwargs):
@@ -215,8 +218,8 @@ def test_live_retraction_after_literal_aggregation_clears_evidence(ready, monkey
     monkeypatch.setattr(nlp_literal_read, 'aggregate_literals', retract)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, plan(ready))
-    assert changed and not ready.resources.evidence._entries
-    with pytest.raises(EvidenceUnavailable):
+    assert changed and ready.resources.evidence._entries == prior
+    with pytest.raises((EvidenceUnavailable, ProjectionUnavailable)):
         ready.resources.resolve(ready.policy, reference)
 
 

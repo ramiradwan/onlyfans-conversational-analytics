@@ -11,18 +11,25 @@ from app.analytics.query_sql import bounded_sql
 from app.models.question_evidence import ReportEvidenceReference, SourceSpan
 
 
-def neighbors(db, source, account, location, request, now, budget):
+def neighbors(db, source, account, location, request, now, budget, *, report=None):
     ref = request.reference
     locations, anchor, earlier, later = source.evidence_context_locations(
-        db, account, location, request.before, request.after, budget, cutoff=historical_retention_cutoff(now), now=now)
+        db, account, location, request.before, request.after, budget, cutoff=historical_retention_cutoff(now), now=now,
+        report=report)
     if (not 1 <= len(locations) <= request.before + request.after + 1
             or not 0 <= anchor < len(locations) or locations[anchor] != location):
         raise EvidenceUnavailable()
     messages = []
     for index, loc in enumerate(locations):
         message = read_transaction_evidence(db, account, loc, budget, exclude_system=index == anchor)
-        if message is None or message.source_revision != ref.source_revision:
+        if message is None or message.source_revision < ref.source_revision:
             raise EvidenceUnavailable()
+        if report is not None:
+            row = report.execute("""SELECT source_version FROM nlp_report_sources
+                WHERE account_ref=? AND message_id=? AND conversation_id=?""",
+                (ref.account_ref, loc.message_id, loc.conversation_id)).fetchone()
+            if row is None or "sha256:" + row[0] != message.reference().source_version_digest:
+                raise EvidenceUnavailable()
         messages.append(message)
     return messages, anchor, earlier, later
 
@@ -32,10 +39,12 @@ def verify_neighbors(db, account, request, page, now, budget):
     items = []
     for index, observed in enumerate(messages):
         current = read_transaction_evidence(db, account, observed.location, budget, exclude_system=index == anchor)
-        if current != observed or not historical_retention_cutoff(now) < observed.sent_at <= now:
+        if (current is None or current.reference().source_version_digest != observed.reference().source_version_digest
+                or not historical_retention_cutoff(now) < observed.sent_at <= now):
             raise EvidenceUnavailable()
         span = request.reference.span if index == anchor else None
-        ref = ReportEvidenceReference(**observed.reference(span).model_dump(),
+        ref = ReportEvidenceReference(**observed.reference(span).model_dump(exclude={"source_revision"}),
+                                      source_revision=request.reference.source_revision,
                                       report_publication=request.expected_publication_id)
         if index == anchor and ref != request.reference:
             raise EvidenceUnavailable()
@@ -62,17 +71,17 @@ def read_context(resources, policy, request, *, cancellation_check=None):
                         or request.reference.source_revision != state['source_revision']):
                     raise EvidenceUnavailable()
                 with resources.source.history.database.read_snapshot() as c, bounded_sql(c, budget):
-                    return neighbors(c, resources.source, account, entry.location, request, resources.report_clock(), budget)
+                    return neighbors(c, resources.source, account, entry.location, request,
+                                     resources.report_clock(), budget, report=db)
 
             def verify(c, account, state, page):
                 return verify_neighbors(c, account, request, page, resources.report_clock(), budget)
 
             result = read_report(resources, policy, budget, select, verify=verify,
-                                 evidence_reference=request.reference, recheck_publication=True)
+                                 evidence_reference=request.reference, conversation=request.reference.conversation_ref)
             oldest = min(item.reference.sent_at for item in result.items)
             expiry = min(entry.expires_at, oldest + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
             _accept(resources, expiry.timestamp(), evidence=True)
             return result
-    except Exception:
-        resources.evidence.clear_account(policy)
-        raise
+    except (ValueError, KeyError):
+        raise EvidenceUnavailable() from None

@@ -34,29 +34,30 @@ class SourceIdentityProof:
     token: SourceToken
     identity: CanonicalIdentity
     signature: str
+    cut: tuple | None = None
 
 
 _PROOF_SECRET = secrets.token_bytes(32)
 
 
-def _proof_payload(account: str, token: SourceToken, identity: CanonicalIdentity) -> bytes:
+def _proof_payload(account: str, token: SourceToken, identity: CanonicalIdentity, cut=None) -> bytes:
     return json.dumps(
         [account, token.schema, token.value, token.revision,
-         identity.revision, identity.content_digest],
+         identity.revision, identity.content_digest, cut],
         ensure_ascii=True, separators=(",", ":"),
     ).encode("utf-8")
 
 
 def source_identity_proof(
-    account_id: str, token: SourceToken | None, identity: CanonicalIdentity
+    account_id: str, token: SourceToken | None, identity: CanonicalIdentity, *, cut=None
 ) -> SourceIdentityProof | None:
     if token is None or token.revision != identity.revision:
         return None
     account = account_ref(account_id)
     signature = hmac.new(
-        _PROOF_SECRET, _proof_payload(account, token, identity), hashlib.sha256
+        _PROOF_SECRET, _proof_payload(account, token, identity, cut), hashlib.sha256
     ).hexdigest()
-    return SourceIdentityProof(account, token, identity, signature)
+    return SourceIdentityProof(account, token, identity, signature, cut)
 
 
 def verify_source_identity_proof(
@@ -73,7 +74,7 @@ def verify_source_identity_proof(
     if proof.account_ref != account or proof.identity != identity:
         return None
     expected = hmac.new(
-        _PROOF_SECRET, _proof_payload(account, proof.token, identity), hashlib.sha256
+        _PROOF_SECRET, _proof_payload(account, proof.token, identity, proof.cut), hashlib.sha256
     ).hexdigest()
     if not hmac.compare_digest(proof.signature, expected):
         return None
@@ -149,3 +150,79 @@ class SourceIdentityCache:
         for key, (_, _, deadline) in list(self._entries.items()):
             if now >= deadline:
                 self._entries.pop(key, None)
+
+
+def publication_cut(db, account):
+    """Observe the independent barrier sequence in the source snapshot."""
+    row = db.execute("""
+        SELECT hex(e.epoch),i.store_id,i.restore_incarnation,p.canonical_store_id,p.incarnation,
+               p.installation_id,p.auth_store_id,p.valid,h.safety_revision,
+               coalesce((SELECT max(deletion_revision) FROM deletion_barriers WHERE creator_account_id=?),0)
+        FROM canonical_change_epochs e JOIN analytics_change_heads h USING(creator_account_id)
+        CROSS JOIN knowledge_store_identity i LEFT JOIN authoritative_pair p ON p.singleton=i.singleton
+        WHERE e.creator_account_id=? AND i.singleton=1""", (account, account)).fetchone()
+    if row is None or row[7] == 0 or row[3] not in (None, row[1]):
+        return None
+    return tuple(row)
+
+
+def allows_publication(db, account, identity, proof, current):
+    """Only a signed build snapshot can survive an intervening append."""
+    return (isinstance(proof, SourceIdentityProof) and proof.cut is not None
+            and current is not None and current.revision > identity.revision
+            and current.schema == proof.token.schema
+            and verify_source_identity_proof(account, identity, proof, proof.token) is True
+            and publication_cut(db, account) == proof.cut)
+
+
+def check_published_cut(db, account, revision, cut, *, conversation=None, budget=None, membership=None,
+                        exact_evidence=False):
+    """Match the captured store and check removals since the publication."""
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.opaque_refs import conversation_ref
+
+    current = publication_cut(db, account)
+    head = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
+                      (account,)).fetchone()
+    if (not isinstance(cut, (tuple, list)) or len(cut) != 10 or current is None
+            or tuple(cut[:8]) != current[:8] or head is None
+            or head[0] < revision or current[8] < cut[8] or current[9] < cut[9]
+            or db.execute("SELECT 1 FROM canonical_change_record WHERE creator_account_id=? "
+                          "AND pending_from IS NOT NULL LIMIT 1", (account,)).fetchone()):
+        raise ProjectionUnavailable(availability="building")
+    # Exact evidence uses the indexed live-message and barrier checks on the same snapshot.
+    if exact_evidence or current[8:] == tuple(cut[8:]):
+        return False
+    if budget:
+        budget.check()
+    if current[9] > cut[9]:
+        if conversation is None:
+            raise ProjectionUnavailable(availability="building")
+        for kind, key in db.execute("""SELECT scope_kind,scope_key FROM deletion_barriers
+                WHERE creator_account_id=? AND deletion_revision>?""", (account, cut[9])):
+            if budget:
+                budget.consume()
+            if kind == "account" or (kind == "conversation" and conversation_ref(account, key) == conversation):
+                raise ProjectionUnavailable(availability="building")
+            if kind == "participant":
+                for (chat,) in db.execute("""SELECT chat_id FROM participant_deletion_chat_scopes
+                        WHERE creator_account_id=? AND participant_scope_key=?""",
+                                          (account, key)):
+                    if budget:
+                        budget.consume()
+                    if conversation_ref(account, chat) == conversation:
+                        raise ProjectionUnavailable(availability="building")
+    # A conversation stamp survives purging its last message.
+    for scope, key in db.execute("""SELECT scope,scope_key FROM canonical_change_record
+            WHERE creator_account_id=? AND pending_from IS NULL AND revision>?""", (account, revision)):
+        if budget:
+            budget.consume()
+        if scope == 'conversation':
+            ref = conversation_ref(account, key)
+            if conversation is not None and ref != conversation:
+                continue
+            if membership is None or not membership(db, key, ref):
+                raise ProjectionUnavailable(availability="building")
+        elif conversation is None:
+            raise ProjectionUnavailable(availability="building")
+    return True

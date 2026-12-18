@@ -109,13 +109,31 @@ class HistoryAnalyticsSource:
             return nullcontext(self.connection)
         return self.history.database.read()
 
+    @contextmanager
+    def build_snapshot(self):
+        """Keep lazy conversation loads on the transaction that computed the digest."""
+        if self.connection is not None:
+            yield
+            return
+        with self.history.database.read_snapshot() as db:
+            self._question_scope_local.build = db
+            try:
+                yield
+            finally:
+                del self._question_scope_local.build
+
+    def _build_read(self):
+        from contextlib import nullcontext
+        db = getattr(self._question_scope_local, 'build', None)
+        return nullcontext(db) if db is not None else self._read()
+
     def analytics_snapshot(self, account_id: str, *, cancellation_check=None):
         from app.analytics.cancellation import check_cancelled
         from app.analytics.source_snapshot import SourceCatalog, scan_identity, cancellable_source_read
         from app.analytics.errors import CanonicalAccountNotFound
 
         check = lambda: check_cancelled(cancellation_check)
-        with self._read() as connection, cancellable_source_read(connection, cancellation_check):
+        with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
             own_transaction = self.connection is None and not connection.in_transaction
             if own_transaction:
                 connection.execute("BEGIN")
@@ -135,7 +153,10 @@ class HistoryAnalyticsSource:
                     count = 0
                     check()
                 from app.analytics.source_tokens import source_identity_proof
-                proof = source_identity_proof(account_id, token, identity)
+                from app.analytics.source_tokens import publication_cut
+                pinned = getattr(self._question_scope_local, 'build', None)
+                cut = publication_cut(connection, account_id) if pinned is connection else None
+                proof = source_identity_proof(account_id, token, identity, cut=cut)
             finally:
                 if own_transaction:
                     connection.rollback()
@@ -145,21 +166,29 @@ class HistoryAnalyticsSource:
                 account_id, chat, cancellation_check=cancellation_check
             ),
             count,
-            identity_proof=proof,
+            identity_proof=proof, question_db=pinned,
             load_append=lambda chat, count, previous, current: self.conversation_append(
                 account_id, chat, count, previous, current, cancellation_check=cancellation_check,
             ),
         )
+
+    def build_still_valid(self, account_id, identity, proof):
+        from app.analytics.source_tokens import allows_publication
+
+        with self.history.database.read_snapshot() as db:
+            return allows_publication(db, account_id, identity, proof, self._identity_cache.token(db, account_id))
 
     def verify_identity_proof(self, account_id: str, identity, proof, *, renew=False):
         """Rebind a scanned identity to the current token without rescanning content."""
 
         if self.connection is not None:
             return None
-        from app.analytics.source_tokens import verify_source_identity_proof
+        from app.analytics.source_tokens import publication_cut, verify_source_identity_proof
 
         with self._read() as connection:
             current = self._identity_cache.token(connection, account_id)
+            if getattr(proof, "cut", None) is not None and publication_cut(connection, account_id) != proof.cut:
+                return False
         matched = verify_source_identity_proof(account_id, identity, proof, current)
         if matched and (renew or self._identity_cache.get(account_id, current) is None):
             self._identity_cache.put(account_id, current, identity)
@@ -259,7 +288,7 @@ class HistoryAnalyticsSource:
         from app.analytics.cancellation import check_cancelled
         from app.analytics.source_snapshot import read_conversation, cancellable_source_read
 
-        with self._read() as connection, cancellable_source_read(connection, cancellation_check):
+        with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
             return read_conversation(connection, account_id, conversation_id,
                 check=lambda: check_cancelled(cancellation_check))
 
@@ -268,7 +297,7 @@ class HistoryAnalyticsSource:
         from app.analytics.cancellation import check_cancelled
         from app.analytics.source_snapshot import cancellable_source_read, read_conversation_append
 
-        with self._read() as connection, cancellable_source_read(connection, cancellation_check):
+        with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
             own_transaction = not connection.in_transaction
             if own_transaction:
                 connection.execute("BEGIN")
@@ -292,6 +321,14 @@ class HistoryAnalyticsSource:
             del self._question_scope_local.lease
 
     @contextmanager
+    def published_questions(self):
+        self._question_scope_local.published = True
+        try:
+            yield
+        finally:
+            del self._question_scope_local.published
+
+    @contextmanager
     def open_question_scope(self, account_id, budget, *, verify_source_token=False,
                             prepare_identity=False):
         """Pin live canonical identity and bound every source read."""
@@ -312,7 +349,8 @@ class HistoryAnalyticsSource:
                 budget.consume(2)
                 prepared = (self.prepare_question_identity(account_id, budget=budget, return_proof=True)
                             if prepare_identity else None)
-                scope = CanonicalQuestionScope(connection, account_id, budget)
+                scope = CanonicalQuestionScope(connection, account_id, budget,
+                    published=getattr(self._question_scope_local, "published", False))
                 token = self._identity_cache.token(connection, account_id)
                 if prepare_identity:
                     from app.analytics.source_tokens import SourceIdentityProof, verify_source_identity_proof
@@ -323,7 +361,7 @@ class HistoryAnalyticsSource:
                     scope.identity = prepared.identity
                 else:
                     scope.identity = self._identity_cache.get(account_id, token)
-                if scope.identity is None:
+                if scope.identity is None and (not scope.published or token is None):
                     from app.analytics.errors import ProjectionUnavailable
                     if token is None:
                         raise ProjectionUnavailable(availability="error",
@@ -459,7 +497,7 @@ class HistoryAnalyticsSource:
             source_state_token=source_state_token,
         )
 
-    def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now):
+    def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now, report=None):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
@@ -525,17 +563,52 @@ class HistoryAnalyticsSource:
             buckets[at] = found
             return found
 
+        from app.analytics.opaque_refs import account_ref
+        partition = account_ref(account_id) if report is not None else None
         anchor_key = exact_key(anchor[1:])
-        initial = load_bucket(anchor[0])
+        if report is not None:
+            lower, upper = cutoff.timestamp(), now.timestamp()
+            stamp = anchor_key[0].timestamp()
+            if not lower < stamp <= upper:
+                raise EvidenceUnavailable()
+
+            def pinned_bucket(at):
+                consume()
+                rows = report.execute("""SELECT message_id FROM nlp_report_sources
+                    WHERE account_ref=? AND conversation_id=? AND sent_at=? LIMIT ?""",
+                    (partition, location.conversation_id, at, (record_limit - budget.records_examined) // 2 + 1)).fetchall()
+                consume(len(rows) * 2)
+                keys = []
+                for item in rows:
+                    row = db.execute("""SELECT sent_at,winning_stream_epoch,winning_source_seq,message_id
+                        FROM account_messages WHERE creator_account_id=? AND chat_id=? AND message_id=?
+                        AND is_deleted=0""", (account_id, location.conversation_id, item[0])).fetchone()
+                    if row is None or utc_instant(row[0]).timestamp() != at:
+                        raise EvidenceUnavailable()
+                    keys.append(exact_key(row))
+                return keys
+
+            initial = pinned_bucket(stamp)
+        else:
+            initial = load_bucket(anchor[0])
         if anchor_key not in initial:
             raise EvidenceUnavailable()
 
         def side(count, older):
             found = [key for key in initial if (key < anchor_key if older else key > anchor_key)]
-            at = anchor[0]
+            at = stamp if report is not None else anchor[0]
             relation, order = ('<', 'DESC') if older else ('>', 'ASC')
             while len(found) <= count:
                 consume()
+                if report is not None:
+                    next_row = report.execute(f"""SELECT sent_at FROM nlp_report_sources
+                        WHERE account_ref=? AND conversation_id=? AND sent_at {relation} ?
+                        ORDER BY sent_at {order} LIMIT 1""", (partition, location.conversation_id, at)).fetchone()
+                    if next_row is None or not lower < next_row[0] <= upper:
+                        break
+                    at = next_row[0]
+                    found.extend(pinned_bucket(at))
+                    continue
                 next_row = db.execute(f"""SELECT julianday(sent_at) FROM account_messages
                     INDEXED BY account_messages_context
                     WHERE creator_account_id=? AND chat_id=? AND is_deleted=0

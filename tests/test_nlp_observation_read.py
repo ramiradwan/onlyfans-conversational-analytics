@@ -223,7 +223,7 @@ def test_independent_task_absence_is_explicit_without_normalization(subset,monke
 
 
 @pytest.mark.parametrize('deadline',[False,True])
-def test_late_cancel_or_deadline_clears_bound_evidence(ready,monkeypatch,deadline):
+def test_late_cancel_or_deadline_preserves_other_evidence(ready,monkeypatch,deadline):
     from app.analytics import nlp_observation_read
     from app.analytics.query_execution import QuestionLimitExceeded
     original=nlp_observation_read.aggregate_observations
@@ -240,16 +240,18 @@ def test_late_cancel_or_deadline_clears_bound_evidence(ready,monkeypatch,deadlin
     monkeypatch.setattr(ready.resources.evidence,'clear_account',clearing)
     with pytest.raises(QuestionLimitExceeded if deadline else QuestionCancelled):
         ready.resources.findings(ready.policy,plan(ready),cancellation_check=lambda:cancelled[0])
-    assert cleared==[ready.policy]
+    assert not cleared
 
 
 @pytest.mark.parametrize('change', ['source', 'expiry', 'selection'])
-def test_observation_revocation_clears_evidence(ready, monkeypatch, change):
+def test_observation_revocation_refuses_read_without_account_discard(ready, monkeypatch, change):
     from app.analytics import nlp_observation_read
     from app.persistence.findings_selection import remove_in
 
     aggregate = nlp_observation_read.aggregate_observations
     original = fetch(ready, task='concept_mentions', category='concept.synthetic')
+    registered = dict(ready.resources.evidence._entries)
+    assert registered
 
     def invalidate(*args, **kwargs):
         result = aggregate(*args, **kwargs)
@@ -268,7 +270,7 @@ def test_observation_revocation_clears_evidence(ready, monkeypatch, change):
     with pytest.raises(ProjectionUnavailable):
         fetch(ready, task='concept_mentions', category='concept.synthetic',
               expected_normalization_sha256=original.normalization_sha256)
-    assert not ready.resources.evidence._entries
+    assert dict(ready.resources.evidence._entries) == registered
 
 
 def test_shared_slots_cancellation_and_no_persistent_reads(ready):

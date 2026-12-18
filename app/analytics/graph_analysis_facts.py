@@ -100,6 +100,7 @@ class AnalysisConversation:
     cutoff: str
     rows: tuple[tuple[_OrderedAnalysisInput, bytes], ...]
     reusable_blocks: tuple[tuple[bytes, int], ...] = ()
+    questions: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +240,10 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                                else conversation_digest(conversation.model_dump(mode="json")))
                     fact = analyze_conversation(pipeline, account_id, conversation, content, cutoff, cancellation,
                                                 previous, reuse_outputs)
+            if catalog and snapshot.question_db is not None:
+                from app.analytics.query_facts import capture_questions
+                fact = replace(fact, questions=capture_questions(
+                    snapshot.question_db, account_id, chat, fact, check))
             facts.append(fact)
             findings.extend(item.enrichment for item, _ in fact.rows)
             metrics.append(fact.metrics)
@@ -437,7 +442,8 @@ def selection_hasher(generation, account):
 def selected_block_payload(row):
     fields = ("conversation_ref", "conversation_ordinal", "participant_ref", "input_digest",
               "retention_cutoff", "block_ordinal", "first_sequence")
-    return fact_payload(tuple(row[name] for name in fields), (row["digest"],))
+    extra = row["question_facts"] if "question_facts" in row.keys() else None
+    return fact_payload(tuple(row[name] for name in fields), (row["digest"],)) + (extra or "").encode()
 
 
 def message_identity(account, row):
@@ -500,6 +506,8 @@ def _block_write_plan(conversation, config, check):
 def write_analysis(writer, conversations, config, check):
     account, generation = writer.partition_key, writer.generation_id
     selection = selection_hasher(generation, account)
+    with writer._owned_transaction() as db:
+        published_questions = db.execute("PRAGMA user_version").fetchone()[0] >= 45
     for ordinal, conversation in enumerate(conversations):
         metrics = conversation.metrics
         if metrics.account_ref != account:
@@ -510,10 +518,16 @@ def write_analysis(writer, conversations, config, check):
             _block_write_plan(conversation, config, check)
         ):
             check()
+            questions = None
+            if published_questions and conversation.questions is not None:
+                coverage, messages = conversation.questions
+                questions = encoded([coverage, messages[first_sequence:first_sequence + count]])
             selection.update(fact_payload(
                 (cref, ordinal, participant, conversation.input_digest, conversation.cutoff,
                  block_ordinal, first_sequence), (identity,),
             ))
+            if questions:
+                selection.update(questions.encode())
             with writer._owned_transaction() as db:
                 existing = db.execute(
                     "SELECT block_id FROM analysis_blocks WHERE creator_account_id=? AND digest=?",
@@ -534,14 +548,15 @@ def write_analysis(writer, conversations, config, check):
                     _insert_block(db, block_id, block, generation, account, metrics, check)
                 else:
                     block_id = existing[0]
-                db.execute(
-                    """INSERT INTO generation_analysis_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (generation, account, cref, ordinal, participant,
+                values = (generation, account, cref, ordinal, participant,
                      prefix(stable_node_id(account, GraphNodeKind.CONVERSATION, metrics.conversation_ref)),
                      prefix(stable_node_id(account, GraphNodeKind.PARTICIPANT, metrics.participant_ref)),
                      timestamp(metrics.started_at), conversation.input_digest, conversation.cutoff,
-                     block_ordinal, first_sequence, block_id),
-                )
+                     block_ordinal, first_sequence, block_id)
+                if published_questions:
+                    values += (questions,)
+                db.execute("INSERT INTO generation_analysis_blocks VALUES (" +
+                           ",".join("?" for _ in values) + ")", values)
     with writer._owned_transaction() as db:
         db.execute("UPDATE projection_generations SET analysis_selection_digest=? WHERE generation_id=?",
                    (selection.digest(), generation))

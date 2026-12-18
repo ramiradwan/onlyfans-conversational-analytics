@@ -50,6 +50,18 @@ describe('Topics honesty', () => {
     }
   });
 
+  it.each([
+    ['inbound', 'No results from fans for these dates'],
+    ['outbound', 'No results from you for these dates'],
+    ['all', 'No results for these dates'],
+  ] as const)('describes an empty result for %s', (direction, expected) => {
+    const { result, task } = sample();
+    result.direction = direction;
+    task.eligible_messages = 0;
+    task.scan_complete = true;
+    expect(headline(result, task)).toBe(expected);
+  });
+
   it('04 names only a clear short resolved leader and respects direction', () => {
     const { result, task, row } = sample();
     task.availability = 'current';

@@ -26,7 +26,7 @@ type Quote = { key: string; source: SourceEvidence | null; sourceError: string |
 export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, uncertain, wake = 0 }: Props) {
   const startup = useStartupMessage('report');
   const data = useRecurringReport(account, scope, profile, client, checkAccess);
-  const { baseline, page, pageKey, current, complete } = data;
+  const { baseline, page, visibleKey: currentQuoteKey, current, complete } = data;
   const frame = reportProgressPresentation(files, data, uncertain);
   // The report stays open for its enrollment after Show all or completion, until Back to progress.
   const [held, setHeld] = useState<string | null>(null);
@@ -35,7 +35,6 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const pending = useRef<AbortController | null>(null);
   const focus = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
-  const currentQuoteKey = page ? pageKey : null;
   const showReport = complete || Boolean(current && held === current.enrollment_id);
   const known = Boolean(startup) || data.kind !== undefined;
   useEffect(() => { if (known) onReady?.(); }, [known, onReady]);

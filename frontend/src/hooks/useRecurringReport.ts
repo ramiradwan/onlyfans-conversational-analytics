@@ -110,22 +110,22 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   }, [publicationId]);
   const value = observed?.key === key ? observed : null;
   const current = value?.read.kind === 'current' ? value.read.value : null;
-  // A published phrase and its quote must belong to this enrollment and the
-  // same saved sources as the scan. Discovering or settling work grants no row.
-  const settled = current?.scan_complete && !current.pending && !current.running
+  const settled = current?.scan_complete && baseline?.source_revision === current.source_revision && !current.pending && !current.running
     && current.current_publication_id !== null && current.current_publication_id === publicationId;
   useEffect(() => {
     if (current?.current_publication_id && current.current_publication_id !== publicationId) {
       void analyticsStoreActions.refreshFindings();
     }
   }, [current, publicationId]);
-  const source = current && (includeEarlyRows || settled) && baseline?.source_revision === current.source_revision
-    && baseline.profile_sha256 === 'sha256:' + profile && baseline.account_ref === current.account_ref ? baseline : null;
-  const pageKey = source && current ? JSON.stringify([key, current.enrollment_id, source.account_ref, source.publication_id]) : null;
-  const [first, setFirst] = useState<{ key: string; page: RecurringReport } | null>(null);
+  const matches = current && baseline?.profile_sha256 === 'sha256:' + profile && baseline.account_ref === current.account_ref;
+  const source = matches && (includeEarlyRows || settled) ? baseline : null;
+  const owner = current && matches ? JSON.stringify([key, current.enrollment_id, current.account_ref]) : null;
+  const pageKey = source && owner ? JSON.stringify([owner, source.publication_id]) : null;
+  const [first, setFirst] = useState<{ key: string; owner: string; baseline: NonNullable<typeof baseline>; page: RecurringReport } | null>(null);
   const retryPage = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!source || !pageKey) { setFirst(null); return; }
+    if (!owner) { setFirst(null); return; }
+    if (!source || !pageKey) return;
     const controller = new AbortController();
     const load = () => {
       retryPage.current = null;
@@ -141,7 +141,8 @@ export function useRecurringReport(account: string, scope: string, profile: stri
       const failed = () => {
         if (attempt.signal.aborted) return;
         cancel();
-        if (!controller.signal.aborted) { setFirst(null); retryPage.current = load; }
+        setFirst(null);
+        if (!controller.signal.aborted) retryPage.current = load;
       };
       const cancelDeadline = analyticsDeadline(failed);
       controller.signal.addEventListener('abort', cancel, { once: true });
@@ -151,21 +152,23 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         const page = await client.report({ baseline: source, subjectId: null, normalization: null,
           rowCursor: null, evidenceCursor: null, limit: 20 }, attempt.signal);
         attempt.signal.throwIfAborted();
-        if (page.availability === 'available') setFirst({ key: pageKey, page });
-        else retryPage.current = load;
+        if (page.availability === 'available') setFirst({ key: pageKey, owner, baseline: source, page });
+        else failed();
       })().catch(failed).finally(finish);
     };
     load();
     return () => { retryPage.current = null; controller.abort(); };
-  }, [account, client, pageKey, source]);
+  }, [account, client, owner, pageKey, source]);
   useEffect(() => {
     if (value?.read.kind === 'current') retryPage.current?.();
   }, [value]);
-  const page = pageKey && first?.key === pageKey ? first.page : null;
+  const visible = first && first.owner === owner && (includeEarlyRows || first.key === pageKey) ? first : null;
+  const page = visible?.page ?? null;
   const coverage = page?.coverage;
-  const complete = Boolean(current && settled && coverage?.scan_complete
+  const complete = Boolean(current && settled && visible?.key === pageKey && coverage?.scan_complete
     && coverage.eligible_messages === current.discovered && coverage.complete_messages === current.assessed
     && coverage.partial_messages === current.partly_read && coverage.pending_messages === 0);
-  return { baseline, current, page, pageKey, complete, kind: value?.read.kind, minutes: value?.minutes ?? null,
+  return { baseline: visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
+    kind: value?.read.kind, minutes: value?.minutes ?? null,
     lostEstimate: value?.lostEstimate ?? false, retry: () => wake.current?.() };
 }

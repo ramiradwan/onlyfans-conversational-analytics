@@ -64,6 +64,22 @@ REFERENCE = Path(__file__).with_name("fixtures") / "graph_logical_records.json"
 class FrozenGraphPipeline(AnalyticsPipeline):
     """Keep the original evaluation cut and revision for byte comparisons with BASE."""
 
+    @staticmethod
+    def _configuration_digest(revision, enrichment_config_digest):
+        from app.analytics.pipeline import (
+            GRAPH_SEGMENT_ROOT_PIPELINE_REVISION, HISTORICAL_DERIVATION_SCHEMA,
+            PARTICIPANT_ANALYTICS_MAX_DAYS, stable_config_digest,
+        )
+        return stable_config_digest(name="analytics_pipeline", revision=revision, config={
+            "enrichment_config_digest": enrichment_config_digest,
+            "graph_projector": "relationship_graph.v1",
+            "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
+            "timestamp_policy": "aware_utc_stable_source_order",
+            "participant_retention_days": PARTICIPANT_ANALYTICS_MAX_DAYS,
+            "retention_clock": "canonical_message_sent_at",
+            "historical_derivation_provenance": HISTORICAL_DERIVATION_SCHEMA,
+        })
+
     def _build_cutoff(self):
         return CUTOFF
 
@@ -664,7 +680,12 @@ def incremental_signature(path, *, insertion):
         limit = 2 if insertion else 1
         assert all(0 < count <= limit for count in observed), observed
         # Recompute the historical signature without the new cut in the revision.
-        projection = artifact.projection.model_copy(update={"pipeline_revision": fixture.pipeline._base_revision})
+        revision = fixture.pipeline._base_revision
+        projection = artifact.projection.model_copy(update={
+            "pipeline_revision": revision,
+            "pipeline_config_digest": FrozenGraphPipeline._configuration_digest(
+                revision, fixture.pipeline.enrichment.config_digest),
+        })
         projection.pipeline_identity_digest = pipeline_identity_digest(projection)
         projection.projection_digest = projection_digest(projection)
         return {"graph": graph_signatures(artifact.nodes, artifact.edges),

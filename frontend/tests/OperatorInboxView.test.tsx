@@ -675,7 +675,7 @@ it('shows saved subjects without graph insights and advances by the returned cur
     expect(await within(subjects).findByRole('heading', { name: 'Another subject' })).toBeTruthy();
     expect(within(subjects).getByRole('heading', { name: 'Custom video' })).toBeTruthy();
     expect(within(subjects).queryByRole('button', { name: 'Show more' })).toBeNull();
-    expect(within(subjects).getByText('Nothing from you after this in saved messages')).toBeTruthy();
+    expect(within(subjects).getByText('Nothing from you after this in this report')).toBeTruthy();
     expect(fetcher.mock.calls.filter(([, init]) => init?.method !== 'POST').map(([url]) => url)).toEqual([
       expect.stringContaining('conversation_id=alice'),
       expect.stringMatching(/row_cursor=next&expected_normalization_sha256=sha256%3A[a]{64}/u),

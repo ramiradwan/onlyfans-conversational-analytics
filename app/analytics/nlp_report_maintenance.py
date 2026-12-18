@@ -528,7 +528,9 @@ class ReportMaintenance:
                               'WHERE creator_account_id=?', (account_id,)).fetchone()
             if heads is None:
                 return None
+            from app.analytics.source_tokens import publication_cut
             heads = dict(heads)
+            heads["source_cut"] = json.dumps(publication_cut(c, account_id))
             dirty = [(row[0], row[1], row[2]) for row in c.execute(
                 "SELECT scope_kind,scope_key,last_change_revision FROM analytics_dirty_scopes "
                 "WHERE creator_account_id=? AND consumer='findings' ORDER BY last_change_revision LIMIT ?",
@@ -896,7 +898,7 @@ class ReportMaintenance:
                 scan_complete = (int(capture.complete) if capture.recovery is not None else
                                  _scan_complete(f, ref, heads['queue_revision'],
                                                 capture.pair, capture.selection, store_id))
-                f.execute('INSERT INTO nlp_report_state VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) '
+                f.execute('INSERT INTO nlp_report_state VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?) '
                     'ON CONFLICT(account_ref) DO UPDATE SET publication_id=excluded.publication_id,'
                     'publication_revision=publication_revision+1,canonical_store_id=excluded.canonical_store_id,'
                     'pair_incarnation=excluded.pair_incarnation,selection_version=excluded.selection_version,'
@@ -908,13 +910,13 @@ class ReportMaintenance:
                     'availability=excluded.availability,unavailable_reason=excluded.unavailable_reason,'
                     'complete=excluded.complete,earliest_expiry=excluded.earliest_expiry,invalid_count=excluded.invalid_count,'
                     'selection_installation_id=excluded.selection_installation_id,source_revision=excluded.source_revision,'
-                    'scan_complete=excluded.scan_complete,'
+                    'scan_complete=excluded.scan_complete,source_cut=excluded.source_cut,'
                     'queue_completion_revision=CASE '
                     'WHEN queue_completion_revision>? THEN queue_completion_revision ELSE NULL END',
                     (ref, uuid4().hex, capture.pair[0], capture.pair[1], version, selection_state, enrollment_id,
                      profile_sha256, capture.cut, *applied, CONTRACT, *capture.availability, int(capture.complete),
                      earliest, invalid_count, installation_id, heads['source_revision'], scan_complete,
-                     heads['queue_revision']))
+                     heads['source_cut'], heads['queue_revision']))
                 self._check_cancelled()
 
     @staticmethod

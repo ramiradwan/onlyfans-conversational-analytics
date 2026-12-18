@@ -69,6 +69,8 @@ class SourceCatalog:
     identity_proof: object | None = field(default=None, repr=False, compare=False)
     load_append: Callable[[str, int, str, str], dict | None] | None = field(default=None, repr=False, compare=False)
 
+    question_db: object | None = field(default=None, repr=False, compare=False)
+
     @property
     def view_revision(self) -> int:
         return self.identity.revision

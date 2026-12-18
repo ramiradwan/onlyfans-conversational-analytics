@@ -279,7 +279,7 @@ export function SentimentEngagementTrend({
             {latestEngagement && <LegendLine $color={theme.vars.palette.chart.sentiment} aria-hidden="true" />}
             <Box data-visual="latest-tone" sx={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5 }}>
               <Typography component="span" variant="detailLabel" sx={{ color: 'text.secondary' }}>
-                Latest tone: {sentimentLabel(latestSentiment.value)}{' '}
+                Tone: {sentimentLabel(latestSentiment.value)}{' '}
               </Typography>
               <Typography component="span" variant="insight" sx={{ color: 'measurement.dark' }}>
                 {formatSentimentScore(latestSentiment.value)}

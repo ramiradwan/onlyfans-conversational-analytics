@@ -516,7 +516,12 @@ def test_projection_and_graph_survive_restart_with_exact_completed_witness(
     assert expected_identity is not None
     assert active.canonical_revision == expected_identity.revision
     assert active.canonical_content_digest == expected_identity.content_digest
-    assert json.loads(active.canonical_high_water_json) == {
+    watermark = json.loads(active.canonical_high_water_json)
+    from app.analytics.source_tokens import publication_cut
+    with repositories.database.read_snapshot() as db:
+        assert tuple(watermark.pop("cut")) == publication_cut(db, "account-a")
+    assert watermark.pop("removals") == []
+    assert watermark == {
         "content_digest": expected_identity.content_digest,
         "view_revision": expected_identity.revision,
     }
@@ -1030,7 +1035,7 @@ def test_delayed_lower_revision_cannot_rollback_newer_generation(
     advance(repositories, 1)
     current = pipeline.build_candidate("account-a")
     pipeline.publish_candidate(current)
-    with pytest.raises(CanonicalRevisionChanged):
+    with pytest.raises(ProjectionActivationConflict, match="active generation changed"):
         pipeline.publish_candidate(delayed_revision_zero)
     active = store.database.active_generation("account-a")
     assert active is not None and active.canonical_revision == 1
@@ -1983,6 +1988,9 @@ def test_projection_recovery_writes_begin_after_validated_startup_snapshot_close
     assert generation is not None
     first.close()
     advance(repositories, 1)
+    with repositories.database.transaction() as db:
+        db.execute("INSERT INTO deletion_barriers VALUES(?,?,?,?,?,?)",
+                   ("account-a", "account", "account-a", 1, datetime.now(timezone.utc).isoformat(), "test"))
     retirements = []
     original_retire = SQLiteAnalyticsProjectionStore._retire
 

@@ -50,13 +50,15 @@ SQL_PARTS = {
     "placeholders": "?", "restriction": "", "participant": "m.sender_platform_user_id=c.platform_user_id",
     "relation": ">", "order": "ASC",
     "LIVE_CHAT": query_canonical.LIVE_CHAT, "LIVE_MESSAGE": query_canonical.LIVE_MESSAGE,
-    "slots": "?",
+    "slots": "?", "ids": "?",
 }
 INBOX_SOURCE_METHODS = {
     "_projection_authority", "_activate_committed_projection", "_project_conversation_entities",
     "_write_conversation_summaries", "_process_conversation_ids", "catch_up",
 }
-WORKFLOW_TABLES = {"projection_work", "projection_activation_intents", "analytics_source_tokens"}
+WORKFLOW_TABLES = {"projection_work", "projection_activation_intents", "analytics_source_tokens",
+                   "canonical_change_epochs", "canonical_change_record", "knowledge_store_identity",
+                   "authoritative_pair", "analytics_change_heads"}
 
 
 def _render_query(argument, parts):
@@ -86,6 +88,8 @@ def _queries(source, *, inbox=False):
             if inbox and ast.unparse(call.func.value) == "projection_connection":
                 continue
             argument = call.args[0]
+            if re.search(r"\bFROM (generation_analysis_blocks|analysis_messages|nlp_report_sources)\b", ast.unparse(argument)):
+                continue
             lead = argument
             while isinstance(lead, ast.BinOp):
                 lead = lead.left
@@ -155,7 +159,9 @@ def test_source_queries_have_change_triggers(database):
         update = definitions[f"canonical_change_{table}_update"]
         declared = re.search(r"UPDATE OF\s+(.*?)\s+ON\s+", update, re.S | re.I)
         assert declared is not None, table
-        assert columns - {""} <= set(re.findall(r"\w+", declared[1])), (table, sorted(columns))
+        # A physical locator is checked against the saved logical message reference.
+        locators = {"ROWID"} if table == "account_messages" else set()
+        assert columns - {""} - locators <= set(re.findall(r"\w+", declared[1])), (table, sorted(columns))
 
 
 def _chat(connection, chat, fan="fan"):

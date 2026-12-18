@@ -36,7 +36,7 @@ def require_subject_category(db, account, subject, category):
                                       'The selected literal value is unavailable for this saved analysis.')
 
 
-def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=None):
+def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=None, spellings=None):
     from app.analytics.nlp_read_projection import (
         finding_page, report_summary, require_category, source_window,
     )
@@ -78,6 +78,16 @@ def aggregate_literals(db, state, profile, labels, request, budget, *, recovery=
         if row['subject_id'] is None:
             continue
         category_id = row['category_id']
+        spelling = db.execute(f"""
+            SELECT f.message_id,f.literal_key,f.span_start,f.span_end,s.conversation_id,s.source_ref,s.source_version
+            FROM nlp_report_findings f JOIN nlp_report_sources s USING(account_ref,message_id)
+            WHERE {where} AND f.subject_id=:subject AND f.category_id=:kind AND f.literal_key=:spelling
+            ORDER BY f.message_id,f.span_start,f.span_end LIMIT 1
+            """, dict(params, subject=row['subject_id'], kind=category_id, spelling=row['literal_key'])).fetchone()
+        if spelling is None:
+            raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+        if spellings is not None:
+            spellings.append(spelling)
         label = labels[task['task_contract'], category_id]
         items.append(dict(subject_id=row['subject_id'], category_id=category_id,
                           type_id=literal_type_id(task['task_contract'], task['taxonomy'], category_id),
@@ -107,7 +117,8 @@ def normalization(request, reason, *, topic=False):
 
 
 def literals(common, recovery, db, state, profile, labels, request, budget):
-    page = aggregate_literals(db, state, profile, labels, request, budget, recovery=recovery)
+    page = aggregate_literals(db, state, profile, labels, request, budget, recovery=recovery,
+                              spellings=state.setdefault('spellings', []))
     reason = page['unavailable_reason']
     if reason:
         page.update(evidence=[], evidence_total=0, normalization_coverage=None,

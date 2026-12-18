@@ -345,10 +345,12 @@ def test_reject_legacy_pins_and_reauthorize_evidence_after_source_edit(env, tmp_
         assert client.get(REPORT, params=dict(params, expected_publication_id=uuid4().hex)).status_code == 503
         report = client.get(REPORT, params=params).json()
         ref = report['evidence_page']['items'][0]['reference']
-        assert client.post(EVIDENCE, json=ref).status_code == 200
+        resolved = client.post(EVIDENCE, json=ref)
+        assert resolved.status_code == 200
         with x.repository.database.transaction() as db:
-            _message_update('text', 'changed')(db)
-        assert client.post(EVIDENCE, json=ref).status_code == 404
+            _message_update('text', 'changed', resolved.json()['location']['message_id'])(db)
+        denied = client.post(EVIDENCE, json=ref)
+        assert denied.status_code == 404, denied.json()['detail']['code']
         assert client.get(REPORT, params=params).status_code == 503
 
 
@@ -451,6 +453,8 @@ def test_grouped_operators_bind_navigation_and_revoke_cancelled_page(env, tmp_pa
         assert client.get(FINDINGS, params=dict(second, expected_navigation_sha256='sha256:'+'0'*64)).status_code == 503
         owner = insights_service.analytics_runtime().questions
         bind = owner.evidence.bind_report
+        registered = dict(owner.evidence._entries)
+        assert registered
 
         def stop(*args):
             bind(*args)
@@ -460,7 +464,7 @@ def test_grouped_operators_bind_navigation_and_revoke_cancelled_page(env, tmp_pa
         monkeypatch.setattr(owner.evidence, 'bind_report', stop)
         with pytest.raises(QuestionCancelled):
             owner.findings(identity.policy, GroupedFindingsRequest(**params))
-        assert not owner.evidence._entries and not scheduled
+        assert dict(owner.evidence._entries) == registered and not scheduled
 
 
 @pytest.mark.parametrize('event', ['withdrawn', 'removed', 'missing', 'reselected', 'authority'])
@@ -645,6 +649,24 @@ def test_conversation_subjects_deadline(env, tmp_path, monkeypatch, expires):
 
 
 
+def test_conversation_subjects_cannot_retarget_saved_totals(env, tmp_path, monkeypatch):
+    x = env(messages=[
+        ('chat-a', 'first', 'fan-1', 'ping', 8, 'inbound', False),
+        ('chat-b', 'second', 'fan-2', 'wave', 3, 'inbound', False),
+    ])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id='chat-a')
+        assert client.get(CONVERSATION_SUBJECTS, params=params).json()['row_page']['items']
+        with x.repository.database.transaction() as db:
+            db.execute("UPDATE account_chats SET platform_user_id=? WHERE creator_account_id=? AND chat_id=?",
+                       ('fan-2', ACCOUNT, 'chat-a'))
+        response = client.get(CONVERSATION_SUBJECTS, params=params)
+        assert response.status_code == 503
+        assert 'row_page' not in response.json()
+
+
 def test_conversation_subjects_fan_scope_and_unmapped_chat(env, tmp_path, monkeypatch):
     from app.analytics.opaque_refs import conversation_ref, message_ref, participant_ref
 
@@ -756,7 +778,7 @@ def test_conversation_subjects_admitted_clock_ahead(env, tmp_path, monkeypatch, 
         assert client.post(EVIDENCE, json=following).status_code == 200
 
 
-def test_conversation_subjects_opens_creator_append_after_publication(env, tmp_path, monkeypatch):
+def test_conversation_subjects_omits_creator_append_after_publication(env, tmp_path, monkeypatch):
     from tests.test_report_maintenance import _insert_message
     from tests.continuous_analytics_fixture import advance
 
@@ -770,9 +792,7 @@ def test_conversation_subjects_opens_creator_append_after_publication(env, tmp_p
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
         result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
         ref = result['row_page']['items'][0]['mentions'][0]['next']['reference']
-        assert datetime.fromisoformat(ref['sent_at']) > datetime.fromisoformat(result['publication']['cut_at'])
-        evidence = client.post(EVIDENCE, json=ref)
-        assert evidence.status_code == 200 and evidence.json()['direction'] == 'outbound'
+        assert ref is None
 
 
 @pytest.mark.parametrize(('kind', 'reason'), [
@@ -855,3 +875,56 @@ def test_conversation_subjects_read_uses_time_index_for_window(env, tmp_path, mo
         assert result.status_code == 200
         assert datetime.fromisoformat(result.json()['effective_window']['start']) == x.now - timedelta(days=1)
         assert not coverage_calls
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_spelling_outside_evidence_page_is_checked(env, tmp_path, monkeypatch, literal):
+    x = env(messages=[
+        ("chat-a", "one", "fan-1", "ping", 1, "inbound", False),
+        ("chat-b", "two", "fan-2", "ping", 2, "inbound", False),
+        ("chat-a", "three", "fan-1", "wave", 3, "inbound", False),
+        ("chat-b", "four", "fan-2", "wave", 4, "inbound", False),
+    ])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / "session", monkeypatch) as (client, _, __):
+        path = FINDINGS + "/literals" if literal else REPORT
+        params = dict(_pin(client), evidence_limit=1)
+        first = client.get(path, params=params).json()
+        other = next(row for row in first["row_page"]["items"] if row["literal_key"] == "wave")
+        params.update(subject_id=other["subject_id"], expected_normalization_sha256=first["normalization_sha256"])
+        if literal:
+            params.update(category_id=other["category_id"])
+        page = client.get(path, params=params).json()
+        assert any(row["literal_key"] == "ping" for row in page["row_page"]["items"])
+        assert len(page["evidence_page"]["items"]) == 1
+        with x.repository.database.transaction() as db:
+            for key in ("one", "two"):
+                _message_update("text", "changed", key)(db)
+        assert client.get(path, params=params).status_code == 503
+
+
+def test_pinned_following_survives_backfill(env, tmp_path, monkeypatch):
+    x = env(messages=[
+        ("chat-a", "anchor", "fan-1", "ping", 1, "inbound", False),
+        ("chat-a", "later", ACCOUNT, "Synthetic outbound", -2, "outbound", False),
+    ])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / "session", monkeypatch) as (client, _, __):
+        params = dict(_pin(client), conversation_id="chat-a")
+
+        def mention():
+            result = client.get(CONVERSATION_SUBJECTS, params=params)
+            assert result.status_code == 200
+            return result.json()["row_page"]["items"][0]["mentions"][0]
+
+        before = mention()
+        assert before["next"]["state"] == "found"
+        anchor = datetime.fromisoformat(before["sent_at"])
+        with x.repository.database.transaction() as db:
+            for i in range(1, 22):
+                item = dict(message_id=f"new-{i}", chat_id="chat-a", sender_platform_user_id="fan-1",
+                            direction="inbound", sent_at=(anchor + timedelta(seconds=i)).isoformat(), text="synthetic")
+                assert x.f.repositories.history._merge_message(db, ACCOUNT, item, 1, 1002+i, None, x.now.isoformat())
+        assert mention()["next"] == before["next"]

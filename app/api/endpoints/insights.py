@@ -28,6 +28,7 @@ from app.api.dependencies import (
     account_bound_to_session,
     get_analytics_account_session,
     get_authenticated_account_session,
+    get_scoped_analytics_session,
 )
 from app.models.analytics import AnalyticsProjection
 from app.security.runtime_policy import RuntimePolicy
@@ -177,7 +178,7 @@ async def get_topic_metrics(
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
     policy: RuntimePolicy = Depends(
-        get_analytics_account_session
+        get_analytics_account_session, scope="function"
     ),
 ) -> TopicMetricsCollection:
     try:
@@ -200,7 +201,7 @@ async def get_sentiment_trend(
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
     policy: RuntimePolicy = Depends(
-        get_analytics_account_session
+        get_analytics_account_session, scope="function"
     ),
 ) -> SentimentTrendResponse:
     try:
@@ -223,7 +224,7 @@ async def get_response_time_metrics(
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
     policy: RuntimePolicy = Depends(
-        get_analytics_account_session
+        get_analytics_account_session, scope="function"
     ),
 ) -> ResponseTimeMetricsResponse:
     try:
@@ -248,7 +249,7 @@ async def get_full_analytics(
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
     policy: RuntimePolicy = Depends(
-        get_analytics_account_session
+        get_analytics_account_session, scope="function"
     ),
 ) -> AnalyticsUpdate:
     try:
@@ -271,7 +272,7 @@ async def get_full_analytics(
 async def get_projection(
     creator_account_id: str | None = Query(None),
     policy: RuntimePolicy = Depends(
-        get_analytics_account_session
+        get_analytics_account_session, scope="function"
     ),
 ) -> AnalyticsProjection:
     account_id = account_bound_to_session(policy, creator_account_id)
@@ -292,7 +293,7 @@ async def get_findings(request: Request, response: Response,
         category_task: str | None = None, category_id: str | None = None,
         view: str | None = Query(None, pattern=r'^grouped$'),
         expected_navigation_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        policy: RuntimePolicy = Depends(get_analytics_account_session)):
+        policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     account_bound_to_session(policy,None)
     response.headers['Cache-Control'] = 'no-store'
     allowed = {'request_version','expected_publication_id','start_date','end_date','direction',
@@ -333,7 +334,7 @@ async def get_literal_findings(request: Request, response: Response,
         row_offset: int = Query(0, ge=0, le=LITERAL_OFFSET_CEILING), row_limit: int = Query(50, ge=1, le=100),
         subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991), filter_category_id: str | None = None,
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        policy: RuntimePolicy = Depends(get_analytics_account_session)):
+        policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
     allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date', 'direction',
@@ -370,7 +371,7 @@ async def recurring_mentions(request: Request, response: Response,
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(50, ge=1, le=100),
         evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(50, ge=1, le=100),
-        policy: RuntimePolicy = Depends(get_analytics_account_session)):
+        policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
     response.headers.update(headers)
@@ -397,7 +398,7 @@ async def conversation_subjects(request: Request, response: Response,
         conversation_id: SourceId = Query(...),
         row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(20, ge=1, le=100),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        policy: RuntimePolicy = Depends(get_analytics_account_session)):
+        policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
     response.headers.update(headers)
@@ -439,7 +440,7 @@ class _ProtectedFindingsReadRoute(APIRoute):
 
 
 async def findings_publication(request: Request, response: Response,
-                               policy: RuntimePolicy = Depends(get_analytics_account_session)):
+                               policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
     if request.query_params:
@@ -483,7 +484,7 @@ async def get_observation_links(request: Request, response: Response,
         subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
         expected_view_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        policy: RuntimePolicy = Depends(get_analytics_account_session)):
+        policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     account_bound_to_session(policy, None)
     response.headers['Cache-Control'] = 'no-store'
     allowed = {'request_version', 'expected_publication_id', 'start_date', 'end_date',
@@ -591,7 +592,7 @@ def _question_failure(error):
 
 
 @router.get("/questions", operation_id="getAnalyticsQuestions", responses=PROTECTED_ERROR_RESPONSES)
-def get_questions(response: Response, policy: RuntimePolicy = Depends(get_analytics_account_session)):
+def get_questions(response: Response, policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     response.headers["Cache-Control"] = "no-store"
     return {"questions": [
@@ -606,7 +607,7 @@ def get_questions(response: Response, policy: RuntimePolicy = Depends(get_analyt
 @router.post("/questions", response_model=QuestionResult, operation_id="answerAnalyticsQuestion",
              responses=PROTECTED_ERROR_RESPONSES, openapi_extra=_question_schema(QuestionPlan))
 async def answer_question(request: Request, response: Response,
-                          policy: RuntimePolicy = Depends(get_analytics_account_session)):
+                          policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     response.headers["Cache-Control"] = "no-store"
     try:
         verify_same_origin(request)
@@ -620,7 +621,7 @@ async def answer_question(request: Request, response: Response,
 @router.post("/rebuild", status_code=202, operation_id="rebuildAnalytics",
              responses=PROTECTED_ERROR_RESPONSES)
 async def rebuild_projection(request: Request, response: Response,
-                             policy: RuntimePolicy = Depends(get_analytics_account_session)):
+                             policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     from app.api.security import require_creator
     from app.security.runtime_policy import RuntimeAuthorizationDenied
 
@@ -641,7 +642,7 @@ async def rebuild_projection(request: Request, response: Response,
 
 
 async def resolve_evidence(request: Request, response: Response,
-                           policy: RuntimePolicy = Depends(get_analytics_account_session)):
+                           policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     response.headers["Cache-Control"] = "no-store"
     try:
         verify_same_origin(request)
@@ -659,7 +660,7 @@ router.add_api_route("/questions/evidence", resolve_evidence, methods=["POST"], 
 
 
 async def resolve_evidence_context(request: Request, response: Response,
-                                   policy: RuntimePolicy = Depends(get_analytics_account_session)):
+                                   policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     response.headers["Cache-Control"] = "no-store"
     try:
         verify_same_origin(request)
@@ -682,7 +683,7 @@ router.add_api_route("/questions/evidence/context", resolve_evidence_context, me
 
 @router.delete("/questions/evidence", status_code=204, operation_id="clearAnalyticsEvidence",
                responses=PROTECTED_ERROR_RESPONSES)
-def clear_evidence(request: Request, policy: RuntimePolicy = Depends(get_analytics_account_session)):
+def clear_evidence(request: Request, policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     try:
         verify_same_origin(request)
         verify_csrf_token(policy, request.headers.get("x-csrf-token"))

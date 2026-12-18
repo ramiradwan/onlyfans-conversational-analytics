@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Amended: 2026-12-14 (independent findings in the existing analytics store).
+- Amended: 2026-12-18 (serve analytics as of the published revision).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -125,6 +126,22 @@ Encryption of all four files is decided by ADR 0019 and is not restated here.
 The encrypted canonical store owns the saved selection, authorized contributions and outstanding changes. The analytics store owns disposable work and report rows. A report has its own publication ID, revision and source cut. Its reader checks the selected account and profile, paired store history, safety revision, publication completeness, expiry and current authority as described in ADR 0057. The graph activation witness and the Bridge slot have no role in this read.
 
 On replacement or loss of the analytics store, rebuild from the surviving canonical selection and eligible contributions. An acknowledgement for a different analytics store cannot establish readiness. Losing the derived file does not grant permission to rerun a model.
+
+### 2026-12-18 Analytics publication during ingestion
+
+This amendment replaces the unchanged canonical identity requirement above for analytics reads and publication. It also narrows the source proof rules of ADRs 0029 and 0036 and supersedes the pending question refusal in ADR 0039. The two-slot read model and the scheduler's test for whether more work is due keep their current rules.
+
+A build reads one canonical snapshot. Its revision and digest identify that snapshot throughout staging, reservation, completion and activation. A signed snapshot proof can admit a later head when only arrivals intervene. Each gate checks the store history and removal fences. A deletion during a build prevents that account generation from publishing. A changed window requires a new build. The scheduler finishes eligible work and then builds the newest requested revision.
+
+Summary, saved metrics and questions select a completed, witnessed generation at open and report its source revision. Findings pin the requested report publication and its source revision. Appends and pending work alone do not invalidate a read. Each result uses only its selected facts. Question counts follow the selected conversation or account. The original account expiry still applies.
+
+The service checks authority, selection, store history, witness where applicable, removals and expiry during the read. Closing checks use a fresh view of the selected publication. For a question, the service checks the selected generation is still active after the closing witness and removal checks. A retirement or purge visible at the closing check invalidates the selection. These checks do not cover the interval between service completion and delivery of the response. After learning of a revision change, the client keeps displayed question sources visible until the next check completes, at most one recheck round trip, and hides affected text immediately on a directly observed deletion. Existing read limits and response checks apply. Failure or rebuild admission cannot clear other readers' evidence.
+
+A newer removal blocks the affected conversation and account aggregates until a replacement excludes it. Use the question scope for its findings. When the record lacks a filter field, check the enclosing recorded scope. Deletion sequence and canonical revision are independent. Compare each with its own captured value. Changed conversation records also cover purged sources.
+
+Ordinary ingestion rejects conflicting text. After a direct edit, counts, shares and topics can lag until the next publication, as they can after an append. A source excerpt, displayed spelling, supporting message or preview must match the exact version behind the fact when read. Omit or refuse a mismatched quotation. Validate displayed spellings even when their sources fall outside the evidence page. Bind quotations to their publication. Later arrivals do not occupy places in a saved conversation neighborhood. Check the selected messages against their original versions before displaying them. Current canonical content cannot supplement an older answer.
+
+The analytics store keeps classifications, coverage and source bindings with the generation's existing analysis blocks. Report metadata carries the source fence. No canonical change record or queue acknowledgement establishes a message version.
 
 ## Consequences
 

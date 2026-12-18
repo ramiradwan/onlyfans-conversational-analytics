@@ -393,8 +393,6 @@ async def request_projection_rebuild(
         if not configuration.post_commit_rebuild_enabled:
             return False
     runtime = analytics_runtime(source)
-    if runtime.questions is not None:
-        runtime.questions.discard(creator_account_id)
     if runtime.scheduler.closed:
         return False
     runtime.scheduler.request_report_maintenance(creator_account_id)
@@ -464,12 +462,12 @@ def reset_analytics_runtimes() -> None:
 
 
 def invalidate_question_sources(account_id: str) -> None:
-    """Discard derived navigation state without opening an analytics store."""
+    """Expire elapsed registrations without revoking concurrent requests."""
 
     with _RUNTIME_LOCK:
         resources = [runtime.questions for runtime in _RUNTIMES.values() if runtime.questions is not None]
     for resource in resources:
         try:
-            resource.discard(account_id)
+            resource.evidence.expire()
         except Exception:
             LOGGER.warning("analytics_question_event reason_code=evidence_invalidation_failed")

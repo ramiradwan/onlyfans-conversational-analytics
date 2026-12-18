@@ -798,8 +798,9 @@ def test_report_reads_one_cut_during_publication(env, tmp_path, monkeypatch):
     try:
         with monkeypatch.context() as concurrent:
             concurrent.setattr(read, '_report_state', publish)
-            assert publication() == previous
-        assert publication() == next_id
+            with pytest.raises(read.ReportReadUnavailable):
+                publication()
+        assert publication() == next_id != previous
     finally:
         owner.close()
 
@@ -875,7 +876,36 @@ def report_session(fixture, adapter, tmp_path, monkeypatch, *, presentation=None
         assert x.resources.wait_closed()
 
 
-def test_serving_overlaps_ordinary_arrival_but_refuses_edits_and_reselection(env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("event", ["delete", "expire"])
+def test_pinned_findings_recheck_original_cut(env, tmp_path, monkeypatch, event):
+    from app.analytics.nlp_report_read import ReportReadUnavailable
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    first = publication()
+
+    def replace():
+        with x.f.stores.database.transaction() as writer:
+            writer.execute("UPDATE nlp_report_state SET publication_id=?,earliest_expiry=NULL",
+                           (uuid4().hex,))
+        if event == "delete":
+            retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+            retention.delete_message(ACCOUNT, MESSAGES[0][1])
+        else:
+            x.f.clock.now += timedelta(seconds=2)
+
+    with x.f.stores.database.transaction() as writer:
+        writer.execute("UPDATE nlp_report_state SET earliest_expiry=? WHERE publication_id=?",
+                       (x.f.clock.now.timestamp() + 1, first))
+    with pytest.raises(ReportReadUnavailable) as caught:
+        publication(replace)
+    assert caught.value.code == ("report_expired" if event == "expire" else "report_canonical_changed")
+
+
+def test_serving_overlaps_ordinary_arrival_and_edit_but_refuses_reselection(env, tmp_path, monkeypatch):
     from app.analytics.nlp_report_read import ReportReadUnavailable
     x = env()
     drain(x)
@@ -892,11 +922,7 @@ def test_serving_overlaps_ordinary_arrival_but_refuses_edits_and_reselection(env
     def edit():
         with x.repository.database.transaction() as db:
             _message_update('text', 'changed')(db)
-    with pytest.raises(ReportReadUnavailable, match='.') as error:
-        publication(edit)
-    assert error.value.code == 'report_canonical_changed'
-    with pytest.raises(ReportReadUnavailable):
-        publication()
+    assert publication(edit) == publication() == first
     maintained(x, x.cut)
     assert publication() != first
 
@@ -1585,9 +1611,9 @@ IMMUTABLE = {'knowledge_sources', 'knowledge_members', 'knowledge_contributions'
              'knowledge_attempts', 'knowledge_result_profiles', 'knowledge_results', 'knowledge_seals'}
 IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', 'sqlite_schema',
             'analytics_change_heads', 'analytics_dirty_scopes', 'analytics_change_limits', 'analytics_change_selection_order'}
-READ_GUARDS = {'knowledge_meter', 'knowledge_retiring'}
+READ_GUARDS = {'knowledge_meter', 'knowledge_retiring', 'canonical_change_epochs'}
 NO_INPUT = {
-    'canonical_change_epochs', 'canonical_change_record', 'canonical_change_unpublished',
+    'canonical_change_record', 'canonical_change_unpublished',
     'account_coverage_heads', 'analytics_insert_notes', 'analytics_projection_activation_intents',
     'analytics_projection_publication_epochs', 'analytics_projection_witness_sequences',
     'analytics_source_tokens', 'archive_membership', 'archive_policies', 'canonical_capacity',
@@ -1662,7 +1688,9 @@ def test_inventory_of_report_inputs_is_closed(env):
         for table in ('account_messages', 'account_chats', 'entity_tombstones', 'deletion_barriers',
                       'participant_deletion_chat_scopes'):
             columns, compared = _tracked_columns(db, table)
-            assert reads[table] <= compared, (table, sorted(reads[table] - compared))
+            # The independent removal sequence is compared again at read time.
+            guards = {'deletion_revision'} if table == 'deletion_barriers' else set()
+            assert reads[table] <= compared | guards, (table, sorted(reads[table] - compared - guards))
             if table in UNREAD:
                 # A new column fails here until it is tracked or shown unread.
                 assert columns == compared | UNREAD[table] and not compared & UNREAD[table], (
@@ -2611,6 +2639,7 @@ def test_subject_contract_rebuilds_an_invalidated_publication(env, tmp_path):
     legacy = ProjectionsDatabase(path, migrations_dir=catalog)
     with legacy.transaction() as db:
         store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
+        state.pop('source_cut')
         state.update(contract='nlp-report.findings.v1', literal_namespace='a' * 32)
         db.execute(f"INSERT INTO nlp_report_state({','.join(state)}) VALUES({','.join('?' for _ in state)})",
                    tuple(state.values()))
@@ -3258,12 +3287,12 @@ def test_conversation_subjects_scale_and_as_of(tmp_path, env, monkeypatch):
             row, = response.json()['row_page']['items']
             mentions = row['mentions']
             assert response.json()['row_page']['has_more']
-        assert len(vm_steps) == 5
+        assert len(vm_steps) == 6
         page_steps[size] = sum(vm_steps)
         assert len(mentions) == 3 and all(mention['next']['state'] == 'not_within' for mention in mentions)
         assert len(full_reads) == 3 * 21
         assert len(timestamp_work) == 3 and max(timestamp_work) <= 128
-        print(f'Complete page size={size}: {page_steps[size]} VM steps across five snapshots, '
+        print(f'Complete page size={size}: {page_steps[size]} VM steps across six snapshots, '
               f'{len(full_reads)} full reads, {max(timestamp_work)} timestamp work units per mention')
 
         database = ProjectionsDatabase(tmp_path / f'fan-subjects-{size}.sqlite3')

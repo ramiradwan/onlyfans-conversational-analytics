@@ -32,7 +32,8 @@ class QuestionResources:
         self.source, self.pipeline, self.clock = source, pipeline, clock
         self._pending_questions = getattr(pipeline, '_pending_questions', None)
         self.secret = secrets.token_bytes(32)
-        self.evidence = EvidenceResolver(source, clock=clock, request_refresh=self._request_refresh)
+        self.evidence = EvidenceResolver(source, clock=clock, request_refresh=self._request_refresh,
+                                         projections=getattr(pipeline, "projections", None))
         self._policies = OrderedDict()
         self._refresh_requests = set()
         self._lock = RLock()
@@ -85,7 +86,7 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground():
+            with self._work.foreground(), self.evidence.registrations():
                 return self._execute(policy, request, cancellation_check=cancellation_check)
         finally:
             self._slots.release()
@@ -106,6 +107,7 @@ class QuestionResources:
         reader = PublishedQuestionReader(self.source, self.pipeline.projections, account,
             policy, self.evidence, self.pipeline.pipeline_revision, self.pipeline.pipeline_config_digest,
             preparing=self._pending_questions.is_pending if self._pending_questions is not None else None,
+            conversation=plan.filters.conversation_ref,
             connections=self._connections if (
                 callable(getattr(self.source, 'use_question_connection', None))
                 and callable(getattr(self.pipeline.projections, 'question_connection_database', None))
@@ -113,7 +115,7 @@ class QuestionResources:
         service = AnalyticsQuestionService(reader,
             [RegisteredQuestion("no_later_creator_reply.v1", "canonical.client-parity.v1", no_later_creator_reply),
              RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", participant_activity_decline)],
-            cursor_secret=self.secret, clock=self.clock)
+            cursor_secret=self.secret, clock=lambda: self.clock())
         return service.execute(policy, plan, cancellation_check=lambda: self._cancelled(account, cancellation_check))
 
     def resolve(self, policy, reference, *, cancellation_check=None):
@@ -149,7 +151,7 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground():
+            with self._work.foreground(), self.evidence.registrations():
                 account = self._remember(policy)
                 def cancelled():
                     return self._cancelled(account, cancellation_check)
@@ -163,15 +165,6 @@ class QuestionResources:
                 if isinstance(request, RecurringMentionsRequest):
                     return recurring_mentions.read(self, policy, request, budget)
                 return nlp_read_projection.read(self, policy, request, budget)
-        except (ProjectionUnavailable, ProjectionStorageUnavailable, EvidenceUnavailable) as error:
-            # A stale page fails before it binds anything. It must not revoke
-            # evidence or cancel a concurrent read of the current publication.
-            if error.code != 'report_publication_changed':
-                self.discard(authorized_account(policy, None))
-            raise
-        except Exception:
-            self.evidence.clear_account(policy)
-            raise
         finally:
             self._slots.release()
 

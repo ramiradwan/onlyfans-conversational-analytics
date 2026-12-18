@@ -45,8 +45,8 @@ export function headline(result: FindingsResponse, task: FindingsTask, pending =
   const { direction } = result;
   if (!task.eligible_messages) {
     if (!task.scan_complete) return 'No messages found yet for these dates';
-    return direction === 'inbound' ? 'No messages from fans in these dates'
-      : direction === 'outbound' ? 'No messages from you in these dates' : 'No messages in these dates';
+    return direction === 'inbound' ? 'No results from fans for these dates'
+      : direction === 'outbound' ? 'No results from you for these dates' : 'No results for these dates';
   }
   const [leader, second] = rankRows(task);
   const noun = mentions(task) ? 'mentions' : 'topics';

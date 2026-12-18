@@ -367,26 +367,27 @@ async def roll_runtime(roll_account, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_roll_summary_survives_selection_swap(roll_runtime, monkeypatch):
+async def test_roll_summary_refuses_selection_swap(roll_runtime, monkeypatch):
     from app.services.insights_service import build_analytics_update
 
     f = roll_runtime
     f.clock.now = _ROLL
     candidate = f.pipeline.build_candidate(ACCOUNT, publication_epoch=f.scheduler._publication_epoch)
-    select = f.stores.projections._matching_active_generation
+    select = f.stores.projections._startup_active_row
     selections = []
 
     def activate_after_selection(*args, **kwargs):
         generation = select(*args, **kwargs)
-        selections.append(generation)
+        selections.append(generation['generation_id'])
         if len(selections) == 1:
             f.scheduler._publish_if_open(candidate)
         return generation
 
-    monkeypatch.setattr(f.stores.projections, '_matching_active_generation', activate_after_selection)
-    update = await build_analytics_update(ACCOUNT, None, None)
-    assert 1 <= len(selections) <= 2
-    assert len(update.message_enrichments) in (9, 10)
+    monkeypatch.setattr(f.stores.projections, '_startup_active_row', activate_after_selection)
+    from app.analytics.errors import ProjectionUnavailable
+    with pytest.raises(ProjectionUnavailable):
+        await build_analytics_update(ACCOUNT, None, None)
+    assert selections
     assert len((await build_analytics_update(ACCOUNT, None, None)).message_enrichments) == 9
 
 
@@ -578,13 +579,13 @@ async def test_roll_summary_reverifies_same_generation(roll_runtime, monkeypatch
         assert _expired_rows(store.database, _DUE) == ['retired']
 
     active = store.database.active_generation(ACCOUNT).generation_id
-    verify = store._verified_publication_is_live
+    verify = store._validate_read
     attempts = []
     staged = None
 
     def interleave(publication, *args, **kwargs):
         nonlocal staged
-        attempts.append(publication[0]['generation_id'])
+        attempts.append(publication['generation_id'])
         if len(attempts) == 1:
             if operation == 'purge':
                 f.clock.now = _DUE
@@ -592,13 +593,13 @@ async def test_roll_summary_reverifies_same_generation(roll_runtime, monkeypatch
             else:
                 # Staging performs its own read outside the Summary retry.
                 with monkeypatch.context() as staging:
-                    staging.setattr(store, '_verified_publication_is_live', verify)
+                    staging.setattr(store, '_validate_read', verify)
                     staged = f.pipeline.build_candidate(ACCOUNT, publication_epoch=f.scheduler._publication_epoch)
         elif operation == 'delete_on_retry':
             CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-1-1')
         return verify(publication, *args, **kwargs)
 
-    monkeypatch.setattr(store, '_verified_publication_is_live', interleave)
+    monkeypatch.setattr(store, '_validate_read', interleave)
     try:
         if operation == 'delete_on_retry':
             with pytest.raises(ProjectionUnavailable):

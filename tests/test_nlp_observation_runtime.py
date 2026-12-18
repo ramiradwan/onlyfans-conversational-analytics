@@ -82,12 +82,17 @@ async def test_observation_service_cancellation_and_refusal_never_schedule(
     owner = QuestionResources(SimpleNamespace(), SimpleNamespace())
     read_call = Mock(wraps=owner.findings)
     discard = Mock(wraps=owner.discard)
+    install = Mock(wraps=owner.evidence._install)
+    monkeypatch.setattr(owner.evidence, '_install', install)
     monkeypatch.setattr(owner, 'findings', read_call)
     monkeypatch.setattr(owner, 'discard', discard)
 
     def read(resources, policy, actual_request, budget):
         assert resources is owner and policy is observation_policy and actual_request is observation
         budget.check()
+        resources.evidence.bind_report(policy, [], resources.report_clock(), budget,
+                                       resources.evidence.binding_epoch())
+        install.assert_not_called()
         if error is not None:
             raise error
         return result
@@ -103,12 +108,13 @@ async def test_observation_service_cancellation_and_refusal_never_schedule(
     try:
         if error is None:
             assert await insights_service.fetch_findings(observation_policy, observation) is result
-            discard.assert_not_called()
+            install.assert_called_once()
         else:
             with pytest.raises(type(error)) as raised:
                 await insights_service.fetch_findings(observation_policy, observation)
             assert raised.value is error
-            discard.assert_called_once_with('account.synthetic')
+            install.assert_not_called()
+        discard.assert_not_called()
         read_call.assert_called_once()
         assert read_call.call_args.kwargs['cancellation_check']() is True
         forbidden.assert_not_called()

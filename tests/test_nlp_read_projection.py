@@ -314,6 +314,21 @@ def test_mutable_jobs_and_source_index_cannot_change_published_counts(ready):
     assert ready.resources.findings(ready.policy, ready.request) == before
 
 
+def test_scoped_report_omits_other_conversation_after_removal(ready):
+    from app.analytics.opaque_refs import conversation_ref
+    from app.persistence.retention import CreatorVaultRetention
+
+    chat = conversation_ref(ACCOUNT, "chat-1")
+    request = ready.request.model_copy(update={"conversation_ref": chat})
+    before = ready.resources.findings(ready.policy, request)
+    assert before.conversation_page.total == 2
+    CreatorVaultRetention(ready.fixture.repositories.database, clock=lambda: ready.fixture.clock.now).delete_message(
+        ACCOUNT, "m-0-0")
+    after = ready.resources.findings(ready.policy, request)
+    assert after.tasks == before.tasks
+    assert [item.conversation_ref for item in after.conversation_page.items] == [chat]
+
+
 def test_live_delete_and_expiry_revoke_summary_and_registered_evidence(ready):
     from app.persistence.retention import CreatorVaultRetention
 
