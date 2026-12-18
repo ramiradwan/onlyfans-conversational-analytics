@@ -334,7 +334,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 43
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 44
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -505,16 +505,17 @@ def test_retirement_keeps_verified_publication(tmp_path, pre_retirement_catalog,
             pipeline.close_projection_storage()
 
 
-def test_prior_backup_checks_surviving_analysis_facts(tmp_path, pre_retirement_catalog):
+@pytest.mark.parametrize("version", (42, 43))
+def test_prior_backup_checks_surviving_analysis_facts(tmp_path, pre_retirement_catalog, version):
     from app.persistence.backup import SQLiteBackupError, _verify_database
 
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
-                                         migrations_dir=pre_retirement_catalog(42),
+                                         migrations_dir=pre_retirement_catalog(version),
                                          layout="analysis") as fixture:
         backup = tmp_path / "prior-analysis.backup"
         manifest = backup_projections_database(fixture.stores.database, backup)
-        assert manifest.schema_version == 42
+        assert manifest.schema_version == version
         assert verify_backup(backup, expected_store="projections") == manifest
         with temporary_changes(fixture) as db:
             generation = active(db, ACCOUNT)["generation_id"]
@@ -567,7 +568,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 43
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 44
     finally:
         assert await scheduler.close(timeout=15)
 
