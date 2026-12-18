@@ -66,8 +66,8 @@ function fixture() {
     command: vi.fn<NlpDependenciesApi['command']>(), observe: vi.fn<NlpDependenciesApi['observe']>() } satisfies NlpDependenciesApi;
   const transport = createBridgeTransportStore(); connect(transport);
   const client = createTextAnalysisClient(api);
-  const view = (account = ACCOUNT) => <ThemeProvider theme={theme}><TextAnalysisExecutionControls creatorAccountId={account}
-    transport={transport} client={client} dependenciesApi={dependencies} /></ThemeProvider>;
+  const view = (account = ACCOUNT, report = false) => <ThemeProvider theme={theme}><TextAnalysisExecutionControls creatorAccountId={account}
+    transport={transport} client={client} dependenciesApi={dependencies} preferredProfile={report ? 'example' : undefined} modelPrepared={report} /></ThemeProvider>;
   return { api, dependencies, transport, view, journal };
 }
 async function review() {
@@ -96,6 +96,11 @@ beforeEach(() => {
 afterEach(() => { cleanup(); useUserStore.setState({ role: null, roleResolved: false }); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Account processing controls', () => {
+  it('keeps the invitation before enabling the report', async () => {
+    render(fixture().view(ACCOUNT, true));
+    await screen.findByText('Not enrolled');
+    expect(screen.getByText('Keep your report up to date as new messages arrive.')).toBeTruthy();
+  });
   it('explains missing files once and keeps Resume disabled', async () => {
     const x = fixture();
     x.api.current.mockResolvedValue(parseEnrollmentView({

@@ -24,7 +24,7 @@ const DEPENDENCY_STATUS_LABELS = ['Checking…', 'Needs attention', 'Unavailable
 const number = new Intl.NumberFormat();
 const downloadCopy = {
   needed: 'Your report needs a download first.',
-  review: 'Review the download size before adding analysis files to this computer.',
+  review: 'Your report uses this download.',
 };
 const taskNames: Record<string, string> = { message_topics: 'Message topics', concept_mentions: 'Exact mentions' };
 function hasProfileMetadata(profile: NlpDependencyProfile) {
@@ -334,7 +334,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
               <Typography component="h3" variant="subtitle2">{profile.profile_id} · {profile.revision}</Typography>
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 {profile.withdrawn ? 'Unavailable profile' : profile.prepared && profile.installed ? 'Ready.'
-                  : profile.installed ? preferredProfile ? 'Downloaded. Select Prepare files to finish.' : 'Files installed. Prepare them before use.' : 'Not installed'}
+                  : profile.installed ? preferredProfile ? 'Downloaded. Select Prepare files to finish.' : `Downloaded. Select Prepare ${profile.profile_id} to finish.` : 'Not installed'}
               </Typography>
               <ProfileSupport profile={profile} />
               <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', pt: 0.5 }}>

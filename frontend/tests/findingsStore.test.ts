@@ -29,7 +29,6 @@ describe('findings store', () => {
     expect(store.getState().firstInsight).toBe(true);
 
     const dates = { ...baseline, requested_window: { ...baseline.requested_window, end: '2026-09-20T23:59:59.999Z' } };
-    const conversation = store.getState().result!.conversation_page.items[0].conversation_ref;
     const category = { task: 'message_topics' as const, category_id: 'synthetic-topic' };
     store.actions.setContext(dates, context(), 'all');
     await ready();
@@ -37,17 +36,14 @@ describe('findings store', () => {
     store.actions.setContext(dates, context(), 'inbound');
     await ready();
     expect(store.getState().firstInsight).toBe(false);
-    store.actions.setContext(dates, context(), 'inbound', conversation);
-    await ready();
-    expect(store.getState().firstInsight).toBe(false);
-    store.actions.setContext(dates, context(), 'inbound', conversation, category);
+    store.actions.setContext(dates, context(), 'inbound', category);
     await ready();
     expect(store.getState().firstInsight).toBe(false);
 
-    store.actions.setContext(null, { ...context(), readModelState: 'loading' }, 'inbound', conversation, category);
+    store.actions.setContext(null, { ...context(), readModelState: 'loading' }, 'inbound', category);
     expect(store.getState().result).toBeNull();
     expect(store.getState().established).toBe(true);
-    store.actions.setContext(dates, context(), 'inbound', conversation, category);
+    store.actions.setContext(dates, context(), 'inbound', category);
     await ready();
     expect(store.getState().firstInsight).toBe(false);
 
@@ -100,7 +96,7 @@ describe('findings store', () => {
 
   it.each(['empty', 'zero support', 'building'])('keeps the reveal for a saved generation after %s', async input => {
     const read = vi.fn<FindingsClient['read']>().mockImplementationOnce(async request => {
-      if (input === 'building') throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
+      if (input === 'building') throw new FindingsClientError('building', 'Your topics aren’t ready yet.');
       const result = findingsResponse(request);
       if (input === 'empty') result.comparison.tasks = result.comparison.tasks.map(task => ({ ...task, rows: [] }));
       result.tasks = result.comparison.tasks;
@@ -129,7 +125,7 @@ describe('findings store', () => {
     await store.actions.showContext();
     expect(store.getState().sourceContext?.items).toHaveLength(1);
     expect(store.getState().result).toBe(result);
-    store.actions.setContext(baseline, context(), 'all', null, { task: 'message_topics', category_id: 'synthetic-topic' });
+    store.actions.setContext(baseline, context(), 'all', { task: 'message_topics', category_id: 'synthetic-topic' });
     expect(store.getState().sourceContext).toBeNull();
     expect(store.getState().source).toBeNull();
   });
@@ -154,16 +150,16 @@ describe('findings store', () => {
 
   it('owns category identity and resets both pages across task/category changes', async () => {
     const api = setup(); await ready();
-    await store.actions.read(1, 1);
+    await store.actions.read(1);
     const category = { task: 'message_topics' as const, category_id: 'synthetic-topic' };
-    store.actions.setContext(baseline, context(), 'all', null, category);
+    store.actions.setContext(baseline, context(), 'all', category);
     category.category_id = 'mutated';
     await ready();
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ evidence_offset: 0, conversation_offset: 0,
       category_filter: { task: 'message_topics', category_id: 'synthetic-topic' } }), expect.any(AbortSignal));
     await store.actions.read();
     expect(store.getState().result?.schema_version).toBe('analytics-findings.v5');
-    store.actions.setContext(baseline, context(), 'all', null, { task: 'concept_mentions', category_id: 'synthetic-mention' });
+    store.actions.setContext(baseline, context(), 'all', { task: 'concept_mentions', category_id: 'synthetic-mention' });
     expect(store.getState().result).toBeNull(); await ready();
     expect(store.getState().result?.evidence_page.total).toBe(2);
   });
@@ -175,13 +171,13 @@ describe('findings store', () => {
     const evidence = vi.fn<FindingsClient['evidence']>(() => new Promise((done) => { resolveSource = done; }));
     setup({ read, evidence }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     const firstSignal = read.mock.calls[0][1] as AbortSignal;
-    store.actions.setContext(baseline, context(), 'all', null, { task: 'concept_mentions', category_id: 'synthetic-mention' });
+    store.actions.setContext(baseline, context(), 'all', { task: 'concept_mentions', category_id: 'synthetic-mention' });
     await ready(); resolveRead(findingsResponse()); await Promise.resolve();
     expect(firstSignal.aborted).toBe(true);
     expect(store.getState().result?.evidence_page.total).toBe(2);
     const reference = store.getState().result!.evidence_page.items[0].reference;
     const pending = store.actions.openSource(reference);
-    store.actions.setContext(baseline, context(), 'all', null, { task: 'message_topics', category_id: 'synthetic-topic' });
+    store.actions.setContext(baseline, context(), 'all', { task: 'message_topics', category_id: 'synthetic-topic' });
     expect(store.getState().source).toBeNull();
     resolveSource(findingsSource(reference)); await pending; await ready();
     expect((evidence.mock.calls[0][1] as AbortSignal).aborted).toBe(true);
@@ -280,11 +276,9 @@ describe('findings store', () => {
     await store.actions.read(1);
     expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('error');
   });
-  it('binds conversation reads and aborts all work on disposal', async () => {
+  it('requests ten messages without a conversation filter and aborts all work on disposal', async () => {
     const api = setup(); await ready();
-    const ref = store.getState().result!.conversation_page.items[0].conversation_ref;
-    store.actions.setContext(baseline, context(), 'all', ref); await ready();
-    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: ref }), expect.any(AbortSignal));
+    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: null, evidence_limit: 10 }), expect.any(AbortSignal));
     store.actions.dispose(); expect(store.getState().result).toBeNull(); expect(store.getState().source).toBeNull();
   });
 });

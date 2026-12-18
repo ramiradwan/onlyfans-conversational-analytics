@@ -124,3 +124,83 @@ export async function groupedFindingsResponse(request: FindingsRequest = { ...fi
       has_more: request.evidence_offset + request.evidence_limit < evidence.length,
       items: evidence.slice(request.evidence_offset, request.evidence_offset + request.evidence_limit) } };
 }
+
+const names = ['Custom requests', 'Prices and bundles', 'Travel plans', 'When you’re online',
+  'Feedback on recent posts, favourite photo sets and ideas for what to make next', 'Compliments',
+  'Birthdays and holidays', 'Music and shows', 'Pets', 'Tech problems', 'Merch and shipping', 'Refunds'];
+const mentions = ['Places', 'Days and times', 'Food and drinks', 'Animals', 'Songs and artists', 'Sports'];
+const longName = 'Custom content requests, pricing details, and delivery expectations for scheduled sessions';
+
+export async function topicStory(request: FindingsRequest, state: string) {
+  const value = await groupedFindingsResponse(request);
+  const partly = state === 'partly';
+  const reading = ['reading', 'paused', 'scanning', 'waiting'].includes(state);
+  const empty = ['empty', 'waiting', 'unread', 'none'].includes(state);
+  const total = state === 'none' ? 0 : empty ? 38 : 1284;
+  const full = partly ? 1180 : empty && state !== 'empty' ? 0 : reading ? 412 : total;
+  value.processing_mode = state === 'paused' ? 'paused' : 'enabled';
+  value.effective_window = { ...request.baseline.requested_window, scope: 'effective' };
+  const nav = value.navigation!;
+  const declaration = nav.declaration!;
+  for (const [i, task] of value.tasks.entries()) {
+    const earlier = value.comparison.tasks[i];
+    const topic = !i;
+    const amounts = topic ? (reading ? [103,70,37,31,22,21,9,6,0,2] : partly ? [283,212,106,95,71,59,35,24,12,4] : [310,231,116,104,77,64,39,26,13,5])
+      : reading ? [58,47,22,9,6] : partly ? [162,139,65,27,18] : [180,150,71,30,20];
+    const old = topic ? [182,210,0,83,41,72,31,22,20,11,9] : [110,124,50,4,23,5];
+    if (state === 'tie') amounts[1] = amounts[0];
+    Object.assign(task, { eligible_messages: total, complete_messages: full, partial_messages: partly ? 37 : full && reading ? 9 : 0,
+      failed_messages: partly ? 41 : full && reading ? 8 : state === 'unread' ? total : 0,
+      unsupported_messages: partly ? 18 : full && reading ? 3 : 0, uncertain_messages: partly ? 8 : full && reading ? 2 : 0,
+      pending_messages: reading ? full ? 850 : total : 0, scan_complete: state !== 'scanning',
+      availability: reading ? 'pending' : full < total ? 'partial' : 'current' });
+    earlier.complete_messages = earlier.eligible_messages = 1000;
+    task.rows = await Promise.all((topic ? names : mentions).map(async (name, j) => {
+      const count = empty ? 0 : amounts[j] ?? 0;
+      const partial = count && (partly || reading) && j < 3 ? [partly ? 4 : 2, partly ? 3 : 1, 1][j] : 0;
+      const category_id = (topic ? 'topic-' : 'mention-') + j;
+      const hidden = state === 'unnamed' && !j;
+      const display_label = hidden ? category_id : !j && state === 'long' ? longName : name;
+      const label_status = hidden ? 'id_only' as const : 'resolved' as const;
+      const label = { category_id, display_label, label_status };
+      return { ...label, label_identity_sha256: 'sha256:' + await fixtureHash({ presentation: value.presentation,
+        task_contract: task.task_contract, taxonomy: task.taxonomy, ...label }),
+        supporting_messages: count + partial, supporting_conversations: count ? (j === 2 || (state === 'one' && !j)) ? 1
+          : Math.min(count, (reading ? [19,24] : partly ? [39,52] : [42,57])[j] ?? 5) : 0,
+        occurrences: count + partial + (!topic && count ? 4 : 0), complete_supporting_messages: count,
+        partial_supporting_messages: partial, share_of_complete_messages: full ? count / full : null };
+    }));
+    earlier.rows = task.rows.map((row, j) => ({ ...row, supporting_messages: old[j] ?? 0, supporting_conversations: old[j] ? 1 : 0,
+      occurrences: old[j] ?? 0, complete_supporting_messages: old[j] ?? 0, partial_supporting_messages: 0, share_of_complete_messages: (old[j] ?? 0) / 1000 }));
+    declaration.bindings.find(b => b.task === task.task)!.enabled_ids = task.rows.map(r => r.category_id).sort();
+  }
+  declaration.groups = ['Buying', 'Getting to know you', 'Your content'].map((display_label, i) => ({
+    display_label, group_id: 'group-' + i, task: 'message_topics', member_ids: [[0,1,10,11],[2,3,5,6,7,8],[4,0,9]][i].map(j => 'topic-' + j),
+  }));
+  nav.policy!.sha256 = await fixtureHash(declaration);
+  const groups = (task: FindingsTask) => declaration.groups.map(({ group_id, member_ids }) => {
+    const members = task.rows.filter(r => member_ids.includes(r.category_id));
+    const max = (key: 'complete_supporting_messages' | 'partial_supporting_messages' | 'supporting_conversations') => Math.max(...members.map(r => r[key]));
+    const count = max('complete_supporting_messages'), partial = max('partial_supporting_messages');
+    return { task: task.task, group_id, complete_supporting_messages: count, partial_supporting_messages: partial,
+      supporting_messages: count + partial, supporting_conversations: max('supporting_conversations'),
+      share_of_complete_messages: task.complete_messages ? count / task.complete_messages : null };
+  });
+  nav.current = groups(value.tasks[0]);
+  nav.previous = groups(value.comparison.tasks[0]);
+  const filter = request.category_filter ?? { task: 'message_topics', category_id: 'topic-0' };
+  const entry = value.tasks.find(t => t.task === filter.task)!.rows.find(r => r.category_id === filter.category_id)!;
+  const { evidence_offset: offset, evidence_limit: limit } = request;
+  const reference = reportReference(request.baseline);
+  value.evidence_page = { offset, limit, total: entry.occurrences, has_more: offset + limit < entry.occurrences,
+    items: Array.from({ length: Math.min(entry.occurrences - offset, limit) }, (_, i) => {
+      const index = offset + i;
+      const mention = filter.task === 'concept_mentions';
+      const n = mention ? index - Math.min(4, Math.ceil(index / 2)) : index;
+      return { ...filter, assessment: n < entry.partial_supporting_messages ? 'partial' : 'complete',
+        reference: { ...reference, sent_at: new Date(Date.parse(value.effective_window.end!) - (n + 1) * 3890000).toISOString(),
+          message_ref: ('m1:' + n.toString(16).padStart(64, '0')) as typeof reference.message_ref,
+          ...(mention && { span: index < 8 && index % 2 ? { start: 14, end: 18 } : { start: 5, end: 9 } }) } };
+    }) };
+  return value;
+}

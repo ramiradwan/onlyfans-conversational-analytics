@@ -34,7 +34,7 @@ const pauseCopy = {
 const reportCopy = {
   enabled: 'Keeps your report up to date as new messages arrive.',
   download: 'To start, finish the download card above.',
-  setup: 'Keep your report up to date by analyzing new messages on this computer.',
+  setup: 'Keep your report up to date as new messages arrive.',
 };
 const accountSummary = 'Analyze this account’s new messages automatically.';
 const reviewLabels = ['Review enablement', 'Review profile replacement'] as const;

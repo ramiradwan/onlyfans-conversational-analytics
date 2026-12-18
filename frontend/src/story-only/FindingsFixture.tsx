@@ -1,14 +1,15 @@
 /** Story-only findings fixture using synthetic responses and source text. */
-import { Box, Typography } from '@mui/material';
-import { useMemo } from 'react';
+import { Box } from '@mui/material';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { findingsAccount, findingsBaselineFixture, findingsResponse, findingsFilteredResponse, findingsSource, groupedFindingsResponse } from './findingsFixtures';
+import { findingsAccount, findingsBaselineFixture, findingsSource, topicStory } from './findingsFixtures';
 import { literalsResponse } from './literalsFixtures';
 import publishedComparison from '../../../shared/analytics/findings-comparison.v5.json';
 import publishedEvidence from '../../../shared/analytics/findings-evidence.v5.json';
 import publishedResponse from '../../../shared/analytics/findings-response.v5.json';
 import { FindingsClientError } from '../analytics/findingsClient';
 import { parseFindings, parseGroupedFindings } from '../analytics/findingsContract';
+import { labels } from '../analytics/findingsCopy';
 import { publication, type FindingsScope } from '../analytics/findingsPublication';
 import { parseLiterals } from '../analytics/literalsContract';
 import { parseSourceEvidence } from '../analytics/questionContract';
@@ -18,17 +19,32 @@ import { createLiteralsStore } from '../store/literalsStore';
 import { createBridgeTransportStore } from '../store/transportStore';
 
 export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?: 'synthetic' | 'published' | 'comparison'; pending?: boolean }) {
+  const scenario = useRef(new URLSearchParams(location.search).get('state') ?? 'normal');
+  const [revision, publish] = useState(1);
+  useEffect(() => {
+    const update = (event: Event) => {
+      scenario.current = (event as CustomEvent<string>).detail;
+      publish(n => n + 1);
+    };
+    window.addEventListener('findings:publish', update);
+    return () => window.removeEventListener('findings:publish', update);
+  }, []);
   const wire = kind === 'comparison' ? publishedComparison : publishedResponse;
-  const baseline: FindingsScope = useMemo(() => kind === 'synthetic' ? findingsBaselineFixture : {
+  const baseline: FindingsScope = useMemo(() => kind === 'synthetic' ? {
+    ...findingsBaselineFixture, publication_revision: revision,
+    publication_id: revision.toString(16).padStart(8, '0') + findingsBaselineFixture.publication_id.slice(8),
+    requested_window: { scope: 'requested', start: '2026-11-17T00:00:00.000Z', end: '2026-12-16T23:59:59.999Z' },
+  } : {
     ...publication.parse(wire.publication),
     requested_window: { scope: 'requested', start: wire.requested_window.start, end: wire.requested_window.end },
-  }, [kind, wire]);
+  }, [kind, wire, revision]);
   const controller = useMemo(() => createFindingsStore({
     read: async (request) => {
-      if (pending) throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
-      return request.view === 'grouped'
-        ? parseGroupedFindings(await groupedFindingsResponse(request), request)
-        : parseFindings(kind === 'synthetic' ? (request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request)) : wire, request);
+      if (pending) throw new FindingsClientError('building', labels.waiting);
+      if (scenario.current === 'failed') throw new FindingsClientError('error', labels.unavailable);
+      if (scenario.current === 'loading') return new Promise(() => {});
+      if (kind === 'synthetic') return parseGroupedFindings(await topicStory(request, scenario.current), request);
+      return parseFindings(wire, { ...request, direction: 'all', evidence_limit: wire.evidence_page.limit });
     },
     context: async () => { throw new Error('Surrounding messages are unavailable in this fixture.'); },
     evidence: async (reference) => kind === 'synthetic' ? findingsSource(reference) : parseSourceEvidence(publishedEvidence.resolved_evidence, reference),
@@ -47,9 +63,7 @@ export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?
       projection: { status: 'current' as const, canonical_revision: baseline.source_revision, projected_revision: baseline.source_revision, projected_at: '2026-09-19T12:00:00Z', reason: null } };
     return { getState: () => state, subscribe: () => () => undefined };
   }, [baseline.source_revision, kind]);
-  return <Box sx={{ p: 3, maxWidth: '72rem', mx: 'auto' }}>
-    <Typography component="h1" variant="h4">Synthetic text analysis fixture</Typography>
-    <Typography>Invented values for visual inspection. No network requests. {kind !== 'synthetic' && 'Recorded backend response; only its recorded filters and one resolved source are available.'}</Typography>
+  return <Box sx={{ p: '16px', maxWidth: '72rem', mx: 'auto' }}>
     <TaskFindings baseline={baseline} controller={controller} literalsController={literalsController} transport={transport} />
   </Box>;
 }

@@ -73,7 +73,7 @@ describe('findings client', () => {
     expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual(reference);
   });
   it.each([
-    ['analytics_projection_building', 'building', 'Saved findings aren’t ready yet.'],
+    ['analytics_projection_building', 'building', 'Your topics aren’t ready yet.'],
     ['analytics_projection_unavailable', 'unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.'],
     [null, 'unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.'],
   ])('maps %s to fixed saved-state copy without claiming progress', async (code, state, message) => {

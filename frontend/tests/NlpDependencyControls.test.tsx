@@ -65,6 +65,7 @@ describe('NlpDependencyControls', () => {
     const api = fixture({ ...status, profiles: [installed] });
     render(<ThemeProvider theme={theme}><ModelDownloadControls account="account-one" api={api} preferredProfile={profile.profile_sha256} /></ThemeProvider>);
     await screen.findByText('Downloaded. Select Prepare files to finish.');
+    expect(screen.getByText('Your report uses this download.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Prepare files' })).toHaveProperty('disabled', false);
     expect(screen.queryByText('Ready.')).toBeNull();
     expect(screen.queryByText('Your report needs a download first.')).toBeNull();
@@ -490,14 +491,14 @@ describe('NlpDependencyControls', () => {
   });
   it('distinguishes installed files from prepared profiles and hides exception text', async () => {
     const api = fixture({ ...status, profiles: [{ ...profile, installed: true }] }); render(view(api));
-    expect(await screen.findByText(/Files installed. Prepare them/)).toBeTruthy();
+    expect(await screen.findByText('Downloaded. Select Prepare topics-and-mentions to finish.')).toBeTruthy();
     expect(screen.queryByText(/Select Prepare files/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Use topics-and-mentions' })).toBeNull();
     api.command.mockRejectedValueOnce(new Error('untrusted server secret'));
     fireEvent.click(screen.getByRole('button', { name: 'Prepare topics-and-mentions' }));
     expect(await screen.findByRole('alert')).toBeTruthy(); expect(screen.queryByText(/untrusted server secret/)).toBeNull();
     await readFeedback(/Text analysis settings could not be updated/);
-    expect(screen.queryByText(/Files installed. Prepare them/)).toBeNull();
+    expect(screen.queryByText('Downloaded. Select Prepare topics-and-mentions to finish.')).toBeNull();
     expect(api.command).toHaveBeenCalledWith({ action: 'prepare', profile_sha256: profile.profile_sha256 }, expect.any(AbortSignal));
   });
   it('rediscovers interrupted downloads without automatically resuming them', async () => {

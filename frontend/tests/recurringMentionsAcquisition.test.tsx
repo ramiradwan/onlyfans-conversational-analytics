@@ -41,8 +41,8 @@ function setup(kind: AcquisitionKind = 'paid', existing: AcquisitionFlow | null 
   });
   const openEntry = vi.fn(async () => {}), adopt = vi.fn();
   const api = createTextAnalysisAcquisitionApi({ fetcher, openEntry, csrf: () => 'test-csrf' });
-  const view = (acquired = false) => <ThemeProvider theme={theme}><RecurringMentionsAcquisition kind={kind} account="example"
-    scope={scope} acquired={acquired} canAcquire={!acquired} onAdopt={adopt} api={api} transport={transport} /></ThemeProvider>;
+  const view = (acquired = false, canAcquire = !acquired) => <ThemeProvider theme={theme}><RecurringMentionsAcquisition kind={kind} account="example"
+    scope={scope} acquired={acquired} canAcquire={canAcquire} onAdopt={adopt} api={api} transport={transport} /></ThemeProvider>;
   const paths = () => fetcher.mock.calls.map(([input]) => String(input).slice(base.length));
   return { api, transport, view, fetcher, openEntry, adopt, paths };
 }
@@ -56,6 +56,7 @@ describe('Installed text analysis acquisition', () => {
     render(x.view());
     const label = kind === 'preview' ? 'Request free preview' : 'Start test checkout';
     const retry = await screen.findByRole('button', { name: label });
+    if (kind === 'paid') expect(screen.getByText('After checkout, come back here to turn on your full report.')).toBeTruthy();
     expect(x.paths()).toEqual(['']);
     expect(x.openEntry).not.toHaveBeenCalled();
     fireEvent.click(retry);
@@ -85,6 +86,11 @@ describe('Installed text analysis acquisition', () => {
     await screen.findByText(paid ? 'Full report unlocked.' : 'One preview is available on this computer.');
     expect(x.paths().filter((p) => p.endsWith('/prepare'))).toHaveLength(1);
     expect(x.paths().filter((p) => p.endsWith('/submit'))).toHaveLength(1);
+  });
+  it('confirms payment without requesting an unavailable action', async () => {
+    render(setup('paid', row('confirmation_required')).view(false, false));
+    await screen.findByText('Test payment confirmed.');
+    expect(screen.queryByRole('button', { name: 'Activate on this computer' })).toBeNull();
   });
   it('resumes the current operation on reopening without starting a new checkout', async () => {
     const x = setup('paid', row('awaiting_browser')); render(x.view());
