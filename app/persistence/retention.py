@@ -339,9 +339,14 @@ class CreatorVaultRetention:
             )
         else:
             rows = connection.execute(
-                """SELECT chat_id FROM account_chats WHERE creator_account_id=? AND platform_user_id=?
-                   UNION
-                   SELECT chat_id FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?""",
+                # Deduplicate after both seeks. A merge of the two sets can scan the account in chat order.
+                """SELECT DISTINCT chat_id FROM (
+                       SELECT chat_id FROM account_chats
+                       WHERE creator_account_id=? AND platform_user_id=?
+                       UNION ALL
+                       SELECT chat_id FROM account_messages
+                       WHERE creator_account_id=? AND sender_platform_user_id=?
+                   ) ORDER BY chat_id""",
                 (account, key, account, key),
             )
         return [row[0] for row in rows]
