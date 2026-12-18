@@ -815,7 +815,8 @@ class InProcessProjectionScheduler:
     async def _reconcile_accounts(self) -> None:
         await self._ensure_projection_storage()
         await self._ensure_publication_epoch()
-        reconcile = getattr(self.pipeline.projections, "reconcile_retention", None)
+        projections = getattr(self.pipeline, "projections", None)
+        reconcile = getattr(projections, "reconcile_retention", None)
         if callable(reconcile):
             await self._run_owned(reconcile)
         revisions = await self._run_owned(self.pipeline.source.account_revisions)
