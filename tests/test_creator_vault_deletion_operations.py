@@ -122,6 +122,7 @@ async def test_startup_erasure_admits_every_pending_account_once():
             "account_ref": account_ref(account_id),
             "target_revision": revision,
             "account_revision": revision,
+            "deletion_evidence": operations.evidence(account_id, revision),
             "store_identity": "synthetic-store",
         }
 
@@ -162,6 +163,7 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
             raise ValueError("nlp_erasure_source_changed")
         return {
             "account_ref": account_ref(account_id), "target_revision": revision,
+            "deletion_evidence": operations.evidence(account_id, revision),
             "account_revision": revision, "store_identity": "synthetic-store",
         }
 

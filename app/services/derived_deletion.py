@@ -29,7 +29,7 @@ class DerivedDeletionService:
         )
 
     def reconcile(self, account_id, *, startup_cancel=None):
-        target = self.operations.target(account_id)
+        target = self.operations.target(account_id, pending_only=True)
         if target is None:
             return True
         revision, wide = target
@@ -49,7 +49,7 @@ class DerivedDeletionService:
             if (
                 (startup_cancel is not None and startup_cancel())
                 or self.monotonic() >= deadline
-                or self.operations.target(account_id) != target
+                or self.operations.target(account_id, pending_only=True) != target
             ):
                 return False
             try:
