@@ -1,4 +1,4 @@
-import type { FindingsDirection, FindingsResponse, FindingsTask, NavigationGroupRow } from './findingsContract';
+import { instantMicros, type FindingsDirection, type FindingsResponse, type FindingsTask, type NavigationGroupRow } from './findingsContract';
 import { formatCount as n, formatDateLabel, formatMessageTime } from './formatAnalytics';
 
 export type Topic = FindingsTask['rows'][number];
@@ -90,8 +90,9 @@ export function countingLine({ direction, processing_mode }: FindingsResponse, t
     : ' Reading was paused. To read them, go to Settings.') } : { icon: 'clock', text };
 }
 
-const rounded = (share: number) => Math.round(share * 100);
-export const percentLabel = (share: number) => share > 0 && !rounded(share) ? '<1%' : n(rounded(share)) + '%';
+const percentage = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 0 });
+const rounded = (share: number) => percentage.formatToParts(share).find(part => part.type === 'integer')!.value;
+export const percentLabel = (share: number) => share > 0 && share < 0.005 ? '<1%' : rounded(share) + '%';
 export const rowShare = (row: Topic) => row.complete_supporting_messages ? row.share_of_complete_messages : null;
 export const rowTag = (row: Topic) => row.supporting_messages > 1 && row.supporting_conversations === 1 ? 'one-conversation'
   : !row.complete_supporting_messages && row.supporting_messages > 0 ? 'partly-read-only' : null;
@@ -104,7 +105,7 @@ export function rowTrend(result: FindingsResponse, task: FindingsTask, row: Topi
     || !prior?.complete_messages || !period?.end || !period.start || share === null) return null;
   const other = prior.rows.find(r => r.category_id === row.category_id);
   const before = other?.share_of_complete_messages;
-  if (before == null || (!before && other?.supporting_messages)) return null;
+  if (before == null || (before === 0 && (prior.availability !== 'current' || other?.supporting_messages))) return null;
   const days = Math.round((Date.parse(period.end) - Date.parse(period.start)) / 86400000);
   if (!days) return null;
   const when = days === 1 ? 'the day before' : 'the ' + n(days) + ' days before';
@@ -144,7 +145,7 @@ export function groupSentence(task: FindingsTask, group: Pick<NavigationGroupRow
 }
 
 const dates = (period: FindingsResponse['effective_window']) => period.start && period.end
-  ? formatDateLabel(period.start) + ' – ' + formatDateLabel(period.end) : null;
+  ? formatDateLabel(period.start, 'UTC') + ' – ' + formatDateLabel(period.end, 'UTC') : null;
 export function dateLine(result: FindingsResponse) {
   const period = dates(result.effective_window);
   return period ? (result.direction === 'outbound' ? 'Messages you sent' : result.direction === 'inbound' ? 'Messages from fans' : 'Messages') + ', ' + period + '.' : null;
@@ -159,7 +160,12 @@ export function compareNote(result: FindingsResponse, task: FindingsTask) {
   const prior = previous(result, task);
   if (!prior || !requested_window) return null;
   if (prior.availability === 'pending' || (task.availability === 'pending' && prior.complete_messages)) return 'Arrows show once every message is read.';
-  const period = dates(requested_window);
+  if (!requested_window.start || !requested_window.end) return null;
+  const start = formatDateLabel(requested_window.start, 'UTC');
+  // The earlier period excludes its end. Preserve any included fraction below a millisecond.
+  const last = Date.parse(requested_window.end) - (instantMicros(requested_window.end) % 1000n === 0n ? 1 : 0);
+  const end = formatDateLabel(new Date(last).toISOString(), 'UTC');
+  const period = start === end ? start : start + ' – ' + end;
   if (!prior.complete_messages) return 'No messages from ' + period + ' were read in full, so there is nothing to compare.';
   return 'Arrows compare with ' + period + ', the same length of time just before.' + (prior.availability === 'partial'
     ? ' ' + n(prior.complete_messages) + ' of ' + n(prior.eligible_messages) + ' messages from then were read.' : '');

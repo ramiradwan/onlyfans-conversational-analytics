@@ -147,9 +147,11 @@ describe('navigation policy lifecycle', () => {
     store!.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, context(), 'all');
     await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal));
-    const next = context(); next.session = { ...next.session!, connection_id: 'changed-session' };
+    const previousReads = read.mock.calls.length;
+    const next = context(); next.session = { ...next.session!, bridge_session_id: 'changed-session' };
     store!.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, next, 'all');
     await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
+    expect(read).toHaveBeenCalledTimes(previousReads + 1);
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal));
   });
 });

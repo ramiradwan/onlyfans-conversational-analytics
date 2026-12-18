@@ -9,7 +9,7 @@ import { useStore } from 'zustand';
 import { AnalyticsClientError } from '../src/analytics';
 import { countLines } from '../src/analytics/findingsCopy';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
-import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
+import { createFindingsClient, FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { FindingsContractError, parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
 import { formatCount } from '../src/analytics/formatAnalytics';
 import type { LiteralsClient } from '../src/analytics/literalsClient';
@@ -270,6 +270,104 @@ describe('TaskFindings', () => {
     expect(document.activeElement).toBe(row);
     expect(row.getAttribute('aria-pressed')).toBe('false');
   });
+
+  const replacement = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+
+  it('F2-1 does not retarget a focused message button when the publication changes', async () => {
+    const h = setup();
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    const old = await screen.findByRole('button', { name: /^Open the message from/ });
+    old.focus();
+    expect(document.activeElement).toBe(old);
+    h.rerender(replacement);
+    await waitFor(() => expect(store.getState().result?.publication.publication_id).toBe(replacement.publication_id));
+    fireEvent.click(old);
+    expect(h.api.evidence).not.toHaveBeenCalled();
+    expect(old.isConnected).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /^Open the message from/ }));
+    expect(h.api.evidence).toHaveBeenCalledWith(expect.objectContaining({ report_publication: replacement.publication_id }), expect.any(AbortSignal));
+  });
+
+  it('F2-1 preserves focus on the same occurrence when two spans exchange positions', async () => {
+    const h = setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'See all topics' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Mentions' }));
+    fireEvent.click(screen.getByRole('button', { name: /Unnamed mention synthetic-mention/ }));
+    const buttons = await screen.findAllByRole('button', { name: /^Open the message from/ });
+    const result = store.getState().result!;
+    buttons[0].focus();
+    const page = result.evidence_page;
+    act(() => store.setState({ result: { ...result, evidence_page: { ...page, items: [...page.items].reverse() } } }));
+    expect(document.activeElement).toBe(buttons[0]);
+    fireEvent.click(buttons[0]);
+    expect(h.api.evidence).toHaveBeenCalledWith(page.items[0].reference, expect.any(AbortSignal));
+  });
+
+  it('F2-2 drops counts and links when the selected page refuses an invalidated publication', async () => {
+    const client = createFindingsClient({ fetcher: async () => Response.json({
+      detail: { code: 'analytics_projection_building' },
+    }, { status: 503 }) });
+    setup({ read: async (request, signal) => request.category_filter ? client.read(request, signal) : findingsResponse(request) });
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic 50%/ }));
+    await waitFor(() => expect(store.getState().status).toBe('building'));
+    expect(screen.queryByRole('button', { name: /^Example topic/ })).toBeNull();
+    expect(screen.getByText('Your topics aren’t ready yet.')).toBeTruthy();
+    expect(store.getState().retained).toBeNull();
+    expect(screen.queryByText('We couldn’t open these messages.')).toBeNull();
+  });
+
+  it('F2-3 replaces 50% with the verified 25% while its messages are still pending', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const requested = vi.fn();
+    const h = setup({ read: async request => {
+      const result = request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request);
+      if (request.baseline.publication_id === replacement.publication_id) {
+        const task = result.tasks[0];
+        task.complete_messages = 4;
+        task.eligible_messages = 9;
+        task.rows[0].share_of_complete_messages = 0.25;
+        if (request.category_filter) { requested(); await pending; }
+      }
+      return parseFindings(result, request);
+    } });
+    const topic = await screen.findByRole('button', { name: /^Example topic 50%/ });
+    fireEvent.click(topic);
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    const old = store.getState().result!.evidence_page.items[0].reference;
+    h.rerender(replacement);
+    await waitFor(() => expect(requested).toHaveBeenCalledOnce());
+    expect(screen.getByRole('button', { name: /^Example topic/ }).textContent).toContain('25%');
+    expect(topic.isConnected).toBe(true);
+    expect(screen.queryByText('No messages to show.')).toBeNull();
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    await act(async () => { await store.actions.openSource(old); });
+    expect(h.api.evidence).not.toHaveBeenCalled();
+    finish();
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    expect(store.getState().result?.publication.publication_id).toBe(replacement.publication_id);
+  });
+
+  it('F2-4 shows a pending list when a topic is chosen during publication replacement', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const h = setup({ read: async request => {
+      if (request.baseline.publication_id === replacement.publication_id) await pending;
+      return request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request);
+    } });
+    const topic = await screen.findByRole('button', { name: /^Example topic/ });
+    h.rerender(replacement);
+    fireEvent.click(topic);
+    expect(screen.getByText('1 message.')).toBeTruthy();
+    expect(screen.queryByText('No messages to show.')).toBeNull();
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    const panel = screen.getByRole('region', { name: 'Messages about Example topic' });
+    expect(within(panel).getByRole('status').textContent).toBe('Opening messages…');
+    finish();
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    expect(screen.queryByTestId('message-placeholder')).toBeNull();
+  });
+
 
   it('keeps the page across publication, refuses old quotes and falls back when the page goes away', async () => {
     const read = vi.fn<FindingsClient['read']>(async request => {

@@ -113,6 +113,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
     }
 
     let summary = retained;
+    let firstInsight = retained && !replacement ? state.firstInsight : undefined;
     try {
       const expected = await expectedAccountRef(accountId);
       if (!current(run.id)) return;
@@ -130,6 +131,9 @@ export function createFindingsStore(api?: FindingsClient, options: {
         }
         if (offset >= row.occurrences) offset = 0;
         pageOffset = offset;
+        firstInsight = presentation.admit(updated);
+        store.setState({ retained: updated, firstInsight });
+        if (!current(run.id)) return;
       }
       const result = await fetchPage(filter ?? null, offset);
       if (!result || !current(run.id)) return;
@@ -137,11 +141,11 @@ export function createFindingsStore(api?: FindingsClient, options: {
       if (offset > 0 && snapshot !== null && snapshot !== identity) throw new Error('Snapshot changed');
       snapshot = identity;
       store.setState({ result, retained: null, replacing: false, status: 'ready', message: null, established: true,
-        firstInsight: retained && !replacement ? state.firstInsight : presentation.admit(result) });
+        firstInsight: firstInsight ?? presentation.admit(result) });
     } catch (error) {
       if (!current(run.id)) return;
       const keep = filter && summary?.publication.publication_id === active.baseline.publication_id
-        && !(error instanceof FindingsClientError && error.state === 'unavailable');
+        && (!(error instanceof FindingsClientError) || error.state === 'error');
       store.setState({ result: null, retained: keep ? summary : null, replacing: false,
         status: error instanceof FindingsClientError ? error.state : 'error',
         message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these results.' });

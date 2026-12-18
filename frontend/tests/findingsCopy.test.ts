@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { compareNote, countLines, countingLine, groupSentence, headline, messagesSentence, notFound, notFoundTitle,
+import { compareNote, countLines, countingLine, dateLine, groupSentence, headline, messagesSentence, notFound, notFoundTitle,
   percentLabel, rankRows, rowShare, rowTag, rowTrend, shownTask } from '../src/analytics/findingsCopy';
-import { findingsResponse } from '../src/story-only/findingsFixtures';
+import { findingsScope } from '../src/analytics/findingsPublication';
+import { formatDateLabel } from '../src/analytics/formatAnalytics';
+import { findingsRequest, findingsResponse, topicStory } from '../src/story-only/findingsFixtures';
 
 function sample() {
   const result = findingsResponse();
@@ -128,6 +130,70 @@ describe('Topics honesty', () => {
     ] as const) {
       result.comparison.unavailable_reason = reason;
       expect(compareNote(result, task)).toBe(text);
+    }
+  });
+
+  it('F2-5 rounds 29 of 200 up for rows, groups and trends in both directions', () => {
+    const { result, task, row, previous } = sample();
+    task.availability = 'current';
+    task.complete_messages = previous.complete_messages = 200;
+    row.share_of_complete_messages = 29 / 200;
+    previous.rows[0].share_of_complete_messages = 28 / 200;
+    expect(percentLabel(row.share_of_complete_messages)).toBe('15%');
+    expect(groupSentence(task, row)).toBe('15% of messages are about at least one of these.');
+    expect(rowTrend(result, task, row)).toMatchObject({ direction: 'up', spoken: 'up from 14%' });
+    previous.rows[0].share_of_complete_messages = 29 / 200;
+    row.share_of_complete_messages = 0.14499999999999996;
+    expect(percentLabel(row.share_of_complete_messages)).toBe('14%');
+    expect(rowTrend(result, task, row)).toMatchObject({ direction: 'down', spoken: 'down from 15%' });
+    for (let n = 0; n < 100; n++) expect(percentLabel((2 * n + 1) / 200)).toBe((n + 1) + '%');
+  });
+
+  it('F2-6 only claims absence for a complete prior period with no matches', () => {
+    const { result, task, row, previous } = sample();
+    task.availability = 'current';
+    previous.availability = 'partial';
+    previous.eligible_messages = 201;
+    previous.complete_messages = 200;
+    previous.failed_messages = 1;
+    previous.rows[0].share_of_complete_messages = 0;
+    expect(rowTrend(result, task, row)).toBeNull();
+    previous.rows[0].share_of_complete_messages = 0.2;
+    expect(rowTrend(result, task, row)?.spoken).toBe('up from 20%');
+    previous.availability = 'current';
+    previous.eligible_messages = 200;
+    previous.failed_messages = 0;
+    previous.rows[0].share_of_complete_messages = 0;
+    expect(rowTrend(result, task, row)?.sentence).toMatch(/^It didn’t come up/);
+  });
+
+  it('F2-7 excludes the selected UTC day and preserves a last included fraction of a day', () => {
+    const { result, task, previous } = sample();
+    task.availability = 'current';
+    previous.complete_messages = 1;
+    const range = result.comparison.requested_window!;
+    range.start = '2026-09-18T00:00:00.001Z';
+    range.end = '2026-09-19T00:00:00Z';
+    const day = (date: string) => formatDateLabel('2026-09-' + date + 'T00:00:00Z', 'UTC');
+    expect(compareNote(result, task)).toBe('Arrows compare with ' + day('18') + ', the same length of time just before.');
+    range.start = '2026-09-16T23:59:59Z';
+    previous.complete_messages = 0;
+    expect(compareNote(result, task)).toContain(day('16') + ' – ' + day('18'));
+    range.end = '2026-09-19T00:00:00.000001Z';
+    expect(compareNote(result, task)).toContain(day('16') + ' – ' + day('19'));
+  });
+
+  it.each(['America/Los_Angeles', 'Asia/Tokyo'])('keeps both Topics periods on UTC dates in %s', async zone => {
+    vi.stubEnv('TZ', zone);
+    try {
+      expect(new Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(zone);
+      const baseline = findingsScope(findingsRequest.baseline, { startDate: '2026-09-19', endDate: '2026-09-20' });
+      const result = await topicStory({ ...findingsRequest, baseline, direction: 'inbound' }, 'normal');
+      const day = (date: string) => formatDateLabel('2026-09-' + date + 'T12:00:00Z', 'UTC');
+      expect(dateLine(result)).toBe('Messages from fans, ' + day('19') + ' – ' + day('20') + '.');
+      expect(compareNote(result, result.tasks[0])).toContain(day('17') + ' – ' + day('18'));
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

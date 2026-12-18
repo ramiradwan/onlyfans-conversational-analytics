@@ -20,6 +20,7 @@ import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countingLine,
   rankRows, rowShare, rowTag, rowTrend, shownTask, spokenShare, taskWords, type Topic } from '../../analytics/findingsCopy';
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatMessageTime } from '../../analytics/formatAnalytics';
+import { evidenceKey } from '../../analytics/questionContract';
 import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
 import { createFindingsStore, findingsBinding, type createFindingsPresentation, type FindingsState, type FindingsStore } from '../../store/findingsStore';
 import type { LiteralsStore } from '../../store/literalsStore';
@@ -287,7 +288,7 @@ function TopicMessages({ category, heading, state, actions, close }: {
   const page = result?.category_filter?.task === filter.task && result.category_filter.category_id === filter.category_id
     ? result.evidence_page : undefined;
   const items = page?.items.slice().sort((a, b) => Date.parse(b.reference.sent_at) - Date.parse(a.reference.sent_at)) ?? [];
-  const loading = state.status === 'loading' && !state.replacing;
+  const loading = state.status === 'loading' && (!state.replacing || !page);
   const failed = !state.result && !state.replacing && !loading;
   const headingId = useId();
   const entry = { minHeight: 48, borderRadius: '12px' };
@@ -312,7 +313,7 @@ function TopicMessages({ category, heading, state, actions, close }: {
             : items.map(({ reference, assessment }, i) => {
               const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
               const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
-              return <Button key={i} variant="outlined" aria-disabled={state.replacing} aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
+              return <Button key={evidenceKey(reference)} variant="outlined" aria-disabled={state.replacing} aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
                 onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
                 {formatMessageTime(reference.sent_at)}
                 {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
