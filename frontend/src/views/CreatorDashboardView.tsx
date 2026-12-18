@@ -546,7 +546,7 @@ export default function CreatorDashboardView({
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}
         </Box>
-        {showOverview && <Box sx={obscured}><ReportOverviewRow /></Box>}
+        {showOverview && <Box sx={{ ...obscured, '&:empty': { display: 'none' } }}><ReportOverviewRow /></Box>}
       </Stack>
     </Box>
   );

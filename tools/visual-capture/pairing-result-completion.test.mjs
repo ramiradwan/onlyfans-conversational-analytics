@@ -65,7 +65,7 @@ for (const [outcome, feedback] of [
 test('wrong terminal feedback and rejected active result cannot satisfy cancellation', async () => {
   const page = await fixture();
   try {
-    await page.evaluate(() => { document.querySelector('[role="status"]').textContent = "The connection couldn't be checked. Try again."; });
+    await page.evaluate(() => { document.querySelector('[role="status"]').textContent = "The connection couldn’t be checked. Try again."; });
     await assert.rejects(waitForPairingResultPresentation(page, 'cancelled', 120), /did not complete/);
     await terminal(page, 'Connection declined.');
     await assert.rejects(waitForPairingResultPresentation(page, 'cancelled', 120), /did not complete/);

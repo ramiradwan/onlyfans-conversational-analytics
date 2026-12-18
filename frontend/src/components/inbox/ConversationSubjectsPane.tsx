@@ -6,7 +6,7 @@ import {
   createConversationSubjectsClient, type ConversationSubjectMention, type ConversationSubjectsReport,
 } from '../../analytics/conversationSubjects';
 import { samePublication, type FindingsPublication } from '../../analytics/findingsPublication';
-import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalytics';
+import { formatDateLabel } from '../../analytics/formatAnalytics';
 import { literalKey, subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { savedPhraseGroupingUnavailable, savedReportReadError } from '../../analytics/recurringMentions';
@@ -283,16 +283,16 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       {subjects.map(row => <Stack data-subject={subjectKey(row.label)} key={row.subject_id} spacing={0.5} sx={{ mb: 1 }}>
         <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.label}</Typography>
         <Typography variant="body2" color="text.secondary">
-          {number.format(row.occurrences)} {row.occurrences === 1 ? 'time' : 'times'} · last {formatMessageTime(row.last_seen)}
+          {number.format(row.occurrences)} {row.occurrences === 1 ? 'time' : 'times'} · last {formatDateLabel(row.last_seen)}
         </Typography>
         <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0 }}>
           {row.mentions.map((mention, index) => {
             const { state, reference: ref } = mention.next;
             const preview = ref ? following.get(evidenceKey(ref)) : undefined;
             return <Box component="li" key={evidenceKey(mention.reference)} sx={{ minWidth: 0, mb: 1 }}>
-              <Button size="small" aria-label={`${mention.literal_key} · ${formatMessageTime(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
+              <Button size="small" aria-label={`${mention.literal_key} · ${formatDateLabel(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
                 onClick={() => void openSource(mention.reference, mention)}>
-                {mention.literal_key} · {formatMessageTime(mention.sent_at)}
+                {mention.literal_key} · {formatDateLabel(mention.sent_at)}
               </Button>
               {ref ? <>
                 <Button size="small" aria-label={`Next from you after ${mention.literal_key} · Quote ${index + 1}`} onClick={() => void openSource(ref)}>Next from you</Button>

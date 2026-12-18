@@ -33,7 +33,10 @@ const primaryButtonSx = { minHeight: componentTokens.staticUi.controlHeight, max
 function CategoryTable({ task, rows, title, onCategory, selected }: { task: FindingsTask; rows: FindingsTask['rows'];
   title: string; onCategory?: CategoryAction; selected?: FindingsCategoryFilter | null }) {
   const topics = task.task === 'message_topics';
-  return <TableContainer tabIndex={0} role="group" aria-label={`${title} scroll area`} sx={{ maxHeight: '24rem', overflow: 'auto' }}>
+  return <TableContainer tabIndex={0} role="group" aria-label={`${title} scroll area`} sx={{
+    maxHeight: '24rem', overflow: 'auto',
+    '[role="dialog"] &': { containerType: 'inline-size', width: 'auto', mx: { xs: -1.5, sm: 0 } },
+  }}>
     <ReadingTable title={title} labels={['Category', ...topics ? [] : ['Mentions'], 'Messages', 'Conversations',
       'Read in full / in part', 'Share of fully read messages', ...onCategory ? ['Sources'] : []]}>
       <TableBody>{rows.map((row) => <TableRow key={row.category_id}>

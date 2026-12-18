@@ -428,7 +428,7 @@ for (const mode of ['light', 'dark']) test(`compact Settings keeps passive brows
     assert(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).isVisible());
     const message = await dialog.getByRole('alert').innerText();
     assert(message.includes('The browser extension is not connected right now.'));
-    assert(message.includes("Connected extensions couldn't be checked."));
+    assert(message.includes("Connected extensions couldn’t be checked."));
   } finally { await owner.close(); }
 });
 
@@ -461,7 +461,7 @@ for (const width of [320, 390]) test(`shared browser feedback retains every mess
     const retry = dialog.getByRole('button', { name: 'Retry checking connected extensions' });
     assert(await textFits(retry), 'Retry must remain readable');
     const message = await dialog.getByRole('alert').innerText();
-    assert.equal(message, 'The browser extension is not connected right now. Connected extensions couldn\'t be checked.');
+    assert.equal(message, 'The browser extension is not connected right now. Connected extensions couldn’t be checked.');
     await retry.focus();
     await retry.press('Enter');
     assert.deepEqual(await push(page, 'pending'), ['pairing.pins']);
@@ -517,7 +517,7 @@ for (const [width, scale] of [[640, 1], [390, 2]]) test(`shared footer preserves
       return new Set([...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0).map(rect => rect.top)).size;
     }), 1, 'Options must stay on one line, never split inside the word');
     assert((await dialog.getByRole('alert').innerText()).includes('The browser connection request could not be opened.'));
-    assert((await dialog.getByRole('alert').innerText()).includes("Connected extensions couldn't be checked."));
+    assert((await dialog.getByRole('alert').innerText()).includes("Connected extensions couldn’t be checked."));
     await options.click();
     assert(await page.getByRole('button', { name: 'Compare connection codes', exact: true }).isEnabled());
     assert.deepEqual(await push(page, 'desktopActions'), [{ action: 'browser.pair' }]);

@@ -75,12 +75,14 @@ describe('Installed text analysis acquisition', () => {
     await waitFor(() => expect((screen.getByRole('button', { name: check }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: check }));
     const button = await screen.findByRole('button', { name: submit });
+    if (paid) expect(screen.getByText('Test payment confirmed. Select Activate on this computer to finish.')).toBeTruthy();
     expect(x.adopt).not.toHaveBeenCalled();
     fireEvent.click(button);
     await waitFor(() => expect(x.adopt).toHaveBeenCalledOnce());
-    expect(screen.queryByText('Text analysis is active on this computer.')).toBeNull();
+    expect(screen.getByText('Done.')).toBeTruthy();
+    expect(screen.queryByText('Full report unlocked.')).toBeNull();
     rendered.rerender(x.view(true));
-    await screen.findByText(paid ? 'Text analysis is active on this computer.' : 'One preview is available on this computer.');
+    await screen.findByText(paid ? 'Full report unlocked.' : 'One preview is available on this computer.');
     expect(x.paths().filter((p) => p.endsWith('/prepare'))).toHaveLength(1);
     expect(x.paths().filter((p) => p.endsWith('/submit'))).toHaveLength(1);
   });

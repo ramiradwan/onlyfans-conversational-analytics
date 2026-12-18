@@ -17,7 +17,7 @@ const openPairingComparison = async page => {
   await page.getByRole('dialog').getByRole('button', { name: 'Compare connection codes', exact: true }).click();
 };
 
-const findingHeadline = 'One topic appears in 50% of fully checked messages';
+const findingHeadline = 'One topic appears in 50% of fully read messages';
 const longFinding = 'Custom content requests, pricing details, and delivery expectations for scheduled sessions';
 const findingsDialog = page => page.getByRole('dialog', { name: 'All topics', exact: true });
 const findingsTrigger = page => page.getByRole('button', { name: 'See all topics', exact: true });
@@ -93,7 +93,7 @@ export async function measureFindingCopy(page, viewport, state = 'first') {
     const status = await measure(card.getByText('Saved findings aren’t ready yet.', { exact: true }));
     check(status, 'Pending findings status', 1);
     assert.equal(await card.locator('[data-visual="finding-bar"], [role="progressbar"]').count(), 0);
-    assert.doesNotMatch(await card.innerText(), /\d\s*%|fully checked|being updated|updates by itself/i);
+    assert.doesNotMatch(await card.innerText(), /\d\s*%|fully read|being updated|updates by itself/i);
     return { title, status };
   }
   const finding = await measure(card.getByText(longFinding, { exact: true }));
@@ -101,7 +101,7 @@ export async function measureFindingCopy(page, viewport, state = 'first') {
   const headline = card.getByRole('heading', { name: findingHeadline, exact: true });
   await assertFindingTitle(headline, viewport);
   const scope = await measure(card.getByText(/^Available message dates:.*All directions.*All conversations$/));
-  const basis = await measure(card.getByText('Topics are based on 2 fully checked messages.', { exact: true }));
+  const basis = await measure(card.getByText('Topics are based on 2 fully read messages.', { exact: true }));
   const status = await measure(card.getByText('Processing was paused when these findings were saved.', { exact: true }));
   check(scope, 'Saved findings scope', 2);
   check(basis, 'Saved findings basis', 2);
@@ -154,7 +154,7 @@ return [
     ready: findingsDialog,
     assert: async (page, viewport) => {
       const dialog = findingsDialog(page);
-      const basis = dialog.getByText('Based on 2 fully checked messages.', { exact: true });
+      const basis = dialog.getByText('Based on 2 fully read messages.', { exact: true });
       await basis.waitFor({ state: 'visible' });
       await dialog.getByRole('heading', { name: 'Mentions', exact: true }).waitFor({ state: 'visible' });
       const close = dialog.getByRole('button', { name: 'Close', exact: true });
@@ -267,7 +267,7 @@ return [
   {
     workspace: 'dashboard-continuation',
     state: 'full-analytics-unavailable',
-    ready: text("New messages aren't being analyzed"),
+    ready: text("New messages aren’t being analyzed"),
   },
   {
     workspace: 'dashboard-continuation',

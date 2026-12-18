@@ -610,7 +610,7 @@ describe('TaskFindings', () => {
   it('clears sources and results on account change', async () => {
     const { update } = setup();
     fireEvent.click(await screen.findByRole('button', { name: /Mentions source 1:/ }));
-    await screen.findByText(/Checked against the saved message/);
+    await within(await screen.findByRole('dialog')).findByText(/^Received · /);
     act(() => update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();

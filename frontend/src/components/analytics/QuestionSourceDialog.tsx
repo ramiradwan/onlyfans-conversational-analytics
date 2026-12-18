@@ -24,7 +24,6 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
           <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
             {source.text || 'This message has no text.'}
           </Box>
-          <Typography variant="body2" color="text.secondary">This result used the message above. The conversation below shows your saved history.</Typography>
           <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
             <Box component="span" sx={{ display: 'grid' }}>
               <Box component="span" aria-hidden={Boolean(thread)} sx={{ gridArea: '1 / 1', visibility: thread ? 'hidden' : 'visible' }}>Open conversation</Box>

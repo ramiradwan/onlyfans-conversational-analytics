@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { EngineDependencyControls } from './EngineDependencyControls';
 import { TextAnalysisExecutionControls } from './TextAnalysisExecutionControls';
 import { TextAnalysisReissueControls } from './TextAnalysisReissueControls';
-import { Panel, SectionHeader, SessionHold, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
+import { Panel, ReservedText, SectionHeader, SessionHold, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
 import { formatFileSize } from '../analytics/formatAnalytics';
 import { StatusLine } from './ui/ReservedRegion';
 import type { EngineAcquisitionApi } from '../api/engineAcquisition';
@@ -22,6 +22,10 @@ import { bridgeTransportStore } from '../store/transportStore';
 interface Props { api?: NlpDependenciesApi; engineApi?: EngineAcquisitionApi; client?: TextAnalysisClient; reissueApi?: TextAnalysisReissueApi; creatorAccountId: string | null }
 const DEPENDENCY_STATUS_LABELS = ['Checking…', 'Needs attention', 'Unavailable', 'Ready', 'Installed', 'Not installed'] as const;
 const number = new Intl.NumberFormat();
+const downloadCopy = {
+  needed: 'Your report needs a download first.',
+  review: 'Review the download size before adding analysis files to this computer.',
+};
 const taskNames: Record<string, string> = { message_topics: 'Message topics', concept_mentions: 'Exact mentions' };
 function hasProfileMetadata(profile: NlpDependencyProfile) {
   const resources = profile.resources;
@@ -232,6 +236,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const loading = Boolean(account && !status && !error);
   const configured = Boolean(account && status?.configured);
   const profiles = status?.profiles.filter((profile) => !preferredProfile || profile.profile_sha256 === preferredProfile) ?? [];
+  const needsDownload = !unavailable && profiles.some(item => item.catalogued && !item.installed && !item.withdrawn);
   const ready = profiles.some((profile) => profile.prepared && profile.installed && !profile.withdrawn);
   useEffect(() => {
     if (!preferredProfile || !onReportProgress) return;
@@ -254,7 +259,8 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
     readFailure === 'authorization' ? 'Access to text analysis settings was denied. Check your sign-in and permissions, then check status. Current download progress and readiness could not be verified.' : null,
     readFailure === 'unavailable' && operation ? 'Current download progress and readiness are unavailable. Check status to try reading them again.' : null,
     loading ? 'Checking text analysis availability…' : null,
-    !loading && unavailable && readFailure === null ? 'Text analysis needs compatible files and setup on this computer.' : null,
+    !loading && unavailable && readFailure === null ? account ? 'Text analysis isn’t set up on this computer.'
+      : 'Text analysis needs compatible files and setup on this computer.' : null,
   ].filter(Boolean).join(' ');
   const reviewMatchesStatus = Boolean(review && status?.configured
     && status.profiles.filter((profile) => profile.profile_sha256 === review.profile.profile_sha256).length === 1
@@ -267,7 +273,6 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const resume = operation && <Button size="small" variant="outlined"
     disabled={busy || unavailable || !['paused', 'interrupted'].includes(operation.state) || operation.in_flight}
     onClick={() => { void run({ action: 'resume', operation_id: operation.id }); }}>Resume download</Button>;
-  const verified = operation && `${number.format(operation.verified_files)} verified ${operation.verified_files === 1 ? 'file' : 'files'}`;
   const operationState = operation?.state === 'complete' ? 'Download complete' : operation?.state === 'paused' ? 'Download paused'
     : operation?.state === 'cancelled' ? 'Download cancelled' : operation?.state === 'running' ? 'Downloading' : 'Download needs attention';
   const headerStatus: SectionStatus<(typeof DEPENDENCY_STATUS_LABELS)[number]> = loading || busy
@@ -286,11 +291,12 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
     summary={error ? 'Needs attention' : loading || busy ? 'Checking…' : unavailable ? 'Unavailable' : 'Status'}
     detailsOnly quietSummary tone={error ? 'error' : 'secondary'} />;
   return (
-    <Panel component="section" aria-label={preferredProfile ? 'Analysis files for recurring mentions' : 'Optional text analysis'}>
+    <Panel component="section" aria-label={preferredProfile ? 'Download for your report' : 'Optional text analysis'}>
       <SectionHeader
         icon={<ManageSearchOutlined />}
-        title={preferredProfile ? 'Analysis files for recurring mentions' : 'Optional text analysis'}
-        summary={preferredProfile ? 'Review the download size before adding analysis files to this computer.' : 'Find topics and mentions in your messages.'}
+        title={preferredProfile ? 'Download for your report' : 'Optional text analysis'}
+        summary={preferredProfile ? <ReservedText reserve={Object.values(downloadCopy)} text={needsDownload ? downloadCopy.needed : downloadCopy.review} />
+          : 'Find topics and mentions in your messages.'}
         status={headerStatus}
         statusLabels={DEPENDENCY_STATUS_LABELS}
         menu={menu ?? undefined}
@@ -305,7 +311,9 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
           {readFailure === 'authentication' && <Button size="small" variant="outlined" component="a" href="/">Sign in again</Button>}
         </Stack>
       )}
-      <Box data-journey-state={!loading && unavailable ? 'textanalysis.unavailable' : undefined}>{feedbackLine}</Box>
+      {!loading && unavailable
+        ? <Box data-journey-state="textanalysis.unavailable">{feedbackLine}</Box>
+        : <Box>{feedbackLine}</Box>}
       {!loading && !unavailable && status && (
         <Stack spacing={1.5} data-journey-state="textanalysis.controls">
           {profiles.length === 0 && (
@@ -325,7 +333,8 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
             >
               <Typography component="h3" variant="subtitle2">{profile.profile_id} · {profile.revision}</Typography>
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                {profile.withdrawn ? 'Unavailable profile' : profile.prepared && profile.installed ? 'Analysis files are ready for offline use in this session.' : profile.installed ? 'Files installed. Prepare them before use.' : 'Not installed'}
+                {profile.withdrawn ? 'Unavailable profile' : profile.prepared && profile.installed ? 'Ready.'
+                  : profile.installed ? preferredProfile ? 'Downloaded. Select Prepare files to finish.' : 'Files installed. Prepare them before use.' : 'Not installed'}
               </Typography>
               <ProfileSupport profile={profile} />
               <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', pt: 0.5 }}>
@@ -351,8 +360,8 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
         >
           <Typography variant="subtitle2">Download: {operation.profile_id ?? 'selected profile'} · {operation.revision ?? 'unknown revision'}</Typography>
           <Typography variant="body2">{readFailure !== null
-            ? `Last confirmed progress: ${verified}. Current state is unknown.`
-            : `${operationState}. ${verified} retained.`}</Typography>
+            ? 'We couldn’t check the download. Select Check status.'
+            : `${operationState}.`}</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', pt: 0.5 }}>
             <Button size="small" variant="outlined" disabled={busy || unavailable || operation.state !== 'running'} onClick={() => { void run({ action: 'pause', operation_id: operation.id }); }}>Pause download</Button>
             {resume}
@@ -369,7 +378,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
             {([
               ['Download now', review.plan.incremental_data_download_bytes], ['Complete data download', review.plan.data_download_bytes],
               ['Profile-declared complete download budget', review.plan.declared_full_artifact_download_bytes], ['Profile metadata already retrieved', review.plan.profile_metadata_bytes],
-              ['Installed size', review.plan.installed_bytes], ['Estimated temporary space for analysis files', review.plan.acquisition_temporary_bytes],
+              ['Installed size', review.plan.installed_bytes],
               ['Minimum free space to start', review.plan.required_free_space_bytes],
               ['Rollback space', review.plan.rollback_bytes], ['Peak memory during transition', review.plan.transition_peak_memory_bytes],
             ] as const).map(([label, value]) => value !== undefined && <Typography key={label}>{label}: {formatFileSize(value)}</Typography>)}

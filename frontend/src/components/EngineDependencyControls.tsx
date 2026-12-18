@@ -12,7 +12,7 @@ const states: Record<EngineStatus['state'], string> = {
   not_requested: 'Installation hasn’t started.', checking: 'Checking installation…',
   acquiring: 'Windows is installing text analysis.', cancelling: 'Cancellation requested. Waiting for Windows.',
   installed: 'Installation complete.', failed: 'Installation didn’t finish.',
-  recovery_pending: 'Installation needs attention. Another installation cannot start.',
+  recovery_pending: 'Setup needs attention.',
 };
 type ControlContext = { account: string | null; api: EngineAcquisitionApi; selection: EngineSelection };
 type Fence = { kind: 'ownership'; recovery: { context: ControlContext; operationId: string } | null }
@@ -149,9 +149,10 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
       status={headerStatus}
       statusLabels={ENGINE_STATUS_LABELS}
     />
-    {!matches ? <Alert severity="error">We couldn’t confirm your setup choice. No installation was requested.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Use the Windows desktop app to set up text analysis.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review the installation.</Alert> : <Stack spacing={1.5}>
+    {!matches ? <Alert severity="error">Setup couldn’t start.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Use the Windows desktop app to set up text analysis.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review the installation.</Alert> : <Stack spacing={1.5}>
       {error && <Alert severity="error">We couldn’t confirm setup. Check installation status before trying again.</Alert>}
-      {fence !== null && <Alert severity="warning">You can’t start another installation until the current setup is resolved.</Alert>}
+      {fence !== null && <Alert severity="warning">{status?.in_flight ? 'An earlier setup hasn’t finished. You can’t start another one yet.'
+        : 'You can’t start another installation until the current setup is resolved.'}</Alert>}
       <Stack spacing={0.5}>
         <Typography variant="body2" sx={{ lineHeight: '1.25rem', minHeight: { xs: '2.5rem', sm: '1.25rem' } }}>
           {phase && ['acquiring', 'cancelling'].includes(phase) ? states[phase] : busy ? 'Checking setup…' : phase && states[phase]}
@@ -169,12 +170,7 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
     <Dialog open={matches && quote?.availability === 'available' && quote.explicit_selection === selection} onClose={() => setQuote(null)} aria-labelledby="engine-install-review-title">
       <DialogTitle id="engine-install-review-title">Review installation</DialogTitle>
       <DialogContent data-journey-state="textanalysis.engine_review">{quote?.availability === 'available' && <Stack spacing={1}>
-        <Typography variant="body2">Setup choice: {selection === 'preview' ? 'Preview' : 'Full report'}.</Typography>
-        <Typography variant="body2">Version: {quote.engine_package_version}</Typography>
         <Typography variant="body2">Full download size: {formatFileSize(quote.expected_complete_package_bytes)}</Typography>
-        <Typography variant="body2">Space for installed files: {formatFileSize(quote.declared_disk.installed_space_budget_bytes)}</Typography>
-        <Typography variant="body2">Temporary space: {formatFileSize(quote.declared_disk.temporary_space_budget_bytes)}</Typography>
-        <Typography variant="body2">Space to restore the previous version: {formatFileSize(quote.declared_disk.rollback_space_budget_bytes)}</Typography>
         <Typography variant="body2">Free space required: {formatFileSize(quote.declared_disk.required_free_space_bytes)}</Typography>
       </Stack>}</DialogContent>
       <DialogActions><Button size="small" onClick={() => setQuote(null)}>Back</Button><Button size="small" variant="contained" disabled={busy || Boolean(blocked) || quote?.availability !== 'available'} onClick={() => { void start(); }}>Install text analysis</Button></DialogActions>

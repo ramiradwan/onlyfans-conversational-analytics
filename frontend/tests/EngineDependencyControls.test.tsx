@@ -41,12 +41,12 @@ describe('shared-device Engine controls', () => {
     expect(api.status).toHaveBeenCalledOnce(); expect(api.review).not.toHaveBeenCalled(); expect(api.start).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Check installation status' })); await waitFor(() => expect(api.status).toHaveBeenCalledTimes(2));
     const dialog = await review();
-    expect(dialog.getByText(`Setup choice: ${selection === 'preview' ? 'Preview' : 'Full report'}.`)).toBeTruthy();
-    expect(dialog.getByText('Version: 1.0.42.0')).toBeTruthy();
+    expect(dialog.queryByText(/^Setup choice:/)).toBeNull();
+    expect(dialog.queryByText('Version: 1.0.42.0')).toBeNull();
     expect(dialog.getByText(`Full download size: ${amount(12345)}`)).toBeTruthy();
-    expect(dialog.getByText(`Space for installed files: ${amount(4096)}`)).toBeTruthy();
-    expect(dialog.getByText(`Temporary space: ${amount(2048)}`)).toBeTruthy();
-    expect(dialog.getByText(`Space to restore the previous version: ${amount(0)}`)).toBeTruthy();
+    expect(dialog.queryByText(`Space for installed files: ${amount(4096)}`)).toBeNull();
+    expect(dialog.queryByText(`Temporary space: ${amount(2048)}`)).toBeNull();
+    expect(dialog.queryByText(`Space to restore the previous version: ${amount(0)}`)).toBeNull();
     expect(dialog.getByText(`Free space required: ${amount(6144)}`)).toBeTruthy();
     expect(api.start).not.toHaveBeenCalled();
     fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
@@ -108,13 +108,13 @@ describe('shared-device Engine controls', () => {
   });
   it('recovery and servicing ownership fences never become a retry Start', async () => {
     const api = fixture({ ...idle, state: 'recovery_pending', operation_id: 'b'.repeat(32) });
-    render(view(api)); await screen.findByText(/Installation needs attention/);
+    render(view(api)); await screen.findByText(/Setup needs attention/);
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.review).not.toHaveBeenCalled(); cleanup();
     const blocked = fixture(); blocked.start.mockRejectedValue(new EngineAcquisitionError('ownership'));
     render(view(blocked)); await screen.findByText('Installation hasn’t started.');
     const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
-    await screen.findByText(/You can’t start another installation/);
+    await screen.findByText(/You can’t start another (installation|one)/);
     await reviewClosed();
     blocked.status.mockResolvedValue({ ...idle, state: 'failed', operation_id: 'c'.repeat(32) });
     fireEvent.click(screen.getByRole('button', { name: 'Check installation status' })); await waitFor(() => expect(blocked.status).toHaveBeenCalledTimes(2));
@@ -123,11 +123,11 @@ describe('shared-device Engine controls', () => {
   });
   it.each(['module', 'preview'] as const)('clears a %s status ownership warning only after the same operation is verified installed', async (selection) => {
     const api = fixture(recovering, selection); render(view(api, 'account-one', selection));
-    await screen.findByText(/Installation needs attention/);
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    await screen.findByText(/Setup needs attention/);
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     await checkStatus(api, installed);
     expect(screen.getByText('Installation complete.')).toBeTruthy();
-    expect(screen.queryByText(/You can’t start another installation/)).toBeNull();
+    expect(screen.queryByText(/You can’t start another (installation|one)/)).toBeNull();
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.review).not.toHaveBeenCalled(); expect(api.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
   });
@@ -135,9 +135,9 @@ describe('shared-device Engine controls', () => {
     const api = fixture(); api.start.mockResolvedValue(recovering);
     render(view(api)); await screen.findByText('Installation hasn’t started.');
     const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
-    await screen.findByText(/Installation needs attention/); await reviewClosed();
+    await screen.findByText(/Setup needs attention/); await reviewClosed();
     await checkStatus(api, installed);
-    expect(screen.queryByText(/You can’t start another installation/)).toBeNull();
+    expect(screen.queryByText(/You can’t start another (installation|one)/)).toBeNull();
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.review).toHaveBeenCalledOnce(); expect(api.start).toHaveBeenCalledOnce(); expect(api.cancel).not.toHaveBeenCalled();
   });
@@ -150,26 +150,26 @@ describe('shared-device Engine controls', () => {
     ['unresolved reason', { ...installed, reason: 'optional_not_registered' }],
     ['HRESULT', { ...installed, hresult: -1 }],
   ] as const)('preserves a status ownership fence for %s', async (_, next) => {
-    const api = fixture(recovering); render(view(api)); await screen.findByText(/Installation needs attention/);
+    const api = fixture(recovering); render(view(api)); await screen.findByText(/Setup needs attention/);
     await checkStatus(api, next);
     expect(screen.queryByRole('button', { name: 'Cancel installation' })).toBeNull();
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
   });
   it.each([null, 'd'.repeat(32)])('does not rebind unresolved ownership from operation %s', async (operationId) => {
     const api = fixture({ ...recovering, operation_id: operationId }); render(view(api));
-    await screen.findByText(/Installation needs attention/);
+    await screen.findByText(/Setup needs attention/);
     await checkStatus(api, recovering);
     await checkStatus(api, installed);
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect(api.review).not.toHaveBeenCalled(); expect(api.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
   });
   it('does not reuse a failed operation to clear a recovery ownership fence', async () => {
-    const api = fixture(recovering); render(view(api)); await screen.findByText(/Installation needs attention/);
+    const api = fixture(recovering); render(view(api)); await screen.findByText(/Setup needs attention/);
     await checkStatus(api, { ...idle, operation_id: live.operation_id, state: 'failed' });
     await checkStatus(api, installed);
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect(api.review).not.toHaveBeenCalled(); expect(api.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
   });
   it.each(['review', 'start', 'cancel'] as const)('keeps an unbound %s ownership error fenced after installed status', async (command) => {
@@ -185,10 +185,10 @@ describe('shared-device Engine controls', () => {
       await screen.findByText('Installation hasn’t started.');
       const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
     }
-    await screen.findByText(/You can’t start another installation/); await reviewClosed();
+    await screen.findByText(/You can’t start another (installation|one)/); await reviewClosed();
     await checkStatus(api, recovering);
     await checkStatus(api, installed);
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api[command]).toHaveBeenCalledOnce();
     if (command !== 'start') expect(api.start).not.toHaveBeenCalled();
@@ -196,7 +196,7 @@ describe('shared-device Engine controls', () => {
   });
   it.each(['account', 'api', 'purpose'] as const)('does not settle status ownership across a changed %s', async (change) => {
     const api = fixture(recovering); const rendered = render(view(api));
-    await screen.findByText(/Installation needs attention/);
+    await screen.findByText(/Setup needs attention/);
     const replacement = change === 'api' ? fixture(installed) : api;
     const selection = change === 'purpose' ? 'preview' : 'module';
     replacement.selection = selection;
@@ -205,7 +205,7 @@ describe('shared-device Engine controls', () => {
     await screen.findByText('Installation complete.');
     await checkStatus(replacement, recovering);
     await checkStatus(replacement, installed);
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect(replacement.start).not.toHaveBeenCalled(); expect(replacement.cancel).not.toHaveBeenCalled();
   });
   it.each([null, 'c'.repeat(32)])('does not clear an uncertain request with an old or unowned Installed status %s', async (operationId) => {
@@ -213,9 +213,9 @@ describe('shared-device Engine controls', () => {
     const api = fixture(old); api.start.mockRejectedValue(new Error('lost response'));
     render(view(api)); await screen.findByText('Installation didn’t finish.');
     const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
-    await screen.findByText(/You can’t start another installation/); await reviewClosed();
+    await screen.findByText(/You can’t start another (installation|one)/); await reviewClosed();
     await checkStatus(api, { ...installed, operation_id: operationId });
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect(api.start).toHaveBeenCalledOnce(); expect(api.cancel).not.toHaveBeenCalled();
   });
   it('does not promote the previous failed ticket through recovery to settle an uncertain request', async () => {
@@ -224,10 +224,10 @@ describe('shared-device Engine controls', () => {
     api.start.mockRejectedValue(new Error('lost response'));
     render(view(api)); await screen.findByText('Installation didn’t finish.');
     const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
-    await screen.findByText(/You can’t start another installation/); await reviewClosed();
+    await screen.findByText(/You can’t start another (installation|one)/); await reviewClosed();
     await checkStatus(api, { ...recovering, operation_id: operationId });
     await checkStatus(api, { ...installed, operation_id: operationId });
-    expect(screen.getByText(/You can’t start another installation/)).toBeTruthy();
+    expect(screen.getByText(/You can’t start another (installation|one)/)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.start).toHaveBeenCalledOnce(); expect(api.cancel).not.toHaveBeenCalled();
   });
@@ -244,7 +244,7 @@ describe('shared-device Engine controls', () => {
     const api = fixture(old); api.start.mockRejectedValue(new Error('lost response'));
     render(view(api)); await screen.findByText('Installation didn’t finish.');
     const dialog = await review(); fireEvent.click(dialog.getByRole('button', { name: 'Install text analysis' }));
-    await screen.findByText(/You can’t start another installation/);
+    await screen.findByText(/You can’t start another (installation|one)/);
     await reviewClosed();
     fireEvent.click(screen.getByRole('button', { name: 'Check installation status' })); await waitFor(() => expect(api.status).toHaveBeenCalledTimes(2));
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);
@@ -258,7 +258,7 @@ describe('shared-device Engine controls', () => {
   });
   it('refuses an injected API whose selection differs from the panel', () => {
     const api = fixture(idle, 'preview'); render(view(api));
-    expect(screen.getByText(/We couldn’t confirm your setup choice/)).toBeTruthy();
+    expect(screen.getByText(/Setup couldn’t start/)).toBeTruthy();
     expect(api.supported).not.toHaveBeenCalled(); expect(api.status).not.toHaveBeenCalled();
     expect(api.review).not.toHaveBeenCalled(); expect(api.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: 'Review installation' })).toBeNull();
@@ -282,7 +282,7 @@ describe('shared-device Engine controls', () => {
     expect(signal.aborted).toBe(true); expect(screen.queryByRole('dialog')).toBeNull();
     expect(replacement.review).not.toHaveBeenCalled(); expect(replacement.start).not.toHaveBeenCalled(); expect(api.cancel).not.toHaveBeenCalled();
     const dialog = await review();
-    expect(dialog.getByText(`Setup choice: ${selection === 'preview' ? 'Preview' : 'Full report'}.`)).toBeTruthy();
+    expect(dialog.queryByText(/^Setup choice:/)).toBeNull();
     expect(api.start).not.toHaveBeenCalled();
   });
   it('changing purpose closes an already displayed review before another Start', async () => {
@@ -290,7 +290,8 @@ describe('shared-device Engine controls', () => {
     await review();
     const replacement = fixture(idle, 'preview'); rendered.rerender(view(replacement, 'account-one', 'preview'));
     await reviewClosed(); expect(api.start).not.toHaveBeenCalled(); expect(replacement.start).not.toHaveBeenCalled();
-    const dialog = await review(); expect(dialog.getByText('Setup choice: Preview.')).toBeTruthy();
+    const dialog = await review(); expect(dialog.getByText(/^Free space required:/)).toBeTruthy();
+    expect(replacement.review).toHaveBeenCalledOnce();
   });
   it('does not adopt a late status from the previous API or purpose', async () => {
     const api = fixture(); let resolve!: (value: EngineStatus) => void;
@@ -304,7 +305,7 @@ describe('shared-device Engine controls', () => {
   });
   it('preserves a servicing ownership fence when switching setup purpose and API', async () => {
     const api = fixture({ ...idle, state: 'recovery_pending', operation_id: 'b'.repeat(32) });
-    const rendered = render(view(api)); await screen.findByText(/Installation needs attention/);
+    const rendered = render(view(api)); await screen.findByText(/Setup needs attention/);
     const replacement = fixture(idle, 'preview'); rendered.rerender(view(replacement, 'account-one', 'preview'));
     await screen.findByText('Installation hasn’t started.');
     expect((screen.getByRole('button', { name: 'Review installation' }) as HTMLButtonElement).disabled).toBe(true);

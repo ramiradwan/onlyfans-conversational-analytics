@@ -135,8 +135,8 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
         {result && <Stack spacing={1.5} data-journey-state="questions.results" aria-live="polite">
-          <Typography variant="caption" color="text.secondary">Checked {formatMessageTime(result.checked_at)}. {activityResult ? 'Activity compared' : 'Follow-up checked'} through {formatMessageTime(result.question.cutoff)}.</Typography>
-          {result.question.selection_clipped_by_retention && <Alert severity="info">Only messages within the available 90-day analysis history were read.</Alert>}
+          <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(result.question.cutoff)}.</Typography>
+          {result.question.selection_clipped_by_retention && <Alert severity="info">Messages older than 90 days were not read.</Alert>}
           {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
           {undetermined > 0 && <Alert severity="warning" data-journey-state="questions.undetermined">
             {activityResult ? 'Activity' : result.question.plan.question === 'pricing_discussions.v1' ? 'Pricing status' : 'Reply status'} could not be determined for {undetermined} {undetermined === 1 ? 'conversation.' : 'conversations.'} Only confirmed matches are counted.
@@ -146,7 +146,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
               ? 'There is too little saved history to compare these weeks.'
               : undetermined > 0 ? 'No confirmed matches.' : 'No matches in the messages read.'}
           </Typography>}
-          {result.page.truncated && <Alert severity="warning">Only part of the data was read. This is not a complete result.</Alert>}
+          {result.page.truncated && <Alert severity="warning">Only some messages were read. These results are not complete.</Alert>}
           {result.page.rows.length > 0 && <>
             <Typography variant="subtitle2">{result.page.total_matching_conversations ?? result.page.rows.length} {result.page.total_matching_conversations == null
               ? result.page.rows.length === 1 ? 'match on this page' : 'matches on this page'

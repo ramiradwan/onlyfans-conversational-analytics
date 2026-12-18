@@ -31,7 +31,7 @@ function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () =>
 async function run() {
   await waitFor(() => expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Run question' }));
-  await screen.findByText(/Checked /);
+  await screen.findByText(/^Messages up to /);
 }
 describe('Conversation questions', () => {
   it('announces checking a question only once', async () => {

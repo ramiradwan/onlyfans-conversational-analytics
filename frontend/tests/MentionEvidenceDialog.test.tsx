@@ -22,10 +22,11 @@ it('opens saved context and renders its cited highlight and retained-history ind
     expect(scroll).toHaveBeenCalledWith({ block: 'center' });
   } finally { HTMLElement.prototype.scrollIntoView = original; }
   expect(screen.queryByRole('button', { name: 'Show surrounding messages' })).toBeNull();
-  expect(screen.getByText(/Checked against the saved message/).textContent).not.toContain(';');
+  expect(screen.queryByText(/Checked against the saved message/)).toBeNull();
+  expect(screen.queryByText(/messages after this|Later messages not shown/)).toBeNull();
   expect(screen.getByText(/Some messages may be missing/)).toBeTruthy();
   const neighborhood = screen.getByLabelText('Surrounding saved messages');
-  expect(within(neighborhood).getByText('More saved messages before this.')).toBeTruthy();
+  expect(within(neighborhood).getByText('Earlier messages not shown.')).toBeTruthy();
   expect(neighborhood.closest('[tabindex]')?.getAttribute('tabindex')).toBe('0');
   const label = within(neighborhood).getByText(/^This quote · Received · /);
   expect(screen.getByText(/^Received · /).textContent).toBe(label.textContent?.replace('This quote · ', ''));

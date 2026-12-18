@@ -105,6 +105,41 @@ async function until(check: () => void, limit = 3000) {
 }
 
 describe('saved report progress', () => {
+  const pausedReport = { ...progress, mode: 'paused' as const, pending: 1, running: 0 };
+  it('names the paused report in the progress heading', async () => {
+    open(pausedReport);
+    await until(() => expect(document.querySelector('.recurring-progress h2')?.textContent).toBe('Report paused'));
+  });
+  it('keeps the report pause explicit while the download is also paused', async () => {
+    open(pausedReport, 'card', 'paused');
+    const card = await screen.findByRole('region', { name: 'Report paused' });
+    expect(within(card).getByRole('status').textContent).toBe('Report paused');
+    expect(within(card).getByText('Download paused')).toBeTruthy();
+    expect(card.querySelector('footer')?.textContent).toBe('');
+  });
+  it('names the paused report on the dashboard', async () => {
+    open(pausedReport, 'overview');
+    const row = await screen.findByRole('region', { name: 'Report preparation' });
+    expect(within(row).getByRole('status').textContent).toBe('Report paused');
+  });
+  it.each([false, true])('announces the paused report with scan complete %s', async scan_complete => {
+    open({ ...pausedReport, scan_complete });
+    await until(() => expect(document.querySelector('.recurring-progress [role="status"]')?.textContent).toBe('Report paused'));
+  });
+  it.each(['missing', 'installed', 'unavailable', 'paused', 'interrupted'] as const)('leaves the waiting footer empty for %s', async phase => {
+    open(progress, 'card', phase);
+    await screen.findByRole('list', { name: 'Progress' });
+    const footer = document.querySelector('.recurring-progress footer')!;
+    expect(footer.textContent).not.toContain('This updates by itself');
+    expect(footer.textContent?.trim()).toBe('');
+  });
+  it.each(['missing', 'ready'] as const)('leaves the waiting footer empty on uncertain access with %s files', async phase => {
+    const hook = captureReport();
+    open(pausedReport);
+    await until(() => expect(hook.value?.current).toBeTruthy());
+    const frame = reportProgressPresentation({ phase, operation: null }, hook.value!, true);
+    expect(frame.footer?.title).toBe('');
+  });
   it('combines completed setup and avoids an unexplained pause or estimate', async () => {
     const paused = { ...progress, mode: 'paused' as const, pending: 1, running: 0 };
     const hook = captureReport();
@@ -119,7 +154,7 @@ describe('saved report progress', () => {
     expect(steps.getByText('Ready')).toBeTruthy();
     expect(screen.queryByText(/Processing is paused/i)).toBeNull();
     expect(screen.queryByText(/updates by itself/i)).toBeNull();
-    expect(screen.getByText('See processing settings below')).toBeTruthy();
+    expect(screen.getByText('See Full report processing below.')).toBeTruthy();
   });
   it.each(['paused', 'interrupted'] as const)('keeps access visible when the download is %s', async phase => {
     open(progress, 'card', phase);
@@ -565,7 +600,7 @@ function workspace(reply: () => Response | Promise<Response>,
   return { fetcher, reads: () => fetcher.mock.calls.filter(([input]) => input === progressPath).length,
     root: () => screen.getByRole('tabpanel').firstElementChild as HTMLElement };
 }
-const controls = () => screen.queryByRole('region', { name: 'Analysis files for recurring mentions' });
+const controls = () => screen.queryByRole('region', { name: 'Download for your report' });
 
 // Lets queued work finish without moving fake timers.
 async function settle() {
@@ -606,7 +641,7 @@ async function enrollable() {
   vi.spyOn(textAnalysisApi, 'retained').mockImplementation(async (kind, key) => journal.get(`${kind}:${key}`) ?? null);
   const x = workspace(() => view.current.enrollment_id ? Response.json({ ...progress, account_ref: accountRef, profile_sha256: sha })
     : new Response(null, { status: 404 }), { account, sha });
-  await until(() => screen.getByText('Processing: not enrolled.'));
+  await until(() => screen.getByText('Not enrolled'));
   await until(() => expect(x.reads()).toBe(1));
   return x;
 }
@@ -632,13 +667,13 @@ describe('recurring mentions workspace', () => {
     const command = vi.spyOn(nlpDependenciesApi, 'command').mockResolvedValue({ operation: null, status: files });
     workspace(() => Response.json(progress), { files: Promise.resolve(files) });
     const card = await screen.findByRole('region', { name: 'Download paused' });
-    const filesPanel = await screen.findByRole('region', { name: 'Analysis files for recurring mentions' });
+    const filesPanel = await screen.findByRole('region', { name: 'Download for your report' });
     const resume = await within(filesPanel).findByRole('button', { name: 'Resume download' });
     expect(within(card).getByText('250 MB of 2 GB saved')).toBeTruthy();
     expect(within(filesPanel).getByRole('button', { name: 'Cancel download' }).parentElement).toBe(resume.parentElement);
     const live = Array.from(document.querySelectorAll('[role="status"], [aria-live="polite"]')).filter(node => node.textContent?.includes('Download paused'));
     expect(live).toHaveLength(1);
-    expect(screen.getByText('Download paused. 1 verified file retained.')).toBeTruthy();
+    expect(screen.getByText('Download paused.')).toBeTruthy();
     expect(within(card).queryByText('This updates by itself')).toBeNull();
     fireEvent.click(resume);
     expect(command).toHaveBeenCalledWith({ action: 'resume', operation_id: paused.id }, expect.any(AbortSignal));
@@ -658,9 +693,9 @@ describe('recurring mentions workspace', () => {
     const access = vi.mocked(reportHooks.useRecurringAccess);
     access.mockReturnValue({ ...access.mock.results[0].value, uncertain: true });
     act(() => { analyticsStore.setState(({ state }) => ({ state: { ...state } })); });
-    await screen.findByRole('button', { name: 'Retry access check' });
+    await screen.findByRole('button', { name: 'Try again' });
     expect(screen.queryByText(/Resume download/)).toBeNull();
-    expect(screen.getByText('Check report access below')).toBeTruthy();
+    expect(document.querySelector('.recurring-progress footer')?.textContent).toBe('');
     expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Recurring mentions' }));
   });
 
@@ -681,7 +716,7 @@ describe('recurring mentions workspace', () => {
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
     const tab = await screen.findByRole('tab', { name: 'Recurring mentions', selected: true });
     if (failed) {
-      const retry = screen.getByRole('button', { name: 'Retry access check' });
+      const retry = screen.getByRole('button', { name: 'Try again' });
       failed = false;
       retry.focus();
       fireEvent.click(retry);
@@ -692,7 +727,7 @@ describe('recurring mentions workspace', () => {
       fireEvent.focus(window);
       await settle();
       expect(tab.isConnected).toBe(false);
-      expect(screen.queryByText('Retry access check')).toBeNull();
+      expect(screen.queryByText('Try again')).toBeNull();
     }
   });
 
@@ -728,7 +763,7 @@ describe('recurring mentions workspace', () => {
     expect(saved.isConnected).toBe(true);
     expect(document.activeElement).toBe(saved);
     expect(controls()).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry access check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await until(() => expect(controls()).toBeTruthy());
     expect(saved.isConnected).toBe(true);
     fireEvent.focus(window);
@@ -766,7 +801,7 @@ describe('recurring mentions workspace', () => {
     const x = workspace(() => new Promise<Response>(() => {}));
     await waitFor(() => expect(x.reads()).toBe(1));
     expect(screen.getByRole('tab', { name: 'Recurring mentions' }).getAttribute('aria-selected')).toBe('true');
-    expect(x.root().contains(screen.getByText('Analysis files for recurring mentions'))).toBe(true);
+    expect(x.root().contains(screen.getByText('Download for your report'))).toBe(true);
     expect(controls()).toBeNull();
     expect(getComputedStyle(x.root()).visibility).toBe('hidden');
   });
@@ -881,7 +916,7 @@ describe('recurring mentions workspace', () => {
     await until(() => screen.getByRole('dialog', { name: 'Review processing change' }));
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Review processing change' }))
       .getByRole('button', { name: 'Confirm processing change' }));
-    await until(() => screen.getByText('Processing: enabled.'));
+    await until(() => screen.getByText('Enabled'));
     // No timer has moved, so the 8-second poll can't have run.
     await settle();
     expect(x.reads()).toBe(2);

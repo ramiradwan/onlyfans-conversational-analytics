@@ -120,7 +120,8 @@ describe('Text analysis preview controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
     const dialog = await screen.findByRole('dialog', { name: 'Review installation' });
     expect(dialog.querySelector('[data-journey-state="textanalysis.engine_review"]')).toBeTruthy();
-    expect(within(dialog).getByText('Setup choice: Preview.')).toBeTruthy();
+    expect(within(dialog).getByText(/^Free space required:/)).toBeTruthy();
+    expect(within(dialog).queryByText(/^Setup choice:/)).toBeNull();
     expect(engine.start).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Install text analysis' }));
     await waitFor(() => expect(engine.start).toHaveBeenCalledExactlyOnceWith(engine.quote.review_digest, expect.any(AbortSignal)));
@@ -167,9 +168,9 @@ describe('Text analysis preview controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Prepare preview scope' }));
     await screen.findByText('Original preview: ready for confirmation.');
     expect(screen.getByText('Frozen sample: 1 messages, up to 32, received and sent.')).toBeTruthy();
-    expect(screen.getByText(/Period checked/)).toBeTruthy();
+    expect(screen.getByText(/^Messages from /)).toBeTruthy();
     expect(screen.getByText('Supported language: English. Tasks: Topics, Exact mentions.')).toBeTruthy();
-    expect(screen.getByText(/Analysis hasn’t started/)).toBeTruthy();
+    expect(screen.getByText(/Confirm to start the preview with these messages/)).toBeTruthy();
     expect(document.querySelector('[data-journey-state="textanalysis.preview_scope"]')).toBeTruthy();
     expect(x.api.prepare).toHaveBeenCalledOnce(); expect(x.api.confirm).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm original preview' }));
@@ -247,7 +248,7 @@ describe('Text analysis preview controls', () => {
     expect(within(topic).getByText('+0 additional topic categories in the sample read in full.')).toBeTruthy();
     expect(within(mention).getByText('+0 additional mention categories in the sample read in full.')).toBeTruthy();
     expect(result.getAllByText('Display label unavailable. Showing the original category ID.')).toHaveLength(2);
-    expect(result.getAllByText(/Eligible: 1 · Fully read: 1 · Partial: 0/)).toHaveLength(2);
+    expect(result.getAllByText('1 of 1 messages fully read.')).toHaveLength(2);
     expect(result.getByText(/Topics and literal mentions do not establish requests/)).toBeTruthy();
     expect(document.querySelector('[data-journey-state="textanalysis.preview_results"]')).toBeTruthy();
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
@@ -257,23 +258,38 @@ describe('Text analysis preview controls', () => {
     expect(copy).not.toContain(savedExample.output.spec_sha256); expect(copy).not.toContain('compact_jws');
   });
 
+  it('keeps failed reads visible instead of reporting only the completed count', async () => {
+    const x = fixture();
+    x.api.saved.mockImplementation(async id => {
+      const preview = await parseSavedPreview(clone(savedExample), id);
+      const task = preview.output.tasks[0]!;
+      return { ...preview, output: { ...preview.output, tasks: [{ ...task, eligible: 2, failed: 1 }] } };
+    });
+    render(x.view());
+    const result = within(await openSaved());
+    expect(result.getByText(/Failed: 1/)).toBeTruthy();
+    expect(result.queryByText('1 of 2 messages fully read.')).toBeNull();
+  });
+
   it('qualifies partial mention support and omits only its unresolved additional-category total', async () => {
     const x = fixture(true); render(x.view()); const result = within(await openSaved());
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
     expect(mention.getByText('1 supporting conversations · 1 distinct messages · 1 exact occurrences.')).toBeTruthy();
     expect(mention.getByText('Complete / partial supporting messages: 0 / 1.')).toBeTruthy();
     expect(mention.getByText('Not all messages were fully read.')).toBeTruthy();
-    expect(result.getByText('Ranked across the whole sample.')).toBeTruthy();
-    expect(mention.getByText('Share of fully read messages: Unavailable. This share measures how often the result appears.')).toBeTruthy();
+    expect(result.queryByText('Ranked across the whole sample.')).toBeNull();
+    expect(result.getAllByText('Not all messages were fully read.')).toHaveLength(1);
+    expect(mention.queryByText(/fully read messages|Share of/)).toBeNull();
+    expect(result.getByText('In 100% of fully read messages.')).toBeTruthy();
     expect(mention.queryByText(/additional mention categories/)).toBeNull();
     expect(result.getByText('+0 additional topic categories in the sample read in full.')).toBeTruthy();
-    expect(result.getByText(/Eligible: 1 · Fully read: 0 · Partial: 1/)).toBeTruthy();
+    expect(result.getByText('0 of 1 messages fully read.')).toBeTruthy();
   });
 
   it('opens each repeated Unicode occurrence with its exact source reference and UTF16 highlight', async () => {
     const x = fixture(); render(x.view()); const result = within(await openSaved());
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
-    fireEvent.click(mention.getByRole('button', { name: /Open occurrence evidence 1/ }));
+    fireEvent.click(mention.getByRole('button', { name: /Open quote 1/ }));
     let dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 ');
@@ -281,7 +297,7 @@ describe('Text analysis preview controls', () => {
     expect(x.api.evidence.mock.calls[0][1].span).toEqual({ start: 2, end: 6 });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    fireEvent.click(mention.getByRole('button', { name: /Open occurrence evidence 2/ }));
+    fireEvent.click(mention.getByRole('button', { name: /Open quote 2/ }));
     dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 echo ');
@@ -294,7 +310,7 @@ describe('Text analysis preview controls', () => {
     const x = fixture();
     x.api.saved.mockImplementation(async (id) => parseSavedPreview(recurringExample, id));
     render(x.view(ACCOUNT, { recurringProfile: recurringExample.disclosure.profile_sha256, canPrepare: false }));
-    expect(screen.getByText(/Capitalization can vary, and quotes keep the original spelling/)).toBeTruthy();
+    expect(screen.getByText('See a phrase that at least two fans used.')).toBeTruthy();
     const result = within(await openSaved());
     const summary = within(result.getByRole('region', { name: 'Recurring mention preview' }));
     expect(summary.getByRole('heading', { name: 'echo' })).toBeTruthy();
@@ -336,7 +352,7 @@ describe('Text analysis preview controls', () => {
 
   it.each(['account', 'same_account_session', 'role'] as const)('clears saved output and evidence when %s changes', async (change) => {
     const x = fixture(), rendered = render(x.view()); const result = within(await openSaved());
-    fireEvent.click(result.getByRole('button', { name: /Open message evidence 1/ }));
+    fireEvent.click(within(result.getByRole('region', { name: 'Preview topic winner' })).getByRole('button', { name: /Open quote 1/ }));
     await screen.findByRole('dialog', { name: 'Saved message' });
     act(() => {
       if (change === 'account') connect(x.transport, 'other-account', '2');

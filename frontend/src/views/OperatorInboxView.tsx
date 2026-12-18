@@ -160,7 +160,7 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
       ? null
       : {
           detail: 'Recent conversations are shown.',
-          severity: 'info',
+          severity: state.session ? 'warning' : 'info',
           title: state.coverage.reason === 'consent_revoked'
             ? 'Message history is off'
             : 'History not started',
@@ -172,7 +172,7 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
         state.coverage.phase === 'paused' && state.coverage.reason === 'history_sync_paused'
           ? 'Older messages may be missing. Resume history sync in Settings.'
           : 'Older messages may be missing.',
-      severity: 'info',
+      severity: state.coverage.phase === 'blocked' || state.coverage.phase === 'paused' ? 'warning' : 'info',
       title: state.coverage.reason === 'consent_revoked'
         ? 'Message history is off'
         : state.coverage.phase === 'paused' && state.coverage.reason === 'history_sync_paused'

@@ -35,8 +35,7 @@ function Scope({ scope, disclosure }: Pick<SavedPreview, 'scope' | 'disclosure'>
     {scope.directions === 'inbound'
       ? <Typography variant="body2">This preview covers {number.format(scope.source_count)} received messages. It can examine up to {scope.message_cap}.</Typography>
       : <Typography variant="body2">Frozen sample: {scope.source_count} messages, up to {scope.message_cap}, received and sent.</Typography>}
-    <Typography variant="body2" sx={{ color: 'text.secondary' }}>Period checked · {formatDateLabel(scope.lower_exclusive)} – {formatDateLabel(scope.cutoff)}. The sample uses the most recent messages that qualify.</Typography>
-    <Typography variant="body2" sx={{ color: 'text.secondary' }}>Selected message dates: {scope.earliest === null ? 'No eligible messages' : `${formatDateLabel(scope.earliest)} – ${formatDateLabel(scope.latest!)}`}.</Typography>
+    <Typography variant="body2" sx={{ color: 'text.secondary' }}>{scope.earliest === null ? 'No messages to preview.' : `Messages from ${formatDateLabel(scope.earliest)} – ${formatDateLabel(scope.latest!)}.`}</Typography>
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Supported language: {disclosure.languages.map((language) => language === 'en' ? 'English' : language).join(', ')}. Tasks: {disclosure.tasks.map((task) => taskLabel(task.task)).join(', ')}.</Typography>
   </Stack>;
 }
@@ -80,14 +79,14 @@ function Summary({ item, offset, onPage, onSource }: { item: PreviewSummary; off
     {item.label.label_status === 'id_only' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Display label unavailable. Showing the original category ID.</Typography>}
     <Typography variant="body2">{number.format(item.supporting_conversations)} supporting conversations · {number.format(item.supporting_messages)} distinct messages{mentions && ` · ${number.format(item.occurrences)} exact occurrences`}.</Typography>
     <Typography variant="body2" sx={{ color: 'text.secondary' }}>Complete / partial supporting messages: {item.complete_supporting_messages} / {item.partial_supporting_messages}.</Typography>
-    <Typography variant="caption" sx={{ color: 'text.secondary' }}>{item.ranking_scope === 'frozen_scope' ? 'Ranked across the whole sample.' : 'Not all messages were fully read.'}</Typography>
+    {item.ranking_scope === 'assessed_portion' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Not all messages were fully read.</Typography>}
     {item.additional_categories !== null && <Typography variant="caption" sx={{ color: 'text.secondary' }}>+{item.additional_categories} additional {mentions ? 'mention' : 'topic'} categories in the sample read in full.</Typography>}
-    <Typography variant="caption" sx={{ color: 'text.secondary' }}>Share of fully read messages: {item.share_of_complete_messages === null ? 'Unavailable' : `${number.format(item.share_of_complete_messages * 100)}%`}. This share measures how often the result appears.</Typography>
+    {item.share_of_complete_messages !== null && <Typography variant="caption" sx={{ color: 'text.secondary' }}>In {number.format(item.share_of_complete_messages * 100)}% of fully read messages.</Typography>}
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Shown evidence {offset + 1}–{end} of {item.evidence.length}. All retained references belong to this shown category.</Typography>
     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
       {item.evidence.slice(offset, end).map((entry, index) => <Button key={`${entry.ordinal}:${entry.reference.span?.start ?? 'message'}:${entry.reference.span?.end ?? 'message'}`}
         size="small" variant="outlined"
-        onClick={() => onSource(entry.reference)}>Open {mentions ? 'occurrence' : 'message'} evidence {offset + index + 1} · {entry.assessment} · {formatMessageTime(entry.reference.sent_at)}</Button>)}
+        onClick={() => onSource(entry.reference)}>Open quote {offset + index + 1} · {formatMessageTime(entry.reference.sent_at)}</Button>)}
     </Stack>
     <Stack direction="row" spacing={1}>
       <Button size="small" variant="outlined" disabled={offset === 0} onClick={() => onPage(Math.max(0, offset - 50))}>Previous evidence</Button>
@@ -135,16 +134,16 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
     <Panel component="section" aria-label="Text analysis previews">
       <SectionHeader
         title={recurringProfile ? 'Preview recurring mentions' : 'Text analysis previews'}
-        summary={recurringProfile ? 'See a phrase used by at least two fans. Capitalization can vary, and quotes keep the original spelling. Review the message sample before starting.' : 'Review the selected messages before starting a preview. Opening a saved preview won’t run another analysis or download files.'}
+        summary={recurringProfile ? 'See a phrase that at least two fans used.' : 'See a preview from your recent messages.'}
       />
       <Stack spacing={1.75} sx={{ minWidth: 0, overflowWrap: 'anywhere' }} data-journey-state="textanalysis.preview_controls">
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.refresh()}>Check retained previews</Button>
         </Stack>
-        <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', color: 'text.secondary' }}>{state.busy && 'Checking preview state…'}</Typography>
+        <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', color: 'text.secondary' }}>{state.busy && 'Checking…'}</Typography>
         {state.message && <Alert severity="info">{state.message}</Alert>}
-        {state.recoveryOverflow && <Alert severity="warning">Too many earlier requests still need checking. You can’t start a new preview yet.</Alert>}
-        {state.recoveryConflict && <Alert severity="warning">We couldn’t confirm what the earlier request covered. You can’t start a new preview yet.</Alert>}
+        {state.recoveryOverflow && <Alert severity="warning">Earlier previews still need checking. You can’t start a new one yet.</Alert>}
+        {state.recoveryConflict && <Alert severity="warning">We couldn’t check an earlier preview. You can’t start a new one yet.</Alert>}
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ alignItems: { sm: 'center' }, flexWrap: 'wrap' }} useFlexGap>
           {!recurringProfile && <TextField select size="small" label="Approved preview profile" value={selected} onChange={(event) => setSelected(event.target.value)} sx={{ minWidth: 0, width: '100%', maxWidth: 360 }}>
             <MenuItem value="">Choose a profile</MenuItem>
@@ -155,13 +154,13 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
             {recurringProfile ? 'Review preview sample' : 'Prepare preview scope'}
           </Button>
         </Stack>
-        {(!profile?.installed || !profile.prepared) && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Finish setup and prepare the analysis files for a new preview. You can still open saved results.</Typography>}
+        {(!profile?.installed || !profile.prepared) && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Finish setup to start a new preview.</Typography>}
         {outcome && <Stack spacing={1} aria-label="Original preview request" sx={{ bgcolor: 'surface.subtle', border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 2 }}>
           <Typography variant="subtitle2">Original preview: {({ prepared: 'ready for confirmation', pending: 'pending', running: 'running', committed: 'saved', failed: 'completed without shown output', result_deleted: 'result erased' })[outcome.receipt.state]}.</Typography>
           {outcome.scope && outcome.disclosure && <Scope scope={outcome.scope} disclosure={outcome.disclosure} />}
           {!outcome.detailed_scope_available && <Typography variant="body2" sx={{ color: 'text.secondary' }}>Detailed original scope has been erased. This request cannot select another sample.</Typography>}
           {outcome.receipt.state === 'prepared' && <>
-            <Typography variant="body2" sx={{ color: 'text.secondary' }}>Analysis hasn’t started. Confirm to use these messages and the original settings.</Typography>
+            <Typography variant="body2" sx={{ color: 'text.secondary' }}>Confirm to start the preview with these messages.</Typography>
             <Stack direction="row" spacing={1}>
               <Button size="small" variant="contained" disabled={state.busy || unresolved || Boolean(state.message) || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !outcome.confirmation} onClick={() => void store.actions.confirm()}>Confirm original preview</Button>
             </Stack>
@@ -183,7 +182,6 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
         {state.nextIntent && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(state.nextIntent!)}>Next retained preview requests</Button>}
         <Stack spacing={0.5} sx={{ pt: 0.5 }}>
           <Typography component="h3" variant="subtitle2">Saved preview results</Typography>
-          <Typography variant="body2" sx={{ color: 'text.secondary' }}>When you open a result, the app checks that this account can still read the original messages. You don’t need to set up a new analysis.</Typography>
         </Stack>
         {state.savedIds.length > 0 && (
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
@@ -196,7 +194,10 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
           <Scope scope={state.saved.scope} disclosure={state.saved.disclosure} />
           {state.saved.output.tasks.map((task) => <Stack key={task.task} spacing={0.5}>
             <Typography component="h3" variant="subtitle2">{taskLabel(task.task)} examination</Typography>
-            <Typography variant="body2" sx={{ color: 'text.secondary' }}>Eligible: {task.eligible} · Fully read: {task.assessed} · Partial: {task.partial} · Uncertain: {task.uncertain} · Unsupported: {task.unsupported} · Failed: {task.failed} · Unprocessed: {task.unprocessed}.</Typography>
+            <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+              {task.failed > 0 ? <>Eligible: {task.eligible} · Fully read: {task.assessed} · Partial: {task.partial} · Uncertain: {task.uncertain} · Unsupported: {task.unsupported} · Failed: {task.failed} · Unprocessed: {task.unprocessed}.</>
+                : <>{number.format(task.assessed)} of {number.format(task.eligible)} messages fully read.</>}
+            </Typography>
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>Uncertain, unsupported and unprocessed messages do not establish absence.</Typography>
             {!state.saved!.output.summaries.some((item) => item.kind === 'recurring_mention' ? task.task === 'concept_mentions' : item.label.task_contract === `${task.task}.v1`) && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No showable category is retained for this task. Check its examination coverage.</Typography>}
           </Stack>)}

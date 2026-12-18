@@ -39,11 +39,12 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
   // Progress needs an enabled or paused enrollment. Without verified progress, a failed read shows its error.
   if (!report.current && report.kind !== 'error') return null;
   const meter = summary.meter.progress;
-  const caption = [summary.liveStatus, meter ? summary.meter.label.replace(/ messages$/u, '') : null,
+  const paused = report.current?.mode === 'paused';
+  const caption = [paused ? null : summary.liveStatus, meter ? summary.meter.label.replace(/ messages$/u, '') : null,
     summary.footer?.estimated ? summary.footer.title : null].filter(Boolean).join(' · ');
   return <Panel component="section" aria-label="Report preparation" sx={{ mt: 2.5, gap: 1 }}>
     <Stack direction="row" sx={{ alignItems: 'baseline', justifyContent: 'space-between', gap: 1 }}>
-      <Typography variant="subtitle2" role="status" aria-live="polite" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{startup ?? (report.complete ? 'Full report ready' : report.kind === 'error' || report.current?.mode === 'paused' ? 'Report progress' : 'Making your full report')}</Typography>
+      <Typography variant="subtitle2" role="status" aria-live="polite" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{startup ?? (paused ? 'Report paused' : report.complete ? 'Full report ready' : report.kind === 'error' ? 'Report progress' : 'Making your full report')}</Typography>
       <Button component={RouterLink} endIcon={<ArrowForwardIcon />} size="small" sx={{ whiteSpace: 'nowrap', flexShrink: 0 }} to="/analytics#recurring-report">{report.complete ? 'Open report' : 'View progress'}</Button>
     </Stack>
     {!report.complete && report.current && <LinearProgress aria-label="Report preparation" variant={meter && meter.total > 0 ? 'determinate' : 'indeterminate'}

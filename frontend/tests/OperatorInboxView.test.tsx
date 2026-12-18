@@ -560,6 +560,22 @@ describe('OperatorInboxView projection reason presentation', () => {
 });
 
 describe('OperatorInboxView confirmed history phase', () => {
+  it('announces missing history in a live inbox without removing the conversation', async () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.acceptSession({ creator_account_id: ACCOUNT_ID, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    const recent = message('recent', 'History preview', AS_OF);
+    const ready = snapshot([conversation('history', 'History Fan', AS_OF, recent)]);
+    store.applySnapshot({ ...ready, coverage: { ...ready.coverage, phase: 'not_started', status: 'unknown',
+      generation_id: null, discovered_conversations: null, as_of: null, reason: null } });
+    renderInbox(store, apiFor({ history: page('history', [recent]) }));
+    expect(await screen.findByRole('article')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('History not started');
+    expect(screen.getByRole('button', { name: 'Inbox details' })).toBeTruthy();
+  });
+
+
   it.each([
     ['blocked', 'configuration_not_applied', 'History incomplete', false],
     ['not_started', 'configuration_not_applied', 'History not started', false],
@@ -638,6 +654,12 @@ it('shows saved subjects without graph insights and advances by the returned cur
     renderInbox(store, apiFor({ alice: page('alice', []) }), true);
     const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
     expect(await within(subjects).findByRole('heading', { name: 'Custom video' })).toBeTruthy();
+    const { formatDateLabel } = await import('../src/analytics/formatAnalytics');
+    const day = formatDateLabel(AS_OF);
+    expect(within(subjects).getByText(/^1 time · last /u).textContent).toBe('1 time · last ' + day);
+    const quote = within(subjects).getByRole('button', { name: /^Custom video ·/u });
+    expect(quote.textContent).toBe('Custom video · ' + day);
+    expect(quote.getAttribute('aria-label')).toBe('Custom video · ' + day + ' · Quote 1');
     expect(within(subjects).getByRole('button', { name: /^Next from you after Custom video/ })).toBeTruthy();
     expect(await within(subjects).findByText('The next saved message.')).toBeTruthy();
     fireEvent.click(within(subjects).getByRole('button', { name: /^Next from you after Custom video/ }));

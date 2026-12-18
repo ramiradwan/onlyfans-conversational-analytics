@@ -33,8 +33,8 @@ function AfterAnalyticsOpen({ children, fallback }: { children: ReactNode; fallb
 
 function AccessRetry({ retry }: { retry: () => void }) {
   return <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-    <Typography variant="body2" role="status">We couldn’t confirm access to new reports.</Typography>
-    <Button size="small" onClick={retry}>Retry access check</Button>
+    <Typography variant="body2" role="status">We couldn’t check whether new reports are available.</Typography>
+    <Button size="small" onClick={retry}>Try again</Button>
   </Stack>;
 }
 
@@ -75,6 +75,7 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
         <TextAnalysisPreviews creatorAccountId={account} recurringProfile={access.profile_sha256} canPrepare={access.can_preview}
           onPreviewShown={checkAccess} modelPrepared={files.phase === 'ready'} engineApi={access.can_process ? moduleEngineAcquisitionApi : previewEngineAcquisitionApi} />
         <RecurringMentionsAcquisition kind="paid" scope={scope} account={account} canAcquire={access.can_purchase} acquired={access.can_process}
+          needsDownload={['missing', 'acquiring', 'paused', 'interrupted'].includes(files.phase)}
           onAdopt={checkAccess} />
         {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'}
           onEnrollmentChange={() => setEnrollment(value => value + 1)} />}

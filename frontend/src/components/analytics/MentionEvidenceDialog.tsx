@@ -40,20 +40,19 @@ export function MentionEvidenceDialog({ state, actions }: {
             {!state.sourceContext && <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
               {span ? <>{source.text.slice(0, span.start)}<mark>{source.text.slice(span.start, span.end)}</mark>{source.text.slice(span.end)}</> : source.text || 'This message has no text.'}
             </Box>}
-            <Typography variant="body2">Checked against the saved message when opened.{span && ' The highlight shows the exact phrase.'}</Typography>
             {actions.showContext && !state.sourceContext && <Button onClick={actions.showContext} disabled={state.contextLoading}>Show surrounding messages</Button>}
             {state.contextLoading && <Typography role="status">Opening nearby messages…</Typography>}
             {state.contextError && <Alert severity="warning">{state.contextError}</Alert>}
             {state.sourceContext && <Stack spacing={2} aria-label="Surrounding saved messages">
               <Typography variant="h6">Surrounding saved messages</Typography>
               <Typography variant="body2">Some messages may be missing.</Typography>
-              <Typography>{state.sourceContext.has_earlier_stored_items ? 'More saved messages before this.' : 'No more saved messages before this.'}</Typography>
+              {state.sourceContext.has_earlier_stored_items && <Typography>Earlier messages not shown.</Typography>}
               {state.sourceContext.items.map((item, index) => <Box key={item.reference.message_ref} ref={index === state.sourceContext!.anchor_index ? showCitation : undefined}
                 aria-current={index === state.sourceContext!.anchor_index ? 'true' : undefined} sx={{ p: 2, border: 1, borderColor: index === state.sourceContext!.anchor_index ? 'primary.main' : 'divider' }}>
                 <Typography variant="body2">{index === state.sourceContext!.anchor_index ? 'This quote · ' : ''}{item.direction === 'inbound' ? 'Received' : 'Sent'} · {formatMessageTime(item.reference.sent_at)}</Typography>
                 <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.browser_span ? <>{item.text.slice(0, item.browser_span.start)}<mark>{item.text.slice(item.browser_span.start, item.browser_span.end)}</mark>{item.text.slice(item.browser_span.end)}</> : item.text || 'This message has no text.'}</Typography>
               </Box>)}
-              <Typography>{state.sourceContext.has_later_stored_items ? 'More saved messages after this.' : 'No more saved messages after this.'}</Typography>
+              {state.sourceContext.has_later_stored_items && <Typography>Later messages not shown.</Typography>}
             </Stack>}
           </Stack>}
         </Box>

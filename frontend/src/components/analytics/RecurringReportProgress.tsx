@@ -232,7 +232,7 @@ export function RecurringReportProgressCard({ scope, liveStatus, heading, steps,
       <EarlyFindings key={scope} findings={findings} totalFindings={totalFindings} findingSummary={findingSummary}
         onOpenPhrase={onOpenPhrase} onShowAll={onShowAll} />
     </div>
-    <footer className="recurring-progress__footer">
+    <footer className="recurring-progress__footer" data-empty={footer?.title === '' && !recovery || undefined}>
       <div>
         <strong>
           {footer?.estimated && <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -244,7 +244,7 @@ export function RecurringReportProgressCard({ scope, liveStatus, heading, steps,
         <p>{footer?.detail}</p>
       </div>
       <div>
-        <p>You can use the rest of the app meanwhile</p>
+        <p>{footer?.title !== '' && 'You can use the rest of the app meanwhile'}</p>
         {recovery && <button className="recurring-progress__action" type="button" onClick={recovery.run}>{recovery.label}</button>}
       </div>
     </footer>

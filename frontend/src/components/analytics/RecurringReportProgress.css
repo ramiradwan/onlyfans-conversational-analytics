@@ -126,6 +126,8 @@
   height: 8px;
 }
 
+.recurring-progress__meter-track-slot:empty { display: none; }
+
 .recurring-progress__meter-track {
   overflow: hidden;
   border-radius: 4px;
@@ -155,14 +157,15 @@
 }
 
 .recurring-progress :is(.recurring-progress__steps, .recurring-progress__findings) { list-style: none; }
-.recurring-progress__steps { min-height: 280px; }
+.recurring-progress__steps { display: flex; flex-direction: column; min-height: 240px; }
 .recurring-progress__steps li {
   position: relative;
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
   align-items: start;
   column-gap: 12px;
-  min-height: 56px;
+  flex: 1 0 auto;
+  min-height: 44px;
 }
 
 .recurring-progress__steps li:not(:last-child)::after {
@@ -206,7 +209,6 @@
 }
 
 .recurring-progress__step-copy p {
-  min-height: 20px;
   color: var(--rp-muted);
   font-size: 13px;
   line-height: 20px;
@@ -331,8 +333,10 @@
   border-top: 1px solid var(--rp-line);
 }
 
+.recurring-progress__footer[data-empty] { border-color: transparent; }
 .recurring-progress__footer strong {
   display: flex;
+  min-height: 22px;
   align-items: center;
   gap: 8px;
   font-weight: 650;
@@ -368,7 +372,9 @@
 }
 
 @container (max-width: 280px) {
-  .recurring-progress__steps { min-height: 292px; }
+  .recurring-progress__meter { min-height: 77px; }
+  .recurring-progress__steps { min-height: 248px; }
+  .recurring-progress__footer > div:last-child p { min-height: 40px; }
 }
 
 @container (max-width: 650px) {

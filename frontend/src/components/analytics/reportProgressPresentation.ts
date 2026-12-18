@@ -19,13 +19,14 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
     finish: step('next', 'Finishing your report'),
   };
   const paused = current?.mode === 'paused';
-  const heading = files.phase === 'paused' ? 'Download paused' : paused ? 'Report progress' : undefined;
-  const footer = { title: paused ? 'See processing settings below' : 'This updates by itself', detail: '', estimated: false };
-  let meter: Frame['meter'] = { label: paused ? 'Analysis files are needed for processing' : 'Reading starts after the analysis files are ready' };
+  const heading = paused ? 'Report paused' : files.phase === 'paused' ? 'Download paused' : undefined;
+  const footer = { title: paused ? 'See Full report processing below.' : 'This updates by itself', detail: '', estimated: false };
+  let meter: Frame['meter'] = { label: paused && files.phase === 'missing' ? 'The report needs its download first.'
+    : paused ? 'Analysis files are needed for processing' : 'Reading starts after the analysis files are ready' };
   if (files.phase !== 'ready') {
     const op = files.operation;
-    if (files.phase !== 'checking' && files.phase !== 'acquiring' && !op?.retry_scheduled) {
-      footer.title = 'See analysis files below';
+    if (files.phase !== 'checking' && files.phase !== 'acquiring' && !(files.phase === 'interrupted' && op?.retry_scheduled)) {
+      footer.title = '';
     }
     const bytes = op?.saved_bytes == null ? '' : op.total_bytes == null
       ? `${formatFileSize(op.saved_bytes)} saved` : `${formatFileSize(op.saved_bytes)} of ${formatFileSize(op.total_bytes)} saved`;
@@ -34,7 +35,7 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
       acquiring: step('current', 'Downloading the analysis files', 'Needed before reading starts'),
       interrupted: step('waiting', 'Download interrupted', op?.retry_scheduled ? 'The app keeps trying by itself'
         : op?.transfer_issue === 'disk_space' ? 'Free some space, then select Resume download.' : 'Select Resume download to try again.'),
-      paused: step('waiting', 'Analysis files', 'Select Resume download below.'),
+      paused: step('waiting', paused ? 'Download paused' : 'Analysis files', 'Select Resume download below.'),
       missing: step('waiting', 'Get the analysis files', 'Review the download below.'),
       installed: step('waiting', 'Prepare the analysis files', 'Select Prepare files to continue.'),
       unavailable: step('waiting', 'Analysis files unavailable', 'Check the file status below.'),
@@ -42,12 +43,12 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
     steps.files = states[files.phase];
     if (uncertain) {
       steps.files.detail = undefined;
-      footer.title = 'Check report access below';
+      footer.title = '';
     }
     if (bytes) meter = { label: bytes };
-    return { heading, steps, meter, footer, liveStatus: files.phase === 'paused' ? 'Download paused' : steps.files.label };
+    return { heading, steps, meter, footer, liveStatus: heading ?? steps.files.label };
   }
-  if (uncertain && paused) footer.title = 'Check report access below';
+  if (uncertain && paused) footer.title = '';
   steps.files = step('done', 'Analysis files ready');
   if (!current) {
     const label = kind === 'denied' ? 'Check your access to this report' : kind === 'error'
@@ -66,7 +67,7 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
         [`${n(current.assessed)} read so far`, details].filter(Boolean).join(' · '));
     }
     return { heading, steps, meter: { value: n(read), label: 'messages read so far', hint: 'The total shows once every message is found' },
-      footer, liveStatus: steps.scan.label };
+      footer, liveStatus: heading ?? steps.scan.label };
   }
   steps.scan = step('done', `Found ${n(current.discovered)} fan ${current.discovered === 1 ? 'message' : 'messages'}`);
   const processed = read + current.unreadable;
@@ -96,5 +97,5 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
     footer.detail = lostEstimate ? 'Time left shows again once the app has measured its speed.'
       : 'Time left shows once the app has measured its speed.';
   }
-  return { heading, steps, meter, footer, liveStatus: terminal ? steps.finish.label : steps.read.label };
+  return { heading, steps, meter, footer, liveStatus: heading ?? (terminal ? steps.finish.label : steps.read.label) };
 }

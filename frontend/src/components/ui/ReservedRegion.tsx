@@ -70,7 +70,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
   const title = status?.replace(' ' + quitAndOpen, '') || notice?.title;
   const body = unavailable ? quitAndOpen : notice?.body;
   const { probe, overflow } = useContentFit(title);
-  const compact = unavailable || (overflow && shortStatus);
+  const compact = unavailable || overflow;
   const details = Boolean(body || notice?.details || (title && overflow));
   const open = Boolean(details && anchor);
   const fallback = useRef<HTMLDivElement>(null);
@@ -92,31 +92,41 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
       {copy}{notice?.details && <Typography variant="body2">{notice.details}</Typography>}
     </Alert>}
   </Box>;
-  return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }}>
-    {/* Leave room for the warning icon and Details when measuring the title. */}
-    <Box ref={probe} aria-hidden sx={unavailable ? { ...probeStyle, insetInlineEnd: '4.5rem' } : probeStyle}>
-      <Typography variant="body2" noWrap data-fit-text={title} sx={{ lineHeight: '1.25rem' }} />
+  const summary = status ? shortStatus : undefined;
+  const visibleTitle = <Typography variant="body2" aria-hidden={compact || undefined}
+    sx={{ display: 'flex', alignItems: 'center', height: '100%', minWidth: 0, lineHeight: '1.25rem', overflowWrap: 'anywhere' }}>
+    {overflow && title ? summary ?? <BoundedSummary text={title} maximum={title.length} /> : title}
+  </Typography>;
+  return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }} grow sx={{ containerType: 'inline-size' }}>
+    {/* Measure the text between the icon and the details action. */}
+    <Box ref={probe} aria-hidden sx={{ ...probeStyle,
+      insetInlineStart: unavailable || (notice && notice.severity !== 'info') ? 'calc(1rem + 4px)' : 0,
+      insetInlineEnd: body || notice?.details ? '3.25rem' : 0,
+    }}>
+      <Typography variant="body2" data-fit-text={title} sx={{ lineHeight: '1.25rem', overflowWrap: 'anywhere' }} />
     </Box>
+    {/* A narrow band reserves a second line even when empty. */}
     <Box data-region-content ref={fallback} tabIndex={-1} role="group" aria-label={label + ' updates'}
-      sx={{ display: 'flex', alignItems: 'center', height: '100%', gap: 1 }}>
-      <Box role="status" aria-live="polite" aria-atomic="true" sx={{ display: 'flex', alignItems: 'center', minWidth: 0, gap: 0.5, '&:empty': { mr: -1 } }}>
+      sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gridTemplateRows: 'minmax(0, 1fr)',
+        alignItems: 'center', columnGap: details ? 1 : 0, height: '1.25rem', '@container (max-width: 15rem)': { height: '2.5rem' } }}>
+      <Box role="status" aria-live="polite" aria-atomic="true" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', minWidth: 0, gap: 0.5 }}>
         {status ? <>
           {unavailable && <ErrorOutlineOutlined color="warning" aria-hidden sx={{ fontSize: '1rem' }} />}
           {compact && <VisuallyHidden>{status}</VisuallyHidden>}
-          <Typography variant="body2" aria-hidden={compact ? true : undefined} noWrap sx={{ lineHeight: '1.25rem' }}>
-            {compact ? unavailable && !overflow ? title : shortStatus ?? title : status}
-          </Typography>
+          {visibleTitle}
         </> : notice?.severity === 'info' && <>
-          <Typography variant="body2" noWrap sx={{ lineHeight: '1.25rem' }}>{title}</Typography>
-          {body && <VisuallyHidden>{body}</VisuallyHidden>}
+          {overflow && <VisuallyHidden>{title}</VisuallyHidden>}
+          {visibleTitle}
+          {body && body !== title && <VisuallyHidden>{body}</VisuallyHidden>}
         </>}
       </Box>
-      {!status && notice && notice.severity !== 'info' && <Box role="alert" sx={{ display: 'flex', alignItems: 'center', gap: 0.5, minWidth: 0 }}>
+      {!status && notice && notice.severity !== 'info' && <Box role="alert" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', gap: 0.5, minWidth: 0 }}>
         <ErrorOutlineOutlined color={notice.severity} aria-hidden sx={{ fontSize: '1rem' }} />
-        <Typography variant="body2" noWrap sx={{ lineHeight: '1.25rem' }}>{title}</Typography>
-        {body && <VisuallyHidden>{body}</VisuallyHidden>}
+        {overflow && <VisuallyHidden>{title}</VisuallyHidden>}
+        {visibleTitle}
+        {body && body !== title && <VisuallyHidden>{body}</VisuallyHidden>}
       </Box>}
-      {details && <Button size="small" aria-label={label + ' details'} aria-haspopup="dialog"
+      {details && <Button size="small" aria-label={label === 'Status' ? 'Show details' : label + ' details'} aria-haspopup="dialog"
         onFocus={() => { triggerFocused.current = true; }} onBlur={() => { triggerFocused.current = false; }} aria-expanded={open}
         aria-controls={open ? popover : undefined} onClick={event => setAnchor(event.currentTarget)}
         sx={{ p: 0, color: 'text.primary', textDecoration: 'underline', textUnderlineOffset: '0.18em', minWidth: 0, flex: 'none', lineHeight: '1.25rem' }}>Details</Button>}
@@ -124,7 +134,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
     <Popover id={popover} disableRestoreFocus={!details} open={open} anchorEl={anchor} onClose={() => setAnchor(null)} disableScrollLock
       anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
       slotProps={{ paper: { role: 'dialog', 'aria-label': 'Details', sx: { ...detailStyle, p: 2, width: '22rem' } } }}>
-      {(!body || (compact && overflow)) && <Typography variant="subtitle2">{title}</Typography>}
+      {(!body || (overflow && body !== title)) && <Typography variant="subtitle2">{title}</Typography>}
       {body && <Typography variant="body2">{body}</Typography>}
       {notice?.details && <Typography variant="body2">{notice.details}</Typography>}
       <Button size="small" onClick={() => setAnchor(null)}>Close</Button>

@@ -170,7 +170,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     finally { if (exportController.current === controller) exportController.current = null; }
   }
   return <Panel component="section" aria-label="Saved recurring mentions">
-    <SectionHeader title="Saved report" summary="Phrases used by at least two fans. Capitalization can vary." />
+    <SectionHeader title="Saved report" summary="Phrases at least two fans used." />
     <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
       {startup && <StartupStatus message={startup} sx={{ gridArea: '1 / 1' }} />}
       <Stack spacing={2} sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined, fontVariantNumeric: 'tabular-nums' }}>

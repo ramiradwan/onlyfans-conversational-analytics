@@ -2978,10 +2978,11 @@ def test_reviewed_findings_and_preview_copy_uses_plain_sentences():
     preview = (components / 'TextAnalysisPreviews.tsx').read_text(encoding='utf-8')
     assert "row.label_status === 'id_only' ? 'Unknown type' : row.display_label" in literal
     assert 'Showing the category ID.' not in literal
+    assert 'Ranked across the whole sample.' not in preview
     for sentence in (
         'Display label unavailable. Showing the original category ID.',
-        'The ranking uses observed support in the assessed messages. A full ranking is unavailable.',
-        'File setup is separate. Saved reads remain available.',
+        'Not all messages were fully read.',
+        'Finish setup to start a new preview.',
         'The original request is pending or running. Check its status before trying again.',
         'The completed assessment found nothing to show. The preview is still available.',
         'The assessment was incomplete and found nothing to show. The preview is still available.',

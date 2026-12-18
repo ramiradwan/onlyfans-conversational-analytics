@@ -71,7 +71,7 @@ function fixture() {
   return { api, dependencies, transport, view, journal };
 }
 async function review() {
-  await screen.findByText('Processing: not enrolled.');
+  await screen.findByText('Not enrolled');
   fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Profile' }));
   fireEvent.click(await screen.findByRole('option', { name: 'profile.synthetic · 1' }));
   fireEvent.click(screen.getByRole('button', { name: 'Review enablement' }));
@@ -102,8 +102,8 @@ describe('Account processing controls', () => {
       current: { ...viewExample.current, state: 'paused', capsule_available: false }, profile: null,
     }, ACCOUNT));
     render(x.view());
-    await screen.findByText('To resume processing, you need the original analysis files.');
-    expect(screen.getAllByText(/you need the original analysis files/)).toHaveLength(1);
+    await screen.findByText('To continue, the report needs the files it started with.');
+    expect(screen.getAllByText(/the report needs the files it started with/)).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Resume processing' }).hasAttribute('disabled')).toBe(true);
   });
 
@@ -112,7 +112,7 @@ describe('Account processing controls', () => {
     const x = fixture(), acknowledgement = deferred<ClientIntentRecord>();
     x.api.retain.mockReturnValue(acknowledgement.promise);
     render(x.view());
-    await screen.findByText('Processing: not enrolled.');
+    await screen.findByText('Not enrolled');
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
     expect(x.dependencies.command).not.toHaveBeenCalled();
     const dialog = await review();
@@ -124,7 +124,7 @@ describe('Account processing controls', () => {
     const intent = x.api.retain.mock.calls[0][0];
     expect(intent).toMatchObject({ kind: 'enrollment_command', key: KEY, body: commandExample });
     await act(async () => acknowledgement.resolve(await retained(intent)));
-    await screen.findByText('Processing: enabled.');
+    await screen.findByText('Enabled');
     expect(x.api.command).toHaveBeenCalledExactlyOnceWith(commandExample, expect.any(AbortSignal));
     expect(x.api.commandReceipt).toHaveBeenCalledOnce();
     expect(x.dependencies.command).not.toHaveBeenCalled();
@@ -148,7 +148,7 @@ describe('Account processing controls', () => {
     expect((screen.getByRole('button', { name: 'Review enablement' }) as HTMLButtonElement).disabled).toBe(true);
     expect(document.querySelector('[data-journey-state="textanalysis.processing_recovery"]')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Retry exact command' }));
-    await screen.findByText('Processing: enabled.');
+    await screen.findByText('Enabled');
     expect(x.api.retain.mock.calls.map(([intent]) => intent)).toEqual([original, original]);
     expect(x.api.command).toHaveBeenCalledOnce();
   });
@@ -183,7 +183,7 @@ describe('Account processing controls', () => {
     if (change === 'account') rendered.rerender(x.view('other-account'));
     await act(async () => acknowledgement.resolve(await retained(intent)));
     expect(signal?.aborted).toBe(true); expect(x.api.command).not.toHaveBeenCalled();
-    expect(screen.queryByText('Processing: enabled.')).toBeNull();
+    expect(screen.queryByText('Enabled')).toBeNull();
   });
 
   it('retains one feedback region through busy, unavailable and ready responses', async () => {
@@ -193,7 +193,7 @@ describe('Account processing controls', () => {
     await readFeedback('Checking account processing…');
     const region = feedbackRegion(), classes = region.className;
     await act(async () => first.resolve(parseEnrollmentView(viewExample, ACCOUNT)));
-    await screen.findByText('Processing: enabled.');
+    await screen.findByText('Enabled');
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().className).toBe(classes);
     x.api.current.mockRejectedValueOnce(new TextAnalysisApiError('unavailable'));
@@ -207,7 +207,7 @@ describe('Account processing controls', () => {
     await readFeedback('Checking account processing…');
     expect(feedbackRegion()).toBe(region);
     await act(async () => next.resolve(parseEnrollmentView(viewExample, ACCOUNT)));
-    await screen.findByText('Processing: enabled.');
+    await screen.findByText('Enabled');
     expect(feedbackRegion()).toBe(region);
     expect(document.querySelectorAll('[data-reserved-region="processing-feedback"]')).toHaveLength(1);
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
@@ -236,7 +236,7 @@ describe('Account processing controls', () => {
     act(() => x.transport.markDisconnected());
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull());
     expect(feedbackRegion().textContent).not.toContain('The original request meaning could not be verified');
-    expect(screen.queryByText('Processing: enabled.')).toBeNull();
+    expect(screen.queryByText('Enabled')).toBeNull();
   });
 
   it('keeps management unavailable when the original-owner view cannot be read', async () => {
@@ -244,7 +244,7 @@ describe('Account processing controls', () => {
     render(x.view());
     await waitFor(() => expect(screen.getByRole('button', { name: 'Check processing status' }).hasAttribute('disabled')).toBe(false));
     await readFeedback(/Processing management is unavailable for this session/);
-    expect(screen.queryByText('Processing: not enrolled.')).toBeNull();
+    expect(screen.queryByText('Not enrolled')).toBeNull();
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
   });
 });

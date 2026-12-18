@@ -304,15 +304,15 @@ export async function processingCommand(page, action, { unknown = false, beforeC
   if (action === 'pause') {
     const resume = panel.getByRole('button', { name: 'Resume processing', exact: true });
     const ready = panel.getByText('Processing is paused. Select Resume processing to continue.', { exact: true });
-    const missing = panel.getByText('To resume processing, you need the original analysis files.', { exact: true });
+    const missing = panel.getByText('To continue, the report needs the files it started with.', { exact: true });
     const blocked = panel.getByText('Resume processing is unavailable right now.', { exact: true })
-      .or(panel.getByText('More requests need checking. Select Next retained requests.', { exact: true }));
+      .or(panel.getByText('Earlier changes still need checking. Select Check next.', { exact: true }));
     await expect(ready.or(missing).or(blocked)).toBeVisible();
     if (await ready.isVisible()) await expect(resume).toBeEnabled();
     else await expect(resume).toBeDisabled();
     return;
   }
-  await expect(panel.getByText(`Processing: ${action === 'retire' ? 'not enrolled' : 'enabled'}.`, { exact: true })).toBeVisible();
+  await expect(panel.getByText(action === 'retire' ? 'Not enrolled' : 'Enabled', { exact: true })).toBeVisible();
 }
 export async function preparePreview(x, scenario = x.scenario) {
   await ready(x.page, x.log, '/analytics');
@@ -372,7 +372,7 @@ export async function assertSummary(page, envelope, scenario) {
       await expect(section.getByText('Not all messages were fully read.', { exact: true })).toBeVisible();
     } else {
       await expect(section.getByText(`+${wanted.additional_categories} additional ${kind === 'mention_category' ? 'mention' : 'topic'} categories in the sample read in full.`, { exact: true })).toBeVisible();
-      await expect(section.getByText('Ranked across the whole sample.', { exact: true })).toBeVisible();
+      await expect(section.getByText('Not all messages were fully read.', { exact: true })).toHaveCount(0);
     }
   }
 }
@@ -386,7 +386,7 @@ export async function assertOccurrences(page, envelope) {
     const [request] = await Promise.all([
       page.waitForRequest((entry) => entry.method() === 'POST'
         && entry.url() === `${BRAIN_ORIGIN}/api/v1/nlp/previews/results/${envelope.output.contribution_id}/evidence`, { timeout: 12_000 }),
-      region.getByRole('button', { name: new RegExp(`^Open occurrence evidence ${index + 1} ·`) }).click(),
+      region.getByRole('button', { name: new RegExp(`^Open quote ${index + 1} ·`) }).click(),
     ]);
     check(sameMeaning(request.postDataJSON(), evidence.reference) && Boolean(request.headers()['x-csrf-token']), 'shown_evidence_request');
     const dialog = page.getByRole('dialog', { name: 'Saved message', exact: true });
