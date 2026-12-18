@@ -106,6 +106,10 @@ async function until(check: () => void, limit = 3000) {
 
 describe('saved report progress', () => {
   const pausedReport = { ...progress, mode: 'paused' as const, pending: 1, running: 0 };
+  it.each(['acquiring', 'interrupted', 'paused', 'installed', 'checking'] as const)('describes the paused report requirement for %s', async phase => {
+    open(pausedReport, 'card', phase);
+    await screen.findByText(['installed', 'checking'].includes(phase) ? 'The report needs its files first.' : 'The report needs its download first.');
+  });
   it('names the paused report in the progress heading', async () => {
     open(pausedReport);
     await until(() => expect(document.querySelector('.recurring-progress h2')?.textContent).toBe('Report paused'));

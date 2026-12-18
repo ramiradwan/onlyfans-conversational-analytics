@@ -15,6 +15,7 @@ import {
   type AnalyticsWindowSource,
   type AnalyticsWindowSources,
 } from '../../analytics';
+import { labels } from '../../analytics/findingsCopy';
 import { componentTokens, layoutTokens } from '../../theme';
 import { ReservedRegion } from '../ui/ReservedRegion';
 
@@ -170,7 +171,7 @@ export function AnalyticsPresentation({
             >
               <Tab value="summary" label="Summary" id={`${tabsId}-summary`} aria-controls={tabsId} />
               {questions && <Tab value="questions" label="Conversation questions" id={`${tabsId}-questions`} aria-controls={tabsId} />}
-              {findings && <Tab value="findings" label="Text analysis" id={`${tabsId}-findings`} aria-controls={tabsId} />}
+              {findings && <Tab value="findings" label={labels.tab} id={`${tabsId}-findings`} aria-controls={tabsId} />}
               {recurringMentions && <Tab value="recurring" label="Recurring mentions" id={`${tabsId}-recurring`} aria-controls={tabsId} />}
             </Tabs>
           ) : (

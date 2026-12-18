@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
 import { AnalyticsClientError } from '../src/analytics';
+import { countLines } from '../src/analytics/findingsCopy';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
-import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
+import { createFindingsClient, FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { FindingsContractError, parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
+import { formatCount } from '../src/analytics/formatAnalytics';
 import type { LiteralsClient } from '../src/analytics/literalsClient';
 import { parseLiterals } from '../src/analytics/literalsContract';
 import { AnalyticsPresentation } from '../src/components/analytics/AnalyticsPresentation';
@@ -20,7 +22,7 @@ import { analyticsStore, createAnalyticsStore } from '../src/store/analyticsStor
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
-import { identity, findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSourceText, findingsSubsetResponse, groupedFindingsResponse } from '../src/story-only/findingsFixtures';
+import { identity, findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSourceText, findingsSubsetResponse, groupedFindingsResponse, topicStory } from '../src/story-only/findingsFixtures';
 import { storyBaselineState, storyDateRange } from '../src/story-only/analyticsFixtures';
 import { literalsResponse } from '../src/story-only/literalsFixtures';
 import { theme } from '../src/theme';
@@ -74,57 +76,334 @@ describe('TaskFindings', () => {
     } });
     await waitFor(() => expect(store.getState().status).toBe('loading'));
     const loading = screen.getByRole('region', { name: 'Insights', busy: true });
-    expect(loading.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
+    expect(loading.querySelectorAll('.MuiSkeleton-root')).toHaveLength(9);
     expect(within(loading).queryByText('Loading saved text analysis…')).toBeNull();
     expect(within(loading).queryByRole('progressbar')).toBeNull();
     expect(within(loading).queryByText(/fully read|\d\s*%|updates by itself/)).toBeNull();
     expect(screen.queryByText('Your first insights are ready')).toBeNull();
     expect(screen.queryByRole('button', { name: 'See all topics' })).toBeNull();
     await act(async () => { release(); await pending; });
-    expect(await screen.findByText('Your first insights are ready')).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Your first insights are ready' })).toBeTruthy();
   });
 
-  it('uses complete topic support and keeps saved-window evidence and uncertainty', async () => {
-    setup({ read: async request => parseFindings(pricingFinding(request), request) });
-    const headline = await screen.findByRole('heading', { name: /^One topic appears in 50\s*% of fully read messages$/ });
-    expect(headline).toBeTruthy();
-    expect(screen.getByText(/Available message dates:.*All directions/)).toBeTruthy();
-    expect(screen.getAllByText(/A missing result doesn’t mean the topic or phrase was absent/)).toHaveLength(4);
-    expect(screen.getByRole('button', { name: /Topics source .*Pricing questions/ })).toBeTruthy();
-    const summary = screen.getByRole('region', { name: 'Your first insights are ready' });
-    const head = within(summary).getByRole('heading', { name: 'Your first insights are ready' }).closest('.onboarding-surface-head');
-    expect(head?.querySelector('.onboarding-spot svg')).toBeTruthy();
-    expect(summary.getAttribute('data-composition')).toBe('first-value');
-    expect(within(summary).getByText(/^50\s*%$/)).toBeTruthy();
-    expect(within(summary).getByText(/Available message dates:.*All directions.*All conversations/)).toBeTruthy();
-    expect(within(summary).getByText('Topics are based on 2 fully read messages.')).toBeTruthy();
-    expect(within(summary).getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
-    expect(within(summary).getByText(/original analysis files to resume processing/)).toBeTruthy();
+  it.each([
+    ['normal', 'Fans talk most about Custom requests', 'Based on 1,284 messages from fans.'],
+    ['partly', 'Fans talk most about Custom requests', 'Based on 1,180 of 1,284 messages from fans.'],
+    ['reading', 'So far, fans talk most about Custom requests', 'Based on 412 of 1,284 messages from fans.'],
+    ['scanning', 'So far, fans talk most about Custom requests', 'Based on the 412 messages from fans read so far.'],
+    ['paused', 'So far, fans talk most about Custom requests', 'Reading was paused. To read the rest, go to Settings.'],
+    ['waiting', 'No topics yet', '38 messages from fans are waiting to be read.'],
+    ['empty', 'No topics found in these messages', 'Based on 38 messages from fans.'],
+    ['none', 'No messages from fans in these dates', ''],
+    ['unread', 'These messages couldn’t be read in full', 'None of the 38 messages from fans could be read in full.'],
+    ['long', 'What your fans talk about', 'Custom content requests, pricing details'],
+    ['unnamed', 'What your fans talk about', 'Unnamed topic'],
+    ['one', 'Fans talk most about Custom requests', 'All from one conversation'],
+    ['tie', 'What your fans talk about', 'Based on 1,284 messages from fans.'],
+  ])('renders the %s state with one visible answer', async (scenario, title, detail) => {
+    setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
+    const heading = await screen.findByRole('heading', { name: title });
+    const card = heading.closest('section')!;
+    expect(card.closest('[data-journey-state="findings.results"]')).toBeTruthy();
+    expect(card.closest('[data-journey-state="findings.controls"]')).toBeTruthy();
+    const visible = card.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll('[aria-hidden="true"]').forEach(node => node.remove());
+    expect(visible.textContent).toContain(detail.replace('1,180', formatCount(1180)).replace('1,284', formatCount(1284)));
+    expect(visible.textContent).not.toMatch(/saved|findings|category|source|eligible|profile|window|fully read|;/i);
+    for (const task of store.getState().result!.tasks) {
+      const [total, ...parts] = countLines(task);
+      expect(parts.reduce((sum, item) => sum + item.count, 0)).toBe(total.count);
+    }
+    const action = within(card).queryByRole('button', { name: 'See all topics' });
+    expect(Boolean(action)).toBe(!['waiting', 'none', 'unread'].includes(scenario));
+    if (scenario === 'normal') {
+      const row = within(card).getByRole('button', { name: 'Custom requests 24% of messages, up from 18%.' });
+      expect(getComputedStyle(row.querySelector('[data-visual="finding-bar"]')!).width).toMatch(/^24[.]14/);
+      fireEvent.click(row);
+      expect(await screen.findByText(/310 messages in 42 conversations[.] Up from 18%/)).toBeTruthy();
+      await waitFor(() => expect(screen.getAllByRole('button', { name: /^Open the message from/ })).toHaveLength(10));
+    }
+    if (scenario === 'empty') {
+      fireEvent.click(action!);
+      const dialog = within(screen.getByRole('dialog'));
+      expect(dialog.getByText('Didn’t come up')).toBeTruthy();
+      expect(dialog.getByText('Custom requests').closest('button')).toBeNull();
+    }
   });
 
-  it('keeps previous-only findings and unknown coverage without showing first value', async () => {
+  it.each(['unbounded_window', 'zero_width_window', 'window_out_of_range'] as const)('explains %s only in the count popover', async reason => {
     setup({ read: async request => {
-      const result = pricingFinding(request);
-      const topics = result.tasks[0];
-      const previous = result.comparison.tasks[0];
-      result.comparison.tasks[0] = { ...topics };
-      result.comparison.effective_window = { scope: 'effective', start: result.comparison.requested_window!.start,
-        end: result.comparison.requested_window!.start };
-      result.tasks[0] = { ...previous, availability: 'pending', scan_complete: false };
-      result.tasks[1] = result.comparison.tasks[1];
-      result.evidence_page = { ...result.evidence_page, total: 0, items: [] };
+      const response = findingsResponse(request);
+      response.comparison = { ...response.comparison, tasks: [], requested_window: null, effective_window: null,
+        availability: 'unavailable', unavailable_reason: reason };
+      return response;
+    } });
+    const button = await screen.findByRole('button', { name: 'How this is counted' });
+    button.focus();
+    fireEvent.click(button);
+    const dialog = screen.getByRole('dialog', { name: 'How this is counted' });
+    expect(dialog.textContent).toContain(reason === 'unbounded_window' ? 'a start and an end date' :
+      reason === 'zero_width_window' ? 'a longer date range' : 'start too early');
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(button));
+  });
+
+  it('distinguishes a first not-ready read from failure', async () => {
+    setup({ read: async () => { throw new FindingsClientError('building', ''); } });
+    expect((await screen.findByText('Your topics aren’t ready yet.')).closest('[data-journey-state="findings.unavailable"]')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+
+  it('12 says the basis once and keeps the sizing text out of the accessible card', async () => {
+    setup();
+    const card = await screen.findByRole('region', { name: 'Your first insights are ready' });
+    const copy = within(card);
+    expect(copy.getByRole('heading', { name: 'So far, fans talk most about Example topic' })).toBeTruthy();
+    expect(copy.getByRole('button', { name: 'Example topic 50% of messages.' })).toBeTruthy();
+    const visible = copy.getAllByText(/Based on /).filter(node => !node.closest('[aria-hidden="true"]'));
+    expect(visible).toHaveLength(1);
+    expect(visible[0].textContent?.match(/Based on /g)).toHaveLength(1);
+    expect(visible[0].textContent).toContain('Based on 2 of 7 messages from fans.');
+    expect(getComputedStyle(visible[0]).visibility).toBe('visible');
+    expect(card.querySelectorAll('[data-findings-reserve][aria-hidden="true"]')).toHaveLength(2);
+    expect(card.querySelector('[title]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('keeps disclaimers, counters and data tables off both reading surfaces', async () => {
+    setup();
+    const card = await screen.findByRole('region', { name: 'Your first insights are ready' });
+    fireEvent.click(within(card).getByRole('button', { name: 'See all topics' }));
+    for (const surface of [card, await screen.findByRole('dialog', { name: 'All topics' })]) {
+      expect(surface.querySelector('table, [role="table"], dl, [role="grid"]')).toBeNull();
+      expect(surface.textContent).not.toMatch(/A missing result|doesn’t mean|won’t run analysis|Eligible:|Complete:|Partial:|Pending:|Uncertain:|Failed:|counter|saved|findings|category|source|profile|window|fully read|;/i);
+      expect(surface.querySelectorAll('[data-visual="finding-bar"]').length).toBeGreaterThan(0);
+    }
+  });
+
+  it('shows both tasks with distinct counting units and honest label fallback', async () => {
+    setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'See all topics' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'All topics' }));
+    const option = dialog.getByRole('radio', { name: 'Mentions' });
+    fireEvent.click(option);
+    expect(option.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(dialog.getByRole('button', { name: /Unnamed mention synthetic-mention/ }));
+    const heading = await screen.findByRole('heading', { name: 'Messages that mention Unnamed mention' });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(await screen.findByText('2 mentions in 1 message.')).toBeTruthy();
+    expect(await screen.findByText('Same message')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Close messages about/ }));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'See all topics' }));
+  });
+
+  it('filters grouped rows, opens counts on top and restores keyboard focus in order', async () => {
+    setup({ read: async request => parseGroupedFindings(await groupedFindingsResponse(request), request) }, 'grouped');
+    const trigger = await screen.findByRole('button', { name: 'See all topics' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: 'All topics' });
+    const content = within(dialog);
+    expect(content.getByRole('radiogroup', { name: 'Show' })).toBeTruthy();
+    const group = content.getByRole('radio', { name: /Formats/ });
+    fireEvent.click(group);
+    expect(content.getByText('50% of messages are about at least one of these.')).toBeTruthy();
+    expect(content.queryByRole('button', { name: /^Example topic/ })).toBeNull();
+    const link = content.getByRole('button', { name: 'How this is counted' });
+    link.focus();
+    fireEvent.click(link);
+    const pop = await screen.findByRole('dialog', { name: 'How this is counted' });
+    expect(within(pop).getByText('Read in full')).toBeTruthy();
+    expect(parseFloat(getComputedStyle(within(pop).getByRole('button', { name: 'Close' })).minHeight)).toBeGreaterThanOrEqual(40);
+    fireEvent.keyDown(pop, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(link));
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    fireEvent.click(trigger);
+    const reopened = await screen.findByRole('dialog', { name: 'All topics' });
+    fireEvent.click(within(reopened).getByRole('button', { name: /^Second category/ }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Messages about Second category' })));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('reads the plain list before rendering when groups are not declared', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      const result = findingsResponse(request);
+      if (request.view) return { ...result, view: 'grouped', navigation: { availability: 'not_declared',
+        policy: null, declaration: null, current: [], previous: null } };
+      await pending;
+      return request.category_filter ? findingsFilteredResponse(request) : result;
+    });
+    setup({ read }, 'grouped');
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('heading', { name: 'Your first insights are ready' })).toBeNull();
+    finish();
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    await screen.findByRole('button', { name: /Open the message from/ });
+    expect(read.mock.calls.map(([r]) => r.view)).toEqual(['grouped', undefined, undefined]);
+    expect(read.mock.calls.every(([r]) => r.evidence_limit === 10 && r.conversation_ref === null)).toBe(true);
+  });
+
+  it('keeps the card during message loads, failures and retries, and returns focus on close', async () => {
+    let attempt = 0;
+    const { api } = setup({ read: vi.fn(async request => {
+      if (!request.category_filter) return findingsResponse(request);
+      if (++attempt === 1) throw new Error('test');
+      return findingsFilteredResponse(request);
+    }) });
+    const row = await screen.findByRole('button', { name: /^Example topic/ });
+    const card = row.closest('section');
+    fireEvent.click(row);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Messages about Example topic' }));
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    await screen.findByText('We couldn’t open these messages.');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByRole('button', { name: /Open the message from/ });
+    expect(api.read).toHaveBeenCalledTimes(3);
+    expect(card?.isConnected).toBe(true);
+    const close = screen.getByRole('button', { name: 'Close messages about Example topic' });
+    expect(parseFloat(getComputedStyle(close).minHeight)).toBeGreaterThanOrEqual(40);
+    fireEvent.click(close);
+    expect(document.activeElement).toBe(row);
+    expect(row.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  const replacement = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+
+  it('F2-1 does not retarget a focused message button when the publication changes', async () => {
+    const h = setup();
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    const old = await screen.findByRole('button', { name: /^Open the message from/ });
+    old.focus();
+    expect(document.activeElement).toBe(old);
+    h.rerender(replacement);
+    await waitFor(() => expect(store.getState().result?.publication.publication_id).toBe(replacement.publication_id));
+    fireEvent.click(old);
+    expect(h.api.evidence).not.toHaveBeenCalled();
+    expect(old.isConnected).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /^Open the message from/ }));
+    expect(h.api.evidence).toHaveBeenCalledWith(expect.objectContaining({ report_publication: replacement.publication_id }), expect.any(AbortSignal));
+  });
+
+  it('F2-1 preserves focus on the same occurrence when two spans exchange positions', async () => {
+    const h = setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'See all topics' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Mentions' }));
+    fireEvent.click(screen.getByRole('button', { name: /Unnamed mention synthetic-mention/ }));
+    const buttons = await screen.findAllByRole('button', { name: /^Open the message from/ });
+    const result = store.getState().result!;
+    buttons[0].focus();
+    const page = result.evidence_page;
+    act(() => store.setState({ result: { ...result, evidence_page: { ...page, items: [...page.items].reverse() } } }));
+    expect(document.activeElement).toBe(buttons[0]);
+    fireEvent.click(buttons[0]);
+    expect(h.api.evidence).toHaveBeenCalledWith(page.items[0].reference, expect.any(AbortSignal));
+  });
+
+  it('F2-2 drops counts and links when the selected page refuses an invalidated publication', async () => {
+    const client = createFindingsClient({ fetcher: async () => Response.json({
+      detail: { code: 'analytics_projection_building' },
+    }, { status: 503 }) });
+    setup({ read: async (request, signal) => request.category_filter ? client.read(request, signal) : findingsResponse(request) });
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic 50%/ }));
+    await waitFor(() => expect(store.getState().status).toBe('building'));
+    expect(screen.queryByRole('button', { name: /^Example topic/ })).toBeNull();
+    expect(screen.getByText('Your topics aren’t ready yet.')).toBeTruthy();
+    expect(store.getState().retained).toBeNull();
+    expect(screen.queryByText('We couldn’t open these messages.')).toBeNull();
+  });
+
+  it('F2-3 replaces 50% with the verified 25% while its messages are still pending', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const requested = vi.fn();
+    const h = setup({ read: async request => {
+      const result = request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request);
+      if (request.baseline.publication_id === replacement.publication_id) {
+        const task = result.tasks[0];
+        task.complete_messages = 4;
+        task.eligible_messages = 9;
+        task.rows[0].share_of_complete_messages = 0.25;
+        if (request.category_filter) { requested(); await pending; }
+      }
       return parseFindings(result, request);
     } });
-    expect(await screen.findByRole('heading', { name: 'Insights' })).toBeTruthy();
-    expect(screen.queryByText('Your first insights are ready')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'See all topics' })).toBeNull();
-    expect(within(screen.getByRole('table', { name: 'Previous Topics findings' })).getByText(/^50\s*%$/)).toBeTruthy();
-    expect(within(screen.getByRole('table', { name: 'Topics findings' })).getByText('Unavailable')).toBeTruthy();
-    expect(screen.queryByText('Not enough messages yet')).toBeNull();
-    const summary = screen.getByRole('region', { name: 'Insights' });
-    expect(within(summary).queryByText(/fully read|\d\s*%/)).toBeNull();
-    expect(within(summary).queryByRole('progressbar')).toBeNull();
-    expect(summary.querySelector('[data-visual="finding-bar"]')).toBeNull();
+    const topic = await screen.findByRole('button', { name: /^Example topic 50%/ });
+    fireEvent.click(topic);
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    const old = store.getState().result!.evidence_page.items[0].reference;
+    h.rerender(replacement);
+    await waitFor(() => expect(requested).toHaveBeenCalledOnce());
+    expect(screen.getByRole('button', { name: /^Example topic/ }).textContent).toContain('25%');
+    expect(topic.isConnected).toBe(true);
+    expect(screen.queryByText('No messages to show.')).toBeNull();
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    await act(async () => { await store.actions.openSource(old); });
+    expect(h.api.evidence).not.toHaveBeenCalled();
+    finish();
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    expect(store.getState().result?.publication.publication_id).toBe(replacement.publication_id);
+  });
+
+  it('F2-4 shows a pending list when a topic is chosen during publication replacement', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const h = setup({ read: async request => {
+      if (request.baseline.publication_id === replacement.publication_id) await pending;
+      return request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request);
+    } });
+    const topic = await screen.findByRole('button', { name: /^Example topic/ });
+    h.rerender(replacement);
+    fireEvent.click(topic);
+    expect(screen.getByText('1 message.')).toBeTruthy();
+    expect(screen.queryByText('No messages to show.')).toBeNull();
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    const panel = screen.getByRole('region', { name: 'Messages about Example topic' });
+    expect(within(panel).getByRole('status').textContent).toBe('Opening messages…');
+    finish();
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    expect(screen.queryByTestId('message-placeholder')).toBeNull();
+  });
+
+
+  it('keeps the page across publication, refuses old quotes and falls back when the page goes away', async () => {
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      const result = request.category_filter ? findingsFilteredResponse({ ...request, evidence_offset: 0 }) : findingsResponse(request);
+      const offset = request.evidence_offset;
+      const total = request.baseline.publication_revision === 4 ? 1 : 21;
+      const row = result.tasks[0].rows[0];
+      row.display_label = 'Example topic';
+      row.occurrences = row.supporting_messages = total;
+      const input = result.evidence_page.items[0];
+      result.evidence_page = { offset, total, limit: 10, has_more: offset + 10 < total,
+        items: Array.from({ length: Math.min(10, total - offset) }, (_, index) => ({ ...input,
+          reference: { ...input.reference, sent_at: new Date(1700000000000 + (index + offset) * 60000).toISOString() } })) };
+      return result;
+    });
+    const h = setup({ read });
+    const row = await screen.findByRole('button', { name: /^Example topic/ });
+    fireEvent.click(row);
+    const next = await screen.findByRole('button', { name: 'Next messages' });
+    expect(parseFloat(getComputedStyle(next).minHeight)).toBeGreaterThanOrEqual(40);
+    fireEvent.click(next);
+    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    expect(next.isConnected).toBe(true);
+    await screen.findByText('11–20 of 21');
+    const old = store.getState().result!.evidence_page.items[0].reference;
+    const pub = (n: number) => ({ ...baseline, publication_id: n + baseline.publication_id.slice(1), publication_revision: n });
+    h.rerender(pub(3));
+    expect(document.querySelector('[data-visual="findings-summary"][aria-busy], [data-testid="message-placeholder"]')).toBeNull();
+    await act(async () => { await store.actions.openSource(old); });
+    expect(h.api.evidence).not.toHaveBeenCalled();
+    await waitFor(() => expect(store.getState().result?.publication.publication_revision).toBe(3));
+    expect(store.getState().result?.evidence_page.offset).toBe(10);
+    h.rerender(pub(4));
+    await waitFor(() => expect(store.getState().result?.publication.publication_revision).toBe(4));
+    expect(store.getState().result?.evidence_page.offset).toBe(0);
+    expect(row.isConnected).toBe(true);
   });
 
   it('plays the glow and bar arrival once across visits and windows within the same owner', async () => {
@@ -134,16 +413,15 @@ describe('TaskFindings', () => {
     expect(getComputedStyle(first.querySelector<HTMLElement>('[data-visual="finding-bar"]')!).animation).toContain('240ms');
     h.rendered.unmount();
     const revisit = h.revisit();
-    await screen.findByRole('table', { name: 'Topics findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
     const later = screen.getByRole('region', { name: 'Insights' });
     expect(getComputedStyle(later).backgroundImage).not.toContain('surface-glow');
     expect(getComputedStyle(later.querySelector<HTMLElement>('[data-visual="finding-bar"]')!).animation).not.toContain('240ms');
     revisit.rerender(<ThemeProvider theme={theme}><TaskFindings baseline={{ ...baseline, requested_window: {
       ...baseline.requested_window, end: '2026-09-20T23:59:59.999Z' } }} controller={store}
       literalsController={literalStore} transport={h.transport} /></ThemeProvider>);
-    await screen.findByRole('table', { name: 'Topics findings' });
-    const endDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date('2026-09-20'));
-    expect(screen.getByText(/^Requested dates:/).textContent).toContain(endDate);
+    await screen.findByRole('list', { name: 'Most common topics' });
+    expect(store.getState().result?.requested_window.end).toBe('2026-09-20T23:59:59.999Z');
     const sameOwner = screen.getByRole('region', { name: 'Insights', exact: true });
     expect(getComputedStyle(sameOwner).backgroundImage).not.toContain('surface-glow');
     expect(getComputedStyle(sameOwner.querySelector<HTMLElement>('[data-visual="finding-bar"]')!).animation).not.toContain('240ms');
@@ -171,40 +449,6 @@ describe('TaskFindings', () => {
       && rule.cssText.includes('scaleX(1)'))).toBe(true);
   });
 
-  it('opens All topics with keyboard focus, includes grouped and ungrouped rows, and restores focus', async () => {
-    setup({ read: async request => parseGroupedFindings(await groupedFindingsResponse(request), request) }, 'grouped');
-    const trigger = await screen.findByRole('button', { name: 'See all topics' });
-    expect(trigger.matches('.MuiButton-contained.MuiButton-colorPrimary')).toBe(true);
-    trigger.focus();
-    fireEvent.click(trigger, { detail: 0 });
-    const dialog = await screen.findByRole('dialog', { name: 'All topics' });
-    expect(within(dialog).getByText('Based on 2 fully read messages.')).toBeTruthy();
-    expect(within(dialog).getByRole('heading', { name: 'Mentions', exact: true })).toBeTruthy();
-    expect(within(dialog).getByRole('table', { name: 'Topics findings · Subjects' })).toBeTruthy();
-    expect(within(dialog).getByRole('table', { name: 'Topics findings · Formats café 😀' })).toBeTruthy();
-    expect(within(dialog).getByRole('table', { name: 'Mentions findings · Ungrouped categories' })).toBeTruthy();
-    const close = within(dialog).getByRole('button', { name: 'Close' });
-    expect(close.matches('.MuiButton-contained.MuiButton-colorPrimary')).toBe(true);
-    expect(document.activeElement).toBe(dialog);
-    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
-    expect(document.activeElement).toBe(close);
-    fireEvent.keyDown(close, { key: 'Tab' });
-    screen.getByTestId('sentinelEnd').focus();
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    fireEvent.keyDown(close, { key: 'Escape' });
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'All topics' })).toBeNull());
-    expect(document.activeElement).toBe(trigger);
-    fireEvent.click(trigger, { detail: 0 });
-    fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
-    await waitFor(() => expect(document.activeElement).toBe(trigger));
-    fireEvent.click(trigger, { detail: 0 });
-    const reopened = await screen.findByRole('dialog', { name: 'All topics' });
-    const group = within(reopened).getByRole('table', { name: 'Topics findings · Subjects' });
-    fireEvent.click(within(group).getByRole('button', { name: 'View sources for Topics: Second category' }));
-    expect(await screen.findByRole('heading', { name: 'Selected category: Topics · Second category' })).toBe(document.activeElement);
-    expect(screen.queryByRole('dialog')).toBeNull();
-  });
-
   it('shows unavailable copy without implying active work or a retry for a failed first read', async () => {
     setup({ read: async () => { throw new FindingsClientError('error', 'Text analysis results could not be loaded.'); } });
     expect(await screen.findByText('Insights aren’t available right now.')).toBeTruthy();
@@ -214,7 +458,7 @@ describe('TaskFindings', () => {
     expect(status.getAttribute('data-tone')).toBe('attention');
     expect(status.querySelector('svg')).toBeTruthy();
     expect(screen.queryByText('Insights couldn’t load. This page tries again by itself.')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Refresh saved findings' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
   it.each(['building', 'failed', 'pending', 'failed twice'] as const)('retries a rejected publication lookup once when the initial outcome is %s', async (initial) => {
@@ -274,8 +518,8 @@ describe('TaskFindings', () => {
     const accepted = { ...storyBaselineState, data: { ...storyBaselineState.data!,
       accountRef: baseline.account_ref, sourceRevision: baseline.source_revision } };
     const request: FindingsRequest = {
-      baseline: findingsScope(identity, dateRange), direction: 'all', conversation_ref: null,
-      conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 50, view: 'grouped',
+      baseline: findingsScope(identity, dateRange), direction: 'inbound', conversation_ref: null,
+      conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 10, view: 'grouped',
     };
     const response = await groupedFindingsResponse(request);
     const fetcher = vi.fn(async (url: string) => url.startsWith(FINDINGS)
@@ -284,11 +528,11 @@ describe('TaskFindings', () => {
     analyticsStore.setState({ state: accepted, dateRange, publication: identity });
     try {
       const firstVisit = render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
-      fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+      fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
       expect(await screen.findByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
       firstVisit.unmount();
       render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
-      fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+      fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
       expect(await screen.findByRole('region', { name: 'Insights', exact: true })).toBeTruthy();
       expect(fetcher.mock.calls.filter(([url]) => url.startsWith(FINDINGS))).toHaveLength(2);
     } finally {
@@ -303,21 +547,21 @@ describe('TaskFindings', () => {
     const refresh = vi.fn(async () => {});
     const read = vi.fn<FindingsClient['read']>(async request => {
       if (request.baseline.publication_revision === baseline.publication_revision) {
-        throw new FindingsClientError('building', 'Saved findings aren’t ready yet.');
+        throw new FindingsClientError('building', 'Your topics aren’t ready yet.');
       }
       return parseFindings(findingsResponse(request), request);
     });
     const h = setup({ read }, null, refresh);
-    const status = await screen.findByText('Saved findings aren’t ready yet.');
+    const status = await screen.findByText('Your topics aren’t ready yet.');
     const card = within(screen.getByRole('region', { name: 'Insights', exact: true }));
     expect(card.getByRole('status').contains(status)).toBe(true);
     expect(card.queryByRole('progressbar')).toBeNull();
     expect(card.queryByText(/\d\s*%|fully read|updates by itself|being updated|tries again/i)).toBeNull();
     expect(status.closest('[data-visual="findings-summary"]')?.querySelector('[data-visual="finding-bar"]')).toBeNull();
-    expect(screen.queryByRole('table', { name: 'Topics findings' })).toBeNull();
+    expect(screen.queryByRole('list', { name: 'Most common topics' })).toBeNull();
     expect(screen.queryByText('Your first insights are on the way')).toBeNull();
     h.rerender(nextBaseline);
-    const table = await screen.findByRole('table', { name: 'Topics findings' });
+    const table = await screen.findByRole('list', { name: 'Most common topics' });
     expect(within(table).getByText('Example topic')).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
     expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
@@ -337,12 +581,13 @@ describe('TaskFindings', () => {
       return parseFindings(findingsResponse(request), request);
     });
     setup({ read }, null, undefined, refreshBaseline);
-    await screen.findByRole('table', { name: 'Topics findings' });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh saved findings' }));
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(refreshBaseline).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledTimes(1);
     await act(async () => { release(); await pending; });
-    await screen.findByRole('table', { name: 'Topics findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
     expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
     expect(read.mock.calls.slice(1).every(([request]) => request.baseline.publication_revision === nextBaseline.publication_revision)).toBe(true);
   });
@@ -351,8 +596,9 @@ describe('TaskFindings', () => {
     const pending = new Promise<void>((resolve) => { release = resolve; });
     const refreshBaseline = vi.fn(() => pending);
     const { api } = setup({}, null, refreshBaseline);
-    await screen.findByRole('table', { name: 'Topics findings' });
-    const button = screen.getByRole('button', { name: 'Refresh saved findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
+    const button = screen.getByRole('button', { name: 'Try again' });
     fireEvent.click(button);
     expect((button as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(button);
@@ -360,28 +606,30 @@ describe('TaskFindings', () => {
     expect(api.read).toHaveBeenCalledTimes(1);
     await act(async () => { release(); await pending; });
     await waitFor(() => expect(api.read).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    await screen.findByRole('list', { name: 'Most common topics' });
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ baseline }), expect.any(AbortSignal));
   });
   it('does not reload the previous baseline when its refresh rejects', async () => {
     const refreshBaseline = vi.fn(async () => { throw new Error('Unavailable'); });
     const { api } = setup({}, null, refreshBaseline);
-    await screen.findByRole('table', { name: 'Topics findings' });
-    const button = screen.getByRole('button', { name: 'Refresh saved findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
+    const button = screen.getByRole('button', { name: 'Try again' });
     fireEvent.click(button);
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     expect(refreshBaseline).toHaveBeenCalledTimes(1);
     expect(api.read).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('table', { name: 'Topics findings' })).toBeTruthy();
+    expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
   });
   it('releases a failed refresh subscription before accepting another explicit refresh', async () => {
     const refreshBaseline = vi.fn(async () => {});
     const x = setup({}, null, refreshBaseline);
-    await screen.findByRole('table', { name: 'Topics findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
     const subscribe = vi.spyOn(x.transport, 'subscribe').mockImplementationOnce(() => {
       throw new Error('Unavailable');
     });
-    const button = screen.getByRole('button', { name: 'Refresh saved findings' });
+    const button = screen.getByRole('button', { name: 'Try again' });
     fireEvent.click(button);
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     expect(refreshBaseline).not.toHaveBeenCalled();
@@ -394,17 +642,19 @@ describe('TaskFindings', () => {
   it('releases a refresh even when its subscription cleanup throws', async () => {
     const refreshBaseline = vi.fn(async () => {});
     const x = setup({}, null, refreshBaseline);
-    await screen.findByRole('table', { name: 'Topics findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
     const original = x.transport.subscribe;
     vi.spyOn(x.transport, 'subscribe').mockImplementationOnce(listener => {
       const unsubscribe = original(listener);
       return () => { unsubscribe(); throw new Error('Unavailable'); };
     });
-    const button = screen.getByRole('button', { name: 'Refresh saved findings' });
+    const button = screen.getByRole('button', { name: 'Try again' });
     fireEvent.click(button);
     await waitFor(() => expect(x.api.read).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(button);
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(x.api.read).toHaveBeenCalledTimes(3));
     expect(refreshBaseline).toHaveBeenCalledTimes(2);
   });
@@ -412,9 +662,10 @@ describe('TaskFindings', () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     const x = setup({}, null, () => pending);
-    await screen.findByRole('table', { name: 'Topics findings' });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
     const reload = vi.spyOn(store.actions, 'reload');
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh saved findings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     x.rendered.unmount();
     await act(async () => { release(); await pending; });
     expect(reload).not.toHaveBeenCalled();
@@ -425,9 +676,10 @@ describe('TaskFindings', () => {
       let release!: () => void;
       const pending = new Promise<void>((resolve) => { release = resolve; });
       const x = setup({}, null, () => pending);
-      await screen.findByRole('table', { name: 'Topics findings' });
+      await screen.findByRole('list', { name: 'Most common topics' });
+    act(() => store.setState({ result: null, status: 'error' }));
       const reload = vi.spyOn(store.actions, 'reload');
-      fireEvent.click(screen.getByRole('button', { name: 'Refresh saved findings' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
       if (change === 'account') act(() => x.update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
       if (change === 'session') act(() => x.update({ ...context(), session: {
         connection_id: '10000000-0000-4000-8000-000000000001',
@@ -438,8 +690,7 @@ describe('TaskFindings', () => {
         x.update(context());
       });
       if (change === 'direction') {
-        fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
-        fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
+        fireEvent.click(screen.getByRole('radio', { name: 'You' }));
       }
       if (change === 'dates') x.rerender({ ...baseline, requested_window: {
         ...baseline.requested_window, start: '2026-09-19T00:00:00.000Z' } });
@@ -456,52 +707,6 @@ describe('TaskFindings', () => {
       expect(reload).not.toHaveBeenCalled();
       expect(x.api.read).toHaveBeenCalledTimes(reads);
     });
-  it('shows declared unions, overlapping groups, ungrouped categories and pinned child actions', async () => {
-    const read = vi.fn<FindingsClient['read']>(async (request) => parseGroupedFindings(await groupedFindingsResponse(request), request));
-    setup({ read }, 'grouped');
-    const subjects = await screen.findByRole('table', { name: 'Topics findings · Subjects' });
-    expect(within(subjects).getByText('Example topic')).toBeTruthy();
-    expect(within(subjects).getByText('Second category')).toBeTruthy();
-    expect(screen.getAllByText(/Union support: 1 messages · 1 conversations · Complete \/ partial: 1 \/ 0/)).toHaveLength(2);
-    expect(screen.getByRole('table', { name: 'Topics findings · Formats café 😀' })).toBeTruthy();
-    expect(screen.getByRole('table', { name: 'Mentions findings · Ungrouped categories' })).toBeTruthy();
-    expect(screen.getByRole('table', { name: 'Previous Topics findings · Subjects' })).toBeTruthy();
-    expect(screen.getByText(/Groups and categories can overlap/)).toBeTruthy();
-    const first = store.getState().result;
-    if (first?.schema_version !== 'analytics-findings.v5') throw new Error('Grouped view required');
-    const pin = `sha256:${first.navigation.policy!.sha256}`;
-    fireEvent.click(within(subjects).getByRole('button', { name: 'View sources for Topics: Second category' }));
-    await waitFor(() => expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
-      category_filter: { task: 'message_topics', category_id: 'synthetic-secondary' },
-      expected_navigation_sha256: pin, conversation_ref: null }), expect.any(AbortSignal)));
-    await screen.findByText('Selected category: Topics · Second category');
-    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
-    await waitFor(() => expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound', expected_navigation_sha256: pin }), expect.any(AbortSignal)));
-    await screen.findByRole('table', { name: 'Topics findings · Subjects' });
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh saved findings' }));
-    await waitFor(() => expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal)));
-  });
-  it('retains flat category sources when grouping has no declaration', async () => {
-    const read = vi.fn<FindingsClient['read']>(async (request) => {
-      if (!request.view) return parseFindings(findingsResponse(request), request);
-      const value = await groupedFindingsResponse(request);
-      value.navigation = { availability: 'not_declared', policy: null, declaration: null, current: [], previous: null };
-      return parseGroupedFindings(value, request);
-    });
-    setup({ read }, 'grouped');
-    expect(await screen.findByRole('table', { name: 'Topics findings' })).toBeTruthy();
-    expect(screen.getByText(/Declared category groups are unavailable/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'View sources for Topics: Example topic' })).toBeTruthy();
-    await store.actions.read(1);
-    expect(read).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: 'Use flat categories' }));
-    await waitFor(() => expect(read).toHaveBeenLastCalledWith(expect.not.objectContaining({ view: 'grouped' }), expect.any(AbortSignal)));
-    await screen.findByRole('table', { name: 'Topics findings' });
-    await act(async () => { await store.actions.read(1); });
-    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ evidence_offset: 1 }), expect.any(AbortSignal));
-    expect(read.mock.calls.at(-1)![0].expected_navigation_sha256).toBeUndefined();
-  });
   it('keeps the phrase filter focused across delayed evidence reads', async () => {
     setup();
     fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
@@ -515,76 +720,33 @@ describe('TaskFindings', () => {
     expect(document.activeElement).toBe(button);
     expect(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' })).toBe(button);
   });
-  it('keeps activated literal reads live across direction, conversation and category changes', async () => {
+  it('keeps activated literal reads live across direction and category changes', async () => {
     const { literalApi } = setup();
     expect(literalApi.read).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' }));
     await screen.findByRole('button', { name: 'Show all quotes' });
-    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
-    await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound', subject_id: null, category_id: null,
+    fireEvent.click(screen.getByRole('radio', { name: 'You' }));
+    await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'outbound', subject_id: null, category_id: null,
       row_offset: 0, evidence_offset: 0, expected_normalization_sha256: null }), expect.any(AbortSignal)));
     expect(await screen.findByRole('table', { name: 'Phrases in messages' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Show phrases' })).toBeNull();
-    fireEvent.mouseDown(await screen.findByRole('combobox', { name: 'Conversation' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Conversation 1 · 7 eligible messages' }));
-    await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: `c1:${'2'.repeat(64)}` }), expect.any(AbortSignal)));
-    await screen.findByRole('table', { name: 'Topics findings' });
-    fireEvent.click(screen.getByRole('button', { name: 'View sources for Topics: Example topic' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: null,
       category_filter: { task: 'message_topics', category_id: 'synthetic-topic' }, row_offset: 0, evidence_offset: 0 }), expect.any(AbortSignal)));
     expect(await screen.findByRole('table', { name: 'Phrases in messages' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Clear category filter' }));
+    const close = screen.getByRole('button', { name: 'Close messages about Example topic' });
+    expect(parseFloat(getComputedStyle(close).minHeight)).toBeGreaterThanOrEqual(40);
+    fireEvent.click(close);
     await waitFor(() => expect(literalApi.read).toHaveBeenLastCalledWith(expect.objectContaining({ category_filter: null }), expect.any(AbortSignal)));
     expect(screen.queryByRole('button', { name: 'Show phrases' })).toBeNull();
   });
-  it('selects and clears category sources accessibly while returning to all conversations', async () => {
-    const { api } = setup();
-    await screen.findByRole('table', { name: 'Topics findings' });
-    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Conversation' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Conversation 1 · 7 eligible messages' }));
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: `c1:${'2'.repeat(64)}` }), expect.any(AbortSignal)));
-    fireEvent.click(await screen.findByRole('button', { name: 'Mentions source 1: synthetic-mention (complete)' }));
-    await screen.findByRole('dialog', { name: 'Saved message' });
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    fireEvent.click(screen.getByRole('button', { name: 'View sources for Topics: Example topic' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ category_filter: { task: 'message_topics', category_id: 'synthetic-topic' },
-      conversation_ref: null, evidence_offset: 0, conversation_offset: 0 }), expect.any(AbortSignal)));
-    expect(await screen.findByText('Selected category: Topics · Example topic')).toBeTruthy();
-    expect(screen.getByText(/Choosing or clearing a category returns to all conversations/)).toBeTruthy();
-    const topics = await screen.findByRole('table', { name: 'Topics findings' });
-    expect(within(topics).getByText(/50\s*%/)).toBeTruthy();
-    expect(screen.getByRole('table', { name: 'Mentions findings' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Mentions source 1:/ })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Clear category filter' }));
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ category_filter: null, conversation_ref: null,
-      evidence_offset: 0, conversation_offset: 0 }), expect.any(AbortSignal)));
-    expect(screen.queryByText(/Selected category:/)).toBeNull();
-    expect(await screen.findByRole('button', { name: 'Mentions source 2: synthetic-mention (complete)' })).toBeTruthy();
-  });
-  it('shows both tasks with distinct counting units and honest label fallback', async () => {
-    const { api } = setup();
-    const topics = await screen.findByRole('table', { name: 'Topics findings' });
-    const mentions = screen.getByRole('table', { name: 'Mentions findings' });
-    expect(screen.getByRole('combobox', { name: 'Conversation' }).textContent).toBe('All conversations');
-    expect(within(topics).getByText('Example topic')).toBeTruthy();
-    expect(within(mentions).getByText('synthetic-mention')).toBeTruthy();
-    expect(within(mentions).getByText('No name is available for this category.')).toBeTruthy();
-    expect(within(mentions).getByRole('columnheader', { name: 'Mentions' })).toBeTruthy();
-    expect(within(topics).queryByRole('columnheader', { name: 'Mentions' })).toBeNull();
-    expect(screen.getAllByText(/Failed: 1 · Unsupported: 1 · Uncertain: 1/)).toHaveLength(2);
-    expect(screen.getByText(/Processing was paused when these findings were saved/)).toBeTruthy();
-    expect(api.evidence).not.toHaveBeenCalled();
-    expect(screen.getByRole('table', { name: 'Previous Topics findings' })).toBeTruthy();
-    expect(screen.getAllByText(/No fully read messages in this saved result/)).toHaveLength(2);
-    expect(screen.queryByText(/Shares use only the 0 fully read messages/)).toBeNull();
-  });
   it('opens only the selected repeated Unicode mention occurrence', async () => {
     const { api } = setup();
-    fireEvent.click(await screen.findByRole('button', { name: 'Mentions source 2: synthetic-mention (complete)' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'See all topics' }));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Mentions' }));
+    fireEvent.click(screen.getByRole('button', { name: /Unnamed mention synthetic-mention/ }));
+    fireEvent.click((await screen.findAllByRole('button', { name: /Open the message from/ }))[1]);
     const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('item'));
     expect(dialog.querySelector('blockquote')?.textContent).toBe(findingsSourceText);
@@ -592,38 +754,20 @@ describe('TaskFindings', () => {
     expect(dialog.querySelector('img')).toBeNull();
     expect(api.evidence).toHaveBeenCalledWith(expect.objectContaining({ span: { start: 14, end: 18 } }), expect.any(AbortSignal));
   });
-  it('shows unavailable topics without fabricated coverage or absence counts', async () => {
-    const { api } = setup({ read: async (request) => parseFindings(findingsSubsetResponse(request), request) });
-    const topics = await screen.findByRole('region', { name: 'Topics' });
-    expect(within(topics).getByText('Topics are unavailable for this analysis profile.')).toBeTruthy();
-    expect(within(topics).queryByText(/Eligible:|Waiting to read|No supported categories/)).toBeNull();
-    expect(within(topics).queryByRole('table')).toBeNull();
-    expect(screen.queryByRole('table', { name: 'Topics findings' })).toBeNull();
-    expect(screen.queryByRole('table', { name: 'Previous Topics findings' })).toBeNull();
-    expect(screen.getByRole('table', { name: 'Mentions findings' })).toBeTruthy();
-    expect(screen.getByRole('table', { name: 'Previous Mentions findings' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Mentions source 2: synthetic-mention (complete)' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
-    await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('item'));
-    expect(api.evidence).toHaveBeenCalledWith(expect.objectContaining({ span: { start: 14, end: 18 } }), expect.any(AbortSignal));
+  it('uses the mentions list without a task switch when topics are absent', async () => {
+    setup({ read: async request => parseFindings(findingsSubsetResponse(request), request) });
+    fireEvent.click(await screen.findByRole('button', { name: 'See all mentions' }));
+    const dialog = await screen.findByRole('dialog', { name: 'All mentions' });
+    expect(within(dialog).queryByRole('radiogroup', { name: 'Show' })).toBeNull();
   });
   it('clears sources and results on account change', async () => {
     const { update } = setup();
-    fireEvent.click(await screen.findByRole('button', { name: /Mentions source 1:/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open the message from/ }));
     await within(await screen.findByRole('dialog')).findByText(/^Received · /);
     act(() => update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();
-  });
-  it('requests direction and conversation filters explicitly', async () => {
-    const { api } = setup(); await screen.findByRole('table', { name: 'Topics findings' });
-    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Message direction' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Received messages' }));
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'inbound' }), expect.any(AbortSignal)));
-    await screen.findByRole('combobox', { name: 'Conversation' });
-    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Conversation' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Conversation 1 · 7 eligible messages' }));
-    await waitFor(() => expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ conversation_ref: `c1:${'2'.repeat(64)}` }), expect.any(AbortSignal)));
   });
   it('keeps unavailable findings separate from baseline summary', async () => {
     setup({ read: async () => { throw new FindingsClientError('unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.'); } });
@@ -632,7 +776,7 @@ describe('TaskFindings', () => {
     render(<ThemeProvider theme={theme}><AnalyticsPresentation state={storyBaselineState} dateRange={storyDateRange} onDateRangeChange={() => undefined}
       findings={<div>Profile findings panel</div>} /></ThemeProvider>);
     expect(screen.getByRole('region', { name: 'Topics' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     expect(screen.getByText('Profile findings panel')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Topics' })).toBeNull();
   });
@@ -678,7 +822,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
   render(<Findings />);
   try {
     await act(async () => { await analytics.getState().actions.activate(); });
-    const table = await screen.findByRole('table', { name: 'Topics findings' });
+    const table = await screen.findByRole('list', { name: 'Most common topics' });
     fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' }));
     await screen.findByRole('button', { name: 'Show all quotes' });
@@ -762,7 +906,7 @@ it('keeps visible findings through reconnect grace and clears them on expiry', a
   render(<Findings />);
   try {
     await act(async () => { await analytics.getState().actions.activate(); });
-    const table = await screen.findByRole('table', { name: 'Topics findings' });
+    const table = await screen.findByRole('list', { name: 'Most common topics' });
     const dropped = { ...state, session: null, connection: 'disconnected' as const, readModelState: 'degraded' as const,
       reconnectGrace: { agent: state.agent, catchupFreshness: state.catchupFreshness } };
     publish(dropped);
@@ -784,7 +928,7 @@ it('keeps visible findings through reconnect grace and clears them on expiry', a
 
 it('retires held findings immediately when the account changes during grace', async () => {
   const x = setup();
-  const table = await screen.findByRole('table', { name: 'Topics findings' });
+  const table = await screen.findByRole('list', { name: 'Most common topics' });
   const held = { ...context(), reconnectGrace: { agent: null, catchupFreshness: null } };
   act(() => x.update({ ...held, creatorAccountId: 'other-synthetic-account' }));
   expect(table.isConnected).toBe(false);
@@ -812,8 +956,8 @@ it('keeps AnalyticsView pending until the automatic publication retry succeeds',
   let finish!: (response: Response) => void;
   const retry = new Promise<Response>(resolve => { finish = resolve; });
   const dateRange = { startDate: '2026-09-18', endDate: '2026-09-19' };
-  const result = await groupedFindingsResponse({ baseline: findingsScope(identity, dateRange), direction: 'all',
-    conversation_ref: null, conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 50, view: 'grouped' });
+  const result = await groupedFindingsResponse({ baseline: findingsScope(identity, dateRange), direction: 'inbound',
+    conversation_ref: null, conversation_offset: 0, conversation_limit: 50, evidence_offset: 0, evidence_limit: 10, view: 'grouped' });
   vi.stubGlobal('fetch', vi.fn(async input => {
     const path = new URL(String(input), location.origin).pathname;
     if (path.endsWith('/publication')) {
@@ -830,7 +974,7 @@ it('keeps AnalyticsView pending until the automatic publication retry succeeds',
     analyticsStore.setState({ dateRange });
     await act(async () => { await prior.actions.activate(); });
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
-    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     await waitFor(() => expect(reads).toBe(2));
     expect(analyticsStore.getState().publicationStatus).toBe('pending');
     expect(phases).not.toContain('unavailable');
@@ -854,7 +998,7 @@ it('ends the findings wait on a terminal connection failure', () => {
   analyticsStore.setState({ state: storyBaselineState, publication: null, publicationStatus: 'pending' });
   try {
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
-    fireEvent.click(screen.getByRole('tab', { name: 'Text analysis' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     expect(screen.getByText('Checking insights…')).toBeTruthy();
     act(() => bridgeTransportStore.setProtocolError({
       code: 'validation_failed', fatal: true, retryable: false, related_message_id: null, detail: 'Unavailable',

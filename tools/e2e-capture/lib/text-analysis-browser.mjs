@@ -252,7 +252,7 @@ export async function ready(page, log, route = '/settings', conversationCount = 
   }, fixture.account_id), 'bootstrap_binding');
   await stats(page);
   await bridgeCurrent(log, bound, conversationCount);
-  if (route === '/analytics') await page.getByRole('tab', { name: 'Text analysis', exact: true }).click();
+  if (route === '/analytics') await page.getByRole('tab', { name: 'Topics', exact: true }).click();
 }
 async function waitForStartupReadiness(page) {
   await expect.poll(async () => {

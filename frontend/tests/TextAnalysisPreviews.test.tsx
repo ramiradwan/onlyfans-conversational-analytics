@@ -267,7 +267,7 @@ describe('Text analysis preview controls', () => {
     });
     render(x.view());
     const result = within(await openSaved());
-    expect(result.getByText(/Failed: 1/)).toBeTruthy();
+    expect(result.getByText('1 of 2 messages fully read. 1 couldn’t be read.')).toBeTruthy();
     expect(result.queryByText('1 of 2 messages fully read.')).toBeNull();
   });
 

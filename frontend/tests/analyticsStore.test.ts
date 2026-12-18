@@ -324,7 +324,7 @@ it('distinguishes pending findings readiness from unavailable and ready', async 
   source.setConnection('connected');
   const pending = deferred<null>();
   const readPublication = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(identity)
-    .mockRejectedValueOnce(new FindingsClientError('building', 'Saved findings aren’t ready yet.'));
+    .mockRejectedValueOnce(new FindingsClientError('building', 'Your topics aren’t ready yet.'));
   const store = createAnalyticsStore({ source, fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()),
     subscribePublications: () => vi.fn(), readPublication });
   await store.getState().actions.activate();

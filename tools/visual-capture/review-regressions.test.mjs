@@ -8,8 +8,8 @@ import { FIXED_NOW, startHarness } from './capture.mjs';
 import { auditScrolling, installWatcher, readWatcher } from './shift-watcher.mjs';
 import { renderSurfaceState, SURFACE_STATES } from '../../extension/qualification/surface-fixtures.mjs';
 import { openActivationReview, publishActivation } from './desktop-decision-fixtures.mjs';
-import { measureDashboardMismatch, measureFindingsStates, measureOfferPrice } from './review-contracts.mjs';
-import { prepareFindings } from './screen-matrix.mjs';
+import { checkReadingPositions, measureDashboardMismatch, measureFindingsStates, measureOfferPrice } from './review-contracts.mjs';
+import { checkAllTopics, prepareFindings } from './screen-matrix.mjs';
 
 let browser, harness;
 before(async () => { browser = await chromium.launch(); harness = await startHarness(); });
@@ -272,36 +272,34 @@ for (const width of [390, 1440]) {
   });
 }
 
-for (const width of [320, 390]) test('All topics keeps headings and actions on one line at ' + width, async () => {
-  const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+
+for (const [width, scale] of [[320, 1], [390, 1], [320, 2]]) test('All topics has no sideways scroll or clipped text at ' + width + ' × ' + scale, async () => {
+  const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: 'reduce' });
   try {
-    await prepareFindings(page);
+    await prepareFindings(page, scale === 2);
     await page.goto(harness.base + '?stability=findings&mode=light');
-    await page.getByRole('button', { name: 'See all topics' }).click();
-    const area = page.getByRole('group', { name: 'Topics findings · Subjects scroll area' });
-    await area.waitFor();
-    await page.evaluate(() => document.fonts.ready);
-    const layout = await area.evaluate(node => {
-      const lines = element => {
-        const range = document.createRange();
-        range.selectNodeContents(element);
-        return new Set([...range.getClientRects()].filter(r => r.width).map(r => r.y)).size;
-      };
-      const first = node.querySelector('td');
-      const action = node.querySelector('td button');
-      return {
-        firstColumnVisible: first.getBoundingClientRect().right <= node.getBoundingClientRect().right,
-        actionVisibleAtEnd: action.getBoundingClientRect().left - node.getBoundingClientRect().left >= node.scrollWidth - node.clientWidth,
-        headers: [...node.querySelectorAll('th')].map(lines),
-        actions: [...node.querySelectorAll('td button')].map(lines),
-        category: lines(node.querySelector('td')),
-      };
-    });
-    assert(layout.headers.length && layout.headers.every(n => n === 1), 'Headings must fit on one line');
-    assert(layout.actions.length && layout.actions.every(n => n === 1), 'Actions must fit on one line');
-    assert(layout.category <= 2, 'The two-word category must not split inside a word');
-    assert(layout.firstColumnVisible, 'Show the full first category before scrolling');
-    assert(layout.actionVisibleAtEnd, 'Show the full source button at the end of the scroll area');
+    await checkReadingPositions(page);
+    const trigger = page.getByRole('button', { name: 'See all topics' });
+    await trigger.press('Enter');
+    await checkAllTopics(page);
+    const link = page.getByRole('dialog').getByRole('button', { name: 'How this is counted' });
+    await link.press('Enter');
+    await page.getByRole('dialog', { name: 'How this is counted' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: 'How this is counted' }).waitFor({ state: 'hidden' });
+    assert(await link.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert(await trigger.evaluate(el => el === document.activeElement));
+  } finally { await page.close(); }
+});
+
+test('the movement check rejects a missing reserve', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  try {
+    await page.goto(harness.base + '?stability=findings&mode=light');
+    await page.addStyleTag({ content: '[data-findings-reserve] { display: none !important }' });
+    await assert.rejects(() => checkReadingPositions(page), /First topic moved/);
   } finally { await page.close(); }
 });
 

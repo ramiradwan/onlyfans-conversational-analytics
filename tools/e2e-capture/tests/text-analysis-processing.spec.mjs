@@ -19,10 +19,9 @@ test('first saved finding is visible after explicit processing enablement', asyn
     const navigationStarted = performance.now();
     await ready(x.page, x.log, '/analytics', x.conversationCount);
     const results = x.page.locator('[data-journey-state="findings.results"]');
-    const firstFinding = results.getByRole('table', { name: 'Topics findings', exact: true })
-      .getByRole('row').filter({ hasText: /^topic\.synthetic/ });
+    const firstFinding = results.getByRole('button', { name: /topic[.]synthetic/ });
     await expect(firstFinding).toBeVisible();
-    await expect(firstFinding.getByRole('cell').nth(1)).toHaveText(/^[1-9]\d*$/);
+    await expect(firstFinding).toHaveAccessibleName(/(?:<1|[1-9][0-9]*)% of messages/);
     const visible = performance.now();
 
     const after = await stats(x.page);
@@ -83,23 +82,37 @@ test('processing commands preserve durable enrollment and canonical findings', a
     await navigate('/analytics');
     const results = x.page.locator('[data-journey-state="findings.results"]');
     await expect(results).toBeVisible();
-    await expect(results.getByRole('table', { name: 'Topics findings', exact: true })).toBeVisible();
-    await expect(results.getByRole('table', { name: 'Mentions findings', exact: true })).toBeVisible();
-    const topics = results.getByRole('table', { name: 'Topics findings', exact: true });
-    const mentions = results.getByRole('table', { name: 'Mentions findings', exact: true });
-    const topic = topics.getByRole('row').filter({ hasText: /^topic\.synthetic/ });
-    const mention = mentions.getByRole('row').filter({ hasText: /^concept\.synthetic/ });
-    await expect(topic.getByRole('cell').nth(1)).toHaveText('2'); await expect(topic.getByRole('cell').nth(2)).toHaveText(String(x.conversationCount));
-    await expect(mention.getByRole('cell').nth(1)).toHaveText('4'); await expect(mention.getByRole('cell').nth(2)).toHaveText('2');
-    await expect(topics.getByRole('row').filter({ hasText: /^topic\.secondary/ })).toBeVisible();
-    await expect(mentions.getByRole('row').filter({ hasText: /^concept\.secondary/ })).toBeVisible();
+    const both = x.page.getByRole('radio', { name: 'Both', exact: true });
+    const topic = results.getByRole('button', { name: /topic[.]synthetic/ });
+    const dialogRows = x.page.getByRole('dialog', { name: 'All mentions' });
+    const showMentions = async () => {
+      await results.getByRole('button', { name: 'See all topics' }).click();
+      await x.page.getByRole('radio', { name: 'Mentions' }).click();
+    };
+    const mention = dialogRows.getByRole('button', { name: /concept[.]synthetic/ });
+    await both.click();
+    await topic.click();
+    const counts = x.conversationCount === 1 ? ', all in one conversation.' : ' in ' + x.conversationCount + ' conversations.';
+    await expect(results.getByText('2 messages' + counts, { exact: false })).toBeVisible();
+    await showMentions();
+    await expect(dialogRows.getByText('concept.secondary', { exact: true })).toBeVisible();
+    await mention.click();
+    await expect(results.getByText(/4 mentions in 2 messages/)).toBeVisible();
+    await results.getByRole('button', { name: 'See all topics' }).click();
+    await expect(x.page.getByRole('dialog', { name: 'All topics' }).getByText('topic.secondary', { exact: true })).toBeVisible();
+    await x.page.keyboard.press('Escape');
     await navigate();
     await processingCommand(x.page, 'pause');
     const paused = await stats(x.page);
     await navigate('/analytics');
-    await x.page.getByRole('button', { name: 'Refresh saved findings', exact: true }).click();
+    const { value: snapshot } = await observeSavedRead(x.page, '/api/v1/insights/findings', () => both.click(),
+      request => new URL(request.url()).searchParams.get('direction') === 'all');
+    check(snapshot.processing_mode === 'paused', 'paused_findings_read');
     await expect(results).toBeVisible();
-    await expect(results.getByText('Processing was paused when these findings were saved.', { exact: true })).toBeVisible();
+    const pausedLine = results.locator('[data-visual="counting-line"]');
+    if (snapshot.tasks.find(item => item.task === 'message_topics').availability === 'pending') {
+      await expect(pausedLine).toContainText('Reading was paused.');
+    } else await expect(pausedLine).not.toContainText('Reading was paused.');
     check((await stats(x.page)).engine.analyze_count === paused.engine.analyze_count, 'paused_reanalysis');
     const unchanged = async () => {
       const current = await stats(x.page);
@@ -119,6 +132,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       check(value.processing_mode === 'paused' && value.evidence_page.total === (task === 'message_topics' ? 2 : 4)
         && value.evidence_page.items.every((item) => item.task === task && item.category_id === category)
         && new Set(value.evidence_page.items.map((item) => item.reference.conversation_ref)).size === 1, 'category_source_selection');
+      value.evidence_page.items.sort((a, b) => Date.parse(b.reference.sent_at) - Date.parse(a.reference.sent_at));
       return value;
     };
     const openSource = async (item, button, baseline) => {
@@ -165,12 +179,14 @@ test('processing commands preserve durable enrollment and canonical findings', a
       await dialog.getByRole('button', { name: 'Close', exact: true }).click(); await expect(dialog).toHaveCount(0);
       await unchanged();
     };
-    const topicSources = await selectCategory('message_topics', 'topic.synthetic', topic.getByRole('button', { name: 'View sources for Topics: topic.synthetic', exact: true }));
-    await openSource(topicSources.evidence_page.items[0], results.getByRole('button', { name: /^Topics source 1:/ }), topicSources);
-    const mentionSources = await selectCategory('concept_mentions', 'concept.synthetic', mention.getByRole('button', { name: 'View sources for Mentions: concept.synthetic', exact: true }));
+    const entries = results.getByRole('button', { name: /^Open the message from/ });
+    const topicSources = await selectCategory('message_topics', 'topic.synthetic', topic);
+    await openSource(topicSources.evidence_page.items[0], entries.first(), topicSources);
+    await showMentions();
+    const mentionSources = await selectCategory('concept_mentions', 'concept.synthetic', mention);
     const occurrence = mentionSources.evidence_page.items.findIndex((item) => item.reference.span?.start === 7);
     check(occurrence >= 0, 'second_occurrence_missing');
-    await openSource(mentionSources.evidence_page.items[occurrence], results.getByRole('button', { name: new RegExp(`^Mentions source ${occurrence + 1}:`) }), mentionSources);
+    await openSource(mentionSources.evidence_page.items[occurrence], entries.nth(occurrence), mentionSources);
     const literals = '/api/v1/insights/findings/literals';
     const { value: values } = await readFromUi(literals, () => x.page.getByRole('button', { name: 'Show phrases', exact: true }).click());
     expect(values).toMatchObject({ availability: 'available', unavailable_reason: null });

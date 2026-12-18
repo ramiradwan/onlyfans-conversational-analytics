@@ -129,11 +129,11 @@ describe('navigation policy lifecycle', () => {
   }
   it('retains the exact pin across filters/pages and clears it on explicit reload', async () => {
     const read = await setup(); const pin = `sha256:${(store!.getState().result as FindingsResponse).navigation.policy!.sha256}`;
-    for (const [direction, conversation, category] of [
-      ['inbound', null, null], ['inbound', `c1:${'2'.repeat(64)}`, null],
-      ['all', null, { task: 'message_topics', category_id: 'synthetic-topic' }],
+    for (const [direction, category] of [
+      ['inbound', null],
+      ['all', { task: 'message_topics', category_id: 'synthetic-topic' }],
     ] as const) {
-      store!.actions.setContext(baseline, context(), direction, conversation, category);
+      store!.actions.setContext(baseline, context(), direction, category);
       await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
       expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: pin, evidence_offset: 0, conversation_offset: 0 }), expect.any(AbortSignal));
     }
@@ -147,9 +147,11 @@ describe('navigation policy lifecycle', () => {
     store!.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, context(), 'all');
     await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal));
-    const next = context(); next.session = { ...next.session!, connection_id: 'changed-session' };
+    const previousReads = read.mock.calls.length;
+    const next = context(); next.session = { ...next.session!, bridge_session_id: 'changed-session' };
     store!.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, next, 'all');
     await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
+    expect(read).toHaveBeenCalledTimes(previousReads + 1);
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal));
   });
 });

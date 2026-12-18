@@ -3,6 +3,7 @@ import { createStore } from 'zustand';
 import type { BridgeTransportState } from './transportStore';
 import { createFindingsClient, FindingsClientError, type FindingsClient } from '../analytics/findingsClient';
 import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, type FindingsRequest, type FindingsResponse } from '../analytics/findingsContract';
+import { MESSAGES_PER_PAGE } from '../analytics/findingsCopy';
 import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { quoteFailure } from '../services/questionApi';
@@ -12,6 +13,8 @@ export interface FindingsState {
   status: 'unavailable' | 'loading' | 'ready' | 'building' | 'stale' | 'error';
   binding: string;
   result: FindingsResponse | null;
+  retained: FindingsResponse | null;
+  replacing: boolean;
   message: string | null;
   established: boolean;
   firstInsight: boolean;
@@ -20,12 +23,12 @@ export interface FindingsState {
   sourceLoading: boolean;
   sourceError: string | null; retrySource?: () => void;
 }
-const initial: FindingsState = { status: 'unavailable', binding: '', result: null,
+const initial: FindingsState = { status: 'unavailable', binding: '', result: null, retained: null, replacing: false,
   message: 'Text analysis is unavailable until a matching saved analysis is ready.',
   established: false, firstInsight: false,
   sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
-export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection, conversation: string | null = null,
-  category: FindingsCategoryFilter | null = null, view: 'grouped' | null = null) => JSON.stringify([baseline, direction, conversation, category?.task ?? null, category?.category_id ?? null, view]);
+export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection,
+  category: FindingsCategoryFilter | null = null) => JSON.stringify([baseline, direction, category?.task ?? null, category?.category_id ?? null]);
 
 export function createFindingsPresentation() {
   let owner: string | null = null;
@@ -73,39 +76,86 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const abort = () => { sequence += 1; controller?.abort(); controller = null; };
   const begin = () => { abort(); controller = new AbortController(); return { id: sequence, signal: controller.signal }; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { abort(); store.setState({ result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
-  async function read(offset = 0, conversationOffset = 0) {
+  function invalidate() { abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  let plain = false;
+  let pageOffset = 0;
+  async function read(offset = 0, replacement = false) {
     if (!selected || !account) return;
-    if (selected.view === 'grouped' && navigationPin === null && (offset > 0 || conversationOffset > 0)) return;
-    const request = { ...selected, evidence_offset: offset, conversation_offset: conversationOffset,
-      ...(selected.view === 'grouped' ? { expected_navigation_sha256: navigationPin } : {}) };
+    const active = selected;
     const accountId = account;
     const run = begin();
-    store.setState({ status: 'loading', result: null, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
-    try {
-      const expected = await expectedAccountRef(accountId);
-      if (!current(run.id)) return;
-      if (expected !== request.baseline.account_ref) throw new Error('Account changed');
+    const state = store.getState();
+    const retained = state.result ?? state.retained;
+    const filter = active.category_filter;
+    pageOffset = offset;
+    store.setState({ ...initial, binding: state.binding, established: state.established, status: 'loading',
+      retained, firstInsight: Boolean(retained && state.firstInsight), replacing: replacement });
+
+    async function fetchPage(category: FindingsCategoryFilter | null, start: number): Promise<FindingsResponse | null> {
+      const request: FindingsRequest = { ...active, category_filter: category, evidence_offset: start };
+      if (view === 'grouped' && !plain) {
+        request.view = 'grouped';
+        request.expected_navigation_sha256 = navigationPin;
+      }
       const result = await client.read(request, run.signal);
-      if (!current(run.id)) return;
+      if (!current(run.id)) return null;
       if (request.view === 'grouped') {
         if (result.view !== 'grouped' || !result.navigation) throw new Error('View changed');
         const accepted = result.navigation.policy ? `sha256:${result.navigation.policy.sha256}` : null;
         if (navigationPin !== null && navigationPin !== accepted) throw new Error('Navigation changed');
+        if (result.navigation.availability === 'not_declared') {
+          plain = true;
+          return fetchPage(category, start);
+        }
         navigationPin = accepted;
       }
+      return result;
+    }
+
+    let summary = retained;
+    let firstInsight = retained && !replacement ? state.firstInsight : undefined;
+    try {
+      const expected = await expectedAccountRef(accountId);
+      if (!current(run.id)) return;
+      if (expected !== active.baseline.account_ref) throw new Error('Account changed');
+      // Bind a new publication before requesting a page from the previous selection.
+      if (filter && (replacement || (!retained && state.established))) {
+        const updated = await fetchPage(null, 0);
+        if (!updated || !current(run.id)) return;
+        summary = updated;
+        const row = updated.tasks.find(t => t.task === filter.task)?.rows.find(r => r.category_id === filter.category_id);
+        if (!row?.supporting_messages) {
+          store.setState({ result: updated, retained: null, status: 'ready', replacing: false,
+            firstInsight: presentation.admit(updated), established: true });
+          return;
+        }
+        if (offset >= row.occurrences) offset = 0;
+        pageOffset = offset;
+        firstInsight = presentation.admit(updated);
+        store.setState({ retained: updated, firstInsight });
+        if (!current(run.id)) return;
+      }
+      const result = await fetchPage(filter ?? null, offset);
+      if (!result || !current(run.id)) return;
       const identity = findingsSnapshot(result);
-      if ((offset > 0 || conversationOffset > 0) && snapshot !== identity) throw new Error('Snapshot changed');
+      if (offset > 0 && snapshot !== null && snapshot !== identity) throw new Error('Snapshot changed');
       snapshot = identity;
-      store.setState({ result, status: 'ready', message: null, established: true, firstInsight: presentation.admit(result) });
+      store.setState({ result, retained: null, replacing: false, status: 'ready', message: null, established: true,
+        firstInsight: firstInsight ?? presentation.admit(result) });
     } catch (error) {
-      if (current(run.id)) store.setState({ result: null, status: error instanceof FindingsClientError ? error.state : 'error',
+      if (!current(run.id)) return;
+      const keep = filter && summary?.publication.publication_id === active.baseline.publication_id
+        && (!(error instanceof FindingsClientError) || error.state === 'error');
+      store.setState({ result: null, retained: keep ? summary : null, replacing: false,
+        status: error instanceof FindingsClientError ? error.state : 'error',
         message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these results.' });
     }
   }
-  function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection, conversation: string | null = null,
-    category: FindingsCategoryFilter | null = null, selectedView = view) {
-    const binding = findingsBinding(baseline, direction, conversation, category, selectedView);
+  function setContext(baseline: FindingsScope | null, next: Context, direction: FindingsDirection,
+    category: FindingsCategoryFilter | null = null) {
+    const binding = findingsBinding(baseline, direction, category);
+
+    const previousSession = sessionId;
     const nextSession = next.session?.bridge_session_id;
     if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
       && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
@@ -119,19 +169,29 @@ export function createFindingsStore(api?: FindingsClient, options: {
     const key = JSON.stringify([binding, next.creatorAccountId, nextSession,
       next.connection, next.readModelState]);
     if (!changed && key === contextKey) return;
-    const nextBaseline = JSON.stringify([baseline, next.creatorAccountId, nextSession, selectedView]);
-    if (nextBaseline !== baselineKey) navigationPin = null;
+    const nextBaseline = JSON.stringify([baseline, next.creatorAccountId, nextSession]);
+    const old = store.getState();
+    const prior = old.result ?? old.retained;
+    const retain = !changed && prior && baseline && selected && next.creatorAccountId === account
+      && nextSession === previousSession && direction === selected.direction
+      && baseline.profile_sha256 === selected.baseline.profile_sha256
+      && JSON.stringify(baseline.requested_window) === JSON.stringify(selected.baseline.requested_window);
+    const replacement = Boolean(retain && (old.replacing || nextBaseline !== baselineKey));
+    const offset = replacement && category && selected?.category_filter?.category_id === category.category_id
+      && selected.category_filter.task === category.task ? pageOffset : 0;
+    if (nextBaseline !== baselineKey) { navigationPin = null; plain = false; }
     baselineKey = nextBaseline;
-    invalidate(); snapshot = null; contextKey = key; account = next.creatorAccountId;
+    abort(); snapshot = null; contextKey = key; account = next.creatorAccountId;
     selected = !changed && baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
-      ? { baseline, direction, evidence_offset: 0, evidence_limit: 50, conversation_ref: conversation, conversation_offset: 0, conversation_limit: 50,
-        category_filter: category ? { task: category.task, category_id: category.category_id } : null,
-        ...(selectedView === 'grouped' ? { view: 'grouped' as const } : {}) } : null;
+      ? { baseline, direction, evidence_offset: 0, evidence_limit: MESSAGES_PER_PAGE, conversation_ref: null,
+        conversation_offset: 0, conversation_limit: 50, category_filter: category ? { ...category } : null } : null;
+    const established = presentation.setOwner(account, nextSession ?? null);
     if (!selected) navigationPin = null;
-    const established = presentation.setOwner(next.creatorAccountId, next.session?.bridge_session_id ?? null);
-    store.setState({ ...initial, binding, established });
-    if (selected) void read();
+    store.setState({ ...initial, binding, established, retained: selected && retain ? prior : null, firstInsight: Boolean(retain && old.firstInsight) });
+    if (selected) void read(offset, replacement);
   }
+  function retryPage() { return read(pageOffset); }
+
   async function openSource(reference: QuestionEvidence, retried = false) {
     const result = store.getState().result;
     if (!result?.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(reference))) return;
@@ -163,8 +223,8 @@ export function createFindingsStore(api?: FindingsClient, options: {
     }
   }
   function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
-  function reload() { navigationPin = null; snapshot = null; return read(); }
+  function reload() { navigationPin = null; plain = false; snapshot = null; return read(); }
   function dispose() { held = false; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
-  return { ...store, view, actions: { setContext, read, reload, invalidate, openSource, showContext, closeSource, dispose } };
+  return { ...store, view, actions: { setContext, read, retryPage, reload, invalidate, openSource, showContext, closeSource, dispose } };
 }
 export type FindingsStore = ReturnType<typeof createFindingsStore>;
