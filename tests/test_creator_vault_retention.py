@@ -683,6 +683,33 @@ def test_expiry_revision_order_uses_source_instant_and_message_id(tmp_path, monk
     ]
 
 
+def test_participant_deletion_seeks_mapped_and_authored_chats(tmp_path):
+    db = database(tmp_path / "canonical.sqlite3")
+    seed_message(db)
+    seed_message(db, message_id="second", chat_id="chat-2", sender_id="participant-2")
+    seed_message(db, message_id="third", chat_id="chat-2", deleted=True)
+    seed_message(db, message_id="fourth", chat_id="chat-3", sender_id="participant-2")
+    plan = []
+
+    with db.read() as connection:
+        class PlannedConnection:
+            def execute(self, sql, parameters):
+                plan.extend(row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + sql, parameters))
+                return connection.execute(sql, parameters)
+
+        chats = CreatorVaultRetention._deletion_conversations(
+            PlannedConnection(), ACCOUNT, "participant", "participant-1"
+        )
+
+    assert sorted(chats) == ["chat-1", "chat-2"]
+    for table, column in (("account_chats", "platform_user_id"), ("account_messages", "sender_platform_user_id")):
+        accesses = [step for step in plan if table in step]
+        assert accesses, plan
+        # A search on the account alone still visits its entire history.
+        for step in accesses:
+            assert "SEARCH" in step and "creator_account_id=?" in step and f"{column}=?" in step, plan
+
+
 def test_participant_snapshot_work_is_independent_of_unrelated_uploads(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "utc_now", lambda: NOW)
 
