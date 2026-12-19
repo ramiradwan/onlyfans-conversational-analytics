@@ -106,8 +106,8 @@ def _integrity(connection):
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise ValueError("oracle_foreign_key_failure")
     if connection.execute(
-        'SELECT 1 FROM analysis_blocks b WHERE NOT EXISTS ('
-        'SELECT 1 FROM generation_analysis_blocks r WHERE r.block_id=b.block_id) LIMIT 1'
+        'SELECT 1 FROM analysis_messages m WHERE NOT EXISTS ('
+        'SELECT 1 FROM selected_analysis_messages r WHERE r.row_id=m.row_id) LIMIT 1'
     ).fetchone() is not None:
         raise ValueError("oracle_orphan_content")
 

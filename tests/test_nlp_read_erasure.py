@@ -75,10 +75,10 @@ def test_normal_erasure_clears_fence_only_after_all_deleted_rows_are_gone(proces
             advance(db)
     if case == 'retired':
         x.f.pipeline.project_account(ACCOUNT)
-        assert x.f.stores.database.generation(prior).status == 'retired'
         with x.f.stores.database.read() as db:
-            assert db.execute('SELECT 1 FROM generation_analysis_blocks JOIN analysis_messages USING(block_id) '
-                              'WHERE generation_id=? AND message_ref=?', (prior, binary(next(iter(keys))))).fetchone()
+            assert not db.execute('SELECT 1 FROM projection_generations WHERE generation_id=?', (prior,)).fetchone()
+            assert not db.execute('SELECT 1 FROM analysis_messages WHERE message_ref=?',
+                                  (binary(next(iter(keys))),)).fetchone()
     assert ACCOUNT in operations.fenced_accounts()
     assert service.reconcile(ACCOUNT)
     assert ACCOUNT not in operations.fenced_accounts()

@@ -163,7 +163,7 @@ def test_generation_failure_restores_connection_and_remains_a_failure(tmp_path):
             db.execute('UPDATE analysis_messages SET character_count=character_count+1')
         with fixture.stores.database.read() as db:
             before = cache_size(db)
-            with pytest.raises(ValueError, match='analysis_block_content_invalid'):
+            with pytest.raises(ValueError, match='analysis_generation_digest_invalid'):
                 recompute_generation(db, generation)
             assert cache_size(db) == before
     finally:

@@ -5,6 +5,13 @@ from shutil import copyfile
 from uuid import uuid4
 
 from app.analytics.database import ProjectionsDatabase
+from app.analytics.graph_analysis_facts import (
+    BLOCK_BYTES, BLOCK_MESSAGES, TOPIC, binary, block_hasher, encode_fact, expanded_message, fact_payload,
+    lookup_entries, opaque, prefix, selection_hasher, timestamp,
+)
+from app.analytics.graph_constructors import stable_node_id
+from app.analytics.source_snapshot import encoded
+from app.models.analytics import GraphNodeKind
 from app.analytics.opaque_refs import account_ref
 from app.analytics.ownership import current_build_owner
 from app.analytics.projection_encoding import projection_document
@@ -92,3 +99,117 @@ def seed_retired_graph(path, *, version, account, identity, activation, now, art
             assert connection.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone(), table
         assert not connection.execute('PRAGMA foreign_key_check').fetchall()
     return database
+
+
+def _blocks(conversation, check):
+    block, size = [], 0
+    for index in range(len(conversation.rows)):
+        item, input_digest = conversation.rows[index]
+        check()
+        row, mentions = encode_fact(item, input_digest)
+        payload = fact_payload(row, mentions)
+        if len(payload) > BLOCK_BYTES:
+            raise ValueError("analysis_message_exceeds_block_budget")
+        if len(block) == BLOCK_MESSAGES or size + len(payload) > BLOCK_BYTES:
+            yield block
+            block, size = [], 0
+        block.append((item, row, mentions, payload))
+        size += len(payload)
+    yield block
+
+
+def _block_write_plan(conversation, config, check):
+    first = 0
+    for block in _blocks(conversation, check):
+        digest = block_hasher(conversation.metrics, config)
+        for _, _, _, payload in block:
+            digest.update(payload)
+        yield first, len(block), digest.digest(), block
+        first += len(block)
+
+
+def seed_analysis_blocks(writer, conversations, config, check, changes):
+    account, generation = writer.partition_key, writer.generation_id
+    selection = selection_hasher(generation, account)
+    with writer._owned_transaction() as db:
+        published_questions = db.execute("PRAGMA user_version").fetchone()[0] >= 45
+    for ordinal, conversation in enumerate(conversations):
+        metrics = conversation.metrics
+        if metrics.account_ref != account:
+            raise ValueError("analysis_account_mismatch")
+        cref = binary(metrics.conversation_ref)
+        participant = binary(metrics.participant_ref)
+        for block_ordinal, (first_sequence, count, identity, block) in enumerate(
+            _block_write_plan(conversation, config, check)
+        ):
+            check()
+            questions = None
+            if published_questions and conversation.questions is not None:
+                coverage, messages = conversation.questions
+                questions = encoded([coverage, [x[3] for x in messages[first_sequence:first_sequence + count]]])
+            selection.update(fact_payload(
+                (cref, ordinal, participant, conversation.input_digest, conversation.cutoff,
+                 block_ordinal, first_sequence), (identity,),
+            ))
+            if questions:
+                selection.update(questions.encode())
+            with writer._owned_transaction() as db:
+                existing = db.execute(
+                    "SELECT block_id FROM analysis_blocks WHERE creator_account_id=? AND digest=?",
+                    (account, identity),
+                ).fetchone()
+                if existing is None:
+                    block_id = db.execute(
+                        """INSERT INTO analysis_blocks(owner_generation,creator_account_id,conversation_ref,
+                               digest,schema_version,message_count,mention_count,fact_bytes,first_sent_at,last_sent_at)
+                           VALUES (?,?,?,?,1,?,?,?,?,?)""",
+                        (generation, account, cref, identity, len(block), sum(len(x[2]) for x in block),
+                         sum(len(x[3]) for x in block), block[0][1][2] if block else None,
+                         block[-1][1][2] if block else None),
+                    ).lastrowid
+                    _insert_block(db, block_id, block, generation, account, metrics, check)
+                else:
+                    block_id = existing[0]
+                values = (generation, account, cref, ordinal, participant,
+                     prefix(stable_node_id(account, GraphNodeKind.CONVERSATION, metrics.conversation_ref)),
+                     prefix(stable_node_id(account, GraphNodeKind.PARTICIPANT, metrics.participant_ref)),
+                     timestamp(metrics.started_at), conversation.input_digest, conversation.cutoff,
+                     block_ordinal, first_sequence, block_id)
+                if published_questions:
+                    values += (questions,)
+                db.execute("INSERT INTO generation_analysis_blocks VALUES (" +
+                           ",".join("?" for _ in values) + ")", values)
+    with writer._owned_transaction() as db:
+        db.execute("UPDATE projection_generations SET analysis_selection_digest=? WHERE generation_id=?",
+                   (selection.digest(), generation))
+
+
+def _insert_block(db, block_id, block, generation, account, metrics, check):
+    previous = None
+    db.executemany("INSERT INTO analysis_messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   ((block_id, slot, *row) for slot, (_, row, _, _) in enumerate(block)))
+    routes = []
+    for slot, (item, _, mentions, _) in enumerate(block):
+        check()
+        for kind, ordinal, ref, taxonomy, label, confidence, evidence in mentions:
+            existing = db.execute(
+                """SELECT concept_id,taxonomy_or_type,label FROM analysis_concepts
+                   WHERE creator_account_id=? AND kind=? AND reference=?""", (account, kind, ref),
+            ).fetchone()
+            if existing is not None:
+                if (existing[1], existing[2]) != (taxonomy, label):
+                    raise ValueError("analysis_concept_collision")
+                concept = existing[0]
+            else:
+                identity = stable_node_id(account, GraphNodeKind.TOPIC if kind == TOPIC else GraphNodeKind.ENTITY,
+                                          opaque("t1" if kind == TOPIC else "x1", ref))
+                concept = db.execute(
+                    "INSERT INTO analysis_concepts VALUES (NULL,?,?,?,?,?,?,?)",
+                    (generation, account, kind, ref, prefix(identity), taxonomy, label),
+                ).lastrowid
+            db.execute("INSERT INTO analysis_mentions VALUES (?,?,?,?,?,?,?)",
+                       (block_id, slot, kind, ordinal, concept, confidence, evidence))
+        nodes, edges = expanded_message(account, metrics, item, previous, routes_only=True)
+        previous = (nodes[0].node_id, item.enrichment.sent_at)
+        routes.extend((block_id, slot, *route) for route in lookup_entries(nodes, edges))
+    db.executemany("INSERT INTO analysis_lookup VALUES (?,?,?,?,?)", routes)

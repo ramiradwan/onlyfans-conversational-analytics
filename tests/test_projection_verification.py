@@ -251,10 +251,9 @@ def test_changed_last_record_cannot_pass_activation(tmp_path, stage):
                 with fixture.stores.database.transaction() as db:
                     db.execute('DROP TRIGGER analysis_messages_immutable')
                     changed = db.execute("""UPDATE analysis_messages SET character_count=character_count+1
-                        WHERE (block_id,slot) = (
-                            SELECT s.block_id,m.slot FROM generation_analysis_blocks s
-                            JOIN analysis_messages m USING(block_id) WHERE s.generation_id=?
-                            ORDER BY s.conversation_ordinal DESC,s.block_ordinal DESC,m.slot DESC LIMIT 1
+                        WHERE row_id = (
+                            SELECT row_id FROM selected_analysis_messages WHERE generation_id=?
+                            ORDER BY conversation_ref DESC,sent_at DESC,message_id DESC LIMIT 1
                         )""", (generation,))
                     assert changed.rowcount == 1
         fixture.stores.projections.crash_hook = corrupt

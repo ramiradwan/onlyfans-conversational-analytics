@@ -88,7 +88,7 @@ def _queries(source, *, inbox=False):
             if inbox and ast.unparse(call.func.value) == "projection_connection":
                 continue
             argument = call.args[0]
-            if re.search(r"\bFROM (generation_analysis_blocks|analysis_messages|nlp_report_sources)\b", ast.unparse(argument)):
+            if re.search(r"\bFROM (selected_analysis_metrics|selected_analysis_messages|nlp_report_sources)\b", ast.unparse(argument)):
                 continue
             lead = argument
             while isinstance(lead, ast.BinOp):

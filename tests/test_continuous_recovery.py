@@ -222,8 +222,7 @@ def _assert_window_private(ready):
     cutoff = ready.clock.now - timedelta(days=90)
     with ready.stores.database.read() as db:
         rows = db.execute("""SELECT status, min(sent_at) FROM projection_generations
-            JOIN generation_analysis_blocks USING(generation_id)
-            JOIN analysis_messages USING(block_id)
+            JOIN selected_analysis_messages USING(generation_id)
             WHERE status IN ('active', 'retired') GROUP BY status""").fetchall()
     assert rows and all(instant(row[1]) > cutoff for row in rows)
     projection = ready.stores.projections.get(ACCOUNT)
@@ -345,8 +344,7 @@ def _expired_rows(database, now):
 
     with database.read() as db:
         rows = db.execute("""SELECT status, min(sent_at) FROM projection_generations
-            JOIN generation_analysis_blocks USING(generation_id)
-            JOIN analysis_messages USING(block_id)
+            JOIN selected_analysis_messages USING(generation_id)
             WHERE status IN ('active', 'retired') GROUP BY status""")
         return [status for status, first in rows if instant(first) + timedelta(days=90) <= now]
 

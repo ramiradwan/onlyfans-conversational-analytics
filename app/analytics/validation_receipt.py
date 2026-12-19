@@ -46,6 +46,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     44: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     45: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
+    46: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
@@ -63,7 +64,9 @@ def content_stamp(connection):
     guards = connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")
     guard_signatures = {name: hashlib.sha256(sql.encode()).hexdigest() for name, sql in guards}
     encoded_guards = json.dumps(guard_signatures, sort_keys=True, separators=(',', ':')).encode()
-    if hashlib.sha256(encoded_guards).hexdigest() != '6a941fc194f32ab3cf8b0e1dda6a1ff4a686b2b596c0e6783f9283247dff18a8':
+    guards_digest = ('efb54a0337f84d02820761bcf68447a05cbcaf3ffd96b2601e785f3907c9cd5d' if version == 46
+                     else '6a941fc194f32ab3cf8b0e1dda6a1ff4a686b2b596c0e6783f9283247dff18a8')
+    if hashlib.sha256(encoded_guards).hexdigest() != guards_digest:
         return None
     table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_content_epoch'").fetchone()
     if not table:
@@ -139,7 +142,7 @@ def publication_receipt(db, stamp, binding):
     """Bind the verified selection to this file and catalog across a restart."""
     identity = db._secured_file_identity
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if not identity or not identity[1] or version not in (44, 45):
+    if not identity or not identity[1] or version not in (44, 45, 46):
         return None
     data = json.dumps([version, identity, stamp, binding], separators=(',', ':')).encode()
     return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()
@@ -155,6 +158,9 @@ def matches_publication(db, generation, stamp):
         return False
     if epoch == stamp[-1]:
         return True
+    if db.execute('PRAGMA user_version').fetchone()[0] >= 46:
+        from app.analytics.graph_analysis_versions import selection_digest
+        return selection_digest(db, generation['generation_id'], generation['creator_account_id']) == generation['analysis_selection_digest']
     # Active selections and their referenced facts are immutable under the checked triggers.
     from app.analytics.graph_analysis_facts import selected_block_payload, selection_hasher
 

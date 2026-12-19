@@ -6,8 +6,8 @@ from itertools import chain
 import json
 
 from app.analytics.graph_analysis_facts import (
-    EDGE, NODE, TOPIC, binary, checked_mentions, decode_fact, decode_message_row, descriptor_values,
-    expanded_message, header_records, message_identity, opaque, prefix, selected_block_payload, selection_hasher,
+    EDGE, NODE, TOPIC, binary, decode_fact, decode_message_row, descriptor_values,
+    expanded_message, header_records, message_identity, opaque, prefix,
 )
 from app.analytics.graph_constructors import (
     conversation_timeline, counterpart_node, creator_node, message_precedes, stable_node_id,
@@ -17,44 +17,23 @@ from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.models.analytics import ConversationMetrics, GraphNode, GraphNodeKind
 
 
-_BLOCK_JOIN = "LEFT JOIN analysis_blocks AS b ON b.block_id=s.block_id"
-_BLOCK_MATCH = "(b.creator_account_id IS s.creator_account_id AND b.conversation_ref IS s.conversation_ref)"
-_HEADER_ROWS = f"""SELECT s.*,{_BLOCK_MATCH} AS block_matches
-    FROM generation_analysis_blocks AS s{{index_clause}} {_BLOCK_JOIN}
-    WHERE s.generation_id=? AND s.creator_account_id=? AND s.block_ordinal=0"""
-_MESSAGE_ROWS = f"""SELECT s.conversation_ordinal,s.first_sequence,s.block_ordinal,s.conversation_ref,m.*,
-        {_BLOCK_MATCH} AS block_matches
-    FROM generation_analysis_blocks AS s JOIN analysis_messages AS m USING(block_id)
-    {_BLOCK_JOIN}
+_HEADER_ROWS = """SELECT s.* FROM selected_analysis_metrics s
     WHERE s.generation_id=? AND s.creator_account_id=?"""
-_ROUTED_MESSAGES = f"""SELECT s.conversation_ordinal,s.first_sequence,s.block_ordinal,s.conversation_ref,m.*,
-        {_BLOCK_MATCH} AS block_matches
-    FROM {{routing_table}} AS r
-    JOIN generation_analysis_blocks AS s ON s.block_id=r.block_id
-    JOIN analysis_messages AS m ON m.block_id=r.block_id AND m.slot=r.slot
-    {_BLOCK_JOIN}
-    WHERE r.{{predicate}} AND s.generation_id=? AND s.creator_account_id=?"""
+_MESSAGE_ROWS = """SELECT m.* FROM selected_analysis_messages m
+    WHERE m.generation_id=? AND m.creator_account_id=?"""
+_ROUTED_MESSAGES = """SELECT m.* FROM {routing_table} r
+    JOIN selected_analysis_messages m ON m.row_id=r.fact_id
+    WHERE r.{predicate} AND m.generation_id=? AND m.creator_account_id=?"""
+_ORDER = ("sent_at", "stream_epoch", "source_seq", "message_id")
 
 
-def _require_block_match(matches):
-    if not matches:
-        raise GraphReferentialIntegrityError("analysis_block_selection_invalid")
-
-
-def require_cached_block_selection(db, generation, account, expected_digest, check):
-    """Verify the ordered block selection before serving a cached result."""
-
-    selection = selection_hasher(generation, account)
-    for row in db.execute(
-        f"""SELECT s.*,b.digest,(s.creator_account_id IS ? AND {_BLOCK_MATCH}) AS block_matches
-            FROM generation_analysis_blocks AS s {_BLOCK_JOIN}
-            WHERE s.generation_id=? ORDER BY s.conversation_ordinal,s.block_ordinal""",
-        (account, generation),
-    ):
-        check()
-        _require_block_match(row["block_matches"])
-        selection.update(selected_block_payload(row))
-    if selection.digest() != expected_digest:
+def require_cached_selection(db, generation, account, expected_digest, check):
+    from app.analytics.graph_analysis_versions import selection_digest
+    try:
+        actual = selection_digest(db, generation, account, check)
+    except ValueError as error:
+        raise GraphReferentialIntegrityError("analysis_publication_invalid") from error
+    if actual != expected_digest:
         raise GraphReferentialIntegrityError("analysis_selection_digest_invalid")
 
 
@@ -62,22 +41,17 @@ def selected_pricing(db, generation, account, topic, references):
     keys = {binary(reference): reference for reference in references}
     placeholders = ",".join("?" for _ in keys)
     rows = db.execute(f"""SELECT m.message_ref,
-        (s.creator_account_id IS ? AND {_BLOCK_MATCH}) AS block_matches,
-        EXISTS(SELECT 1 FROM analysis_concepts AS c
-            JOIN analysis_mentions AS a INDEXED BY analysis_mentions_by_concept USING(concept_id)
+        EXISTS(SELECT 1 FROM analysis_mentions a JOIN analysis_concepts c USING(concept_id)
             WHERE c.creator_account_id=? AND c.kind=0 AND c.reference=? AND c.taxonomy_or_type='pricing'
-                AND a.block_id=m.block_id AND a.slot=m.slot AND a.kind=0) AS pricing
-        FROM analysis_messages AS m INDEXED BY analysis_messages_by_ref
-        JOIN generation_analysis_blocks AS s INDEXED BY analysis_selection_by_block USING(block_id)
-        {_BLOCK_JOIN} WHERE s.generation_id=? AND m.message_ref IN ({placeholders})""",
-        (account, account, binary(topic), generation, *keys))
+                AND a.fact_id=m.row_id AND a.kind=0) AS pricing
+        FROM selected_analysis_messages m WHERE m.generation_id=? AND m.creator_account_id=?
+            AND m.message_ref IN ({placeholders})""", (account, binary(topic), generation, account, *keys))
     result = {}
-    for row in rows:
-        _require_block_match(row['block_matches'])
-        reference = keys[row['message_ref']]
+    for key, pricing in rows:
+        reference = keys[key]
         if reference in result:
             raise GraphReferentialIntegrityError("analysis_message_order_invalid")
-        result[reference] = "positive" if row['pricing'] else "negative"
+        result[reference] = "positive" if pricing else "negative"
     return result
 
 
@@ -109,6 +83,10 @@ class AnalysisGraphRecords:
         self.generation = generation
         self.account = account
         self.binding = (generation, account)
+        if not connection.execute("""SELECT 1 FROM analysis_publications p
+                JOIN projection_generations g USING(generation_id,creator_account_id)
+                WHERE p.generation_id=? AND p.creator_account_id=? AND p.published=1""", self.binding).fetchone():
+            raise GraphReferentialIntegrityError("analysis_publication_invalid")
         self.limit = limit
         self.check = limit.check if limit else lambda: None
         self.creator = creator_node(account)
@@ -125,44 +103,55 @@ class AnalysisGraphRecords:
             raise GraphReferentialIntegrityError("analysis_projection_document_absent")
         return row[0]
 
-    def _metrics(self, ordinal):
-        return ConversationMetrics.model_validate_json(self._document(f"$.conversation_metrics[{ordinal}]"))
+    def _metrics(self, reference):
+        row = next(self._headers(" AND s.conversation_ref=?", (reference,)), None)
+        if not row:
+            raise GraphReferentialIntegrityError("analysis_header_absent")
+        metric = ConversationMetrics.model_validate_json(row["metrics"])
+        if (metric.account_ref != self.account or binary(metric.conversation_ref) != reference
+                or binary(metric.participant_ref) != row["participant_ref"]):
+            raise GraphReferentialIntegrityError("analysis_header_binding_invalid")
+        return metric
 
     def _checked_rows(self, sql, parameters):
         for row in self.db.execute(sql, parameters):
-            _require_block_match(row["block_matches"])
+            if row["creator_account_id"] != self.account:
+                raise GraphReferentialIntegrityError("analysis_account_mismatch")
             yield row
 
-    def _headers(self, predicate="", parameters=(), order="", *, index=None):
-        sql = _HEADER_ROWS.format(index_clause=f" INDEXED BY {index}" if index is not None else "")
-        return self._checked_rows(sql + predicate + order, (*self.binding, *parameters))
+    def _headers(self, predicate="", parameters=(), order=""):
+        return self._checked_rows(_HEADER_ROWS + predicate + order, (*self.binding, *parameters))
 
     def _messages(self, predicate="", parameters=(), order=""):
         return self._checked_rows(_MESSAGE_ROWS + predicate + order, (*self.binding, *parameters))
 
     def _neighbor(self, row, offset):
-        slot = row["slot"] + offset
-        if slot >= 0:
-            neighbor = next(self._messages(" AND s.block_id=? AND m.slot=?", (row["block_id"], slot)), None)
-            if neighbor is not None:
-                return neighbor
         order = "DESC" if offset < 0 else "ASC"
+        op = "<" if offset < 0 else ">"
         return next(self._messages(
-            " AND s.conversation_ref=? AND s.block_ordinal=?",
-            (row["conversation_ref"], row["block_ordinal"] + offset), f" ORDER BY m.slot {order} LIMIT 1",
-        ), None)
+            f" AND m.conversation_ref=? AND ({','.join(_ORDER)}){op}(?,?,?,?)",
+            (row["conversation_ref"], *(row[k] for k in _ORDER)),
+            " ORDER BY " + ",".join(k + " " + order for k in _ORDER) + " LIMIT 1"), None)
+
+    def _position(self, row):
+        if "position" in row.keys():
+            return row["position"], row["ordinal"]
+        n, skipped = self.db.execute("""SELECT count(*),coalesce(sum(skipped),0)
+            FROM selected_analysis_messages WHERE generation_id=? AND creator_account_id=?
+            AND conversation_ref=? AND (sent_at,stream_epoch,source_seq,message_id)<(?,?,?,?)""",
+            (*self.binding, row["conversation_ref"], *(row[k] for k in _ORDER))).fetchone()
+        return n, n + skipped + row["skipped"]
 
     def _expand(self, row, previous):
+        from app.analytics.graph_analysis_versions import read_mentions
         self.check()
         if self.descriptors is None:
             self.descriptors = descriptor_values(json.loads(self._document("$.analyzers")))
-        metrics = self.metrics(row["conversation_ordinal"])
-        if binary(metrics.conversation_ref) != row["conversation_ref"]:
-            raise GraphReferentialIntegrityError("analysis_header_binding_invalid")
-        mentions = dict(checked_mentions(self.db, row["block_id"], self.account, row["slot"]))
-        item = decode_fact(metrics, self.descriptors, decode_message_row(row),
-                           mentions.get(row["slot"], ()), row["first_sequence"] + row["slot"])
-        previous_id = message_identity(self.account, decode_message_row(previous)) if previous is not None else None
+        metrics = self.metrics(row["conversation_ref"])
+        position, ordinal = self._position(row)
+        mentions = read_mentions(self.db, row["row_id"], self.account)
+        item = decode_fact(metrics, self.descriptors, decode_message_row(row, ordinal), mentions, position)
+        previous_id = message_identity(self.account, decode_message_row(previous, 0)) if previous is not None else None
         return expanded_message(self.account, metrics, item, previous_id)
 
     def _route(self, identity, family):
@@ -170,28 +159,17 @@ class AnalysisGraphRecords:
             _ROUTED_MESSAGES.format(routing_table="analysis_lookup", predicate="family=? AND r.prefix=?"),
             (family, prefix(identity), *self.binding),
         ):
-            previous = self._neighbor(row, -1) if family == EDGE and row["slot"] else None
-            nodes, edges = self._expand(row, previous)
+            nodes, edges = self._expand(row, None)
             for record in nodes[:3] if family == NODE else edges:
                 if _record_key(record) == identity:
                     yield record, row
 
     def _concept_rows(self, identity):
         for row in self.db.execute(
-            f"""SELECT c.*,(
-                    SELECT {_BLOCK_MATCH} FROM analysis_mentions AS m
-                    JOIN generation_analysis_blocks AS s USING(block_id)
-                    {_BLOCK_JOIN}
-                    WHERE m.concept_id=c.concept_id AND s.generation_id=? AND s.creator_account_id=?
-                    LIMIT 1
-                ) AS block_matches
-                FROM analysis_concepts AS c
-                WHERE c.creator_account_id=? AND c.node_prefix=?""",
-            (*self.binding, self.account, prefix(identity)),
-        ):
-            if row["block_matches"] is None:
-                continue
-            _require_block_match(row["block_matches"])
+            """SELECT c.* FROM analysis_concepts c WHERE c.creator_account_id=? AND c.node_prefix=?
+               AND EXISTS(SELECT 1 FROM analysis_mentions a JOIN selected_analysis_messages m
+                 ON m.row_id=a.fact_id WHERE a.concept_id=c.concept_id AND m.generation_id=?
+                 AND m.creator_account_id=?)""", (self.account, prefix(identity), *self.binding)):
             kind = GraphNodeKind.TOPIC if row["kind"] == TOPIC else GraphNodeKind.ENTITY
             reference = opaque("t1" if kind == GraphNodeKind.TOPIC else "x1", row["reference"])
             if stable_node_id(self.account, kind, reference) == identity:
@@ -220,10 +198,10 @@ class AnalysisGraphRecords:
             return self.creator, None
         for column, index in (("conversation_prefix", 2), ("participant_prefix", 1)):
             for row in self._headers(
-                f" AND s.{column}=?", (identity_prefix,), index=f"analysis_selection_by_{column}",
+                f" AND s.{column}=?", (identity_prefix,),
             ):
                 self.check()
-                nodes, _ = header_records(self.metrics(row["conversation_ordinal"]))
+                nodes, _ = header_records(self.metrics(row["conversation_ref"]))
                 if nodes[index].node_id == identity:
                     return nodes[index], row
         for row in self._concept_rows(identity):
@@ -231,7 +209,7 @@ class AnalysisGraphRecords:
         return next(self._route(identity, NODE), (None, None))
 
     def _timeline(self, row):
-        result = [self.metrics(row["conversation_ordinal"])]
+        result = [self.metrics(row["conversation_ref"])]
         for comparison, direction in (("<", "DESC"), (">", "ASC")):
             neighbor = next(self._headers(
                 f" AND s.participant_ref=? AND (s.started_at,s.conversation_ref){comparison}(?,?)",
@@ -239,14 +217,14 @@ class AnalysisGraphRecords:
                 f" ORDER BY s.started_at {direction},s.conversation_ref {direction} LIMIT 1",
             ), None)
             if neighbor is not None:
-                result.append(self.metrics(neighbor["conversation_ordinal"]))
+                result.append(self.metrics(neighbor["conversation_ref"]))
         return result
 
     def _message_incident(self, row, node):
         before = self._neighbor(row, -1) if node.kind == GraphNodeKind.MESSAGE else None
         nodes, edges = self._expand(row, before)
         endpoints = {value.node_id: value for value in nodes}
-        headers, _ = header_records(self.metrics(row["conversation_ordinal"]))
+        headers, _ = header_records(self.metrics(row["conversation_ref"]))
         endpoints.update((header.node_id, header) for header in headers)
         if before is not None:
             previous, _ = self._expand(before, None)
@@ -256,17 +234,17 @@ class AnalysisGraphRecords:
             following, _ = self._expand(after, None)
             edges.append(message_precedes(
                 self.account, (node.node_id, node.occurred_at),
-                (following[0].node_id, following[0].occurred_at), row["first_sequence"] + row["slot"],
+                (following[0].node_id, following[0].occurred_at), self._position(row)[0],
             ))
             endpoints[following[0].node_id] = following[0]
         return edges, endpoints
 
     def _conversation_incident(self, header):
-        nodes, participation = header_records(self.metrics(header["conversation_ordinal"]))
+        nodes, participation = header_records(self.metrics(header["conversation_ref"]))
         endpoints = {item.node_id: item for item in nodes}
         for edge in participation:
             yield edge, endpoints
-        for row in self._messages(" AND s.conversation_ref=?", (header["conversation_ref"],)):
+        for row in self._messages(" AND m.conversation_ref=?", (header["conversation_ref"],)):
             records, edges = self._expand(row, None)
             yield edges[0], endpoints | {records[0].node_id: records[0]}
 
@@ -279,7 +257,7 @@ class AnalysisGraphRecords:
             if direction != "incoming":
                 yield from self._conversation_incident(route)
             else:
-                headers, participation = header_records(self.metrics(route["conversation_ordinal"]))
+                headers, participation = header_records(self.metrics(route["conversation_ref"]))
                 yield from ((edge, {item.node_id: item for item in headers}) for edge in participation)
             metrics = self._timeline(route)
             endpoints = {item.node_id: item for metric in metrics for item in header_records(metric)[0]}
@@ -290,12 +268,12 @@ class AnalysisGraphRecords:
             predicate, parameters = ("", ()) if route is None else (" AND s.participant_ref=?", (route["participant_ref"],))
             for header in self._headers(predicate, parameters):
                 self.check()
-                metrics = self.metrics(header["conversation_ordinal"])
+                metrics = self.metrics(header["conversation_ref"])
                 headers, participation = header_records(metrics)
                 endpoints = {item.node_id: item for item in headers}
                 if direction != "incoming":
                     yield participation[0 if route is None else 1], endpoints
-                condition = " AND s.conversation_ref=?"
+                condition = " AND m.conversation_ref=?"
                 arguments = (header["conversation_ref"],)
                 if direction != "both":
                     condition += " AND m.direction=?"
@@ -355,7 +333,7 @@ class AnalysisGraphRecords:
             yield self.creator
         for header in self._headers():
             self.check()
-            nodes, edges = header_records(self.metrics(header["conversation_ordinal"]))
+            nodes, edges = header_records(self.metrics(header["conversation_ref"]))
             yield from nodes[1:] if family == NODE else edges
         if family == EDGE:
             for header in self._headers():
@@ -366,7 +344,12 @@ class AnalysisGraphRecords:
                     self.account, opaque("p1", header["participant_ref"]), metrics,
                 ) if edge.target_id == current_node)
         previous, cref = None, None
-        for row in self._messages(order=" ORDER BY s.conversation_ordinal,s.block_ordinal,m.slot"):
+        for stored in self._messages(order=" ORDER BY m.conversation_ref," + ",".join(_ORDER)):
+            if cref != stored["conversation_ref"]:
+                position, ordinal = 0, -1
+            ordinal += 1 + stored["skipped"]
+            row = dict(stored, position=position, ordinal=ordinal)
+            position += 1
             nodes, edges = self._expand(row, previous if cref == row["conversation_ref"] and family == EDGE else None)
             yield from nodes if family == NODE else edges
             previous, cref = row, row["conversation_ref"]
@@ -383,18 +366,21 @@ class AnalysisGraphRecords:
             raise
         if route is not None:
             return route[0]
-        for row in self._messages(" AND s.block_ordinal>0 AND m.slot=0"):
-            self.check()
-            previous = self._neighbor(row, -1)
-            if previous is None:
-                raise GraphReferentialIntegrityError("analysis_previous_block_absent")
-            edge = message_precedes(self.account, message_identity(self.account, decode_message_row(previous)),
-                                    message_identity(self.account, decode_message_row(row)), row["first_sequence"] - 1)
-            if edge.edge_id == identity:
-                return edge
+        for ref, in self.db.execute("""SELECT target FROM selected_analysis_relationships
+                WHERE generation_id=? AND creator_account_id=? AND kind=0 AND prefix=?""",
+                (*self.binding, prefix(identity))):
+            for row in self._messages(" AND m.message_ref=?", (ref,)):
+                self.check()
+                previous = self._neighbor(row, -1)
+                if previous is None:
+                    raise GraphReferentialIntegrityError("analysis_predecessor_absent")
+                edge = message_precedes(self.account, message_identity(self.account, decode_message_row(previous, 0)),
+                    message_identity(self.account, decode_message_row(row, 0)), self._position(row)[0] - 1)
+                if edge.edge_id == identity:
+                    return edge
         for header in self._headers():
             self.check()
-            _, participation = header_records(self.metrics(header["conversation_ordinal"]))
+            _, participation = header_records(self.metrics(header["conversation_ref"]))
             timelines = conversation_timeline(self.account, opaque("p1", header["participant_ref"]), self._timeline(header))
             for edge in chain(participation, timelines):
                 if edge.edge_id == identity:

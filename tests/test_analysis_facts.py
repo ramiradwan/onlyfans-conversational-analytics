@@ -334,7 +334,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 45
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 46
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -485,7 +485,7 @@ def test_retirement_drops_segments_without_per_row_cleanup(pre_2b_legacy):
 
 
 @pytest.mark.parametrize("layout", ("analysis", "owned"))
-def test_retirement_keeps_verified_publication(tmp_path, pre_retirement_catalog, layout):
+def test_upgrade_preserves_owned_and_rebuilds_unordered_analysis(tmp_path, pre_retirement_catalog, layout):
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
                                          migrations_dir=pre_retirement_catalog(42),
@@ -497,9 +497,12 @@ def test_retirement_keeps_verified_publication(tmp_path, pre_retirement_catalog,
         try:
             pipeline.ensure_projection_storage()
             store = pipeline.projections._store
+            if layout == "analysis":
+                assert store.get_artifact(ACCOUNT) is None
+                pipeline.project_account(ACCOUNT)
             assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
             with store.database.read() as db:
-                assert active(db, ACCOUNT)["generation_id"] == generation
+                assert (active(db, ACCOUNT)["generation_id"] == generation) == (layout == "owned")
                 assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='generation_graph_segments'").fetchone()
         finally:
             pipeline.close_projection_storage()
@@ -519,7 +522,7 @@ def test_prior_backup_checks_surviving_analysis_facts(tmp_path, pre_retirement_c
         assert verify_backup(backup, expected_store="projections") == manifest
         with temporary_changes(fixture) as db:
             generation = active(db, ACCOUNT)["generation_id"]
-            block = selection(db, generation)["block_id"]
+            block = db.execute("SELECT block_id FROM generation_analysis_blocks WHERE generation_id=?", (generation,)).fetchone()[0]
             db.execute("DROP TRIGGER analysis_messages_immutable")
             db.execute("UPDATE analysis_messages SET sentiment_confidence=? WHERE block_id=? AND slot=0",
                        (pack(">d", 0.123456789), block))
@@ -568,7 +571,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 45
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 46
     finally:
         assert await scheduler.close(timeout=15)
 
@@ -1001,14 +1004,14 @@ def building_copy(db, source):
 
 
 def selection(db, generation):
-    return db.execute("SELECT * FROM generation_analysis_blocks WHERE generation_id=?",
+    return db.execute("SELECT * FROM selected_analysis_messages WHERE generation_id=?",
                       (generation,)).fetchone()
 
 
 def copy_selection(db, row, generation):
-    fields = dict(row)
-    fields["generation_id"] = generation
-    db.execute("INSERT INTO generation_analysis_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(fields.values()))
+    db.execute("""INSERT INTO analysis_publications(generation_id,creator_account_id,basis,retention_cutoff)
+        SELECT ?,creator_account_id,seq,retention_cutoff FROM analysis_publications WHERE generation_id=?""",
+        (generation, row["generation_id"]))
 
 
 def recompute(db, generation):
@@ -1026,14 +1029,12 @@ def test_exact_generation_membership(persisted):
         row = selection(db, generation)
         candidate = building_copy(db, owner)
         copy_selection(db, row, candidate)
-        old_ref = db.execute("SELECT message_ref FROM analysis_messages WHERE block_id=? AND slot=0",
-                             (row["block_id"],)).fetchone()[0]
+        old_ref = row["message_ref"]
         identity = stable_node_id(partition, GraphNodeKind.MESSAGE, "m1:" + old_ref.hex())
         reader = AnalysisGraphRecords(db, generation, partition, None)
         assert reader._find_node(identity)[0] is not None
-        db.execute("DROP TRIGGER generation_analysis_blocks_delete_guard")
-        db.execute("DELETE FROM generation_analysis_blocks WHERE generation_id=? AND block_id=?",
-                   (generation, row["block_id"]))
+        db.execute("DROP TRIGGER analysis_messages_delete_guard")
+        db.execute("DELETE FROM analysis_messages WHERE row_id=?", (row["row_id"],))
         assert reader._find_node(identity) == (None, None)
 
 
@@ -1054,28 +1055,11 @@ def test_cached_algorithms_refuse_removed_selection(persisted, algorithm):
         copy_selection(db, row, candidate)
         assert db.execute("SELECT 1 FROM graph_algorithm_metrics WHERE generation_id=? AND algorithm=? "
                           "AND parameter_hash=?", (generation, algorithm, warm.parameter_hash)).fetchone()
-        db.execute("DROP TRIGGER generation_analysis_blocks_delete_guard")
-        db.execute("DELETE FROM generation_analysis_blocks WHERE generation_id=? AND block_id=?",
-                   (generation, row["block_id"]))
+        db.execute("DROP TRIGGER analysis_messages_delete_guard")
+        db.execute("DELETE FROM analysis_messages WHERE row_id=?", (row["row_id"],))
         with pytest.raises(GraphReferentialIntegrityError, match="analysis_selection_digest_invalid"):
             run(partition, **args)
     assert run(partition, **args) == warm
-
-
-def test_account_scoped_analysis_selection(persisted):
-    with temporary_changes(persisted, foreign_keys=False) as db:
-        first = active(db, ACCOUNT)
-        foreign = selection(db, active(db, OTHER)["generation_id"])
-        candidate = building_copy(db, first)
-        generation = first["generation_id"]
-        owned = selection(db, generation)
-        with pytest.raises(sqlite3.IntegrityError, match="analysis_insert_invalid"):
-            copy_selection(db, dict(owned) | {"block_id": foreign["block_id"]}, candidate)
-        db.execute("DROP TRIGGER generation_analysis_blocks_immutable")
-        db.execute("UPDATE generation_analysis_blocks SET block_id=? WHERE generation_id=? AND block_id=?",
-                   (foreign["block_id"], generation, owned["block_id"]))
-        with pytest.raises(ValueError, match="analysis_block_selection_invalid"):
-            recompute(db, generation)
 
 
 def _centrality_bounds(partition):
@@ -1083,24 +1067,25 @@ def _centrality_bounds(partition):
         include_timeless=True, max_hops=2, max_nodes=2000, max_edges=5000, wall_clock_ms=30000)
 
 
-def damage_block_account(db, block, account):
-    db.execute("DROP TRIGGER analysis_blocks_immutable")
-    db.execute("UPDATE analysis_blocks SET creator_account_id=? WHERE block_id=?", (account, block["block_id"]))
-    physical = db.execute("SELECT creator_account_id,conversation_ref FROM analysis_blocks WHERE block_id=?",
-                          (block["block_id"],)).fetchone()
-    assert physical["conversation_ref"] == block["conversation_ref"]
-    assert physical["creator_account_id"] != block["creator_account_id"]
+def test_account_scoped_analysis_selection(persisted):
+    with temporary_changes(persisted, foreign_keys=False) as db:
+        owner = active(db, ACCOUNT)
+        with pytest.raises(sqlite3.IntegrityError, match="analysis_insert_invalid"):
+            db.execute("INSERT INTO analysis_publications(generation_id,creator_account_id,basis,retention_cutoff) VALUES (?,?,0,'')",
+                       (building_copy(db, owner), account_ref(OTHER)))
 
 
 def test_verifier_rejects_mismatched_account_with_matching_conversation(persisted):
     with temporary_changes(persisted, foreign_keys=False) as db:
         generation = active(db, ACCOUNT)["generation_id"]
-        damage_block_account(db, selection(db, generation), account_ref(OTHER))
-        with pytest.raises(ValueError, match="analysis_block_selection_invalid"):
+        db.execute("DROP TRIGGER analysis_messages_immutable")
+        db.execute("UPDATE analysis_messages SET creator_account_id=? WHERE row_id=?",
+                   (account_ref(OTHER), selection(db, generation)["row_id"]))
+        with pytest.raises(ValueError, match="analysis_"):
             recompute(db, generation)
 
 
-@pytest.fixture(scope="module", params=("foreign_block", "account_only"))
+@pytest.fixture(scope="module", params=("foreign_publication", "account_only"))
 def damaged_selection(tmp_path_factory, request):
     rows = source_rows()
     rows[OTHER][LONG][1].pop(0)
@@ -1116,24 +1101,15 @@ def damaged_selection(tmp_path_factory, request):
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
             current = active(db, ACCOUNT)["generation_id"]
-            conversation = bytes.fromhex(conversation_ref(ACCOUNT, LONG)[3:])
+            db.execute("DROP TRIGGER analysis_publications_seal")
             if request.param == "account_only":
-                block = db.execute(
-                    "SELECT * FROM generation_analysis_blocks WHERE generation_id=? AND conversation_ref=? AND block_ordinal=0",
-                    (current, conversation),
-                ).fetchone()
-                damage_block_account(db, block, account_ref(OTHER))
+                db.execute("UPDATE analysis_publications SET creator_account_id=? WHERE generation_id=?",
+                           (account_ref(OTHER), current))
                 routed_node = stable_node_id(partition, GraphNodeKind.MESSAGE, message_ref(ACCOUNT, LONG, "m000"))
             else:
-                foreign = selection(db, active(db, OTHER)["generation_id"])
-                assert db.execute("SELECT mention_count FROM analysis_blocks WHERE block_id=?",
-                                  (foreign["block_id"],)).fetchone()[0] == 0
-                db.execute("DROP TRIGGER generation_analysis_blocks_immutable")
-                db.execute(
-                    "UPDATE generation_analysis_blocks SET block_id=? "
-                    "WHERE generation_id=? AND conversation_ref=? AND block_ordinal=0",
-                    (foreign["block_id"], current, conversation),
-                )
+                foreign = active(db, OTHER)["generation_id"]
+                db.execute("UPDATE analysis_publications SET generation_id=? WHERE generation_id=?", (str(uuid4()), current))
+                db.execute("UPDATE analysis_publications SET generation_id=? WHERE generation_id=?", (current, foreign))
                 routed_node = stable_node_id(account_ref(OTHER), GraphNodeKind.MESSAGE, message_ref(OTHER, LONG, "m001"))
             db.commit()
         yield fixture.stores.graph, routed_node
@@ -1144,7 +1120,7 @@ def damaged_selection(tmp_path_factory, request):
 @pytest.mark.parametrize("operation", (
     "nodes", "get_node", "foreign_route", "neighborhood", "degree", "centrality", "cached_centrality", "communities",
 ))
-def test_public_reader_rejects_foreign_block(damaged_selection, operation):
+def test_public_reader_rejects_foreign_publication(damaged_selection, operation):
     graph, routed_node = damaged_selection
     partition = account_ref(ACCOUNT)
     conversation = stable_node_id(partition, GraphNodeKind.CONVERSATION, conversation_ref(ACCOUNT, LONG))
@@ -1163,7 +1139,7 @@ def test_public_reader_rejects_foreign_block(damaged_selection, operation):
             partition, algorithm="connected_components", bounds=algorithms, seed=812,
         ),
     }
-    with pytest.raises(GraphReferentialIntegrityError, match="analysis_block_selection_invalid"):
+    with pytest.raises(GraphReferentialIntegrityError, match="analysis_(publication|selection_digest)_invalid"):
         reads[operation]()
 
 
@@ -1175,8 +1151,8 @@ def test_lookup_collision_requires_full_identity(persisted, monkeypatch):
     with persisted.stores.database.read() as db:
         generation = active(db, ACCOUNT)["generation_id"]
         row = selection(db, generation)
-        candidate = db.execute("SELECT prefix FROM analysis_lookup WHERE block_id=? AND family=0 LIMIT 1",
-                               (row["block_id"],)).fetchone()[0]
+        candidate = db.execute("SELECT prefix FROM analysis_lookup WHERE fact_id=? AND family=0 LIMIT 1",
+                               (row["row_id"],)).fetchone()[0]
         actual_prefix = storage.prefix
         monkeypatch.setattr(storage, "prefix", lambda key: candidate if key == absent else actual_prefix(key))
         reader = storage.AnalysisGraphRecords(db, generation, partition, None)
@@ -1186,9 +1162,9 @@ def test_lookup_collision_requires_full_identity(persisted, monkeypatch):
 def test_lookup_coverage_is_independently_verified(persisted):
     with temporary_changes(persisted) as db:
         generation = active(db, ACCOUNT)["generation_id"]
-        block = selection(db, generation)["block_id"]
+        block = selection(db, generation)["row_id"]
         db.execute("DROP TRIGGER analysis_lookup_delete_guard")
-        db.execute("DELETE FROM analysis_lookup WHERE block_id=? AND slot=0 AND family=0 AND selector=0", (block,))
+        db.execute("DELETE FROM analysis_lookup WHERE fact_id=? AND family=0 AND selector=0", (block,))
         with pytest.raises(ValueError, match="analysis_lookup_coverage_invalid"):
             recompute(db, generation)
 
@@ -1236,7 +1212,7 @@ def test_header_prefix_reads_use_prefix_indexes(persisted, monkeypatch):
     assert graph.get_node(partition, counterpart.node_id) == counterpart
     assert set(observed) == {"conversation_prefix", "participant_prefix"}
     for column, plan in observed.items():
-        assert any(f"SEARCH s USING INDEX analysis_selection_by_{column}" in detail
+        assert any(f"USING INDEX analysis_selection_by_{column}" in detail
                    and f"{column}=?" in detail for detail in plan), plan
         assert all(not detail.startswith(("SEARCH s USING PRIMARY KEY", "SCAN s")) for detail in plan), plan
 
@@ -1260,11 +1236,11 @@ def test_logical_endpoint_closure(persisted, monkeypatch):
 def test_cold_recompute_rejects_valid_shape_tamper(persisted):
     with temporary_changes(persisted) as db:
         generation = active(db, ACCOUNT)["generation_id"]
-        block = selection(db, generation)["block_id"]
+        block = selection(db, generation)["row_id"]
         db.execute("DROP TRIGGER analysis_messages_immutable")
-        db.execute("UPDATE analysis_messages SET sentiment_confidence=? WHERE block_id=? AND slot=0",
+        db.execute("UPDATE analysis_messages SET sentiment_confidence=? WHERE row_id=?",
                    (pack(">d", 0.123456789), block))
-        with pytest.raises(ValueError, match="analysis_block_content_invalid"):
+        with pytest.raises(ValueError, match="analysis_(provenance|generation_digest)_invalid"):
             recompute(db, generation)
 
 
@@ -1289,7 +1265,7 @@ def test_reconstructed_property_is_bound_to_graph_root(persisted, monkeypatch):
 
 @pytest.mark.parametrize("messages,bytes_limit,expected", ((2, 100, [2, 2, 1]), (10, 7, [1, 1, 1, 1, 1])))
 def test_analysis_block_construction_stays_bounded(monkeypatch, messages, bytes_limit, expected):
-    from app.analytics import graph_analysis_facts as facts
+    from tests import retired_graph_fixture as facts
 
     monkeypatch.setattr(facts, "BLOCK_MESSAGES", messages)
     monkeypatch.setattr(facts, "BLOCK_BYTES", bytes_limit)
@@ -1381,28 +1357,30 @@ def test_algorithm_publication_fence(persisted, monkeypatch):
         graph.compute_centrality(partition, algorithm="degree", bounds=bounds, seed=461)
 
 
-def test_shared_blocks_survive_until_last_selection_is_retired(persisted):
-    with temporary_changes(persisted, foreign_keys=False) as db:
+def test_shared_rows_survive_until_last_selection_is_retired(persisted):
+    with temporary_changes(persisted) as db:
         owner = active(db, ACCOUNT)
         db.execute("DELETE FROM projection_generations WHERE status='retired' AND creator_account_id=?",
                    (owner["creator_account_id"],))
-        block = selection(db, owner["generation_id"])
-        block_id = block["block_id"]
+        row = selection(db, owner["generation_id"])
+        fact = row["row_id"]
         second = building_copy(db, owner)
-        copy_selection(db, block, second)
+        copy_selection(db, row, second)
         with pytest.raises(sqlite3.IntegrityError, match="analysis_content_referenced"):
-            db.execute("DELETE FROM analysis_blocks WHERE block_id=?", (block_id,))
+            db.execute("DELETE FROM analysis_messages WHERE row_id=?", (fact,))
         with pytest.raises(sqlite3.IntegrityError, match="analysis_insert_invalid"):
             db.execute("INSERT OR REPLACE INTO analysis_messages SELECT * FROM analysis_messages "
-                       "WHERE block_id=? AND slot=0", (block_id,))
+                       "WHERE row_id=?", (fact,))
         db.execute("UPDATE projection_generations SET status='retired' WHERE generation_id=?",
                    (owner["generation_id"],))
         db.execute("DELETE FROM projection_generations WHERE generation_id=?", (owner["generation_id"],))
-        assert db.execute("SELECT 1 FROM analysis_blocks WHERE block_id=?", (block_id,)).fetchone()
+        assert db.execute("SELECT 1 FROM selected_analysis_messages WHERE generation_id=? AND row_id=?",
+                          (second, fact)).fetchone()
         db.execute("UPDATE projection_generations SET status='retired' WHERE generation_id=?", (second,))
         db.execute("DELETE FROM projection_generations WHERE generation_id=?", (second,))
-        for table in ("analysis_blocks", "analysis_messages", "analysis_mentions", "analysis_lookup"):
-            assert db.execute(f"SELECT 1 FROM {table} WHERE block_id=?", (block_id,)).fetchone() is None
+        assert not db.execute("SELECT 1 FROM analysis_messages WHERE row_id=?", (fact,)).fetchone()
+        for table in ("analysis_mentions", "analysis_lookup"):
+            assert db.execute(f"SELECT 1 FROM {table} WHERE fact_id=?", (fact,)).fetchone() is None
 
 
 def test_bounded_traversal_does_not_expand_unrelated_conversations(persisted, monkeypatch):

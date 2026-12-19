@@ -64,9 +64,8 @@ def published_snapshot(store, account, identity, budget, *, connection=None):
             messages = row["messages"]
             if scope is not None and scope.conversation and cut:
                 from app.analytics.graph_analysis_facts import binary
-                messages = db.execute("""SELECT coalesce(sum(b.message_count),0)
-                    FROM generation_analysis_blocks g JOIN analysis_blocks b USING(block_id)
-                    WHERE g.generation_id=? AND g.conversation_ref=?""",
+                messages = db.execute("""SELECT coalesce((SELECT json_extract(metrics,'$.message_count')
+                    FROM selected_analysis_metrics WHERE generation_id=? AND conversation_ref=?),0)""",
                     (generation["generation_id"], binary(scope.conversation))).fetchone()[0]
             snapshot = QuestionSnapshot(account_ref=partition, source_revision=generation["canonical_revision"],
                 projection_generation=row["sequence"], generation_id=generation["generation_id"],

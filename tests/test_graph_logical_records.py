@@ -178,7 +178,12 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
         caller = pipeline_type(source, clock=lambda: NOW) if owned else None
         artifacts = {}
         for account in rows if project else ():
-            if caller is None:
+            if caller is None and migrations_dir is not None and not (migrations_dir / "0046_message_versions.sql").exists():
+                from unittest.mock import patch
+                from tests.retired_graph_fixture import seed_analysis_blocks
+                with patch("app.analytics.sqlite_projection_store.write_analysis", seed_analysis_blocks):
+                    pipeline.project_account(account)
+            elif caller is None:
                 pipeline.project_account(account)
             else:
                 artifact = caller.project_account(account).artifact
