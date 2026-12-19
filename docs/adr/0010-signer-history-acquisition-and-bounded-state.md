@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-19 (align inbox storage with ADR 0020).
 - Amended: 2026-12-19 (repeated upstream deletions and restore authority).
 - Amended: 2026-12-19 (scoped snapshot replay and recovery after restore).
 - Amended: 2026-12-19 (message replay and initial slot materialization).
@@ -60,7 +61,7 @@ Agent creates the as-of snapshot incrementally with a durable scan cursor and co
 
 ### Canonical and projection persistence
 
-`canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, stream membership, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model's analytics and LPG rows remain in `projections.sqlite3`; the analytics projection and its graph live in `analytics-projections.sqlite3`.**
+`canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, stream membership, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model keeps account analytics in `projections.sqlite3`. The analytics projection and its graph live in `analytics-projections.sqlite3`.**
 
 Snapshot commit records projection work in the transaction that merges the staged changes. Each changed conversation gets its changed message identifiers. A chat update alone carries an empty list. A chat tombstone removes the whole conversation. Message and chat tombstones fence reads until both slots have applied the erasure. An unchanged snapshot queues nothing. Coverage evidence refreshes the named conversation, or all summaries for generation start, inventory close and generation close.
 

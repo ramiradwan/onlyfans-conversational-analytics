@@ -219,7 +219,6 @@ This census defines the Import Linter scope. Update it when protected imports ch
 | `app.persistence.history` | `sqlite_api` | Implementation | Database driver abstraction. |
 | `app.persistence.history` | `app.persistence.database` (`PROJECTION_KEY_SCOPE`, `CanonicalSQLite`, `LocalSQLite`, `ProjectionsSQLite`) | Contract/value type and composition/runtime | Connection handle classes and key scope constant within persistence. |
 | `app.persistence.history` | `app.persistence.migrations` (`MigrationChecksumError`, `MigrationRunner`) | Contract/value type and implementation | Migration execution and checksum validation within persistence. |
-| `app.persistence.history` | `app.persistence.projection_pipeline` (`CanonicalProjectionConversation`, `CanonicalProjectionMessage`, `DeterministicProjectionPipeline`, `ProjectionPipeline`) | Contract/value type and implementation | Projection data structures and pipeline runner within persistence. |
 | `app.persistence.database` | `sqlite_api` | Implementation | Database driver abstraction. |
 | `app.persistence.database` | `app.persistence.private_files` (`PrivateFileSecurityError`, `apply_private_file_security`, `reject_path_aliases`) | Contract/value type and implementation | File permissions and alias validation within persistence. |
 | `app.persistence.database` | `app.security.local_data_key` (`LocalDataKeyError`, `database_key`, `protect_local_secret`) | Contract/value type and implementation | Device-bound database key derivation from security kernel. |

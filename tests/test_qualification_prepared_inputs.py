@@ -137,6 +137,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(first, second); self.assertEqual(record, again)
 
     def test_subject_runtime_manifest_size_and_kind_are_bound(self):
+        self.assertEqual(self.key["inbox_schema"], 4)
         original = q.digest(self.key)
         for field, value in (("subject_sha256", "other"),
                              ("messages", 10000), ("known_kinds", False),

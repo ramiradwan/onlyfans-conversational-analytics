@@ -19,7 +19,7 @@ from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from tests.test_projection_v2 import (
-    ACCOUNT, INSTALLATION, STREAM, StreamKey, chat, commit_message_delta, commit_seed, envelope, identity, raw_message,
+    ACCOUNT, INSTALLATION, STREAM, StreamKey, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
 )
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -45,9 +45,6 @@ def _rows(repo, slot):
         rows = {}
         for table, order in (
             ("projection_messages", "conversation_id,sent_at DESC,message_id DESC"),
-            ("projection_message_analysis", "message_id"),
-            ("projection_lpg_nodes", "node_id"),
-            ("projection_lpg_edges", "edge_id"),
             ("conversation_summaries", "conversation_id"),
         ):
             rows[table] = [tuple(row)[2:] for row in db.execute(
@@ -102,6 +99,8 @@ def test_rebuild_seeds_both_slots_and_releases_keys(tmp_path):
     repo = _open(tmp_path)
     key = commit_seed(repo, messages=[raw_message("initial")])
     repo.projection.catch_up(ACCOUNT)
+    with repo.projection_database.read() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
     assert _slots(repo) == [(0, 1, 1), (1, 1, 0)]
     assert _rows(repo, 0) == _rows(repo, 1)
     _append(repo, key, 1, raw_message("next"))
@@ -124,18 +123,16 @@ def _bounded(tmp_path, monkeypatch, size):
     repo = _open(tmp_path)
     seen = []
     calls = []
-    original = repo.projection.pipeline.project
     execute = _TrackedConnection.execute
 
-    def track(conversations, messages):
-        seen.extend(m.message_id for m in messages)
-        return original(conversations, messages)
+    def track(rows):
+        seen.extend(row[3] for row in rows)
 
     def sql(conn, statement, *args):
         calls.append(" ".join(statement.upper().split()))
         return execute(conn, statement, *args)
 
-    monkeypatch.setattr(repo.projection.pipeline, "project", track)
+    observe_message_batches(monkeypatch, track)
     monkeypatch.setattr(_TrackedConnection, "execute", sql)
     _append(repo, key, 1, raw_message("new"))
     repo.projection.catch_up(ACCOUNT)
@@ -453,13 +450,26 @@ def migration_seed(tmp_path_factory):
     with old.transaction() as db:
         db.execute("DELETE FROM projection_accounts WHERE projection_slot=1")
         db.execute("DELETE FROM projection_work_applied WHERE projection_slot=1")
+        # Populate the legacy schema even when the current writer omits these rows.
+        db.execute("""INSERT INTO projection_message_analysis
+                      SELECT creator_account_id,projection_slot,conversation_id,message_id,
+                             'hash','unavailable',sentiment,NULL,'{}' FROM projection_messages""")
+        db.execute("""INSERT INTO projection_lpg_nodes
+                      SELECT creator_account_id,projection_slot,conversation_id,'parent',
+                             'conversation',conversation_id,'{}' FROM conversation_summaries""")
+        db.execute("""INSERT INTO projection_lpg_nodes
+                      SELECT creator_account_id,projection_slot,conversation_id,'child',
+                             'message',message_id,'{}' FROM projection_messages""")
+        db.execute("""INSERT INTO projection_lpg_edges
+                      SELECT creator_account_id,projection_slot,conversation_id,'edge',
+                             'parent','child','CONTAINS','{}' FROM projection_messages""")
     return root, repo.projection.active_generation(ACCOUNT)
 
 
 @pytest.mark.parametrize("phase", [
     "CREATE TEMP TABLE inbox_seed", "DELETE FROM projection_work_applied", "DELETE FROM projection_accounts",
     "INSERT INTO projection_accounts", "INSERT INTO conversation_summaries", "INSERT INTO projection_messages",
-    "INSERT INTO projection_message_analysis", "INSERT INTO projection_lpg_nodes", "INSERT INTO projection_lpg_edges",
+    "DROP TABLE projection_lpg_nodes", "DROP TABLE projection_message_analysis", "VACUUM",
     "INSERT INTO projection_analytics", "INSERT INTO projection_work_applied", "INSERT INTO schema_migrations",
     "DROP TABLE inbox_seed", "PRAGMA user_version = 3", "done",
 ])
@@ -469,10 +479,26 @@ def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
     _crash(tmp_path, "migration-" + phase)
     old = ProjectionsSQLite(tmp_path / "inbox.sqlite3", key_scope=PROJECTION_KEY_SCOPE)
     with old.read() as db:
-        done = phase == "done"
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2 + done
-        assert db.execute("SELECT COUNT(*) FROM projection_accounts").fetchone()[0] == 1 + done
+        version = 4 if phase in ("VACUUM", "done") else 3 if phase.startswith("DROP TABLE projection_") else 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == version
+        assert db.execute("SELECT COUNT(*) FROM projection_accounts").fetchone()[0] == (1 if version == 2 else 2)
+        if version == 3:
+            assert db.execute("SELECT COUNT(*) FROM projection_lpg_edges").fetchone()[0] == 2
+        if phase == "VACUUM":
+            assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
     reopened = _open(tmp_path)
+    with reopened.projection_database.read() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert not db.execute(
+            "SELECT name FROM sqlite_schema WHERE tbl_name IN "
+            "('projection_message_analysis','projection_lpg_edges','projection_lpg_nodes')"
+        ).fetchall()
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
+        assert db.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert [tuple(row) for row in db.execute(
+            "SELECT projection_slot,sentiment FROM projection_messages ORDER BY projection_slot"
+        )] == [(0, "unknown"), (1, "unknown")]
     assert previous == reopened.projection.active_generation(ACCOUNT)
     assert _slots(reopened) == [(0, 1, 1), (1, 1, 0)]
     assert _rows(reopened, 0) == _rows(reopened, 1)
@@ -553,13 +579,11 @@ def test_import_and_interrupted_erasure_use_changed_keys(tmp_path, monkeypatch):
     vault = CreatorVaultRetention(repo.database, clock=lambda: NOW)
     vault.set_policy(ACCOUNT, "finite", creator_action_ref="initial", finite_horizon_days=30)
     seen = []
-    original = repo.projection.pipeline.project
 
-    def track(conversations, messages):
-        seen.extend(m.message_id for m in messages)
-        return original(conversations, messages)
+    def track(rows):
+        seen.extend(row[3] for row in rows)
 
-    monkeypatch.setattr(repo.projection.pipeline, "project", track)
+    observe_message_batches(monkeypatch, track)
     vault.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-1"), message=raw_message("added"))
     assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
     assert seen == ["added"]

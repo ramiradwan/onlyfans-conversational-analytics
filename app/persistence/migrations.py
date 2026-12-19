@@ -469,6 +469,12 @@ class MigrationRunner:
                 self._validate_applied(connection, catalog)
         if applied and any(migration.name == "retire_built_in_graph" for migration in pending):
             self._compact_graph_retirement(connection)
+        if any(item.name == "retire_inbox_graph" for item in catalog) and connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='inbox_compaction_pending'"
+        ).fetchone():
+            if applied:
+                self._compact_graph_retirement(connection)
+            connection.execute("DROP VIEW inbox_compaction_pending")
         return completed
 
     def _compact_graph_retirement(self, connection: sqlite3.Connection) -> None:

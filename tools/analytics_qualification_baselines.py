@@ -20,6 +20,7 @@ from tools import analytics_qualification as q
 
 SCHEMA = "analytics-question-baseline.v1"
 PROTOCOL = "verified-question-inputs.v1"
+INBOX_SCHEMA = 4
 DATABASES = ("canonical.sqlite3", "analytics.sqlite3", "projections.sqlite3")
 MIGRATION_LOCKS = {".bridge-installation-migration.lock", ".projection-migration.lock"}
 MIGRATION_DIRECTORIES = {"backups", "projection-backups"}
@@ -37,7 +38,7 @@ def variant(case: str) -> str:
 
 
 def binding(config: dict, runtime: dict) -> dict:
-    return {"protocol": PROTOCOL, "subject_sha256": config["subject_sha256"],
+    return {"protocol": PROTOCOL, "inbox_schema": INBOX_SCHEMA, "subject_sha256": config["subject_sha256"],
             "manifest_sha256": q.digest(config["manifest"]), "runtime_sha256": q.digest(runtime),
             "variant": variant(config["case"]),
             "messages": config["messages"], "known_kinds": config["known_kinds"]}
@@ -210,7 +211,7 @@ def build_input(config: dict, directory: Path, progress) -> tuple[dict, dict]:
         verification, counts = work.verify(), work.counts()
         with progress.phase("baseline.close_and_checkpoint"):
             work.close_for_snapshot()
-        # The repository factory also maintains a small legacy-projection DB.
+        # The repository factory also maintains the inbox database.
         # Copy that schema with the input instead of recreating it for every job.
         # Initial migration backups/logs are retained once, not copied into jobs.
         extras = {p.name for p in directory.iterdir()} - set(DATABASES)
@@ -258,7 +259,7 @@ def check_input_receipt(data: dict, manifest: dict, profile: str, case: str) -> 
         require(receipt["protocol"] == PROTOCOL and receipt["prior_results_reused"] is False,
                 "receipt_protocol")
         record = receipt["baseline"]
-        expected = {"protocol": PROTOCOL, "subject_sha256": data["subject_sha256"],
+        expected = {"protocol": PROTOCOL, "inbox_schema": INBOX_SCHEMA, "subject_sha256": data["subject_sha256"],
                     "manifest_sha256": q.digest(manifest),
                     "runtime_sha256": q.digest(data["collector_process"]["runtime"]),
                     "variant": variant(case),

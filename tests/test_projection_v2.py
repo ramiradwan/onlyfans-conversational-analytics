@@ -21,7 +21,6 @@ from app.persistence.history import (
 )
 from app.persistence.database import _TrackedConnection
 from app.persistence.retention import CreatorVaultRetention
-from app.persistence.projection_pipeline import DeterministicProjectionPipeline
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import InMemoryTransportManager
 
@@ -203,35 +202,18 @@ def commit_message_delta(
 
 def material(repositories: CanonicalRepositories) -> tuple:
     with repositories.projection_database.read() as connection:
-        analyses = [
-            tuple(row)
-            for row in connection.execute(
-                """SELECT conversation_id,message_id,source_hash,analysis_status,
-                          sentiment,analyzer_id,document_json
-                   FROM projection_message_analysis ORDER BY message_id"""
-            )
-        ]
-        nodes = [
-            tuple(row)
-            for row in connection.execute(
-                """SELECT conversation_id,node_id,node_kind,entity_id,document_json
-                   FROM projection_lpg_nodes ORDER BY node_id"""
-            )
-        ]
-        edges = [
-            tuple(row)
-            for row in connection.execute(
-                """SELECT conversation_id,edge_id,source_node_id,target_node_id,
-                          relationship,document_json
-                   FROM projection_lpg_edges ORDER BY edge_id"""
-            )
-        ]
+        messages = [tuple(row) for row in connection.execute(
+            "SELECT * FROM projection_messages ORDER BY projection_slot,message_id"
+        )]
+        summaries = [tuple(row) for row in connection.execute(
+            "SELECT * FROM conversation_summaries ORDER BY projection_slot,conversation_id"
+        )]
         analytics = json.loads(
             connection.execute("SELECT document_json FROM projection_analytics").fetchone()[0]
         )
     for metric in analytics.values():
         metric.pop("as_of")
-    return analyses, nodes, edges, analytics
+    return messages, summaries, analytics
 
 
 def test_first_passive_message_is_visible_without_completed_history() -> None:
@@ -257,7 +239,7 @@ def test_first_passive_message_is_visible_without_completed_history() -> None:
     assert after["conversations"][0]["latest_message"]["message_id"] == "message-1"
 
 
-def test_passive_and_signer_messages_have_identical_durable_nlp_lpg_and_analytics() -> None:
+def test_passive_and_signer_messages_have_identical_durable_pages_summaries_and_analytics() -> None:
     projected: list[CanonicalRepositories] = []
     for origin in ("passive", "signer"):
         repositories = create_canonical_repositories("memory")
@@ -273,16 +255,8 @@ def test_passive_and_signer_messages_have_identical_durable_nlp_lpg_and_analytic
         projected.append(repositories)
 
     assert material(projected[0]) == material(projected[1])
-    analyses = material(projected[0])[0]
-    assert analyses[0][3:6] == ("unavailable", "unknown", None)
-    assert json.loads(analyses[0][6]) == {
-        "analyzer_id": None,
-        "pipeline_version": "deterministic-local-v1",
-        "reason": "model_not_configured",
-        "sentiment": "unknown",
-        "status": "unavailable",
-        "topics": [],
-    }
+    items, _, _ = projected[0].projection.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
+    assert [item["sentiment"] for item in items] == ["unknown"]
     snapshot = projected[0].projection.snapshot(ACCOUNT)
     assert snapshot["conversations"][0]["latest_message"]["sentiment"] == "unknown"
 
@@ -313,19 +287,13 @@ def test_scoped_updates_keep_totals_equal_to_an_independent_reseed(tmp_path, mon
             value.pop("projection_revision")
         authority = repository.active_generation(ACCOUNT)
         with repository.database.read() as connection:
-            tables = {}
-            for table, columns in (
-                ("projection_messages", "message_id,conversation_id,text,sent_at,direction,sentiment"),
-                ("projection_message_analysis", "message_id,conversation_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
-                ("projection_lpg_nodes", "node_id,conversation_id,node_kind,entity_id,document_json"),
-                ("projection_lpg_edges", "edge_id,conversation_id,source_node_id,target_node_id,relationship,document_json"),
-            ):
-                tables[table] = [tuple(row) for row in connection.execute(
-                    f"SELECT {columns} FROM {table} JOIN projection_accounts USING(creator_account_id,projection_slot) "
-                    "WHERE creator_account_id=? AND generation_id=? ORDER BY 1",
-                    (ACCOUNT, authority["generation_id"]),
-                )]
-        return snapshot["analytics"], snapshot["conversations"], tables
+            messages = [tuple(row) for row in connection.execute(
+                "SELECT message_id,conversation_id,text,sent_at,direction,sentiment "
+                "FROM projection_messages JOIN projection_accounts USING(creator_account_id,projection_slot) "
+                "WHERE creator_account_id=? AND generation_id=? ORDER BY message_id",
+                (ACCOUNT, authority["generation_id"]),
+            )]
+        return snapshot["analytics"], snapshot["conversations"], messages
 
     retention = CreatorVaultRetention(repositories.database)
     with monkeypatch.context() as instrumentation:
@@ -509,7 +477,7 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
     legacy.catch_up(ACCOUNT)
     commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("other", "chat-2"))
     legacy.catch_up(ACCOUNT)
-    assert _erased_projection_rows(legacy) == (2, 2, 2, 2)
+    assert _erased_projection_rows(legacy) == (2, 2)
 
     with legacy.database.read() as connection:
         legacy_standby = connection.execute(
@@ -534,15 +502,17 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
         assert items == []
 
     assert_active_erasure(legacy)
-    assert _erased_projection_rows(legacy) == (1, 1, 1, 1)
+    assert _erased_projection_rows(legacy) == (1, 1)
     activated = legacy.active_generation(ACCOUNT)
 
     upgraded_history = open_canonical_history(canonical_path)
     upgraded_repositories = open_bridge_repositories(upgraded_history, projection_path)
     upgraded = upgraded_repositories.projection
+    with upgraded.database.read() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
     assert upgraded.active_generation(ACCOUNT) == activated
     assert_active_erasure(upgraded)
-    assert _erased_projection_rows(upgraded) == (1, 1, 1, 1)
+    assert _erased_projection_rows(upgraded) == (1, 1)
     assert upgraded.catch_up(ACCOUNT) is None
 
     commit_message_delta(upgraded_repositories, key, sequence=2, origin="passive",
@@ -551,26 +521,23 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
     result = upgraded.catch_up(ACCOUNT)
     assert result is not None
     assert_active_erasure(upgraded)
-    assert _erased_projection_rows(upgraded) == (0, 0, 0, 0)
+    assert _erased_projection_rows(upgraded) == (0, 0)
     assert result["analytics"]["total_messages"]["value"] == 3
 
 
-class TrackingPipeline:
-    def __init__(self) -> None:
-        self.delegate = DeterministicProjectionPipeline()
-        self.pipeline_version = self.delegate.pipeline_version
-        self.max_conversations = 0
-        self.max_messages = 0
-        self.conversation_ids: set[str] = set()
+def observe_message_batches(monkeypatch, observe):
+    execute = _TrackedConnection.executemany
 
-    def project(self, conversations, messages):
-        self.max_conversations = max(self.max_conversations, len(conversations))
-        self.max_messages = max(self.max_messages, len(messages))
-        self.conversation_ids.update(item.conversation_id for item in conversations)
-        return self.delegate.project(conversations, messages)
+    def track(connection, sql, rows):
+        if sql.lstrip().startswith("INSERT INTO projection_messages"):
+            rows = list(rows)
+            observe(rows)
+        return execute(connection, sql, rows)
+
+    monkeypatch.setattr(_TrackedConnection, "executemany", track)
 
 
-def test_incremental_projection_touches_only_changed_conversation_and_recovery_is_idempotent() -> None:
+def test_incremental_projection_touches_only_changed_conversation_and_recovery_is_idempotent(monkeypatch) -> None:
     repositories = create_canonical_repositories("memory")
     key = commit_seed(
         repositories,
@@ -581,8 +548,14 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
     assert first is not None
     first_generation = repositories.projection.active_generation(ACCOUNT)
     assert first_generation is not None
-    tracker = TrackingPipeline()
-    repositories.projection.pipeline = tracker
+    touched = set()
+    project = repositories.projection._project_conversation_entities
+
+    def track(canonical, derived, account, slot, conversation_ids, **kwargs):
+        touched.update(conversation_ids)
+        return project(canonical, derived, account, slot, conversation_ids, **kwargs)
+
+    monkeypatch.setattr(repositories.projection, "_project_conversation_entities", track)
     commit_message_delta(
         repositories,
         key,
@@ -595,7 +568,7 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
     second_generation = repositories.projection.active_generation(ACCOUNT)
     assert second_generation is not None
     assert second_generation["generation_id"] != first_generation["generation_id"]
-    assert tracker.conversation_ids == {"chat-1"}
+    assert touched == {"chat-1"}
     with repositories.projection_database.read() as connection:
         account = connection.execute(
             """SELECT generation_id,projected_revision,read_revision,generated_at
@@ -869,14 +842,12 @@ def _erased_projection_rows(projection):
     with projection.database.read() as connection:
         return tuple(connection.execute(sql, (ACCOUNT, "erased")).fetchone()[0] for sql in (
             "SELECT COUNT(*) FROM projection_messages WHERE creator_account_id=? AND message_id=?",
-            "SELECT COUNT(*) FROM projection_message_analysis WHERE creator_account_id=? AND message_id=?",
-            "SELECT COUNT(*) FROM projection_lpg_nodes WHERE creator_account_id=? AND node_kind='message' AND entity_id=?",
             "SELECT COUNT(*) FROM conversation_summaries WHERE creator_account_id=? AND json_extract(document_json,'$.latest_message.message_id')=?",
         ))
 
 
 def _assert_erasure_converged(projection):
-    assert _erased_projection_rows(projection) == (0, 0, 0, 0)
+    assert _erased_projection_rows(projection) == (0, 0)
     snapshot = projection.snapshot(ACCOUNT)
     assert [row["conversation_id"] for row in snapshot["conversations"]] == ["chat-1", "chat-2"]
     assert snapshot["analytics"]["total_messages"]["value"] == 2
@@ -886,7 +857,7 @@ def _assert_erasure_converged(projection):
 def test_scoped_erasure_clears_both_slots_and_the_standby_replays(monkeypatch):
     repositories, key = _pending_scoped_erasure()
     projection = repositories.projection
-    assert _erased_projection_rows(projection) == (2, 2, 2, 2)
+    assert _erased_projection_rows(projection) == (2, 2)
     projection.catch_up(ACCOUNT)
     _assert_erasure_converged(projection)
 
@@ -901,7 +872,7 @@ def test_scoped_erasure_clears_both_slots_and_the_standby_replays(monkeypatch):
     commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("next", "chat-2"))
     projection.catch_up(ACCOUNT)
     assert rebuilt == ["chat-2"]
-    assert _erased_projection_rows(projection) == (0, 0, 0, 0)
+    assert _erased_projection_rows(projection) == (0, 0)
     assert projection.snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
 
 
@@ -953,9 +924,9 @@ def test_scoped_erasure_converges_after_commit_boundary_failures(monkeypatch, ph
 
     reopened = ProjectionRepository.create(projection.database.path, repositories.history)
     if phase in {"intent", "before_projection_commit"}:
-        assert _erased_projection_rows(reopened) == (2, 2, 2, 2)
+        assert _erased_projection_rows(reopened) == (2, 2)
     else:
-        assert _erased_projection_rows(reopened) == (0, 0, 0, 0)
+        assert _erased_projection_rows(reopened) == (0, 0)
     if phase != "after_activation":
         with pytest.raises(LookupError, match="projection_unavailable"):
             reopened.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
@@ -989,7 +960,7 @@ def test_recovery_rebuilds_an_unactivated_deletion_slot_that_still_holds_the_row
     activate = reopened._activate_committed_projection
 
     def verify_erasure(*args, **kwargs):
-        assert _erased_projection_rows(reopened) == (0, 0, 0, 0)
+        assert _erased_projection_rows(reopened) == (0, 0)
         return activate(*args, **kwargs)
 
     monkeypatch.setattr(reopened, "_activate_committed_projection", verify_erasure)
@@ -1053,24 +1024,7 @@ def test_manager_start_finishes_a_committed_projection_activation_intent() -> No
     assert repositories.projection.snapshot(ACCOUNT)["view_revision"] == initial["view_revision"]
 
 
-class BlockingPipeline:
-    def __init__(self) -> None:
-        self.delegate = DeterministicProjectionPipeline()
-        self.pipeline_version = self.delegate.pipeline_version
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self.blocked = False
-
-    def project(self, conversations, messages):
-        if messages and not self.blocked:
-            self.blocked = True
-            self.entered.set()
-            if not self.release.wait(10):
-                raise TimeoutError("projection test release was not signalled")
-        return self.delegate.project(conversations, messages)
-
-
-def test_background_projection_keeps_previous_generation_readable() -> None:
+def test_background_projection_keeps_previous_generation_readable(monkeypatch) -> None:
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories, messages=[raw_message("message-1")])
     initial = repositories.projection.catch_up(ACCOUNT)
@@ -1082,26 +1036,33 @@ def test_background_projection_keeps_previous_generation_readable() -> None:
         origin="passive",
         message=raw_message("message-2"),
     )
-    blocking = BlockingPipeline()
-    repositories.projection.pipeline = blocking
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block(rows):
+        if rows:
+            entered.set()
+            assert release.wait(10)
+
+    observe_message_batches(monkeypatch, block)
     manager = InMemoryTransportManager(repositories)
 
     async def exercise() -> None:
         task = manager.schedule_projection(ACCOUNT)
-        assert await asyncio.to_thread(blocking.entered.wait, 3)
+        assert await asyncio.to_thread(entered.wait, 3)
         await asyncio.sleep(0)
         old_items, _, old_generation = repositories.projection.message_rows(
             ACCOUNT, "chat-1", before=None, limit=10
         )
         assert [item["message_id"] for item in old_items] == ["message-1"]
         assert old_generation["read_revision"] == initial["view_revision"]
-        blocking.release.set()
+        release.set()
         await task
 
     try:
         asyncio.run(exercise())
     finally:
-        blocking.release.set()
+        release.set()
     new_items, _, new_generation = repositories.projection.message_rows(
         ACCOUNT, "chat-1", before=None, limit=10
     )
@@ -1197,26 +1158,37 @@ def run_scale_qualification(message_count: int) -> tuple[int, int, float]:
         chats=[chat("chat-1")],
         messages=[raw_message(f"message-{index:06d}") for index in range(message_count)],
     )
-    tracker = TrackingPipeline()
-    repositories.projection.pipeline = tracker
-    tracemalloc.start()
-    started = time.monotonic()
-    result = repositories.history.commit_snapshot(key, commit)
-    assert result.status == "accepted"
-    assert repositories.projection.catch_up(ACCOUNT) is not None
-    elapsed = time.monotonic() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert tracker.max_messages <= PROJECTION_BATCH_SIZE
-    assert tracker.max_conversations <= CONVERSATION_BATCH_SIZE
+    max_messages = max_conversations = 0
+    project = repositories.projection._project_conversation_entities
+
+    def track(canonical, derived, account, slot, conversation_ids, **kwargs):
+        nonlocal max_conversations
+        max_conversations = max(max_conversations, len(conversation_ids))
+        return project(canonical, derived, account, slot, conversation_ids, **kwargs)
+
+    def batch(rows):
+        nonlocal max_messages
+        max_messages = max(max_messages, len(rows))
+
+    with pytest.MonkeyPatch.context() as patch:
+        observe_message_batches(patch, batch)
+        patch.setattr(repositories.projection, "_project_conversation_entities", track)
+        tracemalloc.start()
+        started = time.monotonic()
+        result = repositories.history.commit_snapshot(key, commit)
+        assert result.status == "accepted"
+        assert repositories.projection.catch_up(ACCOUNT) is not None
+        elapsed = time.monotonic() - started
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    assert max_messages <= PROJECTION_BATCH_SIZE
+    assert 0 < max_conversations <= CONVERSATION_BATCH_SIZE
     with repositories.projection_database.read() as connection:
-        assert int(
-            connection.execute("SELECT COUNT(*) FROM projection_message_analysis").fetchone()[0]
-        ) == 2 * message_count
-        assert int(
-            connection.execute("SELECT COUNT(*) FROM projection_lpg_edges").fetchone()[0]
-        ) == 2 * message_count
-    return tracker.max_messages, peak, elapsed
+        assert [tuple(row) for row in connection.execute(
+            "SELECT projection_slot,COUNT(*),SUM(sentiment='unknown') FROM projection_messages "
+            "GROUP BY projection_slot ORDER BY projection_slot"
+        )] == [(0, message_count, message_count), (1, message_count, message_count)]
+    return max_messages, peak, elapsed
 
 
 def test_ten_thousand_message_brain_path_is_bounded() -> None:

@@ -346,7 +346,6 @@
       "id": "persistence-projection-coordination",
       "path_patterns": [
         "app/persistence/projection_activation.py",
-        "app/persistence/projection_pipeline.py",
         "app/persistence/projection_sql/**"
       ],
       "role": "Coordination between canonical revisions and projection publication activation; entangled composition seam recorded under current design.",
@@ -1680,7 +1679,6 @@
           "app/persistence/findings_selection.py",
           "app/analytics/question_connections.py",
           "app/persistence/projection_activation.py",
-          "app/persistence/projection_pipeline.py",
           "app/analytics/*projection_store.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",
