@@ -239,13 +239,12 @@ def _merge_authority(
     changed_accounts = set()
     for item in tombstones:
         account = item["creator_account_id"]
-        if HistoryRepository._tombstoned(connection, account, item["entity_kind"], item["entity_id"]):
-            continue
-        HistoryRepository._delete_entity(
+        if HistoryRepository._delete_entity(
             connection, account, item["entity_kind"], item["entity_id"], item["chat_id"],
             item["stream_epoch"], item["source_seq"], item["event_id"], item["deleted_at"],
-        )
-        changed_accounts.add(account)
+            restoring=True,
+        ):
+            changed_accounts.add(account)
     for account in changed_accounts:
         connection.execute(
             "UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?",

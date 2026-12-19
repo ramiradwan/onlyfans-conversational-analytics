@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-19 (repeated upstream deletions and restore authority).
 - Amended: 2026-12-19 (scoped snapshot replay and recovery after restore).
 - Amended: 2026-12-19 (message replay and initial slot materialization).
 - Amended: 2026-12-18 (message expiry and raw event references).
@@ -38,7 +39,7 @@ Canonical Brain identities are `(creator_account_id, chat_id)` and `(creator_acc
 - A full chat replaces a placeholder; a placeholder never replaces a full chat.
 - For full chats, greater upstream `updated_at` wins; older material is a no-op; equal-version conflicting material and platform-identity conflicts are invariant failures.
 - Message identity, parent, sender, text, sent time, and direction are immutable until an upstream edit-version contract exists. Conflicting material under one message ID is an invariant failure.
-- Unknown deletes create tombstones, repeated deletes are no-ops, and historical observations cannot revive tombstones.
+- Unknown deletes create tombstones. A repeated delete is a no-op unless it removes a live row, including a later creator import. Historical observations cannot revive tombstones.
 - Passive and signer origins never determine precedence.
 
 Agent and Brain run the same merge-property fixture suite.
@@ -64,6 +65,10 @@ Agent creates the as-of snapshot incrementally with a durable scan cursor and co
 Snapshot commit records projection work in the transaction that merges the staged changes. Each changed conversation gets its changed message identifiers. A chat update alone carries an empty list. A chat tombstone removes the whole conversation. Message and chat tombstones fence reads until both slots have applied the erasure. An unchanged snapshot queues nothing. Coverage evidence refreshes the named conversation, or all summaries for generation start, inventory close and generation close.
 
 A restore supersedes the saved inbox activation and queues a rebuild from the restored canonical data. A committed projection ahead of canonical authority cannot resume activation. Upstream tombstones follow the restored history separately from creator deletion barriers.
+
+Without a prior canonical activation, the first build replaces both slots even if their revisions match the new account. Paired restore can resume only if the staged history has invalidated saved activations and queued a fenced rebuild for every positive account revision.
+
+Snapshot staging accepts identifier-only tombstones across a creator deletion barrier. The barrier still excludes incoming content. An effective deletion updates the upstream marker and queues erasure together. Restore applies the latest deletion to earlier lifecycles and preserves deliberate imports that start after it.
 
 Projection rows are account-scoped and stored in exactly two slots. Canonical activation identifies the visible generation, which deterministically resolves to one slot; every read-model query includes that slot. Projection work is replayed in bounded batches into the other slot while the activated slot remains readable. Migration fills a missing second slot in the migration transaction. An initial build populates both slots. A later explicit rebuild keeps the prior generation readable until activation and then refreshes the standby before completing the reseed. Ordinary replay starts at the build slot’s own projected revision. Canonical work records the affected message identifiers until both slots have applied them. Erasure removes the affected rows in both slots in one projection transaction. Only canonical activation can advance the visible read revision. Committing the building slot does not expose it. Canonical activation switches visibility to the committed generation, after which the former active slot becomes the next building slot. After a crash before activation, the prior valid generation remains readable unless erasure or restore has fenced it. Restart completes activation without a third slot. Each activation is followed by a fresh `state.snapshot`.
 

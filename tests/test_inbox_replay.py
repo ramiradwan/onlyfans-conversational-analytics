@@ -697,7 +697,7 @@ def test_snapshot_tombstone_fences_previous_page(tmp_path, replay_seed, kind):
 @pytest.mark.ci_tier("scale")
 @pytest.mark.parametrize("kind", ["chat", "message"])
 @pytest.mark.parametrize("phase", [
-    "commit-INSERT OR IGNORE INTO entity_tombstones", "commit-UPDATE account_messages SET is_deleted",
+    "commit-INSERT INTO entity_tombstones", "commit-UPDATE account_messages SET is_deleted",
     "commit-INSERT INTO projection_work", "commit-INSERT INTO committed_snapshots",
     "commit-UPDATE snapshot_uploads SET state='committed'", "commit-before", "commit-after",
     "before-1", "after-1", "material", "before-2", "after-2", "before-3", "after-3", "snapshot",
@@ -776,3 +776,102 @@ def test_restore_rejects_later_inbox(tmp_path, replay_seed, appends, remove):
     assert result["view_revision"] == 3
     assert not repo.projection.pending_accounts()
     _check(repo, {repo.history.account_revision(ACCOUNT)[0]: _reference(repo, tmp_path, 0)})
+
+
+def _delete_upstream(repo, key, kind, seq):
+    change = {"type": f"{kind}.delete", "chat_id": "chat-1"}
+    if kind == "message":
+        change["message_id"] = "initial"
+    deletion = envelope("ingest.delta", dict(
+        identity(STREAM), event_id=str(uuid4()), source_seq=seq, acquisition_origin="passive", change=change,
+    ))
+    result = repo.history.commit_delta(key, deletion)
+    assert result.status == "accepted"
+    return result.canonical_revision
+
+
+def test_first_snapshot_after_restore_discards_orphaned_slots(tmp_path):
+    repo = _open(tmp_path)
+    backup = tmp_path / "empty.sqlite3"
+    backup_canonical_database(repo.database, backup)
+    key = commit_seed(repo, messages=[raw_message("initial"), raw_message("other")])
+    repo.projection.catch_up(ACCOUNT)
+    prior = repo.projection.active_generation(ACCOUNT)
+    _delete_upstream(repo, key, "message", 1)
+    restore_backup_pair_with_deletion_barriers(
+        backup, repo.database.path, projections_destination=tmp_path / "unused.sqlite3", now=NOW,
+    )
+    repo = _open(tmp_path)
+    commit_seed(repo, stream_id=uuid4(), messages=[raw_message("fresh")])
+    repo = _open(tmp_path)
+    repo.projection.catch_up(ACCOUNT)
+    _check_removal(repo, "message")
+    assert repo.projection.active_generation(ACCOUNT)["generation_id"] != prior["generation_id"]
+    _check(repo, {1: _reference(repo, tmp_path, 1)})
+
+
+def _reimport(tmp_path, monkeypatch, kind, hidden=False):
+    times = iter(NOW + timedelta(seconds=i) for i in range(100))
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: next(times))
+    repo = _open(tmp_path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    vault = CreatorVaultRetention(repo.database, clock=lambda: next(times))
+    vault.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
+    _delete_upstream(repo, key, kind, 1)
+    if kind == "message":
+        vault.delete_message(ACCOUNT, "initial")
+    elif not hidden:
+        vault.delete_conversation(ACCOUNT, "chat-1")
+    vault.import_message(ACCOUNT, action_ref="again", conversation=chat("chat-1"),
+                         message=raw_message("hidden" if hidden else "initial"))
+    repo.projection.catch_up(ACCOUNT)
+    return repo, key
+
+
+@pytest.mark.parametrize("kind", ["message", "chat"])
+def test_repeated_deletion_fences_import(tmp_path, monkeypatch, kind):
+    repo, key = _reimport(tmp_path, monkeypatch, kind)
+    prior = repo.projection.active_generation(ACCOUNT)
+    assert repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=1)[0]
+    _delete_upstream(repo, key, kind, 2)
+    repo = _open(tmp_path)
+    repo.database.track_deletion_fences(frozenset())
+    with pytest.raises(LookupError):
+        repo.projection.confirm_page_authority(ACCOUNT, prior)
+    assert _work(repo) == [("entity", "chat-1", '["initial"]' if kind == "message" else None, 1)]
+    repo.projection.catch_up(ACCOUNT)
+    _check_removal(repo, kind)
+    assert _delete_upstream(repo, key, kind, 3) is None
+    assert not _work(repo)
+
+
+@pytest.mark.parametrize("kind,source", [
+    ("message", "delta"), ("chat", "delta"), ("chat", "hidden"), ("chat", "snapshot"), ("message", "snapshot"),
+])
+def test_restore_applies_latest_upstream_deletion(tmp_path, monkeypatch, kind, source):
+    repo, key = _reimport(tmp_path, monkeypatch, kind, hidden=source == "hidden")
+    backup = tmp_path / "import.sqlite3"
+    saved = repo
+    if kind == "chat":
+        # A separate backup branch has a later import in the same conversation.
+        branch = tmp_path / "branch"
+        branch.mkdir()
+        _copy_stores(tmp_path, branch)
+        saved = _open(branch)
+        later = CreatorVaultRetention(saved.database, clock=lambda: NOW + timedelta(hours=1))
+        later.import_message(ACCOUNT, action_ref="later", conversation=chat("chat-1"), message=raw_message("later"))
+    backup_canonical_database(saved.database, backup)
+    if source == "delta":
+        _delete_upstream(repo, key, kind, 2)
+    else:
+        assert repo.history.commit_snapshot(*_stage_removal(repo, kind)).canonical_revision is not None
+    repo.projection.catch_up(ACCOUNT)
+    restore_backup_pair_with_deletion_barriers(
+        backup, repo.database.path, projections_destination=tmp_path / "unused.sqlite3", now=NOW + timedelta(hours=2),
+    )
+    repo = _open(tmp_path)
+    with repo.database.read() as db:
+        live = [r[0] for r in db.execute("SELECT message_id FROM account_messages WHERE is_deleted=0")]
+    assert live == (["later"] if kind == "chat" else [])
+    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == len(live)
+    _check_removal(repo, kind)
