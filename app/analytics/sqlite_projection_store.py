@@ -160,6 +160,7 @@ class SQLiteAnalyticsProjectionStore:
         self.gc_batch_size = gc_batch_size
         from app.analytics.validation_receipt import ValidationReceipts
         self._validation_receipts = ValidationReceipts()
+        self._active_analysis = None
         self._startup_lock = RLock()
         self._startup_projections = {}
         self._startup_payloads = OrderedDict()
@@ -203,6 +204,8 @@ class SQLiteAnalyticsProjectionStore:
             self._forget_startup_payload(saved.account_ref)
             self._startup_projections[saved.account_ref] = (saved, values["first_source_at"])
             values["startup_verification"] = saved
+            if values.get("analysis_proof") is not None:
+                self._active_analysis = saved.receipt.generation_id, receipt.binding, receipt.stamp, values["analysis_proof"]
 
     def _startup_verification_matches(self, connection, generation, witness, candidate):
         from app.analytics.validation_receipt import content_stamp
@@ -362,7 +365,9 @@ class SQLiteAnalyticsProjectionStore:
                 return
             with self._startup_lock:
                 entry = self._startup_projections.get(partition)
-            if entry is None or not self._startup_verification_matches(connection, row, witness, entry[0]):
+                proof = self._active_analysis
+            trusted = (proof is not None and proof[:3] == (generation, generation_binding(row), content_stamp(connection)))
+            if not trusted and (entry is None or not self._startup_verification_matches(connection, row, witness, entry[0])):
                 stamp = content_stamp(connection)
                 if stamp is None:
                     yield None
@@ -397,6 +402,8 @@ class SQLiteAnalyticsProjectionStore:
                         if item is not None else None)
 
             read.generation = generation
+            read.publication = row
+            read.verified = trusted
             read.metrics = metrics
             yield read, reuse_outputs
 
@@ -835,6 +842,15 @@ class SQLiteAnalyticsProjectionStore:
                 None if active is None else int(active["canonical_revision"])
             )
             row_layout = analysis and connection.execute("PRAGMA user_version").fetchone()[0] >= 46
+            parent = None
+            if (row_layout and active is not None and artifact.changes.continuous
+                    and artifact.changes.parent == expected_id
+                    and projection.pipeline_config_digest == active["pipeline_config_digest"]):
+                from app.analytics.validation_receipt import content_stamp, generation_binding
+                with self._startup_lock:
+                    cached = self._active_analysis
+                if cached and cached[:3] == (expected_id, generation_binding(active), content_stamp(connection)):
+                    parent = cached[3], cached[2][:3]
             layout_column = ", graph_layout" if analysis else ""
             layout_value = ", 'analysis'" if analysis else ""
             connection.execute(
@@ -923,6 +939,8 @@ class SQLiteAnalyticsProjectionStore:
             self._checkpoint("built", generation_id)
             check_cancelled(cancellation_check)
             if analysis:
+                writer.analysis_parent = parent
+                writer.checkpoint = self._checkpoint
                 writer.validate(cancellation_check=cancellation_check)
             else:
                 writer.validate()
@@ -1029,6 +1047,7 @@ class SQLiteAnalyticsProjectionStore:
             except BaseException as failure:
                 error = error or failure
         with self._startup_lock:
+            self._active_analysis = None
             self._startup_projections.clear()
             self._startup_payloads.clear()
             self._startup_payload_bytes = 0
@@ -1246,6 +1265,7 @@ class SQLiteAnalyticsProjectionStore:
         """Quarantine unwitnessed active rows and recover only exact identities."""
 
         with self._startup_lock:
+            self._active_analysis = None
             self._startup_projections.clear()
             self._startup_payloads.clear()
             self._startup_payload_bytes = 0
@@ -1326,9 +1346,37 @@ class SQLiteAnalyticsProjectionStore:
             self._retain_startup_verification(row, intent, stamp, values)
             return "startup_verification" in values
 
+    def _save_startup_receipt(self, generation, intent, values):
+        """Publish the completed read proof only if its exact selection is still active."""
+        from app.analytics.validation_receipt import content_stamp, generation_binding, publication_receipt
+
+        verified = values.get("startup_verification")
+        if (verified is None or generation["graph_layout"] != "analysis"
+                or "startup_receipt" not in generation.keys()
+                or not self._startup_retention_valid(values["first_source_at"], getattr(self, "_retention_clock", None))):
+            return
+        partition = generation["creator_account_id"]
+        with self.database.transaction() as db:
+            row = self._startup_active_row(db, partition)
+            if (row is None or db._secured_file_identity != self._opening_file_identity
+                    or not self._startup_verification_matches(db, row, intent, verified)
+                    or not self.activation.is_latest_witness(intent)):
+                return
+            stamp = verified.receipt.stamp
+            binding = generation_binding(dict(row, startup_receipt=None))
+            receipt = publication_receipt(db, stamp, binding)
+            if receipt is None or receipt == row["startup_receipt"]:
+                return
+            db.execute("UPDATE projection_generations SET startup_receipt=? WHERE generation_id=?",
+                       (receipt, row["generation_id"]))
+            if content_stamp(db) != stamp:
+                raise ValueError("startup_receipt_stamp_changed")
+        self._retain_startup_verification(dict(row, startup_receipt=receipt), intent, stamp, values)
+
     @startup_timed('startup.store_reconciliation')
     def _reconcile_startup_rows(self, rows) -> dict[str, int]:
         with self._startup_lock:
+            self._active_analysis = None
             self._startup_projections.clear()
             self._startup_payloads.clear()
             self._startup_payload_bytes = 0
@@ -1355,8 +1403,12 @@ class SQLiteAnalyticsProjectionStore:
                 except Exception:
                     startup_count("startup_publication_unavailable")
                 try:
-                    self._validate_persisted_generation(generation["generation_id"],
+                    values = self._validate_persisted_generation(generation["generation_id"],
                         materialize_projection=False, capture_startup=(dict(generation), intent))
+                    try:
+                        self._save_startup_receipt(generation, intent, values)
+                    except (sqlite3.Error, OSError, ValueError):
+                        startup_count("startup_receipt_unavailable")
                 except (ProjectionValidationError, GraphReferentialIntegrityError, ValueError):
                     valid = False
             if not valid:
@@ -1539,6 +1591,10 @@ class SQLiteAnalyticsProjectionStore:
             return 0
 
         with self.database.transaction() as connection:
+            from app.analytics.validation_receipt import content_stamp
+            with self._startup_lock:
+                cached = self._active_analysis
+            refresh = cached and cached[2] == content_stamp(connection)
             with generation_retirement_cache(connection):
                 rows = connection.execute(
                     f"""
@@ -1560,6 +1616,11 @@ class SQLiteAnalyticsProjectionStore:
                         "DELETE FROM projection_generations WHERE generation_id=? AND status='retired'",
                         (row[0],),
                     )
+            if refresh:
+                stamp = content_stamp(connection)
+                with self._startup_lock:
+                    if stamp and self._active_analysis is cached:
+                        self._active_analysis = (*cached[:2], stamp, cached[3])
         return len(rows)
 
     def _validate_and_mark_generation(self, generation_id: str) -> None:
@@ -1646,6 +1707,7 @@ class SQLiteAnalyticsProjectionStore:
                     generation_id,
                     check=check, materialize_graph=materialize_graph,
                     materialize_projection=materialize_projection,
+                    capture_analysis=capture_startup is not None,
                     cache_kib=(PERSISTED_GENERATION_READ_CACHE_KIB
                         if not materialize_projection and not materialize_graph
                         else GENERATION_VERIFICATION_CACHE_KIB),
@@ -1858,6 +1920,14 @@ class SQLiteAnalyticsProjectionStore:
                   canonical_content_digest=canonical_identity.content_digest,
                   projection_digest=candidate["projection_digest"],
                   graph_digest=candidate["graph_digest"])
+            proof = None
+            if receipt_clause and reused.proof is not None:
+                from app.analytics.validation_receipt import generation_binding
+                row = connection.execute("SELECT * FROM projection_generations WHERE generation_id=?",
+                                         (generation_id,)).fetchone()
+                proof = generation_id, generation_binding(row), stamp, reused.proof
+        with self._startup_lock:
+            self._active_analysis = proof
         if expected_id is not None:
             self._forget_startup_projection(expected_id, generation['creator_account_id'])
         return True
@@ -2117,6 +2187,8 @@ class SQLiteAnalyticsProjectionStore:
 
     def _forget_startup_projection(self, generation_id, account):
         with self._startup_lock:
+            if self._active_analysis and self._active_analysis[0] == generation_id:
+                self._active_analysis = None
             entry = self._startup_projections.get(account)
             if entry is not None and entry[0].receipt.generation_id == generation_id:
                 self._startup_projections.pop(account)
@@ -2268,6 +2340,8 @@ def recompute_generation(
     materialize_graph: bool = False,
     materialize_projection: bool = True,
     cache_kib: int = GENERATION_VERIFICATION_CACHE_KIB,
+    analysis_parent=None,
+    capture_analysis=False,
 ) -> dict[str, object]:
     """Verify stored data with a connection-local page-cache target."""
 
@@ -2278,7 +2352,8 @@ def recompute_generation(
                       materialize_projection=materialize_projection, materialize_graph=materialize_graph), generation_verification_cache(connection, cache_kib=cache_kib):
         return _recompute_generation(connection, generation_id, check=check,
                                      materialize_graph=materialize_graph,
-                                     materialize_projection=materialize_projection)
+                                     materialize_projection=materialize_projection, analysis_parent=analysis_parent,
+                                     capture_analysis=capture_analysis)
 
 
 def _recompute_generation(
@@ -2288,6 +2363,8 @@ def _recompute_generation(
     check: Callable[[], None] | None = None,
     materialize_graph: bool = False,
     materialize_projection: bool = True,
+    analysis_parent=None,
+    capture_analysis=False,
 ) -> dict[str, object]:
     """Recompute all row-derived validation values; stored digest fields are ignored."""
 
@@ -2319,7 +2396,8 @@ def _recompute_generation(
     if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
         from app.analytics.graph_analysis_verification import verify_analysis
 
-        return verify_analysis(connection, generation, projection_row, run_check,
+        return verify_analysis(connection, generation, projection_row, run_check, parent=analysis_parent,
+                               capture=capture_analysis and connection.execute("PRAGMA user_version").fetchone()[0] >= 46,
                                materialize_graph=materialize_graph,
                                materialize_projection=materialize_projection)
     verified_document = verify_projection_document(

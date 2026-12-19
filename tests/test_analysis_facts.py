@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.graph_algorithm_fixture import seed_legacy_metric
+
 from app.analytics.graph_projection import stable_node_id
 from app.analytics.graph_store import GraphReferentialIntegrityError, GraphStoreError
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
@@ -1048,6 +1050,7 @@ def test_cached_algorithms_refuse_removed_selection(persisted, algorithm):
         run = graph.detect_communities
     args = dict(algorithm=algorithm, bounds=_centrality_bounds(partition), seed=817)
     warm = run(partition, **args)
+    seed_legacy_metric(graph.database, partition, warm)
     with graph.database.shared_reads(), temporary_changes(persisted) as db:
         generation = active(db, ACCOUNT)["generation_id"]
         row = selection(db, generation)
@@ -1094,9 +1097,10 @@ def damaged_selection(tmp_path_factory, request):
     try:
         fixture = next(reference)
         partition = account_ref(ACCOUNT)
-        fixture.stores.graph.compute_centrality(
+        warm = fixture.stores.graph.compute_centrality(
             partition, algorithm="degree", bounds=_centrality_bounds(partition), seed=810,
         )
+        seed_legacy_metric(fixture.stores.database, partition, warm)
         with fixture.stores.database.read() as db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
@@ -1342,7 +1346,8 @@ def test_algorithm_publication_fence(persisted, monkeypatch):
     partition = account_ref(ACCOUNT)
     bounds = GraphAlgorithmBounds(account_ref=partition, start_time=FIRST, end_time=NOW,
         include_timeless=True, max_hops=2, max_nodes=2000, max_edges=5000, wall_clock_ms=30000)
-    graph.compute_centrality(partition, algorithm="degree", bounds=bounds, seed=461)
+    warm = graph.compute_centrality(partition, algorithm="degree", bounds=bounds, seed=461)
+    seed_legacy_metric(graph.database, partition, warm)
     staged = persisted.pipeline.build_candidate(ACCOUNT, force=True)
     lookup = graph._algorithm_cache
 

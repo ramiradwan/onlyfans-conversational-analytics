@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests.graph_algorithm_fixture import seed_legacy_metric
+
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.exchange_codec import decode_exchange, encode_exchange
@@ -563,7 +565,11 @@ def test_algorithm_caches_are_isolated(reference, algorithm, first):
     readers = {"sql": sql, "facts": facts}
     counts = {"sql": reference.artifacts[ACCOUNT].projection.graph.node_count, "facts": 1}
     order = (first, "facts" if first == "sql" else "sql")
-    results = {name: run(readers[name]) for name in order}
+    results = {}
+    for name in order:
+        results[name] = run(readers[name])
+        if name == "sql":
+            seed_legacy_metric(sql.database, partition, results[name])
     assert {name: result.node_count for name, result in results.items()} == counts
     assert results["sql"].parameter_hash == results["facts"].parameter_hash
     with sql.database.read() as connection:

@@ -40,6 +40,28 @@ def main() -> None:
         if observed == stage:
             os._exit(91)
 
+    if stage == "verification_receipt":
+        from app.persistence.database import _TrackedConnection
+        execute = _TrackedConnection.execute
+
+        def stop_after_write(connection, sql, *args, **kwargs):
+            result = execute(connection, sql, *args, **kwargs)
+            if sql.startswith("UPDATE projection_generations SET startup_receipt="):
+                terminate(stage, "")
+            return result
+
+        _TrackedConnection.execute = stop_after_write
+    elif stage in ("verification_intervals", "verification_components"):
+        from app.analytics.graph_analysis_delta import Transition
+        method = "__init__" if stage == "verification_intervals" else "finish"
+        original = getattr(Transition, method)
+
+        def stop_after_check(*args, **kwargs):
+            original(*args, **kwargs)
+            terminate(stage, "")
+
+        setattr(Transition, method, stop_after_check)
+
     store = SQLiteAnalyticsProjectionStore(
         Path(projections_value),
         activation=repositories.projection_activation,

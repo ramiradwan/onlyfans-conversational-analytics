@@ -1,7 +1,7 @@
 """Bounded receipts for previously verified generation contents."""
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from threading import RLock
@@ -93,6 +93,7 @@ class ValidationReceipt:
     stamp: tuple
     binding: str
     expires_at: float
+    proof: object | None = None
 
 
 def capture_receipt(connection, generation_id, *, verified_stamp, monotonic=time.monotonic):
@@ -119,6 +120,10 @@ class ValidationReceipts:
         if receipt is None:
             return
         with self.lock:
+            # Keep the large graph proof only for the latest candidate.
+            for key, pending in self.entries.items():
+                if pending.proof is not None:
+                    self.entries[key] = replace(pending, proof=None)
             self.entries[receipt.generation_id] = receipt
             self.entries.move_to_end(receipt.generation_id)
             while len(self.entries) > MAX_RECEIPTS:
