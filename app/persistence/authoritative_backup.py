@@ -395,7 +395,7 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     raise SQLiteBackupError('authoritative_security_incompatible')
             finally:
                 current.close()
-            from app.persistence.retention_restore import _merge_authority, _read_authority
+            from app.persistence.retention_restore import _merge_authority, _queue_projection_reseed, _read_authority
             current=owner.open_current('canonical')
             try:
                 authority=_read_authority(current)
@@ -416,9 +416,11 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     try:
                         db.execute('PRAGMA foreign_keys=ON'); db.execute('BEGIN IMMEDIATE')
                         if name=='canonical':
-                            _merge_authority(db,*authority)
+                            restored_at = now or datetime.now(timezone.utc)
+                            _merge_authority(db, *authority)
+                            _queue_projection_reseed(db, now=restored_at)
                             from app.persistence.contributions import reconcile_restored
-                            reconcile_restored(db,now or datetime.now(timezone.utc))
+                            reconcile_restored(db, restored_at)
                         db.execute('UPDATE authoritative_pair SET incarnation=?,valid=1',(new_pair.incarnation,))
                         db.commit(); _verify_database(db,name)
                     finally:
@@ -453,9 +455,15 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                 from app.persistence.retention_restore import _read_authority, _require_removal
                 current = owner.open_current('canonical')
                 try:
-                    _, _, retirements, removals = _read_authority(current)
+                    _, _, retirements, removals, tombstones = _read_authority(current)
                 finally:
                     current.close()
+                for item in tombstones:
+                    if not c.execute(
+                        "SELECT 1 FROM entity_tombstones WHERE creator_account_id=? AND entity_kind=? AND entity_id=?",
+                        (item["creator_account_id"], item["entity_kind"], item["entity_id"]),
+                    ).fetchone():
+                        raise SQLiteBackupError("restore_tombstone_conflict")
                 for decision in removals:
                     _require_removal(c, decision)
                 for identity in retirements:
