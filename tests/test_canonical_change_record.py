@@ -50,7 +50,7 @@ SQL_PARTS = {
     "placeholders": "?", "restriction": "", "participant": "m.sender_platform_user_id=c.platform_user_id",
     "relation": ">", "order": "ASC",
     "LIVE_CHAT": query_canonical.LIVE_CHAT, "LIVE_MESSAGE": query_canonical.LIVE_MESSAGE,
-    "slots": "?", "ids": "?",
+    "slots": "?", "ids": "?", "work_keys": "message_ids",
 }
 INBOX_SOURCE_METHODS = {
     "_projection_authority", "_activate_committed_projection", "_project_conversation_entities",

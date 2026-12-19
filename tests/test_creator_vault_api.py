@@ -683,7 +683,7 @@ def test_message_deletion_replays_only_affected_bridge_conversation(monkeypatch,
             ]
 
     rebuild()
-    # Seed the second slot before measuring which entities a deletion rebuilds.
+    # Leave the standby one revision behind.
     if warm_slot:
         with database.transaction() as connection:
             connection.execute(
@@ -700,13 +700,7 @@ def test_message_deletion_replays_only_affected_bridge_conversation(monkeypatch,
     original = projection._process_conversation_ids
 
     def record(canonical, derived, account, slot, ids, rebuild_ids, **kwargs):
-        if not warm_slot and not touched:
-            assert derived.execute(
-                """SELECT COUNT(*) FROM projection_messages
-                   WHERE creator_account_id=? AND projection_slot=? AND conversation_id='chat-0'""",
-                (account, slot),
-            ).fetchone()[0] == 0, 'replacement conversation was copied before rebuilding'
-        touched.extend(rebuild_ids)
+        touched.extend((slot, cid) for cid in rebuild_ids)
         return original(canonical, derived, account, slot, ids, rebuild_ids, **kwargs)
 
     monkeypatch.setattr(projection, "_process_conversation_ids", record)
@@ -715,7 +709,7 @@ def test_message_deletion_replays_only_affected_bridge_conversation(monkeypatch,
     with pytest.raises(LookupError, match="projection_unavailable"):
         projection.message_rows(DEV_ACCOUNT_ID, "chat-0", before=None, limit=50)
     projection.catch_up(DEV_ACCOUNT_ID)
-    assert touched == ["chat-0"]
+    assert sorted(touched) == [(0, "chat-0"), (1, "chat-0")]
     actual = projected_rows()
     assert all(row[0] != "message-0" for row in actual[0])
     rebuild()

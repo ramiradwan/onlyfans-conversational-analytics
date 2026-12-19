@@ -262,8 +262,15 @@ class CreatorVaultRetention:
                  clean["direction"], clean.get("upstream_updated_at"), _hash(clean), 0, 0,
                  f"creator-import:{action_ref}", now, now),
             )
-            HistoryRepository._canonical_revision(connection, creator_account_id, now)
-            self._queue_reseed(connection, creator_account_id, now)
+            revision = HistoryRepository._canonical_revision(connection, creator_account_id, now)
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+                self._queue_reseed(connection, creator_account_id, now)
+            else:
+                connection.execute(
+                    """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,
+                           conversation_id,created_at,message_ids) VALUES (?,?,'entity',?,?,json_array(?))""",
+                    (creator_account_id, revision, chat_id, now, clean["message_id"]),
+                )
 
     def barriers(self, creator_account_id: str) -> list[dict[str, Any]]:
         with self.database.read() as connection:
@@ -323,7 +330,9 @@ class CreatorVaultRetention:
             (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
         )
         if conversations is not None:
-            CreatorVaultRetention._scope_barrier_replay(connection, creator_account_id, conversations, _iso(now))
+            CreatorVaultRetention._scope_barrier_replay(
+                connection, creator_account_id, conversations, _iso(now), scope_kind, scope_key,
+            )
         return revision
 
     @staticmethod
@@ -352,7 +361,7 @@ class CreatorVaultRetention:
         return [row[0] for row in rows]
 
     @staticmethod
-    def _scope_barrier_replay(connection, account, conversations, now):
+    def _scope_barrier_replay(connection, account, conversations, now, kind, key):
         # The barrier trigger allocates a fresh canonical revision in this transaction.
         revision = connection.execute(
             "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
@@ -369,6 +378,28 @@ class CreatorVaultRetention:
                VALUES (?,?,'entity',?,?)""",
             [(account, revision, conversation, now) for conversation in conversations or [None]],
         )
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+            return
+        connection.execute(
+            "UPDATE projection_work SET erase=1 WHERE creator_account_id=? AND canonical_revision=?",
+            (account, revision),
+        )
+        if kind == "message":
+            connection.execute(
+                """UPDATE projection_work SET message_ids=json_array(?)
+                   WHERE creator_account_id=? AND canonical_revision=?""", (key, account, revision),
+            )
+        elif kind == "participant":
+            # The barrier already removed owned chats. Only authored messages remain.
+            connection.execute(
+                """UPDATE projection_work AS work SET message_ids=remaining.ids
+                   FROM (SELECT chat_id,json_group_array(message_id) AS ids
+                         FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?
+                         GROUP BY chat_id) AS remaining
+                   WHERE work.creator_account_id=? AND work.canonical_revision=?
+                     AND work.conversation_id=remaining.chat_id""",
+                (account, key, account, revision),
+            )
 
     @staticmethod
     def _purge_scope(connection: sqlite3.Connection, creator_account_id: str,

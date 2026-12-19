@@ -108,7 +108,8 @@
         "0029_indexed_message_barrier.sql": "c70c13f60d484fc42dc90c811e6fc651133f14d183a82466e3b69056fca94680",
         "0030_canonical_change_record.sql": "b66dda484936fb20e53d63b10802d97e0dc69f553f62c4570386213104e6b079",
         "0031_erasure_safety_identity.sql": "4344316cae9801f48082a04683f46386f7cc960c66bb7a433f636efa5dc15e73",
-        "0032_indexed_retention.sql": "e0f633109f9917fe1174dd85ed638a592e05c76ea9a96fbbfbba18a712ab557c"
+        "0032_indexed_retention.sql": "e0f633109f9917fe1174dd85ed638a592e05c76ea9a96fbbfbba18a712ab557c",
+        "0033_inbox_message_work.sql": "4700e799d01df5d47647210abe5d5ebac1d82364b15bddea74c7171ba3cdbcb5"
       }
     },
     {
@@ -180,7 +181,8 @@
       "path": "_internal/app/persistence/projection_sql",
       "files": {
         "0001_read_models.sql": "02f017dec7473c4b3dd975be0f7d51bd8df85ae91845e43769908b06b7091d9b",
-        "0002_scoped_replay.sql": "3b0325f8b98888ec1b17cda563791776576e02430b46152aa2ec565e982054b0"
+        "0002_scoped_replay.sql": "3b0325f8b98888ec1b17cda563791776576e02430b46152aa2ec565e982054b0",
+        "0003_materialize_standby.sql": "661802d5c50adc9e4ad09648a1966d562a134991c2daa6c2686f6252367cf2e3"
       }
     },
     {

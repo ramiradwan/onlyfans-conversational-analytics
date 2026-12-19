@@ -404,7 +404,7 @@ def test_index_install_preserves_verified_safety_history(tmp_path):
             return digest, revision, identity
 
     prior = history()
-    assert MigrationRunner(db).run() == [32]
+    assert MigrationRunner(db).run() == [32, 33]
     assert history() == prior
 
 
@@ -415,7 +415,7 @@ def test_upgrade_expired_deleted_rows_and_missing_membership(tmp_path):
     with db.transaction() as cx:
         cx.execute("UPDATE account_messages SET is_deleted=1")
         _raw(cx, 1, '{"list":[{"message_id":"True"},{"message_id":"False"}]}')
-    assert MigrationRunner(db).run() == [32]
+    assert MigrationRunner(db).run() == [32, 33]
     assert set(CreatorVaultRetention(db, clock=lambda: NOW).enforce(ACCOUNT)) == {"True", "False"}
     with db.read() as cx:
         for table in ("account_messages", "raw_ingest_events", "raw_event_references"):
@@ -788,7 +788,7 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     if upgrade:
         # A pending upload can predate both the first barrier and the migration.
         assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1
-        assert MigrationRunner(db).run() == [32]
+        assert MigrationRunner(db).run() == [32, 33]
     backup = tmp_path / "pending.db"
     backup_canonical_database(db, backup)
     assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1 + upgrade

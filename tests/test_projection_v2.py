@@ -386,6 +386,19 @@ def test_scoped_totals_preserve_imports_under_tombstoned_chats():
     third = projection.catch_up(ACCOUNT)
     assert third["analytics"]["total_messages"]["value"] == 1
 
+    # A chat tombstone and a later import can arrive before the same replay.
+    delete_chat = envelope("ingest.delta", {
+        **identity(STREAM), "event_id": str(uuid4()), "source_seq": 3,
+        "acquisition_origin": "passive", "change": {"type": "chat.delete", "chat_id": "chat-1"},
+    })
+    assert repositories.history.commit_delta(key, delete_chat).status == "accepted"
+    retention.import_message(ACCOUNT, action_ref="later", conversation=chat("chat-1"),
+                             message=dict(raw_message("hidden"), sent_at=instant, direction="outbound"))
+    final = projection.catch_up(ACCOUNT)
+    assert final["conversations"] == []
+    assert final["analytics"]["total_messages"]["value"] == 1
+    assert final["analytics"]["outbound_messages"]["value"] == 1
+
 
 def test_import_after_activation_rebuilds_live_message_rows():
     repositories = create_canonical_repositories("memory")
@@ -784,10 +797,10 @@ def test_projection_slots_are_account_partitioned() -> None:
                     GROUP BY creator_account_id"""
             )
         }
-    assert slot_counts == {ACCOUNT: 2, other_account: 1}
+    assert slot_counts == {ACCOUNT: 2, other_account: 2}
 
 
-def test_reseed_keeps_prior_slot_readable_until_recovery_activation() -> None:
+def test_reseed_keeps_prior_slot_readable_until_recovery_activation(monkeypatch) -> None:
     repositories = create_canonical_repositories("memory")
     commit_seed(repositories, messages=[raw_message("message-1")])
     assert repositories.projection.catch_up(ACCOUNT) is not None
@@ -799,28 +812,18 @@ def test_reseed_keeps_prior_slot_readable_until_recovery_activation() -> None:
         messages=[raw_message("message-1"), raw_message("message-2")],
         stream_id=UUID("30000000-0000-4000-8000-000000000088"),
     )
-    assert repositories.projection.catch_up(ACCOUNT) is not None
-    reseed_generation = repositories.projection.active_generation(ACCOUNT)
-    assert reseed_generation is not None
-    assert reseed_generation["generation_id"] != prior_generation["generation_id"]
+    def stop(*args, **kwargs):
+        raise RuntimeError("before activation")
 
-    with repositories.database.transaction() as connection:
-        connection.execute(
-            "UPDATE account_heads SET view_revision=? WHERE creator_account_id=?",
-            (prior_generation["read_revision"], ACCOUNT),
-        )
-        connection.execute(
-            """UPDATE projection_work SET completed_at=NULL
-                WHERE creator_account_id=? AND canonical_revision=?""",
-            (ACCOUNT, reseed_generation["projected_revision"]),
-        )
-        connection.execute(
-            """UPDATE projection_activation_intents SET state='pending',
-                      generation_id=NULL,activated_view_revision=NULL,
-                      projection_committed_at=NULL,activated_at=NULL
-                WHERE creator_account_id=? AND target_canonical_revision=?""",
-            (ACCOUNT, reseed_generation["projected_revision"]),
-        )
+    with monkeypatch.context() as fault:
+        fault.setattr(repositories.projection, "_activate_committed_projection", stop)
+        with pytest.raises(RuntimeError, match="before activation"):
+            repositories.projection.catch_up(ACCOUNT)
+    with repositories.projection_database.read() as connection:
+        candidate = connection.execute(
+            "SELECT generation_id FROM projection_accounts ORDER BY read_revision DESC LIMIT 1"
+        ).fetchone()[0]
+    assert candidate != prior_generation["generation_id"]
 
     assert repositories.projection.active_generation(ACCOUNT) == prior_generation
     prior_items, _, prior_page = repositories.projection.message_rows(
@@ -830,7 +833,8 @@ def test_reseed_keeps_prior_slot_readable_until_recovery_activation() -> None:
     assert prior_page["generation_id"] == prior_generation["generation_id"]
 
     assert repositories.projection.catch_up(ACCOUNT) is not None
-    assert repositories.projection.active_generation(ACCOUNT) == reseed_generation
+    reseed_generation = repositories.projection.active_generation(ACCOUNT)
+    assert reseed_generation["generation_id"] == candidate
     current_items, _, current_page = repositories.projection.message_rows(
         ACCOUNT, "chat-1", before=None, limit=10
     )
@@ -893,7 +897,7 @@ def test_scoped_erasure_clears_both_slots_and_the_standby_replays(monkeypatch):
     monkeypatch.setattr(projection, "_process_conversation_ids", observe)
     commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("next", "chat-2"))
     projection.catch_up(ACCOUNT)
-    assert sorted(rebuilt) == ["chat-1", "chat-2"]
+    assert rebuilt == ["chat-2"]
     assert _erased_projection_rows(projection) == (0, 0, 0, 0)
     assert projection.snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
 
@@ -1205,10 +1209,10 @@ def run_scale_qualification(message_count: int) -> tuple[int, int, float]:
     with repositories.projection_database.read() as connection:
         assert int(
             connection.execute("SELECT COUNT(*) FROM projection_message_analysis").fetchone()[0]
-        ) == message_count
+        ) == 2 * message_count
         assert int(
             connection.execute("SELECT COUNT(*) FROM projection_lpg_edges").fetchone()[0]
-        ) == message_count
+        ) == 2 * message_count
     return tracker.max_messages, peak, elapsed
 
 
