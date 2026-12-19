@@ -7,6 +7,7 @@
 - Amended: 2026-12-19 (verify the transition from a witnessed analytics publication).
 - Amended: 2026-12-19 (remove unused analysis and graph rows from the inbox).
 - Amended: 2026-12-19 (read Summary from verified conversation totals).
+- Amended: 2026-12-19 (verify the full selection in message order).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -188,6 +189,14 @@ A Summary read uses the receipt for the active file and generation. If a startup
 Guard triggers protect active rows. The trigger catalog digest and schema version bind those guards. Private intervals and collection may advance the store epoch without changing the active selection. This relies on product writers never resetting the schema version. As on main, only a full check detects a direct edit that removes a guard, changes rows, restores the guard and resets the schema version.
 
 The full insights response includes conversation metrics and provenance. Message enrichments remain in the stored projection. Window calculations use exact sums, integer microseconds and one rounding step at display precision. Read work depends on the number of conversations, occupied minutes per conversation and messages in partial edge minutes and the topic midpoint second. Even a full-window read can inspect messages in that second to resolve fractional timestamps.
+
+### 2026-12-19 Full verification in message order
+
+Full verification still runs on first use after a copy, upgrade or loss of a usable receipt. The verifier derives the selection digest from the same ordered message rows it independently decodes. Each stored metric must identify its own conversation. Reading the metric document leaves the Summary buckets for the independent check of that conversation.
+
+Within a bounded batch the verifier reads mentions and lookup routes together only for consecutive physical row IDs returned by the selected message cursor. A gap or a change of order ends the range. Each route must match its expected message, family, selector and prefix. No route may remain at the end of the range.
+
+The verifier checks each distinct conversation's nonempty message stream, every adjacent pair and every rank row. It checks participant timelines separately. These sets are disjoint, so comparing their sizes with the selected table counts also detects any row outside the checked conversations. The startup integrity and foreign key checks, receipt binding and publication rules stay unchanged.
 
 ## Consequences
 

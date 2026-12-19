@@ -462,14 +462,33 @@ def test_full_startup_renews_file_receipt(fixture, monkeypatch, tmp_path, reason
         with store.database.transaction() as db:
             db.execute("UPDATE projection_generations SET startup_receipt=? WHERE status='active'",
                        (None if reason == "missing" else bytes(40),))
+    from app.persistence.database import _TrackedConnection
+
+    execute = _TrackedConnection.execute
+    statements = []
+
+    def observe(db, sql, *args, **kwargs):
+        if any(name in sql for name in ("selected_analysis_", "analysis_lookup", "analysis_mentions")):
+            statements.append(" ".join(sql.split()))
+        return execute(db, sql, *args, **kwargs)
+
     decode = Mock(wraps=verification.fact_values)
     monkeypatch.setattr(verification, "fact_values", decode)
     for count in (9, 0):
         with monkeypatch.context() as patch:
+            statements.clear()
+            patch.setattr(_TrackedConnection, "execute", observe)
             reopened, observed = _restart(fixture, patch)
             try:
                 assert observed.call_count == int(bool(count))
                 assert decode.call_count == count
+                # One ordered fact stream per conversation supplies both proofs.
+                reads = sum("FROM selected_analysis_messages" in sql and "ORDER BY" in sql for sql in statements)
+                joins = sum("NOT EXISTS(SELECT 1 FROM selected_analysis_metrics" in sql for sql in statements)
+                wide = sum("SELECT * FROM selected_analysis_metrics" in sql and "ORDER BY" in sql for sql in statements)
+                dependencies = sum("FROM analysis_lookup" in sql or "FROM analysis_mentions" in sql
+                                   for sql in statements)
+                assert (reads, joins, wide, dependencies) == ((3, 0, 0, 6) if count else (0, 0, 0, 0))
                 with reopened.database.read() as db:
                     assert db.execute("SELECT count(*) FROM projection_generations WHERE status='active'").fetchone()[0] == 1
             finally:
@@ -658,6 +677,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.maximum_silence_seconds',0)" + private),
             ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.median_response_seconds',0)" + private),
             ("analysis_ranks_immutable", "UPDATE analysis_ranks SET samples=samples+1" + private),
+            (None, "INSERT INTO analysis_lookup SELECT row_id,1,999,zeroblob(8) FROM analysis_messages" + private),
             (None, f"INSERT INTO analysis_closures VALUES ({seq},'messages',-1)"),
         ]
         for family in ("messages", "relationships", "metrics", "ranks"):
@@ -665,6 +685,9 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")][1:]
             fields = ",".join(columns)
             faults.append((None, f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {table}" + private + " LIMIT 1"))
+            if family != "metrics":
+                orphan = ",".join("zeroblob(32)" if name == "conversation_ref" else name for name in columns)
+                faults.append((None, f"INSERT INTO {table} ({fields}) SELECT {orphan} FROM {table}" + private + " LIMIT 1"))
         for trigger, sql in faults:
             db.execute("SAVEPOINT damage")
             try:
@@ -691,7 +714,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
 
     monkeypatch.setattr(storage, "recompute_generation", investigate)
     result = f.pipeline.project_account(ACCOUNT)
-    assert checked == [28]
+    assert checked == [32]
     cold_equal(f, result.artifact)
 
 

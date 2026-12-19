@@ -249,17 +249,18 @@ class Changes:
         return digest.digest()
 
 
-def headers(db, generation):
-    return db.execute("""SELECT * FROM selected_analysis_metrics
-        WHERE generation_id=? ORDER BY chat_key""", (generation,))
-
-
 def hydrate(db, generation, projection):
     if db.execute("PRAGMA user_version").fetchone()[0] < 46:
         return projection
     if projection.conversation_metrics:
         raise ValueError("analysis_duplicate_metrics")
-    metrics = [ConversationMetrics.model_validate_json(row["metrics"]) for row in headers(db, generation)]
+    metrics = []
+    for ref, document in db.execute("""SELECT conversation_ref,metrics FROM selected_analysis_metrics
+            WHERE generation_id=? ORDER BY chat_key""", (generation,)):
+        metric = ConversationMetrics.model_validate_json(document)
+        if binary(metric.conversation_ref) != ref:
+            raise ValueError("analysis_metrics_binding_invalid")
+        metrics.append(metric)
     return projection.model_copy(update={"conversation_metrics": metrics})
 
 
@@ -270,7 +271,7 @@ def header_payload(row, proof):
     return fact_payload(header, (proof.digest(),))
 
 
-def selection_digest(db, generation, account, check=lambda: None, *, parts=None):
+def selection_digest(db, generation, account, check=lambda: None):
     digest = selection_hasher(generation, account)
     owner = db.execute("""SELECT retention_cutoff FROM analysis_publications
                           WHERE generation_id=? AND creator_account_id=?""", (generation, account)).fetchone()
@@ -278,7 +279,9 @@ def selection_digest(db, generation, account, check=lambda: None, *, parts=None)
         raise ValueError("analysis_publication_invalid")
     digest.update(owner[0].encode())
     fingerprint = sha256()
-    for row in headers(db, generation):
+    for row in db.execute("""SELECT conversation_ref,participant_ref,conversation_prefix,participant_prefix,
+            started_at,chat_key,input_digest,metrics,coverage,response_ticks FROM selected_analysis_metrics
+            WHERE generation_id=? ORDER BY chat_key""", (generation,)):
         check()
         proof = sha256()
         for item in db.execute("""SELECT message_ref,stream_epoch,source_seq,message_id,skipped,question,input_digest
@@ -286,10 +289,7 @@ def selection_digest(db, generation, account, check=lambda: None, *, parts=None)
                 AND conversation_ref=? ORDER BY """ + ORDER, (generation, account, row["conversation_ref"])):
             check()
             proof.update(fact_payload((item[0],), tuple(item)[1:]))
-        payload = header_payload(row, proof)
-        if parts is not None:
-            parts[row["conversation_ref"]] = payload
-        fingerprint.update(payload)
+        fingerprint.update(header_payload(row, proof))
     digest.update(fingerprint.digest())
     return digest.digest()
 
