@@ -1590,22 +1590,24 @@ class HistoryRepository:
             revision = None
             if changed:
                 revision = self._canonical_revision(connection, key.creator_account_id, now)
-                connection.execute(
-                    """INSERT INTO projection_work(
-                           creator_account_id,canonical_revision,work_kind,conversation_id,created_at
-                       ) VALUES (?,?,?,?,?)""",
-                    (key.creator_account_id, revision,
-                     "coverage" if kind == "coverage.observed" else "entity", conversation_id, now),
-                )
-                if kind != "coverage.observed" and connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
+                work_kind = "coverage" if kind == "coverage.observed" else "entity"
+                work = (key.creator_account_id, revision, work_kind, conversation_id, now)
+                if work_kind == "entity" and connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
                     ids = None if kind == "chat.delete" else []
                     if kind.startswith("message."):
                         ids = [change.get("message", change)["message_id"]]
                     connection.execute(
-                        """UPDATE projection_work SET message_ids=?,erase=?
-                           WHERE creator_account_id=? AND canonical_revision=?""",
-                        (None if ids is None else _json(ids), int(kind.endswith(".delete")),
-                         key.creator_account_id, revision),
+                        """INSERT INTO projection_work(
+                               creator_account_id,canonical_revision,work_kind,conversation_id,
+                               created_at,message_ids,erase
+                           ) VALUES (?,?,?,?,?,?,?)""",
+                        (*work, None if ids is None else _json(ids), int(kind.endswith(".delete"))),
+                    )
+                else:
+                    connection.execute(
+                        """INSERT INTO projection_work(
+                               creator_account_id,canonical_revision,work_kind,conversation_id,created_at
+                           ) VALUES (?,?,?,?,?)""", work,
                     )
             if payload.acquisition_origin == "passive":
                 expires = _iso(utc_now() + timedelta(seconds=120))

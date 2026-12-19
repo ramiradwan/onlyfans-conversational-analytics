@@ -367,34 +367,44 @@ class CreatorVaultRetention:
             "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
             (account,),
         ).fetchone()[0]
-        connection.execute(
-            """DELETE FROM projection_work
+        conversations = conversations or [None]
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+            connection.execute(
+                """DELETE FROM projection_work
+                   WHERE creator_account_id=? AND canonical_revision=?
+                     AND work_kind='reseed' AND conversation_id IS NULL AND completed_at IS NULL""",
+                (account, revision),
+            )
+            connection.executemany(
+                """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,conversation_id,created_at)
+                   VALUES (?,?,'entity',?,?)""",
+                [(account, revision, conversation, now) for conversation in conversations],
+            )
+            return
+        message_ids = json.dumps([key]) if kind == "message" else None
+        first, *rest = conversations
+        scoped = connection.execute(
+            """UPDATE projection_work SET work_kind='entity',conversation_id=?,message_ids=?,erase=1
                WHERE creator_account_id=? AND canonical_revision=?
                  AND work_kind='reseed' AND conversation_id IS NULL AND completed_at IS NULL""",
-            (account, revision),
+            (first, message_ids, account, revision),
         )
+        if scoped.rowcount != 1:
+            raise RetentionPolicyError("expected one pending deletion work item")
         connection.executemany(
-            """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,conversation_id,created_at)
-               VALUES (?,?,'entity',?,?)""",
-            [(account, revision, conversation, now) for conversation in conversations or [None]],
+            """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,
+                                           conversation_id,created_at,message_ids,erase)
+               VALUES (?,?,'entity',?,?,?,1)""",
+            [(account, revision, conversation, now, message_ids) for conversation in rest],
         )
-        if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
-            return
-        connection.execute(
-            "UPDATE projection_work SET erase=1 WHERE creator_account_id=? AND canonical_revision=?",
-            (account, revision),
-        )
-        if kind == "message":
-            connection.execute(
-                """UPDATE projection_work SET message_ids=json_array(?)
-                   WHERE creator_account_id=? AND canonical_revision=?""", (key, account, revision),
-            )
-        elif kind == "participant":
+        if kind == "participant":
             # The barrier already removed owned chats. Only authored messages remain.
+            # Seek by sender before grouping by chat.
             connection.execute(
                 """UPDATE projection_work AS work SET message_ids=remaining.ids
                    FROM (SELECT chat_id,json_group_array(message_id) AS ids
-                         FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=?
+                         FROM account_messages INDEXED BY canonical_change_fan_messages
+                         WHERE creator_account_id=? AND sender_platform_user_id=?
                          GROUP BY chat_id) AS remaining
                    WHERE work.creator_account_id=? AND work.canonical_revision=?
                      AND work.conversation_id=remaining.chat_id""",
