@@ -157,11 +157,10 @@ def test_message_work_is_keyed_on_restart(tmp_path, monkeypatch):
     _bounded(tmp_path, monkeypatch, 12)
 
 
+@pytest.mark.ci_tier("scale")
 @pytest.mark.slow
 @pytest.mark.parametrize("size", [10000, 50000])
 def test_large_conversation_replay(tmp_path, monkeypatch, size):
-    if not os.environ.get("INBOX_SCALE"):
-        pytest.skip("Set INBOX_SCALE for the fixed larger fixtures")
     _bounded(tmp_path, monkeypatch, size)
 
 
