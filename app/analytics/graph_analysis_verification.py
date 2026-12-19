@@ -164,9 +164,17 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     current = db.execute("PRAGMA user_version").fetchone()[0] >= 46
     if current:
         from app.analytics.historical_derivation import published_cutoff
-        bound = db.execute("""SELECT retention_cutoff FROM analysis_publications
+        bound = db.execute("""SELECT retention_cutoff,seq,basis,published FROM analysis_publications
             WHERE generation_id=? AND creator_account_id=?""", (generation_id, account)).fetchone()
         _require(bound, "analysis_publication_invalid")
+        # A zero basis hides every open interval until activation advances the basis.
+        if not bound["published"] and not bound["basis"]:
+            for family in ("messages", "relationships", "metrics", "ranks"):
+                uncovered = db.execute(f"""SELECT 1 FROM analysis_{family} r
+                    WHERE r.creator_account_id=? AND r.valid_to IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM analysis_closures WHERE seq=? AND family=? AND row_id=r.row_id
+                    ) LIMIT 1""", (account, bound["seq"], family)).fetchone()
+                _require(not uncovered, "analysis_incomplete_replacement")
         cutoff = instant(bound[0])
         _require(published_cutoff(projection.pipeline_revision) in (None, cutoff), "analysis_cutoff_invalid")
     selected = iter(()) if current else iter(db.execute(_SELECTED, (generation_id,)))
