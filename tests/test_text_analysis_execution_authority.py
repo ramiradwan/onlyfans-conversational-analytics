@@ -1,5 +1,7 @@
 """Exact module references and fixture-only auth reservations."""
+from copy import deepcopy
 from dataclasses import replace
+from shutil import copyfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -35,8 +37,14 @@ CASES = json.loads((Path(__file__).resolve().parents[1] / 'contracts/text-analys
 
 
 @pytest.fixture
-def basis(tmp_path):
-    return make_authority_basis(tmp_path)
+def basis(tmp_path, text_analysis_authority_setup):
+    seed, (case, ref, context, policy, evidence, schemas) = text_analysis_authority_setup
+    path = tmp_path / 'auth.sqlite3'
+    copyfile(seed, path)
+    auth = SQLiteAuthenticationStore(path, clock=lambda: NOW)
+    store = TextAnalysisAuthorityStore(auth)
+    store._schemas = schemas
+    return auth, store, deepcopy(case), ref, context, policy, evidence, schemas
 
 
 def make_authority_basis(tmp_path):

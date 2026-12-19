@@ -1,5 +1,6 @@
 """Signed grants, module references and deterministic local execution stores."""
 from contextlib import contextmanager
+from functools import cache
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -38,6 +39,11 @@ def make_execution_fixture(path, kind='joint', *, profile_factory=None):
         raise
 
 
+@cache
+def _execution_authority_inputs():
+    return fixture_trust(environment='test'), TextAnalysisSchemas()
+
+
 def _bind_execution_fixture(environment, path, now):
     f = environment.fixture
     environment.service.clock = lambda: f.clock.now.timestamp()
@@ -47,7 +53,8 @@ def _bind_execution_fixture(environment, path, now):
     auth = environment.persistence.authentication
     auth._clock = lambda: f.clock.now
     authority = TextAnalysisAuthorityStore(auth)
-    trust, schemas = fixture_trust(environment='test'), TextAnalysisSchemas()
+    trust, schemas = _execution_authority_inputs()
+    authority._schemas = schemas
     case = next(c for c in CASES if c['case_id'] == 'license-accepted')
     reference = authority.import_verified_reference(case['token'], kind='license', context=case['context'],
                                                     trust=trust, schemas=schemas)

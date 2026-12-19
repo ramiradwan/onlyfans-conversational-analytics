@@ -44,11 +44,15 @@ def request(**changes):
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
+    return _make_rig(tmp_path, monkeypatch, START)
+
+
+def _make_rig(tmp_path, monkeypatch, start):
     repos = create_canonical_repositories(
         "sqlite", canonical_path=tmp_path / "canonical.db", projection_path=tmp_path / "projection.db",
     )
     h = repos.history
-    clock = SimpleNamespace(now=START)
+    clock = SimpleNamespace(now=start)
     monkeypatch.setattr("app.persistence.history.utc_now", lambda: clock.now)
     monkeypatch.setattr("app.transport.manager.utc_now", lambda: clock.now)
     key, _ = commit_base_snapshot(h)
@@ -56,7 +60,7 @@ def rig(tmp_path, monkeypatch):
     generation = str(uuid4())
     with h.database.transaction() as c:
         c.execute("INSERT INTO coverage_generations VALUES (?,?,?,?,'complete',?,?,NULL)",
-                  (ACCOUNT_ID, generation, "consent-1", START.isoformat(), START.isoformat(), START.isoformat()))
+                  (ACCOUNT_ID, generation, "consent-1", start.isoformat(), start.isoformat(), start.isoformat()))
         c.execute("UPDATE account_coverage_heads SET active_generation_id=?,last_complete_generation_id=? WHERE creator_account_id=?",
                   (generation, generation, ACCOUNT_ID))
     ledger = h.catchup
@@ -522,12 +526,24 @@ def test_old_delta_shape_stays_valid_and_check_id_is_accepted():
     assert message("ingest.delta", old).payload.check_id is not None
 
 
-# Thousands of FULL-sync commits contend for storage with other workers.
+@pytest.mark.serial
+@pytest.mark.asyncio
+async def test_channel_rotation_and_late_replacement(tmp_path, monkeypatch):
+    start = START + timedelta(hours=23)
+    await _check_channel_rotation(_make_rig(tmp_path, monkeypatch, start), hours=2)
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
 @pytest.mark.serial
 @pytest.mark.asyncio
 async def test_channel_rotation_24_hours_and_late_replacement(rig):
+    await _check_channel_rotation(rig, hours=24)
+
+
+async def _check_channel_rotation(r, *, hours):
     from app.transport.manager import InMemoryTransportManager
-    r = rig
+    start = r.clock.now
     manager = InMemoryTransportManager(r.repos)
     manager.config_authority.bind_installation = lambda *args: SimpleNamespace(required_config_revision="config-history-1", applied_config_revision="config-history-1")
     manager.broadcast_agent_state = _noop
@@ -539,8 +555,8 @@ async def test_channel_rotation_24_hours_and_late_replacement(rig):
     lease = await admit()
     current(r)
     canaries = 0
-    for minute in range(1, 1441):
-        r.clock.now = START + timedelta(minutes=minute)
+    for minute in range(1, hours * 60 + 1):
+        r.clock.now = start + timedelta(minutes=minute)
         r.l.heartbeat(ACCOUNT_ID, now=r.clock.now)
         lease.last_heartbeat_at = r.clock.now
         r.l.report(ACCOUNT_ID, report(r.clock.now, minute + 1), now=r.clock.now)
@@ -556,7 +572,7 @@ async def test_channel_rotation_24_hours_and_late_replacement(rig):
             canaries += 1
         assert row(r)["observing"] == 1 and not row(r)["gap_open"]
         assert state(r)["status"] == "current"
-    assert canaries == 24
+    assert canaries == hours
     await manager.disconnect_agent(lease.connection_id)
     last_heartbeat = r.clock.now
     r.clock.now += timedelta(seconds=61)

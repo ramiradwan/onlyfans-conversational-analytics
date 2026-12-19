@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import shutil
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,7 @@ from app.nlp import v2
 from app.nlp.profiles import artifact_closure_digest, canonical_bytes, read_profile
 from app.persistence import sqlite_api
 from app.persistence.contributions import ContributionRepository
+from app.persistence.database import CanonicalSQLite
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
@@ -38,7 +40,7 @@ from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_knowledge_contributions import data as contribution_data
 from tests.test_knowledge_contributions import historical_insert, write_legacy_fixture
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
-from tests.test_text_analysis_execution_authority import basis as authority_basis
+from tests.test_text_analysis_execution_authority import basis as authority_basis, make_authority_basis
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,10 +153,10 @@ def _insert_message(db, now, index, chat, message, sender, text, days, direction
 
 
 def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, presentation=None,
-          select_queue=True, legacy=False):
+          select_queue=True, legacy=False, schema=()):
     # Whole seconds keep window and expiry boundaries exact.
     now = fixture.clock.now if fixture else datetime.now(timezone.utc).replace(microsecond=0)
-    f = fixture or make_fixture(path, conversations=0, messages=0, now=now)
+    f = fixture or make_fixture(path, conversations=0, messages=0, now=now, schema=schema)
     profile = profile or _profile()
     auth, authority, _, reference, context, original_policy, evidence, _ = basis
     closure = artifact_closure_digest(tuple(a for a in profile.artifacts
@@ -219,8 +221,7 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
     return x
 
 
-@pytest.fixture
-def env(tmp_path, authority_basis, monkeypatch):
+def _limit_fixture_records(monkeypatch):
     original = v2.encode_record
 
     def encode(record, **kwargs):
@@ -229,10 +230,15 @@ def env(tmp_path, authority_basis, monkeypatch):
         return original(record, **kwargs)
 
     monkeypatch.setattr(v2, 'encode_record', encode)
+
+
+@pytest.fixture
+def env(tmp_path, authority_basis, analytics_schema, monkeypatch):
+    _limit_fixture_records(monkeypatch)
     made = []
 
     def make(**kwargs):
-        made.append(build(tmp_path / f'env{len(made)}', authority_basis, **kwargs))
+        made.append(build(tmp_path / f'env{len(made)}', authority_basis, schema=analytics_schema, **kwargs))
         return made[-1]
     yield make
     for x in made:
@@ -240,7 +246,7 @@ def env(tmp_path, authority_basis, monkeypatch):
 
 
 def drain(x):
-    while x.runner.process_batch(ACCOUNT, maximum=1):
+    while x.runner.process_batch(ACCOUNT):
         pass
 
 
@@ -860,7 +866,6 @@ def test_deletion_during_report_read_refuses_prior_cut(env, tmp_path, monkeypatc
 def report_session(fixture, adapter, tmp_path, monkeypatch, *, presentation=None):
     """Use a real enrollment, selected profile and independent authenticated read session."""
     from app.analytics.query_runtime import QuestionResources
-    from tests.test_text_analysis_execution_authority import make_authority_basis
 
     x = build(tmp_path, make_authority_basis(tmp_path), fixture=fixture, profile=adapter.profile,
               presentation=presentation)
@@ -1135,10 +1140,10 @@ def _safety(db):
     return {row[0]: row[1] for row in db.execute('SELECT creator_account_id,safety_revision FROM analytics_change_heads')}
 
 
-def observe(x, write):
+def observe(transaction, write):
     seen = {}
     try:
-        with x.repository.database.transaction() as db:
+        with transaction() as db:
             scopes, safety = _scopes(db), _safety(db)
             write(db)
             after, advanced = _scopes(db), _safety(db)
@@ -1290,9 +1295,11 @@ def _isolated_writes(x):
     with x.repository.database.read() as db:
         assert not _scopes(db)
         assert db.execute('SELECT count(*) FROM analytics_change_heads WHERE change_revision<>findings_applied_revision').fetchone()[0] == 0
+    now = x.now.isoformat()
+
     def participant_barrier_with_old_mapping(db):
         db.execute("INSERT OR IGNORE INTO deletion_barriers(creator_account_id,scope_kind,scope_key,deletion_revision,"
-                   "deleted_at,provenance) VALUES(?,'participant','fixture-reimport',2,?,'test')", (ACCOUNT, x.now.isoformat()))
+                   "deleted_at,provenance) VALUES(?,'participant','fixture-reimport',2,?,'test')", (ACCOUNT, now))
         assert db.execute("SELECT deletion_revision FROM deletion_barriers WHERE creator_account_id=? "
                           "AND scope_kind='participant' AND scope_key='fixture-reimport'", (ACCOUNT,)).fetchone()[0] == 2
         assert db.execute("SELECT deletion_revision FROM participant_deletion_chat_scopes WHERE creator_account_id=? "
@@ -1342,9 +1349,42 @@ def _isolated_writes(x):
     }
 
 
-def _tracking_differences(x, recursive, drop=None):
+@pytest.fixture(scope='module')
+def tracking_seed(tmp_path_factory):
+    root = tmp_path_factory.mktemp('report-tracking')
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _limit_fixture_records(monkeypatch)
+        x = build(root / 'report', make_authority_basis(root), legacy=True)
+        try:
+            writes = _isolated_writes(x)
+        finally:
+            cleanup(x.f)
+    path = x.repository.database.path
+    assert x.repository.database.open_connection_count(path) == 0
+    assert not path.with_name(path.name + '-wal').exists()
+    return path, writes
+
+
+@pytest.fixture
+def tracking_case(tracking_seed, tmp_path):
+    seed, writes = tracking_seed
+    path = tmp_path / seed.name
+    shutil.copyfile(seed, path)
+    return CanonicalSQLite(path), writes
+
+
+def _tracking_differences(tracking_case, recursive, drop=None):
+    database, writes = tracking_case
+    with database.read() as connection:
+        # Each control rolls back on the same connection in its own transaction.
+        def transaction():
+            return database._transaction(connection, immediate=True)
+
+        return _compare_tracking_writes(transaction, writes, recursive, drop)
+
+
+def _compare_tracking_writes(transaction, writes, recursive, drop):
     failures = []
-    writes = _isolated_writes(x)
     isolate_job = drop in ('analytics_change_jobs_delete', 'analytics_change_jobs_failed')
     for name, (write, scopes, safety) in writes.items():
         if isolate_job and name == 'receipt state':
@@ -1363,7 +1403,7 @@ def _tracking_differences(x, recursive, drop=None):
                 "SELECT count(*) FROM analytics_dirty_scopes s WHERE s.creator_account_id=h.creator_account_id "
                 "AND s.consumer='findings')").fetchone()[0] == 0
         try:
-            seen = observe(x, isolated)
+            seen = observe(transaction, isolated)
         except AssertionError:
             if drop not in ('analytics_change_scope_added', 'analytics_change_scope_removed'):
                 raise
@@ -1383,8 +1423,8 @@ def _tracking_differences(x, recursive, drop=None):
 
 
 @pytest.mark.parametrize('recursive', [0, 1])
-def test_each_tracked_write_leaves_a_covering_scope_in_its_transaction(env, recursive):
-    assert _tracking_differences(env(legacy=True), recursive) == []
+def test_each_tracked_write_leaves_a_covering_scope_in_its_transaction(tracking_case, recursive):
+    assert _tracking_differences(tracking_case, recursive) == []
 
 
 # The consolidated migration creates the original 32 report input
@@ -1400,8 +1440,8 @@ _TRACKING_TRIGGERS = tuple(
 
 
 @pytest.mark.parametrize('trigger', _TRACKING_TRIGGERS)
-def test_each_tracking_trigger_has_an_isolated_write_control(env, trigger):
-    failures = _tracking_differences(env(legacy=True), 0, drop=trigger)
+def test_each_tracking_trigger_has_an_isolated_write_control(tracking_case, trigger):
+    failures = _tracking_differences(tracking_case, 0, drop=trigger)
     if trigger == 'analytics_change_barriers_participant_insert':
         assert {failure[0] for failure in failures} == {'participant barrier with an old mapping'}
     else:
@@ -1413,7 +1453,7 @@ def test_a_cascade_fires_the_child_trigger(env):
     x = env(legacy=True)
     drain(x)
     maintained(x, x.now.timestamp())
-    seen = observe(x, _many(lambda db: db.execute('DROP TRIGGER analytics_change_jobs_delete'),
+    seen = observe(x.repository.database.transaction, _many(lambda db: db.execute('DROP TRIGGER analytics_change_jobs_delete'),
                             lambda db: db.execute('DROP TRIGGER analytics_change_receipt_state'),
                             lambda db: db.execute('DELETE FROM knowledge_jobs WHERE job_id=?', (_job(db, 'b1'),))))
     assert seen['safety'] and seen['scopes'][(ACCOUNT, M, 'b1')][1] == 2 | 8
@@ -2499,11 +2539,21 @@ def _subject_page_request(**changes):
 
 
 def test_subject_keyset_pages_have_bounded_steps(tmp_path):
+    _check_subject_keyset_steps(tmp_path, (1_000, 2_000))
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_subject_keyset_pages_have_bounded_steps_at_scale(tmp_path):
+    _check_subject_keyset_steps(tmp_path, (1_000, 100_000))
+
+
+def _check_subject_keyset_steps(tmp_path, sizes):
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.nlp_report_read import _read_pages
 
     steps = {}
-    for size in (1_000, 100_000):
+    for size in sizes:
         database = ProjectionsDatabase(tmp_path / f'subjects-{size}.sqlite3')
         with database.transaction() as db:
             account = _synthetic_subjects(db, size)
@@ -2539,17 +2589,27 @@ def test_subject_keyset_pages_have_bounded_steps(tmp_path):
                 steps[size, page] = reader.steps
                 request = _subject_page_request(row_cursor=ranking['next_cursor'],
                                                 evidence_cursor=evidence['next_cursor'])
-    for size in (1_000, 100_000):
+    for size in sizes:
         for kind in ('ranking', 'evidence'):
             first, last = (steps[size, page][kind] for page in (1, 40))
             assert max(first, last) <= 1.25 * min(first, last), (size, kind, first, last)
     for page in (1, 40):
         for kind in ('ranking', 'evidence', 'other'):
-            small, large = (steps[size, page][kind] for size in (1_000, 100_000))
+            small, large = (steps[size, page][kind] for size in sizes)
             assert max(small, large) <= 1.25 * min(small, large), (page, kind, small, large)
 
 
 def test_subject_reads_have_no_store_count_refusal(tmp_path, env, monkeypatch):
+    _check_subject_reads(tmp_path, env, monkeypatch, size=16)
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_subject_reads_have_no_store_count_refusal_at_scale(tmp_path, env, monkeypatch):
+    _check_subject_reads(tmp_path, env, monkeypatch, size=34_000)
+
+
+def _check_subject_reads(tmp_path, env, monkeypatch, *, size):
     from app.analytics.nlp_literal_read import aggregate_literals, literal_unavailable
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
     from app.analytics.query_runtime import QuestionResources
@@ -2564,21 +2624,29 @@ def test_subject_reads_have_no_store_count_refusal(tmp_path, env, monkeypatch):
     labels = {(r['task_contract'], r['category_id']): r for r in frozen_labels(x.profile)}
     account = account_ref(ACCOUNT)
     with x.f.stores.database.transaction() as db:
+        count_findings = "SELECT count(*) FROM nlp_report_findings WHERE task='concept_mentions'"
+        existing_findings = db.execute(count_findings).fetchone()[0]
         db.executemany('INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?)',
-                       ((account, f'key-{index:06d}') for index in range(34_000)))
+                       ((account, f'key-{index:06d}') for index in range(size)))
         db.executemany(
             "INSERT INTO nlp_report_sources VALUES(?,?,'filler',?,'version','fan-filler',?,'record','complete',0,"
             "'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
-            ((account, key, key, x.cut - 10, x.cut + 86400) for index in range(34_000) for key in (f'key-{index:06d}',)))
+            ((account, key, key, x.cut - 10, x.cut + 86400) for index in range(size) for key in (f'key-{index:06d}',)))
         db.execute(
             'INSERT INTO nlp_report_findings SELECT s.account_ref,s.message_id,span.n,span.n+1,'
             "'concept.synthetic','concept_mentions',t.key,NULL,t.id,s.sent_at,s.speaker_ref,s.participant "
             'FROM nlp_report_sources s JOIN nlp_subjects t ON t.account_ref=s.account_ref AND t.key=s.message_id '
             'CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2) span WHERE s.account_ref=?', (account,))
-        assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions>0').fetchone()[0] > 32768
-        assert db.execute("SELECT count(*) FROM nlp_report_findings WHERE task='concept_mentions'").fetchone()[0] > 100000
-        assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] < 100000
-        assert literal_unavailable(db, account) is None
+        assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions>0').fetchone()[0] == size + 1
+        assert db.execute(count_findings).fetchone()[0] == existing_findings + 3 * size
+        assert db.execute('SELECT count(*) FROM nlp_report_sources').fetchone()[0] == size + 2
+        reads = []
+        db.set_trace_callback(reads.append)
+        try:
+            assert literal_unavailable(db, account) is None
+        finally:
+            db.set_trace_callback(None)
+        assert all(not re.search(r'\bcount\s*\(', sql, re.I) for sql in reads), reads
         budget = QuestionBudget(QuestionLimits(), monotonic=lambda: 0)
         publication_id = db.execute('SELECT publication_id FROM nlp_report_state WHERE account_ref=?', (account,)).fetchone()[0]
         literal = aggregate_literals(db, dict(account_ref=account, scan_complete=True), x.profile, labels,
@@ -3186,6 +3254,17 @@ def test_receipt_state_alone_invalidates_published_report(env):
 
 
 def test_conversation_subjects_scale_and_as_of(tmp_path, env, monkeypatch):
+    # Keep the same mix of hits on the last subject at both sizes.
+    _check_conversation_subjects(tmp_path, env, monkeypatch, (1_000, 1_600))
+
+
+@pytest.mark.ci_tier('scale')
+@pytest.mark.slow
+def test_conversation_subjects_and_as_of_at_scale(tmp_path, env, monkeypatch):
+    _check_conversation_subjects(tmp_path, env, monkeypatch, (1_000, 100_000))
+
+
+def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
     from app.analytics import nlp_report_read, recurring_mentions
     from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
     from app.analytics.database import ProjectionsDatabase
@@ -3250,7 +3329,7 @@ def test_conversation_subjects_scale_and_as_of(tmp_path, env, monkeypatch):
     page_steps = {}
     continuation_steps = {}
     previous = len(messages)
-    for size in (1_000, 100_000):
+    for size in sizes:
         older = (x.now - timedelta(days=62)).isoformat()
         with x.repository.database.transaction() as db:
             db.execute("""
@@ -3359,6 +3438,6 @@ def test_conversation_subjects_scale_and_as_of(tmp_path, env, monkeypatch):
     assert max(page_steps.values()) <= 1.25 * min(page_steps.values())
     for label, measured in (('first', steps), ('continuation', continuation_steps)):
         for limit in (1, 20):
-            small, large = (measured[size, limit] for size in (1_000, 100_000))
+            small, large = (measured[size, limit] for size in sizes)
             print(f'Fan subjects {label} limit={limit}: {small} vs {large} VM steps')
             assert max(small, large) <= 1.25 * min(small, large)

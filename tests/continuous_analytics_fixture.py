@@ -1,7 +1,10 @@
 """Synthetic canonical conversations for incremental analytics checks."""
 
 from datetime import datetime, timedelta, timezone
+from shutil import copyfile
 from types import SimpleNamespace
+
+import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.enrichment import EnrichmentStage
@@ -41,7 +44,11 @@ class OwnedGraphProjector(RelationshipGraphProjector):
 
 
 def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW, owned=False,
-                 initial_revision=1):
+                 initial_revision=1, schema=()):
+    if schema:
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        for path in schema:
+            copyfile(path, tmp_path / path.name)
     repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path/'canonical.sqlite3')
     with repositories.database.transaction() as db:
         db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)',
@@ -90,9 +97,6 @@ def cold_equal(fixture, artifact):
     raw = HistoryAnalyticsSource(fixture.repositories.history).account_read_model(ACCOUNT)
     expected = cold._build(ACCOUNT, raw, projection_generation=artifact.projection.projection_generation)
     assert artifact == expected
-
-
-import pytest
 
 
 @pytest.fixture
