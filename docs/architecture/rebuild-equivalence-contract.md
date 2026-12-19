@@ -126,7 +126,8 @@ Every attribute of derived analytics models (`AnalyticsProjection`, `RebuildArti
 | `AnalyticsProjection` | `graph_digest` | Semantic State | Exact SHA-256 match (computed over normalized nodes & edges) |
 | `AnalyticsProjection` | `analyzers` | Provenance | Exact list equality of `AnalyzerProvenance` records |
 | `AnalyticsProjection` | `window` | Semantic State | Exact equality of `AnalyticsWindow` (scope, start, end) |
-| `AnalyticsProjection` | `message_enrichments` | Semantic State | Exact list equality ordered by `(conversation_ref, source_ordinal)` |
+| `AnalyticsProjection` | `message_enrichments` | Semantic State | Exact list equality grouped by `conversation_ref` and in published message order within each conversation |
+| `MessageEnrichment` | `source_ordinal` | Revision-specific | Absent in v2. Exact original ordinal in v1. The canonical source still retains its ordinal. |
 | `AnalyticsProjection` | `conversation_metrics` | Semantic State | Exact list equality ordered by `conversation_ref` |
 | `AnalyticsProjection` | `creator_metrics` | Semantic State | Exact record equality across all metric values |
 | `AnalyticsProjection` | `graph` | Semantic State | Exact equality of `GraphProjectionSummary` counts |
@@ -137,15 +138,15 @@ Every attribute of derived analytics models (`AnalyticsProjection`, `RebuildArti
 | `GraphNode` | `account_ref` | Semantic State | Exact `a1:[0-9a-f]{64}` match |
 | `GraphNode` | `kind` | Semantic State | Exact `GraphNodeKind` enum match |
 | `GraphNode` | `occurred_at` | Semantic State | Exact UTC ISO-8601 timestamp match |
-| `GraphNode` | `properties` | Semantic State | Exact dictionary equality of validated properties |
+| `GraphNode` | `properties` | Semantic State | Exact dictionary equality of validated properties. Message nodes omit `source_ordinal` in v2 and retain it in v1. |
 | `GraphEdge` | `edge_id` | Semantic State | Stable semantic identity across equivalent builds (currently implemented via `graph_id(...)` in `app/analytics/graph_identity.py`). |
 | `GraphEdge` | `account_ref` | Semantic State | Exact `a1:[0-9a-f]{64}` match |
 | `GraphEdge` | `source_id` | Semantic State | Exact node ID reference match |
 | `GraphEdge` | `target_id` | Semantic State | Exact node ID reference match |
 | `GraphEdge` | `relation` | Semantic State | Exact `GraphRelation` enum match |
 | `GraphEdge` | `occurred_at` | Semantic State | Exact UTC ISO-8601 timestamp match |
-| `GraphEdge` | `sequence` | Semantic State | Exact integer sequence match |
-| `GraphEdge` | `properties` | Semantic State | Exact dictionary equality of validated properties |
+| `GraphEdge` | `sequence` | Semantic State | Exact equality. Message edges carry null in v2 and their original integer in v1. Compare every directed PRECEDES endpoint, UTC time and interval. |
+| `GraphEdge` | `properties` | Semantic State | Exact dictionary equality of validated properties. |
 | `ConversationMetrics` | All count fields (`message_count`, etc.) | Semantic State | Exact non-negative integer equality |
 | `ConversationMetrics` | Floating-point metrics (`average_response_seconds`, etc.) | Semantic State | Exact IEEE-754 64-bit float equality; tolerance of `1e-9` permitted only if cross-architecture compiler differences occur. |
 | `ConversationMetrics` | Distribution maps (`sentiment_counts`, `topic_counts`, etc.) | Semantic State | Exact dictionary equality |
@@ -170,7 +171,7 @@ The analytics test harness implements nineteen mandatory invariants across deter
 | 6 | **Participant identity** | Participant opaque refs `p1:...` remain identical regardless of ingestion order or chat sequence. | Reorder chat arrival order in canonical store; verify participant references do not change. | Reordering participant discovery flips participant IDs. |
 | 7 | **Conversation identity** | Conversation opaque refs `c1:...` map deterministically from `(creator_account_id, conversation_id)`. | Assert exact conversation ref match across clean rebuilds and incremental paths. | `BrokenIdentityAdapter`: modifies conversation hash logic. |
 | 8 | **Metric equivalence** | `norm(rebuilt.conversation_metrics) == norm(incremental.conversation_metrics)` and `rebuilt.creator_metrics == incremental.creator_metrics` | Compare metric maps keyed by semantic conversation reference and account reference. | `BrokenAnalyticsAdapter`: introduces delta-drift in response latency or turn count calculation. |
-| 9 | **Enrichment equivalence** | `norm(rebuilt.message_enrichments) == norm(incremental.message_enrichments)` | Compare enrichment lists sorted by `(conversation_ref, source_ordinal)`. | Non-deterministic tie-breaking in topic or sentiment classification. |
+| 9 | **Enrichment equivalence** | `norm(rebuilt.message_enrichments) == norm(incremental.message_enrichments)` | Group by conversation reference. Compare the ordered list to the canonical messages by UTC instant, winning stream epoch, winning source sequence and message ID. A move changes both affected adjacencies. | Non-deterministic tie-breaking in topic or sentiment classification. |
 | 10 | **Topic/entity identity** | Topic refs `t1:...` and entity refs `x1:...` remain invariant for identical taxonomy and normalized values. | Assert topic and entity opaque refs are stable across builds. | Change entity normalization rule; verify hash mismatch. |
 | 11 | **Graph nodes** | `set(rebuilt.nodes) == set(incremental.nodes)` | Compare normalized `(node_id, kind, properties)` sets from graph reader across builds. | `BrokenAnalyticsAdapter`: omits or alters node properties on incremental path. |
 | 12 | **Graph edges** | `set(rebuilt.edges) == set(incremental.edges)` | Compare normalized `(edge_id, source_id, relation, target_id, properties)` sets. | `BrokenAnalyticsAdapter`: omits one graph edge on incremental path. |

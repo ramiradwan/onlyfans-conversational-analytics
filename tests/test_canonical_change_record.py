@@ -58,7 +58,7 @@ INBOX_SOURCE_METHODS = {
 }
 WORKFLOW_TABLES = {"projection_work", "projection_activation_intents", "analytics_source_tokens",
                    "canonical_change_epochs", "canonical_change_record", "knowledge_store_identity",
-                   "authoritative_pair", "analytics_change_heads"}
+                   "authoritative_pair", "analytics_change_heads", "analytics_projection_witness_sequences"}
 
 
 def _render_query(argument, parts):
@@ -112,6 +112,7 @@ def _queries(source, *, inbox=False):
 def _inputs(connection, *, scratch_source=None):
     paths = (
         "app/analytics/source_snapshot.py", "app/analytics/source_coverage.py",
+        "app/analytics/graph_analysis_inputs.py",
         "app/analytics/canonical_source.py", "app/analytics/source_tokens.py", "app/analytics/query_canonical.py",
         "app/analytics/query_reply_source.py", "app/persistence/history.py",
     )
@@ -1120,3 +1121,33 @@ def test_canonical_maintenance_connection_options(database, tmp_path, monkeypatc
     pending = SimpleNamespace(pending_versions=(30,))
     upgrade_lifecycle._run_pending(tmp_path, (store,), {store.filename: pending}, lambda: False, lambda *_: None)
     assert snapshots == [(1, 1)] * 3 and observed == [(1, 1)] * 2, (snapshots, observed)
+
+
+def test_message_locations_follow_commit_revision_and_reset(database):
+    _setup(database)
+    with database.transaction() as db:
+        from app.analytics.query_canonical import capture_removals
+        plans = []
+
+        class Reader:
+            def execute(self, sql, args):
+                plans.extend(row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args))
+                return db.execute(sql, args)
+
+        assert not capture_removals(Reader(), ACCOUNT)
+        assert any("account_messages_removed" in line for line in plans)
+        original = dict(db.execute("SELECT message_id,rowid FROM account_messages"))
+        revision = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]
+        db.execute("DELETE FROM account_messages WHERE message_id='early'")
+        db.execute("UPDATE account_messages SET rowid=rowid+5 WHERE message_id='old'")
+        _message(db, "first", "extra")
+        inserted = db.execute("SELECT rowid FROM account_messages WHERE message_id='extra'").fetchone()[0]
+    with database.read() as db:
+        current = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]
+        assert current > revision
+        assert dict(db.execute("SELECT locator,revision FROM canonical_change_record WHERE revision>? AND locator!='' ", (revision,))) == {
+            original["early"]: current, original["old"]: current, original["old"] + 5: current, inserted: current,
+        }
+    with database.transaction() as db:
+        db.execute("UPDATE account_heads SET canonical_revision=0")
+        assert not db.execute("SELECT 1 FROM canonical_change_record").fetchone()

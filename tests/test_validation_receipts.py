@@ -520,7 +520,6 @@ def test_publication_keeps_algorithm_reads_off_the_writer(fixture, monkeypatch):
     from tests.continuous_analytics_fixture import NOW
 
     fixture.pipeline.project_account(ACCOUNT)
-    from app.analytics import graph_analysis_facts as facts
     from app.persistence.database import _TrackedConnection
 
     graph = fixture.stores.graph
@@ -542,19 +541,23 @@ def test_publication_keeps_algorithm_reads_off_the_writer(fixture, monkeypatch):
             assert graph.detect_communities(partition, algorithm="connected_components", bounds=bounds,
                                             seed=seed).node_count
 
-    build = facts._bounded_candidate_graph
+    from app.analytics import graph_analysis_reuse
+    build = graph_analysis_reuse.build_from_parent
+    stages = []
 
     def during_build(*args, **kwargs):
+        stages.append("building")
         read("building", 21)
         return build(*args, **kwargs)
 
-    monkeypatch.setattr(facts, "_bounded_candidate_graph", during_build)
+    monkeypatch.setattr(graph_analysis_reuse, "build_from_parent", during_build)
     candidate = fixture.pipeline.build_candidate(ACCOUNT, force=True)
     try:
         read("validated", 22)
     finally:
         fixture.pipeline.discard_candidate(candidate)
     read("idle", 23)
+    assert stages == ["building"]
     assert writes == []
 
 
@@ -625,11 +628,22 @@ def test_direction_edit_with_identical_links_uses_transition(fixture, monkeypatc
     _assert_bindings(f)
 
 
-def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypatch):
+@pytest.mark.parametrize("extra", [
+    0,
+    pytest.param(64, marks=[pytest.mark.slow, pytest.mark.ci_tier("scale")]),
+])
+def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypatch, extra):
     """Check both readers inside the same rollback-only fault injection."""
     from app.analytics import sqlite_projection_store as storage
     from tests.continuous_analytics_fixture import insert_message, cold_equal
     f = fixture
+    if extra:
+        from datetime import timedelta
+
+        with f.repositories.database.transaction() as db:
+            for i in range(extra):
+                insert_message(db, "chat-0", f"extra-{i}", f.clock.now - timedelta(seconds=extra-i), i+1)
+            advance(db)
     f.pipeline.project_account(ACCOUNT)
     with f.repositories.database.transaction() as db:
         insert_message(db, "chat-0", "reply", f.clock.now, 21)
@@ -660,6 +674,8 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             ("analysis_messages_immutable", message + "sent_at=(SELECT retention_cutoff FROM analysis_publications"
              + owner + ")" + private),
             ("analysis_messages_immutable", message + "skipped=-1" + private),
+            ("analysis_messages_immutable", message + "stream_epoch=stream_epoch+1" + private),
+            ("analysis_messages_immutable", message + "source_seq=source_seq+1" + private),
             ("analysis_messages_immutable", message + """message_ref=(SELECT old.message_ref
                 FROM analysis_messages old WHERE old.valid_to IS NULL
                 AND old.conversation_ref=analysis_messages.conversation_ref LIMIT 1)""" + private),
@@ -714,7 +730,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
 
     monkeypatch.setattr(storage, "recompute_generation", investigate)
     result = f.pipeline.project_account(ACCOUNT)
-    assert checked == [32]
+    assert checked == [34]
     cold_equal(f, result.artifact)
 
 
@@ -771,6 +787,8 @@ def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixtu
 
 @pytest.mark.parametrize("table,trigger,change", [
     ("analysis_metrics", "analysis_summary_immutable", "summary='[]'"),
+    ("analysis_metrics", "analysis_metrics_immutable", "input_digest=zeroblob(32)"),
+    ("analysis_messages", "analysis_messages_immutable", "sentiment_evidence_count=sentiment_evidence_count+1"),
     ("analysis_messages", "analysis_messages_immutable", "character_count=character_count+1"),
 ])
 def test_summary_refuses_damaged_active_input(fixture, monkeypatch, table, trigger, change):
@@ -949,3 +967,108 @@ def test_summary_survives_startup_receipt_failure(fixture, failures, monkeypatch
         assert _summary_counts(again) == (9, 9)
     finally:
         again.close()
+
+
+def test_builder_reads_only_changed_inputs(fixture, monkeypatch):
+    from app.analytics import graph_analysis_facts as facts, graph_analysis_versions as versions
+    from app.analytics import query_facts, sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import cold_equal, insert_message
+
+    f = fixture
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-1", "delta", f.clock.now, 58)
+        advance(db)
+    old = versions.read_conversation
+    reads = []
+    queries = []
+    original = query_facts.capture_questions
+    scanned = Mock(wraps=versions.message_rows)
+    monkeypatch.setattr(versions, "message_rows", scanned)
+
+    def load(*args, **kwargs):
+        result = old(*args, **kwargs)
+        reads.append(result.chat)
+        return result
+
+    def capture(*args, **kwargs):
+        queries.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(versions, "read_conversation", load)
+    monkeypatch.setattr(query_facts, "capture_questions", capture)
+    bounded = Mock(wraps=facts._bounded_candidate_graph)
+    monkeypatch.setattr(facts, "_bounded_candidate_graph", bounded)
+    verify = Mock(wraps=storage.recompute_generation)
+    monkeypatch.setattr(storage, "recompute_generation", verify)
+    f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    assert set(reads) <= {"chat-1"} and set(queries) <= {"chat-1"}
+    assert not bounded.called
+    assert not queries and not scanned.called
+    assert verify.call_count == 1 and verify.call_args.kwargs.get("analysis_parent")
+    cold_equal(f, f.stores.projections.get_artifact(ACCOUNT))
+
+
+def test_first_write_restores_parent_from_startup_selection(fixture, monkeypatch):
+    from app.analytics import graph_analysis_verification as verifier
+    from tests.continuous_analytics_fixture import insert_message
+
+    f = fixture
+    pipeline = f.pipeline
+    pipeline.project_account(ACCOUNT)
+    pipeline.close_projection_storage()
+    reopened, observed = _restart(f, monkeypatch)
+    try:
+        observed.assert_not_called()
+        pipeline.projections = reopened
+        pipeline.graph = reopened.graph
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-1", "restart-tail", f.clock.now, 58)
+            advance(db)
+        full = Mock(wraps=verifier._verify_rows)
+        monkeypatch.setattr(verifier, "_verify_rows", full)
+        pipeline.publish_candidate(pipeline.build_candidate(ACCOUNT))
+        assert not full.called
+        assert observed.call_count == 1 and observed.call_args.kwargs.get("analysis_parent")
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("fault", ["component", "selection", "account", "metric"])
+def test_carried_conversation_is_independently_verified(fixture, monkeypatch, fault):
+    from app.analytics import graph_analysis_reuse as reuse, sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import insert_message
+
+    f = fixture
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-1", "extra", f.clock.now, 28)
+        advance(db)
+    original, verify = reuse.build_from_parent, storage.recompute_generation
+
+    def corrupt(*args):
+        result = original(*args)
+        plan = result[-1]
+        if fault == "metric":
+            result[2][0].unread_count += 1
+        elif fault == "component":
+            ref, count, _ = plan.components[0]
+            plan.components[0] = ref, count, "0" * 64
+        elif fault == "selection":
+            plan.fingerprint.update(b"extra")
+        else:
+            plan.creator = plan.creator.model_copy(update={"participant_count": 123})
+        return result
+
+    checked = []
+
+    def observe(*args, **kwargs):
+        checked.append(bool(kwargs.get("analysis_parent")))
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(reuse, "build_from_parent", corrupt)
+    monkeypatch.setattr(storage, "recompute_generation", observe)
+    with pytest.raises(ValueError, match="analysis_(selection_digest|generation_digest|creator_metrics)_invalid"):
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    assert checked == [True, False]
+    assert f.stores.database.active_generation(ACCOUNT).canonical_revision == 1

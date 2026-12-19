@@ -146,7 +146,7 @@ def _range_analyzer_provenance(
 def _effective_window(messages: list[MessageEnrichment]) -> AnalyticsWindow:
     ordered = sorted(
         messages,
-        key=lambda item: (item.sent_at, item.source_ordinal),
+        key=lambda item: item.sent_at,
     )
     return AnalyticsWindow(
         scope=WindowScope.EFFECTIVE,
@@ -247,7 +247,7 @@ def _topic_metrics(
         return []
     ordered_messages = sorted(
         messages,
-        key=lambda item: (item.sent_at, item.source_ordinal),
+        key=lambda item: item.sent_at,
     )
     lower = window.start or ordered_messages[0].sent_at
     upper = window.end or ordered_messages[-1].sent_at
@@ -347,7 +347,7 @@ def _response_metrics(
     for conversation_id in sorted(grouped):
         ordered = sorted(
             grouped[conversation_id],
-            key=lambda item: (item.sent_at, item.source_ordinal),
+            key=lambda item: item.sent_at,
         )
         previous_direction = None
         pending_inbound_at = None

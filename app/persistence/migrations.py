@@ -544,14 +544,15 @@ class MigrationRunner:
                 f"PRAGMA user_version {user_version} conflicts with ledger {ledger_version}"
             )
         if 30 in applied and by_version[30].name == "canonical_change_record":
-            MigrationRunner._validate_change_record(connection, by_version[30])
+            MigrationRunner._validate_change_record(connection, by_version[30],
+                by_version[35] if 35 in applied and by_version[35].name == "message_change_stamps" else None)
         return applied
 
     @staticmethod
-    def _validate_change_record(connection: sqlite3.Connection, migration: Migration) -> None:
+    def _validate_change_record(connection: sqlite3.Connection, migration: Migration, amendment=None) -> None:
         definitions = re.findall(
             r"^(CREATE (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b.*?);(?=\n\n|\n?\Z)",
-            migration.sql, re.MULTILINE | re.DOTALL,
+            migration.sql + ("\n\n" + amendment.sql if amendment else ""), re.MULTILINE | re.DOTALL,
         )
         expected = {name: sql for sql, name in definitions}
         installed = dict(connection.execute(

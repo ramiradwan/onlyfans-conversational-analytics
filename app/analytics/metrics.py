@@ -81,7 +81,6 @@ def _ordered_counts(counter: Counter[str]) -> dict[str, int]:
 class ConversationMetricInput(NamedTuple):
     """Only the values used by the unchanged conversation metric calculation."""
     sent_at: datetime
-    source_ordinal: int
     direction: MessageDirection
     sentiment_label: str
     sentiment_score: float
@@ -91,7 +90,7 @@ class ConversationMetricInput(NamedTuple):
 
     @classmethod
     def from_enrichment(cls, item):
-        return cls(item.sent_at, item.source_ordinal, item.direction,
+        return cls(item.sent_at, item.direction,
             item.sentiment.label.value, item.sentiment.score,
             tuple(topic.taxonomy_id for topic in item.topic_entities.topics),
             tuple(entity.entity_type.value for entity in item.topic_entities.entities),
@@ -241,7 +240,7 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
     """Apply the same metric rules to an already account-bound stored selection."""
     ordered = sorted(
         enrichments,
-        key=lambda item: (item.sent_at, item.source_ordinal),
+        key=lambda item: item.sent_at,
     )
     inbound = sum(item.direction == MessageDirection.INBOUND for item in ordered)
     outbound = len(ordered) - inbound
@@ -283,6 +282,17 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
     average_sentiment = sentiment_total / len(ordered) if ordered else None
     started_at = ordered[0].sent_at if ordered else None
     ended_at = ordered[-1].sent_at if ordered else None
+    return conversation_totals(account, conversation, participant, unread_count, started_at, ended_at,
+        len(ordered), inbound, outbound, turn_count, response_opportunities, len(response_seconds),
+        sum(response_seconds), float(median(response_seconds)) if response_seconds else None,
+        max(silence_seconds, default=None), average_sentiment, sentiment_counts, topic_counts,
+        entity_counts, engagement_counts)
+
+
+def conversation_totals(account, conversation, participant, unread_count, started_at, ended_at,
+                        count, inbound, outbound, turn_count, response_opportunities, replied,
+                        response_total, middle, maximum, average_sentiment, sentiment_counts,
+                        topic_counts, entity_counts, engagement_counts):
     duration = (
         max(0.0, (ended_at - started_at).total_seconds())
         if started_at is not None and ended_at is not None
@@ -291,11 +301,11 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
     unavailable_reasons: dict[str, str] = {}
     if not response_opportunities:
         unavailable_reasons["response_coverage"] = "no_response_opportunities"
-    if not response_seconds:
+    if not replied:
         unavailable_reasons["response_time"] = "no_responses"
-    if not ordered:
+    if not count:
         unavailable_reasons["average_sentiment_score"] = "no_messages"
-    if not silence_seconds:
+    if maximum is None:
         unavailable_reasons["maximum_silence_seconds"] = "insufficient_messages"
     return ConversationMetrics(
         account_ref=account,
@@ -305,27 +315,27 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
         started_at=started_at,
         ended_at=ended_at,
         duration_seconds=round(duration, 6),
-        message_count=len(ordered),
+        message_count=count,
         inbound_message_count=inbound,
         outbound_message_count=outbound,
         turn_count=turn_count,
         response_opportunity_count=response_opportunities,
-        responded_count=len(response_seconds),
+        responded_count=replied,
         response_coverage=(
-            round(len(response_seconds) / response_opportunities, 6)
+            round(replied / response_opportunities, 6)
             if response_opportunities
             else None
         ),
         average_response_seconds=(
-            round(sum(response_seconds) / len(response_seconds), 6)
-            if response_seconds
+            round(response_total / replied, 6)
+            if replied
             else None
         ),
         median_response_seconds=(
-            round(float(median(response_seconds)), 6) if response_seconds else None
+            round(middle, 6) if replied else None
         ),
         maximum_silence_seconds=(
-            round(max(silence_seconds), 6) if silence_seconds else None
+            round(maximum, 6) if maximum is not None else None
         ),
         average_sentiment_score=(
             round(average_sentiment, 6) if average_sentiment is not None else None
@@ -336,9 +346,9 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
         engagement_counts=_ordered_counts(engagement_counts),
         provenance=CONVERSATION_METRICS_PROVENANCE.model_copy(
             update={
-                "sample_count": len(ordered),
-                "sample_coverage": 1.0 if ordered else None,
-                "unavailable_reason": None if ordered else "no_messages",
+                "sample_count": count,
+                "sample_coverage": 1.0 if count else None,
+                "unavailable_reason": None if count else "no_messages",
             }
         ),
         window=AnalyticsWindow(
@@ -366,14 +376,6 @@ def build_creator_metrics_from_bound_values(account, conversations):
     outbound = sum(item.outbound_message_count for item in ordered)
     opportunities = sum(item.response_opportunity_count for item in ordered)
     responded = sum(item.responded_count for item in ordered)
-    weighted_response_total = sum(
-        (item.average_response_seconds or 0.0) * item.responded_count
-        for item in ordered
-    )
-    weighted_sentiment_total = sum(
-        (item.average_sentiment_score or 0.0) * item.message_count
-        for item in ordered
-    )
     sentiment_counts: Counter[str] = Counter()
     topic_counts: Counter[str] = Counter()
     entity_counts: Counter[str] = Counter()
@@ -385,8 +387,63 @@ def build_creator_metrics_from_bound_values(account, conversations):
         engagement_counts.update(item.engagement_counts)
     starts = [item.started_at for item in ordered if item.started_at is not None]
     ends = [item.ended_at for item in ordered if item.ended_at is not None]
+    return _creator(account, ordered, len({item.participant_ref for item in ordered}),
+                    min(starts) if starts else None, max(ends) if ends else None,
+                    message_count, inbound, outbound, opportunities, responded,
+                    sentiment_counts, topic_counts, entity_counts, engagement_counts)
+
+
+def update_creator(parent, changed, replacements, by_ref):
+    """Replace only the touched conversations' contributions to account totals."""
+    previous = parent.creator
+    participants = parent.participants.copy()
+    fields = ("message_count", "inbound_message_count", "outbound_message_count",
+              "response_opportunity_count", "responded_count")
+    counts = [getattr(previous, key) for key in fields]
+    distributions = [Counter(getattr(previous, key)) for key in
+                     ("sentiment_counts", "topic_counts", "entity_counts", "engagement_counts")]
+    for sign, metrics in ((-1, changed), (1, replacements)):
+        for item in metrics:
+            participants[item.participant_ref] += sign
+            if not participants[item.participant_ref]:
+                del participants[item.participant_ref]
+            for i, key in enumerate(fields):
+                counts[i] += sign * getattr(item, key)
+            for total, values in zip(distributions, (item.sentiment_counts, item.topic_counts,
+                                                      item.entity_counts, item.engagement_counts), strict=True):
+                if sign > 0:
+                    total.update(values)
+                else:
+                    total.subtract(values)
+    removed = {m.conversation_ref for m in changed}
+    starts = [m.started_at for m in replacements]
+    ends = [m.ended_at for m in replacements]
+    for when, ref in parent.starts:
+        if ref not in removed:
+            starts.append(when)
+            break
+    for when, ref in reversed(parent.ends):
+        if ref not in removed:
+            ends.append(when)
+            break
+    return _creator(previous.account_ref, [by_ref[ref] for ref in sorted(by_ref)], len(participants),
+                    min(starts, default=None), max(ends, default=None), *counts, *(+v for v in distributions))
+
+
+def _creator(account, ordered, participant_count, first, last, message_count, inbound, outbound,
+             opportunities, responded, sentiment_counts, topic_counts, entity_counts, engagement_counts):
+    # Replacing a rounded mean changes every later floating-point addition.
+    conversation_count = len(ordered)
+    weighted_response_total = sum(
+        (item.average_response_seconds or 0.0) * item.responded_count
+        for item in ordered
+    )
+    weighted_sentiment_total = sum(
+        (item.average_sentiment_score or 0.0) * item.message_count
+        for item in ordered
+    )
     unavailable_reasons: dict[str, str] = {}
-    if not ordered:
+    if not conversation_count:
         unavailable_reasons["average_messages_per_conversation"] = "no_conversations"
     if not opportunities:
         unavailable_reasons["response_coverage"] = "no_response_opportunities"
@@ -396,15 +453,15 @@ def build_creator_metrics_from_bound_values(account, conversations):
         unavailable_reasons["average_sentiment_score"] = "no_messages"
     return CreatorMetrics(
         account_ref=account,
-        conversation_count=len(ordered),
-        participant_count=len({item.participant_ref for item in ordered}),
+        conversation_count=conversation_count,
+        participant_count=participant_count,
         message_count=message_count,
         inbound_message_count=inbound,
         outbound_message_count=outbound,
-        active_from=min(starts) if starts else None,
-        active_until=max(ends) if ends else None,
+        active_from=first,
+        active_until=last,
         average_messages_per_conversation=(
-            round(message_count / len(ordered), 6) if ordered else None
+            round(message_count / conversation_count, 6) if conversation_count else None
         ),
         response_opportunity_count=opportunities,
         responded_count=responded,
@@ -432,8 +489,8 @@ def build_creator_metrics_from_bound_values(account, conversations):
         ),
         window=AnalyticsWindow(
             scope=WindowScope.ALL_TIME,
-            start=min(starts) if starts else None,
-            end=max(ends) if ends else None,
+            start=first,
+            end=last,
         ),
         unavailable_reasons=unavailable_reasons,
     )

@@ -387,7 +387,8 @@ class SQLiteAnalyticsProjectionStore:
                 entry = self._startup_projections.get(partition)
                 proof = self._active_analysis
             trusted = (proof is not None and proof[:3] == (generation, generation_binding(row), content_stamp(connection)))
-            if not trusted and (entry is None or not self._startup_verification_matches(connection, row, witness, entry[0])):
+            startup = entry is not None and self._startup_verification_matches(connection, row, witness, entry[0])
+            if not trusted and not startup:
                 stamp = content_stamp(connection)
                 if stamp is None:
                     yield None
@@ -408,19 +409,52 @@ class SQLiteAnalyticsProjectionStore:
             raw = connection.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? "
                                      "AND creator_account_id=?", (generation, partition)).fetchone()
             from app.analytics.graph_analysis_versions import hydrate
-            model = hydrate(connection, generation, read_projection_model(raw["document_json"]))
+            model = read_projection_model(raw["document_json"])
+            parent = proof[3] if trusted else None
+            if parent is None:
+                model = hydrate(connection, generation, model)
             reuse_outputs = compatible_outputs(model)
+            if (not trusted and startup and all(reuse_outputs)
+                    and connection.execute("PRAGMA user_version").fetchone()[0] >= 46):
+                from app.analytics.graph_analysis_verification import restore_parent, HashBudgetExceeded
+                try:
+                    parent = restore_parent(connection, row, model, check)
+                except HashBudgetExceeded:
+                    parent = None
+                if parent is not None:
+                    if self.activation.get(generation) != witness:
+                        yield None
+                        return
+                    with self._startup_lock:
+                        if self._startup_projections.get(partition) is entry and self._active_analysis is proof:
+                            self._active_analysis = generation, generation_binding(row), entry[0].receipt.stamp, parent
+                            trusted = True
             if not any(reuse_outputs):
                 yield None
                 return
-            metrics = {item.conversation_ref: item for item in model.conversation_metrics}
+            metrics = (parent.by_ref if parent else
+                       {item.conversation_ref: item for item in model.conversation_metrics})
             descriptors = descriptor_values(item.model_dump(mode="json") for item in model.analyzers)
 
             def read(reference):
                 item = metrics.get(reference)
-                return (read_verified_conversation(connection, generation, item, descriptors, check, materialize=False)
+                return (read_verified_conversation(connection, generation, item, descriptors, check, materialize=False,
+                                                   proof=parent)
                         if item is not None else None)
 
+            def expiring(cutoff):
+                for record in connection.execute("""SELECT conversation_ref FROM analysis_messages
+                        WHERE creator_account_id=? AND valid_to IS NULL AND sent_at<=?""",
+                        (partition, cutoff)):
+                    check()
+                    yield record[0]
+
+            read.expiring = expiring
+            read.proof = parent
+            if parent:
+                read.retention_cutoff = connection.execute(
+                    "SELECT retention_cutoff FROM analysis_publications WHERE generation_id=?", (generation,)
+                ).fetchone()[0]
             read.generation = generation
             read.publication = row
             read.verified = trusted
@@ -433,10 +467,12 @@ class SQLiteAnalyticsProjectionStore:
         """Reuse a resident verified predecessor without running recovery again.
 
         This is deliberately not a currentness predicate.  It is true only when
-        the active generation is older than the live canonical identity and its
+        the active generation is older than the live canonical identity or
+        has rows leaving the window at a later cut, and its
         process-local verification is still bound to the active
         generation, current pipeline, completed activation witness and source
-        retention window.  Missing or ambiguous state falls back to recovery.
+        selection. This cannot authorize serving a past-due generation.
+        Missing or ambiguous state falls back to recovery.
         """
         partition = account_ref(account_id)
         with self.database.read() as connection:
@@ -448,8 +484,13 @@ class SQLiteAnalyticsProjectionStore:
             if generation is None or connection._secured_file_identity != self._opening_file_identity:
                 return False
             canonical_revision = int(generation['canonical_revision'])
-            if (canonical_revision >= identity.revision
-                    or generation['pipeline_revision'] != revision
+            from app.analytics.historical_derivation import published_cutoff, same_pipeline
+
+            stored = generation["pipeline_revision"]
+            old_cut, new_cut = published_cutoff(stored), published_cutoff(revision)
+            rolling = (old_cut is not None and new_cut is not None and new_cut > old_cut
+                       and same_pipeline(stored, revision) and canonical_revision <= identity.revision)
+            if (not rolling and (canonical_revision >= identity.revision or stored != revision)
                     or generation['pipeline_config_digest'] != config):
                 return False
             witness = self.activation.get(generation['generation_id'])
@@ -458,6 +499,13 @@ class SQLiteAnalyticsProjectionStore:
                 return False
             with self._startup_lock:
                 entry = self._startup_projections.get(partition)
+                proof = self._active_analysis
+            if proof is not None and generation["graph_layout"] == "analysis":
+                from app.analytics.validation_receipt import content_stamp, generation_binding
+                if proof[:3] == (generation["generation_id"], generation_binding(generation), content_stamp(connection)):
+                    first = proof[3].creator.active_from
+                    if not rolling or first and first <= new_cut:
+                        return True
             if entry is not None:
                 candidate, first = entry
                 if (not self._startup_verification_matches(connection, generation, witness, candidate)
@@ -884,6 +932,11 @@ class SQLiteAnalyticsProjectionStore:
                     cached = self._active_analysis
                 if cached and cached[:3] == (expected_id, generation_binding(active), content_stamp(connection)):
                     parent = cached[3], cached[2][:3]
+            if (row_layout and artifact.changes.components is not None
+                    and artifact.changes.parent != expected_id
+                    and (artifact.changes.partial or len(artifact.changes.components) != len(artifact.facts))):
+                from app.analytics.errors import CanonicalRevisionChanged
+                raise CanonicalRevisionChanged()
             layout_column = ", graph_layout" if analysis else ""
             layout_value = ", 'analysis'" if analysis else ""
             connection.execute(
@@ -910,7 +963,8 @@ class SQLiteAnalyticsProjectionStore:
                         {
                             "view_revision": canonical_identity.revision,
                             "content_digest": canonical_identity.content_digest,
-                            **({"cut": source_identity_proof.cut, "removals": removals}
+                            **({"cut": source_identity_proof.cut, "removals": removals,
+                                "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),
                         }
                     ),

@@ -91,9 +91,12 @@ def enrichment_digest_components(values, *, check=lambda: None):
             state = [0, hashlib.sha256()]
             groups[reference] = state
             order.append(reference)
-        if state[0]:
+        encoded = _canonical(item.model_dump(mode="json"))
+        if getattr(item, "source_ordinal", None) is None:
+            encoded = hashlib.sha256(encoded).digest()
+        elif state[0]:
             state[1].update(b"\n")
-        state[1].update(_canonical(item.model_dump(mode="json")))
+        state[1].update(encoded)
         state[0] += 1
     return tuple(
         (reference, groups[reference][0], groups[reference][1].hexdigest())

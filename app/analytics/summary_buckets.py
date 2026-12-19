@@ -193,7 +193,7 @@ def read(db, generation, account, summaries, window):
     return totals
 
 
-def verify(raw, messages):
+def verified_summary(messages):
     """Derive each slice independently from the verifier's ordered selection."""
     from itertools import pairwise
     expected = []
@@ -218,7 +218,11 @@ def verify(raw, messages):
                          sum(t // timedelta(microseconds=1) for t in replies),
                          str(sum(exact(m.sentiment.score) for m in items)),
                          str(sum(exact(m.sentiment.confidence) for m in items)), topics])
-    if raw != json.dumps(expected, sort_keys=True, separators=(",", ":")):
+    return json.dumps(expected, sort_keys=True, separators=(",", ":"))
+
+
+def verify(raw, messages):
+    if raw != verified_summary(messages):
         raise ValueError("analysis_summary_invalid")
 
 

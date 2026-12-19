@@ -44,10 +44,9 @@ class QuestionFactsSession(QuestionReadSession, Protocol):
 
 def capture_questions(db, account, chat, fact, check):
     """Persist only classification, coverage and opaque evidence bindings."""
-    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES, _transaction_message
+    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES
     from app.analytics.opaque_refs import message_ref
     from app.analytics.source_coverage import AcquisitionCoverage
-    from pydantic import ValidationError
 
     coverage = AcquisitionCoverage(db, account).conversation(chat)
     if coverage:
@@ -57,17 +56,24 @@ def capture_questions(db, account, chat, fact, check):
             m.event_kind_json,c.platform_user_id FROM {_EVIDENCE_TABLES}
             WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0""", (account, chat)):
         check()
-        kind = imported_history_kind(row[11], chat)
-        role = "creator" if row[3] == "outbound" else "participant" if row[4] == row[12] else "unknown"
-        version = None
-        try:
-            location = EvidenceLocation(conversation_id=chat, message_id=row[9])
-            version = _transaction_message(account, location, row).reference().source_version_digest
-        except ValidationError:
-            pass
-        sources[message_ref(account, chat, row[9])] = (
-            row[7], row[8], row[9], (kind, role, row[10], version))
+        sources[message_ref(account, chat, row[9])] = source_binding(account, chat, row)
     return coverage, tuple(sources[item.enrichment.message_ref] for item, _ in fact.rows)
+
+
+def source_binding(account, chat, row):
+    from app.analytics.canonical_source import _transaction_message
+    from pydantic import ValidationError
+
+    kind = imported_history_kind(row[11], chat)
+    role = "creator" if row[3] == "outbound" else "participant" if row[4] == row[12] else "unknown"
+    version = None
+    try:
+        location = EvidenceLocation(conversation_id=chat, message_id=row[9])
+        version = _transaction_message(account, location, row).reference().source_version_digest
+    except ValidationError:
+        pass
+    return (
+        row[7], row[8], row[9], (kind, role, row[10], version))
 
 
 def imported_history_kind(document, conversation):

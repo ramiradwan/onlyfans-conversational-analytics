@@ -119,9 +119,11 @@ def _assert_canonical_witness(repositories, database: ProjectionsDatabase) -> No
     assert generation is not None
     with repositories.database.read_snapshot() as db:
         cut = publication_cut(db, ACCOUNT)
+        schema = db.execute("PRAGMA schema_version").fetchone()[0]
     assert cut is not None and len(cut) == 10
     assert json.loads(generation.canonical_high_water_json) == {
         "cut": list(cut),
+        "source_schema": schema,
         "removals": [],
         "content_digest": generation.canonical_content_digest,
         "view_revision": generation.canonical_revision,

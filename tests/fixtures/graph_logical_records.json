@@ -5,7 +5,7 @@
         "edge_ids": "1a46491810500d0f31ed829866f23ad19e1af3ff361fb4d86e866994d8ed3f5f",
         "edges": {
           "count": 1871,
-          "sha256": "7c80131dc955f9989b684fade53209c8e689435932453b92365830bb5a92cd59"
+          "sha256": "b256da0593185ac6a3a987e4e84096dc3c72a42b6663fe33ea98e00319c7086c"
         },
         "kinds": {
           "affect_state": 266,
@@ -19,7 +19,7 @@
         "node_ids": "80c01bb87f36a9181844aefcef5c12777639f3511226c0b98af0ec239ea839ea",
         "nodes": {
           "count": 813,
-          "sha256": "53750bcaa672c40305a20d02c159a2f8b32bf81a81e173593b7300704178843c"
+          "sha256": "f779d58cc5c183d7c65d6490d4d6dc5c2f78a257158cf4a94a85c47d79ce0eea"
         },
         "relations": {
           "contains": 266,
@@ -32,23 +32,23 @@
           "received_by": 266,
           "sent": 266
         },
-        "segment_root": "sha256:2fdecf1e504c19662cb5e3dad5ed5e5810e526d47a0c4977c7161d02d9b71bc8"
+        "segment_root": "sha256:d1cdde31f6a1fd238a2b43b1ca79e2735458d9dc6d072d59bce0dfd633c2c9a0"
       },
       "projection": {
-        "configuration": "sha256:2d97c31b2bd648bcc606f4e6fc331229c8ac07bc96035d7d54151e8749be8f2c",
+        "configuration": "sha256:3df8c21dd0421e83edf1607755160f73be44a1b08759c1f30474db210ad76da3",
         "conversations": {
           "count": 4,
           "sha256": "fc8ceb8f98a1e147dfac87d12b642da04b877d173841271464592503b917270b"
         },
         "creator": "9a6a5e248b46d10a1b8f3b0d285d90e17c7a01e13e9327d595b53aab8a75b90f",
-        "document": "4cbcb1471b34606b3bfafe49267a17ddcddea62fa713bbbda7c4c53ac1ed11b0",
-        "graph": "sha256:2fdecf1e504c19662cb5e3dad5ed5e5810e526d47a0c4977c7161d02d9b71bc8",
-        "identity": "sha256:383f08543c0cdcdbb460692c91edff39f402b32e7556a1f046866a6a86f18cf1",
+        "document": "f4ffc91552627e98731f6e25e2208e6584c3d48583d23f6d0f26ecd4e2fe44a2",
+        "graph": "sha256:d1cdde31f6a1fd238a2b43b1ca79e2735458d9dc6d072d59bce0dfd633c2c9a0",
+        "identity": "sha256:d9302ea825e6d3e1fde5f6248fe93162d2b0ad62f50a0152c0403eb1ed8d724b",
         "messages": {
           "count": 266,
-          "sha256": "0c57f2c3874d5c7cd5beb749edbe4a8fb66f4b8f64266ac4431893d68d392188"
+          "sha256": "dd8ea1ecc7bcaff6c98c79c978cf5b5ee117da88a6a12ce3987ea21784037b44"
         },
-        "projection": "sha256:fbbb52b350fda7cc1e3252b7aa0d50e9d654f919a326f82894873e7f6cd05d99",
+        "projection": "sha256:6b9201b77e9790ff1e7bdbb2ad7c806aec32d7134058c2c1ae90d7716d2ab1f7",
         "provenance": {
           "count": 3,
           "sha256": "bd1640a16aac50515c826125dce777cd39f5f82c3d30ecb53f706892ded77db7"
@@ -62,7 +62,7 @@
         "edge_ids": "2e20c1bfdb70347f2221f30113354aae29ff3a845f60306187db0b240431ec0b",
         "edges": {
           "count": 17,
-          "sha256": "ba1cc4d20ef9d3e5ec20cea7d8bc28ec4824d22b0e712238408f4b0c6e9bbf8b"
+          "sha256": "f93342b8864aa11d5cd7a0671955526a5ea5713414d7212aa1ae09aff1373ee9"
         },
         "kinds": {
           "affect_state": 2,
@@ -76,7 +76,7 @@
         "node_ids": "824d90e781cf844a9419c60bda8ff60187ac5210c6d5a70e302e31404a4671a2",
         "nodes": {
           "count": 13,
-          "sha256": "1ba17d1bbb98997e937e34dc99dbaac9324f9b0406e9396c9bce9d6dfdeae163"
+          "sha256": "297f6787cb52a047fd4b2f431122f3eef73cc3f38b459cafdbe5d5e9ae1f57e7"
         },
         "relations": {
           "contains": 2,
@@ -89,23 +89,23 @@
           "received_by": 2,
           "sent": 2
         },
-        "segment_root": "sha256:90042d57c526a86e846ddab069d099cf126bf90326b7671921374c5d0ecdf6ac"
+        "segment_root": "sha256:57128738c8f2b6d3d0cb39efa4fffeeeae5298c17635c32d89abe70169a9b481"
       },
       "projection": {
-        "configuration": "sha256:2d97c31b2bd648bcc606f4e6fc331229c8ac07bc96035d7d54151e8749be8f2c",
+        "configuration": "sha256:3df8c21dd0421e83edf1607755160f73be44a1b08759c1f30474db210ad76da3",
         "conversations": {
           "count": 1,
           "sha256": "88bc98f7c5ebe01ac3148781989879b8e2f0f6aeed14eef73b4c067f4a129b13"
         },
         "creator": "43f62ee4888dc73ecd61b66c1f90cfbebdd33136c920c657d127f0955d66bfa9",
-        "document": "e2243ecc5f4e90debb90fc91aac9e61722425d9d65336ff0f5b1e9c07a862797",
-        "graph": "sha256:90042d57c526a86e846ddab069d099cf126bf90326b7671921374c5d0ecdf6ac",
-        "identity": "sha256:383f08543c0cdcdbb460692c91edff39f402b32e7556a1f046866a6a86f18cf1",
+        "document": "22fe7289857934f052cc3ccc7abf067576e4db0cb71c873cf90dfbb11aebb40e",
+        "graph": "sha256:57128738c8f2b6d3d0cb39efa4fffeeeae5298c17635c32d89abe70169a9b481",
+        "identity": "sha256:d9302ea825e6d3e1fde5f6248fe93162d2b0ad62f50a0152c0403eb1ed8d724b",
         "messages": {
           "count": 2,
-          "sha256": "5d6bf13732e7e8cc2cbe711ccf5843f6b8c46c4bcfc5573c3af63383d72a25a5"
+          "sha256": "82ac1b7b6345b434cbcf291cb9dd1b6c758c4c1785d2035c7588a746eca7799c"
         },
-        "projection": "sha256:6871c2ba2d7a50536ddfaea651ae074055dc1d266aaaa349514b6faf300af356",
+        "projection": "sha256:7482357b76dec6a9310496109f53e50e89c50952e1602a839bfdde085e85d631",
         "provenance": {
           "count": 3,
           "sha256": "912f7357b3689ceafcc8dd3e6f4478187f2e8043b7e9ee674aa41da06f3146cc"
@@ -133,20 +133,20 @@
         "segment_root": "sha256:aba4588ddecee185d1a6e2f87156d41273ddaa5fad6454b61640584492857ea9"
       },
       "projection": {
-        "configuration": "sha256:2d97c31b2bd648bcc606f4e6fc331229c8ac07bc96035d7d54151e8749be8f2c",
+        "configuration": "sha256:3df8c21dd0421e83edf1607755160f73be44a1b08759c1f30474db210ad76da3",
         "conversations": {
           "count": 0,
           "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
         },
         "creator": "6d08165471082e60ce6d2e9c20980be00107241659b0d7457c9e228db13b8b8c",
-        "document": "93554be14a4816a1f9b9f1669659a627e959d5b8b71530b21b242ccaffe76e6b",
+        "document": "85c2edd7555786d319d9b30712b0ed8b94254578863f75603ac84226d02ba65b",
         "graph": "sha256:aba4588ddecee185d1a6e2f87156d41273ddaa5fad6454b61640584492857ea9",
-        "identity": "sha256:383f08543c0cdcdbb460692c91edff39f402b32e7556a1f046866a6a86f18cf1",
+        "identity": "sha256:d9302ea825e6d3e1fde5f6248fe93162d2b0ad62f50a0152c0403eb1ed8d724b",
         "messages": {
           "count": 0,
           "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
         },
-        "projection": "sha256:3d8780a560c1b9ae448d4c3444db228eb5a282137bb19f591e2d56899cd5e075",
+        "projection": "sha256:57d0c86124360a570ea75c174c3ee283c8be85edf2f28f40c5d21e03b9a797b7",
         "provenance": {
           "count": 3,
           "sha256": "92e3fc4630790b2f52d74a6231e3b83294d701f730210096dc8d9458cd5b490c"
@@ -162,7 +162,7 @@
         "edge_ids": "8bff2cce54097ced636dcc5607e4e45b6d6fb9ee4de51e66ff6b56fbc88f150f",
         "edges": {
           "count": 7194,
-          "sha256": "38181054151d0653fed91e3a6b8d19c0c9b4711d4d2984f4931ffc149a8b2062"
+          "sha256": "776c3b9c1a10641a1654f60f2e0181dc825dea26501ddd945b892a36439824f7"
         },
         "kinds": {
           "affect_state": 1027,
@@ -175,7 +175,7 @@
         "node_ids": "c5f724b8168f4be6cf9ddd096a7efabac00dc8673bd2e3535584284b84a7cb0a",
         "nodes": {
           "count": 3087,
-          "sha256": "6d54aaf8fd91ce3a8a7d336ab7de0c6e89e08f391538f78856d63c2201c4743a"
+          "sha256": "449e6c3d9a1c7d12e668f05765e663aaa9f24b667dabb271dad7cf73b07e1b4f"
         },
         "relations": {
           "contains": 1027,
@@ -187,23 +187,23 @@
           "received_by": 1027,
           "sent": 1027
         },
-        "segment_root": "sha256:54fa8e3543a9780c37a2ca0369ead34048f981a6d1cebf5779967b01b0fd5f75"
+        "segment_root": "sha256:657780c73aedd334facd2a5aae990beeb377327dea87cb3f942839ddf86bae1e"
       },
       "projection": {
-        "configuration": "sha256:2d97c31b2bd648bcc606f4e6fc331229c8ac07bc96035d7d54151e8749be8f2c",
+        "configuration": "sha256:3df8c21dd0421e83edf1607755160f73be44a1b08759c1f30474db210ad76da3",
         "conversations": {
           "count": 3,
           "sha256": "be470b8727de96d8dc675d953f0d4154d86d1e64c1f47693044cb40ac1a4ae30"
         },
         "creator": "babb3b0affc33796dc75292e9779b59c58fa37adad701aa9994e5f3586212800",
-        "document": "33d0a656f04bc2bd3d02e7262ec7bd715fb2fa91df5b84087c0d9c23a845f2c5",
-        "graph": "sha256:54fa8e3543a9780c37a2ca0369ead34048f981a6d1cebf5779967b01b0fd5f75",
-        "identity": "sha256:383f08543c0cdcdbb460692c91edff39f402b32e7556a1f046866a6a86f18cf1",
+        "document": "67fbbbaffb0713709c1c9979ca288329dce076af86370d7413e9ebf546274ca4",
+        "graph": "sha256:657780c73aedd334facd2a5aae990beeb377327dea87cb3f942839ddf86bae1e",
+        "identity": "sha256:d9302ea825e6d3e1fde5f6248fe93162d2b0ad62f50a0152c0403eb1ed8d724b",
         "messages": {
           "count": 1027,
-          "sha256": "963dc5f39510f688b54cb158d153449379bf109d90c7f4279330b7cd7ef56404"
+          "sha256": "ee964f4fd6ed0ff3f814f1f8f9444a2b1e65bab80cbaf139f422a4cf07325283"
         },
-        "projection": "sha256:830ef7c3bb859024f4d749de5f082668dc21624d7c9f4574568015a96c3c9773",
+        "projection": "sha256:5abc20a297aa91b1e3c465fb5277f0f7fc904b4e5bf878205dd7ed0433c8dcdf",
         "provenance": {
           "count": 3,
           "sha256": "82f92ae6cc787209df1c162632c9fd7ffcaafadb91ba98ea914881c3d6dfac18"
@@ -217,7 +217,7 @@
         "edge_ids": "9784724e0659b694de7d5a738402879cef44f7f3514bb487d81619f47cb7c311",
         "edges": {
           "count": 33,
-          "sha256": "503051de66fcfc194373c2c10fe6c76abcaffab0236b1128ade88b72964d5ce8"
+          "sha256": "97218b61b5725a434ed0fcde43163a1f5332e7040b6ae7ed146d233e6c3fe253"
         },
         "kinds": {
           "affect_state": 3,
@@ -231,7 +231,7 @@
         "node_ids": "02f537a9065e6124dab2a222e8380a4afb0060722465dbde0fab095eabe1dfed",
         "nodes": {
           "count": 19,
-          "sha256": "d4070c429cb27880f2a37fbcc4b973b5283a537d73ef0dd01fac7877a014ca94"
+          "sha256": "131f712743fb121d927fc095d57bdf385eaa0b5f0593a33f208d8f73638269fe"
         },
         "relations": {
           "contains": 3,
@@ -244,7 +244,7 @@
           "received_by": 3,
           "sent": 3
         },
-        "segment_root": "sha256:fb9ecc47c79d505efdd06b7d2bc274cb6630f6dbc1efdac84f1af10d2593e0f0"
+        "segment_root": "sha256:3c55fe8960d9e495b8aecd7095d7524651f5abb464eaa919ef5346774d9c85ad"
       },
       "summary": "1bda389a39a257a74e44f8ee861e487f2992f43962212dbf919ec9ab6ff62ec0"
     },
@@ -253,7 +253,7 @@
         "edge_ids": "6421c426f7ef426c92e83fb3a57f7a79709f35c0e49224382415a27c1a31296d",
         "edges": {
           "count": 18,
-          "sha256": "dbf3feac89fc0866711c60682767a851f728d6f651f2731850143dbfc850c5b6"
+          "sha256": "7b5326a9bdb9a61e222da2a36b4d9831f35e81164074471ebbefedfbb8a1a176"
         },
         "kinds": {
           "affect_state": 2,
@@ -267,7 +267,7 @@
         "node_ids": "deda4f0a9d1ee1ce6f72ad78f97f92395e06ebfb8ec645320ec9b9c75e789aab",
         "nodes": {
           "count": 14,
-          "sha256": "cd9f031f0c594fb70e624a4b332204693c866b5d0a72762aed1bf7b942a71845"
+          "sha256": "58d9cc664bf150ac450d549b3eb024a7ce5e43b55c07efac97718b321df19fc4"
         },
         "relations": {
           "contains": 2,
@@ -280,7 +280,7 @@
           "received_by": 2,
           "sent": 2
         },
-        "segment_root": "sha256:a7c221f3a8e4f954b75252c7fbfbb4301248d68c124832e7fe631b4cb0ad4bd8"
+        "segment_root": "sha256:7a8b54ca55d5df326e14abf63d4c90b8877067b620bf02d019336d7162c30304"
       },
       "intervals": [
         7200.0
@@ -292,7 +292,7 @@
         "edge_ids": "f67df167ed40df6e99ae9654b38604ecdb1b4c74a3780ae66bb9ba4d72e5da9a",
         "edges": {
           "count": 10701,
-          "sha256": "1ae7fda9163c8fb52821c47ba33e2e404579370aab877843686eab9cca5f0083"
+          "sha256": "12207435c2b37bee60dc05ff5d2662c161fd3c7ed3b182514e49435230d3f893"
         },
         "kinds": {
           "affect_state": 1528,
@@ -305,7 +305,7 @@
         "node_ids": "52acc8528860724be14198f0cdbedaee0de2589d081b8183f6d3f24f167ba74c",
         "nodes": {
           "count": 4590,
-          "sha256": "447669758c71c6c96b2c65abe9f33dbd274fb1ed44dc3177f424aa968fd30004"
+          "sha256": "68d2eb71e65d874e3f4004e461eaa12d4d57da7d861b54de50565641d828d380"
         },
         "relations": {
           "contains": 1528,
@@ -317,23 +317,23 @@
           "received_by": 1528,
           "sent": 1528
         },
-        "segment_root": "sha256:fcde966db13072d52a8b011cb59a2e6b38a76f2b678d7f33baaf852d532a2f8b"
+        "segment_root": "sha256:cc90716141785d1f025b3b19c05e50d3a31d2a9cff2f751609102c705d95ecbb"
       },
       "projection": {
-        "configuration": "sha256:2d97c31b2bd648bcc606f4e6fc331229c8ac07bc96035d7d54151e8749be8f2c",
+        "configuration": "sha256:3df8c21dd0421e83edf1607755160f73be44a1b08759c1f30474db210ad76da3",
         "conversations": {
           "count": 3,
           "sha256": "3ae387edbec8faaa46d5750fcb486fea66b2a2547bcb3b4122417b1dd9ca6185"
         },
         "creator": "e08daab2d52c28f2077cfd74f13a7c9bab7fb4064d78ef349738b49534c9e555",
-        "document": "1b8326cd6ee910a9485d168618f500185c3e42ff1d5bd50a79a3295fe5075377",
-        "graph": "sha256:fcde966db13072d52a8b011cb59a2e6b38a76f2b678d7f33baaf852d532a2f8b",
-        "identity": "sha256:383f08543c0cdcdbb460692c91edff39f402b32e7556a1f046866a6a86f18cf1",
+        "document": "313fa31d897b3a70753d44edf7ee1999dd04d28c7c4119af088280d05140d321",
+        "graph": "sha256:cc90716141785d1f025b3b19c05e50d3a31d2a9cff2f751609102c705d95ecbb",
+        "identity": "sha256:d9302ea825e6d3e1fde5f6248fe93162d2b0ad62f50a0152c0403eb1ed8d724b",
         "messages": {
           "count": 1528,
-          "sha256": "8cdf3be876e93c5cd9d8ead8fa82607b0d09a4f6f75eeb367d2e1a2ce5627476"
+          "sha256": "ecb92a45bf511154882e32202c6901761ba3dd4cf833d2bea895615bcc5e40e5"
         },
-        "projection": "sha256:43d9f051c53aa53fda303d2719bffc14e725a457213fb01713e1bff5711b5889",
+        "projection": "sha256:6daf40b159d549643f1e1a87ce62241defd34efa7e03f30e1816761d946f605a",
         "provenance": {
           "count": 3,
           "sha256": "91eb0ceaf1ba94d0274010a709bd39c626783611ec8cfe91c5438eb84214dd13"
@@ -349,7 +349,7 @@
       },
       "message_precedes": {
         "count": 1,
-        "sha256": "e0a400b9214e2d872f9b2d91cc44a219d6da4f7098322e821d24fb39ca501d38"
+        "sha256": "d9b71ae8b040994186514fca1b767ec6e07bcd5e4542dbf1b498926e0338b223"
       }
     },
     "timeline_intervals": {
@@ -366,12 +366,12 @@
   "base": "9de9d529c656a91343af51da40159ea79589379e",
   "bounded": {
     "degree": "8ed6497e97219decd564027d76140b631d7c408f019abca7fc46690545dd982e",
-    "incoming": "e148606e58b104f5d9a655583942f53c3c8fe7676ff68d61f6756c3d16352ba9",
-    "neighborhood": "e148606e58b104f5d9a655583942f53c3c8fe7676ff68d61f6756c3d16352ba9",
+    "incoming": "2b6878235a430103b650d7902565236b8d9da1865c2e2a75d4a16d9840dc77e2",
+    "neighborhood": "2b6878235a430103b650d7902565236b8d9da1865c2e2a75d4a16d9840dc77e2",
     "paths": "2508864395a81e16c7d237c46a3f02693acb331ae34c7f4e62d3b55494c4e78e",
     "undirected": "582b46994f4dcfb443ee37c0e47c23ba857be35c82a843cb10bd09b9d426e08f"
   },
-  "exchange": "4f2884939965216cf852b67b5d3e89e8194917493516c70455b54b8a9270647a",
+  "exchange": "2cdfbcacc98575c49e9a47f374842651b9abba0e8ce202de5c6f5f703da803ad",
   "pricing": {
     "counts": {
       "missing": 3,
@@ -384,7 +384,7 @@
   "sections": {
     "affect_edges": {
       "count": 266,
-      "sha256": "3b205626808715d4b46e5f490e8f0c0e45f90259333878a5db4028253fb78f51"
+      "sha256": "343d27f1a65cb63f866d996572f4f1a408ecd2482f03c75745b00b3b07f5fbb4"
     },
     "affects": {
       "count": 266,
@@ -392,7 +392,7 @@
     },
     "contains": {
       "count": 266,
-      "sha256": "ee035ff06ac1b64f47ddf53342a75f7824dcdeb863599e17337a9bf882b3ea89"
+      "sha256": "1fe4a2b3e19b013aeb3aeb17aae05a6a85e78665f2b2f96cc00a07d3b4650fd2"
     },
     "conversation_precedes": {
       "count": 2,
@@ -400,7 +400,7 @@
     },
     "cross_block": {
       "count": 1,
-      "sha256": "4abbd441b2a25a55da98eca1236340155b2f79856a04bfe2a528b0a2c95063b5"
+      "sha256": "2d9c6f9f20f9d5f11a4f6649842ef79772c3af0883ceb8e995bfd96d44c4dafc"
     },
     "engagement": {
       "count": 266,
@@ -408,16 +408,16 @@
     },
     "engagement_edges": {
       "count": 266,
-      "sha256": "122192d1de9985cafa9fd5e8ae79b10b631ea2f4856fffe65afe25fb1774e323"
+      "sha256": "a02bc9009c5599ab64ea42eca5052e06adc7425bd3eb2e36dc9ef54e5d9cb915"
     },
     "entities": "8eea65ff2365da29b49e5d2f45950d5f9e50138a4f9067f094b360a75650e9e8",
     "entity_edges": {
       "count": 68,
-      "sha256": "29ebb9bb30d0746c484ec575179e91b1b4aa554e0fb5d90f70c65c2acb56d637"
+      "sha256": "7d838c21156ebaaa26cbf2b19a1de9616879bc56fbf6cc8afd473aa22df05c51"
     },
     "message_precedes": {
       "count": 262,
-      "sha256": "8b42302b1a69f7697df1a326194497ba5368cc63af21af2404e38157c19d0f9c"
+      "sha256": "dcdfe4515144922e2b82506024aeb89c8789ca562c1e014b1fa1996d65a9aaad"
     },
     "participates_in": {
       "count": 8,
@@ -425,16 +425,16 @@
     },
     "received_by": {
       "count": 266,
-      "sha256": "fb700585cbf545079df7fec0da1b363b60651e493443fb6d295ea54774c8167e"
+      "sha256": "c2baa358e9d2044d43c175b97190de66d6f066326e95f3c623021030548b85a7"
     },
     "sent": {
       "count": 266,
-      "sha256": "e72742b96b0d9d6d53c7f4a2e8e82b51a087ca3eaf7740c8a09c6a4a2510b665"
+      "sha256": "43698ad023e313e2895fba3117b64455dc9de07ffea787087f22b259da469b1e"
     },
-    "sequence": "ff35cc30b31a7602d26e697baa52e03c3bad77073836d7da51f3e17ecee98714",
+    "sequence": "56c8465101f015f52b07d531bb6cd7e10fc8c183944fc23440f7a1e9a210a1ff",
     "topic_edges": {
       "count": 201,
-      "sha256": "edf2ef001736a2812d4d480e11dc93b2e6cd5509103e7afc66892a5f101ba797"
+      "sha256": "7e537383fc58be3973186bfd26123f900a4a7e5a2b9d155b4ef7482e7a0d1a41"
     },
     "topics": "2726cabb69fcd263b0868049fa08aa20d96982f8f0abb6c79f2a9dd727bc3675"
   }

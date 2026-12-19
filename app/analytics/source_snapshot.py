@@ -69,6 +69,7 @@ class SourceCatalog:
     identity_proof: object | None = field(default=None, repr=False, compare=False)
     load_append: Callable[[str, int, str, str], dict | None] | None = field(default=None, repr=False, compare=False)
 
+    load_header: Callable[[str], dict | None] | None = field(default=None, repr=False, compare=False)
     question_db: object | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -140,7 +141,7 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
     return CanonicalIdentity(revision, 'sha256:' + account_hash.hexdigest()), digests, message_count
 
 
-def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda: None):
+def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda: None, header_only=False):
     row = db.execute("""SELECT platform_user_id,display_name FROM account_chats
         WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""",
         (account_id, conversation_id)).fetchone()
@@ -148,7 +149,7 @@ def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda
         return None
     messages = []
     kind_column = message_kind_column(db)
-    for index, item in enumerate(db.execute(f"""SELECT message_id,text,sent_at,direction,{kind_column}
+    for index, item in enumerate(() if header_only else db.execute(f"""SELECT message_id,text,sent_at,direction,{kind_column}
         FROM account_messages WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
         ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""",
         (account_id, conversation_id))):
