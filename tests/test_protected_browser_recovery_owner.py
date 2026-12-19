@@ -13,7 +13,7 @@ from app.persistence.protected_browser_recovery import ProtectedBrowserRecoverie
 from app.security.hosted_grants import HostedGrantUnavailable
 from app.security.protected_browser_recovery import authentication_request
 from test_installation_authority_recovery_client import response_for, wire_time
-from test_installation_authority_recovery_owner import installed, journal, reserve, allow
+from test_installation_authority_recovery_owner import installed, installed_seeds, journal, reserve, allow
 from test_protected_browser_recovery_client import ceremony_response, auth_response, CHILD, PREVIOUS, EXPIRY
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]

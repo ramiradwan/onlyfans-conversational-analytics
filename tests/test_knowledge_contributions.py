@@ -36,8 +36,8 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PROFILE = Path(__file__).resolve().parents[1] / 'shared/nlp/v2/fixtures/joint-profile.json'
 
 
-def make_data(tmp_path, now=NOW, *, fixture=None):
-    f = fixture if fixture is not None else make_fixture(tmp_path, conversations=1, messages=2, now=now)
+def make_data(tmp_path, now=NOW, *, fixture=None, schema=()):
+    f = fixture if fixture is not None else make_fixture(tmp_path, conversations=1, messages=2, now=now, schema=schema)
     profile = read_profile(PROFILE.read_bytes())
     policy = RuntimePolicy(AuthContext('principal', ACCOUNT, 'creator'), AuthorizationEpoch(1),
         identity_authority=IdentityAccountAuthority('organization', 'installation', 'key', 'jkt', (), ()))
@@ -83,21 +83,21 @@ def data(tmp_path):
 
 
 @pytest.fixture
-def current_data(tmp_path):
+def current_data(tmp_path, analytics_schema):
     # The default runtime measures retention on the wall clock, so the sources are dated from it too.
-    yield from make_data(tmp_path, datetime.now(timezone.utc))
+    yield from make_data(tmp_path, datetime.now(timezone.utc), schema=analytics_schema)
 
 
 @pytest.fixture
-def fractional_data(tmp_path):
+def fractional_data(tmp_path, analytics_schema):
     now = datetime.now(timezone.utc).replace(microsecond=250) - timedelta(seconds=1)
-    yield from make_data(tmp_path, now)
+    yield from make_data(tmp_path, now, schema=analytics_schema)
 
 
 @pytest.fixture
-def late_fraction_data(tmp_path):
+def late_fraction_data(tmp_path, analytics_schema):
     now = datetime.now(timezone.utc).replace(microsecond=999999) - timedelta(seconds=1)
-    yield from make_data(tmp_path, now)
+    yield from make_data(tmp_path, now, schema=analytics_schema)
 
 
 def create(data):
