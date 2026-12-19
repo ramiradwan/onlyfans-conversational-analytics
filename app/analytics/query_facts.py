@@ -65,7 +65,8 @@ def capture_questions(db, account, chat, fact, check):
             version = _transaction_message(account, location, row).reference().source_version_digest
         except ValidationError:
             pass
-        sources[message_ref(account, chat, row[9])] = (kind, role, row[10], version)
+        sources[message_ref(account, chat, row[9])] = (
+            row[7], row[8], row[9], (kind, role, row[10], version))
     return coverage, tuple(sources[item.enrichment.message_ref] for item, _ in fact.rows)
 
 

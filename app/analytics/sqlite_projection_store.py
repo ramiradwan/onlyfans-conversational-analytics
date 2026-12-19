@@ -382,7 +382,8 @@ class SQLiteAnalyticsProjectionStore:
                 return
             raw = connection.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? "
                                      "AND creator_account_id=?", (generation, partition)).fetchone()
-            model = read_projection_model(raw["document_json"])
+            from app.analytics.graph_analysis_versions import hydrate
+            model = hydrate(connection, generation, read_projection_model(raw["document_json"]))
             reuse_outputs = compatible_outputs(model)
             if not any(reuse_outputs):
                 yield None
@@ -395,6 +396,8 @@ class SQLiteAnalyticsProjectionStore:
                 return (read_verified_conversation(connection, generation, item, descriptors, check, materialize=False)
                         if item is not None else None)
 
+            read.generation = generation
+            read.metrics = metrics
             yield read, reuse_outputs
 
     def predecessor_update_reuse_prepared(
@@ -831,6 +834,7 @@ class SQLiteAnalyticsProjectionStore:
             expected_revision = (
                 None if active is None else int(active["canonical_revision"])
             )
+            row_layout = analysis and connection.execute("PRAGMA user_version").fetchone()[0] >= 46
             layout_column = ", graph_layout" if analysis else ""
             layout_value = ", 'analysis'" if analysis else ""
             connection.execute(
@@ -892,7 +896,7 @@ class SQLiteAnalyticsProjectionStore:
                     projection.pipeline_config_digest,
                     projection.projection_digest,
                     projection_storage_document(
-                        projection,
+                        projection.model_copy(update={"conversation_metrics": []}) if row_layout else projection,
                         compact_enrichments=analysis,
                         check=lambda: check_cancelled(cancellation_check),
                     ),
@@ -907,7 +911,7 @@ class SQLiteAnalyticsProjectionStore:
         )
         with writer.lease_session():
             if analysis:
-                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check)
+                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check, artifact.changes)
             else:
                 writer._replace_validated_records(safe_nodes, safe_edges)
             writer.write_stats(
@@ -1313,7 +1317,8 @@ class SQLiteAnalyticsProjectionStore:
                 return False
             raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=?",
                              (row["generation_id"],)).fetchone()
-            projection = read_projection_model(raw[0])
+            from app.analytics.graph_analysis_versions import hydrate
+            projection = hydrate(db, row["generation_id"], read_projection_model(raw[0]))
             first = projection.creator_metrics.active_from
             if not self._startup_retention_valid(first, self._retention_clock):
                 return False
@@ -1513,7 +1518,12 @@ class SQLiteAnalyticsProjectionStore:
         eligible_rows = """
             FROM projection_generations
             WHERE creator_account_id=? AND status='retired' AND (
-                validated_at IS NULL OR generation_id NOT IN (
+                validated_at IS NULL OR EXISTS(
+                    SELECT 1 FROM projection_generations live WHERE live.creator_account_id=projection_generations.creator_account_id
+                      AND live.status='active'
+                      AND (json_extract(live.canonical_high_water_json,'$.cut[9]') >
+                           coalesce(json_extract(projection_generations.canonical_high_water_json,'$.cut[9]'),0))
+                ) OR generation_id NOT IN (
                     SELECT generation_id FROM projection_generations
                     WHERE creator_account_id=? AND status='retired' AND validated_at IS NOT NULL
                     ORDER BY COALESCE(retired_at, started_at) DESC, generation_id DESC LIMIT ?
@@ -1835,6 +1845,13 @@ class SQLiteAnalyticsProjectionStore:
             )
             if updated.rowcount != 1:
                 raise ProjectionReconciliationError("local activation CAS failed")
+            if receipt_clause and connection.execute("PRAGMA user_version").fetchone()[0] >= 46:
+                from app.analytics.validation_receipt import content_stamp
+                stamp = content_stamp(connection)
+                if stamp is None:
+                    raise ProjectionReconciliationError("activation guards changed")
+                connection.execute("UPDATE projection_generations SET startup_receipt=? WHERE generation_id=?",
+                    (publication_receipt(connection, stamp, reused.binding), generation_id))
             from app.core.lifecycle_receipts import stage
             stage(connection, "activation_commit", account_id=creator_account_id,
                   canonical_revision=canonical_identity.revision, generation_id=generation_id,
@@ -2228,6 +2245,10 @@ def _materialize_verified_projection(db, generation, check):
                      (generation_id, account)).fetchone()
     projection = read_projection_model(raw["document_json"])
     if "graph_layout" in generation.keys() and generation["graph_layout"] == "analysis":
+        if db.execute("PRAGMA user_version").fetchone()[0] < 46:
+            return recompute_generation(db, generation_id, check=check)["projection"]
+        from app.analytics.graph_analysis_versions import hydrate
+        projection = hydrate(db, generation_id, projection)
         descriptors = descriptor_values(item.model_dump(mode="json") for item in projection.analyzers)
         messages = []
         for metrics in projection.conversation_metrics:

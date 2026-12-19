@@ -3,6 +3,7 @@
 - Status: accepted
 - Amended: 2026-12-14 (independent findings in the existing analytics store).
 - Amended: 2026-12-18 (serve analytics as of the published revision).
+- Amended: 2026-12-19 (version individual analytics facts and their dependencies).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -142,6 +143,18 @@ A newer removal blocks the affected conversation and account aggregates until a 
 Ordinary ingestion rejects conflicting text. After a direct edit, counts, shares and topics can lag until the next publication, as they can after an append. A source excerpt, displayed spelling, supporting message or preview must match the exact version behind the fact when read. Omit or refuse a mismatched quotation. Validate displayed spellings even when their sources fall outside the evidence page. Bind quotations to their publication. Later arrivals do not occupy places in a saved conversation neighborhood. Check the selected messages against their original versions before displaying them. Current canonical content cannot supplement an older answer.
 
 The analytics store keeps classifications, coverage and source bindings with the generation's existing analysis blocks. Report metadata carries the source fence. No canonical change record or queue acknowledgement establishes a message version.
+
+### 2026-12-19 Message versions within analytics publications
+
+This amendment replaces the block selection in the preceding amendment. The generation, completed witness, read fences, startup verification and retention rules still apply. The generation binds the canonical snapshot and immutable account summary. Conversation metrics and coverage belong to separately versioned rows. A message owns its mentions, lookup routes, classification and evidence binding. The concept dictionary is shared by reference. No message text is copied.
+
+Migration 0046 retires the old built-in selections. They lack the winning stream coordinates needed to reproduce historical order. The next publication rebuilds from canonical history. Caller-owned graph records and independently published findings retain their existing lifecycles. Earlier backups are still verified against their original representation.
+
+The physical key uses the account and conversation references, exact UTC time and message ID. Keep the winning stream epoch, winning source sequence and final ID tie breaker that were observed at publication. The conversation key preserves canonical iteration order. Reconstruct source positions from signed differences. The stored timestamp order can differ from chronological order within a second. A move replaces the relationships at both ends. The reply delay starts at the last inbound message before the reply. Count delay observations by base-64 prefix in microseconds, including the full supported datetime range. Read both middle ranks. Preserve the existing order and rounding of floating point operations.
+
+Publication sequence numbers are local to the analytics store. A reader uses its generation's selection for every query. A committed interval includes its start and excludes its end. Only a candidate sees its own empty intervals and proposed closures over its base. The writer verifies that selection in full. Activation checks the witness and expected predecessor, then closes and opens the changed intervals in the transaction that changes the active generation. A partial unique index admits one open version per key. A failed transaction leaves the previous selection intact.
+
+Deleting a generation releases its pending rows. Collect a version when the last publication or unfinished candidate whose basis falls in its interval leaves. This includes open intervals when expiry replaces a publication with an empty generation. A removal fence excludes superseded rollback copies. Evidence still requires the exact source version. A missing proof, damaged selection or changed store cannot authorize reuse.
 
 ## Consequences
 

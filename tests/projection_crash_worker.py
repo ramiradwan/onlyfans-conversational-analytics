@@ -30,8 +30,13 @@ def main() -> None:
             return None
         return canonical_identity(history_source.account_read_model(account_id))
 
+    activated = False
+
     def terminate(observed: str, generation_id: str) -> None:
+        nonlocal activated
         del generation_id
+        if observed == 'activated':
+            activated = True
         if observed == stage:
             os._exit(91)
 
@@ -49,6 +54,15 @@ def main() -> None:
     from tests.continuous_analytics_fixture import ACCOUNT, NOW, OwnedGraphProjector
 
     incremental = '--retained-analysis' in sys.argv
+    if incremental and stage == 'collected':
+        collect = store.collect_garbage
+
+        def finish_collection(partition):
+            collect(partition)
+            if activated:
+                terminate('collected', '')
+
+        store.collect_garbage = finish_collection
     clock = {'clock': lambda: NOW} if incremental else {}
     AnalyticsPipeline(
         history_source,

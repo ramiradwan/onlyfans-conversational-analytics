@@ -1,9 +1,11 @@
 """Recompute generation identity from selected analysis facts."""
 
 from collections import Counter
+from datetime import timedelta
 from hashlib import sha256
 from statistics import mean
 
+from app.analytics import graph_analysis_versions as versions
 from app.analytics.graph_analysis_facts import (
     BLOCK_BYTES, BLOCK_MESSAGES, EDGE, NODE, GraphHashes, HashBudgetExceeded, binary, block_hasher, checked_mentions, decode_fact,
     decode_message_row, descriptor_values, expanded_message, fact_payload, fact_values, header_records, instant,
@@ -97,6 +99,61 @@ def _verify_block(db, selected, metrics, projection, descriptors, header_nodes, 
     return messages, previous
 
 
+def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, graph, check, decode):
+    account, chat = metrics.account_ref, binary(metrics.conversation_ref)
+    header = db.execute("""SELECT * FROM selected_analysis_metrics WHERE generation_id=?
+        AND creator_account_id=? AND conversation_ref=?""", (generation, account, chat)).fetchone()
+    _require(header and header["participant_ref"] == binary(metrics.participant_ref)
+             and header["conversation_prefix"] == prefix(header_nodes[2].node_id)
+             and header["participant_prefix"] == prefix(header_nodes[1].node_id)
+             and header["started_at"] == timestamp(metrics.started_at), "analysis_metrics_binding_invalid")
+    endpoints = {node.node_id for node in header_nodes}
+    messages, delays = [], []
+    previous = None
+    ordinal = -1
+    links = iter(db.execute("""SELECT target,predecessor,elapsed,response,prefix FROM selected_analysis_relationships
+        WHERE generation_id=? AND creator_account_id=? AND conversation_ref=? AND kind=0 ORDER BY target""",
+        (generation, account, chat)))
+    expected = []
+    for row in versions.message_rows(db, generation, account, chat):
+        check()
+        ordinal += 1 + row["skipped"]
+        mentions = versions.read_mentions(db, row["row_id"], account)
+        item = decode(metrics, descriptors, decode_message_row(row, ordinal), mentions, len(messages))
+        message = item.enrichment
+        _require(message.sent_at > cutoff, "analysis_source_time_invalid")
+        nodes, edges = expanded_message(account, metrics, item, previous)
+        routes = [route[1:] for route in _required_lookup_routes(0, nodes, edges)]
+        stored = [tuple(r) for r in db.execute("""SELECT family,selector,prefix FROM analysis_lookup
+            WHERE fact_id=? ORDER BY family,selector LIMIT ?""", (row["row_id"], len(routes)+1))]
+        _require(stored == routes, "analysis_lookup_coverage_invalid")
+        graph.add(nodes, edges, endpoints | ({previous[0]} if previous is not None else set()))
+        if previous:
+            before = messages[-1]
+            elapsed = (message.sent_at - before.sent_at) // timedelta(microseconds=1)
+            reply = before.direction.value == 'inbound' and message.direction.value == 'outbound'
+            expected.append((row["message_ref"], binary(before.message_ref), elapsed, int(reply), prefix(edges[-1].edge_id)))
+            if reply:
+                delays.append(elapsed)
+        previous = (nodes[0].node_id, nodes[0].occurred_at)
+        messages.append(message)
+    _require(sorted(expected) == [tuple(r) for r in links], "analysis_adjacency_invalid")
+    _require(str(sum(delays)) == header["response_ticks"], "analysis_response_total_invalid")
+    ranks = Counter()
+    for value, count in Counter(delays).items():
+        for level in range(11):
+            ranks[level, value // (64 ** (10 - level))] += count
+    stored_ranks = {(level, bucket): n for level, bucket, n in db.execute("""
+        SELECT level,bucket,samples FROM selected_analysis_ranks
+        WHERE generation_id=? AND creator_account_id=? AND conversation_ref=?""", (generation, account, chat))}
+    _require(stored_ranks == ranks, "analysis_rank_invalid")
+    if delays:
+        delays.sort()
+        _require(versions.middle(db, generation, account, chat, len(delays)) ==
+                 (delays[(len(delays)-1)//2], delays[len(delays)//2]), "analysis_median_invalid")
+    return messages
+
+
 def _verify_content(db, generation_id, projection, graph, check, *, materialize_projection):
     account = projection.account_ref
     metrics_rows = projection.conversation_metrics
@@ -104,7 +161,15 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
              and all(item.account_ref == account for item in metrics_rows), "analysis_metrics_binding_invalid")
     graph.add([creator_node(account)], [], set())
     descriptors = descriptor_values(item.model_dump(mode="json") for item in projection.analyzers)
-    selected = iter(db.execute(_SELECTED, (generation_id,)))
+    current = db.execute("PRAGMA user_version").fetchone()[0] >= 46
+    if current:
+        from app.analytics.historical_derivation import published_cutoff
+        bound = db.execute("""SELECT retention_cutoff FROM analysis_publications
+            WHERE generation_id=? AND creator_account_id=?""", (generation_id, account)).fetchone()
+        _require(bound, "analysis_publication_invalid")
+        cutoff = instant(bound[0])
+        _require(published_cutoff(projection.pipeline_revision) in (None, cutoff), "analysis_cutoff_invalid")
+    selected = iter(()) if current else iter(db.execute(_SELECTED, (generation_id,)))
     selection = selection_hasher(generation_id, account)
     block = next(selected, None)
     enrichments, components = [], []
@@ -117,6 +182,10 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         positions, block_ordinal, metric_inputs = 0, 0, []
         source_ordinals, message_refs = set(), set()
         digest = sha256()
+        if current:
+            batches = [_verify_rows(db, generation_id, metrics, cutoff, descriptors, nodes, graph, check, decode)]
+        else:
+            batches = []
         while block is not None and block["conversation_ordinal"] == ordinal:
             check()
             candidate = (block["input_digest"], block["retention_cutoff"])
@@ -129,6 +198,12 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
             messages, previous = _verify_block(
                 db, block, metrics, projection, descriptors, nodes, previous, graph, check, decode,
             )
+            positions += len(messages)
+            batches.append(messages)
+            block_ordinal += 1
+            block = next(selected, None)
+        positions = 0
+        for messages in batches:
             for message in messages:
                 key = (message.sent_at, message.source_ordinal)
                 _require((last_order is None or last_order < key) and message.source_ordinal not in source_ordinals
@@ -147,9 +222,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                 confidence[2][message.engagement.confidence] += 1
             if materialize_projection:
                 enrichments.extend(messages)
-            block_ordinal += 1
-            block = next(selected, None)
-        _require(block_ordinal > 0 and positions == metrics.message_count
+        _require(positions > 0 and positions == metrics.message_count
                  and metrics == build_conversation_metrics_from_bound_values(
                      account, metrics.conversation_ref, metrics.participant_ref, metrics.unread_count, metric_inputs,
                  ), "analysis_conversation_metrics_invalid")
@@ -166,15 +239,34 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                  and analyzer.mean_confidence == (round(mean(samples.elements()), 6) if samples else None),
                  "analysis_provenance_invalid")
 
+    timeline = []
     for participant, group in participant_timelines(metrics_rows):
         endpoints = {header_records(item)[0][2].node_id for item in group}
         for edge in conversation_timeline(account, participant, group):
             check()
             graph.add([], [edge], endpoints)
+            if current:
+                timeline.append(prefix(edge.edge_id))
+    if current:
+        _require(db.execute("SELECT 1 FROM analysis_publications WHERE generation_id=? AND creator_account_id=?",
+                            (generation_id, account)).fetchone(), "analysis_publication_missing")
+        links = [tuple(row) for row in db.execute("""SELECT conversation_ref,kind,target,predecessor,elapsed,response,prefix
+            FROM selected_analysis_relationships WHERE generation_id=? AND kind=1""", (generation_id,))]
+        expected = [versions.relationship(account, binary(ref), 1, ref, prev, elapsed, 0, owner)
+                    for ref, (prev, elapsed, owner) in versions.timelines(metrics_rows)]
+        _require(sorted(links) == sorted(expected) and sorted(timeline) == sorted(row[-1] for row in links),
+                 "analysis_timeline_invalid")
+        for table in ("messages", "relationships", "ranks"):
+            _require(not db.execute(f"""SELECT 1 FROM selected_analysis_{table} r
+                WHERE generation_id=? AND NOT EXISTS(SELECT 1 FROM selected_analysis_metrics h
+                    WHERE h.generation_id=? AND h.conversation_ref=r.conversation_ref) LIMIT 1""",
+                (generation_id, generation_id)).fetchone(), "analysis_generation_coverage_invalid")
+        selection = None
     projection_digest = projection_digest_from_components(projection, components, check=check)
     if materialize_projection:
         projection = projection.model_copy(update={"message_enrichments": enrichments})
-    return projection, projection_digest, selection.digest()
+    return projection, projection_digest, (versions.selection_digest(db, generation_id, account, check)
+                                             if current else selection.digest())
 
 
 def verify_analysis(db, generation, projection_row, check, *, materialize_graph, materialize_projection):
@@ -184,6 +276,7 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
     from app.analytics.projection_verification import read_projection_model
 
     header = read_projection_model(projection_row["document_json"])
+    header = versions.hydrate(db, generation_id, header)
     _require(header.account_ref == account and header.graph.account_ref == account
              and header.graph.source_revision == header.source_revision
              and not header.message_enrichments and len(header.analyzers) == 3

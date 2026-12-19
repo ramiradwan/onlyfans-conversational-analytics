@@ -46,7 +46,7 @@ _CAPACITY = {
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),

@@ -847,7 +847,7 @@ class AnalyticsPipeline:
     ) -> RebuildArtifact | AnalysisArtifact:
         check_cancelled(cancellation_check)
         if self._uses_analysis_facts:
-            facts, enrichments, conversation_metrics, nodes = build_analysis(
+            facts, enrichments, conversation_metrics, nodes, changes = build_analysis(
                 self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check, _REUSE_ANALYSIS.get(),
             )
             edges = None
@@ -917,10 +917,10 @@ class AnalyticsPipeline:
         projection = projection.model_copy(update={"pipeline_identity_digest": pipeline_identity_digest(projection)})
         check = lambda: check_cancelled(cancellation_check)
         if self._uses_analysis_facts:
-            artifact = AnalysisArtifact(projection, nodes, facts)
+            artifact = AnalysisArtifact(projection, nodes, facts, changes)
             projection = projection.model_copy(update={"projection_digest": artifact.projection_digest(check=check)})
             check()
-            return AnalysisArtifact(projection, nodes, facts)
+            return AnalysisArtifact(projection, nodes, facts, changes)
         from app.analytics.projection_encoding import projection_digest
 
         projection = projection.model_copy(update={

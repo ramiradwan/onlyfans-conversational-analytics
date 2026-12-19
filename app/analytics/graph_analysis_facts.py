@@ -1,4 +1,4 @@
-"""Typed analysis blocks for selected generations."""
+"""Typed analysis facts for selected publications."""
 
 from collections import Counter, defaultdict
 from contextlib import nullcontext
@@ -99,8 +99,10 @@ class AnalysisConversation:
     input_digest: bytes
     cutoff: str
     rows: tuple[tuple[_OrderedAnalysisInput, bytes], ...]
-    reusable_blocks: tuple[tuple[bytes, int], ...] = ()
     questions: tuple | None = None
+    chat: str = ""
+    sources: tuple = ()
+    response_ticks: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +122,7 @@ class AnalysisArtifact:
     projection: AnalyticsProjection
     graph: AnalysisGraph
     facts: tuple[AnalysisConversation, ...]
+    changes: object
 
     def projection_digest(self, *, check):
         from app.analytics.projection_encoding import enrichment_digest_components, projection_digest_from_components
@@ -215,11 +218,18 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
         predecessor = opener(account_id, pipeline.reusable_analysis_outputs, check)
     else:
         predecessor = nullcontext()
+    from app.analytics.graph_analysis_versions import Changes
+    plan = Changes(timestamp(cutoff))
     with predecessor as binding:
         load_previous, reuse_outputs = binding or (None, (False,) * 3)
+        missing = dict(load_previous.metrics) if load_previous else {}
+        if load_previous:
+            plan.parent = load_previous.generation
         for chat in sorted(snapshot.digests if catalog else snapshot.conversations):
             check()
             previous = load_previous(conversation_ref(account_id, chat)) if load_previous is not None else None
+            if previous:
+                missing.pop(previous.metrics.conversation_ref)
             if (catalog and previous is not None and all(reuse_outputs)
                     and previous.input_digest == binary(snapshot.digests[chat])
                     and previous.metrics.started_at > cutoff >= instant(previous.cutoff)):
@@ -234,6 +244,8 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                         cancellation_check=cancellation,
                     )
                     if not conversations:
+                        if previous:
+                            plan.visit(previous, None)
                         continue
                     conversation = conversations[0]
                     content = (snapshot.digests[chat] if catalog
@@ -244,10 +256,16 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                 from app.analytics.query_facts import capture_questions
                 fact = replace(fact, questions=capture_questions(
                     snapshot.question_db, account_id, chat, fact, check))
+            fact = replace(fact, chat=chat)
+            plan.visit(previous, fact, reuse=all(reuse_outputs))
             facts.append(fact)
             findings.extend(item.enrichment for item, _ in fact.rows)
             metrics.append(fact.metrics)
-    return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check)
+        for ref in missing:
+            check()
+            plan.visit(load_previous(ref), None)
+        plan.participants(partition, load_previous.metrics.values() if load_previous else (), metrics)
+    return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check), plan
 
 
 def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, previous, reuse_outputs):
@@ -274,21 +292,7 @@ def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, pr
     item, digest = tail.rows[0]
     rows = previous.rows + ((replace(item, position=count), digest),)
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    blocks = _reusable_prefix_blocks(previous.reusable_blocks, count, len(rows))
-    return replace(tail, metrics=metrics, rows=rows, reusable_blocks=blocks)
-
-
-def _reusable_prefix_blocks(blocks, verified_count, row_count):
-    reusable = []
-    end = 0
-    for identity, count in blocks:
-        end += count
-        if end > verified_count:
-            break
-        if end == verified_count and end < row_count and count < BLOCK_MESSAGES:
-            break
-        reusable.append((identity, count))
-    return tuple(reusable)
+    return replace(tail, metrics=metrics, rows=rows, sources=previous.sources + tail.sources)
 
 
 def _bounded_candidate_graph(partition, facts, metrics, check):
@@ -329,17 +333,13 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
         check_cancelled(cancellation)
         reference = message_ref(account, chat, message.message_id)
         document = message.model_dump(mode='json')
+        document.pop('source_ordinal')
         digest = sha256(encoded(document).encode()).digest()
         inputs.append((reference, digest, len(message.text)))
         position = prior.get(reference)
         if position is not None:
             item, old_digest = previous_rows[position]
-            if item.enrichment.source_ordinal != message.source_ordinal:
-                document['source_ordinal'] = item.enrichment.source_ordinal
-                same = sha256(encoded(document).encode()).digest() == old_digest
-            else:
-                same = digest == old_digest
-            position = position if same else None
+            position = position if digest == old_digest else None
         matched.append(position)
 
     stage = pipeline.enrichment
@@ -363,7 +363,7 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
         if position == verified_prefix and matched[position] == position:
             old_item, old_digest = previous_rows[position]
             old = old_item.enrichment
-            if (digest == old_digest and length == old_item.character_count
+            if (message.source_ordinal == old.source_ordinal and digest == old_digest and length == old_item.character_count
                     and sentiment is old.sentiment and topics is old.topic_entities and engagement is old.engagement):
                 rows.append(previous_rows[position])
                 verified_prefix += 1
@@ -373,8 +373,8 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
             direction=message.direction, sentiment=sentiment, topic_entities=topics, engagement=engagement)
         rows.append((_OrderedAnalysisInput(result, length, position), digest))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    blocks = _reusable_prefix_blocks(previous.reusable_blocks, verified_prefix, len(rows)) if previous else ()
-    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows), blocks)
+    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows), chat=chat,
+        sources=tuple((0, 0, m.message_id, None) for m in ordered))
 
 
 def _same_context(matched, index, position, previous_count, policy):
@@ -471,126 +471,9 @@ def lookup_entries(nodes, edges):
                 yield family, selector, prefix(reference)
 
 
-def _blocks(conversation, check, *, first=0, stop=None):
-    block, size = [], 0
-    for index in range(first, len(conversation.rows) if stop is None else stop):
-        item, input_digest = conversation.rows[index]
-        check()
-        row, mentions = encode_fact(item, input_digest)
-        payload = fact_payload(row, mentions)
-        if len(payload) > BLOCK_BYTES:
-            raise ValueError("analysis_message_exceeds_block_budget")
-        if len(block) == BLOCK_MESSAGES or size + len(payload) > BLOCK_BYTES:
-            yield block
-            block, size = [], 0
-        block.append((item, row, mentions, payload))
-        size += len(payload)
-    yield block
-
-
-def _block_write_plan(conversation, config, check):
-    first = 0
-    for identity, count in conversation.reusable_blocks:
-        check()
-        yield first, count, identity, None
-        first += count
-    if first < len(conversation.rows):
-        for block in _blocks(conversation, check, first=first):
-            digest = block_hasher(conversation.metrics, config)
-            for _, _, _, payload in block:
-                digest.update(payload)
-            yield first, len(block), digest.digest(), block
-            first += len(block)
-
-
-def write_analysis(writer, conversations, config, check):
-    account, generation = writer.partition_key, writer.generation_id
-    selection = selection_hasher(generation, account)
-    with writer._owned_transaction() as db:
-        published_questions = db.execute("PRAGMA user_version").fetchone()[0] >= 45
-    for ordinal, conversation in enumerate(conversations):
-        metrics = conversation.metrics
-        if metrics.account_ref != account:
-            raise ValueError("analysis_account_mismatch")
-        cref = binary(metrics.conversation_ref)
-        participant = binary(metrics.participant_ref)
-        for block_ordinal, (first_sequence, count, identity, block) in enumerate(
-            _block_write_plan(conversation, config, check)
-        ):
-            check()
-            questions = None
-            if published_questions and conversation.questions is not None:
-                coverage, messages = conversation.questions
-                questions = encoded([coverage, messages[first_sequence:first_sequence + count]])
-            selection.update(fact_payload(
-                (cref, ordinal, participant, conversation.input_digest, conversation.cutoff,
-                 block_ordinal, first_sequence), (identity,),
-            ))
-            if questions:
-                selection.update(questions.encode())
-            with writer._owned_transaction() as db:
-                existing = db.execute(
-                    "SELECT block_id FROM analysis_blocks WHERE creator_account_id=? AND digest=?",
-                    (account, identity),
-                ).fetchone()
-                if existing is None:
-                    if block is None:
-                        # Re-encode the slice if its predecessor was reclaimed.
-                        block = next(_blocks(conversation, check, first=first_sequence, stop=first_sequence + count))
-                    block_id = db.execute(
-                        """INSERT INTO analysis_blocks(owner_generation,creator_account_id,conversation_ref,
-                               digest,schema_version,message_count,mention_count,fact_bytes,first_sent_at,last_sent_at)
-                           VALUES (?,?,?,?,1,?,?,?,?,?)""",
-                        (generation, account, cref, identity, len(block), sum(len(x[2]) for x in block),
-                         sum(len(x[3]) for x in block), block[0][1][2] if block else None,
-                         block[-1][1][2] if block else None),
-                    ).lastrowid
-                    _insert_block(db, block_id, block, generation, account, metrics, check)
-                else:
-                    block_id = existing[0]
-                values = (generation, account, cref, ordinal, participant,
-                     prefix(stable_node_id(account, GraphNodeKind.CONVERSATION, metrics.conversation_ref)),
-                     prefix(stable_node_id(account, GraphNodeKind.PARTICIPANT, metrics.participant_ref)),
-                     timestamp(metrics.started_at), conversation.input_digest, conversation.cutoff,
-                     block_ordinal, first_sequence, block_id)
-                if published_questions:
-                    values += (questions,)
-                db.execute("INSERT INTO generation_analysis_blocks VALUES (" +
-                           ",".join("?" for _ in values) + ")", values)
-    with writer._owned_transaction() as db:
-        db.execute("UPDATE projection_generations SET analysis_selection_digest=? WHERE generation_id=?",
-                   (selection.digest(), generation))
-
-
-def _insert_block(db, block_id, block, generation, account, metrics, check):
-    previous = None
-    db.executemany("INSERT INTO analysis_messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   ((block_id, slot, *row) for slot, (_, row, _, _) in enumerate(block)))
-    routes = []
-    for slot, (item, _, mentions, _) in enumerate(block):
-        check()
-        for kind, ordinal, ref, taxonomy, label, confidence, evidence in mentions:
-            existing = db.execute(
-                """SELECT concept_id,taxonomy_or_type,label FROM analysis_concepts
-                   WHERE creator_account_id=? AND kind=? AND reference=?""", (account, kind, ref),
-            ).fetchone()
-            if existing is not None:
-                if (existing[1], existing[2]) != (taxonomy, label):
-                    raise ValueError("analysis_concept_collision")
-                concept = existing[0]
-            else:
-                identity = stable_node_id(account, GraphNodeKind.TOPIC if kind == TOPIC else GraphNodeKind.ENTITY,
-                                          opaque("t1" if kind == TOPIC else "x1", ref))
-                concept = db.execute(
-                    "INSERT INTO analysis_concepts VALUES (NULL,?,?,?,?,?,?,?)",
-                    (generation, account, kind, ref, prefix(identity), taxonomy, label),
-                ).lastrowid
-            db.execute("INSERT INTO analysis_mentions VALUES (?,?,?,?,?,?,?)",
-                       (block_id, slot, kind, ordinal, concept, confidence, evidence))
-        nodes, edges = expanded_message(account, metrics, item, previous, routes_only=True)
-        previous = (nodes[0].node_id, item.enrichment.sent_at)
-        routes.extend((block_id, slot, *route) for route in lookup_entries(nodes, edges))
-    db.executemany("INSERT INTO analysis_lookup VALUES (?,?,?,?,?)", routes)
+def write_analysis(writer, conversations, config, check, changes):
+    from app.analytics.graph_analysis_versions import write_versions
+    write_versions(writer, conversations, changes, check)
 
 
 def descriptor_values(analyzers):
@@ -610,29 +493,33 @@ def checked_mentions(db, block_id, account, slot=None):
             FROM analysis_mentions AS m LEFT JOIN analysis_concepts AS c USING(concept_id)
             WHERE m.block_id=? {clause} ORDER BY m.slot,m.kind,m.occurrence""", parameters,
     )
-    total = 0
     for key, group in groupby(rows, key=lambda row: row[0]):
-        ordinal = [0, 0]
-        mentions = []
-        for row in group:
-            total += 1
-            if total > BLOCK_BYTES // 64:
-                raise ValueError("analysis_mention_budget_exceeded")
-            _, kind, index, ref, taxonomy, label, confidence, evidence, owner, concept_kind, node_prefix = row
-            if owner != account or concept_kind != kind or index != ordinal[kind]:
-                raise ValueError("analysis_mention_binding_invalid")
-            topic = kind == TOPIC
-            identity = stable_node_id(account, GraphNodeKind.TOPIC if topic else GraphNodeKind.ENTITY,
-                                      opaque("t1" if topic else "x1", ref))
-            if topic:
-                validate_node_properties("topic", {"taxonomy_id": taxonomy, "label": label})
-            else:
-                validate_node_properties("entity", {"entity_type": taxonomy, "entity_ref": opaque("x1", ref)})
-            if node_prefix != prefix(identity):
-                raise ValueError("analysis_concept_lookup_invalid")
-            mentions.append((kind, index, ref, taxonomy, label, confidence, evidence))
-            ordinal[kind] += 1
-        yield key, tuple(mentions)
+        yield key, checked_mention_rows((tuple(row)[1:] for row in group), account)
+
+
+def checked_mention_rows(rows, account):
+    total = 0
+    ordinal = [0, 0]
+    mentions = []
+    for row in rows:
+        total += 1
+        if total > BLOCK_BYTES // 64:
+            raise ValueError("analysis_mention_budget_exceeded")
+        kind, index, ref, taxonomy, label, confidence, evidence, owner, concept_kind, node_prefix = row
+        if owner != account or concept_kind != kind or index != ordinal[kind]:
+            raise ValueError("analysis_mention_binding_invalid")
+        topic = kind == TOPIC
+        identity = stable_node_id(account, GraphNodeKind.TOPIC if topic else GraphNodeKind.ENTITY,
+                                  opaque("t1" if topic else "x1", ref))
+        if topic:
+            validate_node_properties("topic", {"taxonomy_id": taxonomy, "label": label})
+        else:
+            validate_node_properties("entity", {"entity_type": taxonomy, "entity_ref": opaque("x1", ref)})
+        if node_prefix != prefix(identity):
+            raise ValueError("analysis_concept_lookup_invalid")
+        mentions.append((kind, index, ref, taxonomy, label, confidence, evidence))
+        ordinal[kind] += 1
+    return tuple(mentions)
 
 
 def _checked_number(raw, minimum=0.0):
@@ -679,7 +566,9 @@ def decode_fact(metrics, descriptors, row, mentions, position):
     return replace(item, enrichment=MessageEnrichment.model_validate(item.enrichment.model_dump(mode='python')))
 
 
-def decode_message_row(row):
+def decode_message_row(row, ordinal=None):
+    if ordinal is not None:
+        return (row["message_ref"], ordinal, *(row[name] for name in MESSAGE_FIELDS[2:]))
     return tuple(row[name] for name in MESSAGE_FIELDS)
 
 
@@ -695,29 +584,5 @@ def header_records(metrics, *, emit_node=None, emit_edge=None):
 
 def read_verified_conversation(db, generation, metrics, descriptors, check, *, materialize=True):
     """Materialize one conversation inside its already verified read snapshot."""
-    blocks = db.execute(
-        """SELECT s.*,b.creator_account_id AS block_account,b.conversation_ref AS block_conversation,b.digest
-           FROM generation_analysis_blocks AS s JOIN analysis_blocks AS b USING(block_id)
-           WHERE s.generation_id=? AND s.conversation_ref=? ORDER BY s.block_ordinal""",
-        (generation, binary(metrics.conversation_ref)),
-    )
-    rows, reusable_blocks = [], []
-    binding = None
-    decode = decode_fact if materialize else fact_values
-    for block in blocks:
-        if (block["creator_account_id"] != metrics.account_ref or block["block_account"] != metrics.account_ref
-                or block["block_conversation"] != block["conversation_ref"]):
-            raise ValueError("analysis_block_selection_invalid")
-        binding = (block["input_digest"], block["retention_cutoff"])
-        first = len(rows)
-        mentions = dict(checked_mentions(db, block["block_id"], metrics.account_ref))
-        for row in db.execute("SELECT * FROM analysis_messages WHERE block_id=? ORDER BY slot",
-                              (block["block_id"],)):
-            check()
-            item = decode(metrics, descriptors, decode_message_row(row), mentions.get(row["slot"], ()), len(rows))
-            rows.append((item, row["input_digest"]))
-        if not materialize:
-            reusable_blocks.append((block["digest"], len(rows) - first))
-    if binding is None or len(rows) != metrics.message_count:
-        raise ValueError("analysis_conversation_coverage_invalid")
-    return AnalysisConversation(metrics, *binding, tuple(rows), tuple(reusable_blocks))
+    from app.analytics.graph_analysis_versions import read_conversation
+    return read_conversation(db, generation, metrics, descriptors, check, materialize=materialize)

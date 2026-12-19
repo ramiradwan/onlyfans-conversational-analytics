@@ -1,6 +1,7 @@
 """Count old-message reconstruction across the complete append and staging path."""
 from collections import Counter
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 
@@ -10,6 +11,112 @@ from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cleanup, c
 from tests.test_dominant_append_reuse import dominant_fixture
 
 pytestmark = [pytest.mark.ci_tier('integration')]
+
+
+def _assert_canonical(f, actual):
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from tests.state_models.analytics_oracle import (
+        assert_artifact_matches_canonical_semantics, context_for, expected_semantic_from_canonical,
+    )
+    raw = HistoryAnalyticsSource(f.repositories.history).account_read_model(ACCOUNT)
+    context = context_for(ACCOUNT, raw, pipeline_revision=f.pipeline.pipeline_revision,
+        pipeline_config_digest=f.pipeline.pipeline_config_digest,
+        analyzer_provenance=tuple((a.analyzer_name, a.revision, a.config_digest)
+            for a in f.pipeline.enrichment.provenance([])), evaluation_clock=f.clock.now, deterministic_seed=1)
+    oracle = expected_semantic_from_canonical(ACCOUNT, raw, context)
+    assert_artifact_matches_canonical_semantics(actual, oracle)
+    cold_equal(f, actual)
+
+
+@pytest.mark.parametrize("chats,size", [(4, 3), (1, 12)])
+def test_row_publications_match_independent_rebuild(tmp_path, analytics_schema, chats, size):
+    _compare_publications(tmp_path, analytics_schema, chats, size)
+
+
+@pytest.mark.ci_tier("scale")
+@pytest.mark.slow
+@pytest.mark.parametrize("chats,size", [(12, 3), (1, 96)])
+def test_scaled_row_publications_match_independent_rebuild(tmp_path, analytics_schema, chats, size):
+    _compare_publications(tmp_path, analytics_schema, chats, size)
+
+
+def _compare_publications(tmp_path, analytics_schema, chats, size):
+    import random
+    from datetime import timedelta
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.continuous_analytics_fixture import make_fixture
+    rng = random.Random(177 + chats)
+    f = make_fixture(tmp_path, conversations=chats, messages=size, schema=analytics_schema)
+    retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
+    try:
+        def verify(force_roll=False):
+            candidate = f.pipeline.build_candidate(ACCOUNT, force=force_roll)
+            f.pipeline.publish_candidate(candidate)
+            _assert_canonical(f, f.stores.projections.get_artifact(ACCOUNT))
+            _assert_bindings(f)
+
+        with f.repositories.database.transaction() as db:
+            for day in (88, 87):
+                insert_message(db, 'chat-0', f'old-{day}', NOW - timedelta(days=day, hours=18), day)
+            advance(db)
+        verify()
+        operations = ['append', 'edit', 'delete', 'expire'] * 2
+        rng.shuffle(operations)
+        for i, op in enumerate(operations):
+            chat = rng.randrange(chats)
+            if op == 'delete':
+                retention.delete_message(ACCOUNT, f'm-{chat}-{i % size}')
+            elif op == 'expire':
+                f.clock.now += timedelta(days=1)
+            else:
+                with f.repositories.database.transaction() as db:
+                    if op == 'append':
+                        insert_message(db, f'chat-{chat}', f'extra-{i}', NOW, 20 + i)
+                    else:
+                        db.execute("UPDATE account_messages SET text=?,winning_source_seq=? WHERE message_id=?",
+                                   ('Thanks', 100 + i, f'm-{chat}-0'))
+                    advance(db)
+            verify(op == 'expire')
+        from app.persistence.backup import backup_canonical_database, backup_projections_database
+        from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+        canonical, analytics = tmp_path / 'c.backup', tmp_path / 'p.backup'
+        backup_canonical_database(f.repositories.database, canonical)
+        backup_projections_database(f.stores.database, analytics)
+        target = tmp_path / 'restored'
+        restore_backup_pair_with_deletion_barriers(canonical, target / 'canonical.sqlite3',
+            projections_backup=analytics, projections_destination=target / 'analytics.sqlite3', now=f.clock.now)
+        cleanup(f)
+        f = _reopen(target, f.clock.now)
+        retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
+        verify(True)
+        if chats > 1:
+            retention.delete_conversation(ACCOUNT, 'chat-0')
+            verify()
+        retention.delete_participant(ACCOUNT, 'synthetic-fan')
+        verify()
+    finally:
+        cleanup(f)
+
+
+def test_edit_moves_only_its_fact_across_equal_time_neighbours(tmp_path, analytics_schema):
+    from tests.continuous_analytics_fixture import make_fixture
+    f = make_fixture(tmp_path, conversations=1, messages=0, schema=analytics_schema)
+    try:
+        with f.repositories.database.transaction() as db:
+            for i in range(10):
+                insert_message(db, 'chat-0', f'tied-{9-i}', NOW, i)
+            advance(db)
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET winning_source_seq=11 WHERE message_id='tied-7'")
+            advance(db)
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        with f.stores.database.read() as db:
+            assert db.execute('SELECT count(*) FROM analysis_messages WHERE valid_to IS NULL').fetchone()[0] == 10
+            assert db.execute('SELECT count(*) FROM analysis_messages WHERE valid_to IS NOT NULL').fetchone()[0] == 1
+            assert not {'slot', 'source_ordinal', 'block_id'} & {r[1] for r in db.execute('PRAGMA table_info(analysis_messages)')}
+    finally:
+        cleanup(f)
 
 
 @pytest.mark.parametrize('state', ['ordinary', 'rebuilt', 'restarted', 'restarted-with-other-publication'])
@@ -102,8 +209,19 @@ def test_append_build_and_staging_materialize_only_boundary_messages(tmp_path, m
     finally:
         cleanup(f)
 
-@pytest.mark.parametrize(('size', 'deleted_position'), [(3, 1), (260, 258), (514, 1)])
-def test_delete_encodes_suffix_and_removes_derived_records(tmp_path, monkeypatch, size, deleted_position):
+@pytest.mark.parametrize(('size', 'deleted_position'), [(3, 1), (260, 258), (32, 1)])
+def test_delete_encodes_no_surviving_fact_and_removes_derived_records(
+        tmp_path, analytics_schema, monkeypatch, size, deleted_position):
+    _check_deletion(tmp_path, analytics_schema, monkeypatch, size, deleted_position)
+
+
+@pytest.mark.ci_tier("scale")
+@pytest.mark.slow
+def test_scaled_early_deletion_preserves_surviving_facts(tmp_path, analytics_schema, monkeypatch):
+    _check_deletion(tmp_path, analytics_schema, monkeypatch, 514, 1)
+
+
+def _check_deletion(tmp_path, analytics_schema, monkeypatch, size, deleted_position):
     from app.analytics import graph_analysis_facts
     from app.analytics.graph_constructors import stable_node_id
     from app.analytics.opaque_refs import account_ref, message_ref
@@ -111,7 +229,7 @@ def test_delete_encodes_suffix_and_removes_derived_records(tmp_path, monkeypatch
     from app.persistence.retention import CreatorVaultRetention
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path, conversations=2, messages=size)
+    f = make_fixture(tmp_path, conversations=2, messages=size, schema=analytics_schema)
     try:
         f.pipeline.project_account(ACCOUNT)
         deleted_key = f'm-0-{deleted_position}'
@@ -135,19 +253,25 @@ def test_delete_encodes_suffix_and_removes_derived_records(tmp_path, monkeypatch
         assert doomed not in {item.message_ref for item in result.projection.message_enrichments}
         assert all(node not in (edge.source_id, edge.target_id) for edge in result.edges)
         cold_equal(f, result)
-        first_changed_block = deleted_position // graph_analysis_facts.BLOCK_MESSAGES * graph_analysis_facts.BLOCK_MESSAGES
-        assert encoded == [message_ref(ACCOUNT, 'chat-0', f'm-0-{position}')
-                           for position in range(first_changed_block, size) if position != deleted_position]
+        assert not encoded
+        with f.stores.database.read() as db:
+            key = graph_analysis_facts.binary(doomed)
+            assert not db.execute('SELECT 1 FROM analysis_messages WHERE message_ref=?', (key,)).fetchone()
+            assert not db.execute('SELECT 1 FROM analysis_relationships WHERE target=? OR predecessor=?',
+                                  (key, key)).fetchone()
+            for table in ('metrics', 'ranks'):
+                assert not db.execute(f'SELECT 1 FROM analysis_{table} WHERE valid_to IS NOT NULL').fetchone()
+            assert not db.execute('PRAGMA foreign_key_check').fetchone()
     finally:
         cleanup(f)
 
 
-def test_reclaimed_prefix_block_is_encoded_again(tmp_path, monkeypatch):
+def test_reclaimed_parent_rebuilds_rows(tmp_path, analytics_schema, monkeypatch):
     from app.analytics import graph_analysis_facts as facts
     from app.analytics.opaque_refs import account_ref
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path, conversations=1, messages=260)
+    f = make_fixture(tmp_path, conversations=1, messages=260, schema=analytics_schema)
     try:
         f.pipeline.project_account(ACCOUNT)
         store = f.stores.projections
@@ -165,12 +289,11 @@ def test_reclaimed_prefix_block_is_encoded_again(tmp_path, monkeypatch):
             return encode(item, digest)
 
         def reclaim(artifact, **kwargs):
-            prefix, = artifact.facts[0].reusable_blocks
-            assert prefix[1] == facts.BLOCK_MESSAGES
+            assert artifact.changes.parent == previous
             store._retire(previous, allow_active=True)
             assert store.collect_garbage(account_ref(ACCOUNT)) == 1
             with store.database.read() as db:
-                assert db.execute('SELECT 1 FROM analysis_blocks WHERE digest=?', (prefix[0],)).fetchone() is None
+                assert db.execute('SELECT 1 FROM analysis_messages').fetchone() is None
             return stage(artifact, **kwargs)
 
         monkeypatch.setattr(facts, 'encode_fact', observe)
@@ -182,11 +305,11 @@ def test_reclaimed_prefix_block_is_encoded_again(tmp_path, monkeypatch):
         cleanup(f)
 
 
-def test_cancelled_reuse_leaves_active_publication_intact(tmp_path, monkeypatch):
+def test_cancelled_reuse_leaves_active_publication_intact(tmp_path, analytics_schema, monkeypatch):
     from app.analytics.errors import ProjectionBuildCancelled
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path)
+    f = make_fixture(tmp_path, schema=analytics_schema)
     try:
         expected = f.pipeline.project_account(ACCOUNT).artifact
         active = f.stores.database.active_generation(ACCOUNT).generation_id
@@ -210,10 +333,10 @@ def test_cancelled_reuse_leaves_active_publication_intact(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize('checkpoint', ['built', 'validated'])
-def test_crashed_reuse_leaves_active_publication_intact(tmp_path, checkpoint):
+def test_crashed_reuse_leaves_active_publication_intact(tmp_path, analytics_schema, checkpoint):
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path)
+    f = make_fixture(tmp_path, schema=analytics_schema)
     try:
         expected = f.pipeline.project_account(ACCOUNT).artifact
         active = f.stores.database.active_generation(ACCOUNT).generation_id
@@ -232,11 +355,11 @@ def test_crashed_reuse_leaves_active_publication_intact(tmp_path, checkpoint):
         cleanup(f)
 
 
-def test_stage_independently_refuses_a_changed_fact(tmp_path, monkeypatch):
+def test_stage_independently_refuses_a_changed_fact(tmp_path, analytics_schema, monkeypatch):
     from app.analytics import graph_analysis_facts
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path)
+    f = make_fixture(tmp_path, schema=analytics_schema)
     try:
         f.pipeline.project_account(ACCOUNT)
         active = f.stores.database.active_generation(ACCOUNT).generation_id
@@ -255,3 +378,328 @@ def test_stage_independently_refuses_a_changed_fact(tmp_path, monkeypatch):
         assert f.stores.database.active_generation(ACCOUNT).generation_id == active
     finally:
         cleanup(f)
+
+
+def _reopen(directory, now):
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from app.analytics.factory import create_analytics_stores
+    from app.analytics.pipeline import AnalyticsPipeline
+    from app.persistence.factory import create_canonical_repositories
+    from types import SimpleNamespace
+    repositories = create_canonical_repositories("sqlite", canonical_path=directory/'canonical.sqlite3')
+    source = HistoryAnalyticsSource(repositories.history)
+    clock = SimpleNamespace(now=now)
+    stores = create_analytics_stores('sqlite', projections_path=directory/'analytics.sqlite3',
+        activation=repositories.projection_activation, canonical_identity_reader=source.read_identity,
+        retention_clock=lambda: clock.now)
+    pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: clock.now)
+    return SimpleNamespace(pipeline=pipeline, repositories=repositories, source=source,
+                           stores=stores, clock=clock)
+
+
+def _assert_bindings(f):
+    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES, _transaction_message
+    from app.analytics.evidence_contracts import EvidenceLocation
+    from app.analytics.graph_analysis_facts import binary
+    from app.analytics.opaque_refs import conversation_ref, message_ref
+    from app.analytics.source_coverage import AcquisitionCoverage
+    import json
+    from datetime import datetime
+    with f.repositories.database.read() as canonical, f.stores.database.read() as db:
+        generation = f.stores.database.active_generation(ACCOUNT).generation_id
+        expected, coverage = {}, {}
+        cutoff = f.pipeline._build_cutoff()
+        for row in canonical.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.chat_id,m.message_id,m.rowid
+                FROM {_EVIDENCE_TABLES} WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
+                (ACCOUNT,)):
+            if datetime.fromisoformat(row[2]) <= cutoff:
+                continue
+            chat, key, locator = tuple(row)[9:]
+            source = _transaction_message(ACCOUNT, EvidenceLocation(conversation_id=chat, message_id=key), row)
+            expected[binary(message_ref(ACCOUNT, chat, key))] = (
+                locator, source.reference().source_version_digest, row[7], row[8], key)
+            if chat not in coverage:
+                value = AcquisitionCoverage(canonical, ACCOUNT).conversation(chat)
+                if value:
+                    value.pop("generation_id")
+                coverage[chat] = value
+        observed = {ref: (*json.loads(question)[2:], epoch, seq, key)
+                    for ref, question, epoch, seq, key in db.execute("""SELECT message_ref,question,
+                        stream_epoch,source_seq,message_id FROM selected_analysis_messages
+                        WHERE generation_id=?""", (generation,))}
+        assert observed == expected
+        assert {k: json.loads(v) for k, v in db.execute(
+            "SELECT conversation_ref,coverage FROM selected_analysis_metrics WHERE generation_id=?", (generation,))
+        } == {binary(conversation_ref(ACCOUNT, k)): v for k, v in coverage.items()}
+
+
+@pytest.fixture(scope="module")
+def publication_seed(tmp_path_factory, analytics_schema):
+    from tests.continuous_analytics_fixture import make_fixture
+    root = tmp_path_factory.mktemp('publication-seed')
+    f = make_fixture(root, conversations=2, messages=3, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        first = f.stores.database.active_generation(ACCOUNT).generation_id
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET winning_stream_epoch=3 WHERE message_id='m-0-0'")
+            advance(db)
+        old = f.pipeline.project_account(ACCOUNT).artifact
+        with f.repositories.database.transaction() as db:
+            insert_message(db, 'chat-0', 'new', NOW, 20)
+            advance(db)
+    finally:
+        cleanup(f)
+    paths = (f.repositories.database.path, f.repositories.projection_database.path, f.stores.database.path)
+    assert all(not path.with_name(path.name + "-wal").exists() for path in paths)
+    return paths, first, old
+
+
+@pytest.mark.parametrize('point', ['built', 'validated', 'canonical_intent_reserved', 'intent_reserved',
+                                   'canonical_completed', 'activated', 'collected'])
+def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
+    paths, first, old = publication_seed
+    for path in paths:
+        copyfile(path, tmp_path / path.name)
+    worker = Path(__file__).with_name('projection_crash_worker.py')
+    result = subprocess.run([sys.executable, str(worker), point, str(tmp_path/'canonical.sqlite3'),
+        str(tmp_path/'analytics.sqlite3'), '--retained-analysis'], cwd=worker.parent.parent,
+        timeout=30, check=False)
+    assert result.returncode == 91
+    for attempt in range(2):
+        f = _reopen(tmp_path, NOW)
+        try:
+            visible = f.stores.projections.get_artifact(ACCOUNT)
+            if visible is not None:
+                if point in ("activated", "collected") or attempt:
+                    assert visible != old
+                if point in ("built", "validated") and not attempt:
+                    assert visible == old
+                if visible != old:
+                    active = f.stores.database.active_generation(ACCOUNT).generation_id
+                    witness = f.repositories.projection_activation.get(active)
+                    assert witness is not None and witness.state == "completed"
+            if point == "collected":
+                with f.stores.database.read() as db:
+                    assert not db.execute("SELECT 1 FROM analysis_publications WHERE generation_id=?",
+                                          (first,)).fetchone()
+            if attempt:
+                assert visible is not None
+            else:
+                f.pipeline.project_account(ACCOUNT)
+            recovered = f.stores.projections.get_artifact(ACCOUNT)
+            if visible is not None and visible != old:
+                assert visible == recovered
+            _assert_canonical(f, recovered)
+            _assert_bindings(f)
+        finally:
+            cleanup(f)
+
+
+def test_interval_pin_before_activation_and_after_collection(tmp_path, analytics_schema):
+    from tests.continuous_analytics_fixture import make_fixture
+    from app.persistence import sqlite_api
+    from app.analytics.opaque_refs import account_ref
+    f = make_fixture(tmp_path, conversations=1, messages=4, schema=analytics_schema)
+    try:
+        store = f.stores.projections
+        f.pipeline.project_account(ACCOUNT)
+        first = f.stores.database.active_generation(ACCOUNT).generation_id
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET winning_stream_epoch=2 WHERE message_id='m-0-0'")
+            advance(db)
+        candidate = f.pipeline.build_candidate(ACCOUNT)
+        second = candidate.staged_generation_id
+
+        def read_epoch(db, gen):
+            return db.execute("""SELECT stream_epoch FROM selected_analysis_messages
+                WHERE generation_id=? AND message_id='m-0-0'""", (gen,)).fetchall()
+
+        with f.stores.database.read() as db:
+            assert [r[0] for r in read_epoch(db, first)] == [1]
+            assert [r[0] for r in read_epoch(db, second)] == [2]
+            assert db.execute('SELECT count(*) FROM analysis_messages WHERE valid_to IS NULL').fetchone()[0] == 4
+        f.pipeline.publish_candidate(candidate)
+        assert store.collect_garbage(account_ref(ACCOUNT)) == 0
+        with f.stores.database.read() as db:
+            assert [r[0] for r in read_epoch(db, first)] == [1]
+            assert [r[0] for r in read_epoch(db, second)] == [2]
+            with pytest.raises(sqlite_api.IntegrityError, match='analysis_content_referenced'):
+                db.execute("DELETE FROM analysis_messages WHERE valid_to IS NOT NULL")
+        store.rollback_retention = 0
+        assert store.collect_garbage(account_ref(ACCOUNT)) == 1
+        with f.stores.database.read() as db:
+            assert not read_epoch(db, first)
+            assert [r[0] for r in read_epoch(db, second)] == [2]
+            assert not db.execute("SELECT 1 FROM analysis_messages WHERE valid_to IS NOT NULL").fetchone()
+        _assert_canonical(f, store.get_artifact(ACCOUNT))
+    finally:
+        cleanup(f)
+
+
+def test_exact_response_ranks_future_and_empty(tmp_path, analytics_schema):
+    from datetime import datetime, timedelta, timezone
+    from app.analytics.graph_analysis_versions import prefixes, ticks
+    from tests.continuous_analytics_fixture import make_fixture
+    maximum = ticks(datetime.min.replace(tzinfo=timezone.utc), datetime.max.replace(tzinfo=timezone.utc))
+    assert list(prefixes(maximum))[-1] == (10, maximum)
+    with pytest.raises(ValueError):
+        list(prefixes(1 << 60))
+    f = make_fixture(tmp_path, conversations=2, messages=0, schema=analytics_schema)
+    try:
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        with f.repositories.database.transaction() as db:
+            for i, times in enumerate(((0, 1, 2, 4), (0, 1, 5, 6))):
+                for seq, micros in enumerate(times):
+                    insert_message(db, f'chat-{i}', f'half-{i}-{seq}', NOW+timedelta(microseconds=micros), seq)
+            advance(db)
+        result = f.pipeline.project_account(ACCOUNT).artifact
+        _assert_canonical(f, result)
+        assert result.projection.conversation_metrics[0].median_response_seconds == round((.000001 + .000002)/2, 6)
+        # Rounding per conversation changes the creator result by one microsecond.
+        assert result.projection.creator_metrics.average_response_seconds == .000002
+        assert round(5 / 4_000_000, 6) == .000001
+        with f.stores.database.transaction() as db:
+            db.execute("DROP TRIGGER analysis_ranks_immutable")
+            db.execute("UPDATE analysis_ranks SET samples=samples+1 WHERE level=0")
+            from app.analytics.sqlite_projection_store import recompute_generation
+            with pytest.raises(ValueError, match="analysis_rank_invalid"):
+                recompute_generation(db, db.execute(
+                    "SELECT generation_id FROM projection_generations WHERE status='active'").fetchone()[0])
+    finally:
+        cleanup(f)
+
+
+@pytest.mark.ci_tier("scale")
+@pytest.mark.slow
+@pytest.mark.parametrize("chats,size", [(500, 10), (1, 4096)])
+def test_large_publication_matches_rebuild(tmp_path, analytics_schema, chats, size):
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.continuous_analytics_fixture import make_fixture
+    f = make_fixture(tmp_path, conversations=chats, messages=size, schema=analytics_schema)
+    try:
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, "m-0-1")
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        _assert_bindings(f)
+    finally:
+        cleanup(f)
+
+def test_reordered_run_updates_only_adjacent_contributions(tmp_path, analytics_schema):
+    from datetime import timedelta
+    from tests.continuous_analytics_fixture import make_fixture
+    f = make_fixture(tmp_path, conversations=1, messages=0, schema=analytics_schema)
+    try:
+        with f.repositories.database.transaction() as db:
+            for i, sequence in enumerate((0, 2, 4, 5, 6, 7)):
+                insert_message(db, 'chat-0', f'run-{i}', NOW + timedelta(seconds=i), sequence)
+            advance(db)
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='run-3'",
+                       ((NOW + timedelta(seconds=8)).isoformat(),))
+            advance(db)
+        result = f.pipeline.project_account(ACCOUNT).artifact
+        _assert_canonical(f, result)
+        with f.stores.database.read() as db:
+            assert db.execute("SELECT count(*) FROM analysis_messages WHERE valid_to IS NOT NULL").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM analysis_relationships WHERE valid_to IS NOT NULL").fetchone()[0] == 2
+            assert db.execute("SELECT response_ticks FROM analysis_metrics WHERE valid_to IS NULL").fetchone()[0] == '1000000'
+        metric, = result.projection.conversation_metrics
+        assert (metric.turn_count, metric.response_opportunity_count, metric.responded_count) == (2, 1, 1)
+    finally:
+        cleanup(f)
+
+@pytest.fixture
+def ingestion_store(tmp_path, analytics_schema):
+    for path in analytics_schema:
+        copyfile(path, tmp_path / path.name)
+    f = _reopen(tmp_path, NOW)
+    try:
+        yield f
+    finally:
+        cleanup(f)
+
+
+@pytest.mark.parametrize("removal", ["delete", "expiry"])
+def test_collect_deleted_version_in_gap_between_publications(ingestion_store, removal):
+    from datetime import timedelta
+    from app.analytics.errors import ProjectionUnavailable
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.test_findings_erasure import resources
+    from tests.test_projection_v2 import chat, commit_message_delta, commit_seed, raw_message
+
+    f = ingestion_store
+    store = f.stores.projections
+    target = raw_message("later", "chat-0") | dict(sent_at=(NOW - timedelta(days=2)).isoformat())
+    answer = raw_message("reply", "chat-0") | dict(sent_at=NOW.isoformat(), direction="outbound")
+    key = commit_seed(f.repositories, account_id=ACCOUNT, chats=[chat("chat-0")], messages=[answer])
+    f.pipeline.project_account(ACCOUNT)
+    older = f.pipeline.build_candidate(ACCOUNT, force=True)
+    try:
+        commit_message_delta(f.repositories, key, sequence=1, origin="passive", message=target)
+        f.pipeline.project_account(ACCOUNT)
+        with f.stores.database.read() as db:
+            assert db.execute("SELECT 1 FROM analysis_messages WHERE message_id=?",
+                              (target["message_id"],)).fetchone()
+            assert db.execute("SELECT count(*) FROM analysis_ranks").fetchone()[0] == 11
+
+        def remove(_):
+            if removal == "expiry":
+                f.clock.now = NOW + timedelta(days=88)
+                assert store.enforce_retention(ACCOUNT)
+            else:
+                CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(
+                    ACCOUNT, target["message_id"])
+                _, operations, service = resources(f)
+                service.reconcile(ACCOUNT)
+                assert operations.target(ACCOUNT, pending_only=True) is None
+            f.pipeline.project_account(ACCOUNT, force=True)
+
+        with pytest.raises(ProjectionUnavailable):
+            store.published_read(ACCOUNT, remove)
+        result = f.pipeline.project_account(ACCOUNT, force=True).artifact
+        cold_equal(f, result)
+        with f.stores.database.read() as db:
+            assert db.execute("SELECT 1 FROM projection_generations WHERE generation_id=? AND status='validated'",
+                              (older.staged_generation_id,)).fetchone()
+            assert db.execute("SELECT count(*) FROM selected_analysis_messages WHERE generation_id=?",
+                              (older.staged_generation_id,)).fetchone()[0] == 1
+            orphans = {family: db.execute(f"""SELECT count(*) FROM analysis_{family} AS r
+                WHERE NOT EXISTS (SELECT 1 FROM selected_analysis_{family} AS s WHERE s.row_id=r.row_id)
+                """).fetchone()[0] for family in ("messages", "relationships", "metrics", "ranks")}
+            assert not any(orphans.values()), orphans
+            # A later publication can reuse a deleted integer row ID.
+            assert not db.execute("SELECT 1 FROM analysis_messages WHERE message_id=?",
+                                  (target["message_id"],)).fetchone()
+            for table in ("mentions", "lookup"):
+                assert not db.execute(f"SELECT fact_id FROM analysis_{table} "
+                                      "EXCEPT SELECT row_id FROM selected_analysis_messages").fetchone()
+            assert not db.execute("PRAGMA foreign_key_check").fetchone()
+    finally:
+        f.pipeline.discard_candidate(older)
+
+
+@pytest.mark.parametrize("append", [False, True], ids=["snapshot", "append"])
+def test_fractional_utc_order_matches_rebuild(ingestion_store, append):
+    from datetime import timedelta
+    from tests.test_projection_v2 import commit_message_delta, commit_seed, raw_message
+
+    f = ingestion_store
+    first = raw_message("whole") | dict(sent_at=NOW.isoformat().replace("+00:00", "Z"))
+    later = raw_message("fraction") | dict(direction="outbound",
+        sent_at=(NOW + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z"))
+    key = commit_seed(f.repositories, account_id=ACCOUNT, messages=[first] if append else [first, later])
+    if append:
+        f.pipeline.project_account(ACCOUNT)
+        commit_message_delta(f.repositories, key, sequence=1, origin="passive", message=later)
+    with f.repositories.database.read() as db:
+        stamps = [r[0] for r in db.execute("SELECT sent_at FROM account_messages ORDER BY sent_at")]
+        assert stamps == [later["sent_at"], first["sent_at"]]
+    for rebuild in (False, True):
+        candidate = f.pipeline.build_candidate(ACCOUNT, full_rebuild=rebuild)
+        f.pipeline.publish_candidate(candidate)
+        actual = f.stores.projections.get_artifact(ACCOUNT)
+        assert [m.source_ordinal for m in actual.projection.message_enrichments] == [1, 0]
+        cold_equal(f, actual)
+        _assert_bindings(f)

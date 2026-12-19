@@ -1534,9 +1534,9 @@ class SQLiteGraphReader:
                     ),
                 ).fetchone()
                 if row is not None and "graph_layout" in row.keys() and row["graph_layout"] == "analysis":
-                    from app.analytics.graph_analysis_reader import require_cached_block_selection
+                    from app.analytics.graph_analysis_reader import require_cached_selection
 
-                    require_cached_block_selection(
+                    require_cached_selection(
                         connection, generation_id, partition_key, row["analysis_selection_digest"],
                         lambda: self._check_budget(deadline, cancellation_check),
                     )

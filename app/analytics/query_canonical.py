@@ -197,26 +197,23 @@ def retained_membership(analytics, generation, account, budget=None):
     from app.analytics.opaque_refs import message_ref
 
     def present(db, key, ref):
-        blocks = analytics.execute("""SELECT block_id,question_facts FROM generation_analysis_blocks
+        rows = analytics.execute("""SELECT question,message_ref FROM selected_analysis_messages
             WHERE generation_id=? AND conversation_ref=?""", (generation, binary(ref)))
-        for block, facts in blocks:
-            if not facts:
-                return False
+        while group := rows.fetchmany(128):
             if budget:
                 budget.check()
-            rows = json.loads(facts)[1]
-            if budget:
-                budget.consume(len(rows))
-            slots = {row[2]: slot for slot, row in enumerate(rows)}
-            refs = dict(analytics.execute("SELECT slot,message_ref FROM analysis_messages WHERE block_id=?", (block,)))
-            if len(slots) != len(refs):
+                budget.consume(len(group))
+            if any(not question for question, _ in group):
+                return False
+            slots = {json.loads(question)[2]: reference for question, reference in group}
+            if len(slots) != len(group):
                 return False
             ids = ','.join('?' for _ in slots)
             for loc, message in db.execute(f"""SELECT m.rowid,m.message_id FROM account_messages m
                     JOIN account_chats c USING(creator_account_id,chat_id)
                     WHERE m.creator_account_id=? AND m.chat_id=? AND m.rowid IN ({ids})
                     AND m.is_deleted=0 AND c.is_deleted=0""" + LIVE_MESSAGE, (account, key, *slots)):
-                if refs[slots.pop(loc)] != binary(message_ref(account, key, message)):
+                if slots.pop(loc) != binary(message_ref(account, key, message)):
                     return False
             if slots:
                 return False
@@ -242,50 +239,41 @@ def published_conversations(scope, question, budget):
     removed = gaps - {None}
     pending = set(removed)
     with bounded_sql(db, budget):
-        chats = db.execute("""SELECT conversation_ref FROM generation_analysis_blocks
-            WHERE generation_id=? AND block_ordinal=0""" + (" AND conversation_ref=?" if only else ""),
+        chats = db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
+            WHERE generation_id=?""" + (" AND conversation_ref=?" if only else ""),
             (snapshot.generation_id, binary(only)) if only else (snapshot.generation_id,))
-        for (chat,) in chats:
+        for chat, data in chats:
             budget.consume()
             ref = opaque('c1', chat)
             pending.discard(ref)
             messages, selected, latest = [], False, None
-            coverage = None
-            blocks = db.execute("""SELECT s.block_id,s.question_facts FROM generation_analysis_blocks s
-                JOIN analysis_blocks b USING(block_id)
-                WHERE s.generation_id=? AND s.conversation_ref=? AND b.last_sent_at>=?
-                  AND b.first_sent_at<=? ORDER BY s.block_ordinal DESC""",
+            if not data:
+                raise ProjectionUnavailable(availability='building')
+            coverage = json.loads(data)
+            rows = db.execute("""SELECT question,message_ref,sent_at FROM selected_analysis_messages
+                WHERE generation_id=? AND conversation_ref=? AND sent_at>=? AND sent_at<=?
+                ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC""",
                 (snapshot.generation_id, chat, timestamp(start), timestamp(question.cutoff)))
-            for block, data in blocks:
-                budget.check()
-                if not data:
-                    raise ProjectionUnavailable(availability='building')
-                coverage, bindings = json.loads(data)
-                rows = db.execute("""SELECT slot,message_ref,sent_at FROM analysis_messages
-                    WHERE block_id=? AND sent_at>=? AND sent_at<=? ORDER BY slot DESC""",
-                    (block, timestamp(start), timestamp(question.cutoff)))
-                done = False
-                for slot, key, sent in rows:
-                    budget.consume()
-                    at = utc_instant(sent)
-                    if at <= question.retention_cutoff_exclusive:
-                        continue
-                    if question.plan.question == 'no_later_creator_reply.v1' and selected and latest != at:
-                        done = True
-                        break
-                    kind, role, rowid, version = bindings[slot]
-                    if kind == 'system':
-                        continue
-                    latest = latest or at
-                    if at < end or activity and at == end:
-                        selected = True
-                    elif question.plan.question == 'no_later_creator_reply.v1' and latest != at:
-                        continue
-                    reference = opaque("m1", key)
-                    scope.locations[reference] = (ref, rowid, version)
-                    messages.append(QuestionMessage(reference, at, role, kind))
-                if done:
+            for binding, key, sent in rows:
+                budget.consume()
+                at = utc_instant(sent)
+                if at <= question.retention_cutoff_exclusive:
+                    continue
+                if question.plan.question == 'no_later_creator_reply.v1' and selected and latest != at:
                     break
+                if not binding:
+                    raise ProjectionUnavailable(availability='building')
+                kind, role, rowid, version = json.loads(binding)
+                if kind == 'system':
+                    continue
+                latest = latest or at
+                if at < end or activity and at == end:
+                    selected = True
+                elif question.plan.question == 'no_later_creator_reply.v1' and latest != at:
+                    continue
+                reference = opaque("m1", key)
+                scope.locations[reference] = (ref, rowid, version)
+                messages.append(QuestionMessage(reference, at, role, kind))
             status = question_coverage(coverage, question)
             if status == "complete" and (ref in removed or None in gaps):
                 status = "partial"

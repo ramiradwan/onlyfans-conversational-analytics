@@ -95,7 +95,7 @@ def test_changed_stored_content_never_uses_an_old_receipt(fixture, stage, target
             if target == 'node':
                 db.execute('DROP TRIGGER analysis_messages_immutable')
                 db.execute('''UPDATE analysis_messages SET character_count=character_count+1
-                    WHERE block_id IN (SELECT block_id FROM generation_analysis_blocks WHERE generation_id=?)''',
+                    WHERE row_id IN (SELECT row_id FROM selected_analysis_messages WHERE generation_id=?)''',
                     (generation,))
             else:
                 db.execute('DROP TRIGGER projection_document_update_blocked')
@@ -180,7 +180,7 @@ def test_every_tracking_trigger_is_required(fixture):
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
             f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 39
+        assert len(names) == 50
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)
@@ -335,13 +335,13 @@ def test_restart_requires_verification(fixture, monkeypatch, tmp_path, fault):
     if fault in ('fact', 'recreated'):
         with store.database.transaction() as db:
             update = """UPDATE analysis_messages SET character_count=character_count+1
-                        WHERE block_id=(SELECT min(block_id) FROM analysis_messages) AND slot=0"""
+                        WHERE row_id=(SELECT min(row_id) FROM analysis_messages)"""
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute(update)
             before = content_stamp(db)
             guards = ['analysis_messages_immutable']
             if fault == 'recreated':
-                guards.append('generation_content_analysis_messages_insert')
+                guards.append('generation_content_analysis_messages_update')
             definitions = [db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
                            for name in guards]
             for name in guards:
