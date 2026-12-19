@@ -49,6 +49,12 @@ def _iso(value: datetime | str) -> str:
     return value.isoformat()
 
 
+_REFRESH_TOMBSTONE = """
+    ON CONFLICT(creator_account_id,entity_kind,entity_id) DO UPDATE SET
+        stream_epoch=excluded.stream_epoch,source_seq=excluded.source_seq,
+        event_id=excluded.event_id,deleted_at=excluded.deleted_at"""
+
+
 def _staged_chat(record: dict[str, Any]) -> tuple[Any, ...]:
     if record["tombstone"]:
         return (record["chat_id"], 1, None, None, None, None, None)
@@ -646,42 +652,52 @@ class HistoryRepository:
     def _delete_entity(
         connection: sqlite3.Connection, account_id: str, kind: str, entity_id: str,
         chat_id: str | None, epoch: int, source_seq: int, event_id: str | None, now: str,
+        *, restoring: bool = False,
     ) -> bool:
+        existing = connection.execute(
+            """SELECT chat_id,deleted_at,stream_epoch,source_seq,event_id FROM entity_tombstones
+               WHERE creator_account_id=? AND entity_kind=? AND entity_id=?""",
+            (account_id, kind, entity_id),
+        ).fetchone()
+        if existing is not None:
+            if existing[0] != chat_id:
+                raise InvariantViolation("tombstone identity was reused with a different conversation")
+            if restoring and (existing[1:] == (now, epoch, source_seq, event_id)
+                              or datetime.fromisoformat(existing[1]) > datetime.fromisoformat(now)):
+                return False
+        cutoff = """ AND (lifecycle_origin!='creator_import' OR lifecycle_started_at IS NULL
+                          OR retention_utc_us(lifecycle_started_at)<=retention_utc_us(?))""" if restoring else ""
+        times = (now,) if restoring else ()
         if kind == "message":
             canonical_message = connection.execute(
                 """SELECT chat_id FROM account_messages
-                   WHERE creator_account_id=? AND message_id=?""",
-                (account_id, entity_id),
+                   WHERE creator_account_id=? AND message_id=?""" + cutoff,
+                (account_id, entity_id, *times),
             ).fetchone()
             if canonical_message is not None and canonical_message[0] != chat_id:
                 raise InvariantViolation("message tombstone conflicts with canonical conversation")
-        existing = connection.execute(
-            "SELECT chat_id FROM entity_tombstones WHERE creator_account_id=? AND entity_kind=? AND entity_id=?",
-            (account_id, kind, entity_id),
-        ).fetchone()
-        if existing is not None and existing[0] != chat_id:
-            raise InvariantViolation("tombstone identity was reused with a different conversation")
+        removed = 0
+        if kind == "chat":
+            removed = connection.execute(
+                """UPDATE account_chats SET is_deleted=1,updated_at=?
+                   WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""" + cutoff,
+                (now, account_id, entity_id, *times),
+            ).rowcount
+        key = "chat_id" if kind == "chat" else "message_id"
+        removed += connection.execute(
+            f"""UPDATE account_messages SET is_deleted=1,updated_at=?
+                WHERE creator_account_id=? AND {key}=? AND is_deleted=0""" + cutoff,
+            (now, account_id, entity_id, *times),
+        ).rowcount
+        if existing is not None and not removed and not restoring:
+            return False
         connection.execute(
-            """INSERT OR IGNORE INTO entity_tombstones(
+            """INSERT INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,source_seq,event_id,deleted_at
-               ) VALUES (?,?,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?)""" + _REFRESH_TOMBSTONE,
             (account_id, kind, entity_id, chat_id, epoch, source_seq, event_id, now),
         )
-        if kind == "chat":
-            connection.execute(
-                "UPDATE account_chats SET is_deleted=1,updated_at=? WHERE creator_account_id=? AND chat_id=?",
-                (now, account_id, entity_id),
-            )
-            connection.execute(
-                "UPDATE account_messages SET is_deleted=1,updated_at=? WHERE creator_account_id=? AND chat_id=?",
-                (now, account_id, entity_id),
-            )
-        else:
-            connection.execute(
-                "UPDATE account_messages SET is_deleted=1,updated_at=? WHERE creator_account_id=? AND message_id=?",
-                (now, account_id, entity_id),
-            )
-        return existing is None
+        return True
 
     @staticmethod
     def _merge_staged_snapshot_entities(
@@ -802,15 +818,13 @@ class HistoryRepository:
                   ))""", scope,
         )
         connection.execute(
-            """INSERT OR IGNORE INTO entity_tombstones(
+            """INSERT INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,
                    source_seq,event_id,deleted_at
                )
                SELECT ?, 'chat', chat_id, chat_id, ?, ?, NULL, ?
-                 FROM snapshot_chat_records
-                WHERE creator_account_id=? AND agent_installation_id=?
-                  AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1""",
-            (account_id, epoch, source_seq, now, *scope),
+                 FROM snapshot_changed_chats WHERE erase=1""" + _REFRESH_TOMBSTONE,
+            (account_id, epoch, source_seq, now),
         )
         for table in ("account_chats", "account_messages"):
             connection.execute(
@@ -971,15 +985,13 @@ class HistoryRepository:
             (epoch, source_seq, now, *scope),
         )
         connection.execute(
-            """INSERT OR IGNORE INTO entity_tombstones(
+            """INSERT INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,
                    source_seq,event_id,deleted_at
                )
                SELECT ?, 'message', message_id, chat_id, ?, ?, NULL, ?
-                 FROM snapshot_message_records
-                WHERE creator_account_id=? AND agent_installation_id=?
-                  AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1""",
-            (account_id, epoch, source_seq, now, *scope),
+                 FROM snapshot_changed_messages WHERE erase=1""" + _REFRESH_TOMBSTONE,
+            (account_id, epoch, source_seq, now),
         )
         connection.execute(
             """UPDATE account_messages SET is_deleted=1,updated_at=?
@@ -2745,7 +2757,8 @@ class ProjectionRepository:
             keyed = canonical_connection.execute("PRAGMA user_version").fetchone()[0] >= 33
             erasure = self.canonical.database.projection_deletion_pending_in(canonical_connection, account_id)
             committed = None
-            if recovery_target is not None:
+            # With no prior activation, only an intent with completed work can resume.
+            if recovery_target is not None and (activated is not None or target_revision is None):
                 committed = max(
                     (
                         row

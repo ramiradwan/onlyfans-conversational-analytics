@@ -460,8 +460,11 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     current.close()
                 for item in tombstones:
                     if not c.execute(
-                        "SELECT 1 FROM entity_tombstones WHERE creator_account_id=? AND entity_kind=? AND entity_id=?",
-                        (item["creator_account_id"], item["entity_kind"], item["entity_id"]),
+                        """SELECT 1 FROM entity_tombstones WHERE creator_account_id=:creator_account_id
+                           AND entity_kind=:entity_kind AND entity_id=:entity_id AND chat_id IS :chat_id
+                           AND (retention_utc_us(deleted_at)>retention_utc_us(:deleted_at)
+                                OR (deleted_at=:deleted_at AND stream_epoch=:stream_epoch
+                                    AND source_seq=:source_seq AND event_id IS :event_id))""", item,
                     ).fetchone():
                         raise SQLiteBackupError("restore_tombstone_conflict")
                 for decision in removals:
@@ -474,6 +477,16 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                         'WHERE installation_id=?1 AND job_id=?2)', identity,
                     ).fetchone():
                         raise SQLiteBackupError('restore_retirement_conflict')
+            if resume and c.execute(
+                """SELECT 1 FROM projection_activation_intents WHERE state IN ('activated','pending')
+                   UNION ALL
+                   SELECT 1 FROM account_heads h WHERE h.canonical_revision>0 AND NOT EXISTS (
+                       SELECT 1 FROM projection_work w WHERE w.creator_account_id=h.creator_account_id
+                         AND w.canonical_revision=h.canonical_revision AND w.work_kind='reseed'
+                         AND w.conversation_id IS NULL AND w.completed_at IS NULL AND w.erase=1
+                   ) LIMIT 1"""
+            ).fetchone():
+                raise SQLiteBackupError("restore_projection_conflict")
         for name in ('auth','canonical'):
             owner.root_lease.assert_current(owner.root,allow_restore=True)
             if chosen[name]!=paths[name]:

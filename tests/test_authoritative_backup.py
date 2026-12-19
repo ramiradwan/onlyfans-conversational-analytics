@@ -289,6 +289,38 @@ def test_matched_restore_preserves_upstream_tombstone(tmp_path, monkeypatch):
         assert not db.execute("SELECT 1 FROM projection_messages").fetchone()
 
 
+def test_resume_rejects_pair_without_inbox_invalidation(tmp_path, monkeypatch):
+    from app.persistence.factory import create_canonical_repositories
+    from tests.test_projection_v2 import ACCOUNT, commit_message_delta, commit_seed, raw_message
+
+    owner = make_pair(tmp_path / "live")
+    path = owner.canonical_database.path
+    repo = create_canonical_repositories("sqlite", canonical_path=path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    repo.projection.catch_up(ACCOUNT)
+    create_authoritative_backup(owner, tmp_path / "set")
+    commit_message_delta(repo, key, sequence=1, origin="passive", message=raw_message("later"))
+    repo.projection.catch_up(ACCOUNT)
+    original = module._publish_staged_file
+
+    def interrupt(source, target):
+        if target == path:
+            raise OSError("interrupted")
+        original(source, target)
+
+    with monkeypatch.context() as patch:
+        # Older paired restores staged the backup without invalidating the inbox.
+        patch.setattr("app.persistence.retention_restore._queue_projection_reseed", lambda *a, **kw: None)
+        patch.setattr(module, "_publish_staged_file", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            restore_authoritative_backup(offline(owner), tmp_path / "set")
+    before = path.read_bytes()
+    with pytest.raises(SQLiteBackupError, match="restore_projection_conflict"):
+        restore_authoritative_backup(offline(owner), tmp_path / "set", resume=True)
+    assert path.read_bytes() == before
+    assert (owner.root / RESTORE_JOURNAL_FILENAME).exists()
+
+
 def test_interrupted_first_publication_blocks_transitions_and_resumes_exact_set(tmp_path,monkeypatch):
     owner=make_pair(tmp_path/'live'); manifest=create_authoritative_backup(owner,tmp_path/'set')
     original=module._publish_staged_file
