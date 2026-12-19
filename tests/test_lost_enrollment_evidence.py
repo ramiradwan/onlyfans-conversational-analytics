@@ -1,5 +1,6 @@
 """Proved consumed receipt, not inference from absent grants."""
 from datetime import timedelta
+from shutil import copyfile
 from types import SimpleNamespace
 import json
 
@@ -22,15 +23,27 @@ def allow(**_):
     pass
 
 
+@pytest.fixture(scope="module")
+def lost_enrollment_seed(tmp_path_factory):
+    vector = VECTORS["proof_cases"][0]
+    key = Key(REGISTERED, vector).reference
+    path = tmp_path_factory.mktemp("lost-enrollment") / "auth.sqlite3"
+    store = SQLiteAuthenticationStore(path, clock=lambda: NOW)
+    store.reserve_installation_key(InstallationKeyReservation(
+        key.provider_name, key.provider_key_name, key.algorithm, key.created_at))
+    store.activate_installation_key(key)
+    assert not path.with_name(path.name + "-wal").exists()
+    return path
+
+
 @pytest.fixture
-def case(tmp_path):
+def case(tmp_path, lost_enrollment_seed):
     vector=VECTORS["proof_cases"][0]
     key=Key(REGISTERED,vector).reference
     clock=[NOW]
     path=tmp_path/"auth.sqlite3"
+    copyfile(lost_enrollment_seed, path)
     store=SQLiteAuthenticationStore(path,clock=lambda:clock[0])
-    store.reserve_installation_key(InstallationKeyReservation(key.provider_name,key.provider_key_name,key.algorithm,key.created_at))
-    store.activate_installation_key(key)
     coords=vector["request"]["scope"]
     receipt={"claim_id":"0198a1b2-c3d4-7300-8000-000000000006",
         "operation_id":"0198a1b2-c3d4-7300-8000-000000000063",

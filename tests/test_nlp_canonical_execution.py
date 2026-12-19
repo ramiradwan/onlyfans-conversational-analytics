@@ -31,10 +31,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def execution(tmp_path,authority_basis):
+def execution(tmp_path, authority_basis, analytics_schema):
     resources = []
     def make(kind='joint', *, modify=None, fixture_only=True):
-        f = make_fixture(tmp_path/kind,conversations=1,messages=1)
+        f = make_fixture(tmp_path/kind, conversations=1, messages=1, schema=analytics_schema)
         resources.append(f)
         profile = read_profile((ROOT/f'shared/nlp/v2/fixtures/{kind}-profile.json').read_bytes())
         if modify is not None:

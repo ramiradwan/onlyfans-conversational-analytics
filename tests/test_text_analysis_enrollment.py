@@ -20,10 +20,18 @@ from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle
 from app.persistence.text_analysis_enrollment import MAX_VERSION, TextAnalysisEnrollmentStore
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.text_analysis_policy import encode_run_context
-from tests.test_text_analysis_jobs import execution, contribution_data, authority_basis
+from tests.continuous_analytics_fixture import make_fixture
+from tests.test_knowledge_contributions import make_data
+from tests.test_text_analysis_jobs import execution, authority_basis
 from tests.test_text_analysis_identity import make_identity_fixture
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
+
+
+@pytest.fixture
+def contribution_data(tmp_path, analytics_schema):
+    fixture = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema)
+    yield from make_data(tmp_path, fixture=fixture)
 
 
 @pytest.fixture

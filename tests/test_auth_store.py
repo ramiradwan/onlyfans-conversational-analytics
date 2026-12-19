@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from shutil import copyfile
 from threading import Barrier, Event
 
 import pytest
@@ -52,9 +53,19 @@ def clock(instant: datetime) -> MutableClock:
     return MutableClock(instant)
 
 
+@pytest.fixture(scope="module")
+def auth_schema(tmp_path_factory) -> Path:
+    path = tmp_path_factory.mktemp("auth-schema") / "auth.sqlite3"
+    SQLiteAuthenticationStore(path)
+    assert not path.with_name(path.name + "-wal").exists()
+    return path
+
+
 @pytest.fixture
-def store(tmp_path: Path, clock: MutableClock) -> SQLiteAuthenticationStore:
-    return SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=clock)
+def store(tmp_path: Path, clock: MutableClock, auth_schema: Path) -> SQLiteAuthenticationStore:
+    path = tmp_path / "auth.sqlite3"
+    copyfile(auth_schema, path)
+    return SQLiteAuthenticationStore(path, clock=clock)
 
 
 def test_epoch_reader_preserves_active_transaction_and_refuses_missing_state(store):

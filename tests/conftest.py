@@ -103,3 +103,27 @@ def pytest_report_header(config):
 def _collect_test_resource_cycles():
     """Collect released resource owners before fixture setup."""
     gc.collect()
+
+
+@pytest.fixture(scope="module")
+def text_analysis_authority_setup(tmp_path_factory):
+    from tests.test_text_analysis_execution_authority import make_authority_basis
+
+    root = tmp_path_factory.mktemp("analysis-authority")
+    auth, _, *basis = make_authority_basis(root)
+    path = auth.database.path
+    assert not path.with_name(path.name + "-wal").exists()
+    return path, tuple(basis)
+
+
+@pytest.fixture(scope="module")
+def analytics_schema(tmp_path_factory):
+    from app.analytics.database import ProjectionsDatabase
+    from app.persistence.factory import create_canonical_repositories
+
+    root = tmp_path_factory.mktemp("analytics-schema")
+    repositories = create_canonical_repositories("sqlite", canonical_path=root / "canonical.sqlite3")
+    projection = ProjectionsDatabase(root / "analytics.sqlite3")
+    paths = (repositories.database.path, repositories.projection_database.path, projection.path)
+    assert all(not path.with_name(path.name + "-wal").exists() for path in paths)
+    return paths
