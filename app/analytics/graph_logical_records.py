@@ -121,7 +121,7 @@ class _FactGraphRecords:
                     self._add_edge(edge)
                 current = (nodes[0].node_id, enrichment.sent_at)
                 if previous is not None:
-                    self._add_edge(message_precedes(partition, previous, current, position - 1))
+                    self._add_edge(message_precedes(partition, previous, current))
                 previous = current
 
         for participant, metrics in participant_timelines(item.metrics for item in self._conversations):

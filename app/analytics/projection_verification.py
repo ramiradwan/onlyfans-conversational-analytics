@@ -135,7 +135,9 @@ def _stream(text: str, check, *, with_digest: bool,
             state = [0, hashlib.sha256()]
             components[reference] = state
             component_order.append(reference)
-        if state[0]:
+        if item.source_ordinal is None:
+            encoded = hashlib.sha256(encoded).digest()
+        elif state[0]:
             state[1].update(b'\n')
         state[1].update(encoded)
         state[0] += 1

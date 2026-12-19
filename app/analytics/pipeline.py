@@ -199,7 +199,7 @@ class AnalyticsPipeline:
         )
         self._base_revision = (
             f"analytics.pipeline.v3+{self.enrichment.revision}"
-            "+graph.relationship.v1+enrichment.units.v1"
+            "+graph.relationship.v2+enrichment.units.v1"
             "+participant-message-kind.v1"
             f"+{GRAPH_SEGMENT_ROOT_PIPELINE_REVISION}"
         )
@@ -225,7 +225,7 @@ class AnalyticsPipeline:
             revision=revision,
             config={
                 "enrichment_config_digest": enrichment_config_digest,
-                "graph_projector": "relationship_graph.v1",
+                "graph_projector": "relationship_graph.v2",
                 "question_facts": "published.v1",
                 "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
                 "timestamp_policy": "aware_utc_stable_source_order",
@@ -407,7 +407,7 @@ class AnalyticsPipeline:
                     existing = current
                     if existing is None and not verified_predecessor and not self._uses_analysis_facts:
                         existing = self.projections.get(creator_account_id)
-                    graph_revision = (None if force else self.graph.partition_revision(
+                    graph_revision = (None if force or verified_predecessor else self.graph.partition_revision(
                         account_ref(creator_account_id)
                     ))
                     if (
@@ -473,14 +473,17 @@ class AnalyticsPipeline:
                     )
                 stage = (self.projections.stage_built_artifact if isinstance(artifact, AnalysisArtifact)
                          else self.projections.stage_artifact)
-                staged_generation_id = stage(
-                    artifact,
-                    creator_account_id=creator_account_id,
-                    canonical_identity=account_identity,
-                    **publication,
-                    publication_epoch=publication_epoch,
-                    cancellation_check=cancellation_check,
-                )
+                try:
+                    staged_generation_id = stage(
+                        artifact,
+                        creator_account_id=creator_account_id,
+                        canonical_identity=account_identity,
+                        **publication,
+                        publication_epoch=publication_epoch,
+                        cancellation_check=cancellation_check,
+                    )
+                except CanonicalRevisionChanged:
+                    continue
                 try:
                     check_cancelled(cancellation_check)
                 except BaseException:
@@ -876,9 +879,8 @@ class AnalyticsPipeline:
                     )
                 )
         check_cancelled(cancellation_check)
-        creator_metrics = build_creator_metrics(
-            creator_account_id, conversation_metrics
-        )
+        creator_metrics = (changes.creator if self._uses_analysis_facts and changes.creator is not None
+                           else build_creator_metrics(creator_account_id, conversation_metrics))
         check_cancelled(cancellation_check)
         if not self._uses_analysis_facts:
             nodes, edges, graph_summary = self.graph_projector.project(

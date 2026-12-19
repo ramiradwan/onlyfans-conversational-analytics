@@ -38,7 +38,6 @@ class NodeRoute:
 class EdgeRoute:
     edge_id: str
     relation: GraphRelation
-    sequence: int
 
 
 def stable_node_id(partition_key: str, kind: GraphNodeKind, external_key: str) -> str:
@@ -133,13 +132,14 @@ def message_records(
     def edge(relation: GraphRelation, source: str, target: str, *, qualifier: str = reference,
              properties: dict[str, GraphProperty] | None = None) -> GraphEdge | EdgeRoute:
         if routes_only:
-            return EdgeRoute(stable_edge_id(account, relation, source, target, qualifier), relation, item.position)
+            return EdgeRoute(stable_edge_id(account, relation, source, target, qualifier), relation)
         return _edge(account, relation, source, target, qualifier=qualifier,
-                     occurred_at=sent_at, sequence=item.position, properties=properties, emit_edge=emit_edge)
+                     occurred_at=sent_at, sequence=item.position if getattr(enrichment, "source_ordinal", None) is not None else None,
+                     properties=properties, emit_edge=emit_edge)
 
     message = node(GraphNodeKind.MESSAGE, {
         "direction": enrichment.direction.value,
-        "source_ordinal": enrichment.source_ordinal,
+        **({"source_ordinal": enrichment.source_ordinal} if getattr(enrichment, "source_ordinal", None) is not None else {}),
         "character_count": item.character_count,
     })
     affect = node(GraphNodeKind.AFFECT_STATE, {
@@ -181,12 +181,12 @@ def message_records(
 
 
 def message_precedes(account: str, previous: tuple[str, datetime], current: tuple[str, datetime],
-                     previous_position: int, *, routes_only: bool = False, emit_edge=None) -> GraphEdge | EdgeRoute:
+                     previous_position: int | None = None, *, routes_only: bool = False, emit_edge=None) -> GraphEdge | EdgeRoute:
     previous_id, previous_sent_at = previous
     current_id, sent_at = current
     if routes_only:
         relation = GraphRelation.PRECEDES
-        return EdgeRoute(stable_edge_id(account, relation, previous_id, current_id, "message"), relation, previous_position)
+        return EdgeRoute(stable_edge_id(account, relation, previous_id, current_id, "message"), relation)
     interval = max(0.0, (sent_at - previous_sent_at).total_seconds())
     return _edge(account, GraphRelation.PRECEDES, previous_id, current_id,
                  qualifier="message", occurred_at=sent_at, sequence=previous_position,

@@ -1179,11 +1179,13 @@ def test_verifier_rejects_route_omitted_at_write(tmp_path, monkeypatch):
     writer_routes = facts.lookup_entries
     omitted = []
 
+    received = iter(range(1000))
+
     def omit_received_by(nodes, edges):
         for family, selector, prefix in writer_routes(nodes, edges):
             if family == facts.EDGE:
                 edge = edges[selector]
-                if edge.relation == GraphRelation.RECEIVED_BY and edge.sequence == 17:
+                if edge.relation == GraphRelation.RECEIVED_BY and next(received) == 17:
                     omitted.append(True)
                     continue
             yield family, selector, prefix

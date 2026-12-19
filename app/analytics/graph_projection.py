@@ -100,7 +100,7 @@ class RelationshipGraphProjector:
             }
             ordered_enrichments = sorted(
                 enrichments_by_conversation[conversation_opaque_ref],
-                key=lambda item: (item.sent_at, item.source_ordinal),
+                key=lambda item: (item.sent_at, message_inputs[item.message_ref].source_ordinal),
             )
             previous_message = None
             for local_position, enrichment in enumerate(ordered_enrichments):
@@ -120,7 +120,7 @@ class RelationshipGraphProjector:
                     self._add_edge(edges, edge)
                 message = (message_nodes[0].node_id, enrichment.sent_at)
                 if previous_message is not None:
-                    self._add_edge(edges, message_precedes(partition_ref, previous_message, message, position - 1))
+                    self._add_edge(edges, message_precedes(partition_ref, previous_message, message))
                 previous_message = message
                 if (local_position + 1) % 128 == 0:
                     yield list(nodes.values()), list(edges.values())

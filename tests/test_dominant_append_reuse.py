@@ -10,10 +10,10 @@ from tests.continuous_analytics_fixture import (
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
-def dominant_fixture(path, schema=()):
+def dominant_fixture(path, schema=(), *, size=1024):
     f = make_fixture(path, conversations=3, messages=0, initial_revision=0, schema=schema)
     with f.repositories.database.transaction() as db:
-        for i in range(1024):
+        for i in range(size):
             insert_message(db, 'chat-0', f'dominant-{i}', NOW - timedelta(hours=2) + timedelta(seconds=i), i)
         for chat in (1, 2):
             insert_message(db, f'chat-{chat}', f'small-{chat}', NOW - timedelta(hours=3), 0)
@@ -23,8 +23,8 @@ def dominant_fixture(path, schema=()):
 
 
 @pytest.mark.parametrize('mutation', ['edit', 'late', 'delete', 'participant'])
-def test_prefix_changes_fall_back_to_complete_conversation_work(tmp_path, mutation):
-    f = dominant_fixture(tmp_path)
+def test_prefix_changes_match_complete_conversation_work(tmp_path, mutation, analytics_schema):
+    f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
         f.pipeline.project_account(ACCOUNT)
         with f.repositories.database.transaction() as db:
@@ -45,8 +45,8 @@ def test_prefix_changes_fall_back_to_complete_conversation_work(tmp_path, mutati
 
 
 @pytest.mark.parametrize('text', ['Hello, can you help tomorrow?', 'Bad service https://example.test/help $12'])
-def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_path, text):
-    f = dominant_fixture(tmp_path)
+def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_path, text, analytics_schema):
+    f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
         f.pipeline.project_account(ACCOUNT)
         before = [a.calls for a in f.analyzers]
@@ -60,8 +60,8 @@ def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_pat
         cleanup(f)
 
 
-def test_expired_prefix_cannot_use_append_reuse(tmp_path):
-    f = dominant_fixture(tmp_path)
+def test_expired_prefix_cannot_use_append_reuse(tmp_path, analytics_schema):
+    f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
         f.pipeline.project_account(ACCOUNT)
         f.clock.now = NOW + timedelta(days=91)
@@ -75,8 +75,8 @@ def test_expired_prefix_cannot_use_append_reuse(tmp_path):
         cleanup(f)
 
 
-def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch):
-    f = dominant_fixture(tmp_path)
+def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch, analytics_schema):
+    f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'a-tied-tail', NOW, 2)
@@ -97,11 +97,11 @@ def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch):
         cleanup(f)
 
 
-def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch):
+def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch, analytics_schema):
     from app.analytics import sqlite_projection_store as storage
     from app.analytics.factory import create_analytics_stores
 
-    f = make_fixture(tmp_path, conversations=3, messages=12)
+    f = make_fixture(tmp_path, conversations=3, messages=12, schema=analytics_schema)
 
     try:
         f.pipeline.project_account(ACCOUNT)

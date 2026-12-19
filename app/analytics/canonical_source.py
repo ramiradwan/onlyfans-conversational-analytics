@@ -167,6 +167,8 @@ class HistoryAnalyticsSource:
             ),
             count,
             identity_proof=proof, question_db=pinned,
+            load_header=lambda chat: self.conversation_read_model(
+                account_id, chat, cancellation_check=cancellation_check, header_only=True),
             load_append=lambda chat, count, previous, current: self.conversation_append(
                 account_id, chat, count, previous, current, cancellation_check=cancellation_check,
             ),
@@ -284,12 +286,12 @@ class HistoryAnalyticsSource:
             self._catalog_cache.put(account_id, token, identity, digests)
             return source_identity_proof(account_id, token, identity) if return_proof else identity
 
-    def conversation_read_model(self, account_id: str, conversation_id: str, *, cancellation_check=None):
+    def conversation_read_model(self, account_id: str, conversation_id: str, *, cancellation_check=None, header_only=False):
         from app.analytics.cancellation import check_cancelled
         from app.analytics.source_snapshot import read_conversation, cancellable_source_read
 
         with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
-            return read_conversation(connection, account_id, conversation_id,
+            return read_conversation(connection, account_id, conversation_id, header_only=header_only,
                 check=lambda: check_cancelled(cancellation_check))
 
     def conversation_append(self, account_id, chat_id, prefix_count, prefix_digest, current_digest,

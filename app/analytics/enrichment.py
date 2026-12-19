@@ -174,7 +174,6 @@ class EnrichmentStage:
                         conversation.conversation_id,
                         message.message_id,
                     ),
-                    source_ordinal=message.source_ordinal,
                     sent_at=message.sent_at,
                     direction=message.direction,
                     sentiment=sentiment_result,

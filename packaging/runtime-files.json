@@ -110,7 +110,8 @@
         "0031_erasure_safety_identity.sql": "4344316cae9801f48082a04683f46386f7cc960c66bb7a433f636efa5dc15e73",
         "0032_indexed_retention.sql": "e0f633109f9917fe1174dd85ed638a592e05c76ea9a96fbbfbba18a712ab557c",
         "0033_inbox_message_work.sql": "4700e799d01df5d47647210abe5d5ebac1d82364b15bddea74c7171ba3cdbcb5",
-        "0034_snapshot_deletion_markers.sql": "917160d6edaf64468c23841dc3500b2e6ea2597caf10a1fc3678681d037fdb65"
+        "0034_snapshot_deletion_markers.sql": "917160d6edaf64468c23841dc3500b2e6ea2597caf10a1fc3678681d037fdb65",
+        "0035_message_change_stamps.sql": "be5df3386c3c553ca65e76e217e222b57c6982cfa822d2a09e6b18f0f7acb900"
       }
     },
     {

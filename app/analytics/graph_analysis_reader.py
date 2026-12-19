@@ -83,10 +83,12 @@ class AnalysisGraphRecords:
         self.generation = generation
         self.account = account
         self.binding = (generation, account)
-        if not connection.execute("""SELECT 1 FROM analysis_publications p
+        owner = connection.execute("""SELECT g.pipeline_revision FROM analysis_publications p
                 JOIN projection_generations g USING(generation_id,creator_account_id)
-                WHERE p.generation_id=? AND p.creator_account_id=? AND p.published=1""", self.binding).fetchone():
+                WHERE p.generation_id=? AND p.creator_account_id=? AND p.published=1""", self.binding).fetchone()
+        if not owner:
             raise GraphReferentialIntegrityError("analysis_publication_invalid")
+        self.legacy = "graph.relationship.v2" not in owner[0]
         self.limit = limit
         self.check = limit.check if limit else lambda: None
         self.creator = creator_node(account)
@@ -133,7 +135,7 @@ class AnalysisGraphRecords:
             (row["conversation_ref"], *(row[k] for k in _ORDER)),
             " ORDER BY " + ",".join(k + " " + order for k in _ORDER) + " LIMIT 1"), None)
 
-    def _position(self, row):
+    def _legacy_position(self, row):
         if "position" in row.keys():
             return row["position"], row["ordinal"]
         n, skipped = self.db.execute("""SELECT count(*),coalesce(sum(skipped),0)
@@ -148,7 +150,7 @@ class AnalysisGraphRecords:
         if self.descriptors is None:
             self.descriptors = descriptor_values(json.loads(self._document("$.analyzers")))
         metrics = self.metrics(row["conversation_ref"])
-        position, ordinal = self._position(row)
+        position, ordinal = self._legacy_position(row) if self.legacy else (0, None)
         mentions = read_mentions(self.db, row["row_id"], self.account)
         item = decode_fact(metrics, self.descriptors, decode_message_row(row, ordinal), mentions, position)
         previous_id = message_identity(self.account, decode_message_row(previous, 0)) if previous is not None else None
@@ -234,7 +236,7 @@ class AnalysisGraphRecords:
             following, _ = self._expand(after, None)
             edges.append(message_precedes(
                 self.account, (node.node_id, node.occurred_at),
-                (following[0].node_id, following[0].occurred_at), self._position(row)[0],
+                (following[0].node_id, following[0].occurred_at), self._legacy_position(row)[0] if self.legacy else None,
             ))
             endpoints[following[0].node_id] = following[0]
         return edges, endpoints
@@ -345,11 +347,13 @@ class AnalysisGraphRecords:
                 ) if edge.target_id == current_node)
         previous, cref = None, None
         for stored in self._messages(order=" ORDER BY m.conversation_ref," + ",".join(_ORDER)):
-            if cref != stored["conversation_ref"]:
-                position, ordinal = 0, -1
-            ordinal += 1 + stored["skipped"]
-            row = dict(stored, position=position, ordinal=ordinal)
-            position += 1
+            row = stored
+            if self.legacy:
+                if cref != row["conversation_ref"]:
+                    position, ordinal = 0, -1
+                ordinal += 1 + row["skipped"]
+                row = dict(row, position=position, ordinal=ordinal)
+                position += 1
             nodes, edges = self._expand(row, previous if cref == row["conversation_ref"] and family == EDGE else None)
             yield from nodes if family == NODE else edges
             previous, cref = row, row["conversation_ref"]
@@ -375,7 +379,7 @@ class AnalysisGraphRecords:
                 if previous is None:
                     raise GraphReferentialIntegrityError("analysis_predecessor_absent")
                 edge = message_precedes(self.account, message_identity(self.account, decode_message_row(previous, 0)),
-                    message_identity(self.account, decode_message_row(row, 0)), self._position(row)[0] - 1)
+                    message_identity(self.account, decode_message_row(row, 0)), self._legacy_position(row)[0] - 1 if self.legacy else None)
                 if edge.edge_id == identity:
                     return edge
         for header in self._headers():

@@ -8,6 +8,8 @@
 - Amended: 2026-12-19 (remove unused analysis and graph rows from the inbox).
 - Amended: 2026-12-19 (read Summary from verified conversation totals).
 - Amended: 2026-12-19 (verify the full selection in message order).
+- Amended: 2026-12-19 (build analytics from a verified predecessor).
+- Amended: 2026-12-19 (order derived messages by stable source coordinates).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -197,6 +199,26 @@ Full verification still runs on first use after a copy, upgrade or loss of a usa
 Within a bounded batch the verifier reads mentions and lookup routes together only for consecutive physical row IDs returned by the selected message cursor. A gap or a change of order ends the range. Each route must match its expected message, family, selector and prefix. No route may remain at the end of the range.
 
 The verifier checks each distinct conversation's nonempty message stream, every adjacent pair and every rank row. It checks participant timelines separately. These sets are disjoint, so comparing their sizes with the selected table counts also detects any row outside the checked conversations. The startup integrity and foreign key checks, receipt binding and publication rules stay unchanged.
+
+### 2026-12-19 Building from a verified publication
+
+Canonical migration 0035 adds the address of the changed message to the existing conversation stamp. An empty address still represents the scope itself. The pending marker, revision and epoch follow the same commit, reset and restore rules. A move records both addresses. An address only locates a row within the pinned account and chat. It carries no text or message ID. A message barrier and its purge can share a stamp. Removing an entire chat covers its departing ordinary messages. Imported rows still receive their own stamps. Readers of conversation scopes continue to see a set.
+
+The canonical transaction that completes a publication keeps the latest stamp for each conversation and drops message addresses through the published revision. Later changes stay available for the next build. Withdrawing the last completed witness also releases addresses when no newer reservation or publication can use them. The builder checks the witness sequence in its pinned snapshot. If the sequence has advanced, it reads the complete inputs. Older publication checks use the conversation stamps.
+
+The builder combines those locations with conversations whose messages cross the cutoff and changes in acquisition coverage. It reads current evidence, immediate ordering neighbours and declared analyzer context. It replaces the affected conversation contributions, participant bridges and graph records in a private copy of the verifier's proof. The verifier derives its own selection from the witnessed parent, actual closures and private SQL rows. A schema or lineage gap, lost proof or uncertain selection takes the complete path.
+
+In graph revision v1 the canonical identity, ordinal and edge sequence remain part of the result. A gap in visible positions can require reading ordered addresses. Dense position changes require hashing the affected suffix. The ordered digests, conversation Summary and rounded means still need ordered passes over retained values. Reusing the proof avoids loading unrelated conversations from storage.
+
+A startup receipt authorizes only the same file, witnessed generation and content stamp. The first update can reconstruct missing in-memory state from that exact selection and compare its selection, graph and projection digests. A full startup check already supplies that state. Publication, expiry and read authorization remain separate.
+
+### 2026-12-19 Message order without dense positions
+
+Graph revision v2 retains the UTC instant, winning stream epoch, winning source sequence and message ID in each version. The canonical snapshot and its digest still include the source ordinal. Derived enrichments and message nodes omit it. Message edges have no sequence value. The ordered enrichment list and directed PRECEDES links preserve the order, including ties. An insertion, removal or move repairs the old and new adjacencies. Conversation timelines still use the conversation start and reference. The reader decodes v1 positions for earlier pinned publications. The old signed skip column is zero in v2. A revision or configuration mismatch prevents reuse and requires a complete build.
+
+The ordered input and enrichment digests in v2 each hash the concatenation of fixed-width SHA-256 digests of the individual records. A full check derives every record. For a long conversation the active proof keeps these digests, the source locations, Summary minutes and contributions to the ordered sums and delay statistics. A point update reuses the verified runs on either side of a cut. It rebuilds affected minutes and preserves the order of floating-point addition. Short selections and analyzers that require context can use the complete conversation path. The verifier obtains its own cuts from SQL closures and private inserts and checks the new order, links, ranks, totals, Summary and digests against the proposed publication. No candidate can install its work as the parent proof.
+
+This removes suffix changes to graph records and prefix scans on point reads. Copying in-memory runs, folding ordered sums and hashes, rehashing affected graph segments and assembling the conversation headers can still cost more for a larger account. Receipt checks and the first write after a restart follow the same rules as before.
 
 ## Consequences
 

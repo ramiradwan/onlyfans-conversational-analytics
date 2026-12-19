@@ -74,7 +74,7 @@ class FrozenGraphPipeline(AnalyticsPipeline):
         )
         return stable_config_digest(name="analytics_pipeline", revision=revision, config={
             "enrichment_config_digest": enrichment_config_digest,
-            "graph_projector": "relationship_graph.v1",
+            "graph_projector": "relationship_graph.v2",
             "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
             "timestamp_policy": "aware_utc_stable_source_order",
             "participant_retention_days": PARTICIPANT_ANALYTICS_MAX_DAYS,

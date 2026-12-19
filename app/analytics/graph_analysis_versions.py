@@ -64,13 +64,10 @@ def metadata(fact):
 
 
 def message_keys(fact):
-    previous = -1
     bindings = fact.questions[1] if fact.questions else fact.sources
     for (item, digest), (epoch, seq, key, question) in zip(fact.rows, bindings, strict=True):
-        message = item.enrichment
-        skipped = message.source_ordinal - previous - 1
-        previous = message.source_ordinal
-        yield message.message_ref, (epoch, seq, key, skipped, encoded(question) if question else None, digest), item
+        # The former signed skip slot is reserved for v1 stores.
+        yield item.enrichment.message_ref, (epoch, seq, key, 0, encoded(question) if question else None, digest), item
 
 
 def _same_outputs(current, previous):
@@ -152,12 +149,16 @@ class Changes:
     cutoff: str
     parent: str | None = None
     continuous: bool = False
+    partial: bool = False
     closes: list = field(default_factory=list)
     messages: list = field(default_factory=list)
     metrics: list = field(default_factory=list)
     edges: list = field(default_factory=list)
     ranks: Counter = field(default_factory=Counter)
     fingerprint: object = field(default_factory=sha256)
+    payloads: dict | None = None
+    components: list | None = None
+    creator: object | None = None
 
     def visit(self, old, new, *, reuse=True):
         metric = (new or old).metrics
@@ -174,7 +175,7 @@ class Changes:
             proof = sha256()
             previous = None
             for ref, key, item in message_keys(new):
-                proof.update(fact_payload((binary(ref),), key))
+                proof.update(sha256(fact_payload((binary(ref),), key)).digest())
                 seen = before.pop(ref, None)
                 if (not reuse or not seen or key != seen[0] or old.metrics.participant_ref != metric.participant_ref
                         or not _same_outputs(item.enrichment, seen[1].enrichment)):
@@ -207,7 +208,11 @@ class Changes:
             if totals:
                 new = replace(new, metrics=totals.apply(new.metrics))
             header = (*metadata(new), str(total))
-            self.fingerprint.update(fact_payload(header, (proof.digest(),)))
+            payload = fact_payload(header, (proof.digest(),))
+            if self.payloads is None:
+                self.fingerprint.update(payload)
+            else:
+                self.payloads[chat] = payload
         if old is None or new is None or not reuse or metadata(old) != header[:-1] or old.response_ticks != total:
             if old:
                 self.closes.append(("metrics", (chat,)))
@@ -273,8 +278,9 @@ def header_payload(row, proof):
 
 def selection_digest(db, generation, account, check=lambda: None):
     digest = selection_hasher(generation, account)
-    owner = db.execute("""SELECT retention_cutoff FROM analysis_publications
-                          WHERE generation_id=? AND creator_account_id=?""", (generation, account)).fetchone()
+    owner = db.execute("""SELECT p.retention_cutoff,g.pipeline_revision FROM analysis_publications p
+                          JOIN projection_generations g USING(generation_id,creator_account_id)
+                          WHERE p.generation_id=? AND p.creator_account_id=?""", (generation, account)).fetchone()
     if not owner:
         raise ValueError("analysis_publication_invalid")
     digest.update(owner[0].encode())
@@ -288,7 +294,8 @@ def selection_digest(db, generation, account, check=lambda: None):
                 FROM selected_analysis_messages WHERE generation_id=? AND creator_account_id=?
                 AND conversation_ref=? ORDER BY """ + ORDER, (generation, account, row["conversation_ref"])):
             check()
-            proof.update(fact_payload((item[0],), tuple(item)[1:]))
+            data = fact_payload((item[0],), tuple(item)[1:])
+            proof.update(sha256(data).digest() if "graph.relationship.v2" in owner[1] else data)
         fingerprint.update(header_payload(row, proof))
     digest.update(fingerprint.digest())
     return digest.digest()
@@ -300,7 +307,23 @@ def message_rows(db, generation, account, chat):
         (generation, account, chat))
 
 
-def read_conversation(db, generation, metric, descriptors, check, *, materialize):
+def _detached(item):
+    # The builder must not be able to mutate the verifier's retained evidence.
+    from types import SimpleNamespace
+    from app.analytics.graph_analysis_facts import FactEnrichment
+
+    original = item.enrichment
+    value = FactEnrichment(**vars(original))
+    value.sentiment = SimpleNamespace(**vars(original.sentiment))
+    value.engagement = SimpleNamespace(**vars(original.engagement))
+    topics = original.topic_entities
+    value.topic_entities = SimpleNamespace(**vars(topics))
+    value.topic_entities.topics = [SimpleNamespace(**vars(t)) for t in topics.topics]
+    value.topic_entities.entities = [SimpleNamespace(**vars(t)) for t in topics.entities]
+    return replace(item, enrichment=value)
+
+
+def read_conversation(db, generation, metric, descriptors, check, *, materialize, proof=None):
     from app.analytics.graph_analysis_facts import AnalysisConversation, decode_fact, decode_message_row
     chat = binary(metric.conversation_ref)
     header = db.execute("""SELECT s.*,g.retention_cutoff FROM selected_analysis_metrics s
@@ -310,20 +333,23 @@ def read_conversation(db, generation, metric, descriptors, check, *, materialize
     if not header:
         raise ValueError("analysis_conversation_coverage_invalid")
     rows, sources = [], []
-    ordinal = -1
     decode = decode_fact if materialize else fact_values
-    for row in message_rows(db, generation, metric.account_ref, chat):
+    if proof:
+        for item, key in proof.rows[chat]:
+            check()
+            rows.append((replace(_detached(item), position=len(rows)), key[-1]))
+            sources.append((*key[:3], json.loads(key[4]) if key[4] else None))
+    for row in () if proof else message_rows(db, generation, metric.account_ref, chat):
         check()
-        ordinal += 1 + row["skipped"]
         mentions = read_mentions(db, row["row_id"], metric.account_ref)
-        item = decode(metric, descriptors, decode_message_row(row, ordinal), mentions, len(rows))
+        item = decode(metric, descriptors, decode_message_row(row), mentions, len(rows))
         rows.append((item, row["input_digest"]))
         sources.append((row["stream_epoch"], row["source_seq"], row["message_id"],
                         json.loads(row["question"]) if row["question"] else None))
     if len(rows) != metric.message_count:
         raise ValueError("analysis_conversation_coverage_invalid")
     coverage = header["coverage"]
-    return AnalysisConversation(metric, header["input_digest"], header["retention_cutoff"],
+    return AnalysisConversation(metric.model_copy(deep=True) if proof else metric, header["input_digest"], header["retention_cutoff"],
         tuple(rows), questions=(json.loads(coverage), tuple(sources)) if coverage else None,
         chat=header["chat_key"], sources=tuple(sources), response_ticks=int(header["response_ticks"]))
 

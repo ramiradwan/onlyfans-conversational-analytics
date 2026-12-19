@@ -520,6 +520,7 @@ def test_projection_and_graph_survive_restart_with_exact_completed_witness(
     from app.analytics.source_tokens import publication_cut
     with repositories.database.read_snapshot() as db:
         assert tuple(watermark.pop("cut")) == publication_cut(db, "account-a")
+        assert watermark.pop("source_schema") == db.execute("PRAGMA schema_version").fetchone()[0]
     assert watermark.pop("removals") == []
     assert watermark == {
         "content_digest": expected_identity.content_digest,

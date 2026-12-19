@@ -63,7 +63,12 @@ def independent_projection_digest(data):
             order.append(reference)
         groups[reference].append(canonical(item).encode())
     for reference in order:
-        content = hashlib.sha256(b'\n'.join(groups[reference])).hexdigest()
+        messages = groups[reference]
+        if 'graph.relationship.v2' in data['pipeline_revision']:
+            ordered = b''.join(hashlib.sha256(record).digest() for record in messages)
+        else:
+            ordered = b'\n'.join(messages)
+        content = hashlib.sha256(ordered).hexdigest()
         digest.update(b'\0message_enrichment:')
         digest.update(reference.encode('ascii'))
         digest.update(b':')
@@ -141,7 +146,7 @@ def test_invalid_json_is_not_accepted_as_a_verified_projection(projection, mutat
     if mutation == 'truncate': text = text[:-20]
     elif mutation == 'trailing': text += ' garbage'
     elif mutation == 'array_trailing_comma': text = text.replace('],"creator_metrics"', ',],"creator_metrics"', 1)
-    elif mutation == 'duplicate_inner': text = text.replace('"source_ordinal":0', '"source_ordinal":0,"source_ordinal":0', 1)
+    elif mutation == 'duplicate_inner': text = text.replace('"message_ref":', '"message_ref":"invalid","message_ref":', 1)
     elif mutation == 'root_array': text = '[' + text + ']'
     elif mutation == 'nonfinite': text = text.replace('"source_revision":1', '"source_revision":NaN', 1)
     else: text = text[:-1] + ',"z_unknown":0}'
@@ -415,7 +420,7 @@ def test_retained_generation_strictly_verifies_projection_document(tmp_path):
         with fixture.stores.projections.database.transaction() as db:
             row = db.execute("SELECT generation_id,document_json FROM analytics_projections").fetchone()
             original = projection_document(fixture.artifacts[ACCOUNT].projection)
-            duplicate = re.sub(r'("source_ordinal":\d+)', r'\1,\1', original, count=1)
+            duplicate = re.sub(r'("message_ref":"[^"]+")', r'\1,\1', original, count=1)
             assert duplicate != original
             db.execute("CREATE TEMP TABLE analytics_projections AS SELECT * FROM main.analytics_projections")
             db.execute("UPDATE temp.analytics_projections SET document_json=?", (duplicate,))

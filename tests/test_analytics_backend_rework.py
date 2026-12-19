@@ -1840,26 +1840,19 @@ async def test_aware_timestamps_and_equal_time_source_order_survive_sqlite(
             "z-authoritative-second",
         ),
     ]
-    assert [item.source_ordinal for item in projection.message_enrichments] == [0, 1]
+    from app.analytics.graph_constructors import GraphNodeKind, stable_node_id
+
+    assert all("source_ordinal" not in m.model_dump() for m in projection.message_enrichments)
     metrics = projection.conversation_metrics[0]
     assert metrics.response_opportunity_count == metrics.responded_count == 1
-    message_node_ordinals = {
-        node.node_id: node.properties["source_ordinal"]
-        for node in run.artifact.nodes
-        if node.kind.value == "message"
-    }
-    contains_order = [
-        message_node_ordinals[edge.target_id]
-        for edge in sorted(
-            (
-                edge
-                for edge in run.artifact.edges
-                if edge.relation.value == "contains"
-            ),
-            key=lambda edge: edge.sequence,
-        )
-    ]
-    assert contains_order == [0, 1]
+    ids = [stable_node_id(projection.account_ref, GraphNodeKind.MESSAGE, m.message_ref)
+           for m in projection.message_enrichments]
+    messages = [node for node in run.artifact.nodes if node.kind == GraphNodeKind.MESSAGE]
+    assert all("source_ordinal" not in node.properties for node in messages)
+    assert {node.node_id for node in messages} == set(ids)
+    assert {edge.target_id for edge in run.artifact.edges if edge.relation.value == "contains"} == set(ids)
+    assert [(edge.source_id, edge.target_id, edge.sequence) for edge in run.artifact.edges
+            if edge.relation.value == "precedes"] == [(*ids, None)]
 
     restarted = create_canonical_repositories(
         "sqlite", canonical_path=database_path

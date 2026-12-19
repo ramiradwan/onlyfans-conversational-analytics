@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
-from statistics import median
+from statistics import mean, median
 from typing import Any
 
 from app.analytics.historical_derivation import (
@@ -68,7 +68,7 @@ def context_for(
         pipeline_revision=pipeline_revision,
         pipeline_config_digest=pipeline_config_digest,
         analyzer_provenance=tuple(sorted(analyzer_provenance)),
-        graph_schema_version="relationship_graph.v1",
+        graph_schema_version="relationship_graph.v2",
         retention_policy=(
             PARTICIPANT_ANALYTICS_MAX_DAYS,
             RETENTION_BASIS,
@@ -147,7 +147,7 @@ def normalize_artifact(artifact: RebuildArtifact) -> dict[str, Any]:
             "availability": projection.availability.value,
             "window": _model(projection.window),
             "message_enrichments": _sorted_models(
-                projection.message_enrichments, "conversation_ref", "source_ordinal"
+                projection.message_enrichments, "conversation_ref"
             ),
             "conversation_metrics": _sorted_models(
                 projection.conversation_metrics, "conversation_ref"
@@ -514,7 +514,6 @@ def _expected_enrichments(
                         conversation["conversation_id"],
                         message["message_id"],
                     ),
-                    "source_ordinal": message["source_ordinal"],
                     "sent_at": _time(message["sent_at"]),
                     "direction": message["direction"],
                     "sentiment": _sentiment(message["text"], sentiment_descriptor),
@@ -525,7 +524,7 @@ def _expected_enrichments(
                 }
             )
     return sorted(
-        result, key=lambda item: (item["conversation_ref"], item["source_ordinal"])
+        result, key=lambda item: item["conversation_ref"]
     )
 
 
@@ -569,7 +568,7 @@ def _conversation_metrics(
 ) -> dict[str, Any]:
     ordered = sorted(
         enrichments,
-        key=lambda item: (_utc(item["sent_at"]), item["source_ordinal"]),
+        key=lambda item: _utc(item["sent_at"]),
     )
     inbound = sum(item["direction"] == "inbound" for item in ordered)
     outbound = len(ordered) - inbound
@@ -792,17 +791,13 @@ def _expected_graph(
         }
         _add_edge(edges, account_ref, "participates_in", creator_node, conversation_node, qualifier="creator", properties={"role": "creator"})
         _add_edge(edges, account_ref, "participates_in", participant_node, conversation_node, qualifier="counterpart", properties={"role": "counterpart"})
-        raw_by_ordinal = {
-            message["source_ordinal"]: message for message in conversation["messages"]
-        }
         ordered = sorted(
             enrichments_by_conversation[conversation["conversation_ref"]],
-            key=lambda item: (_utc(item["sent_at"]), item["source_ordinal"]),
+            key=lambda item: _utc(item["sent_at"]),
         )
         previous_node: str | None = None
         previous_at: datetime | None = None
-        for sequence, enrichment in enumerate(ordered):
-            raw = raw_by_ordinal[enrichment["source_ordinal"]]
+        for enrichment, raw in zip(ordered, conversation["messages"], strict=True):
             sent_at = _utc(enrichment["sent_at"])
             message_node = _node_id(account_ref, "message", enrichment["message_ref"])
             nodes[message_node] = {
@@ -812,15 +807,14 @@ def _expected_graph(
                 "occurred_at": enrichment["sent_at"],
                 "properties": {
                     "direction": enrichment["direction"],
-                    "source_ordinal": enrichment["source_ordinal"],
                     "character_count": len(raw["text"]),
                 },
             }
-            _add_edge(edges, account_ref, "contains", conversation_node, message_node, qualifier=enrichment["message_ref"], occurred_at=sent_at, sequence=sequence)
+            _add_edge(edges, account_ref, "contains", conversation_node, message_node, qualifier=enrichment["message_ref"], occurred_at=sent_at)
             actor = participant_node if enrichment["direction"] == "inbound" else creator_node
             recipient = creator_node if enrichment["direction"] == "inbound" else participant_node
-            _add_edge(edges, account_ref, "sent", actor, message_node, qualifier=enrichment["message_ref"], occurred_at=sent_at, sequence=sequence)
-            _add_edge(edges, account_ref, "received_by", message_node, recipient, qualifier=enrichment["message_ref"], occurred_at=sent_at, sequence=sequence)
+            _add_edge(edges, account_ref, "sent", actor, message_node, qualifier=enrichment["message_ref"], occurred_at=sent_at)
+            _add_edge(edges, account_ref, "received_by", message_node, recipient, qualifier=enrichment["message_ref"], occurred_at=sent_at)
             affect_node = _node_id(account_ref, "affect_state", enrichment["message_ref"])
             nodes[affect_node] = {
                 "node_id": affect_node,
@@ -833,7 +827,7 @@ def _expected_graph(
                     "confidence": enrichment["sentiment"]["confidence"],
                 },
             }
-            _add_edge(edges, account_ref, "expresses_affect", message_node, affect_node, qualifier=enrichment["message_ref"], occurred_at=sent_at, sequence=sequence)
+            _add_edge(edges, account_ref, "expresses_affect", message_node, affect_node, qualifier=enrichment["message_ref"], occurred_at=sent_at)
             engagement_node = _node_id(account_ref, "engagement_state", enrichment["message_ref"])
             nodes[engagement_node] = {
                 "node_id": engagement_node,
@@ -845,7 +839,7 @@ def _expected_graph(
                     "confidence": enrichment["engagement"]["confidence"],
                 },
             }
-            _add_edge(edges, account_ref, "has_engagement_state", message_node, engagement_node, qualifier=enrichment["message_ref"], occurred_at=sent_at, sequence=sequence)
+            _add_edge(edges, account_ref, "has_engagement_state", message_node, engagement_node, qualifier=enrichment["message_ref"], occurred_at=sent_at)
             for topic in enrichment["topic_entities"]["topics"]:
                 topic_node = _node_id(account_ref, "topic", topic["topic_ref"])
                 nodes.setdefault(
@@ -861,7 +855,7 @@ def _expected_graph(
                         },
                     },
                 )
-                _add_edge(edges, account_ref, "mentions_topic", message_node, topic_node, qualifier=topic["topic_ref"], occurred_at=sent_at, sequence=sequence, properties={"confidence": topic["confidence"]})
+                _add_edge(edges, account_ref, "mentions_topic", message_node, topic_node, qualifier=topic["topic_ref"], occurred_at=sent_at, properties={"confidence": topic["confidence"]})
             for entity in enrichment["topic_entities"]["entities"]:
                 entity_node = _node_id(account_ref, "entity", entity["entity_ref"])
                 nodes.setdefault(
@@ -877,7 +871,7 @@ def _expected_graph(
                         },
                     },
                 )
-                _add_edge(edges, account_ref, "mentions_entity", message_node, entity_node, qualifier=entity["entity_ref"], occurred_at=sent_at, sequence=sequence, properties={"confidence": entity["confidence"]})
+                _add_edge(edges, account_ref, "mentions_entity", message_node, entity_node, qualifier=entity["entity_ref"], occurred_at=sent_at, properties={"confidence": entity["confidence"]})
             if previous_node is not None and previous_at is not None:
                 _add_edge(
                     edges,
@@ -887,7 +881,6 @@ def _expected_graph(
                     message_node,
                     qualifier="message",
                     occurred_at=sent_at,
-                    sequence=sequence - 1,
                     properties={
                         "scope": "message",
                         "interval_seconds": round(max(0.0, (sent_at - previous_at).total_seconds()), 6),
@@ -1037,7 +1030,7 @@ def _expected_analyzers(
                 "analyzed_sample_count": count,
                 "eligible_sample_count": count,
                 "sample_coverage": 1.0 if count else None,
-                "mean_confidence": round(sum(confidences) / len(confidences), 6) if confidences else None,
+                "mean_confidence": round(mean(confidences), 6) if confidences else None,
                 "unavailable_reason": None if count else "no_eligible_samples",
             }
         )

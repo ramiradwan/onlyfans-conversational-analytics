@@ -213,7 +213,7 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
                     if conversation_ref(account, chat) == conversation:
                         raise ProjectionUnavailable(availability="building")
     # A conversation stamp survives purging its last message.
-    for scope, key in db.execute("""SELECT scope,scope_key FROM canonical_change_record
+    for scope, key in db.execute("""SELECT DISTINCT scope,scope_key FROM canonical_change_record
             WHERE creator_account_id=? AND pending_from IS NULL AND revision>?""", (account, revision)):
         if budget:
             budget.consume()

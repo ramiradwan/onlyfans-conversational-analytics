@@ -229,7 +229,8 @@ class MessageEnrichment(AnalyticsModel):
     conversation_ref: ConversationRef
     participant_ref: ParticipantRef
     message_ref: MessageRef
-    source_ordinal: int = Field(ge=0)
+    # Retain the old wire shape only when reading a pre-v2 projection.
+    source_ordinal: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     sent_at: AwareDatetime
     direction: MessageDirection
     sentiment: SentimentResult
