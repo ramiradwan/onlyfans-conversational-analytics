@@ -46,6 +46,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     44: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     45: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
+    47: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
     46: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
 }
 MAX_RECEIPTS = 8
@@ -66,6 +67,8 @@ def content_stamp(connection):
     encoded_guards = json.dumps(guard_signatures, sort_keys=True, separators=(',', ':')).encode()
     guards_digest = ('efb54a0337f84d02820761bcf68447a05cbcaf3ffd96b2601e785f3907c9cd5d' if version == 46
                      else '6a941fc194f32ab3cf8b0e1dda6a1ff4a686b2b596c0e6783f9283247dff18a8')
+    if version == 47:
+        guards_digest = '630baba25b5d7bc66cba4ddf1e42ca0123d7b61884489fe6910accc198240445'
     if hashlib.sha256(encoded_guards).hexdigest() != guards_digest:
         return None
     table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_content_epoch'").fetchone()
@@ -147,10 +150,25 @@ def publication_receipt(db, stamp, binding):
     """Bind the verified selection to this file and catalog across a restart."""
     identity = db._secured_file_identity
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if not identity or not identity[1] or version not in (44, 45, 46):
+    if not identity or not identity[1] or version not in (44, 45, 46, 47):
         return None
     data = json.dumps([version, identity, stamp, binding], separators=(',', ':')).encode()
     return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()
+
+
+def matches_summary(db, generation, stamp):
+    """The selected intervals cannot change in place under the version 47 guards.
+
+    Private candidates and collection can advance the global epoch. The file,
+    schema cookie, trigger catalog and witnessed generation must still match.
+    Startup uses the stronger selection replay in matches_publication.
+    """
+    saved = generation["startup_receipt"]
+    if not stamp or not isinstance(saved, bytes) or len(saved) != 40:
+        return False
+    epoch = int.from_bytes(saved[:8], "big")
+    binding = generation_binding(dict(generation, startup_receipt=None))
+    return epoch <= stamp[-1] and saved == publication_receipt(db, (*stamp[:3], epoch), binding)
 
 
 def matches_publication(db, generation, stamp):

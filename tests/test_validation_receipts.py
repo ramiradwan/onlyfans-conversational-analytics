@@ -652,6 +652,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             ("analysis_relationships_immutable", link + "elapsed=elapsed+1" + private + " AND kind=0"),
             ("analysis_relationships_immutable", link + "predecessor=zeroblob(32)" + private + " AND kind=1"),
             ("analysis_metrics_immutable", metric + "participant_prefix=zeroblob(8)" + private),
+            ("analysis_summary_immutable", metric + "summary='[]'" + private),
             ("analysis_metrics_immutable", metric + "response_ticks='0'" + private),
             ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.turn_count',1)" + private),
             ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.maximum_silence_seconds',0)" + private),
@@ -690,7 +691,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
 
     monkeypatch.setattr(storage, "recompute_generation", investigate)
     result = f.pipeline.project_account(ACCOUNT)
-    assert checked == [27]
+    assert checked == [28]
     cold_equal(f, result.artifact)
 
 
@@ -712,3 +713,216 @@ def test_transition_rederives_relationship_routes(fixture, monkeypatch, kind):
     monkeypatch.setattr(versions, "relationship", misroute)
     with pytest.raises(ValueError, match="analysis_(adjacency|timeline)_invalid"):
         fixture.pipeline.build_candidate(ACCOUNT)
+
+
+def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixture, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    from app.analytics import graph_analysis_facts as facts
+    from app.services import insights_service as insights
+    from tests.continuous_analytics_fixture import insert_message
+    f = fixture
+    prior = f.pipeline.project_account(ACCOUNT).artifact.projection
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "new", f.clock.now, 21)
+        advance(db)
+    staged = f.pipeline.build_candidate(ACCOUNT)
+
+    def verify(expected):
+        with monkeypatch.context() as scoped:
+            def unexpected(*args, **kwargs):
+                pytest.fail("summary decoded history")
+            scoped.setattr(storage, "recompute_generation", unexpected)
+            scoped.setattr(storage, "_materialize_verified_projection", unexpected)
+            scoped.setattr(facts, "fact_values", unexpected)
+            for start, end in [(None, None), (prior.creator_metrics.active_from, prior.creator_metrics.active_from),
+                               (f.clock.now, None), (None, prior.creator_metrics.active_from + timedelta(minutes=1))]:
+                response = insights._read_published(f, ACCOUNT,
+                    lambda p, totals: insights._analytics_update_from_projection(p, start, end, totals), summary=True)
+                assert "message_enrichments" not in response.model_dump()
+                assert response == insights._analytics_update_from_projection(expected, start, end)
+
+    verify(prior)
+    f.pipeline.publish_candidate(staged)
+    verify(f.stores.projections.get_artifact(ACCOUNT).projection)
+
+
+@pytest.mark.parametrize("table,trigger,change", [
+    ("analysis_metrics", "analysis_summary_immutable", "summary='[]'"),
+    ("analysis_messages", "analysis_messages_immutable", "character_count=character_count+1"),
+])
+def test_summary_refuses_damaged_active_input(fixture, monkeypatch, table, trigger, change):
+    from app.analytics.errors import ProjectionUnavailable
+    from tests.continuous_analytics_fixture import insert_message
+    f = fixture
+    store = f.stores.projections
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "new", f.clock.now, 21)
+        advance(db)
+    staged = f.pipeline.build_candidate(ACCOUNT)
+    with store.database.transaction() as db:
+        sql = f"UPDATE {table} SET {change} WHERE valid_to IS NULL"
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(sql)
+        definition = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (trigger,)).fetchone()[0]
+        db.execute("DROP TRIGGER " + trigger)
+        assert db.execute(sql).rowcount > 0
+        db.execute(definition)
+    with pytest.raises(ProjectionUnavailable):
+        store.published_read(ACCOUNT, lambda p: p, summary=True)
+    with pytest.raises((ProjectionValidationError, ValueError)):
+        f.pipeline.publish_candidate(staged)
+    store.close()
+    reopened, observed = _restart(f, monkeypatch)
+    try:
+        assert observed.called
+        assert reopened.get(ACCOUNT) is None
+    finally:
+        reopened.close()
+
+
+def test_summary_rounds_exact_values_once(fixture):
+    from app.analytics.summary_buckets import exact, rounded
+    from app.services.insights_service import _analytics_update_from_projection
+    from tests.continuous_analytics_fixture import insert_message
+
+    scores = [1., 1., .2, .777778]
+    assert rounded(sum(map(exact, scores)), 4) == .744444
+    assert rounded(1 + 1 + 33 + 85, 4 * 60_000_000) == 0.
+    f = fixture
+    with f.repositories.database.transaction() as db:
+        for i, ticks in enumerate((1, 1, 33, 85)):
+            start = f.clock.now - timedelta(seconds=20-i, microseconds=500000)
+            insert_message(db, "chat-0", f"start-{i}", start, 2*i)
+            insert_message(db, "chat-0", f"end-{i}", start+timedelta(microseconds=ticks), 2*i+1)
+        advance(db)
+    full = f.pipeline.project_account(ACCOUNT).artifact.projection
+    for millis in (22000, 20500, 19000):
+        bounds = f.clock.now - timedelta(milliseconds=millis), f.clock.now - timedelta(seconds=17)
+        expected = _analytics_update_from_projection(full, *bounds)
+        result = f.stores.projections.published_read(ACCOUNT,
+            lambda p, totals: _analytics_update_from_projection(p, *bounds, totals), summary=True)
+        assert result == expected
+        if millis == 22000:
+            assert result.response_time_metrics.average_handling_time_minutes == 0.
+
+
+def _summary_counts(store):
+    from app.services.insights_service import _analytics_update_from_projection
+
+    def consume(projection, totals):
+        answer = _analytics_update_from_projection(projection, None, None, totals)
+        return answer.creator_metrics.message_count, answer.sentiment_trend.range_provenance.sample_count
+
+    return store.published_read(ACCOUNT, consume, summary=True)
+
+
+@pytest.mark.parametrize("stage", ["verification", "activation"])
+def test_summary_rejects_reused_sequence(fixture, monkeypatch, stage):
+    from app.analytics import graph_analysis_delta as delta, sqlite_projection_store as storage
+    from app.persistence.database import _TrackedConnection
+    from tests.continuous_analytics_fixture import insert_message
+
+    f = fixture
+    store = f.stores.projections
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        for i in range(3):
+            insert_message(db, f"chat-{i}", f"extra-{i}", f.clock.now - timedelta(seconds=2), 17)
+        advance(db)
+    # Product collection preserves the parent proof needed for the transition.
+    store.rollback_retention = 0
+    f.pipeline.project_account(ACCOUNT)
+    with store.database.read() as db:
+        assert [row[0] for row in db.execute("SELECT seq FROM analysis_publications")] == [2]
+    with f.repositories.database.transaction() as db:
+        db.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,
+            platform_user_id,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+            VALUES (?,'fourth','full','other-fan','chat-hash',1,1,0,?)""", (ACCOUNT, f.clock.now.isoformat()))
+        insert_message(db, "fourth", "new", f.clock.now, 18)
+        advance(db)
+
+    execute = _TrackedConnection.execute
+
+    def reuse(db, sql, *args, **kwargs):
+        if sql.startswith("INSERT INTO analysis_publications("):
+            sql = sql.replace("analysis_publications(", "analysis_publications(seq,").replace("VALUES (", "VALUES (1,")
+        return execute(db, sql, *args, **kwargs)
+
+    recompute = storage.recompute_generation
+    checked = []
+
+    def paired(db, generation, **options):
+        parent = options.get("analysis_parent")
+        if parent:
+            assert tuple(db.execute("SELECT seq,basis FROM analysis_publications WHERE published=0").fetchone()) == (1, 2)
+            for proof in (None, parent):
+                with pytest.raises(ValueError, match="analysis_sequence_invalid"):
+                    recompute(db, generation, **dict(options, analysis_parent=proof))
+                checked.append(proof is not None)
+        return recompute(db, generation, **options)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(_TrackedConnection, "execute", reuse)
+        if stage == "verification":
+            fault.setattr(storage, "recompute_generation", paired)
+            with pytest.raises(ValueError, match="analysis_sequence_invalid"):
+                f.pipeline.build_candidate(ACCOUNT)
+            assert checked == [False, True]
+        else:
+            # Isolate the activation guard by admitting the bad number during staging.
+            require = delta.require
+            fault.setattr(delta, "require", lambda ok, reason: require(ok or reason == "analysis_sequence_invalid", reason))
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+    if stage == "activation":
+        assert _summary_counts(store) == (12, 12)
+        with pytest.raises(sqlite3.IntegrityError, match="analysis_sequence_invalid"):
+            f.pipeline.publish_candidate(candidate)
+    assert _summary_counts(store) == (12, 12)
+    store.close()
+    reopened, _ = _restart(f, monkeypatch)
+    try:
+        assert _summary_counts(reopened) == (12, 12)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_summary_survives_startup_receipt_failure(fixture, failures, monkeypatch):
+    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore as Store
+
+    f = fixture
+    f.pipeline.project_account(ACCOUNT)
+    f.stores.projections.close()
+    with f.stores.database.transaction() as db:
+        db.execute("UPDATE projection_generations SET startup_receipt=NULL WHERE status='active'")
+    save = Store._save_startup_receipt
+    attempts = []
+
+    def busy(self, *args):
+        attempts.append(True)
+        if len(attempts) <= failures:
+            raise sqlite3.OperationalError("busy")
+        save(self, *args)
+
+    with monkeypatch.context() as startup:
+        startup.setattr(Store, "_save_startup_receipt", busy)
+        reopened, checked = _restart(f, startup)
+        try:
+            assert checked.call_count == 1
+            with reopened.database.transaction() as writer:
+                with monkeypatch.context() as read:
+                    read.setattr(reopened.database, "transaction", lambda: pytest.fail("read tried to write"))
+                    for _ in range(2):
+                        assert _summary_counts(reopened) == (9, 9)
+                saved = writer.execute("SELECT startup_receipt FROM projection_generations WHERE status='active'").fetchone()[0]
+                assert bool(saved) == (failures == 1)
+            assert checked.call_count == 1 and len(attempts) == 2
+        finally:
+            reopened.close()
+    again, checked = _restart(f, monkeypatch)
+    try:
+        assert checked.call_count == int(failures == 2)
+        assert _summary_counts(again) == (9, 9)
+    finally:
+        again.close()

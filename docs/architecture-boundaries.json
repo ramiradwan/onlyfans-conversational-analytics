@@ -694,6 +694,7 @@
         "app/analytics/projection_encoding.py",
         "app/analytics/projection_verification.py",
         "app/analytics/generation_verification.py",
+        "app/analytics/summary_buckets.py",
         "app/analytics/validation_receipt.py",
         "app/analytics/currentness.py",
         "app/analytics/sql/0012_generation_content_epoch.sql",

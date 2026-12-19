@@ -2137,7 +2137,7 @@ async def test_range_and_baseline_provenance_are_explicit_on_every_full_slice() 
         "graph",
     ):
         assert document["slice_windows"][slice_name]["scope"] == "all_time"
-    assert len(document["message_enrichments"]) == 7
+    assert "message_enrichments" not in document
     assert sum(
         point["message_count"]
         for point in document["sentiment_trend"]["trend"]

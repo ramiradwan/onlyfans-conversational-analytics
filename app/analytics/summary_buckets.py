@@ -1,0 +1,240 @@
+"""UTC window contributions owned by the conversation metric interval."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from fractions import Fraction
+from itertools import groupby
+import json
+from struct import unpack
+
+from app.analytics.graph_analysis_facts import instant, timestamp
+from app.models.analytics import MessageDirection
+
+
+def exact(value):
+    """Use the decimal value exposed by the analyzer, including exact ties."""
+    return Fraction(str(value))
+
+
+def rounded(numerator, denominator):
+    return float(round(Fraction(numerator, denominator), 6))
+
+
+def _ticks(delta):
+    return delta // timedelta(microseconds=1)
+
+
+@dataclass
+class Responses:
+    turns: int = 0
+    opportunities: int = 0
+    replied: int = 0
+    ticks: int = 0
+    chats: int = 0
+
+    def join(self, previous, first, inbound):
+        if previous is None:
+            self.chats += 1
+        elif previous[1] == inbound:
+            self.turns -= 1
+            self.opportunities -= inbound
+        elif previous[1]:
+            self.replied += 1
+            self.ticks += _ticks(first - previous[0])
+
+
+@dataclass
+class WindowTotals:
+    days: dict = field(default_factory=dict)
+    confidence: Fraction = Fraction()
+    topics: Counter = field(default_factory=Counter)
+    labels: dict = field(default_factory=dict)
+    early: Counter = field(default_factory=Counter)
+    responses: Responses = field(default_factory=Responses)
+    count: int = 0
+    first: datetime | None = None
+    last: datetime | None = None
+
+
+def _values(messages):
+    for message in messages:
+        yield (message.sent_at, message.direction == MessageDirection.INBOUND,
+               message.sentiment.score, message.sentiment.confidence,
+               [(t.taxonomy_id, t.label) for t in message.topic_entities.topics])
+
+
+def _buckets(values):
+    """Minute runs join across boundaries. Second counts split a topic midpoint."""
+    for _, group in groupby(values, lambda row: row[0].replace(second=0, microsecond=0)):
+        first = previous = None
+        turns = opportunities = replied = delay = count = 0
+        scores, confidences, topics = Counter(), Counter(), {}
+        for at, inbound, score, confidence, mentions in group:
+            if first is None:
+                first, head = at, inbound
+            if previous is None or inbound != tail:
+                turns += 1
+                if inbound:
+                    opportunities += 1
+                elif previous is not None:
+                    replied += 1
+                    delay += _ticks(at - previous)
+            previous, tail = at, inbound
+            count += 1
+            scores[score] += 1
+            confidences[confidence] += 1
+            for key, label in mentions:
+                if key not in topics:
+                    topics[key] = [label, {}, 0]
+                record = topics[key]
+                record[0] = label
+                # A non-integral timestamp marks the second for a narrower query.
+                second = str(at.second)
+                record[1][second] = record[1].get(second, 0) + 1
+                if at.microsecond:
+                    record[2] |= 1 << at.second
+        yield [timestamp(first), timestamp(previous), head, tail, count, turns, opportunities,
+               replied, delay, str(sum(exact(x) * n for x, n in scores.items())),
+               str(sum(exact(x) * n for x, n in confidences.items())), topics]
+
+
+def _encode(values):
+    return json.dumps(list(_buckets(values)), sort_keys=True, separators=(",", ":"))
+
+
+def encode(messages):
+    return _encode(_values(messages))
+
+
+def _rows(db, generation, account, chat, start, end):
+    """Read only the scalar inputs of a partial bucket, in publication order."""
+    from app.analytics.graph_analysis_versions import ORDER
+
+    for row_id, sent, direction, score, confidence in db.execute("""
+            SELECT row_id,sent_at,direction,sentiment_score,sentiment_confidence
+            FROM selected_analysis_messages
+            WHERE generation_id=? AND creator_account_id=? AND conversation_ref=?
+              AND sent_at>=? AND sent_at<=? ORDER BY """ + ORDER,
+            (generation, account, chat, timestamp(start), timestamp(end))):
+        topics = db.execute("""SELECT c.taxonomy_or_type,c.label FROM analysis_mentions m
+            JOIN analysis_concepts c USING(concept_id) WHERE m.fact_id=? AND m.kind=0
+            ORDER BY m.occurrence""", (row_id,))
+        yield instant(sent), not direction, unpack(">d", score)[0], unpack(">d", confidence)[0], topics
+
+
+def backfill(db, row_id):
+    """Choose one owner of this immutable interval, including retired and private rows."""
+    owner = db.execute("""SELECT generation_id,creator_account_id,conversation_ref,metrics
+        FROM selected_analysis_metrics WHERE row_id=? LIMIT 1""", (row_id,)).fetchone()
+    if owner is None:
+        return "[]"
+    generation, account, chat, raw = owner
+    metric = json.loads(raw)
+    start, end = (datetime.fromisoformat(metric[key]) for key in ("started_at", "ended_at"))
+    return _encode(_rows(db, generation, account, chat, start, end))
+
+
+def _selected(db, generation, account, chat, buckets, window):
+    for bucket in buckets:
+        first, last = instant(bucket[0]), instant(bucket[1])
+        start, end = max(window.start or first, first), min(window.end or last, last)
+        if start > end:
+            continue
+        if start == first and end == last:
+            yield first, last, bucket
+        else:
+            for part in _buckets(_rows(db, generation, account, chat, start, end)):
+                yield instant(part[0]), instant(part[1]), part
+
+
+def read(db, generation, account, summaries, window):
+    totals = WindowTotals()
+    selected = []
+    for chat, raw in summaries:
+        previous = None
+        for first, last, bucket in _selected(db, generation, account, chat, json.loads(raw), window):
+            _, _, head, tail, count, turns, opportunities, replied, delay, score, confidence, topics = bucket
+            totals.first = min(totals.first or first, first)
+            totals.last = max(totals.last or last, last)
+            totals.count += count
+            totals.confidence += Fraction(confidence)
+            day = totals.days.setdefault(first.date(), [0, 0])
+            day[0] += Fraction(score)
+            day[1] += count
+            response = totals.responses
+            response.join(previous, first, head)
+            response.turns += turns
+            response.opportunities += opportunities
+            response.replied += replied
+            response.ticks += delay
+            previous = last, tail
+            if topics:
+                selected.append((chat, first, last, topics))
+    if selected:
+        lower, upper = window.start or totals.first, window.end or totals.last
+        midpoint = lower + (upper - lower) / 2
+        for chat, first, last, topics in selected:
+            split = first <= midpoint < last
+            partial_second = split and any(flags & (1 << midpoint.second) for _, _, flags in topics.values())
+            for key, (label, seconds, _) in topics.items():
+                volume = sum(seconds.values())
+                totals.topics[key] += volume
+                totals.labels[key] = label
+                if last <= midpoint:
+                    totals.early[key] += volume
+                elif split:
+                    stop = midpoint.second if partial_second else midpoint.second + 1
+                    totals.early[key] += sum(n for sec, n in seconds.items() if int(sec) < stop)
+            if partial_second:
+                start = max(first, midpoint.replace(microsecond=0))
+                for *_, mentions in _rows(db, generation, account, chat, start, midpoint):
+                    totals.early.update(key for key, _ in mentions)
+    return totals
+
+
+def verify(raw, messages):
+    """Derive each slice independently from the verifier's ordered selection."""
+    from itertools import pairwise
+    expected = []
+    for _, group in groupby(messages, lambda m: timestamp(m.sent_at)[:16]):
+        items = list(group)
+        inbound = [m.direction == MessageDirection.INBOUND for m in items]
+        turns = [inbound[0]] + [right for left, right in pairwise(inbound) if left != right]
+        replies = [right.sent_at - left.sent_at for left, right in pairwise(items)
+                   if left.direction == MessageDirection.INBOUND and right.direction == MessageDirection.OUTBOUND]
+        labels, counts, fractional = {}, {}, {}
+        for item in items:
+            for t in item.topic_entities.topics:
+                key = t.taxonomy_id
+                labels[key] = t.label
+                counts.setdefault(key, Counter())[str(item.sent_at.second)] += 1
+                if item.sent_at.microsecond:
+                    fractional.setdefault(key, set()).add(item.sent_at.second)
+        topics = {key: (label, counts[key], sum(2 ** sec for sec in fractional.get(key, ())))
+                  for key, label in labels.items()}
+        expected.append([timestamp(items[0].sent_at), timestamp(items[-1].sent_at),
+                         inbound[0], inbound[-1], len(items), len(turns), sum(turns), len(replies),
+                         sum(t // timedelta(microseconds=1) for t in replies),
+                         str(sum(exact(m.sentiment.score) for m in items)),
+                         str(sum(exact(m.sentiment.confidence) for m in items)), topics])
+    if raw != json.dumps(expected, sort_keys=True, separators=(",", ":")):
+        raise ValueError("analysis_summary_invalid")
+
+
+def consume_summary(db, generation, consume):
+    """Keep the compact header, buckets and any edge queries on one active basis."""
+    from app.analytics.projection_verification import read_projection_model
+    from app.models.analytics import ConversationMetrics
+    generation_id = generation["generation_id"]
+    account = generation["creator_account_id"]
+    raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? AND creator_account_id=?",
+                     (generation_id, account)).fetchone()
+    projection = read_projection_model(raw[0])
+    summaries, metrics = [], []
+    for chat, metric, summary in db.execute("""SELECT conversation_ref,metrics,summary FROM selected_analysis_metrics
+            WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account)):
+        metrics.append(ConversationMetrics.model_validate_json(metric))
+        summaries.append((chat, summary))
+    projection = projection.model_copy(update={"conversation_metrics": metrics})
+    return consume(projection, lambda window: read(db, generation_id, account, summaries, window))

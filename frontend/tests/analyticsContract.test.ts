@@ -7,6 +7,7 @@ describe('strict analytics contract', () => {
   it('parses a valid analytics update document', () => {
     const update = analyticsUpdateFixture();
     expect(parseAnalyticsUpdate(update).projection_generation).toBe(3);
+    expect(() => parseAnalyticsUpdate({ ...update, message_enrichments: [] })).toThrow(AnalyticsContractError);
   });
 
   it.each([

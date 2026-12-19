@@ -414,8 +414,8 @@ class LazySQLiteAnalyticsProjectionStore:
             "projection_currentness", account_id, account_id, *args, **kwargs
         )
 
-    def published_read(self, account, consume):
-        return self._read("published_read", account, account, consume)
+    def published_read(self, account, consume, *, summary=False):
+        return self._read("published_read", account, account, consume, summary=summary)
 
     def get(self, creator_account_id: str, **kwargs):
         return self._read("get", creator_account_id, creator_account_id, **kwargs)

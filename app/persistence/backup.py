@@ -740,7 +740,8 @@ def _retire_staged_graph_storage(connection: sqlite3.Connection) -> None:
     applied = MigrationRunner._validate_applied(connection, catalog)
     for migration in catalog:
         if migration.version not in applied:
-            MigrationRunner._apply(connection, migration)
+            from app.analytics.database import apply_analytics_migration
+            apply_analytics_migration(connection, migration)
     if {row[0] for row in connection.execute(generations)} != expected:
         raise SQLiteBackupError('restored_generation_set_differs')
 
