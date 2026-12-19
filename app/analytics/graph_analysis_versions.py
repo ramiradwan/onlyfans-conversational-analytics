@@ -208,11 +208,12 @@ class Changes:
                 new = replace(new, metrics=totals.apply(new.metrics))
             header = (*metadata(new), str(total))
             self.fingerprint.update(fact_payload(header, (proof.digest(),)))
-        if old is None or new is None or metadata(old) != header[:-1] or old.response_ticks != total:
+        if old is None or new is None or not reuse or metadata(old) != header[:-1] or old.response_ticks != total:
             if old:
                 self.closes.append(("metrics", (chat,)))
             if new:
-                self.metrics.append(header)
+                from app.analytics.summary_buckets import encode
+                self.metrics.append((*header, encode(item.enrichment for item, _ in new.rows)))
 
     def change_pair(self, account, chat, ref, old_left, old, left, item):
         delta = 0
@@ -446,9 +447,14 @@ def write_versions(writer, conversations, plan, check):
                 diff += old[1]
             if diff:
                 db.execute("INSERT INTO analysis_ranks VALUES (NULL,?,?,?,?,?,?,?)", (account, seq, seq, *key, diff))
+        summaries = db.execute("PRAGMA user_version").fetchone()[0] >= 47
         for header in _maintained_metrics(db, account, generation, seq, plan):
             check()
-            db.execute("INSERT INTO analysis_metrics VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (account, seq, seq, *header))
+            if summaries:
+                db.execute("INSERT INTO analysis_metrics VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (account, seq, seq, *header))
+            else:
+                db.execute("INSERT INTO analysis_metrics VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (account, seq, seq, *header[:-1]))
         db.execute("UPDATE projection_generations SET analysis_selection_digest=? WHERE generation_id=?",
                    (plan.digest(generation, account), generation))

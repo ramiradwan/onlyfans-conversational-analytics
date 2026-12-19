@@ -386,7 +386,17 @@ async def test_roll_summary_refuses_selection_swap(roll_runtime, monkeypatch):
     with pytest.raises(ProjectionUnavailable):
         await build_analytics_update(ACCOUNT, None, None)
     assert selections
-    assert len((await build_analytics_update(ACCOUNT, None, None)).message_enrichments) == 9
+    update = await build_analytics_update(ACCOUNT, None, None)
+    _check_stored_messages(f, update, 9)
+
+
+def _check_stored_messages(f, update, expected):
+    def check(projection):
+        assert projection.projection_generation == update.projection_generation
+        assert len(projection.message_enrichments) == update.creator_metrics.message_count == expected
+        return True
+
+    assert f.stores.projections.published_read(ACCOUNT, check)
 
 
 @pytest.mark.asyncio
@@ -414,12 +424,12 @@ async def test_roll_arrival_crosses_cut_without_reconciliation(roll_runtime, mon
     assert (await f.scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
     assert len(cuts) == 2 and cuts[0] != cuts[1] == f.pipeline.pipeline_revision
     update = await build_analytics_update(ACCOUNT, None, None)
-    assert len(update.message_enrichments) == (10 if loses_message else 11)
+    _check_stored_messages(f, update, 10 if loses_message else 11)
     cold_equal(f, f.stores.projections.get_artifact(ACCOUNT))
 
 
 @pytest.mark.parametrize('hour, newer', [(12, False), (12, True), (22, False)])
-def test_roll_question_uses_published_cut(tmp_path, hour, newer):
+def test_roll_question_uses_published_cut(tmp_path, analytics_schema, hour, newer):
     import json
     from datetime import datetime, timezone
     from app.analytics.evidence import EvidenceUnavailable
@@ -429,7 +439,7 @@ def test_roll_question_uses_published_cut(tmp_path, hour, newer):
     from tests.test_history_kind_adoption import synthetic_kind
 
     now = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=hour, minute=0, second=0, microsecond=0)
-    f = make_fixture(tmp_path, now=now, messages=0)
+    f = make_fixture(tmp_path, now=now, messages=0, schema=analytics_schema)
     at = now - timedelta(days=89, hours=18)
     with f.repositories.database.transaction() as db:
         insert_message(db, 'chat-0', 'edge', at)
@@ -604,8 +614,10 @@ async def test_roll_summary_reverifies_same_generation(roll_runtime, monkeypatch
                 await build_analytics_update(ACCOUNT, None, None)
         else:
             update = await build_analytics_update(ACCOUNT, None, None)
-            assert len(update.message_enrichments) == (9 if operation == 'purge' else 10)
         assert attempts == [active, active]
+        if operation != 'delete_on_retry':
+            monkeypatch.setattr(store, '_validate_read', verify)
+            _check_stored_messages(f, update, 9 if operation == 'purge' else 10)
     finally:
         if staged is not None:
             f.pipeline.discard_candidate(staged)

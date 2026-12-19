@@ -15,7 +15,6 @@ from app.models.analytics import (
     ConversationMetrics,
     CreatorMetrics,
     GraphProjectionSummary,
-    MessageEnrichment,
     MetricProvenance,
     Sha256Digest,
 )
@@ -168,7 +167,6 @@ class AnalyticsUpdate(BaseModel):
     metric_provenance: dict[str, MetricProvenance]
     conversation_metrics: list[ConversationMetrics] = Field(default_factory=list)
     creator_metrics: CreatorMetrics
-    message_enrichments: list[MessageEnrichment] = Field(default_factory=list)
     graph: GraphProjectionSummary
 
 

@@ -207,13 +207,33 @@ class SQLiteAnalyticsProjectionStore:
             if values.get("analysis_proof") is not None:
                 self._active_analysis = saved.receipt.generation_id, receipt.binding, receipt.stamp, values["analysis_proof"]
 
-    def _startup_verification_matches(self, connection, generation, witness, candidate):
-        from app.analytics.validation_receipt import content_stamp
-
+    def _startup_binding_matches(self, generation, witness, candidate):
         stat = Path(self.database.path).stat()
         return (candidate.database_identity == (stat.st_dev, stat.st_ino)
                 and candidate.row == tuple(sorted(dict(generation).items()))
-                and candidate.witness == witness and candidate.receipt.stamp == content_stamp(connection))
+                and candidate.witness == witness)
+
+    def _startup_verification_matches(self, connection, generation, witness, candidate):
+        from app.analytics.validation_receipt import content_stamp
+
+        return (self._startup_binding_matches(generation, witness, candidate)
+                and candidate.receipt.stamp == content_stamp(connection))
+
+    def _summary_verified(self, db, row, witness):
+        from app.analytics.validation_receipt import content_stamp, matches_summary
+
+        stamp = content_stamp(db)
+        if stamp is None or db._secured_file_identity != self._opening_file_identity:
+            return False
+        if matches_summary(db, row, stamp):
+            return True
+        # A failed receipt write leaves the completed startup proof in this process.
+        with self._startup_lock:
+            entry = self._startup_projections.get(row["creator_account_id"])
+        if not entry or not self._startup_binding_matches(row, witness, entry[0]):
+            return False
+        verified = entry[0].receipt.stamp
+        return verified[:3] == stamp[:3] and verified[3] <= stamp[3]
 
     def _remember_startup_payload(self, partition, entry, projection):
         if not isinstance(projection, AnalyticsProjection):
@@ -526,7 +546,7 @@ class SQLiteAnalyticsProjectionStore:
             cancellation_check=cancellation_check, confirm_identity=confirm_identity,
         )
 
-    def _validate_read(self, row, account, db, witness, first):
+    def _validate_read(self, row, account, db, witness, first, *, summary=False):
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.query_canonical import retained_membership
         from app.analytics.source_tokens import check_published_cut
@@ -539,7 +559,12 @@ class SQLiteAnalyticsProjectionStore:
                 or not self._startup_retention_valid(first, getattr(self, "_retention_clock", None))):
             raise ProjectionUnavailable()
         with self.database.read() as fresh:
-            if fresh.execute("SELECT 1 FROM projection_generations WHERE generation_id=? "
+            if summary:
+                fresh.execute("BEGIN")
+                active = self._startup_active_row(fresh, account_ref(account))
+                if active is None or dict(active) != dict(row) or not self._summary_verified(fresh, active, witness):
+                    raise ProjectionUnavailable()
+            elif fresh.execute("SELECT 1 FROM projection_generations WHERE generation_id=? "
                              "AND creator_account_id=? AND status='active'",
                              (generation, account_ref(account))).fetchone() is None:
                 raise ProjectionUnavailable()
@@ -547,7 +572,7 @@ class SQLiteAnalyticsProjectionStore:
             check_published_cut(canonical, account, row["canonical_revision"], cut,
                 membership=retained_membership(db, generation, account))
 
-    def published_read(self, account, consume):
+    def published_read(self, account, consume, *, summary=False):
         """Keep the selected generation alive through the final safety check."""
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.query_contracts import utc_instant
@@ -570,6 +595,14 @@ class SQLiteAnalyticsProjectionStore:
             witness = self.activation.get(generation)
 
             self._validate_read(row, account, db, witness, first)
+            if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] == 47:
+                from app.analytics.summary_buckets import consume_summary
+
+                if not self._summary_verified(db, row, witness):
+                    raise ProjectionUnavailable()
+                result = consume_summary(db, row, consume)
+                self._validate_read(row, account, db, witness, first, summary=True)
+                return result
             with self._startup_lock:
                 entry = self._startup_projections.get(partition)
             if entry and self._startup_verification_matches(db, row, witness, entry[0]):
@@ -1405,10 +1438,14 @@ class SQLiteAnalyticsProjectionStore:
                 try:
                     values = self._validate_persisted_generation(generation["generation_id"],
                         materialize_projection=False, capture_startup=(dict(generation), intent))
-                    try:
-                        self._save_startup_receipt(generation, intent, values)
-                    except (sqlite3.Error, OSError, ValueError):
-                        startup_count("startup_receipt_unavailable")
+                    for attempt in range(2):
+                        try:
+                            self._save_startup_receipt(generation, intent, values)
+                            break
+                        except (sqlite3.Error, OSError, ValueError) as error:
+                            if attempt or isinstance(error, ValueError):
+                                startup_count("startup_receipt_unavailable")
+                                break
                 except (ProjectionValidationError, GraphReferentialIntegrityError, ValueError):
                     valid = False
             if not valid:
@@ -1868,10 +1905,16 @@ class SQLiteAnalyticsProjectionStore:
                 )
             receipt_clause = ""
             receipt_parameters = ()
-            if reused and "startup_receipt" in candidate.keys() and candidate["graph_layout"] == "analysis":
-                from app.analytics.validation_receipt import publication_receipt
-                receipt_clause = ", startup_receipt=?"
-                receipt_parameters = (publication_receipt(connection, reused.stamp, reused.binding),)
+            if "startup_receipt" in candidate.keys() and candidate["graph_layout"] == "analysis":
+                from app.analytics.validation_receipt import content_stamp, generation_binding, publication_receipt
+                stamp = reused.stamp if reused else None
+                if not reused and connection.execute("PRAGMA user_version").fetchone()[0] == 47:
+                    # The activation transaction just performed the full check.
+                    stamp = content_stamp(connection)
+                if stamp:
+                    binding = reused.binding if reused else generation_binding(candidate)
+                    receipt_clause = ", startup_receipt=?"
+                    receipt_parameters = (publication_receipt(connection, stamp, binding),)
             owner_clause = """
                   AND owner_id=? AND owner_pid=?
                   AND owner_process_started_at=? AND owner_instance_nonce=?
@@ -1913,7 +1956,7 @@ class SQLiteAnalyticsProjectionStore:
                 if stamp is None:
                     raise ProjectionReconciliationError("activation guards changed")
                 connection.execute("UPDATE projection_generations SET startup_receipt=? WHERE generation_id=?",
-                    (publication_receipt(connection, stamp, reused.binding), generation_id))
+                    (publication_receipt(connection, stamp, binding), generation_id))
             from app.core.lifecycle_receipts import stage
             stage(connection, "activation_commit", account_id=creator_account_id,
                   canonical_revision=canonical_identity.revision, generation_id=generation_id,
@@ -1921,7 +1964,7 @@ class SQLiteAnalyticsProjectionStore:
                   projection_digest=candidate["projection_digest"],
                   graph_digest=candidate["graph_digest"])
             proof = None
-            if receipt_clause and reused.proof is not None:
+            if receipt_clause and reused and reused.proof is not None:
                 from app.analytics.validation_receipt import generation_binding
                 row = connection.execute("SELECT * FROM projection_generations WHERE generation_id=?",
                                          (generation_id,)).fetchone()

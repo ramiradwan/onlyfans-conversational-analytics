@@ -125,7 +125,10 @@ def publication(db, generation):
     require(row, "analysis_publication_invalid")
     if row["published"]:
         require(row["basis"] == row["seq"], "analysis_basis_invalid")
-    elif generation["status"] == "building":
+    else:
+        require(row["seq"] > row["basis"], "analysis_sequence_invalid")
+    if generation["status"] == "building":
+        require(not row["published"], "analysis_publication_invalid")
         parent = db.execute("""SELECT seq FROM analysis_publications WHERE generation_id=?
             AND creator_account_id=? AND published=1""", (generation["expected_active_generation_id"], account)).fetchone()
         require(row["basis"] == (parent[0] if parent else 0), "analysis_basis_invalid")

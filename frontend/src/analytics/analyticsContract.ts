@@ -17,9 +17,6 @@ const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const accountRefSchema = z.string().regex(/^a1:[0-9a-f]{64}$/).brand<'AccountRef'>();
 const conversationRefSchema = z.string().regex(/^c1:[0-9a-f]{64}$/).brand<'ConversationRef'>();
 const participantRefSchema = z.string().regex(/^p1:[0-9a-f]{64}$/).brand<'ParticipantRef'>();
-const messageRefSchema = z.string().regex(/^m1:[0-9a-f]{64}$/).brand<'MessageRef'>();
-const topicRefSchema = z.string().regex(/^t1:[0-9a-f]{64}$/).brand<'TopicRef'>();
-const entityRefSchema = z.string().regex(/^x1:[0-9a-f]{64}$/).brand<'EntityRef'>();
 
 const awareDateTime = z.string().datetime({ offset: true });
 const nonNegativeInteger = z.number().int().nonnegative();
@@ -31,7 +28,6 @@ const unavailableReasons = z.record(z.string(), z.string());
 export type AccountRef = z.infer<typeof accountRefSchema>;
 export type ConversationRef = z.infer<typeof conversationRefSchema>;
 export type ParticipantRef = z.infer<typeof participantRefSchema>;
-export type MessageRef = z.infer<typeof messageRefSchema>;
 
 const analyticsWindowSchema = z
   .object({
@@ -222,78 +218,6 @@ const graphSummarySchema = z
   })
   .strict();
 
-const sentimentResultSchema = z
-  .object({
-    label: z.enum(['positive', 'neutral', 'negative']),
-    score: z.number().min(-1).max(1),
-    confidence: ratio,
-    evidence_count: nonNegativeInteger,
-    analyzer_name: z.string().min(1),
-    analyzer_revision: z.string().min(1),
-    analyzer_config_digest: digest,
-    analysis_mode: z.enum(['baseline', 'model']),
-    calibration_status: z.enum(['not_calibrated', 'calibrated', 'unavailable']),
-  })
-  .strict();
-
-const topicEntityResultSchema = z
-  .object({
-    topics: z.array(
-      z
-        .object({
-          topic_ref: topicRefSchema,
-          taxonomy_id: z.enum(['feedback', 'greeting', 'media', 'pricing', 'scheduling', 'support']),
-          label: z.string().min(1),
-          confidence: ratio,
-          evidence_count: nonNegativeInteger,
-        })
-        .strict(),
-    ),
-    entities: z.array(
-      z
-        .object({
-          entity_ref: entityRefSchema,
-          entity_type: z.enum(['amount', 'hashtag', 'mention', 'url']),
-          confidence: ratio,
-        })
-        .strict(),
-    ),
-    analyzer_name: z.string().min(1),
-    analyzer_revision: z.string().min(1),
-    analyzer_config_digest: digest,
-    analysis_mode: z.enum(['baseline', 'model']),
-    calibration_status: z.enum(['not_calibrated', 'calibrated', 'unavailable']),
-  })
-  .strict();
-
-const engagementResultSchema = z
-  .object({
-    state: z.enum(['acknowledgement', 'commitment', 'constraint', 'coordination', 'information', 'inquiry', 'minimal', 'transactional']),
-    confidence: ratio,
-    signal_count: nonNegativeInteger,
-    analyzer_name: z.string().min(1),
-    analyzer_revision: z.string().min(1),
-    analyzer_config_digest: digest,
-    analysis_mode: z.enum(['baseline', 'model']),
-    calibration_status: z.enum(['not_calibrated', 'calibrated', 'unavailable']),
-  })
-  .strict();
-
-const messageEnrichmentSchema = z
-  .object({
-    account_ref: accountRefSchema,
-    conversation_ref: conversationRefSchema,
-    participant_ref: participantRefSchema,
-    message_ref: messageRefSchema,
-    source_ordinal: nonNegativeInteger,
-    sent_at: awareDateTime,
-    direction: z.enum(['inbound', 'outbound']),
-    sentiment: sentimentResultSchema,
-    topic_entities: topicEntityResultSchema,
-    engagement: engagementResultSchema,
-  })
-  .strict();
-
 const analyticsUpdateSchema = z
   .object({
     ...identityFields,
@@ -310,7 +234,6 @@ const analyticsUpdateSchema = z
     metric_provenance: z.record(z.string(), metricProvenanceSchema),
     conversation_metrics: z.array(conversationMetricsSchema),
     creator_metrics: creatorMetricsSchema,
-    message_enrichments: z.array(messageEnrichmentSchema),
     graph: graphSummarySchema,
   })
   .strict();
@@ -374,12 +297,6 @@ function validateUpdateIdentities(update: z.infer<typeof analyticsUpdateSchema>)
       throw new AnalyticsContractError('Conversation analytics belong to another account.');
     }
   }
-  for (const message of update.message_enrichments) {
-    if (message.account_ref !== update.account_ref) {
-      throw new AnalyticsContractError('Message analytics belong to another account.');
-    }
-  }
-
   const requiredSlices = ['topics', 'sentiment_trend', 'response_time_metrics', 'conversation_metrics', 'creator_metrics', 'graph'];
   for (const name of requiredSlices) {
     if (!update.slice_windows[name] || !update.slice_provenance[name]) {

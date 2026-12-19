@@ -17,8 +17,8 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 
 @pytest.fixture
-def ready(tmp_path):
-    fixture = make_fixture(tmp_path)
+def ready(tmp_path, analytics_schema):
+    fixture = make_fixture(tmp_path, schema=analytics_schema)
     yield fixture
     cleanup(fixture)
 

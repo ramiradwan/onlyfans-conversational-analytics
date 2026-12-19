@@ -170,6 +170,18 @@ class GraphRetirementUpgradeError(ProjectionUpgradeError):
         self.migration_committed = migration_committed
 
 
+def apply_analytics_migration(connection, migration):
+    """Apply the same data migration on open and on detached restore."""
+    if migration.name != "summary_buckets":
+        return MigrationRunner._apply(connection, migration)
+    from app.analytics.summary_buckets import backfill
+    connection.create_function("summary_buckets", 1, lambda row: backfill(connection, row))
+    try:
+        return MigrationRunner._apply(connection, migration)
+    finally:
+        connection.create_function("summary_buckets", 1, None)
+
+
 class _AnalyticsMigrationRunner(MigrationRunner):
     def __init__(self, database, *, migrations_dir, contributions=None):
         super().__init__(database, migrations_dir=migrations_dir)
@@ -188,7 +200,7 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             except Exception as error:
                 raise ProjectionUpgradeError("analysis layout migration incomplete") from error
         if migration.name != "findings_reports":
-            return super()._apply(connection, migration)
+            return apply_analytics_migration(connection, migration)
         from app.analytics.nlp_report_upgrade import adopt_saved_choices
         try:
             adopt_saved_choices(connection, self.contributions)

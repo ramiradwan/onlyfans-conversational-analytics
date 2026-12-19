@@ -157,7 +157,7 @@ def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, gra
     return messages
 
 
-def _verify_content(db, generation_id, projection, graph, check, *, materialize_projection, transition=None):
+def _verify_content(db, generation_id, projection, graph, check, *, materialize_projection, bound, transition=None):
     account = projection.account_ref
     metrics_rows = projection.conversation_metrics
     _require(len({item.conversation_ref for item in metrics_rows}) == len(metrics_rows)
@@ -171,12 +171,9 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     if proof:
         graph.metrics = tuple(metrics_rows)
         graph.descriptors = descriptors
-    current = db.execute("PRAGMA user_version").fetchone()[0] >= 46
+    current = bound is not None
     if current:
         from app.analytics.historical_derivation import published_cutoff
-        bound = db.execute("""SELECT retention_cutoff,seq,basis,published,generation_id FROM analysis_publications
-            WHERE generation_id=? AND creator_account_id=?""", (generation_id, account)).fetchone()
-        _require(bound, "analysis_publication_invalid")
         # A zero basis hides every open interval until activation advances the basis.
         if not bound["published"] and not bound["basis"]:
             for family in ("messages", "relationships", "metrics", "ranks"):
@@ -185,7 +182,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                         SELECT 1 FROM analysis_closures WHERE seq=? AND family=? AND row_id=r.row_id
                     ) LIMIT 1""", (account, bound["seq"], family)).fetchone()
                 _require(not uncovered, "analysis_incomplete_replacement")
-        cutoff = instant(bound[0])
+        cutoff = instant(bound["retention_cutoff"])
         _require(published_cutoff(projection.pipeline_revision) in (None, cutoff), "analysis_cutoff_invalid")
     selected = iter(()) if current else iter(db.execute(_SELECTED, (generation_id,)))
     selection = selection_hasher(generation_id, account)
@@ -265,6 +262,9 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                  and metrics == build_conversation_metrics_from_bound_values(
                      account, metrics.conversation_ref, metrics.participant_ref, metrics.unread_count, metric_inputs,
                  ), "analysis_conversation_metrics_invalid")
+        if current and "summary" in header.keys():
+            from app.analytics.summary_buckets import verify
+            verify(header["summary"], batches[0])
         components.append((metrics.conversation_ref, positions, digest.hexdigest()))
         if proof:
             graph.parts[chat] = components[-1], local
@@ -294,8 +294,6 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
             if current:
                 timeline.append(prefix(edge.edge_id))
     if current:
-        _require(db.execute("SELECT 1 FROM analysis_publications WHERE generation_id=? AND creator_account_id=?",
-                            (generation_id, account)).fetchone(), "analysis_publication_missing")
         links = [tuple(row) for row in db.execute("""SELECT conversation_ref,kind,target,predecessor,elapsed,response,prefix
             FROM selected_analysis_relationships WHERE generation_id=? AND kind=1""", (generation_id,))]
         expected = [versions.relationship(account, binary(ref), 1, ref, prev, elapsed, 0, owner)
@@ -344,9 +342,9 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
                             (generation_id,)).fetchone() is None, "analysis_layout_mixed")
 
     transition = None
-    building = (generation["status"] == "building" and db.execute("PRAGMA user_version").fetchone()[0] >= 46)
+    owner = delta.publication(db, generation) if db.execute("PRAGMA user_version").fetchone()[0] >= 46 else None
+    building = owner is not None and generation["status"] == "building"
     if building:
-        owner = delta.publication(db, generation)
         if (parent and owner["basis"] and db.execute("""SELECT 1 FROM projection_generations
                 WHERE generation_id=? AND creator_account_id=? AND status='active'""",
                 (generation["expected_active_generation_id"], account)).fetchone() and parent.descriptors ==
@@ -367,7 +365,7 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
             graph = transition.parent.fork() if transition else delta.VerifiedGraph(limit=_MAX_HASH_RECORDS)
         try:
             checked, digest, selection_digest = _verify_content(
-                db, generation_id, header, graph, check,
+                db, generation_id, header, graph, check, bound=owner,
                 materialize_projection=materialize_projection and projection is None, transition=transition,
             )
         except HashBudgetExceeded:

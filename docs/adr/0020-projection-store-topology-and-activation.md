@@ -6,6 +6,7 @@
 - Amended: 2026-12-19 (version individual analytics facts and their dependencies).
 - Amended: 2026-12-19 (verify the transition from a witnessed analytics publication).
 - Amended: 2026-12-19 (remove unused analysis and graph rows from the inbox).
+- Amended: 2026-12-19 (read Summary from verified conversation totals).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -175,6 +176,18 @@ After a full startup verification, save the same file-bound receipt used at publ
 This amendment narrows the `projections.sqlite3` row and the clarification of ADR 0010 above. Migration `0004_retire_inbox_graph.sql` removes the per-message analysis table and the graph nodes and edges. The store keeps account generations, conversation summaries, message pages, account analytics, the change log and applied work. Messages still report `unknown` sentiment.
 
 The two slots, canonical activation, deletion acknowledgements and restore rules stay the same. The separate analytics store is unchanged.
+
+### 2026-12-19 Summary windows
+
+The active analytics publication owns Summary through its conversation metric intervals. Each replacement includes UTC buckets for sentiment, confidence, topics and reply runs. A bucket records the time and direction at both ends so the reader can join runs or complete a reply across a boundary. Removing the interval removes its contribution. The full check recomputes all buckets from selected messages. The transition verifier checks each changed conversation from its own selected observations. It carries the verified, immutable intervals for the remaining conversations.
+
+A candidate's publication sequence must exceed the basis from which it selects rows. Full and transition verification check this before accepting the candidate. Activation checks the old basis again as it seals the publication. It commits the new intervals and receipt together.
+
+A Summary read uses the receipt for the active file and generation. If a startup receipt write fails, startup retries once. The completed verification in the same process also authorizes reads of that exact unchanged selection. No read writes a receipt. A restart without a usable receipt still requires full verification. The reader rechecks the active generation, witness, retention cutoff and deletion barriers before returning.
+
+Guard triggers protect active rows. The trigger catalog digest and schema version bind those guards. Private intervals and collection may advance the store epoch without changing the active selection. This relies on product writers never resetting the schema version. As on main, only a full check detects a direct edit that removes a guard, changes rows, restores the guard and resets the schema version.
+
+The full insights response includes conversation metrics and provenance. Message enrichments remain in the stored projection. Window calculations use exact sums, integer microseconds and one rounding step at display precision. Read work depends on the number of conversations, occupied minutes per conversation and messages in partial edge minutes and the topic midpoint second. Even a full-window read can inspect messages in that second to resolve fractional timestamps.
 
 ## Consequences
 

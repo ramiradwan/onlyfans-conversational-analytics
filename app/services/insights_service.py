@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
+
+from app.analytics.summary_buckets import exact, rounded
 from typing import TYPE_CHECKING
 
 from app.analytics.errors import (
@@ -251,10 +253,14 @@ def _topic_metrics(
     upper = window.end or ordered_messages[-1].sent_at
     midpoint = lower + (upper - lower) / 2
     early: Counter[str] = Counter()
-    late: Counter[str] = Counter()
     for message in ordered_messages:
-        target = early if message.sent_at <= midpoint else late
-        target.update(topic.taxonomy_id for topic in message.topic_entities.topics)
+        if message.sent_at <= midpoint:
+            early.update(topic.taxonomy_id for topic in message.topic_entities.topics)
+    return _display_topics(counts, labels, early, lower, upper)
+
+
+def _display_topics(counts, labels, early, lower, upper):
+    total = sum(counts.values())
     results: list[TopicMetricsResponse] = []
     for topic_id, volume in sorted(
         counts.items(), key=lambda item: (-item[1], labels[item[0]], item[0])
@@ -263,10 +269,7 @@ def _topic_metrics(
             trend = None
             trend_unavailable_reason = "insufficient_time_span"
         elif early[topic_id]:
-            trend = round(
-                (late[topic_id] - early[topic_id]) / early[topic_id] * 100.0,
-                6,
-            )
+            trend = rounded((volume - 2 * early[topic_id]) * 100, early[topic_id])
             trend_unavailable_reason = None
         else:
             trend = None
@@ -275,7 +278,7 @@ def _topic_metrics(
             TopicMetricsResponse(
                 topic=labels[topic_id],
                 volume=volume,
-                percentage_of_total=round(volume / total * 100.0, 6),
+                percentage_of_total=rounded(volume * 100, total),
                 trend=trend,
                 trend_unavailable_reason=trend_unavailable_reason,
             )
@@ -291,18 +294,33 @@ def _sentiment_trend(
     by_day: dict[date, list[float]] = defaultdict(list)
     for message in messages:
         by_day[_utc(message.sent_at).date()].append(message.sentiment.score)
+    days = {day: (sum(map(exact, scores)), len(scores)) for day, scores in by_day.items()}
+    provenance = _sentiment_provenance(projection, len(messages), sum(exact(m.sentiment.confidence) for m in messages))
+    return _display_sentiment(projection, window, days, provenance, _message_slice_provenance(projection, window, messages))
+
+
+def _sentiment_provenance(projection, count, confidence):
+    return projection.analyzers[0].model_copy(update={
+        "analyzed_sample_count": count, "eligible_sample_count": count,
+        "sample_coverage": 1.0 if count else None,
+        "mean_confidence": rounded(confidence, count) if count else None,
+        "unavailable_reason": None if count else "no_eligible_samples",
+    })
+
+
+def _display_sentiment(projection, window, days, provenance, selected):
     return SentimentTrendResponse(
         account_ref=projection.account_ref,
         trend=[
             SentimentTrendPoint(
                 date=datetime.combine(day, time.min, tzinfo=timezone.utc),
-                sentiment_score=round(sum(scores) / len(scores), 6),
-                message_count=len(scores),
+                sentiment_score=rounded(score, count),
+                message_count=count,
             )
-            for day, scores in sorted(by_day.items())
+            for day, (score, count) in sorted(days.items())
         ],
         window=window,
-        provenance=_range_analyzer_provenance(projection, 0, messages),
+        provenance=provenance,
         source_revision=projection.source_revision,
         projection_generation=projection.projection_generation,
         projection_digest=projection.content_digest,
@@ -311,11 +329,7 @@ def _sentiment_trend(
         pipeline_revision=projection.pipeline_revision,
         pipeline_config_digest=projection.pipeline_config_digest,
         pipeline_identity_digest=projection.pipeline_identity_digest,
-        range_provenance=_message_slice_provenance(
-            projection,
-            window,
-            messages,
-        ),
+        range_provenance=selected,
     )
 
 
@@ -327,7 +341,7 @@ def _response_metrics(
     grouped: dict[str, list[MessageEnrichment]] = defaultdict(list)
     for message in messages:
         grouped[message.conversation_ref].append(message)
-    response_seconds: list[float] = []
+    delays: list[int] = []
     opportunities = 0
     turns: list[int] = []
     for conversation_id in sorted(grouped):
@@ -346,45 +360,45 @@ def _response_metrics(
             if message.direction == MessageDirection.INBOUND:
                 pending_inbound_at = message.sent_at
             elif pending_inbound_at is not None:
-                response_seconds.append(
-                    max(0.0, (message.sent_at - pending_inbound_at).total_seconds())
-                )
+                delays.append((message.sent_at - pending_inbound_at) // timedelta(microseconds=1))
                 pending_inbound_at = None
             previous_direction = message.direction
         turns.append(conversation_turns)
-    responded = len(response_seconds)
-    coverage = responded / opportunities if opportunities else None
+    return _display_response(projection, window, _message_slice_provenance(projection, window, messages),
+                             opportunities, len(delays), sum(delays), sum(turns), len(turns))
+
+
+def _display_response(projection, window, selected, opportunities, responded, ticks, turns, chats):
+    coverage = rounded(responded, opportunities) if opportunities else None
     unavailable_reasons: dict[str, str] = {}
     if not responded:
         unavailable_reasons["average_handling_time_minutes"] = "no_responses"
     if not opportunities:
         unavailable_reasons["response_coverage"] = "no_response_opportunities"
         unavailable_reasons["silence_percentage"] = "no_response_opportunities"
-    if not turns:
+    if not chats:
         unavailable_reasons["turns"] = "no_messages"
     return ResponseTimeMetricsResponse(
         account_ref=projection.account_ref,
         average_handling_time_minutes=(
-            round(sum(response_seconds) / responded / 60.0, 6)
+            rounded(ticks, responded * 60_000_000)
             if responded
             else None
         ),
         silence_percentage=(
-            round((1.0 - coverage) * 100.0, 6)
+            rounded((opportunities - responded) * 100, opportunities)
             if coverage is not None
             else None
         ),
-        turns=round(sum(turns) / len(turns), 6) if turns else None,
-        response_coverage=(round(coverage, 6) if coverage is not None else None),
+        turns=rounded(turns, chats) if chats else None,
+        response_coverage=coverage,
         response_opportunity_count=opportunities,
         responded_count=responded,
         window=window,
         provenance=RESPONSE_TIME_PROVENANCE.model_copy(
             update={
                 "sample_count": opportunities,
-                "sample_coverage": (
-                    round(coverage, 6) if coverage is not None else None
-                ),
+                "sample_coverage": coverage,
                 "unavailable_reason": (
                     None if opportunities else "no_response_opportunities"
                 ),
@@ -398,11 +412,7 @@ def _response_metrics(
         pipeline_revision=projection.pipeline_revision,
         pipeline_config_digest=projection.pipeline_config_digest,
         pipeline_identity_digest=projection.pipeline_identity_digest,
-        range_provenance=_message_slice_provenance(
-            projection,
-            window,
-            messages,
-        ),
+        range_provenance=selected,
         unavailable_reasons=unavailable_reasons,
     )
 
@@ -431,27 +441,27 @@ async def _canonical_account(
         raise ProjectionUnavailable(availability="unavailable") from error
 
 
-def _read_published(runtime, account, consume):
+def _read_published(runtime, account, consume, *, summary=False):
     read = getattr(runtime.pipeline.projections, "published_read", None)
     if read is None or not getattr(runtime.pipeline, "_uses_analysis_facts", False):
         return None
 
-    def accept(projection):
+    def accept(projection, *args):
         if (not same_pipeline(projection.pipeline_revision, runtime.pipeline.pipeline_revision)
                 or projection.pipeline_config_digest != runtime.pipeline.pipeline_config_digest
                 or runtime.pipeline._expired(projection)):
             raise ProjectionUnavailable(availability="building")
-        return consume(projection)
+        return consume(projection, *args)
 
     try:
-        return read(account, accept)
+        return read(account, accept, summary=True) if summary else read(account, accept)
     except ProjectionStorageUnavailable:
         return None
 
 
-async def _published(runtime, account, consume):
+async def _published(runtime, account, consume, *, summary=False):
     run = getattr(getattr(runtime, "scheduler", None), "_run_owned", None)
-    return await run(lambda: _read_published(runtime, account, consume)) if run else None
+    return await run(lambda: _read_published(runtime, account, consume, summary=summary)) if run else None
 
 
 async def active_projection(
@@ -596,20 +606,32 @@ def _analytics_update_from_projection(
     projection: AnalyticsProjection,
     start_date: datetime | None,
     end_date: datetime | None,
+    read_totals=None,
 ) -> AnalyticsUpdate:
     window = _window(projection, start_date, end_date)
-    selected = _messages_in_window(projection, window)
-    sentiment = _sentiment_trend(projection, selected, window)
-    response = _response_metrics(projection, selected, window)
+    if read_totals is None:
+        selected = _messages_in_window(projection, window)
+        sentiment = _sentiment_trend(projection, selected, window)
+        response = _response_metrics(projection, selected, window)
+        topics = _topic_metrics(selected, window)
+        selected_provenance = _message_slice_provenance(projection, window, selected)
+    else:
+        totals = read_totals(window)
+        selected_provenance = _slice_provenance(
+            projection, window, sample_count=totals.count, eligible_sample_count=totals.count,
+            effective_window=AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=totals.first, end=totals.last),
+        )
+        sentiment = _display_sentiment(projection, window, totals.days,
+            _sentiment_provenance(projection, totals.count, totals.confidence), selected_provenance)
+        delays = totals.responses
+        response = _display_response(projection, window, selected_provenance, delays.opportunities,
+            delays.replied, delays.ticks, delays.turns, delays.chats)
+        topics = _display_topics(totals.topics, totals.labels, totals.early,
+                                 window.start or totals.first, window.end or totals.last)
     all_time = projection.window
     effective_all_time = _effective_projection_window(projection)
     conversation_count = len(projection.conversation_metrics)
-    message_count = len(projection.message_enrichments)
-    selected_provenance = _message_slice_provenance(
-        projection,
-        window,
-        selected,
-    )
+    message_count = projection.creator_metrics.message_count
     slice_provenance = {
         "topics": selected_provenance,
         "sentiment_trend": selected_provenance,
@@ -660,7 +682,7 @@ def _analytics_update_from_projection(
         ),
     }
     return AnalyticsUpdate(
-        topics=_topic_metrics(selected, window),
+        topics=topics,
         sentiment_trend=sentiment,
         response_time_metrics=response,
         priorityScores={
@@ -714,7 +736,6 @@ def _analytics_update_from_projection(
         },
         conversation_metrics=projection.conversation_metrics,
         creator_metrics=projection.creator_metrics,
-        message_enrichments=projection.message_enrichments,
         graph=projection.graph,
     )
 
@@ -728,7 +749,8 @@ async def build_analytics_update(
 ) -> AnalyticsUpdate:
     runtime = analytics_runtime() if source is None else analytics_runtime(source)
     result = await _published(runtime, creator_account_id,
-        lambda projection: _analytics_update_from_projection(projection, start_date, end_date))
+        lambda projection, totals=None: _analytics_update_from_projection(projection, start_date, end_date, totals),
+        summary=True)
     if result is not None:
         return result
     projection = await active_projection(creator_account_id, source=source)

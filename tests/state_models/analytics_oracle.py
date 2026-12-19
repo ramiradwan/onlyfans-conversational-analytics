@@ -900,7 +900,7 @@ def _expected_graph(
             items,
             key=lambda item: (
                 item[1]["started_at"] is None,
-                item[1]["started_at"],
+                _utc(item[1]["started_at"]) if item[1]["started_at"] is not None else None,
                 item[1]["conversation_ref"],
             ),
         )

@@ -49,11 +49,20 @@ def _compare_publications(tmp_path, analytics_schema, chats, size):
     f = make_fixture(tmp_path, conversations=chats, messages=size, schema=analytics_schema)
     retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
     try:
+        from app.services.insights_service import _analytics_update_from_projection
+        windows = random.Random(421)
         def verify(force_roll=False):
             candidate = f.pipeline.build_candidate(ACCOUNT, force=force_roll)
             f.pipeline.publish_candidate(candidate)
-            _assert_canonical(f, f.stores.projections.get_artifact(ACCOUNT))
+            actual = f.stores.projections.get_artifact(ACCOUNT)
+            _assert_canonical(f, actual)
             _assert_bindings(f)
+            bounds = sorted(NOW - timedelta(minutes=windows.randrange(12 * 1440),
+                                             microseconds=windows.randrange(1000000)) for _ in range(2))
+            expected = _analytics_update_from_projection(actual.projection, *bounds)
+            answer = f.stores.projections.published_read(ACCOUNT,
+                lambda p, totals: _analytics_update_from_projection(p, *bounds, totals), summary=True)
+            assert answer.model_dump(mode="json") == expected.model_dump(mode="json")
 
         with f.repositories.database.transaction() as db:
             for day in (88, 87):
@@ -456,7 +465,8 @@ def publication_seed(tmp_path_factory, analytics_schema):
     return paths, first, old
 
 
-@pytest.mark.parametrize('point', ['built', 'verification_receipt', 'verification_snapshot',
+@pytest.mark.parametrize('point', ['built', 'summary_write', 'verification_summary', 'verification_receipt',
+                                   'verification_retry', 'activation_receipt', 'verification_snapshot',
                                    'verification_intervals', 'verification_components', 'verification_complete',
                                    'verification_locked', 'validated', 'canonical_intent_reserved', 'intent_reserved',
                                    'canonical_completed', 'activated', 'collected'])
@@ -474,9 +484,9 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
         try:
             visible = f.stores.projections.get_artifact(ACCOUNT)
             if visible is not None:
-                if point in ("activated", "collected") or attempt:
+                if point in ("activation_receipt", "activated", "collected") or attempt:
                     assert visible != old
-                if (point in ("built", "validated") or point.startswith("verification_")) and not attempt:
+                if (point in ("built", "validated", "summary_write") or point.startswith("verification_")) and not attempt:
                     assert visible == old
                 if visible != old:
                     active = f.stores.database.active_generation(ACCOUNT).generation_id
@@ -776,5 +786,21 @@ def test_publication_checks_only_inserted_facts(tmp_path, analytics_schema, monk
         f.pipeline.publish_candidate(candidate)
         assert len(decoded) == 1
         cold_equal(f, candidate.artifact())
+    finally:
+        cleanup(f)
+
+
+def test_participant_timeline_orders_fraction_after_whole_second(tmp_path, analytics_schema):
+    from datetime import timedelta
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=2, messages=0, schema=analytics_schema)
+    try:
+        with f.repositories.database.transaction() as db:
+            for i in range(2):
+                at = NOW - timedelta(seconds=2) + timedelta(microseconds=i)
+                insert_message(db, f"chat-{i}", f"m{i}", at, i)
+            advance(db)
+        _assert_canonical(f, f.pipeline.project_account(ACCOUNT).artifact)
     finally:
         cleanup(f)

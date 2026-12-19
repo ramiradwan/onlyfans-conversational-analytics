@@ -5,7 +5,6 @@ const hex = (value: string) => value.repeat(64);
 export const ACCOUNT_REF = `a1:${hex('1')}` as const;
 export const CONVERSATION_REF = `c1:${hex('2')}` as ConversationRef;
 export const PARTICIPANT_REF = `p1:${hex('3')}` as const;
-export const MESSAGE_REF = `m1:${hex('4')}` as const;
 export const DIGEST = `sha256:${hex('a')}` as const;
 
 const identity = {
@@ -180,45 +179,6 @@ const update: AnalyticsUpdateDocument = {
   },
   conversation_metrics: [conversationMetric],
   creator_metrics: creatorMetric,
-  message_enrichments: [{
-    account_ref: ACCOUNT_REF,
-    conversation_ref: CONVERSATION_REF,
-    participant_ref: PARTICIPANT_REF,
-    message_ref: MESSAGE_REF,
-    source_ordinal: 0,
-    sent_at: effectiveWindow.start,
-    direction: 'inbound',
-    sentiment: {
-      label: 'positive',
-      score: 0.2,
-      confidence: 0.9,
-      evidence_count: 1,
-      analyzer_name: 'sentiment',
-      analyzer_revision: 'sentiment.v1',
-      analyzer_config_digest: DIGEST,
-      analysis_mode: 'model',
-      calibration_status: 'calibrated',
-    },
-    topic_entities: {
-      topics: [],
-      entities: [],
-      analyzer_name: 'topics',
-      analyzer_revision: 'topics.v1',
-      analyzer_config_digest: DIGEST,
-      analysis_mode: 'model',
-      calibration_status: 'calibrated',
-    },
-    engagement: {
-      state: 'inquiry',
-      confidence: 0.9,
-      signal_count: 1,
-      analyzer_name: 'engagement',
-      analyzer_revision: 'engagement.v1',
-      analyzer_config_digest: DIGEST,
-      analysis_mode: 'model',
-      calibration_status: 'calibrated',
-    },
-  }],
   graph,
 };
 
