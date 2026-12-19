@@ -51,7 +51,7 @@ def _utc(value: datetime) -> datetime:
 
 
 _Removal = tuple[str, str, int, str | None]
-_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal]]
+_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal], list[dict]]
 
 
 def _read_authority(connection: sqlite3.Connection) -> _Authority:
@@ -66,6 +66,7 @@ def _read_authority(connection: sqlite3.Connection) -> _Authority:
                 "SELECT installation_id, creator_account_id, selection_version, recovery_intent "
                 "FROM findings_selections WHERE state='removed'"
             )],
+            [dict(row) for row in connection.execute("SELECT * FROM entity_tombstones")],
         )
     except sqlite3.Error as error:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
@@ -94,6 +95,7 @@ def _merge_authority(
     barriers: list[dict],
     retirements: list[tuple[str, str, str]],
     removals: list[_Removal],
+    tombstones: list[dict],
 ) -> bool:
     from app.persistence.contributions import retire_scope
 
@@ -232,8 +234,25 @@ def _merge_authority(
             WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
               AND item.lifecycle_origin='creator_import' AND item.lifecycle_started_at<=b.deleted_at
         )""", (kind, kind))
+    from app.persistence.history import HistoryRepository
+
+    changed_accounts = set()
+    for item in tombstones:
+        account = item["creator_account_id"]
+        if HistoryRepository._tombstoned(connection, account, item["entity_kind"], item["entity_id"]):
+            continue
+        HistoryRepository._delete_entity(
+            connection, account, item["entity_kind"], item["entity_id"], item["chat_id"],
+            item["stream_epoch"], item["source_seq"], item["event_id"], item["deleted_at"],
+        )
+        changed_accounts.add(account)
+    for account in changed_accounts:
+        connection.execute(
+            "UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?",
+            (account,),
+        )
     finish_canonical_change_record(connection, restored=True)
-    return removed
+    return removed or bool(changed_accounts)
 
 
 def _reconciled_canonical_manifest(
@@ -360,28 +379,24 @@ def _restore_publication_cuts(canonical, projection, original_cuts) -> bool:
             projection.rollback()
 
 
-def _queue_projection_reseed(
-    connection: sqlite3.Connection,
-    creator_account_ids: list[str],
-    *,
-    now: datetime,
-) -> None:
-    created_at = _utc(now).isoformat()
-    for account_id in sorted(set(creator_account_ids)):
-        row = connection.execute(
-            "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
-            (account_id,),
-        ).fetchone()
-        if row is not None:
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO projection_work(
-                    creator_account_id,canonical_revision,work_kind,
-                    conversation_id,created_at
-                ) VALUES (?,?,'reseed',NULL,?)
-                """,
-                (account_id, int(row[0]), created_at),
-            )
+def _queue_projection_reseed(connection: sqlite3.Connection, *, now: datetime) -> None:
+    # A retained inbox may contain later data even at the same revision.
+    connection.execute(
+        """UPDATE projection_activation_intents SET state='superseded'
+           WHERE state IN ('activated','pending')"""
+    )
+    connection.execute(
+        """INSERT OR IGNORE INTO projection_work(
+               creator_account_id,canonical_revision,work_kind,conversation_id,created_at
+           ) SELECT creator_account_id,canonical_revision,'reseed',NULL,?
+               FROM account_heads WHERE canonical_revision>0""",
+        (_utc(now).isoformat(),),
+    )
+    # A restored barrier may already have queued this revision.
+    connection.execute(
+        """UPDATE projection_work INDEXED BY projection_work_pending SET erase=1
+           WHERE completed_at IS NULL AND work_kind='reseed'"""
+    )
 
 
 def _require_current_recovery(path: Path, *, now: datetime) -> None:
@@ -469,7 +484,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
-            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [])
+            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [], [])
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,
@@ -489,6 +504,7 @@ def restore_backup_pair_with_deletion_barriers(
                         )
                     _replace_canonical_history(staged_canonical)
                 retired = _merge_authority(staged_canonical, *authority)
+                _queue_projection_reseed(staged_canonical, now=current_time)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged_canonical, current_time)
                 if staged_canonical.execute("PRAGMA foreign_key_check").fetchall():
@@ -535,13 +551,6 @@ def restore_backup_pair_with_deletion_barriers(
                     except SQLiteBackupError:
                         compatible = False
                         projection_temporary.unlink(missing_ok=True)
-                if projection_target is not None and not compatible:
-                    _queue_projection_reseed(
-                        staged_canonical,
-                        list(reconciled_manifest.high_water["account_identities"]),
-                        now=current_time,
-                    )
-                    staged_canonical.commit()
             except BaseException:
                 staged_canonical.rollback()
                 raise
@@ -643,6 +652,7 @@ def restore_migration_backup_with_deletion_barriers(
                 staged.execute("PRAGMA foreign_keys=ON")
                 staged.execute("BEGIN IMMEDIATE")
                 _merge_authority(staged, *authority)
+                _queue_projection_reseed(staged, now=current_time)
                 _replace_canonical_history(staged)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged, current_time)

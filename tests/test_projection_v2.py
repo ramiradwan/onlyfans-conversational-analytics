@@ -812,6 +812,9 @@ def test_reseed_keeps_prior_slot_readable_until_recovery_activation(monkeypatch)
         messages=[raw_message("message-1"), raw_message("message-2")],
         stream_id=UUID("30000000-0000-4000-8000-000000000088"),
     )
+    with repositories.database.transaction() as connection:
+        CreatorVaultRetention._queue_reseed(connection, ACCOUNT, "2026-07-19T10:02:00Z")
+
     def stop(*args, **kwargs):
         raise RuntimeError("before activation")
 

@@ -19,7 +19,7 @@ from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from tests.test_projection_v2 import (
-    ACCOUNT, STREAM, chat, commit_message_delta, commit_seed, envelope, identity, raw_message,
+    ACCOUNT, INSTALLATION, STREAM, StreamKey, chat, commit_message_delta, commit_seed, envelope, identity, raw_message,
 )
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -249,7 +249,25 @@ root, account, phase = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 def halt():
     os._exit(73)
 
-if phase.startswith("migration-"):
+if phase.startswith("commit-"):
+    from tests.test_projection_v2 import StreamKey, envelope
+    import json
+    payload = envelope("ingest.snapshot", json.loads(sys.argv[4]))
+    key = StreamKey(account, payload.agent_installation_id, payload.agent_stream_id)
+    history = HistoryRepository(CanonicalSQLite(root / "canonical.sqlite3"))
+    execute = _TrackedConnection.execute
+    def trace(self, sql, *args, **kwargs):
+        cursor = execute(self, sql, *args, **kwargs)
+        if cursor.rowcount and ' '.join(sql.split()).startswith(phase[7:]):
+            halt()
+        return cursor
+    _TrackedConnection.execute = trace
+    if phase == "commit-before":
+        _TrackedConnection.commit = lambda self: halt()
+    result = history.commit_snapshot(key, payload)
+    if phase == "commit-after" and result.status == "accepted":
+        halt()
+elif phase.startswith("migration-"):
     original = _TrackedConnection.executescript
     def trace(self, script):
         def observe(query):
@@ -283,8 +301,8 @@ else:
 """
 
 
-def _crash(root, phase):
-    child = subprocess.run([sys.executable, "-B", "-c", _STOP, str(root), ACCOUNT, phase],
+def _crash(root, phase, *args):
+    child = subprocess.run([sys.executable, "-B", "-c", _STOP, str(root), ACCOUNT, phase, *args],
                            timeout=45, capture_output=True)
     assert child.returncode == 73, (phase, child.returncode)
 
@@ -372,14 +390,18 @@ def _legacy(tmp_path, *, canonical_catalog=None):
     return repo, old
 
 
-def test_legacy_replay_removes_moved_message_before_rebuild(tmp_path, monkeypatch):
+def _unkeyed_store(tmp_path):
     # Schema 32 uses main's original projection_work insert without message identifiers.
     catalog = tmp_path / "canonical"
     catalog.mkdir()
     for path in CANONICAL_MIGRATIONS_DIR.glob("*.sql"):
         if int(path.name[:4]) <= 32:
             copyfile(path, catalog / path.name)
-    repo, _ = _legacy(tmp_path, canonical_catalog=catalog)
+    return _legacy(tmp_path, canonical_catalog=catalog)[0]
+
+
+def test_legacy_replay_removes_moved_message_before_rebuild(tmp_path, monkeypatch):
+    repo = _unkeyed_store(tmp_path)
     key = commit_seed(repo, chats=[chat("chat-1"), chat("chat-2")],
                       messages=[raw_message("first"), raw_message("moving", "chat-2")])
     repo.projection.catch_up(ACCOUNT)
@@ -463,6 +485,8 @@ def test_explicit_reseed_stop_preserves_authority(tmp_path, phase):
     commit_seed(repo, messages=[raw_message("initial")])
     repo.projection.catch_up(ACCOUNT)
     commit_seed(repo, stream_id=uuid4(), messages=[raw_message("initial"), raw_message("extra")])
+    with repo.database.transaction() as connection:
+        CreatorVaultRetention._queue_reseed(connection, ACCOUNT, NOW.isoformat())
     _crash(tmp_path, phase)
     repo = _open(tmp_path)
     rows = repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=3)[0]
@@ -555,3 +579,200 @@ def test_import_and_interrupted_erasure_use_changed_keys(tmp_path, monkeypatch):
         result = repo.projection.catch_up(ACCOUNT)
         assert not any(row[:2] == (old, "other") for row in _rows(repo, 0)[0]["projection_messages"])
         _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, index)})
+
+
+def _stage_removal(repo, kind):
+    stream = uuid4()
+    key = StreamKey(ACCOUNT, INSTALLATION, stream)
+    fields = identity(stream, uuid4())
+    record = {"tombstone": True, "chat_id": "chat-1"}
+    if kind == "message":
+        record["message_id"] = "initial"
+    begin = envelope("ingest.snapshot", dict(
+        fields, frame_kind="begin", through_seq=0, chunk_count=1, max_frame_bytes=524288,
+        record_counts=dict(chats=int(kind == "chat"), messages=int(kind == "message"), coverage_evidence=0),
+    ))
+    chunk = envelope("ingest.snapshot", dict(
+        fields, frame_kind="chunk", chunk_index=0, entity_kind=kind, records=[record],
+    ))
+    assert repo.history.begin_snapshot(key, begin).status == "accepted"
+    assert repo.history.add_snapshot_chunk(key, chunk).status == "accepted"
+    return key, envelope("ingest.snapshot", dict(fields, frame_kind="commit", chunk_count=1))
+
+
+def _work(repo):
+    with repo.database.read() as db:
+        return [tuple(row) for row in db.execute(
+            """SELECT work_kind,conversation_id,message_ids,erase FROM projection_work
+               WHERE completed_at IS NULL ORDER BY conversation_id""",
+        )]
+
+
+def test_snapshot_tracks_only_changed_records(tmp_path, replay_seed):
+    root, _, previous = replay_seed
+    _copy_stores(root, tmp_path)
+    repo = _open(tmp_path)
+    edit = dict(raw_message("initial"), event_kind={"context": {"conversation_id": "chat-1", "account_id": ACCOUNT}})
+    renamed = dict(chat("chat-2"), display_name="renamed", updated_at="2026-07-20T10:00:00Z")
+    records = [raw_message("extra"), edit, raw_message("new")]
+    for attempt in range(2):
+        commit_seed(repo, stream_id=uuid4(), chats=[chat("chat-1"), renamed], messages=records)
+        if not attempt:
+            work = _work(repo)
+            assert len(work) == 2
+            assert work[0][:2] == ("entity", "chat-1") and work[0][3] == 0
+            assert sorted(json.loads(work[0][2])) == ["initial", "new"]
+            assert work[1] == ("entity", "chat-2", "[]", 0)
+            repo.projection.catch_up(ACCOUNT)
+            _check(repo, {2: previous, 3: _reference(repo, tmp_path, 3)})
+        else:
+            assert not _work(repo)
+            assert repo.projection.catch_up(ACCOUNT) is None
+
+
+def test_snapshot_coverage_work_follows_evidence_scope(tmp_path, replay_seed, monkeypatch):
+    from tests import test_history_v2 as fixtures
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(fixtures, "ACCOUNT_ID", ACCOUNT)
+    fixtures.authorize_history(repo.history)
+    generation = str(uuid4())
+    for fields, scope in [
+        (dict(type="generation.started", as_of="2026-07-19T10:00:00Z", authorization_revision="consent-1"), None),
+        (dict(type="inventory.member", conversation_id="chat-1"), "chat-1"),
+    ]:
+        stream = uuid4()
+        key = StreamKey(ACCOUNT, INSTALLATION, stream)
+        ident = identity(stream, uuid4())
+        begin = envelope("ingest.snapshot", dict(ident, frame_kind="begin", through_seq=0, chunk_count=1,
+                         max_frame_bytes=524288, record_counts=dict(chats=0, messages=0, coverage_evidence=1)))
+        chunk = envelope("ingest.snapshot", dict(ident, frame_kind="chunk", chunk_index=0,
+                         entity_kind="coverage_evidence", records=[dict(fields, generation_id=generation)]))
+        assert repo.history.begin_snapshot(key, begin).status == "accepted"
+        assert repo.history.add_snapshot_chunk(key, chunk).status == "accepted"
+        commit = envelope("ingest.snapshot", dict(ident, frame_kind="commit", chunk_count=1))
+        assert repo.history.commit_snapshot(key, commit).status == "accepted"
+        assert _work(repo) == [("coverage", scope, None, 0)]
+        repo.projection.catch_up(ACCOUNT)
+    _reference(repo, tmp_path, 4)
+
+
+def _check_removal(repo, kind):
+    for slot in (0, 1):
+        material, _ = _rows(repo, slot)
+        assert not any(row[1] == "initial" for row in material["projection_messages"])
+        if kind == "chat":
+            assert not any(row[0] == "chat-1" for row in material["conversation_summaries"])
+
+
+@pytest.mark.parametrize("kind", ["message", "chat"])
+def test_snapshot_tombstone_fences_previous_page(tmp_path, replay_seed, kind):
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    repo.database.track_deletion_fences(frozenset())
+    prior = repo.projection.active_generation(ACCOUNT)
+    assert repo.history.commit_snapshot(*_stage_removal(repo, kind)).status == "accepted"
+    assert _work(repo) == [("entity", "chat-1", '["initial"]' if kind == "message" else None, 1)]
+    assert repo.database.projection_deletion_fenced(ACCOUNT)
+    with pytest.raises(LookupError):
+        repo.projection.confirm_page_authority(ACCOUNT, prior)
+    _crash(tmp_path, "after-2")
+    repo = _open(tmp_path)
+    repo.database.track_deletion_fences(frozenset())
+    assert repo.database.projection_deletion_fenced(ACCOUNT)
+    with pytest.raises(LookupError):
+        repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=2)
+    _check_removal(repo, kind)
+    repo.projection.catch_up(ACCOUNT)
+    assert not repo.database.projection_deletion_fenced(ACCOUNT)
+    _check(repo, {3: _reference(repo, tmp_path, 3)})
+    with repo.database.read() as db:
+        assert not db.execute("SELECT 1 FROM projection_work WHERE message_ids IS NOT NULL OR erase=1").fetchone()
+    assert repo.history.commit_snapshot(*_stage_removal(repo, kind)).canonical_revision is None
+    assert not _work(repo)
+
+
+@pytest.mark.slow
+@pytest.mark.ci_tier("scale")
+@pytest.mark.parametrize("kind", ["chat", "message"])
+@pytest.mark.parametrize("phase", [
+    "commit-INSERT OR IGNORE INTO entity_tombstones", "commit-UPDATE account_messages SET is_deleted",
+    "commit-INSERT INTO projection_work", "commit-INSERT INTO committed_snapshots",
+    "commit-UPDATE snapshot_uploads SET state='committed'", "commit-before", "commit-after",
+    "before-1", "after-1", "material", "before-2", "after-2", "before-3", "after-3", "snapshot",
+])
+def test_snapshot_removal_stop(tmp_path, replay_seed, kind, phase):
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    key, payload = _stage_removal(repo, kind)
+    if phase.startswith("commit-"):
+        _crash(tmp_path, phase, payload.model_dump_json(exclude_unset=True))
+    else:
+        assert repo.history.commit_snapshot(key, payload).status == "accepted"
+        _crash(tmp_path, phase)
+    repo = _open(tmp_path)
+    if phase.startswith("commit-") and phase != "commit-after":
+        assert not _work(repo)
+        assert repo.history.account_revision(ACCOUNT) == (2, 2)
+        assert len(repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=3)[0]) == 2
+        assert repo.history.commit_snapshot(key, payload).status == "accepted"
+    if phase not in ("after-3", "snapshot"):
+        with pytest.raises(LookupError):
+            repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=3)
+    if phase in ("after-2", "before-3", "after-3", "snapshot"):
+        _check_removal(repo, kind)
+    repo.projection.catch_up(ACCOUNT)
+    assert not _work(repo)
+    _check_removal(repo, kind)
+    _check(repo, {3: _reference(repo, tmp_path, 3)})
+    with repo.projection_database.read() as db:
+        assert db.execute("SELECT change_kind FROM projection_change_log WHERE read_revision=3").fetchone()[0] == "incremental"
+
+
+@pytest.mark.parametrize("kind", ["chat", "message"])
+def test_upgrade_replays_pending_upstream_erasure(tmp_path, kind):
+    repo = _unkeyed_store(tmp_path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    repo.projection.catch_up(ACCOUNT)
+    _append(repo, key, 1, raw_message("second"))
+    repo.projection.catch_up(ACCOUNT)
+    change = {"type": kind + ".delete", "chat_id": "chat-1"}
+    if kind == "message":
+        change["message_id"] = "initial"
+    payload = envelope("ingest.delta", dict(identity(STREAM), event_id=str(uuid4()), source_seq=2,
+                       acquisition_origin="passive", change=change))
+    assert repo.history.commit_delta(key, payload).status == "accepted"
+    repo = _open(tmp_path)
+    with pytest.raises(LookupError):
+        repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=2)
+    repo.projection.catch_up(ACCOUNT)
+    _check_removal(repo, kind)
+    _check(repo, {3: _reference(repo, tmp_path, 3)})
+
+
+@pytest.mark.parametrize("appends,remove", [(1, None), (2, "creator"), (1, "snapshot")])
+def test_restore_rejects_later_inbox(tmp_path, replay_seed, appends, remove):
+    root, key, _ = replay_seed
+    _copy_stores(root, tmp_path)
+    repo = _open(tmp_path)
+    backup = tmp_path / "old.sqlite3"
+    backup_canonical_database(repo.database, backup)
+    for i in range(appends):
+        _append(repo, key, i + 2, raw_message(f"later-{i}", "chat-2"))
+        repo.projection.catch_up(ACCOUNT)
+    if remove == "creator":
+        CreatorVaultRetention(repo.database).delete_message(ACCOUNT, "initial")
+    elif remove == "snapshot":
+        assert repo.history.commit_snapshot(*_stage_removal(repo, "message")).status == "accepted"
+    restore_backup_pair_with_deletion_barriers(
+        backup, repo.database.path, projections_destination=tmp_path / "unused.sqlite3", now=NOW,
+    )
+    repo = _open(tmp_path)
+    result = repo.projection.catch_up(ACCOUNT)
+    assert result["analytics"]["total_messages"]["value"] == (2 if remove else 3)
+    if remove:
+        _check_removal(repo, "message")
+    assert result["view_revision"] == 3
+    assert not repo.projection.pending_accounts()
+    _check(repo, {repo.history.account_revision(ACCOUNT)[0]: _reference(repo, tmp_path, 0)})
