@@ -2,7 +2,6 @@
 from collections import Counter
 from pathlib import Path
 from shutil import copyfile
-import os
 import subprocess
 import sys
 
@@ -571,7 +570,8 @@ def test_exact_response_ranks_future_and_empty(tmp_path, analytics_schema):
         cleanup(f)
 
 
-@pytest.mark.skipif(os.environ.get("ANALYTICS_LARGE_ORACLE") != "1", reason="opt-in large canonical comparison")
+@pytest.mark.ci_tier("scale")
+@pytest.mark.slow
 @pytest.mark.parametrize("chats,size", [(500, 10), (1, 4096)])
 def test_large_publication_matches_rebuild(tmp_path, analytics_schema, chats, size):
     from app.persistence.retention import CreatorVaultRetention
