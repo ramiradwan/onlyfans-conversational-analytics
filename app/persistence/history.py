@@ -1597,6 +1597,16 @@ class HistoryRepository:
                     (key.creator_account_id, revision,
                      "coverage" if kind == "coverage.observed" else "entity", conversation_id, now),
                 )
+                if kind != "coverage.observed" and connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
+                    ids = None if kind == "chat.delete" else []
+                    if kind.startswith("message."):
+                        ids = [change.get("message", change)["message_id"]]
+                    connection.execute(
+                        """UPDATE projection_work SET message_ids=?,erase=?
+                           WHERE creator_account_id=? AND canonical_revision=?""",
+                        (None if ids is None else _json(ids), int(kind.endswith(".delete")),
+                         key.creator_account_id, revision),
+                    )
             if payload.acquisition_origin == "passive":
                 expires = _iso(utc_now() + timedelta(seconds=120))
                 connection.execute(
@@ -2152,6 +2162,8 @@ class ProjectionRepository:
         generation_id: str,
         read_revision: int,
         committed_at: str,
+        both_through: int = 0,
+        finish_reseed: bool = False,
     ) -> None:
         """Converge the canonical activation intent after projection commit/restart."""
         with self.canonical.database.deletion_transaction(account_id) as connection:
@@ -2170,11 +2182,12 @@ class ProjectionRepository:
                 (read_revision, committed_at, account_id),
             )
             connection.execute(
-                """UPDATE projection_work SET completed_at=?
+                """UPDATE projection_work INDEXED BY projection_work_pending SET completed_at=?
                    WHERE creator_account_id=? AND completed_at IS NULL
-                     AND canonical_revision<=?""",
-                (committed_at, account_id, target_revision),
+                     AND canonical_revision<=? AND NOT (? AND work_kind='reseed')""",
+                (committed_at, account_id, target_revision, finish_reseed),
             )
+            self._forget_applied_keys(connection, account_id, both_through)
             connection.execute(
                 """UPDATE projection_activation_intents
                       SET state='superseded'
@@ -2308,6 +2321,10 @@ class ProjectionRepository:
         account_id: str,
         projection_slot: int,
         conversations: list[CanonicalProjectionConversation],
+        *,
+        message_ids: list[str] | None = None,
+        totals: list[int] | None = None,
+        replayed: set[str] | None = None,
     ) -> None:
         if not conversations:
             return
@@ -2317,16 +2334,27 @@ class ProjectionRepository:
             projection_slot,
             self.pipeline.project(conversations, []),
         )
-        conversation_ids = [item.conversation_id for item in conversations]
-        placeholders = ",".join("?" for _ in conversation_ids)
-        cursor = canonical_connection.execute(
-            f"""SELECT chat_id,message_id,sender_platform_user_id,text,sent_at,direction
-                  FROM account_messages
-                 WHERE creator_account_id=? AND is_deleted=0
-                   AND chat_id IN ({placeholders})
-                 ORDER BY chat_id,sent_at,message_id""",
-            (account_id, *conversation_ids),
-        )
+        if message_ids is None:
+            conversation_ids = [item.conversation_id for item in conversations]
+            placeholders = ",".join("?" for _ in conversation_ids)
+            cursor = canonical_connection.execute(
+                f"""SELECT chat_id,message_id,sender_platform_user_id,text,sent_at,direction
+                      FROM account_messages
+                     WHERE creator_account_id=? AND is_deleted=0
+                       AND chat_id IN ({placeholders})
+                     ORDER BY chat_id,sent_at,message_id""",
+                (account_id, *conversation_ids),
+            )
+        elif message_ids:
+            placeholders = ",".join("?" for _ in message_ids)
+            cursor = canonical_connection.execute(
+                f"""SELECT chat_id,message_id,sender_platform_user_id,text,sent_at,direction
+                      FROM account_messages
+                     WHERE creator_account_id=? AND message_id IN ({placeholders}) AND is_deleted=0""",
+                (account_id, *message_ids),
+            )
+        else:
+            return
         while rows := cursor.fetchmany(PROJECTION_BATCH_SIZE):
             messages = [
                 CanonicalProjectionMessage(
@@ -2338,7 +2366,14 @@ class ProjectionRepository:
                     direction=row[5],
                 )
                 for row in rows
+                if message_ids is None or row[0] == conversations[0].conversation_id
             ]
+            if replayed is not None:
+                replayed.update(message.message_id for message in messages)
+            if totals is not None:
+                for message in messages:
+                    totals[1] += 1
+                    totals[2 if message.direction == "inbound" else 3] += 1
             batch = self.pipeline.project(conversations, messages)
             analysis_by_message = {
                 item.message_id: item for item in batch.analyses
@@ -2441,6 +2476,24 @@ class ProjectionRepository:
             documents,
         )
 
+    @staticmethod
+    def _remove_messages(connection, account_id, slot, ids, totals):
+        placeholders = ",".join("?" for _ in ids)
+        params = (account_id, slot, *ids)
+        # Foreign keys delete the corresponding edges and analyses.
+        connection.execute(
+            f"""DELETE FROM projection_lpg_nodes WHERE creator_account_id=? AND projection_slot=?
+                AND node_kind='message' AND entity_id IN ({placeholders})""", params,
+        )
+        removed = connection.execute(
+            f"""DELETE FROM projection_messages WHERE creator_account_id=? AND projection_slot=?
+                AND message_id IN ({placeholders}) RETURNING direction""", params,
+        )
+        for (direction,) in removed:
+            if totals is not None:
+                totals[1] -= 1
+                totals[2 if direction == "inbound" else 3] -= 1
+
     def _process_conversation_ids(
         self,
         canonical_connection: sqlite3.Connection,
@@ -2453,11 +2506,10 @@ class ProjectionRepository:
         active_generation: str | None,
         generation_closed_at: str | None,
         replace_existing: bool = True,
+        keyed_ids: list[str] | None = None,
+        totals: list[int] | None = None,
+        replayed: set[str] | None = None,
     ) -> None:
-        if replace_existing:
-            self._delete_projection_conversations(
-                projection_connection, account_id, projection_slot, rebuild_ids
-            )
         if not conversation_ids:
             return
         placeholders = ",".join("?" for _ in conversation_ids)
@@ -2468,41 +2520,68 @@ class ProjectionRepository:
                    AND chat_id IN ({placeholders}) ORDER BY chat_id""",
             (account_id, *conversation_ids),
         ).fetchall()
-        rebuild = set(rebuild_ids)
-        conversations = [
-            CanonicalProjectionConversation(str(row[0]), row[1], row[2])
-            for row in chat_rows
-            if str(row[0]) in rebuild
-        ]
-        if conversations:
-            # projection_messages has an FK to the bounded conversation read
-            # model; publish provisional parents inside this still-invisible
-            # generation transaction, then replace their latest-message tail.
+        keyed = set(keyed_ids or ())
+        whole = [cid for cid in rebuild_ids if cid not in keyed]
+        if totals is not None:
+            previous = projection_connection.execute(
+                f"""SELECT COUNT(*) FROM conversation_summaries
+                    WHERE creator_account_id=? AND projection_slot=? AND conversation_id IN ({placeholders})""",
+                (account_id, projection_slot, *conversation_ids),
+            ).fetchone()[0]
+            totals[0] += len(chat_rows) - previous
+        if replace_existing and whole:
+            if totals is not None:
+                marks = ",".join("?" for _ in whole)
+                for direction, count in projection_connection.execute(
+                    f"""SELECT direction,COUNT(*) FROM projection_messages
+                        WHERE creator_account_id=? AND projection_slot=? AND conversation_id IN ({marks})
+                        GROUP BY direction""", (account_id, projection_slot, *whole),
+                ):
+                    totals[1] -= count
+                    totals[2 if direction == "inbound" else 3] -= count
+            self._delete_projection_conversations(projection_connection, account_id, projection_slot, whole)
+
+        def summaries(rows):
             self._write_conversation_summaries(
-                canonical_connection,
-                projection_connection,
-                account_id,
-                projection_slot,
-                [row for row in chat_rows if str(row[0]) in rebuild],
-                active_generation=active_generation,
-                generation_closed_at=generation_closed_at,
+                canonical_connection, projection_connection, account_id, projection_slot, rows,
+                active_generation=active_generation, generation_closed_at=generation_closed_at,
             )
+
+        rebuild = set(rebuild_ids)
+        if rebuild:
+            summaries([row for row in chat_rows if row[0] in rebuild])
+        parents = {row[0]: CanonicalProjectionConversation(str(row[0]), row[1], row[2])
+                   for row in chat_rows if row[0] in rebuild}
+        # A legacy rebuild can receive a moved identifier from a later batch.
+        message_chats = rebuild_ids if replayed is not None else (keyed_ids or ())
+        for cid in message_chats:
+            messages = projection_connection.execute(
+                "SELECT message_id FROM projection_touched_messages WHERE conversation_id=?",
+                (cid,),
+            )
+            conversations = [parents[cid]] if cid in keyed and cid in parents else []
+            while batch := messages.fetchmany(PROJECTION_BATCH_SIZE):
+                # A later import can reuse an erased identifier under a different parent.
+                ids = [row[0] for row in batch if replayed is None or row[0] not in replayed]
+                if not ids:
+                    continue
+                self._remove_messages(projection_connection, account_id, projection_slot, ids, totals)
+                self._project_conversation_entities(
+                    canonical_connection, projection_connection, account_id, projection_slot,
+                    conversations, message_ids=ids, totals=totals, replayed=replayed,
+                )
+            if conversations and not projection_connection.execute(
+                "SELECT 1 FROM projection_touched_messages WHERE conversation_id=? LIMIT 1", (cid,),
+            ).fetchone():
+                self._project_conversation_entities(
+                    canonical_connection, projection_connection, account_id, projection_slot,
+                    conversations, message_ids=[],
+                )
         self._project_conversation_entities(
-            canonical_connection,
-            projection_connection,
-            account_id,
-            projection_slot,
-            conversations,
+            canonical_connection, projection_connection, account_id, projection_slot,
+            [parents[cid] for cid in whole if cid in parents], totals=totals, replayed=replayed,
         )
-        self._write_conversation_summaries(
-            canonical_connection,
-            projection_connection,
-            account_id,
-            projection_slot,
-            chat_rows,
-            active_generation=active_generation,
-            generation_closed_at=generation_closed_at,
-        )
+        summaries(chat_rows)
 
     @staticmethod
     def _clear_projection_slot(
@@ -2525,61 +2604,58 @@ class ProjectionRepository:
             (account_id, projection_slot),
         )
 
-    @staticmethod
-    def _discard_projection_slot(connection: sqlite3.Connection, account_id: str, projection_slot: int) -> None:
-        for table in ("projection_work_applied", "projection_change_log", "projection_accounts"):
-            connection.execute(
-                f"DELETE FROM {table} WHERE creator_account_id=? AND projection_slot=?", (account_id, projection_slot),
-            )
-
-    @staticmethod
-    def _clone_projection_slot(
-        connection: sqlite3.Connection,
-        account_id: str,
-        source_slot: int,
-        target_slot: int,
-    ) -> None:
-        """Seed an empty slot with the conversations that replay will keep."""
-        for table, columns in (
-            ("conversation_summaries", "document_json"),
-            ("projection_messages", "message_id,text,sent_at,direction,sentiment"),
-            ("projection_message_analysis", "message_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
-            ("projection_lpg_nodes", "node_id,node_kind,entity_id,document_json"),
-            ("projection_lpg_edges", "edge_id,source_node_id,target_node_id,relationship,document_json"),
-        ):
-            connection.execute(
-                f"""INSERT INTO {table}(creator_account_id,projection_slot,conversation_id,{columns})
-                    SELECT creator_account_id,?,conversation_id,{columns}
-                      FROM {table} AS original
-                     WHERE creator_account_id=? AND projection_slot=?
-                       AND NOT EXISTS (SELECT 1 FROM projection_touched_conversations AS touched
-                                       WHERE touched.conversation_id=original.conversation_id
-                                         AND touched.rebuild_entities=1)""",
-                (target_slot, account_id, source_slot),
-            )
+    def _materialize_standby(self, connection, account_id, source_slot):
+        target_slot = 1 - source_slot
+        self._clear_projection_slot(connection, account_id, target_slot)
         connection.execute(
-            """INSERT OR IGNORE INTO projection_work_applied(
-                   creator_account_id,projection_slot,work_id,applied_at
-               ) SELECT creator_account_id,?,work_id,applied_at
-                   FROM projection_work_applied
-                  WHERE creator_account_id=? AND projection_slot=?""",
+            """INSERT INTO projection_accounts
+               SELECT creator_account_id,?,'standby:'||generation_id,projected_revision,0,generated_at,status
+               FROM projection_accounts WHERE creator_account_id=? AND projection_slot=?
+               ON CONFLICT(creator_account_id,projection_slot) DO UPDATE SET
+                 generation_id=excluded.generation_id,projected_revision=excluded.projected_revision,
+                 generated_at=excluded.generated_at,status=excluded.status""",
             (target_slot, account_id, source_slot),
         )
+        connection.execute(
+            "DELETE FROM projection_work_applied WHERE creator_account_id=? AND projection_slot=?",
+            (account_id, target_slot),
+        )
+        for table, columns in (
+            ("conversation_summaries", "conversation_id,document_json"),
+            ("projection_messages", "conversation_id,message_id,text,sent_at,direction,sentiment"),
+            ("projection_message_analysis", "conversation_id,message_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
+            ("projection_lpg_nodes", "conversation_id,node_id,node_kind,entity_id,document_json"),
+            ("projection_lpg_edges", "conversation_id,edge_id,source_node_id,target_node_id,relationship,document_json"),
+            ("projection_analytics", "document_json"),
+            ("projection_work_applied", "work_id,applied_at"),
+        ):
+            connection.execute(
+                f"""INSERT INTO {table}(creator_account_id,projection_slot,{columns})
+                    SELECT creator_account_id,?,{columns} FROM {table}
+                    WHERE creator_account_id=? AND projection_slot=?""",
+                (target_slot, account_id, source_slot),
+            )
+
+    def _finish_reseed(self, account_id, slot, revision, now):
+        # The prior read revision must survive until canonical activation commits.
+        with self.database.transaction() as connection:
+            self._materialize_standby(connection, account_id, slot)
+        with self.canonical.database.transaction() as connection:
+            connection.execute(
+                """UPDATE projection_work INDEXED BY projection_work_pending SET completed_at=?
+                   WHERE creator_account_id=? AND completed_at IS NULL AND canonical_revision<=?""",
+                (now, account_id, revision),
+            )
+            self._forget_applied_keys(connection, account_id, revision)
 
     @staticmethod
-    def _projected_conversation_counts(connection, account_id, slot, conversation_ids):
-        placeholders = ",".join("?" for _ in conversation_ids)
-        scope = f"creator_account_id=? AND projection_slot=? AND conversation_id IN ({placeholders})"
-        parameters = (account_id, slot, *conversation_ids)
-        chats = connection.execute(
-            f"SELECT COUNT(*) FROM conversation_summaries WHERE {scope}", parameters,
-        ).fetchone()[0]
-        messages, inbound, outbound = connection.execute(
-            f"""SELECT COUNT(*),COALESCE(SUM(direction='inbound'),0),COALESCE(SUM(direction='outbound'),0)
-                   FROM projection_messages WHERE {scope}""",
-            parameters,
-        ).fetchone()
-        return chats, messages, inbound, outbound
+    def _forget_applied_keys(connection, account_id, revision):
+        if revision and connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
+            connection.execute(
+                """UPDATE projection_work INDEXED BY projection_work_evidence
+                   SET message_ids=NULL,erase=0 WHERE creator_account_id=? AND canonical_revision<=?
+                     AND (message_ids IS NOT NULL OR erase=1)""", (account_id, revision),
+            )
 
     def catch_up(self, account_id: str) -> dict[str, Any] | None:
         """Replay durable work into the inactive slot, then canonically activate it."""
@@ -2587,7 +2663,7 @@ class ProjectionRepository:
         try:
             canonical_connection.execute("BEGIN")
             work = canonical_connection.execute(
-                """SELECT MAX(canonical_revision) FROM projection_work
+                """SELECT MAX(canonical_revision) FROM projection_work INDEXED BY projection_work_pending
                     WHERE creator_account_id=? AND completed_at IS NULL""",
                 (account_id,),
             ).fetchone()
@@ -2635,17 +2711,22 @@ class ProjectionRepository:
             )
 
             recovery_target = target_revision if target_revision is not None else pending_target
-            erasures = canonical_connection.execute(
-                """SELECT DISTINCT work.conversation_id FROM projection_work AS work
+            keyed = canonical_connection.execute("PRAGMA user_version").fetchone()[0] >= 33
+            erasure = canonical_connection.execute(
+                """SELECT 1 FROM projection_work AS work
                     WHERE work.creator_account_id=? AND work.canonical_revision>?
                       AND work.canonical_revision<=? AND work.work_kind IN ('entity','reseed')
                       AND EXISTS (SELECT 1 FROM deletion_barriers AS barrier
                                    WHERE barrier.creator_account_id=work.creator_account_id
-                                     AND barrier.deleted_at=work.created_at)
-                    ORDER BY work.conversation_id""",
+                                     AND barrier.deleted_at=work.created_at) LIMIT 1""",
                 (account_id, active_revision, recovery_target),
-            )
-            erased_conversations = erasures.fetchmany(CONVERSATION_BATCH_SIZE)
+            ).fetchone()
+            if keyed and not erasure:
+                erasure = canonical_connection.execute(
+                    """SELECT 1 FROM projection_work INDEXED BY projection_work_pending
+                       WHERE creator_account_id=? AND completed_at IS NULL AND erase=1 LIMIT 1""",
+                    (account_id,),
+                ).fetchone()
             committed = None
             if recovery_target is not None:
                 committed = max(
@@ -2658,13 +2739,18 @@ class ProjectionRepository:
                     key=lambda row: (int(row[1]), int(row[2])),
                     default=None,
                 )
-                if committed is not None and not erased_conversations and (
+                if committed is not None and not erasure and (
                     int(committed[2]) > current_view
                     or (
                         active_projection is not None
                         and int(active_projection[1]) >= int(recovery_target)
                     )
                 ):
+                    finish = canonical_connection.execute(
+                        """SELECT 1 FROM projection_work INDEXED BY projection_work_pending
+                           WHERE creator_account_id=? AND completed_at IS NULL AND work_kind='reseed'
+                           AND canonical_revision<=? LIMIT 1""", (account_id, committed[1]),
+                    ).fetchone() is not None and any(row[1] < committed[1] for row in slots)
                     canonical_connection.rollback()
                     self._activate_committed_projection(
                         account_id,
@@ -2672,7 +2758,11 @@ class ProjectionRepository:
                         generation_id=str(committed[0]),
                         read_revision=int(committed[2]),
                         committed_at=str(committed[3]),
+                        both_through=min(int(row[1]) for row in slots),
+                        finish_reseed=finish,
                     )
+                    if finish:
+                        self._finish_reseed(account_id, committed[5], committed[1], committed[3])
                     return self.snapshot(account_id)
 
             if target_revision is None:
@@ -2683,32 +2773,17 @@ class ProjectionRepository:
             if active_slot is not None:
                 build_slot = 1 - active_slot
             elif slots:
-                build_slot = int(max(slots, key=lambda row: int(row[1]))[5])
+                # Erasure can leave both slots at the same projected revision.
+                candidate = max(slots, key=lambda row: (row[2] == current_view + 1, row[1]))
+                build_slot = int(candidate[5])
             else:
                 build_slot = 0
             base_projection = next(
                 (row for row in slots if int(row[5]) == build_slot), None
             )
-            seed_from_active = base_projection is None and active_projection is not None
-            if seed_from_active:
-                base_revision = int(active_projection[1])
-            else:
-                base_revision = 0 if base_projection is None else int(base_projection[1])
-            # A committed candidate may predate the two-slot erasure rule.
-            recover_erasure = bool(erased_conversations) and committed is not None
-            if erased_conversations:
+            base_revision = 0 if base_projection is None else int(base_projection[1])
+            if erasure:
                 base_revision = min(base_revision, active_revision)
-            erase_account = bool(erased_conversations) and erased_conversations[0][0] is None
-            # A replaced barrier can leave earlier work without a matching timestamp.
-            uncertain_erasure = bool(erased_conversations) and canonical_connection.execute(
-                """SELECT 1 FROM projection_work AS work
-                    WHERE work.creator_account_id=? AND work.canonical_revision>? AND work.canonical_revision<=?
-                      AND work.work_kind IN ('entity','reseed')
-                      AND NOT EXISTS (SELECT 1 FROM deletion_barriers AS barrier
-                                       WHERE barrier.creator_account_id=work.creator_account_id
-                                         AND barrier.deleted_at=work.created_at) LIMIT 1""",
-                (account_id, active_revision, target_revision),
-            ).fetchone() is not None
             replay = canonical_connection.execute(
                 """SELECT MAX(CASE WHEN work_kind='reseed' THEN 1 ELSE 0 END),
                           MAX(CASE WHEN work_kind='coverage' AND conversation_id IS NULL
@@ -2718,10 +2793,8 @@ class ProjectionRepository:
                       AND canonical_revision<=?""",
                 (account_id, base_revision, target_revision),
             ).fetchone()
-            full_reseed = (
-                erase_account or recover_erasure
-                or (base_projection is None and not seed_from_active) or bool(replay[0])
-            )
+            full_reseed = base_projection is None or active_projection is None or bool(replay[0])
+            finish_reseed = full_reseed and active_slot is not None and not erasure
             has_global_coverage = bool(replay[1])
 
             now = _iso(utc_now())
@@ -2773,89 +2846,52 @@ class ProjectionRepository:
                     ),
                 )
                 projection_connection.execute(
-                    "DROP TABLE IF EXISTS temp.projection_touched_conversations"
-                )
-                projection_connection.execute(
                     """CREATE TEMP TABLE projection_touched_conversations(
-                           conversation_id TEXT PRIMARY KEY,
-                           rebuild_entities INTEGER NOT NULL CHECK (rebuild_entities IN (0,1))
+                           conversation_id TEXT PRIMARY KEY, rebuild_entities INTEGER NOT NULL
                        ) WITHOUT ROWID"""
                 )
+                projection_connection.execute(
+                    """CREATE TEMP TABLE projection_touched_messages(
+                           conversation_id TEXT, message_id TEXT,
+                           PRIMARY KEY(conversation_id,message_id)
+                       ) WITHOUT ROWID"""
+                )
+                work_keys = "message_ids" if keyed else "NULL"
                 cursor = canonical_connection.execute(
-                    """SELECT work_id,work_kind,conversation_id
+                    f"""SELECT work_id,work_kind,conversation_id,{work_keys}
                        FROM projection_work
                       WHERE creator_account_id=? AND canonical_revision>?
-                        AND canonical_revision<=? ORDER BY work_id""",
+                        AND canonical_revision<=? ORDER BY canonical_revision""",
                     (account_id, base_revision, target_revision),
                 )
+                replay_slots = [build_slot]
+                if erasure and not full_reseed and keyed:
+                    replay_slots.append(active_slot)
                 while rows := cursor.fetchmany(PROJECTION_BATCH_SIZE):
                     projection_connection.executemany(
                         """INSERT OR IGNORE INTO projection_work_applied(
                                creator_account_id,projection_slot,work_id,applied_at
                            ) VALUES (?,?,?,?)""",
-                        [
-                            (account_id, build_slot, int(row[0]), now)
-                            for row in rows
-                        ],
+                        ((account_id, slot, row[0], now) for slot in replay_slots for row in rows),
+                    )
+                    # Coverage, keyed replay and whole conversation removal in increasing precedence.
+                    projection_connection.executemany(
+                        """INSERT INTO projection_touched_conversations VALUES (?,?)
+                           ON CONFLICT(conversation_id) DO UPDATE SET
+                             rebuild_entities=MAX(rebuild_entities,excluded.rebuild_entities)""",
+                        ((row[2], 0 if row[1] == "coverage" else 2 if row[3] is None else 1)
+                         for row in rows if row[2] is not None),
                     )
                     projection_connection.executemany(
-                        """INSERT INTO projection_touched_conversations(
-                               conversation_id,rebuild_entities
-                           ) VALUES (?,?)
-                           ON CONFLICT(conversation_id) DO UPDATE SET
-                               rebuild_entities=MAX(
-                                   rebuild_entities,excluded.rebuild_entities
-                               )""",
-                        [
-                            (str(row[2]), 1 if row[1] in {"entity", "reseed"} else 0)
-                            for row in rows
-                            if row[2] is not None
-                        ],
+                        """INSERT OR IGNORE INTO projection_touched_messages
+                           SELECT ?,value FROM json_each(?)""",
+                        ((row[2], row[3]) for row in rows if row[3] is not None and row[2] is not None),
                     )
 
                 metric_names = ("total_conversations", "total_messages", "inbound_messages", "outbound_messages")
                 totals = None
-                # The build slot can contain changes from an interrupted activation.
-                can_apply_totals_delta = (
-                    not full_reseed and active_slot is not None
-                    and (base_projection is None or int(base_projection[1]) <= active_revision)
-                )
-                # Imported messages under a tombstoned chat can count in canonical totals.
-                if can_apply_totals_delta and canonical_connection.execute(
-                    """SELECT 1 FROM entity_tombstones AS tombstone
-                        WHERE tombstone.creator_account_id=? AND tombstone.entity_kind='chat'
-                          AND (
-                              EXISTS (
-                                  SELECT 1 FROM account_messages AS message
-                                  JOIN account_chats AS chat USING (creator_account_id, chat_id)
-                                  WHERE message.creator_account_id=tombstone.creator_account_id
-                                    AND message.chat_id=tombstone.entity_id
-                                    AND message.is_deleted=0 AND chat.is_deleted=1
-                              ) OR EXISTS (
-                                  SELECT 1 FROM projection_work AS work
-                                  WHERE work.creator_account_id=tombstone.creator_account_id
-                                    AND work.canonical_revision>? AND work.canonical_revision<=?
-                                    AND work.work_kind='entity' AND work.conversation_id=tombstone.entity_id
-                              )
-                          ) LIMIT 1""",
-                    (account_id, base_revision, target_revision),
-                ).fetchone() is None:
-                    previous = projection_connection.execute(
-                        "SELECT document_json FROM projection_analytics WHERE creator_account_id=? AND projection_slot=?",
-                        (account_id, active_slot),
-                    ).fetchone()
-                    if previous is not None:
-                        analytics = json.loads(previous[0])
-                        totals = [analytics[name]["value"] for name in metric_names]
-
-                if seed_from_active and not full_reseed:
-                    self._clone_projection_slot(
-                        projection_connection, account_id, int(active_projection[5]), build_slot,
-                    )
                 if full_reseed:
-                    self._clear_projection_slot(
-                        projection_connection, account_id, build_slot
-                    )
+                    self._clear_projection_slot(projection_connection, account_id, build_slot)
                     chat_cursor = canonical_connection.execute(
                         """SELECT chat_id FROM account_chats
                            WHERE creator_account_id=? AND is_deleted=0 ORDER BY chat_id""",
@@ -2864,45 +2900,63 @@ class ProjectionRepository:
                     while chat_rows := chat_cursor.fetchmany(CONVERSATION_BATCH_SIZE):
                         ids = [str(row[0]) for row in chat_rows]
                         self._process_conversation_ids(
-                            canonical_connection,
-                            projection_connection,
-                            account_id,
-                            build_slot,
-                            ids,
-                            ids,
-                            active_generation=active_generation,
-                            generation_closed_at=generation_closed_at,
+                            canonical_connection, projection_connection, account_id, build_slot, ids, ids,
+                            active_generation=active_generation, generation_closed_at=generation_closed_at,
                             replace_existing=False,
                         )
                     change_kind = "reseed"
                 else:
+                    previous = projection_connection.execute(
+                        "SELECT document_json FROM projection_analytics WHERE creator_account_id=? AND projection_slot=?",
+                        (account_id, build_slot),
+                    ).fetchone()
+                    if previous is not None:
+                        document = json.loads(previous[0])
+                        totals = [document[name]["value"] for name in metric_names]
+                    replayed = {slot: set() for slot in replay_slots} if erasure else {}
                     touched_cursor = projection_connection.execute(
                         """SELECT conversation_id,rebuild_entities
                            FROM projection_touched_conversations ORDER BY conversation_id"""
                     )
                     while touched := touched_cursor.fetchmany(CONVERSATION_BATCH_SIZE):
-                        ids = [str(row[0]) for row in touched]
-                        rebuild_ids = [str(row[0]) for row in touched if int(row[1])]
-                        if totals is not None and rebuild_ids:
-                            before = self._projected_conversation_counts(
-                                projection_connection, account_id, active_slot, rebuild_ids,
-                            )
-                        self._process_conversation_ids(
-                            canonical_connection,
-                            projection_connection,
-                            account_id,
-                            build_slot,
-                            ids,
-                            rebuild_ids,
-                            active_generation=active_generation,
-                            generation_closed_at=generation_closed_at,
-                            replace_existing=not seed_from_active,
+                        ids = [row[0] for row in touched]
+                        rebuild_ids = [cid for cid, mode in touched if mode]
+                        keyed_ids = [cid for cid, mode in touched if mode == 1]
+                        # Imports under an upstream tombstone are counted but have no visible parent.
+                        placeholders = ",".join("?" for _ in ids)
+                        hidden = canonical_connection.execute(
+                            f"""SELECT entity_id FROM entity_tombstones WHERE creator_account_id=?
+                                 AND entity_kind='chat' AND entity_id IN ({placeholders})""",
+                            (account_id, *ids),
                         )
-                        if totals is not None and rebuild_ids:
-                            after = self._projected_conversation_counts(
-                                projection_connection, account_id, build_slot, rebuild_ids,
+                        for (cid,) in hidden:
+                            if not projection_connection.execute(
+                                """SELECT 1 FROM conversation_summaries WHERE creator_account_id=?
+                                   AND projection_slot=? AND conversation_id=?""", (account_id, build_slot, cid),
+                            ).fetchone():
+                                totals = None
+                                break
+                            # A new tombstone can share a batch with a subsequent import.
+                            if totals is not None and committed is None:
+                                for (direction,) in canonical_connection.execute(
+                                    """SELECT m.direction FROM account_messages AS m
+                                       JOIN account_chats AS c USING (creator_account_id,chat_id)
+                                       WHERE m.creator_account_id=? AND m.chat_id=?
+                                         AND m.is_deleted=0 AND c.is_deleted=1""",
+                                    (account_id, cid),
+                                ):
+                                    totals[1] += 1
+                                    totals[2 if direction == "inbound" else 3] += 1
+                        for slot in replay_slots:
+                            # A committed candidate already includes the deletion in its totals.
+                            adjust = slot == build_slot and committed is None
+                            self._process_conversation_ids(
+                                canonical_connection, projection_connection, account_id, slot, ids, rebuild_ids,
+                                active_generation=active_generation, generation_closed_at=generation_closed_at,
+                                keyed_ids=keyed_ids, totals=totals if adjust else None, replayed=replayed.get(slot),
                             )
-                            totals = [total + new - old for total, new, old in zip(totals, after, before, strict=True)]
+                        if erasure and not keyed:
+                            self._delete_projection_conversations(projection_connection, account_id, active_slot, ids)
                     change_kind = "incremental"
                     if has_global_coverage:
                         chat_cursor = canonical_connection.execute(
@@ -2912,16 +2966,11 @@ class ProjectionRepository:
                         )
                         while chat_rows := chat_cursor.fetchmany(CONVERSATION_BATCH_SIZE):
                             ids = [str(row[0]) for row in chat_rows]
-                            self._process_conversation_ids(
-                                canonical_connection,
-                                projection_connection,
-                                account_id,
-                                build_slot,
-                                ids,
-                                [],
-                                active_generation=active_generation,
-                                generation_closed_at=generation_closed_at,
-                            )
+                            for slot in replay_slots:
+                                self._process_conversation_ids(
+                                    canonical_connection, projection_connection, account_id, slot, ids, [],
+                                    active_generation=active_generation, generation_closed_at=generation_closed_at,
+                                )
                         change_kind = "coverage_refresh"
 
                 if totals is None:
@@ -2938,12 +2987,12 @@ class ProjectionRepository:
                     ).fetchone()[0]
                     totals = [chats, messages, inbound, outbound]
                 else:
-                    start, end = projection_connection.execute(
-                        """SELECT (SELECT sent_at FROM projection_messages
-                                   WHERE creator_account_id=? AND projection_slot=? ORDER BY sent_at LIMIT 1),
-                                  (SELECT sent_at FROM projection_messages
-                                   WHERE creator_account_id=? AND projection_slot=? ORDER BY sent_at DESC LIMIT 1)""",
-                        (account_id, build_slot, account_id, build_slot),
+                    start, end = canonical_connection.execute(
+                        """SELECT (SELECT sent_at FROM account_messages
+                                   WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at LIMIT 1),
+                                  (SELECT sent_at FROM account_messages
+                                   WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at DESC LIMIT 1)""",
+                        (account_id, account_id),
                     ).fetchone()
                 observed_range = {"start": start, "end": end}
                 basis = "complete" if coverage_state == "complete" else "synced_subset"
@@ -2955,13 +3004,13 @@ class ProjectionRepository:
                         projection_revision=target_revision,
                     ) for name, value in zip(metric_names, totals, strict=True)
                 }
-                projection_connection.execute(
+                projection_connection.executemany(
                     """INSERT INTO projection_analytics(
                            creator_account_id,projection_slot,document_json
                        ) VALUES (?,?,?)
                        ON CONFLICT(creator_account_id,projection_slot) DO UPDATE SET
                            document_json=excluded.document_json""",
-                    (account_id, build_slot, _json(analytics)),
+                    [(account_id, slot, _json(analytics)) for slot in replay_slots],
                 )
                 touched_count = int(
                     projection_connection.execute(
@@ -2993,22 +3042,14 @@ class ProjectionRepository:
                         now,
                     ),
                 )
-                if erased_conversations:
-                    # Keep the older revision so this slot replays the cleared conversations when reused.
-                    standby_slot = 1 - build_slot
-                    if erase_account or uncertain_erasure:
-                        self._discard_projection_slot(projection_connection, account_id, standby_slot)
-                    else:
-                        projection_connection.execute(
-                            "DELETE FROM projection_analytics WHERE creator_account_id=? AND projection_slot=?",
-                            (account_id, standby_slot),
-                        )
-                        while erased_conversations:
-                            self._delete_projection_conversations(
-                                projection_connection, account_id, standby_slot,
-                                [str(row[0]) for row in erased_conversations],
-                            )
-                            erased_conversations = erasures.fetchmany(CONVERSATION_BATCH_SIZE)
+                if full_reseed and not finish_reseed:
+                    self._materialize_standby(projection_connection, account_id, build_slot)
+                elif len(replay_slots) == 2:
+                    projection_connection.execute(
+                        """UPDATE projection_accounts SET projected_revision=?,generated_at=?
+                           WHERE creator_account_id=? AND projection_slot=?""",
+                        (target_revision, now, account_id, active_slot),
+                    )
             canonical_connection.rollback()
         finally:
             canonical_connection.close()
@@ -3019,7 +3060,11 @@ class ProjectionRepository:
             generation_id=generation_id,
             read_revision=next_view,
             committed_at=now,
+            both_through=target_revision if erasure or active_slot is None else active_revision,
+            finish_reseed=finish_reseed,
         )
+        if finish_reseed:
+            self._finish_reseed(account_id, build_slot, target_revision, now)
         return self.snapshot(account_id)
 
     def conversation_exists(self, account_id: str, conversation_id: str) -> bool:

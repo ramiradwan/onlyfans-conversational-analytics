@@ -41,7 +41,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -59,6 +59,7 @@ _DURABLE_CATALOG_SHA256 = {
     30: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
     31: '4a29c20aae6832198c3d95df10b1b5dd7a67a25ad5cebffd77ed99c7cf865366',
     32: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
+    33: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -968,6 +969,11 @@ class CanonicalSQLite(LocalSQLite):
 
     @staticmethod
     def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 33 and connection.execute(
+            """SELECT 1 FROM projection_work INDEXED BY projection_work_pending
+               WHERE creator_account_id=? AND completed_at IS NULL AND erase=1 LIMIT 1""", (account,),
+        ).fetchone():
+            return True
         return connection.execute(
             PROJECTION_DELETION_PENDING_SQL.format(account="?"), (account,),
         ).fetchone() is not None

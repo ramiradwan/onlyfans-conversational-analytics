@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "assignment_basis": {
-    "status": "measured",
-    "method": "reviewed file-duration longest-first allocation",
+    "status": "provisional_unmeasured",
+    "method": "preserved existing assignments; new files assigned deterministically by declared test counts",
     "timing_seconds": {
       "tests/hardening/falsifiers/test_falsifiers.py": 1.8121294570001396,
       "tests/stateful/test_agent_delivery.py": 14.78035090100002,
@@ -350,6 +350,7 @@
     "tests/test_history_kind_adoption.py": 3,
     "tests/test_history_v2.py": 4,
     "tests/test_hosted_origin_resolution.py": 4,
+    "tests/test_inbox_replay.py": 1,
     "tests/test_initial_handoff_expiry.py": 2,
     "tests/test_initial_handoff_read.py": 4,
     "tests/test_insights_snapshot_retention.py": 1,

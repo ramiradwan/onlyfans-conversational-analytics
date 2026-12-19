@@ -288,6 +288,7 @@
     "tests/test_hosted_grants.py": 5,
     "tests/test_hosted_onboarding_v2_compatibility.py": 7,
     "tests/test_hosted_origin_resolution.py": 6,
+    "tests/test_inbox_replay.py": 8,
     "tests/test_initial_handoff_contract_conformance.py": 1,
     "tests/test_initial_handoff_expiry.py": 5,
     "tests/test_initial_handoff_read.py": 6,
@@ -673,64 +674,45 @@
     "tests/test_tied_insertion_scheduler.py": 2
   },
   "maintenance": {
-    "method": "four-worker serial-aware measured allocation",
-    "inventory_sha256": "9b8f1dcd45c93aa074e9baf770c4d21af47e52bf3a0548c0b69a92c76bae27c9",
+    "method": "preserve existing owners; allocate new files by selected node count",
+    "inventory_sha256": "e10fd12150ca0922aa8f35f150e13b43a62ab69ac4575cff0d34570a9c09d238",
     "changes": {
       "full": {
-        "added": [],
+        "added": [
+          "tests/test_inbox_replay.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 308.46254454999826,
-          "2": 308.46251667499916,
-          "3": 308.462628625,
-          "4": 308.46258685000015,
-          "5": 308.46258032499935,
-          "6": 308.462418675001,
-          "7": 308.4625893249997,
-          "8": 308.46252067499984
+          "1": 1954,
+          "2": 1240,
+          "3": 1941,
+          "4": 1681,
+          "5": 1983,
+          "6": 3838,
+          "7": 1540,
+          "8": 1279
         }
       },
       "platform": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 524.9191361499983,
-          "2": 524.9237120499997,
-          "3": 524.8976922749998,
-          "4": 524.9045414750003,
-          "5": 524.8982073749993
+          "1": 524,
+          "2": 729,
+          "3": 496,
+          "4": 594,
+          "5": 667
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 398.43485547500035,
-          "2": 398.450853175
+          "1": 519,
+          "2": 283
         }
       }
     },
-    "timing_source": {
-      "source_commit": "80f61c915da9cf1d4eaed11c4050a2bf67660baf",
-      "workflow_run_id": "50398969164",
-      "run_attempt": "1",
-      "report_sha256": {
-        "candidate-analytics-1": "1c7b954284925b5fe8819fe21ccdcd08c458d39a601164aae8d042db32046ef9",
-        "candidate-analytics-2": "9360e85cb745a53b646acaef006c2c7226ab1fc2cbd3963bfee4c287dd6c13a2",
-        "candidate-full-1": "b2a77e2a40d0e950121afb8ecaa051ad5d9eb4ed7696b25d505aaac9615dd8dd",
-        "candidate-full-2": "3ce92ccdc38886afea8fd94135c31fcda7b1df61bd08c7654159f3386970abc5",
-        "candidate-full-3": "3ac4d59678e5041daa894b3c33c43375e6e27df8b30d832b8f726c1e4dabec32",
-        "candidate-full-4": "975412e34174ed691c6985838a3f4f91bf9f63dc78e34585223c4225b93348e0",
-        "candidate-full-5": "79232d8f831437f1944a2d675b86bef849e426fcd3a7d8177a90d5f1d65e6346",
-        "candidate-full-6": "e152966f7075f30028a4ce8901632f7c042246000b3758c0aadc0a773239e166",
-        "candidate-full-7": "0c6a6edfbcde1a81bd02bd803e020ea5182ff4b04acea6a88a92f2dfb3dff572",
-        "candidate-full-8": "65fd20b1ca52e481f222249f49eb041741277e2f480454484ec82fe6c374a557",
-        "candidate-platform-1": "ec1436c1ec184b5a04b0898707aaac1e24fe0583028037b557c6e63889ed8f24",
-        "candidate-platform-2": "79fea5c6baa71e28bab4d8c0e37d91d541595bfb2517be8cca54fbeb8ce3ef71",
-        "candidate-platform-3": "d9c64f476086eeced2136bdd2f50fdda95a4e4e06887372a8fdfdb5b68312bcc",
-        "candidate-platform-4": "232ead94a4ebcfda3d852c7f5457344e34952547f7f7b361df7c95a2455e1f53",
-        "candidate-platform-5": "c35809bd2fe798ba28352846d99056b3d635f5dc57fa38e055b032888f0d7b75"
-      }
-    }
+    "timing_source": null
   }
 }
