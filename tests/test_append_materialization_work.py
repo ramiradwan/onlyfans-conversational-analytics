@@ -703,3 +703,48 @@ def test_fractional_utc_order_matches_rebuild(ingestion_store, append):
         assert [m.source_ordinal for m in actual.projection.message_enrichments] == [1, 0]
         cold_equal(f, actual)
         _assert_bindings(f)
+
+
+@pytest.mark.parametrize("family", ["messages", "relationships", "metrics", "ranks"])
+def test_empty_basis_cannot_publish_unclosed_rows(tmp_path, analytics_schema, monkeypatch, family):
+    from datetime import timedelta
+    from app.persistence.database import _TrackedConnection
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        pinned = f.pipeline.build_candidate(ACCOUNT, force=True)
+        try:
+            f.clock.now += timedelta(days=91)
+            assert f.stores.projections.enforce_retention(ACCOUNT)
+            with f.stores.database.read() as db:
+                assert db.execute("SELECT count(*) FROM analysis_messages WHERE valid_to IS NULL").fetchone()[0] == 2
+            execute = _TrackedConnection.execute
+            omitted = []
+
+            def omit_closure(db, sql, *args, **kwargs):
+                if f"INSERT INTO analysis_closures SELECT ?,?,row_id FROM analysis_{family}" in sql:
+                    omitted.append(True)
+                    sql += " AND 0"
+                return execute(db, sql, *args, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(_TrackedConnection, "execute", omit_closure)
+                try:
+                    candidate = f.pipeline.build_candidate(ACCOUNT, force=True)
+                    f.pipeline.publish_candidate(candidate)
+                except ValueError as exc:
+                    assert str(exc) == "analysis_incomplete_replacement"
+                else:
+                    with f.stores.database.read() as db:
+                        returned = db.execute(f"""SELECT count(*) FROM selected_analysis_{family}
+                            WHERE generation_id=?""", (candidate.staged_generation_id,)).fetchone()[0]
+                    pytest.fail(f"published with {returned} expired {family}")
+                assert omitted == [True]
+            f.pipeline.project_account(ACCOUNT, force=True)
+            assert not f.stores.projections.get_artifact(ACCOUNT).projection.message_enrichments
+        finally:
+            f.pipeline.discard_candidate(pinned)
+    finally:
+        cleanup(f)
