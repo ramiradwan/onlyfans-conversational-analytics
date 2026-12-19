@@ -10,6 +10,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
+from tests.graph_algorithm_fixture import seed_legacy_metric
 from pydantic import ValidationError
 
 from app.analytics import networkx_adapter
@@ -703,6 +705,7 @@ def test_default_algorithm_parameters_hit_generation_cache(
         seed=7,
     )
     assert harness.reader.last_materialized_rows == 3
+    seed_legacy_metric(harness.database, account_ref("account-a"), first)
     second = harness.reader.compute_centrality(
         account_ref("account-a"),
         algorithm="betweenness",
@@ -735,6 +738,7 @@ def test_generation_replacement_never_returns_a_stale_cached_result(
         seed=43,
     )
     assert first.node_count == 2
+    seed_legacy_metric(harness.database, account_ref("account-a"), first)
 
     harness.publish([left], [], revision=2)
     replacement = harness.reader.compute_centrality(
@@ -746,6 +750,7 @@ def test_generation_replacement_never_returns_a_stale_cached_result(
 
     assert replacement.node_count == 1
     assert set(replacement.values) == {left.node_id}
+    seed_legacy_metric(harness.database, account_ref("account-a"), replacement)
     with harness.database.read() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM graph_algorithm_metrics"

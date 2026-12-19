@@ -225,11 +225,21 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
         missing = dict(load_previous.metrics) if load_previous else {}
         if load_previous:
             plan.parent = load_previous.generation
+            if catalog and all(reuse_outputs) and getattr(load_previous, "verified", False):
+                from app.analytics.graph_analysis_delta import changed_scopes
+                scopes = changed_scopes(account_id, snapshot, load_previous.publication)
+                plan.continuous = scopes is not None
         for chat in sorted(snapshot.digests if catalog else snapshot.conversations):
             check()
             previous = load_previous(conversation_ref(account_id, chat)) if load_previous is not None else None
             if previous:
-                missing.pop(previous.metrics.conversation_ref)
+                ref = previous.metrics.conversation_ref
+                missing.pop(ref)
+                if (plan.continuous and ref not in scopes and previous.metrics.started_at > cutoff
+                        and previous.input_digest != binary(snapshot.digests[chat])):
+                    plan.continuous = False
+            elif plan.continuous and conversation_ref(account_id, chat) not in scopes:
+                plan.continuous = False
             if (catalog and previous is not None and all(reuse_outputs)
                     and previous.input_digest == binary(snapshot.digests[chat])
                     and previous.metrics.started_at > cutoff >= instant(previous.cutoff)):
@@ -263,7 +273,10 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
             metrics.append(fact.metrics)
         for ref in missing:
             check()
-            plan.visit(load_previous(ref), None)
+            previous = load_previous(ref)
+            if plan.continuous and ref not in scopes:
+                plan.continuous = False
+            plan.visit(previous, None)
         plan.participants(partition, load_previous.metrics.values() if load_previous else (), metrics)
     return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check), plan
 

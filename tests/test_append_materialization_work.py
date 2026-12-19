@@ -120,8 +120,9 @@ def test_edit_moves_only_its_fact_across_equal_time_neighbours(tmp_path, analyti
 
 
 @pytest.mark.parametrize('state', ['ordinary', 'rebuilt', 'restarted', 'restarted-with-other-publication'])
-def test_append_build_and_staging_materialize_only_boundary_messages(tmp_path, monkeypatch, record_property, state):
-    f = dominant_fixture(tmp_path)
+def test_append_build_and_staging_materialize_only_boundary_messages(
+        tmp_path, monkeypatch, record_property, state, analytics_schema):
+    f = dominant_fixture(tmp_path, analytics_schema)
     try:
         f.pipeline.project_account(ACCOUNT)
         if state.startswith('restarted'):
@@ -455,7 +456,9 @@ def publication_seed(tmp_path_factory, analytics_schema):
     return paths, first, old
 
 
-@pytest.mark.parametrize('point', ['built', 'validated', 'canonical_intent_reserved', 'intent_reserved',
+@pytest.mark.parametrize('point', ['built', 'verification_receipt', 'verification_snapshot',
+                                   'verification_intervals', 'verification_components', 'verification_complete',
+                                   'verification_locked', 'validated', 'canonical_intent_reserved', 'intent_reserved',
                                    'canonical_completed', 'activated', 'collected'])
 def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
     paths, first, old = publication_seed
@@ -473,7 +476,7 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
             if visible is not None:
                 if point in ("activated", "collected") or attempt:
                     assert visible != old
-                if point in ("built", "validated") and not attempt:
+                if (point in ("built", "validated") or point.startswith("verification_")) and not attempt:
                     assert visible == old
                 if visible != old:
                     active = f.stores.database.active_generation(ACCOUNT).generation_id
@@ -746,5 +749,32 @@ def test_empty_basis_cannot_publish_unclosed_rows(tmp_path, analytics_schema, mo
             assert not f.stores.projections.get_artifact(ACCOUNT).projection.message_enrichments
         finally:
             f.pipeline.discard_candidate(pinned)
+    finally:
+        cleanup(f)
+
+
+def test_publication_checks_only_inserted_facts(tmp_path, analytics_schema, monkeypatch):
+    from app.analytics import graph_analysis_verification as verification
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=3, messages=12, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        decoded = []
+        decode = verification.fact_values
+
+        def observe(*args):
+            result = decode(*args)
+            decoded.append(result.enrichment.message_ref)
+            return result
+
+        monkeypatch.setattr(verification, "fact_values", observe)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW, 20)
+            advance(db)
+        candidate = f.pipeline.build_candidate(ACCOUNT)
+        f.pipeline.publish_candidate(candidate)
+        assert len(decoded) == 1
+        cold_equal(f, candidate.artifact())
     finally:
         cleanup(f)

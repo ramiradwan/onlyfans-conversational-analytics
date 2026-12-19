@@ -151,6 +151,7 @@ class Changes:
     """The candidate holds only replacements and keys to close alongside the full proof."""
     cutoff: str
     parent: str | None = None
+    continuous: bool = False
     closes: list = field(default_factory=list)
     messages: list = field(default_factory=list)
     metrics: list = field(default_factory=list)
@@ -261,7 +262,14 @@ def hydrate(db, generation, projection):
     return projection.model_copy(update={"conversation_metrics": metrics})
 
 
-def selection_digest(db, generation, account, check=lambda: None):
+def header_payload(row, proof):
+    header = tuple(row[name] for name in (
+        "conversation_ref", "participant_ref", "conversation_prefix", "participant_prefix",
+        "started_at", "chat_key", "input_digest", "metrics", "coverage", "response_ticks"))
+    return fact_payload(header, (proof.digest(),))
+
+
+def selection_digest(db, generation, account, check=lambda: None, *, parts=None):
     digest = selection_hasher(generation, account)
     owner = db.execute("""SELECT retention_cutoff FROM analysis_publications
                           WHERE generation_id=? AND creator_account_id=?""", (generation, account)).fetchone()
@@ -271,16 +279,16 @@ def selection_digest(db, generation, account, check=lambda: None):
     fingerprint = sha256()
     for row in headers(db, generation):
         check()
-        header = tuple(row[name] for name in (
-            "conversation_ref", "participant_ref", "conversation_prefix", "participant_prefix",
-            "started_at", "chat_key", "input_digest", "metrics", "coverage", "response_ticks"))
         proof = sha256()
         for item in db.execute("""SELECT message_ref,stream_epoch,source_seq,message_id,skipped,question,input_digest
                 FROM selected_analysis_messages WHERE generation_id=? AND creator_account_id=?
                 AND conversation_ref=? ORDER BY """ + ORDER, (generation, account, row["conversation_ref"])):
             check()
             proof.update(fact_payload((item[0],), tuple(item)[1:]))
-        fingerprint.update(fact_payload(header, (proof.digest(),)))
+        payload = header_payload(row, proof)
+        if parts is not None:
+            parts[row["conversation_ref"]] = payload
+        fingerprint.update(payload)
     digest.update(fingerprint.digest())
     return digest.digest()
 

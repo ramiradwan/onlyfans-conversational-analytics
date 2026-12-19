@@ -17,8 +17,8 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 
 @pytest.fixture
-def fixture(tmp_path):
-    value = make_fixture(tmp_path)
+def fixture(tmp_path, analytics_schema):
+    value = make_fixture(tmp_path, schema=analytics_schema)
 
     yield value
     cleanup(value)
@@ -424,3 +424,291 @@ def test_fact_page_damage_refuses_startup(fixture, monkeypatch):
         _restart(fixture, monkeypatch)
     check.assert_called_once()
     assert not list(path.parent.glob('*.quarantine*'))
+
+
+@pytest.mark.parametrize("reason", ["copy", "restore", "missing", "damaged"])
+def test_full_startup_renews_file_receipt(fixture, monkeypatch, tmp_path, reason):
+    import shutil
+    from app.analytics import graph_analysis_verification as verification
+
+    fixture.pipeline.project_account(ACCOUNT)
+    store = fixture.stores.projections
+    path = store.database.path
+    store.close()
+    if reason == "copy":
+        original = tmp_path / "source.sqlite3"
+        path.rename(original)
+        shutil.copyfile(original, path)
+    elif reason == "restore":
+        from types import SimpleNamespace
+        from app.analytics.canonical_source import HistoryAnalyticsSource
+        from app.persistence.backup import backup_canonical_database, backup_projections_database
+        from app.persistence.factory import create_canonical_repositories
+        from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+        root = tmp_path / "restored"
+        canonical, analytics = tmp_path / "c.backup", tmp_path / "a.backup"
+        backup_canonical_database(fixture.repositories.database, canonical)
+        backup_projections_database(store.database, analytics)
+        restore_backup_pair_with_deletion_barriers(
+            canonical, root / "canonical.sqlite3", projections_backup=analytics,
+            projections_destination=root / "analytics.sqlite3", now=fixture.clock.now)
+        repositories = create_canonical_repositories("sqlite", canonical_path=root / "canonical.sqlite3")
+        fixture = SimpleNamespace(
+            repositories=repositories, source=HistoryAnalyticsSource(repositories.history),
+            stores=SimpleNamespace(database=SimpleNamespace(path=root / "analytics.sqlite3")),
+            clock=fixture.clock, pipeline=fixture.pipeline)
+    else:
+        with store.database.transaction() as db:
+            db.execute("UPDATE projection_generations SET startup_receipt=? WHERE status='active'",
+                       (None if reason == "missing" else bytes(40),))
+    decode = Mock(wraps=verification.fact_values)
+    monkeypatch.setattr(verification, "fact_values", decode)
+    for count in (9, 0):
+        with monkeypatch.context() as patch:
+            reopened, observed = _restart(fixture, patch)
+            try:
+                assert observed.call_count == int(bool(count))
+                assert decode.call_count == count
+                with reopened.database.read() as db:
+                    assert db.execute("SELECT count(*) FROM projection_generations WHERE status='active'").fetchone()[0] == 1
+            finally:
+                reopened.close()
+                decode.reset_mock()
+
+
+def test_validation_releases_writer_while_deriving_facts(fixture, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    original = storage.recompute_generation
+    probes = []
+
+    def observe(*args, **kwargs):
+        with fixture.stores.database.read() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            probes.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "recompute_generation", observe)
+    fixture.pipeline.build_candidate(ACCOUNT)
+    assert probes == [True]
+
+
+def test_publication_keeps_algorithm_reads_off_the_writer(fixture, monkeypatch):
+    from app.analytics.opaque_refs import account_ref
+    from app.models.analytics import GraphAlgorithmBounds
+    from tests.continuous_analytics_fixture import NOW
+
+    fixture.pipeline.project_account(ACCOUNT)
+    from app.analytics import graph_analysis_facts as facts
+    from app.persistence.database import _TrackedConnection
+
+    graph = fixture.stores.graph
+    partition = account_ref(ACCOUNT)
+    bounds = GraphAlgorithmBounds(account_ref=partition, start_time=NOW-timedelta(days=10), end_time=NOW,
+                                  max_hops=2, include_timeless=True, max_nodes=200, max_edges=500, wall_clock_ms=10000)
+    execute = _TrackedConnection.execute
+    writes = []
+
+    def read(stage, seed):
+        def observe(db, sql, *args, **kwargs):
+            if sql.strip().upper().startswith(("BEGIN IMMEDIATE", "UPDATE ", "INSERT ", "DELETE ")):
+                writes.append((stage, sql.strip().split()[0]))
+            return execute(db, sql, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_TrackedConnection, "execute", observe)
+            assert graph.compute_centrality(partition, algorithm="degree", bounds=bounds, seed=seed).values
+            assert graph.detect_communities(partition, algorithm="connected_components", bounds=bounds,
+                                            seed=seed).node_count
+
+    build = facts._bounded_candidate_graph
+
+    def during_build(*args, **kwargs):
+        read("building", 21)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(facts, "_bounded_candidate_graph", during_build)
+    candidate = fixture.pipeline.build_candidate(ACCOUNT, force=True)
+    try:
+        read("validated", 22)
+    finally:
+        fixture.pipeline.discard_candidate(candidate)
+    read("idle", 23)
+    assert writes == []
+
+
+@pytest.mark.parametrize("fault", ["input_digest", "evidence_count", "locator"])
+def test_full_and_transition_reject_damaged_retained_inputs(fixture, monkeypatch, fault):
+    from app.analytics import graph_analysis_facts as facts, graph_analysis_versions as rows
+    from app.analytics import sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import insert_message
+
+    f = fixture
+    f.pipeline.project_account(ACCOUNT)
+    active = f.stores.database.active_generation(ACCOUNT).generation_id
+    with f.repositories.database.transaction() as db:
+        if fault == "locator":
+            db.execute("UPDATE account_messages SET rowid=rowid+100 WHERE message_id='m-0-0'")
+        insert_message(db, "chat-0", "new-tail", f.clock.now, 8)
+        advance(db)
+    if fault == "input_digest":
+        # Exercise the unchanged-prefix path on the small required fixture.
+        monkeypatch.setattr(facts, "MIN_APPEND_PREFIX", 3)
+    read, verify = rows.read_conversation, storage.recompute_generation
+    checked = []
+
+    def damaged(*args, **kwargs):
+        old = read(*args, **kwargs)
+        if old.chat != "chat-0":
+            return old
+        (first, digest), *rest = old.rows
+        if fault == "input_digest":
+            assert digest != bytes(32)
+            return replace(old, rows=((first, bytes(32)), *rest))
+        if fault == "locator":
+            old.sources[0][3][2] += 100
+        else:
+            first.enrichment.sentiment.evidence_count += 1
+        return old
+
+    def compare(db, generation, **options):
+        assert content_stamp(db)
+        checked.append("transition" if options.get("analysis_parent") else "full")
+        return verify(db, generation, **options)
+
+    monkeypatch.setattr(rows, "read_conversation", damaged)
+    monkeypatch.setattr(storage, "recompute_generation", compare)
+    with pytest.raises(ValueError, match="analysis_(selection|generation)_digest_invalid"):
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    assert checked == ["transition", "full"]
+    assert f.stores.database.active_generation(ACCOUNT).generation_id == active
+
+
+def test_direction_edit_with_identical_links_uses_transition(fixture, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    from tests.test_append_materialization_work import _assert_canonical, _assert_bindings
+
+    f = fixture
+    with f.repositories.database.transaction() as db:
+        db.execute("UPDATE account_messages SET direction='outbound' WHERE message_id='m-0-0'")
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        db.execute("UPDATE account_messages SET direction='inbound', winning_source_seq=9 WHERE message_id='m-0-1'")
+        advance(db)
+    observe = Mock(wraps=storage.recompute_generation)
+    monkeypatch.setattr(storage, "recompute_generation", observe)
+    f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    assert [bool(call.kwargs.get("analysis_parent")) for call in observe.call_args_list] == [True]
+    _assert_canonical(f, f.stores.projections.get_artifact(ACCOUNT))
+    _assert_bindings(f)
+
+
+def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypatch):
+    """Check both readers inside the same rollback-only fault injection."""
+    from app.analytics import sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import insert_message, cold_equal
+    f = fixture
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "reply", f.clock.now, 21)
+        advance(db)
+
+    original = storage.recompute_generation
+    checked = []
+
+    def investigate(db, generation, **options):
+        parent = options.get("analysis_parent")
+        if not parent:
+            return original(db, generation, **options)
+        seq = db.execute("SELECT seq FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()[0]
+        private = f" WHERE valid_from={seq} AND valid_to={seq}"
+        owner = " WHERE generation_id=(SELECT generation_id FROM analysis_publications WHERE seq=%d)" % seq
+        fact = " WHERE fact_id IN (SELECT row_id FROM analysis_messages" + private + ")"
+        message = "UPDATE analysis_messages SET "
+        metric = "UPDATE analysis_metrics SET "
+        link = "UPDATE analysis_relationships SET "
+        doc = "UPDATE analytics_projections SET document_json=json_set(document_json,"
+        faults = [
+            ("projection_document_update_blocked", doc + "'$.source_revision',0)" + owner),
+            ("projection_document_update_blocked", doc + "'$.creator_metrics.message_count',1)" + owner),
+            ("projection_document_update_blocked", doc + "'$.analyzers[0].mean_confidence',0.123456)" + owner),
+            ("graph_stats_update_blocked", "UPDATE graph_partition_stats SET node_count=node_count+1" + owner),
+            ("analysis_publications_seal", "UPDATE analysis_publications SET retention_cutoff='2000-01-01T00:00:00.000000Z'" + owner),
+            ("analysis_publications_seal", "UPDATE analysis_publications SET basis=0" + owner),
+            ("analysis_messages_immutable", message + "sent_at=(SELECT retention_cutoff FROM analysis_publications"
+             + owner + ")" + private),
+            ("analysis_messages_immutable", message + "skipped=-1" + private),
+            ("analysis_messages_immutable", message + """message_ref=(SELECT old.message_ref
+                FROM analysis_messages old WHERE old.valid_to IS NULL
+                AND old.conversation_ref=analysis_messages.conversation_ref LIMIT 1)""" + private),
+            ("analysis_messages_immutable", message + "sentiment_score=x'7FF8000000000000'" + private),
+            ("analysis_messages_immutable", message + "input_digest=zeroblob(32)" + private),
+            ("analysis_messages_immutable", message + "character_count=character_count+1" + private),
+            ("analysis_mentions_immutable", "UPDATE analysis_mentions SET confidence=zeroblob(8)" + fact),
+            ("analysis_lookup_immutable", "UPDATE analysis_lookup SET prefix=zeroblob(8)" + fact),
+            ("analysis_relationships_immutable", link + "elapsed=elapsed+1" + private + " AND kind=0"),
+            ("analysis_relationships_immutable", link + "predecessor=zeroblob(32)" + private + " AND kind=1"),
+            ("analysis_metrics_immutable", metric + "participant_prefix=zeroblob(8)" + private),
+            ("analysis_metrics_immutable", metric + "response_ticks='0'" + private),
+            ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.turn_count',1)" + private),
+            ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.maximum_silence_seconds',0)" + private),
+            ("analysis_metrics_immutable", metric + "metrics=json_set(metrics,'$.median_response_seconds',0)" + private),
+            ("analysis_ranks_immutable", "UPDATE analysis_ranks SET samples=samples+1" + private),
+            (None, f"INSERT INTO analysis_closures VALUES ({seq},'messages',-1)"),
+        ]
+        for family in ("messages", "relationships", "metrics", "ranks"):
+            table = "analysis_" + family
+            columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")][1:]
+            fields = ",".join(columns)
+            faults.append((None, f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {table}" + private + " LIMIT 1"))
+        for trigger, sql in faults:
+            db.execute("SAVEPOINT damage")
+            try:
+                if trigger:
+                    with pytest.raises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                    db.execute("DROP TRIGGER " + trigger)
+                    assert content_stamp(db) is None
+                assert db.execute(sql).rowcount > 0, sql
+                for proof in (None, parent):
+                    with pytest.raises(ValueError):
+                        original(db, generation, **dict(options, analysis_parent=proof))
+            finally:
+                db.execute("ROLLBACK TO damage")
+                db.execute("RELEASE damage")
+        for family in ("messages", "relationships", "metrics", "ranks"):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(f"DELETE FROM analysis_{family} WHERE valid_to IS NULL")
+        for table in ("analysis_concepts", "analysis_mentions", "analysis_lookup"):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(f"DELETE FROM {table}")
+        checked.append(len(faults))
+        return original(db, generation, **options)
+
+    monkeypatch.setattr(storage, "recompute_generation", investigate)
+    result = f.pipeline.project_account(ACCOUNT)
+    assert checked == [27]
+    cold_equal(f, result.artifact)
+
+
+@pytest.mark.parametrize("kind", [0, 1])
+def test_transition_rederives_relationship_routes(fixture, monkeypatch, kind):
+    from app.analytics import graph_analysis_versions as versions
+    from tests.continuous_analytics_fixture import insert_message
+
+    fixture.pipeline.project_account(ACCOUNT)
+    with fixture.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "latest", fixture.clock.now, 21)
+        advance(db)
+    relationship = versions.relationship
+
+    def misroute(*args):
+        row = relationship(*args)
+        return (*row[:-1], bytes(8)) if row[1] == kind else row
+
+    monkeypatch.setattr(versions, "relationship", misroute)
+    with pytest.raises(ValueError, match="analysis_(adjacency|timeline)_invalid"):
+        fixture.pipeline.build_candidate(ACCOUNT)

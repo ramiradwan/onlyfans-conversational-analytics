@@ -4,6 +4,7 @@
 - Amended: 2026-12-14 (independent findings in the existing analytics store).
 - Amended: 2026-12-18 (serve analytics as of the published revision).
 - Amended: 2026-12-19 (version individual analytics facts and their dependencies).
+- Amended: 2026-12-19 (verify the transition from a witnessed analytics publication).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -152,9 +153,21 @@ Migration 0046 retires the old built-in selections. They lack the winning stream
 
 The physical key uses the account and conversation references, exact UTC time and message ID. Keep the winning stream epoch, winning source sequence and final ID tie breaker that were observed at publication. The conversation key preserves canonical iteration order. Reconstruct source positions from signed differences. The stored timestamp order can differ from chronological order within a second. A move replaces the relationships at both ends. The reply delay starts at the last inbound message before the reply. Count delay observations by base-64 prefix in microseconds, including the full supported datetime range. Read both middle ranks. Preserve the existing order and rounding of floating point operations.
 
-Publication sequence numbers are local to the analytics store. A reader uses its generation's selection for every query. A committed interval includes its start and excludes its end. Only a candidate sees its own empty intervals and proposed closures over its base. The writer verifies that selection in full. Activation checks the witness and expected predecessor, then closes and opens the changed intervals in the transaction that changes the active generation. A partial unique index admits one open version per key. A failed transaction leaves the previous selection intact.
+Publication sequence numbers are local to the analytics store. A reader uses its generation's selection for every query. A committed interval includes its start and excludes its end. Only a candidate sees its own empty intervals and proposed closures over its base. The writer verifies the resulting selection as described below. Activation checks the witness and expected predecessor, then closes and opens the changed intervals in the transaction that changes the active generation. A partial unique index admits one open version per key. A failed transaction leaves the previous selection intact.
 
 Deleting a generation releases its pending rows. Collect a version when the last publication or unfinished candidate whose basis falls in its interval leaves. This includes open intervals when expiry replaces a publication with an empty generation. A removal fence excludes superseded rollback copies. Evidence still requires the exact source version. A missing proof, damaged selection or changed store cannot authorize reuse.
+
+### 2026-12-19 Verification across message versions
+
+A writer may reuse one process-local proof for the active selection. It must still match the completed canonical witness, open file, generation binding, schema, guard definitions and content stamp. Check the change record on the pinned canonical snapshot, including the account scope, restore incarnation and deletion fence. The source still supplies the exact canonical digest. A missing proof, changed configuration, uncertain interval or disagreement requires full verification. The graph record budget still applies. No proof survives a restart.
+
+The verifier retains its own checked message values and exact input bindings from the selected rows, including evidence locators. It never uses the builder's retained values to prove the next generation. A child shares untouched tuples and replaces changed tuples without modifying its parent. Discard these values with the proof.
+
+Read proposed closures and private intervals from the database independently of the write plan. Require the current basis and open targets, reject duplicate keys and exclude every time at or before the cutoff. With a zero basis, require closures for every open row before activation can expose them. Reconstruct changed selections in analytical order, including signed ordinal differences. Check the routes, mentions, participant timeline, adjacent links, delay ranks, metrics and ordered digest components. Compare both sides of each adjacency change after cancelling identical stored replacements. Count each shared graph identity once until its last reference leaves. Rehash affected graph segments and check the account totals, provenance, graph and projection against the stored headers. Intact guards keep all carried intervals immutable. Collection can release only intervals that no remaining basis selects.
+
+The lease heartbeat continues while the writer verifies a read snapshot. The terminal transaction renews ownership and compares the generation and content stamp again. If the proof no longer applies, verify in full under the write lock. Activation still requires a single-use receipt or a fresh check and the completed canonical witness. Graph reads never insert or delete algorithm results. Readers validate earlier stored results against the selected generation and compute a miss on the bounded graph within the original deadline.
+
+After a full startup verification, save the same file-bound receipt used at publication only while the checked selection, witness, retention and file binding still hold. A missing or damaged receipt, a different file or an invalid guard still requires the full startup check.
 
 ## Consequences
 

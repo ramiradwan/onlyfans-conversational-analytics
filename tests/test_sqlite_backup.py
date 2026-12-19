@@ -10,6 +10,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.graph_algorithm_fixture import seed_legacy_metric
+
 from app.analytics.factory import AnalyticsStores, create_analytics_stores
 from app.analytics.identity import canonical_identity
 from app.analytics.canonical_source import HistoryAnalyticsSource
@@ -220,6 +222,7 @@ def populate_algorithm_metric(runtime: Runtime) -> None:
         seed=1729,
     )
     assert result.parameter_hash.startswith("sha256:")
+    seed_legacy_metric(runtime.stores.database, partition_ref, result)
 
 
 @pytest.mark.asyncio

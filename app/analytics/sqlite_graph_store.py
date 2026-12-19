@@ -559,31 +559,6 @@ class SQLiteGraphReader:
         ) != generation_id:
             raise GraphStoreError("graph_generation_changed")
         self._check_budget(deadline, cancellation_check)
-        self._cache_algorithm(
-            generation_id,
-            partition_key,
-            "centrality",
-            result.parameter_hash,
-            result,
-            cancellation_check=cancellation_check,
-            deadline=deadline,
-        )
-        self._check_budget(deadline, cancellation_check)
-        if self._active_generation_id(
-            partition_key,
-            deadline=deadline,
-            cancellation_check=cancellation_check,
-            validate_rows=False,
-        ) != generation_id:
-            self._delete_algorithm_cache(
-                generation_id,
-                partition_key,
-                "centrality",
-                result.algorithm,
-                result.parameter_hash,
-            )
-            raise GraphStoreError("graph_generation_changed")
-        self._check_budget(deadline, cancellation_check)
         return result
 
     def detect_communities(
@@ -673,31 +648,6 @@ class SQLiteGraphReader:
             cancellation_check=cancellation_check,
             validate_rows=False,
         ) != generation_id:
-            raise GraphStoreError("graph_generation_changed")
-        self._check_budget(deadline, cancellation_check)
-        self._cache_algorithm(
-            generation_id,
-            partition_key,
-            "community",
-            result.parameter_hash,
-            result,
-            cancellation_check=cancellation_check,
-            deadline=deadline,
-        )
-        self._check_budget(deadline, cancellation_check)
-        if self._active_generation_id(
-            partition_key,
-            deadline=deadline,
-            cancellation_check=cancellation_check,
-            validate_rows=False,
-        ) != generation_id:
-            self._delete_algorithm_cache(
-                generation_id,
-                partition_key,
-                "community",
-                result.algorithm,
-                result.parameter_hash,
-            )
             raise GraphStoreError("graph_generation_changed")
         self._check_budget(deadline, cancellation_check)
         return result
@@ -1546,92 +1496,6 @@ class SQLiteGraphReader:
         self._check_budget(deadline, cancellation_check)
         return None if row is None else row[0]
 
-    def _cache_algorithm(
-        self,
-        generation_id: str,
-        partition_key: str,
-        metric_kind: str,
-        parameter_hash: str,
-        result: GraphCentralityResult | GraphCommunityResult,
-        *,
-        cancellation_check: CancellationCheck | None = None,
-        deadline: float,
-    ) -> None:
-        if not self._cache_algorithms:
-            return
-        self._check_budget(deadline, cancellation_check)
-        try:
-            with self.database.transaction() as connection:
-                self._install_progress_handler(connection, deadline, cancellation_check)
-                self._check_budget(deadline, cancellation_check)
-                active = connection.execute(
-                    """
-                    SELECT activation_intent_id, witness_sequence, publication_epoch
-                    FROM projection_generations
-                    WHERE generation_id=? AND creator_account_id=? AND status='active'
-                    """,
-                    (generation_id, partition_key),
-                ).fetchone()
-                if active is None:
-                    return
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO graph_algorithm_metrics (
-                        generation_id, creator_account_id, metric_kind, algorithm,
-                        parameter_hash, result_json, computed_at,
-                        activation_intent_id, witness_sequence, publication_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        generation_id,
-                        partition_key,
-                        metric_kind,
-                        result.algorithm,
-                        parameter_hash,
-                        result.model_dump_json(),
-                        _timestamp(_now()),
-                        active["activation_intent_id"],
-                        active["witness_sequence"],
-                        active["publication_epoch"],
-                    ),
-                )
-                self._check_budget(deadline, cancellation_check)
-        except sqlite3.OperationalError as error:
-            self._translate_interrupted(error, deadline, cancellation_check)
-            raise GraphStoreError("graph_cache_unavailable") from None
-        self._check_budget(deadline, cancellation_check)
-
-    def _delete_algorithm_cache(
-        self,
-        generation_id: str,
-        partition_key: str,
-        metric_kind: str,
-        algorithm: str,
-        parameter_hash: str,
-    ) -> None:
-        if not self._cache_algorithms:
-            return
-        try:
-            with self.database.transaction() as connection:
-                connection.execute(
-                    """
-                    DELETE FROM graph_algorithm_metrics
-                    WHERE generation_id=? AND creator_account_id=?
-                      AND metric_kind=? AND algorithm=? AND parameter_hash=?
-                    """,
-                    (
-                        generation_id,
-                        partition_key,
-                        metric_kind,
-                        algorithm,
-                        parameter_hash,
-                    ),
-                )
-        except sqlite3.DatabaseError:
-            # Generation-change is the stable public failure; a disposable
-            # cache cleanup failure must not mask it.
-            pass
-
     def _nodes_by_ids(
         self,
         connection: sqlite3.Connection,
@@ -2159,7 +2023,7 @@ class SQLiteGraphGenerationWriter:
         ready: threading.Event,
     ) -> None:
         connection: sqlite3.Connection | None = None
-        interval = max(0.001, min(0.1, self._lease_seconds / 5))
+        interval = max(0.001, self._lease_seconds / 5)
         retry_interval = min(0.01, interval / 4)
         try:
             connection = self.database.connect()
@@ -2248,40 +2112,71 @@ class SQLiteGraphGenerationWriter:
 
     def validate(self, *, cancellation_check: CancellationCheck | None = None) -> str:
         from app.analytics.sqlite_projection_store import recompute_generation
-        from app.analytics.validation_receipt import capture_receipt, content_stamp
+        from app.analytics.validation_receipt import capture_receipt, content_stamp, generation_binding
 
         self.validation_receipt = None
 
-        with self.lease_session():
+        def keepalive():
             self._check_heartbeat()
+            check_cancelled(cancellation_check)
+
+        def binding():
+            row = connection.execute("SELECT * FROM projection_generations WHERE generation_id=?",
+                                     (self._generation_id,)).fetchone()
+            if row is None:
+                raise GraphStoreError("graph_generation_ownership_lost")
+            return generation_binding(row)
+
+        checkpoint = getattr(self, "checkpoint", lambda *_: None)
+
+        def verify(parent=None):
+            options = {"analysis_parent": parent} if parent else {}
+            return recompute_generation(connection, self._generation_id,
+                                        check=keepalive, materialize_projection=False, **options)
+
+        with self.lease_session():
+            keepalive()
+            with self._state_lock:
+                connection = self._write_connection
+                owner = self._lease_session_owner
+            if connection is None or owner != threading.get_ident():
+                raise GraphStoreError("graph_validation_session_missing")
+            if connection.in_transaction:
+                raise GraphStoreError("graph_validation_transaction_active")
+
+            # The heartbeat keeps its own connection while this snapshot is open.
+            connection.execute("BEGIN")
+            try:
+                verified_stamp = content_stamp(connection)
+                observed = binding()
+                checkpoint("verification_snapshot", self._generation_id)
+                parent = getattr(self, "analysis_parent", None)
+                if parent and verified_stamp and verified_stamp[:3] == parent[1]:
+                    try:
+                        values = verify(parent[0])
+                    except (ValueError, KeyError, GraphReferentialIntegrityError):
+                        values = verify()
+                else:
+                    values = verify() if verified_stamp is not None else None
+                checkpoint("verification_complete", self._generation_id)
+                clean = verified_stamp is not None and content_stamp(connection) == verified_stamp
+                keepalive()
+            finally:
+                connection.rollback()
+
             with self._write_gate:
                 self._check_heartbeat()
                 self._quiesce_heartbeat_for_terminal_transition()
-                with self._state_lock:
-                    connection = self._write_connection
-                    owner = self._lease_session_owner
-                if connection is None or owner != threading.get_ident():
-                    raise GraphStoreError("graph_validation_session_missing")
-                if connection.in_transaction:
-                    raise GraphStoreError("graph_validation_transaction_active")
                 try:
-                    # Validation deliberately reuses the lease-owned connection.
-                    # The predicates below are unchanged; only the SQLite page
-                    # cache populated by the just-finished candidate writes is
-                    # retained instead of reopening the same file cold.
                     connection.execute("BEGIN IMMEDIATE")
                     self._renew_owned(connection)
-
-                    def keepalive() -> None:
-                        self._check_heartbeat()
-                        check_cancelled(cancellation_check)
-
-                    verified_stamp = content_stamp(connection)
-                    values = recompute_generation(
-                        connection,
-                        self._generation_id,
-                        check=keepalive, materialize_projection=False,
-                    )
+                    if (values is None or observed != binding()
+                            or content_stamp(connection) != verified_stamp):
+                        verified_stamp = content_stamp(connection)
+                        values = verify()
+                    checkpoint("verification_locked", self._generation_id)
+                    if not clean:
+                        verified_stamp = None
                     keepalive()
                     now = _now()
                     updated = connection.execute(
@@ -2314,6 +2209,9 @@ class SQLiteGraphGenerationWriter:
                         self._invalidate_ownership()
                         raise GraphStoreError("graph_generation_ownership_lost")
                     receipt = capture_receipt(connection, self._generation_id, verified_stamp=verified_stamp)
+                    if receipt and values.get("analysis_proof") is not None:
+                        from dataclasses import replace
+                        receipt = replace(receipt, proof=values["analysis_proof"])
                     connection.commit()
                     self.validation_receipt = receipt
                 except BaseException:
