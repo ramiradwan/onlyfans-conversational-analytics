@@ -257,6 +257,38 @@ def test_changed_set_members_never_publish(tmp_path,member):
     assert not (owner.root/RESTORE_JOURNAL_FILENAME).exists()
 
 
+def test_matched_restore_preserves_upstream_tombstone(tmp_path, monkeypatch):
+    from app.persistence.factory import create_canonical_repositories
+    from tests.test_projection_v2 import ACCOUNT, STREAM, commit_seed, envelope, identity, raw_message
+    from uuid import uuid4
+
+    owner = make_pair(tmp_path / "live")
+    path = owner.canonical_database.path
+    repo = create_canonical_repositories("sqlite", canonical_path=path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    repo.projection.catch_up(ACCOUNT)
+    create_authoritative_backup(owner, tmp_path / "set")
+    deletion = envelope("ingest.delta", dict(
+        identity(STREAM), event_id=str(uuid4()), source_seq=1, acquisition_origin="passive",
+        change={"type": "message.delete", "message_id": "initial", "chat_id": "chat-1"},
+    ))
+    assert repo.history.commit_delta(key, deletion).status == "accepted"
+    with monkeypatch.context() as patch:
+        def interrupt(*_):
+            raise OSError("interrupted")
+
+        patch.setattr(module, "_publish_staged_file", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            restore_authoritative_backup(offline(owner), tmp_path / "set")
+    restore_authoritative_backup(offline(owner), tmp_path / "set", resume=True)
+    repo = create_canonical_repositories("sqlite", canonical_path=path)
+    with pytest.raises(LookupError):
+        repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=1)
+    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 0
+    with repo.projection_database.read() as db:
+        assert not db.execute("SELECT 1 FROM projection_messages").fetchone()
+
+
 def test_interrupted_first_publication_blocks_transitions_and_resumes_exact_set(tmp_path,monkeypatch):
     owner=make_pair(tmp_path/'live'); manifest=create_authoritative_backup(owner,tmp_path/'set')
     original=module._publish_staged_file
@@ -510,7 +542,7 @@ def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, au
         # Simulate a restore staged by the former reader, before the first publication.
         read = retention_restore._read_authority
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], [], []))
+            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], [], [], []))
 
             def interrupt(*_):
                 raise OSError('interrupted')
@@ -563,7 +595,7 @@ def test_restored_saved_view_respects_later_removal(tmp_path, monkeypatch, resto
             raise OSError('interrupted')
 
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:3], []))
+            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:3], [], []))
             patch.setattr(module, '_publish_staged_file', interrupt)
             with pytest.raises(OSError, match='interrupted'):
                 restore_set()

@@ -952,7 +952,11 @@ class CanonicalSQLite(LocalSQLite):
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:
-            deleted = connection.execute("SELECT DISTINCT creator_account_id FROM deletion_barriers")
+            deleted = connection.execute(
+                """SELECT creator_account_id FROM deletion_barriers
+                   UNION SELECT creator_account_id FROM projection_work INDEXED BY projection_work_pending
+                   WHERE completed_at IS NULL"""
+            )
             self._projection_deletion_fences = {
                 row[0] for row in deleted if self.projection_deletion_pending_in(connection, row[0])
             }
@@ -970,8 +974,16 @@ class CanonicalSQLite(LocalSQLite):
     @staticmethod
     def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
         if connection.execute("PRAGMA user_version").fetchone()[0] >= 33 and connection.execute(
-            """SELECT 1 FROM projection_work INDEXED BY projection_work_pending
-               WHERE creator_account_id=? AND completed_at IS NULL AND erase=1 LIMIT 1""", (account,),
+            # Older writers recorded upstream tombstones without an erasure flag.
+            """SELECT 1 FROM projection_work AS w INDEXED BY projection_work_pending
+               WHERE w.creator_account_id=? AND w.completed_at IS NULL AND (
+                   w.erase=1 OR (w.message_ids IS NULL AND w.work_kind IN ('entity','reseed')
+                   AND EXISTS (
+                       SELECT 1 FROM entity_tombstones AS t
+                        WHERE t.creator_account_id=w.creator_account_id AND t.deleted_at=w.created_at
+                          AND (w.conversation_id IS NULL OR w.conversation_id=t.chat_id)
+                   ))
+               ) LIMIT 1""", (account,),
         ).fetchone():
             return True
         return connection.execute(

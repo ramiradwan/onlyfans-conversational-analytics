@@ -758,8 +758,9 @@ class HistoryRepository:
             raise InvariantViolation("chat version has conflicting content")
 
         connection.execute("DROP TABLE IF EXISTS temp.snapshot_changed_chats")
+        connection.execute("DROP TABLE IF EXISTS temp.snapshot_changed_messages")
         connection.execute(
-            "CREATE TEMP TABLE snapshot_changed_chats(chat_id TEXT PRIMARY KEY) WITHOUT ROWID"
+            "CREATE TEMP TABLE snapshot_changed_chats(chat_id TEXT PRIMARY KEY, erase INTEGER DEFAULT 0) WITHOUT ROWID"
         )
         connection.execute(
             """INSERT INTO snapshot_changed_chats(chat_id)
@@ -784,11 +785,23 @@ class HistoryRepository:
                   )""",
             scope,
         )
-        changed_chat_count = int(
-            connection.execute("SELECT COUNT(*) FROM snapshot_changed_chats").fetchone()[0]
+        connection.execute(
+            """INSERT INTO snapshot_changed_chats(chat_id,erase)
+               SELECT s.chat_id,1 FROM snapshot_chat_records s
+                WHERE s.creator_account_id=? AND s.agent_installation_id=?
+                  AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=1
+                  AND (NOT EXISTS (
+                      SELECT 1 FROM entity_tombstones WHERE creator_account_id=s.creator_account_id
+                       AND entity_kind='chat' AND entity_id=s.chat_id
+                  ) OR EXISTS (
+                      SELECT 1 FROM account_chats WHERE creator_account_id=s.creator_account_id
+                       AND chat_id=s.chat_id AND is_deleted=0
+                  ) OR EXISTS (
+                      SELECT 1 FROM account_messages WHERE creator_account_id=s.creator_account_id
+                       AND chat_id=s.chat_id AND is_deleted=0
+                  ))""", scope,
         )
-
-        chat_tombstones = connection.execute(
+        connection.execute(
             """INSERT OR IGNORE INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,
                    source_seq,event_id,deleted_at
@@ -798,25 +811,14 @@ class HistoryRepository:
                 WHERE creator_account_id=? AND agent_installation_id=?
                   AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1""",
             (account_id, epoch, source_seq, now, *scope),
-        ).rowcount
-        connection.execute(
-            """UPDATE account_chats SET is_deleted=1,updated_at=?
-                WHERE creator_account_id=? AND chat_id IN (
-                    SELECT chat_id FROM snapshot_chat_records
-                     WHERE creator_account_id=? AND agent_installation_id=?
-                       AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1
-                )""",
-            (now, account_id, *scope),
         )
-        connection.execute(
-            """UPDATE account_messages SET is_deleted=1,updated_at=?
-                WHERE creator_account_id=? AND chat_id IN (
-                    SELECT chat_id FROM snapshot_chat_records
-                     WHERE creator_account_id=? AND agent_installation_id=?
-                       AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1
-                )""",
-            (now, account_id, *scope),
-        )
+        for table in ("account_chats", "account_messages"):
+            connection.execute(
+                f"""UPDATE {table} SET is_deleted=1,updated_at=?
+                    WHERE creator_account_id=? AND is_deleted=0 AND chat_id IN (
+                        SELECT chat_id FROM snapshot_changed_chats WHERE erase=1
+                    )""", (now, account_id),
+            )
         connection.execute(
             """INSERT INTO account_chats(
                    creator_account_id,chat_id,record_kind,platform_user_id,display_name,
@@ -826,7 +828,7 @@ class HistoryRepository:
                SELECT ?,s.chat_id,s.record_kind,s.platform_user_id,s.display_name,
                       s.upstream_updated_at,s.content_hash,?,?,NULL,0,?
                  FROM snapshot_chat_records s
-                 JOIN snapshot_changed_chats x ON x.chat_id=s.chat_id
+                 JOIN snapshot_changed_chats x ON x.chat_id=s.chat_id AND x.erase=0
                 WHERE s.creator_account_id=? AND s.agent_installation_id=?
                   AND s.agent_stream_id=? AND s.snapshot_id=?
                ON CONFLICT(creator_account_id,chat_id) DO UPDATE SET
@@ -851,7 +853,7 @@ class HistoryRepository:
                   )
                   AND EXISTS (
                       SELECT 1 FROM snapshot_changed_chats x
-                       WHERE NOT EXISTS (
+                       WHERE x.erase=0 AND NOT EXISTS (
                            SELECT 1 FROM coverage_members m
                             WHERE m.creator_account_id=?
                               AND m.generation_id=coverage_generations.generation_id
@@ -927,14 +929,9 @@ class HistoryRepository:
         if immutable_conflict is not None:
             raise InvariantViolation("immutable message identifier has conflicting content")
 
-        message_inserts = connection.execute(
-            """INSERT INTO account_messages(
-                   creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
-                   direction,upstream_updated_at,content_hash,winning_stream_epoch,
-                   winning_source_seq,winning_event_id,is_deleted,updated_at,event_kind_json
-               )
-               SELECT ?,s.message_id,s.chat_id,s.sender_platform_user_id,s.text,s.sent_at,
-                      s.direction,s.upstream_updated_at,s.content_hash,?,?,NULL,0,?,s.event_kind_json
+        connection.execute(
+            """CREATE TEMP TABLE snapshot_changed_messages AS
+               SELECT s.chat_id,s.message_id,s.is_tombstone AS erase,m.message_id IS NULL AS missing
                  FROM snapshot_message_records s
                  LEFT JOIN account_messages m
                    ON m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id
@@ -942,24 +939,38 @@ class HistoryRepository:
                    ON t.creator_account_id=s.creator_account_id
                   AND t.entity_kind='message' AND t.entity_id=s.message_id
                 WHERE s.creator_account_id=? AND s.agent_installation_id=?
-                  AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
-                  AND m.message_id IS NULL AND t.entity_id IS NULL""",
+                  AND s.agent_stream_id=? AND s.snapshot_id=?
+                  AND ((s.is_tombstone=1 AND (t.entity_id IS NULL OR m.is_deleted=0))
+                    OR (s.is_tombstone=0 AND t.entity_id IS NULL AND (m.message_id IS NULL
+                        OR (m.is_deleted=0 AND s.event_kind_json IS NOT NULL
+                            AND m.event_kind_json IS NOT s.event_kind_json))))""", scope,
+        )
+        connection.execute(
+            """INSERT INTO account_messages(
+                   creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
+                   direction,upstream_updated_at,content_hash,winning_stream_epoch,
+                   winning_source_seq,winning_event_id,is_deleted,updated_at,event_kind_json
+               )
+               SELECT ?,s.message_id,s.chat_id,s.sender_platform_user_id,s.text,s.sent_at,
+                      s.direction,s.upstream_updated_at,s.content_hash,?,?,NULL,0,?,s.event_kind_json
+                 FROM snapshot_changed_messages x
+                 CROSS JOIN snapshot_message_records s ON s.message_id=x.message_id
+                WHERE s.creator_account_id=? AND s.agent_installation_id=?
+                  AND s.agent_stream_id=? AND s.snapshot_id=? AND x.erase=0 AND x.missing=1""",
             (account_id, epoch, source_seq, now, *scope),
-        ).rowcount
-        message_kind_updates = 0
-        for staged in connection.execute(
-            '''SELECT s.message_id,s.event_kind_json,s.content_hash FROM snapshot_message_records s
-               JOIN account_messages m ON m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id
-               WHERE s.creator_account_id=? AND s.agent_installation_id=? AND s.agent_stream_id=?
-                 AND s.snapshot_id=? AND s.is_tombstone=0 AND m.is_deleted=0
-                 AND s.event_kind_json IS NOT NULL AND m.event_kind_json IS NOT s.event_kind_json''', scope).fetchall():
-            connection.execute(
-                '''UPDATE account_messages SET event_kind_json=?,content_hash=?,winning_stream_epoch=?,
-                   winning_source_seq=?,winning_event_id=NULL,updated_at=?
-                   WHERE creator_account_id=? AND message_id=?''',
-                (staged[1], staged[2], epoch, source_seq, now, account_id, staged[0]))
-            message_kind_updates += 1
-        message_tombstones = connection.execute(
+        )
+        connection.execute(
+            """UPDATE account_messages AS m
+                  SET event_kind_json=s.event_kind_json,content_hash=s.content_hash,
+                      winning_stream_epoch=?,winning_source_seq=?,winning_event_id=NULL,updated_at=?
+                 FROM snapshot_changed_messages x
+                 CROSS JOIN snapshot_message_records s ON s.message_id=x.message_id
+                WHERE s.creator_account_id=? AND s.agent_installation_id=?
+                  AND s.agent_stream_id=? AND s.snapshot_id=? AND x.erase=0 AND x.missing=0
+                  AND m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id""",
+            (epoch, source_seq, now, *scope),
+        )
+        connection.execute(
             """INSERT OR IGNORE INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,
                    source_seq,event_id,deleted_at
@@ -969,26 +980,16 @@ class HistoryRepository:
                 WHERE creator_account_id=? AND agent_installation_id=?
                   AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1""",
             (account_id, epoch, source_seq, now, *scope),
-        ).rowcount
+        )
         connection.execute(
             """UPDATE account_messages SET is_deleted=1,updated_at=?
                 WHERE creator_account_id=? AND message_id IN (
-                    SELECT message_id FROM snapshot_message_records
-                     WHERE creator_account_id=? AND agent_installation_id=?
-                       AND agent_stream_id=? AND snapshot_id=? AND is_tombstone=1
-                )""",
-            (now, account_id, *scope),
+                    SELECT message_id FROM snapshot_changed_messages WHERE erase=1
+                )""", (now, account_id),
         )
-        return any(
-            (
-                changed_chat_count,
-                chat_tombstones,
-                coverage_invalidated,
-                message_inserts,
-                message_kind_updates,
-                message_tombstones,
-            )
-        )
+        return bool(connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM snapshot_changed_chats) OR EXISTS(SELECT 1 FROM snapshot_changed_messages)"
+        ).fetchone()[0])
 
     def _record_entity_conflict(
         self,
@@ -1132,7 +1133,7 @@ class HistoryRepository:
     def _commit_snapshot(self, key: StreamKey, payload: Any) -> IngestResult:
         self._require_stream_identity(key, payload)
         now = _iso(utc_now())
-        with self.database.transaction() as connection:
+        with self.database.deletion_transaction(key.creator_account_id) as connection:
             from app.core.lifecycle_receipts import begin_canonical
             begin_canonical(connection, key.creator_account_id, "authorized_agent", str(payload.snapshot_id))
             upload = connection.execute(
@@ -1186,7 +1187,7 @@ class HistoryRepository:
                 source_seq=through_seq,
                 now=now,
             )
-            coverage_changed = False
+            coverage_scopes: set[str | None] = set()
             for row in connection.execute(
                 """SELECT record_json FROM snapshot_coverage_records
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
@@ -1197,19 +1198,45 @@ class HistoryRepository:
                 if evidence["type"].startswith("check."):
                     self.catchup.apply_evidence(connection, key.creator_account_id, evidence, now, snapshot=True)
                     continue
-                coverage_changed |= self._apply_coverage(
-                    connection, key.creator_account_id, evidence, now
-                )
-            changed |= coverage_changed
+                if self._apply_coverage(connection, key.creator_account_id, evidence, now):
+                    coverage_scopes.add(evidence.get("conversation_id"))
             revision = None
-            if changed:
-                revision = self._canonical_revision(connection, key.creator_account_id, now)
-                connection.execute(
-                    """INSERT INTO projection_work(
-                           creator_account_id,canonical_revision,work_kind,conversation_id,created_at
-                       ) VALUES (?,?, 'reseed', NULL, ?)""",
-                    (key.creator_account_id, revision, now),
-                )
+            if changed or coverage_scopes:
+                account = key.creator_account_id
+                revision = self._canonical_revision(connection, account, now)
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+                    connection.execute(
+                        """INSERT INTO projection_work(
+                               creator_account_id,canonical_revision,work_kind,conversation_id,created_at
+                           ) VALUES (?,?,'reseed',NULL,?)""", (account, revision, now),
+                    )
+                else:
+                    if changed:
+                        connection.execute(
+                            """INSERT INTO projection_work(
+                                   creator_account_id,canonical_revision,work_kind,conversation_id,
+                                   created_at,message_ids,erase
+                               )
+                               SELECT ?,?,'entity',chat_id,?,
+                                      CASE WHEN MAX(whole)=0 THEN
+                                          json_group_array(message_id) FILTER (WHERE message_id IS NOT NULL)
+                                      END,MAX(erase)
+                                 FROM (
+                                     SELECT chat_id,NULL AS message_id,erase,erase AS whole
+                                       FROM snapshot_changed_chats
+                                     UNION ALL
+                                     SELECT chat_id,message_id,erase,0 FROM snapshot_changed_messages
+                                 ) GROUP BY chat_id""",
+                            (account, revision, now),
+                        )
+                    if coverage_scopes:
+                        connection.executemany(
+                            """INSERT INTO projection_work(
+                                   creator_account_id,canonical_revision,work_kind,conversation_id,created_at
+                               ) VALUES (?,?,'coverage',?,?)""",
+                            ((account, revision, cid, now)
+                             for cid in ([None] if None in coverage_scopes else coverage_scopes)),
+                        )
             connection.execute(
                 """INSERT INTO committed_snapshots(
                        creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,
@@ -1469,7 +1496,9 @@ class HistoryRepository:
         now = _iso(utc_now())
         document = payload.model_dump(mode="json", exclude_unset=True)
         fingerprint = _hash({"source_seq": payload.source_seq, "change": document["change"]})
-        with self.database.transaction() as connection:
+        transaction = (self.database.deletion_transaction(key.creator_account_id)
+                       if document["change"]["type"].endswith(".delete") else self.database.transaction())
+        with transaction as connection:
             from app.core.lifecycle_receipts import begin_canonical
             begin_canonical(connection, key.creator_account_id, "authorized_agent", str(payload.event_id))
             epoch = self._ensure_stream(connection, key, now)
@@ -2611,11 +2640,11 @@ class ProjectionRepository:
         self._clear_projection_slot(connection, account_id, target_slot)
         connection.execute(
             """INSERT INTO projection_accounts
-               SELECT creator_account_id,?,'standby:'||generation_id,projected_revision,0,generated_at,status
+               SELECT creator_account_id,?,'standby:'||generation_id,projected_revision,read_revision-1,generated_at,status
                FROM projection_accounts WHERE creator_account_id=? AND projection_slot=?
                ON CONFLICT(creator_account_id,projection_slot) DO UPDATE SET
                  generation_id=excluded.generation_id,projected_revision=excluded.projected_revision,
-                 generated_at=excluded.generated_at,status=excluded.status""",
+                 read_revision=excluded.read_revision,generated_at=excluded.generated_at,status=excluded.status""",
             (target_slot, account_id, source_slot),
         )
         connection.execute(
@@ -2714,29 +2743,15 @@ class ProjectionRepository:
 
             recovery_target = target_revision if target_revision is not None else pending_target
             keyed = canonical_connection.execute("PRAGMA user_version").fetchone()[0] >= 33
-            erasure = canonical_connection.execute(
-                """SELECT 1 FROM projection_work AS work
-                    WHERE work.creator_account_id=? AND work.canonical_revision>?
-                      AND work.canonical_revision<=? AND work.work_kind IN ('entity','reseed')
-                      AND EXISTS (SELECT 1 FROM deletion_barriers AS barrier
-                                   WHERE barrier.creator_account_id=work.creator_account_id
-                                     AND barrier.deleted_at=work.created_at) LIMIT 1""",
-                (account_id, active_revision, recovery_target),
-            ).fetchone()
-            if keyed and not erasure:
-                erasure = canonical_connection.execute(
-                    """SELECT 1 FROM projection_work INDEXED BY projection_work_pending
-                       WHERE creator_account_id=? AND completed_at IS NULL AND erase=1 LIMIT 1""",
-                    (account_id,),
-                ).fetchone()
+            erasure = self.canonical.database.projection_deletion_pending_in(canonical_connection, account_id)
             committed = None
             if recovery_target is not None:
                 committed = max(
                     (
                         row
                         for row in slots
-                        if int(row[1]) >= int(recovery_target)
-                        and int(row[2]) >= current_view
+                        if head is not None and int(recovery_target) <= row[1] <= head[0]
+                        and current_view <= row[2] <= current_view + 1
                     ),
                     key=lambda row: (int(row[1]), int(row[2])),
                     default=None,
