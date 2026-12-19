@@ -844,8 +844,8 @@ def test_source_seed_queues_real_projection_work_without_opening_engine(tmp_path
                           for row in fixture_module().source_fixture()['messages'])
         assert actual == sorted(expected * 2)
         assert [tuple(row) for row in db.execute(
-            'SELECT analysis_status,sentiment,analyzer_id FROM projection_message_analysis'
-        )] == [('unavailable', 'unknown', None)] * 4
+            'SELECT projection_slot,COUNT(*) FROM projection_messages GROUP BY projection_slot ORDER BY projection_slot'
+        )] == [(0, len(expected)), (1, len(expected))]
     assert owner.prepare_count == owner.analyze_count == owner.engine.prepares == 0
     assert not owner.engine.events
     assert repositories.projection.pending_accounts() == []

@@ -676,9 +676,6 @@ def test_message_deletion_replays_only_affected_bridge_conversation(monkeypatch,
                 for table, columns in (
                     ("projection_messages", "message_id,conversation_id,text,sent_at,direction,sentiment"),
                     ("conversation_summaries", "conversation_id,document_json"),
-                    ("projection_message_analysis", "message_id,conversation_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
-                    ("projection_lpg_nodes", "node_id,conversation_id,node_kind,entity_id,document_json"),
-                    ("projection_lpg_edges", "edge_id,conversation_id,source_node_id,target_node_id,relationship,document_json"),
                 )
             ]
 

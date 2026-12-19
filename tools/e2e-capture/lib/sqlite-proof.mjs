@@ -136,29 +136,11 @@ try:
         "readModelMessageCount": count_slot_rows(
             projection, "projection_messages", active_slots
         ),
-        "messageAnalysisCount": count_slot_rows(
-            projection, "projection_message_analysis", active_slots
-        ),
-        "lpgNodeCount": count_slot_rows(
-            projection, "projection_lpg_nodes", active_slots
-        ),
-        "lpgEdgeCount": count_slot_rows(
-            projection, "projection_lpg_edges", active_slots
-        ),
         "inactiveReadModelChatCount": count_slot_rows(
             projection, "conversation_summaries", inactive_slots
         ),
         "inactiveReadModelMessageCount": count_slot_rows(
             projection, "projection_messages", inactive_slots
-        ),
-        "inactiveMessageAnalysisCount": count_slot_rows(
-            projection, "projection_message_analysis", inactive_slots
-        ),
-        "inactiveLpgNodeCount": count_slot_rows(
-            projection, "projection_lpg_nodes", inactive_slots
-        ),
-        "inactiveLpgEdgeCount": count_slot_rows(
-            projection, "projection_lpg_edges", inactive_slots
         ),
         "projectionSlotCount": len(projection_accounts),
         "maximumProjectionSlotsPerAccount": max(

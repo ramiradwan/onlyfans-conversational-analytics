@@ -183,7 +183,8 @@
       "files": {
         "0001_read_models.sql": "02f017dec7473c4b3dd975be0f7d51bd8df85ae91845e43769908b06b7091d9b",
         "0002_scoped_replay.sql": "3b0325f8b98888ec1b17cda563791776576e02430b46152aa2ec565e982054b0",
-        "0003_materialize_standby.sql": "661802d5c50adc9e4ad09648a1966d562a134991c2daa6c2686f6252367cf2e3"
+        "0003_materialize_standby.sql": "661802d5c50adc9e4ad09648a1966d562a134991c2daa6c2686f6252367cf2e3",
+        "0004_retire_inbox_graph.sql": "97c465197acdac7cc2bfb7e0af4c6d2878eead6d301b9c1d3cfa492a32ba1afd"
       }
     },
     {

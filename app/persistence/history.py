@@ -21,12 +21,6 @@ from app.persistence.database import (
 )
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.catchup import CatchupLedger, CatchupEvidenceError
-from app.persistence.projection_pipeline import (
-    CanonicalProjectionConversation,
-    CanonicalProjectionMessage,
-    DeterministicProjectionPipeline,
-    ProjectionPipeline,
-)
 
 
 def utc_now() -> datetime:
@@ -1943,22 +1937,17 @@ class ProjectionRepository:
         self,
         database: ProjectionsSQLite,
         canonical: HistoryRepository,
-        *,
-        pipeline: ProjectionPipeline | None = None,
     ) -> None:
         self.database = database
         self.canonical = canonical
-        self.pipeline = pipeline or DeterministicProjectionPipeline()
 
     @classmethod
     def create(
         cls,
         path: str | Path,
         canonical: HistoryRepository,
-        *,
-        pipeline: ProjectionPipeline | None = None,
     ) -> "ProjectionRepository":
-        return cls(cls.open_database(path), canonical, pipeline=pipeline)
+        return cls(cls.open_database(path), canonical)
 
     @staticmethod
     def open_database(path: str | Path) -> ProjectionsSQLite:
@@ -1990,9 +1979,6 @@ class ProjectionRepository:
             connection.execute("DELETE FROM projection_work_applied")
             connection.execute("DELETE FROM projection_change_log")
             connection.execute("DELETE FROM projection_analytics")
-            connection.execute("DELETE FROM projection_lpg_edges")
-            connection.execute("DELETE FROM projection_lpg_nodes")
-            connection.execute("DELETE FROM projection_message_analysis")
             connection.execute("DELETE FROM projection_messages")
             connection.execute("DELETE FROM conversation_summaries")
             connection.execute("DELETE FROM projection_accounts")
@@ -2271,9 +2257,6 @@ class ProjectionRepository:
         placeholders = ",".join("?" for _ in conversation_ids)
         parameters: list[Any] = [account_id, projection_slot, *conversation_ids]
         for table in (
-            "projection_lpg_edges",
-            "projection_lpg_nodes",
-            "projection_message_analysis",
             "projection_messages",
             "conversation_summaries",
         ):
@@ -2283,105 +2266,24 @@ class ProjectionRepository:
                 parameters,
             )
 
-    @staticmethod
-    def _insert_pipeline_material(
-        connection: sqlite3.Connection,
-        account_id: str,
-        projection_slot: int,
-        batch: Any,
-    ) -> None:
-        connection.executemany(
-            """INSERT INTO projection_message_analysis(
-                   creator_account_id,projection_slot,conversation_id,message_id,source_hash,
-                   analysis_status,sentiment,analyzer_id,document_json
-               ) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                (
-                    account_id,
-                    projection_slot,
-                    item.conversation_id,
-                    item.message_id,
-                    item.source_hash,
-                    item.status,
-                    item.sentiment,
-                    item.analyzer_id,
-                    item.document_json,
-                )
-                for item in batch.analyses
-            ),
-        )
-        connection.executemany(
-            """INSERT INTO projection_lpg_nodes(
-                   creator_account_id,projection_slot,conversation_id,node_id,node_kind,entity_id,
-                   document_json
-               ) VALUES (?,?,?,?,?,?,?)
-               ON CONFLICT(creator_account_id,projection_slot,node_id) DO UPDATE SET
-                   conversation_id=excluded.conversation_id,
-                   node_kind=excluded.node_kind,entity_id=excluded.entity_id,
-                   document_json=excluded.document_json""",
-            (
-                (
-                    account_id,
-                    projection_slot,
-                    item.conversation_id,
-                    item.node_id,
-                    item.node_kind,
-                    item.entity_id,
-                    item.document_json,
-                )
-                for item in batch.nodes
-            ),
-        )
-        connection.executemany(
-            """INSERT INTO projection_lpg_edges(
-                   creator_account_id,projection_slot,conversation_id,edge_id,source_node_id,
-                   target_node_id,relationship,document_json
-               ) VALUES (?,?,?,?,?,?,?,?)
-               ON CONFLICT(creator_account_id,projection_slot,edge_id) DO UPDATE SET
-                   conversation_id=excluded.conversation_id,
-                   source_node_id=excluded.source_node_id,
-                   target_node_id=excluded.target_node_id,
-                   relationship=excluded.relationship,document_json=excluded.document_json""",
-            (
-                (
-                    account_id,
-                    projection_slot,
-                    item.conversation_id,
-                    item.edge_id,
-                    item.source_node_id,
-                    item.target_node_id,
-                    item.relationship,
-                    item.document_json,
-                )
-                for item in batch.edges
-            ),
-        )
-
     def _project_conversation_entities(
         self,
         canonical_connection: sqlite3.Connection,
         projection_connection: sqlite3.Connection,
         account_id: str,
         projection_slot: int,
-        conversations: list[CanonicalProjectionConversation],
+        conversation_ids: list[str],
         *,
         message_ids: list[str] | None = None,
         totals: list[int] | None = None,
         replayed: set[str] | None = None,
     ) -> None:
-        if not conversations:
+        if not conversation_ids:
             return
-        self._insert_pipeline_material(
-            projection_connection,
-            account_id,
-            projection_slot,
-            self.pipeline.project(conversations, []),
-        )
         if message_ids is None:
-            conversation_ids = [item.conversation_id for item in conversations]
             placeholders = ",".join("?" for _ in conversation_ids)
             cursor = canonical_connection.execute(
-                f"""SELECT chat_id,message_id,sender_platform_user_id,text,sent_at,direction
+                f"""SELECT chat_id,message_id,text,sent_at,direction
                       FROM account_messages
                      WHERE creator_account_id=? AND is_deleted=0
                        AND chat_id IN ({placeholders})
@@ -2391,7 +2293,7 @@ class ProjectionRepository:
         elif message_ids:
             placeholders = ",".join("?" for _ in message_ids)
             cursor = canonical_connection.execute(
-                f"""SELECT chat_id,message_id,sender_platform_user_id,text,sent_at,direction
+                f"""SELECT chat_id,message_id,text,sent_at,direction
                       FROM account_messages
                      WHERE creator_account_id=? AND message_id IN ({placeholders}) AND is_deleted=0""",
                 (account_id, *message_ids),
@@ -2399,56 +2301,20 @@ class ProjectionRepository:
         else:
             return
         while rows := cursor.fetchmany(PROJECTION_BATCH_SIZE):
-            messages = [
-                CanonicalProjectionMessage(
-                    conversation_id=str(row[0]),
-                    message_id=str(row[1]),
-                    sender_platform_user_id=str(row[2]),
-                    text=str(row[3]),
-                    sent_at=str(row[4]),
-                    direction=row[5],
-                )
-                for row in rows
-                if message_ids is None or row[0] == conversations[0].conversation_id
-            ]
-            if replayed is not None:
-                replayed.update(message.message_id for message in messages)
-            if totals is not None:
-                for message in messages:
+            if message_ids is not None:
+                rows = [row for row in rows if row[0] == conversation_ids[0]]
+            for _, message_id, _, _, direction in rows:
+                if replayed is not None:
+                    replayed.add(message_id)
+                if totals is not None:
                     totals[1] += 1
-                    totals[2 if message.direction == "inbound" else 3] += 1
-            batch = self.pipeline.project(conversations, messages)
-            analysis_by_message = {
-                item.message_id: item for item in batch.analyses
-            }
-            if (
-                len(analysis_by_message) != len(batch.analyses)
-                or set(analysis_by_message) != {item.message_id for item in messages}
-            ):
-                raise RuntimeError(
-                    "projection pipeline did not analyze each canonical message exactly once"
-                )
+                    totals[2 if direction == "inbound" else 3] += 1
             projection_connection.executemany(
                 """INSERT INTO projection_messages(
                        creator_account_id,projection_slot,conversation_id,message_id,text,sent_at,
                        direction,sentiment
-                   ) VALUES (?,?,?,?,?,?,?,?)""",
-                (
-                    (
-                        account_id,
-                        projection_slot,
-                        item.conversation_id,
-                        item.message_id,
-                        item.text,
-                        item.sent_at,
-                        item.direction,
-                        analysis_by_message[item.message_id].sentiment,
-                    )
-                    for item in messages
-                ),
-            )
-            self._insert_pipeline_material(
-                projection_connection, account_id, projection_slot, batch
+                   ) VALUES (?,?,?,?,?,?,?,'unknown')""",
+                ((account_id, projection_slot, *row) for row in rows),
             )
 
     def _write_conversation_summaries(
@@ -2523,11 +2389,6 @@ class ProjectionRepository:
     def _remove_messages(connection, account_id, slot, ids, totals):
         placeholders = ",".join("?" for _ in ids)
         params = (account_id, slot, *ids)
-        # Foreign keys delete the corresponding edges and analyses.
-        connection.execute(
-            f"""DELETE FROM projection_lpg_nodes WHERE creator_account_id=? AND projection_slot=?
-                AND node_kind='message' AND entity_id IN ({placeholders})""", params,
-        )
         removed = connection.execute(
             f"""DELETE FROM projection_messages WHERE creator_account_id=? AND projection_slot=?
                 AND message_id IN ({placeholders}) RETURNING direction""", params,
@@ -2593,8 +2454,7 @@ class ProjectionRepository:
         rebuild = set(rebuild_ids)
         if rebuild:
             summaries([row for row in chat_rows if row[0] in rebuild])
-        parents = {row[0]: CanonicalProjectionConversation(str(row[0]), row[1], row[2])
-                   for row in chat_rows if row[0] in rebuild}
+        parents = {row[0] for row in chat_rows if row[0] in rebuild}
         # A legacy rebuild can receive a moved identifier from a later batch.
         message_chats = rebuild_ids if replayed is not None else (keyed_ids or ())
         for cid in message_chats:
@@ -2602,7 +2462,7 @@ class ProjectionRepository:
                 "SELECT message_id FROM projection_touched_messages WHERE conversation_id=?",
                 (cid,),
             )
-            conversations = [parents[cid]] if cid in keyed and cid in parents else []
+            parent = [cid] if cid in keyed and cid in parents else []
             while batch := messages.fetchmany(PROJECTION_BATCH_SIZE):
                 # A later import can reuse an erased identifier under a different parent.
                 ids = [row[0] for row in batch if replayed is None or row[0] not in replayed]
@@ -2611,18 +2471,11 @@ class ProjectionRepository:
                 self._remove_messages(projection_connection, account_id, projection_slot, ids, totals)
                 self._project_conversation_entities(
                     canonical_connection, projection_connection, account_id, projection_slot,
-                    conversations, message_ids=ids, totals=totals, replayed=replayed,
-                )
-            if conversations and not projection_connection.execute(
-                "SELECT 1 FROM projection_touched_messages WHERE conversation_id=? LIMIT 1", (cid,),
-            ).fetchone():
-                self._project_conversation_entities(
-                    canonical_connection, projection_connection, account_id, projection_slot,
-                    conversations, message_ids=[],
+                    parent, message_ids=ids, totals=totals, replayed=replayed,
                 )
         self._project_conversation_entities(
             canonical_connection, projection_connection, account_id, projection_slot,
-            [parents[cid] for cid in whole if cid in parents], totals=totals, replayed=replayed,
+            [cid for cid in whole if cid in parents], totals=totals, replayed=replayed,
         )
         summaries(chat_rows)
 
@@ -2631,9 +2484,6 @@ class ProjectionRepository:
         connection: sqlite3.Connection, account_id: str, projection_slot: int
     ) -> None:
         for table in (
-            "projection_lpg_edges",
-            "projection_lpg_nodes",
-            "projection_message_analysis",
             "projection_messages",
             "conversation_summaries",
         ):
@@ -2666,9 +2516,6 @@ class ProjectionRepository:
         for table, columns in (
             ("conversation_summaries", "conversation_id,document_json"),
             ("projection_messages", "conversation_id,message_id,text,sent_at,direction,sentiment"),
-            ("projection_message_analysis", "conversation_id,message_id,source_hash,analysis_status,sentiment,analyzer_id,document_json"),
-            ("projection_lpg_nodes", "conversation_id,node_id,node_kind,entity_id,document_json"),
-            ("projection_lpg_edges", "conversation_id,edge_id,source_node_id,target_node_id,relationship,document_json"),
             ("projection_analytics", "document_json"),
             ("projection_work_applied", "work_id,applied_at"),
         ):

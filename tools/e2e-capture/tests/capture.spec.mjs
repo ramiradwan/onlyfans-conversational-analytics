@@ -534,16 +534,8 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(proof.canonicalMessageCount).toBe(4);
       expect(proof.readModelChatCount).toBe(2);
       expect(proof.readModelMessageCount).toBe(4);
-      expect(proof.messageAnalysisCount).toBe(4);
-      expect(proof.lpgNodeCount).toBe(6);
-      expect(proof.lpgEdgeCount).toBe(4);
       expect([1, 2]).toContain(proof.inactiveReadModelChatCount);
       expect(proof.inactiveReadModelMessageCount).toBe(3);
-      expect(proof.inactiveMessageAnalysisCount).toBe(3);
-      expect(proof.inactiveLpgNodeCount).toBe(
-        proof.inactiveReadModelChatCount + proof.inactiveReadModelMessageCount,
-      );
-      expect(proof.inactiveLpgEdgeCount).toBe(3);
       expect(proof.inactiveReadModelMessageCount).toBeLessThan(proof.readModelMessageCount);
       expect(proof.projectionSlotCount).toBe(2);
       expect(proof.maximumProjectionSlotsPerAccount).toBe(2);
@@ -810,16 +802,8 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(proof.canonicalMessageCount).toBe(5);
       expect(proof.readModelChatCount).toBe(3);
       expect(proof.readModelMessageCount).toBe(5);
-      expect(proof.messageAnalysisCount).toBe(5);
-      expect(proof.lpgNodeCount).toBe(8);
-      expect(proof.lpgEdgeCount).toBe(5);
       expect([2, 3]).toContain(proof.inactiveReadModelChatCount);
       expect(proof.inactiveReadModelMessageCount).toBe(4);
-      expect(proof.inactiveMessageAnalysisCount).toBe(4);
-      expect(proof.inactiveLpgNodeCount).toBe(
-        proof.inactiveReadModelChatCount + proof.inactiveReadModelMessageCount,
-      );
-      expect(proof.inactiveLpgEdgeCount).toBe(4);
       expect(proof.inactiveReadModelMessageCount).toBeLessThan(proof.readModelMessageCount);
       expect(proof.projectionSlotCount).toBe(2);
       expect(proof.maximumProjectionSlotsPerAccount).toBe(2);

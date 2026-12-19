@@ -22,7 +22,7 @@ import time
 from uuid import uuid4
 
 DATABASES = ("canonical.sqlite3", "projections.sqlite3", "analytics.sqlite3")
-SEED_SCHEMA = "a07-targeted-ready-seed.v1"
+SEED_SCHEMA = "a07-targeted-ready-seed.v2"
 RECEIPT_SCHEMA = "a07-targeted-idle-visibility.v2"
 DEFAULT_JOB_MEMORY = 2560 * 1024 * 1024
 DEFAULT_HOST_RESERVE = 3584 * 1024 * 1024

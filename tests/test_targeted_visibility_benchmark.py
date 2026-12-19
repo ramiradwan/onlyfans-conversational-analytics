@@ -35,13 +35,16 @@ def test_seed_metadata_rejects_database_tamper(tmp_path):
         "complete": True,
         "database_sha256": target.database_hashes(seed),
     }
-    (seed / "ready-seed.json").write_text(json.dumps(metadata), encoding="utf-8")
 
     class Qualification:
         @staticmethod
         def read_json(path):
             return json.loads(path.read_text(encoding="utf-8"))
 
+    (seed / "ready-seed.json").write_text(json.dumps(dict(metadata, schema="a07-targeted-ready-seed.v1")))
+    with pytest.raises(ValueError, match="ready_seed_incomplete"):
+        target.seed_metadata(Qualification, seed)
+    (seed / "ready-seed.json").write_text(json.dumps(metadata), encoding="utf-8")
     assert target.seed_metadata(Qualification, seed) == metadata
     (seed / target.DATABASES[0]).write_bytes(b"tampered")
     with pytest.raises(ValueError, match="ready_seed_digest_mismatch"):

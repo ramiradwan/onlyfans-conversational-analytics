@@ -5,6 +5,7 @@
 - Amended: 2026-12-18 (serve analytics as of the published revision).
 - Amended: 2026-12-19 (version individual analytics facts and their dependencies).
 - Amended: 2026-12-19 (verify the transition from a witnessed analytics publication).
+- Amended: 2026-12-19 (remove unused analysis and graph rows from the inbox).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -168,6 +169,12 @@ Read proposed closures and private intervals from the database independently of 
 The lease heartbeat continues while the writer verifies a read snapshot. The terminal transaction renews ownership and compares the generation and content stamp again. If the proof no longer applies, verify in full under the write lock. Activation still requires a single-use receipt or a fresh check and the completed canonical witness. Graph reads never insert or delete algorithm results. Readers validate earlier stored results against the selected generation and compute a miss on the bounded graph within the original deadline.
 
 After a full startup verification, save the same file-bound receipt used at publication only while the checked selection, witness, retention and file binding still hold. A missing or damaged receipt, a different file or an invalid guard still requires the full startup check.
+
+### 2026-12-19 Inbox storage
+
+This amendment narrows the `projections.sqlite3` row and the clarification of ADR 0010 above. Migration `0004_retire_inbox_graph.sql` removes the per-message analysis table and the graph nodes and edges. The store keeps account generations, conversation summaries, message pages, account analytics, the change log and applied work. Messages still report `unknown` sentiment.
+
+The two slots, canonical activation, deletion acknowledgements and restore rules stay the same. The separate analytics store is unchanged.
 
 ## Consequences
 
