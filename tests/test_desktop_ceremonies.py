@@ -68,8 +68,12 @@ class Client:
 
 @pytest.fixture
 def setup(tmp_path):
+    return make_ceremony_setup(tmp_path / "auth.sqlite3")
+
+
+def make_ceremony_setup(path):
     clock = [NOW]
-    store = SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=lambda: clock[0])
+    store = SQLiteAuthenticationStore(path, clock=lambda: clock[0])
     admissions = ScopedAdmissions(store, stage="setup")
     native = admissions.consume(admissions.prepare_desktop(), role="desktop")
     owner = Owner()

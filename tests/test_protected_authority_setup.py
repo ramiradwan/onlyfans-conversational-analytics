@@ -18,7 +18,7 @@ from app.security.hosted_grants import HostedGrantUnavailable
 from app.security.installation_authority_recovery import AuthorityRecoveryRefused
 from test_desktop_coordinator import Owner, command
 from test_installation_authority_recovery_client import response_for
-from test_installation_authority_recovery_owner import installed, journal, signed_delivery
+from test_installation_authority_recovery_owner import installed, installed_seeds, journal, signed_delivery
 from test_protected_browser_recovery_client import ceremony_response, auth_response
 
 pytestmark=[pytest.mark.ci_tier("integration"),pytest.mark.windows_compat]
