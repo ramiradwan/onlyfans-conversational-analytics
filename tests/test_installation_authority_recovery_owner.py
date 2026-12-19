@@ -1,5 +1,7 @@
 """Durable source evidence, exact claims and refusal handling in encrypted storage."""
+from copy import deepcopy
 from datetime import timedelta
+from shutil import copyfile
 from dataclasses import replace
 from types import SimpleNamespace
 import hashlib
@@ -25,13 +27,10 @@ def allow(**_):
     pass
 
 
-@pytest.fixture(params=[False, True], ids=["no-creator", "approved-creator"])
-def installed(tmp_path, request):
+def _seed_installed(path, approved):
     scope = VECTORS["proof_cases"][0]["request"]["scope"]
     key = Key(REGISTERED, VECTORS["proof_cases"][0]).reference
-    clock = [NOW]
-    path = tmp_path / "auth.sqlite3"
-    store = SQLiteAuthenticationStore(path, clock=lambda: clock[0])
+    store = SQLiteAuthenticationStore(path, clock=lambda: NOW)
     store.reserve_installation_key(InstallationKeyReservation(key.provider_name, key.provider_key_name, key.algorithm, key.created_at))
     store.activate_installation_key(key)
     enrolled = NOW - timedelta(days=45)
@@ -49,12 +48,12 @@ def installed(tmp_path, request):
             grant_digest=hashlib.sha256(jti.encode()).hexdigest(), **(common | {"creator_account_id": None} | fields))
     grants = [grant("installation_grant", prior["installation_jti"]),
         grant("membership_snapshot", prior["membership_jti"], membership_id="membership.fixture",
-            allowed_creator_account_ids=(creator["creator_account_id"],) if request.param else (), membership_roles=("creator_operator",))]
-    if request.param:
+            allowed_creator_account_ids=(creator["creator_account_id"],) if approved else (), membership_roles=("creator_operator",))]
+    if approved:
         grants.append(grant("creator_account_binding", creator["binding_jti"], creator_account_id=creator["creator_account_id"],
             approval_id=creator["approval_id"], approval_revision=1))
     store.record_verified_grants(tuple(grants))
-    if request.param:
+    if approved:
         account = creator["creator_account_id"]
         association = "association.fixture"
         store.record_provisioning_candidate(ProvisioningCandidate(association, scope["installation_id"],
@@ -62,7 +61,25 @@ def installed(tmp_path, request):
         store.approve_provisioning_candidate(association, resolved_at=enrolled)
         store.record_authorized_account_binding(AuthorizedAccountBinding(account, scope["installation_id"], account,
             association, "a"*64, enrolled, tuple(item.reference_id for item in grants)))
-    return SimpleNamespace(store=store, path=path, clock=clock, scope=scope, grants=grants, creator=request.param)
+    assert not path.with_name(path.name + "-wal").exists()
+    return path, scope, tuple(grants)
+
+
+@pytest.fixture(scope="module")
+def installed_seeds(tmp_path_factory):
+    return {approved: _seed_installed(tmp_path_factory.mktemp("installed") / "auth.sqlite3", approved)
+            for approved in (False, True)}
+
+
+@pytest.fixture(params=[False, True], ids=["no-creator", "approved-creator"])
+def installed(tmp_path, request, installed_seeds):
+    seed, scope, grants = installed_seeds[request.param]
+    path = tmp_path / "auth.sqlite3"
+    copyfile(seed, path)
+    clock = [NOW]
+    store = SQLiteAuthenticationStore(path, clock=lambda: clock[0])
+    return SimpleNamespace(store=store, path=path, clock=clock, scope=deepcopy(scope), grants=list(grants),
+                           creator=request.param)
 
 
 def journal(case, store=None, origin="https://fixture.invalid"):

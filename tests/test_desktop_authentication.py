@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import re
+from shutil import copyfile
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,8 @@ from app.onboarding.coordinator import CommandRefused, OperationResult
 from app.security.browser_authentication import PROFILE
 from app.security.browser_ceremony import binding_digest
 from app.security.hosted_grants import HostedGrantUnavailable
-from test_desktop_ceremonies import authorized, setup as setup
+from test_auth_store import auth_schema
+from test_desktop_ceremonies import authorized, make_ceremony_setup
 from test_desktop_coordinator import command
 
 
@@ -58,6 +60,13 @@ class AuthenticationClient:
             if self.lose_selection_reply:
                 raise OSError("Unconfirmed selection")
         return self.read(request, before_send=before_send, expires_at=expires_at)
+
+
+@pytest.fixture
+def setup(tmp_path, auth_schema):
+    path = tmp_path / "auth.sqlite3"
+    copyfile(auth_schema, path)
+    return make_ceremony_setup(path)
 
 
 @pytest.fixture
