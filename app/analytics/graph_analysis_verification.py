@@ -3,13 +3,14 @@
 from collections import Counter
 from datetime import timedelta
 from hashlib import sha256
+from itertools import groupby
 from statistics import mean
 
 from app.analytics import graph_analysis_versions as versions
 from app.analytics import graph_analysis_delta as delta
 from app.analytics.graph_analysis_facts import (
     BLOCK_BYTES, BLOCK_MESSAGES, EDGE, NODE, GraphHashes, HashBudgetExceeded, binary, block_hasher, checked_mentions, decode_fact,
-    decode_message_row, descriptor_values, expanded_message, fact_payload, fact_values, header_records, instant,
+    checked_mention_rows, decode_message_row, descriptor_values, expanded_message, fact_payload, fact_values, header_records, instant,
     prefix, selected_block_payload, selection_hasher, timestamp,
 )
 from app.analytics.graph_digest import _json
@@ -107,27 +108,57 @@ def _check_routes(db, row, nodes, edges):
     _require(stored == routes, "analysis_lookup_coverage_invalid")
 
 
+def _message_inputs(db, generation, account, chat):
+    rows = versions.message_rows(db, generation, account, chat)
+    while batch := rows.fetchmany(BLOCK_MESSAGES):
+        # A gap can contain another version or account. Only read consecutive
+        # physical ids that the selected cursor actually returned, in order.
+        for _, run in groupby(enumerate(batch), lambda pair: pair[1]["row_id"] - pair[0]):
+            facts = [row for _, row in run]
+            bounds = facts[0]["row_id"], facts[-1]["row_id"]
+            mentions = db.execute("""SELECT m.fact_id,m.kind,m.occurrence,c.reference,c.taxonomy_or_type,
+                    c.label,m.confidence,m.evidence_count,c.creator_account_id,c.kind,c.node_prefix
+                FROM analysis_mentions m LEFT JOIN analysis_concepts c USING(concept_id)
+                WHERE m.fact_id BETWEEN ? AND ? ORDER BY m.fact_id,m.kind,m.occurrence""", bounds)
+            routes = iter(db.execute("""SELECT fact_id,family,selector,prefix FROM analysis_lookup
+                WHERE fact_id BETWEEN ? AND ? ORDER BY fact_id,family,selector""", bounds))
+            groups = groupby(mentions, lambda row: row[0])
+            group = next(groups, None)
+            for row in facts:
+                values = ()
+                if group and group[0] == row["row_id"]:
+                    values = checked_mention_rows((item[1:] for item in group[1]), account)
+                    group = next(groups, None)
+                yield row, values, routes
+            _require(group is None, "analysis_mention_binding_invalid")
+            _require(next(routes, None) is None, "analysis_lookup_coverage_invalid")
+
+
 def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, graph, check, decode, header):
     account, chat = metrics.account_ref, binary(metrics.conversation_ref)
     endpoints = {node.node_id for node in header_nodes}
     messages, delays, retained = [], [], []
+    selection = sha256()
     previous = None
     ordinal = -1
     links = iter(db.execute("""SELECT target,predecessor,elapsed,response,prefix FROM selected_analysis_relationships
         WHERE generation_id=? AND creator_account_id=? AND conversation_ref=? AND kind=0 ORDER BY target""",
         (generation, account, chat)))
     expected = []
-    for row in versions.message_rows(db, generation, account, chat):
+    for row, mentions, routes in _message_inputs(db, generation, account, chat):
         check()
         ordinal += 1 + row["skipped"]
-        mentions = versions.read_mentions(db, row["row_id"], account)
         item = decode(metrics, descriptors, decode_message_row(row, ordinal), mentions, len(messages))
+        key = delta.stored_key(row)
+        selection.update(fact_payload((row["message_ref"],), key))
         if isinstance(graph, delta.VerifiedGraph):
-            retained.append((item, delta.stored_key(row)))
+            retained.append((item, key))
         message = item.enrichment
         _require(message.sent_at > cutoff, "analysis_source_time_invalid")
         nodes, edges = expanded_message(account, metrics, item, previous)
-        _check_routes(db, row, nodes, edges)
+        for _, family, selector, route in _required_lookup_routes(0, nodes, edges):
+            _require(tuple(next(routes, ())) == (row["row_id"], family, selector, route),
+                     "analysis_lookup_coverage_invalid")
         graph.add(nodes, edges, endpoints | ({previous[0]} if previous is not None else set()))
         if previous:
             before = messages[-1]
@@ -154,7 +185,7 @@ def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, gra
                  (delays[(len(delays)-1)//2], delays[len(delays)//2]), "analysis_median_invalid")
     if retained:
         graph.rows[chat] = tuple(retained)
-    return messages
+    return messages, len(stored_ranks), versions.header_payload(header, selection)
 
 
 def _verify_content(db, generation_id, projection, graph, check, *, materialize_projection, bound, transition=None):
@@ -186,6 +217,10 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         _require(published_cutoff(projection.pipeline_revision) in (None, cutoff), "analysis_cutoff_invalid")
     selected = iter(()) if current else iter(db.execute(_SELECTED, (generation_id,)))
     selection = selection_hasher(generation_id, account)
+    if current and not transition:
+        selection.update(bound["retention_cutoff"].encode())
+        fingerprint = sha256()
+        rank_count = 0
     block = next(selected, None)
     enrichments, components = [], []
     confidence = (Counter(), Counter(), Counter())
@@ -218,8 +253,13 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                 batches = [transition.messages(db, metrics, header, graph, cutoff, descriptors, check,
                                                decode, _check_routes)]
             else:
-                batches = [_verify_rows(db, generation_id, metrics, cutoff, descriptors, nodes, graph, check,
-                                        decode, header)]
+                messages, ranks, payload = _verify_rows(
+                    db, generation_id, metrics, cutoff, descriptors, nodes, graph, check, decode, header)
+                batches = [messages]
+                rank_count += ranks
+                fingerprint.update(payload)
+                if proof:
+                    graph.selection[chat] = payload
         else:
             batches = []
         while block is not None and block["conversation_ordinal"] == ordinal:
@@ -300,18 +340,20 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                     for ref, (prev, elapsed, owner) in versions.timelines(metrics_rows)]
         _require(sorted(links) == sorted(expected) and sorted(timeline) == sorted(row[-1] for row in links),
                  "analysis_timeline_invalid")
-        for table in ("messages", "relationships", "ranks"):
-            _require(not db.execute(f"""SELECT 1 FROM selected_analysis_{table} r
-                WHERE generation_id=? AND NOT EXISTS(SELECT 1 FROM selected_analysis_metrics h
-                    WHERE h.generation_id=? AND h.conversation_ref=r.conversation_ref) LIMIT 1""",
-                (generation_id, generation_id)).fetchone(), "analysis_generation_coverage_invalid")
-        selection = None
+        # Each distinct, nonempty conversation supplied every message, adjacent pair
+        # and rank in its scope. Any row outside those scopes increases a total.
+        sizes = (("messages", count), ("relationships", count - len(metrics_rows) + len(links)),
+                 ("ranks", rank_count))
+        for table, expected_count in sizes:
+            check()
+            actual = db.execute(f"SELECT count(*) FROM selected_analysis_{table} WHERE generation_id=?",
+                                (generation_id,)).fetchone()[0]
+            _require(actual == expected_count, "analysis_generation_coverage_invalid")
+        selection.update(fingerprint.digest())
     projection_digest = projection_digest_from_components(projection, components, check=check)
     if materialize_projection:
         projection = projection.model_copy(update={"message_enrichments": enrichments})
-    return projection, projection_digest, (versions.selection_digest(db, generation_id, account, check,
-                                                      parts=graph.selection if proof else None)
-                                             if current else selection.digest())
+    return projection, projection_digest, selection.digest()
 
 
 def verify_analysis(db, generation, projection_row, check, *, materialize_graph, materialize_projection, parent=None, capture=False):
