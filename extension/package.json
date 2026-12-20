@@ -3,7 +3,9 @@
   "private": true,
   "version": "2.0.4",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "npm run typecheck && npm run lint && node --test tests/*.test.mjs",
     "check:architecture": "depcruise --config .dependency-cruiser.cjs capture protocol transport runtime ui popup.js setup.js options.js",
     "build": "node build.mjs",
     "audit": "node build.mjs --audit",
@@ -26,9 +28,13 @@
   },
   "devDependencies": {
     "@playwright/test": "1.64.1",
+    "@types/chrome": "0.3.10",
     "dependency-cruiser": "18.7.0",
     "esbuild": "0.25.6",
-    "fflate": "0.8.3"
+    "eslint": "10.17.0",
+    "fflate": "0.8.3",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.72.0"
   },
   "description": "Conversation Analytics provides a consent-gated seven-day activity preview and connects creator-authorized analytics to an on-device service.",
   "main": "background.js",
@@ -37,5 +43,8 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "engines": {
+    "node": "^22.18.0 || >=24.0.0"
+  }
 }

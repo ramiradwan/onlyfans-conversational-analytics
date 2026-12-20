@@ -201,6 +201,7 @@
       "id": "protocol-core",
       "path_patterns": [
         "app/protocol/**",
+        "extension/contracts/**",
         "extension/protocol/**",
         "frontend/src/protocol/**",
         "shared/fixtures/protocol/**",
@@ -243,12 +244,17 @@
         "extension/activation/**",
         "extension/transport/**",
         "extension/runtime/**",
+        "extension/background*.mts",
+        "extension/page-hook*.mts",
+        "extension/content.mts",
         "extension/background*.js",
         "extension/content.js",
         "extension/page-hook*.js",
         "extension/manifest.json",
         "extension/build.mjs",
         "extension/.dependency-cruiser.cjs",
+        "extension/eslint.config.mjs",
+        "extension/tsconfig.json",
         "extension/vendor/**",
         "extension/icons/**",
         "extension/extension-config.json",
@@ -1568,6 +1574,7 @@
         "invariant": "protocol-compatibility",
         "path_patterns": [
           "app/protocol/**",
+          "extension/contracts/**",
           "extension/protocol/**",
           "frontend/src/protocol/**"
         ]
