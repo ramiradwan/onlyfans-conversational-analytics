@@ -80,6 +80,45 @@ def test_broken_status_reader_requests_cancellation():
         emitter.close()
 
 
+def test_stalled_backup_reaches_silence_limit(tmp_path, monkeypatch):
+    from app.persistence.database import AuthSQLite
+    from app.persistence.migrations import MigrationRunner
+
+    now = [0.0]
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    emitter = status.BootstrapStatus(None, threading.Event())
+    emitter.emit("starting")
+    emitter.emit("migrating")
+
+    class Stalled(Exception):
+        pass
+
+    def copy(destination, *, pages, progress):
+        now[0] = 5
+        progress(0, pages, 2 * pages)
+        assert emitter.last_emitted == 5
+        for now[0] in (10, 15, 20):
+            progress(5, pages, 2 * pages)  # SQLITE_BUSY
+        raise Stalled
+
+    runner = MigrationRunner(AuthSQLite(tmp_path / "auth.sqlite3"), should_cancel=emitter.cancelled)
+    with pytest.raises(Stalled):
+        runner._backup(SimpleNamespace(backup=copy), {}, 1)
+    assert now[0] - emitter.last_emitted >= 15
+    assert not list(runner.backups_dir.iterdir())
+
+
+def test_maintenance_progress_leaves_time_for_the_next_callback(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    emitter = status.BootstrapStatus(None, threading.Event())
+    emitter.emit("starting")
+    emitter.maintenance_phase("checking")
+    now[0] = 4.5
+    assert not emitter.cancelled()
+    assert emitter.last_emitted == now[0]
+
+
 def test_shutdown_observation_is_one_bounded_tail_after_ready():
     reader, writer = os.pipe()
     stopped = threading.Event()

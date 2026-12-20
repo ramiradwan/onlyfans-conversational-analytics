@@ -829,7 +829,8 @@ class SQLiteAuthenticationStore:
         migrations_dir: str | Path | None = None,
     ) -> None:
         self._initialize(path, busy_timeout_ms=busy_timeout_ms, clock=clock, migrations_dir=migrations_dir)
-        self._migration_runner.run()
+        validate = self._validate_bridge_snapshot if os.name == "nt" and migrations_dir is None else None
+        self._migration_runner.run(validate_current=validate)
 
     def _initialize(self, path, *, busy_timeout_ms=5000, clock=None, migrations_dir=None):
         self.database = AuthSQLite(path, busy_timeout_ms=busy_timeout_ms)

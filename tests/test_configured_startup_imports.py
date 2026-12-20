@@ -59,6 +59,7 @@ assert '/api/v1/nlp/execution' in paths
 assert '/api/v1/nlp/previews' in paths
 assert '/api/v1/nlp/text-analysis-acquisition/{kind}' in paths
 optional_services = {
+    'app.analytics.nlp_report_read',
     'app.services.nlp_dependencies',
     'app.services.text_analysis_execution',
     'app.services.text_analysis_preview',
@@ -109,3 +110,36 @@ asyncio.run(check())
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+async def test_retained_inbox_opens_before_analytics_import(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from starlette.datastructures import State
+    from app import main
+    from app.persistence import factory, history, deletion_operations
+    from app.services import retention_maintenance
+
+    order = []
+    state = State()
+    state.retained_history_checks = {"analytics-projections.sqlite3": lambda: None}
+    monkeypatch.setattr(main.app, "state", state)
+    for name in ("canonical_store", "bridge_store", "analytics_source"):
+        monkeypatch.setattr(main, name, type(getattr(main, name))("fixture"))
+    monkeypatch.setattr(factory, "open_canonical_history", Mock(return_value=Mock()))
+    monkeypatch.setattr(history.ProjectionRepository, "open_database", Mock())
+    monkeypatch.setattr(factory, "open_bridge_repositories", Mock())
+    deletions = Mock()
+    deletions.pending_accounts.return_value = []
+    monkeypatch.setattr(deletion_operations, "ManagedDeletionOperations", lambda db: deletions)
+    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
+    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    manager = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: []),
+                              start=AsyncMock(side_effect=lambda: order.append("inbox")))
+    monkeypatch.setattr(main, "new_transport", lambda repositories: manager)
+    monkeypatch.setattr(main, "_start_durable_analytics",
+                        AsyncMock(side_effect=lambda *args: order.append("analytics")))
+    await main._start_durable_history(asyncio.Event())
+    deletions.pending_accounts.assert_called_once()
+    assert order == ["inbox", "analytics"]

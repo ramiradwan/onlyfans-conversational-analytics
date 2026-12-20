@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -189,10 +189,13 @@ def open_encrypted_sqlite(
         raise
 
 
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def retention_utc_us(timestamp: str) -> int:
     """Preserve the exact instant, including offsets and fractional seconds."""
-    instant = datetime.fromisoformat(timestamp)
-    return (instant - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    delta = datetime.fromisoformat(timestamp) - _UTC_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:

@@ -94,6 +94,18 @@ def test_current_schema_admission_creates_no_files_or_authority(tmp_path):
     admit_retained_schemas(RetainedState(root, "provisioning", (AUTH.filename,)))
 
 
+def test_retention_index_checks_reuse_epoch_without_rounding():
+    from unittest.mock import patch
+    from app.persistence import database
+
+    with patch.object(database, "datetime", wraps=database.datetime) as clock:
+        assert database.retention_utc_us("1969-12-31T23:59:59.999999Z") == -1
+        assert database.retention_utc_us("1970-01-01T04:30:00.000001+04:30") == 1
+        assert database.retention_utc_us("9999-12-31T23:59:59.999999Z") == 253402300799999999
+        assert clock.fromisoformat.call_count == 3
+        clock.assert_not_called()
+
+
 def test_pending_auth_migration_completes_before_application_construction(tmp_path):
     catalog = tmp_path / "old-catalog"
     catalog.mkdir()
