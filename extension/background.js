@@ -16,7 +16,7 @@ import { createAgentRuntime } from './transport/agent-runtime.mjs';
 import { createObserverSigningProvider } from './runtime/observer-signer.mjs';
 import { AgentWebSocketClient } from './transport/agent-websocket.mjs';
 import { createCompanionClient } from './runtime/companion-client.mjs';
-import { accountDatabaseName } from './transport/indexeddb-ingestion-storage.mjs';
+import { accountDatabaseName } from './transport/indexeddb-ingestion-storage.mts';
 import { CaptureDiagnostics } from './transport/capture-ingestion.mjs';
 import { DeliveryCaptureIngestionService } from './transport/delivery-capture-ingestion.mjs';
 import { createAccountBoundCaptureMessageBridge } from './transport/account-bound-capture-bridge.mjs';

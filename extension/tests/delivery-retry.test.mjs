@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
-import { DeliveryAcceptance } from '../transport/delivery-acceptance-core.mjs';
+import { DeliveryAcceptance } from '../transport/delivery-acceptance-core.mts';
 
 const DELIVERY = Object.freeze({
   type: 'ofca.capture.delivery',
@@ -37,7 +37,7 @@ const CHANGE = Object.freeze({
   },
 });
 
-for (const name of ['durable-outbox.mjs', 'read-only-durable-outbox.mjs']) {
+for (const name of ['durable-outbox.mts', 'read-only-durable-outbox.mts']) {
   const { DurableIngestOutbox } = await import(`../transport/${name}`);
   function harness(storage = new InMemoryIngestionStorage(), now = () => 2_000) {
     const outbox = new DurableIngestOutbox({ storage, creatorAccountId: 'companion-a' });

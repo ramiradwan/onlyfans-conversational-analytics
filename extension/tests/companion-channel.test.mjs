@@ -11,8 +11,8 @@ import { key32 } from '../transport/pairing-contract.mjs';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mjs';
 import { vector, trustSet, fixtureMaterial, fixturePrivateJwk } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { payload as browserPayload } from '../test-fixtures/browser-task.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { fullStatus, surfaceHarness } from './surface-client-fixture.mjs';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 

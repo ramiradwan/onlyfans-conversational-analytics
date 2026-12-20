@@ -1,18 +1,31 @@
 import { mergeObservation } from '../protocol/message-observation.mts';
+import type { CoverageEvidence, RawIngestChange } from '../protocol/read-only-validation.mts';
+import type { ChatMaterial, MessageMaterial } from './ingestion-types.mts';
+
+type MergeResult<T> = { action: 'insert' | 'replace' | 'noop'; value: T };
+type Entity = { kind: 'chat'; id: string; value: ChatMaterial }
+  | { kind: 'message'; id: string; value: MessageMaterial }
+  | { kind: 'coverage_evidence'; id: null; value: CoverageEvidence };
 
 export class InvariantViolation extends Error {
-  constructor(code, detail) {
+  readonly code: string;
+
+  constructor(code: string, detail: string) {
     super(detail);
     this.name = 'InvariantViolation';
     this.code = code;
   }
 }
 
-const clone = (value) => structuredClone(value);
+const clone = <T,>(value: T) => structuredClone(value);
 
-function canonical(value) {
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
-  if (value !== null && typeof value === 'object') {
+  if (isObject(value)) {
     return Object.fromEntries(
       Object.keys(value)
         .filter((key) => !['origin', 'observed_at', 'source_seq'].includes(key))
@@ -23,11 +36,11 @@ function canonical(value) {
   return value;
 }
 
-export function normalizedMaterialEqual(left, right) {
+export function normalizedMaterialEqual(left: unknown, right: unknown) {
   return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
 }
 
-function requireEntityId(entity, key, label) {
+function requireEntityId<Key extends 'chat_id' | 'message_id'>(entity: Record<Key, string>, key: Key, label: string) {
   const value = entity?.[key];
   if (typeof value !== 'string' || value.length === 0) {
     throw new InvariantViolation('invalid_entity', `${label} requires ${key}`);
@@ -35,29 +48,23 @@ function requireEntityId(entity, key, label) {
   return value;
 }
 
-function tombstone(entity, idKey) {
-  return entity?.tombstone === true
-    ? { [idKey]: entity[idKey], tombstone: true }
-    : null;
-}
-
-function messageTombstone(entity, fallbackChatId = null) {
+function messageTombstone(entity: MessageMaterial, fallbackChatId: string | null = null) {
   const messageId = requireEntityId(entity, 'message_id', 'Message tombstone');
   const chatId = entity?.chat_id ?? fallbackChatId;
   if (typeof chatId !== 'string' || chatId.length === 0) {
     throw new InvariantViolation('invalid_entity', `Message tombstone ${messageId} requires chat_id`);
   }
-  return { message_id: messageId, chat_id: chatId, tombstone: true };
+  return { message_id: messageId, chat_id: chatId, tombstone: true } as const;
 }
 
 /**
  * Applies the account-level chat merge contract. The result is deliberately
  * independent of capture origin and transport provenance.
  */
-export function mergeChat(existing, incoming) {
+export function mergeChat(existing: ChatMaterial | null | undefined, incoming: ChatMaterial): MergeResult<ChatMaterial> {
   const incomingId = requireEntityId(incoming, 'chat_id', 'Chat');
   if (existing === null || existing === undefined) {
-    return { action: 'insert', value: clone(tombstone(incoming, 'chat_id') ?? incoming) };
+    return { action: 'insert', value: clone(incoming.tombstone === true ? { chat_id: incomingId, tombstone: true } : incoming) };
   }
   const existingId = requireEntityId(existing, 'chat_id', 'Stored chat');
   if (incomingId !== existingId) {
@@ -98,8 +105,8 @@ export function mergeChat(existing, incoming) {
       `Chat ${incomingId} has conflicting platform identity`,
     );
   }
-  const existingTime = Date.parse(existing.updated_at);
-  const incomingTime = Date.parse(incoming.updated_at);
+  const existingTime = Date.parse(existing.updated_at ?? '');
+  const incomingTime = Date.parse(incoming.updated_at ?? '');
   if (!Number.isFinite(existingTime) || !Number.isFinite(incomingTime)) {
     throw new InvariantViolation('invalid_entity', `Chat ${incomingId} has an invalid updated_at`);
   }
@@ -115,7 +122,7 @@ export function mergeChat(existing, incoming) {
 }
 
 /** Applies the immutable account-level message merge contract. */
-export function mergeMessage(existing, incoming) {
+export function mergeMessage(existing: MessageMaterial | null | undefined, incoming: MessageMaterial): MergeResult<MessageMaterial> {
   const incomingId = requireEntityId(incoming, 'message_id', 'Message');
   if (existing === null || existing === undefined) {
     return {
@@ -174,7 +181,7 @@ export function mergeMessage(existing, incoming) {
   );
 }
 
-export function entityForChange(change) {
+export function entityForChange(change: RawIngestChange): Entity {
   switch (change?.type) {
     case 'chat.upsert':
       return { kind: 'chat', id: change.chat.chat_id, value: change.chat };
@@ -199,6 +206,10 @@ export function entityForChange(change) {
     case 'coverage.observed':
       return { kind: 'coverage_evidence', id: null, value: change.evidence };
     default:
-      throw new InvariantViolation('invalid_change', `Unsupported change ${String(change?.type)}`);
+      throw invalidChange(change);
   }
+}
+
+function invalidChange(change: { type?: unknown }) {
+  return new InvariantViolation('invalid_change', `Unsupported change ${String(change?.type)}`);
 }

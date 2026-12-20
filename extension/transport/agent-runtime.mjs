@@ -4,9 +4,9 @@ import {
   AgentConfigClient,
   AtomicConfigActivator,
 } from './agent-config-client.mjs';
-import { DurableIngestOutbox } from './durable-outbox.mjs';
+import { DurableIngestOutbox } from './durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from './history-coordinator.mjs';
-import { createIndexedDbIngestionStorage } from './indexeddb-ingestion-storage.mjs';
+import { createIndexedDbIngestionStorage } from './indexeddb-ingestion-storage.mts';
 import { createLifecycleStorage } from '../runtime/lifecycle-storage.mjs';
 import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mjs';
 

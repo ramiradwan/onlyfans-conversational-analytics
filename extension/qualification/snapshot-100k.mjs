@@ -11,7 +11,7 @@ import {
   INGESTION_STORES,
   SNAPSHOT_MAX_FRAME_BYTES,
   SNAPSHOT_MAX_RECORDS,
-} from '../transport/read-only-durable-outbox.mjs';
+} from '../transport/read-only-durable-outbox.mts';
 
 const messageCountArgument = process.argv.find((argument) => argument.startsWith('--messages='));
 const MESSAGE_COUNT = messageCountArgument === undefined

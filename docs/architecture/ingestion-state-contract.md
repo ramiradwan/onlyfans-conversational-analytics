@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py extension/transport/durable-outbox.mjs extension/transport/entity-merge.mjs extension/transport/agent-websocket.mjs -->
+<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py extension/transport/durable-outbox.mts extension/transport/entity-merge.mts extension/transport/agent-websocket.mjs -->
 
 # Ingestion state contract
 

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
 import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { DurableIngestOutbox as ReadOnlyDurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { DurableIngestOutbox as ReadOnlyDurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';

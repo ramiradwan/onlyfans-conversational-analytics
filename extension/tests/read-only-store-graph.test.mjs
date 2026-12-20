@@ -11,7 +11,7 @@ import {
 import { calculateConfigDigest } from '../transport/read-only-agent-config-client.mjs';
 import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const EXPECTED_CONFIG_CAPABILITIES = [

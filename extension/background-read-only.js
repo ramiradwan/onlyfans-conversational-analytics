@@ -17,7 +17,7 @@ import { createObserverSigningProvider } from './runtime/observer-signer.mjs';
 import { ReadOnlyAgentWebSocketClient } from './transport/read-only-agent-websocket.mjs';
 import { createCompanionClient } from './runtime/companion-client.mjs';
 import { createProvisioningCompanionGuard } from './runtime/provisioning-companion-guard.mjs';
-import { accountDatabaseName } from './transport/read-only-indexeddb-ingestion-storage.mjs';
+import { accountDatabaseName } from './transport/read-only-indexeddb-ingestion-storage.mts';
 import { CaptureDiagnostics } from './transport/read-only-capture-ingestion.mjs';
 import { DeliveryCaptureIngestionService } from './transport/read-only-delivery-capture-ingestion.mjs';
 import { createAccountBoundCaptureMessageBridge } from './transport/account-bound-capture-bridge.mjs';

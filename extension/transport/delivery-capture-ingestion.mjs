@@ -3,7 +3,7 @@ import {
   captureIsEnabled,
   mapPlatformObservation,
 } from './capture-ingestion.mjs';
-import { DeliveryAcceptance } from './delivery-acceptance-core.mjs';
+import { DeliveryAcceptance } from './delivery-acceptance-core.mts';
 
 function placeholderChatForMessage(change) {
   return {

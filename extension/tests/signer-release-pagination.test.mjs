@@ -5,10 +5,10 @@ import { createSignerReleaseFixture, deferred } from './signer-release-fixture.m
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
 import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
-import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
+import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME, TRAVERSAL_KEY,
   TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS, nativeTraversalBody, traversalConfiguration,
   expectedTraversalMessage } from './signer-traversal-scenario.mjs';

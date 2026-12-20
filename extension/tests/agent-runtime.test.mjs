@@ -6,7 +6,7 @@ import {
   createAccountSigningPersistence,
   createAgentRuntime,
 } from '../transport/agent-runtime.mjs';
-import { INGESTION_STORES } from '../transport/durable-outbox.mjs';
+import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 function fakeTransport() {

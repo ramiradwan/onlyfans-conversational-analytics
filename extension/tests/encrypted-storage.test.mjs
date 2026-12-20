@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { INGESTION_STORES } from '../transport/durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { INGESTION_STORES } from '../transport/durable-outbox.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const KEY_A = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';

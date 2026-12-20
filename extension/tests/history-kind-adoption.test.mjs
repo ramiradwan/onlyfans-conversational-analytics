@@ -7,7 +7,7 @@ import { normalizeSignerMessage as shipped } from '../transport/read-only-signer
 import { normalizeSignerMessage as authoring } from '../transport/signer-normalization.mjs';
 import { normalizeSignerConversation as shippedConversation } from '../transport/read-only-signer-normalization.mjs';
 import { normalizeSignerConversation as authoringConversation } from '../transport/signer-normalization.mjs';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';

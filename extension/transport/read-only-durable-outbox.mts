@@ -3,17 +3,23 @@ import {
   entityForChange,
   mergeChat,
   mergeMessage,
-} from './entity-merge.mjs';
-import { inventoryChatMaterial } from './inventory-chat-normalization.mjs';
+} from './entity-merge.mts';
+import { inventoryChatMaterial } from './inventory-chat-normalization.mts';
+import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mts';
+import type { CoverageEvidence, RawIngestChange } from '../protocol/read-only-validation.mts';
+import type { AgentConfigDocumentResponse } from '../protocol/types.mts';
+import type { CatchupControl, HistoryJob } from './acquisition-types.mts';
+import type {
+  ChatMaterial, CommitPageOptions, DeliveryInput, DeliveryResult, EntityEnvelope, EntityKind, IngestionMeta,
+  IngestionStorage, IngestionTransaction, Material, MessageMaterial, Origin, OutboxItem, SnapshotChunk, SnapshotManifest,
+  SnapshotProgress, SnapshotRecord, TransactionGuard, ValidateAuthorization,
+} from './ingestion-types.mts';
 
-import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mjs';
-
-const clone = (value) => structuredClone(value);
+const clone = <T,>(value: T) => structuredClone(value);
 
 export const INGESTION_STATE_VERSION = 2;
 export const INGESTION_META_KEY = 'state';
 export const APPLIED_CONFIG_KEY = 'active';
-export const COMMAND_STATE_KEY = 'state';
 export const SNAPSHOT_MAX_FRAME_BYTES = 524_288;
 export const SNAPSHOT_TARGET_BYTES = 458_752;
 export const SNAPSHOT_MAX_RECORD_BYTES = 393_216;
@@ -27,7 +33,6 @@ export const INGESTION_STORES = Object.freeze({
   messages: 'messages',
   coverageEvidence: 'coverage_evidence',
   historyJobs: 'history_jobs',
-  commandResults: 'command_results',
   config: 'config',
   deliveryReceipts: 'delivery_receipts',
   snapshotManifests: 'snapshot_manifests',
@@ -36,36 +41,39 @@ export const INGESTION_STORES = Object.freeze({
   credentials: 'credentials',
 });
 
-const ALL_STORES = Object.freeze(Object.values(INGESTION_STORES));
-const SNAPSHOT_KINDS = Object.freeze(['chat', 'message', 'coverage_evidence']);
+const SNAPSHOT_KINDS = Object.freeze(['chat', 'message', 'coverage_evidence'] as const);
 const STORE_FOR_KIND = Object.freeze({
   chat: INGESTION_STORES.chats,
   message: INGESTION_STORES.messages,
   coverage_evidence: INGESTION_STORES.coverageEvidence,
 });
 
-function encodedBytes(value) {
+function encodedBytes(value: unknown) {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
-function stable(value) {
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable);
-  if (value !== null && typeof value === 'object') {
+  if (isObject(value)) {
     return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stable(value[key])]));
   }
   return value;
 }
 
-function exactlyEqual(left, right) {
+function exactlyEqual(left: unknown, right: unknown) {
   return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
 }
 
-function assertNonEmptyString(value, label) {
+function assertNonEmptyString(value: unknown, label: string) {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`${label} is required`);
   return value;
 }
 
-function emptyMeta(creatorAccountId, agentStreamId) {
+function emptyMeta(creatorAccountId: string, agentStreamId: string): IngestionMeta {
   return {
     version: INGESTION_STATE_VERSION,
     creator_account_id: creatorAccountId,
@@ -80,7 +88,7 @@ function emptyMeta(creatorAccountId, agentStreamId) {
   };
 }
 
-function validateMeta(meta, creatorAccountId) {
+function validateMeta(meta: IngestionMeta, creatorAccountId: string) {
   if (
     meta?.version !== INGESTION_STATE_VERSION
     || meta.creator_account_id !== creatorAccountId
@@ -100,15 +108,15 @@ function validateMeta(meta, creatorAccountId) {
   return clone(meta);
 }
 
-function materialFromEnvelope(envelope) {
+function materialFromEnvelope<T extends Material>(envelope: EntityEnvelope<T> | undefined | null): T | null {
   if (envelope === undefined || envelope === null) return null;
-  const material = clone(envelope);
+  const material: T & { last_source_seq?: number; last_origin?: Origin } = clone(envelope);
   delete material.last_source_seq;
   delete material.last_origin;
   return material;
 }
 
-function evidenceKey(evidence) {
+function evidenceKey(evidence: CoverageEvidence) {
   const generation = assertNonEmptyString(evidence?.generation_id, 'Coverage generation_id');
   switch (evidence.type) {
     case 'check.chat_reconciled': return `${generation}:check:chat:${assertNonEmptyString(evidence.chat_id, 'chat_id')}`;
@@ -128,18 +136,19 @@ function evidenceKey(evidence) {
   }
 }
 
-function snapshotOverrideKey(kind, id) {
+function snapshotOverrideKey(kind: EntityKind, id: string) {
   return `${kind}:${id}`;
 }
 
-function snapshotChunkKey(snapshotId, chunkIndex) {
+function snapshotChunkKey(snapshotId: string, chunkIndex: number) {
   return `${snapshotId}:${String(chunkIndex).padStart(8, '0')}`;
 }
 
-function snapshotRecord(kind, envelope) {
-  const material = materialFromEnvelope(envelope);
-  if (kind === 'coverage_evidence') return clone(material.evidence);
-  if (kind === 'chat') {
+function snapshotRecord(envelope: EntityEnvelope): SnapshotRecord {
+  const material = materialFromEnvelope<Material>(envelope);
+  if (material === null) throw new Error('Snapshot record is missing');
+  if ('evidence' in material) return clone(material.evidence);
+  if (!('message_id' in material)) {
     return material.tombstone === true
       ? { tombstone: true, chat_id: material.chat_id }
       : { tombstone: false, chat: material };
@@ -149,7 +158,9 @@ function snapshotRecord(kind, envelope) {
     : { tombstone: false, message: material };
 }
 
-async function preserveSnapshotOverride(tx, meta, kind, id, existing) {
+async function preserveSnapshotOverride(
+  tx: IngestionTransaction, meta: IngestionMeta, kind: EntityKind, id: string, existing: EntityEnvelope | undefined,
+) {
   const pending = meta.pending_snapshot;
   if (
     pending === null
@@ -171,14 +182,10 @@ async function preserveSnapshotOverride(tx, meta, kind, id, existing) {
   }
 }
 
-function countField(kind) {
-  if (kind === 'chat') return 'chats';
-  if (kind === 'message') return 'messages';
-  return 'coverage_evidence';
-}
-
-async function applyCoverageEvidence(tx, meta, change, sourceSeq, origin) {
-  const evidence = clone(change.evidence);
+async function applyCoverageEvidence(
+  tx: IngestionTransaction, meta: IngestionMeta, value: CoverageEvidence, sourceSeq: number, origin: Origin,
+) {
+  const evidence = clone(value);
   const key = evidenceKey(evidence);
   const existing = await tx.get(INGESTION_STORES.coverageEvidence, key);
   if (existing !== undefined) {
@@ -198,17 +205,24 @@ async function applyCoverageEvidence(tx, meta, change, sourceSeq, origin) {
   return { action: 'insert', key };
 }
 
-async function applyEntityChange(tx, meta, change, sourceSeq, origin) {
+async function applyEntityChange(
+  tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange, sourceSeq: number, origin: Origin,
+) {
   const entity = entityForChange(change);
   if (entity.kind === 'coverage_evidence') {
-    return applyCoverageEvidence(tx, meta, change, sourceSeq, origin);
+    return applyCoverageEvidence(tx, meta, entity.value, sourceSeq, origin);
   }
   const storeName = STORE_FOR_KIND[entity.kind];
   const existing = await tx.get(storeName, entity.id);
-  const existingMaterial = materialFromEnvelope(existing);
-  const result = entity.kind === 'chat'
-    ? mergeChat(existingMaterial, entity.value)
-    : mergeMessage(existingMaterial, entity.value);
+  const existingMaterial = materialFromEnvelope<ChatMaterial | MessageMaterial>(existing);
+  let result;
+  if (entity.kind === 'chat') {
+    if (existingMaterial && 'message_id' in existingMaterial) throw new Error('Invalid stored chat');
+    result = mergeChat(existingMaterial, entity.value);
+  } else {
+    if (existingMaterial && !('message_id' in existingMaterial)) throw new Error('Invalid stored message');
+    result = mergeMessage(existingMaterial, entity.value);
+  }
   if (result.action === 'noop') return result;
   await preserveSnapshotOverride(tx, meta, entity.kind, entity.id, existing);
   await tx.put(storeName, {
@@ -216,14 +230,17 @@ async function applyEntityChange(tx, meta, change, sourceSeq, origin) {
     last_source_seq: sourceSeq,
     last_origin: origin,
   });
-  if (existing === undefined) meta.entity_counts[countField(entity.kind)] += 1;
+  if (existing === undefined) meta.entity_counts[storeName] += 1;
   return result;
 }
 
-async function appendChange(tx, meta, change, origin, eventId, checkId = null) {
+async function appendChange(
+  tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange,
+  origin: Origin, eventId: string, checkId: string | null = null,
+): Promise<OutboxItem | null> {
   if (origin === 'passive' && change.type === 'message.upsert') {
     const active = await tx.get(INGESTION_STORES.historyJobs, 'catchup:active');
-    if (active && !['completed', 'abandoned'].includes(active.phase)) {
+    if (active?.kind === 'catchup' && !['completed', 'abandoned'].includes(active.phase)) {
       active.passive_heads ??= {};
       active.passive_heads[change.message.chat_id] = {
         message_id: change.message.message_id, sent_at: change.message.sent_at,
@@ -247,29 +264,56 @@ async function appendChange(tx, meta, change, origin, eventId, checkId = null) {
   return item;
 }
 
-function cloneMetaForWrite(meta) {
+function cloneMetaForWrite(meta: IngestionMeta | undefined) {
+  if (meta === undefined) throw new Error('Stored account-partitioned Agent state is missing');
   const result = clone(meta);
   result.entity_counts ??= { chats: 0, messages: 0, coverage_evidence: 0 };
   return result;
 }
 
+function last<T>(page: T[]): T {
+  const value = page.at(-1);
+  if (value === undefined) throw new Error('Missing ingestion page cursor');
+  return value;
+}
+
+const JOB_IDENTITY_FIELDS = [
+  'job_id', 'generation_id', 'kind', 'conversation_id', 'as_of', 'account_epoch',
+  'creator_account_id', 'authorization_revision', 'authorized_platform_creator_id',
+] as const;
+type JobIdentity = Partial<Record<typeof JOB_IDENTITY_FIELDS[number], string | number>>;
+
+function sameHistoryJob(left: JobIdentity, right: JobIdentity) {
+  return JOB_IDENTITY_FIELDS.every(field => left[field] === right[field]);
+}
+
+export interface OutboxOptions {
+  storage: IngestionStorage;
+  creatorAccountId: string;
+  idFactory?: () => string;
+}
+
 /** Account-partitioned durable truth/outbox and bounded snapshot builder. */
 export class DurableIngestOutbox {
+  readonly creatorAccountId: string;
+  readonly storage: IngestionStorage;
+  readonly idFactory: () => string;
+  meta: IngestionMeta | null = null;
+  private initializing: Promise<Omit<IngestionMeta, 'version'>> | null = null;
+  private writeChain = Promise.resolve();
+  protected invalidated = false;
+
   constructor({
     storage,
     creatorAccountId,
     idFactory = () => crypto.randomUUID(),
-  }) {
+  }: OutboxOptions) {
     if (typeof storage?.runTransaction !== 'function') {
       throw new Error('A transactional durable ingestion storage adapter is required');
     }
     this.creatorAccountId = assertNonEmptyString(creatorAccountId, 'creatorAccountId');
     this.storage = storage;
     this.idFactory = idFactory;
-    this.meta = null;
-    this.initializing = null;
-    this.writeChain = Promise.resolve();
-    this.invalidated = false;
   }
 
   async initialize() {
@@ -313,7 +357,7 @@ export class DurableIngestOutbox {
     return this.identityState();
   }
 
-  async entriesPage(afterSourceSeq = null, limit = SNAPSHOT_MAX_RECORDS) {
+  async entriesPage(afterSourceSeq: number | null = null, limit = SNAPSHOT_MAX_RECORDS) {
     await this.initialize();
     return this.storage.runTransaction(
       'readonly',
@@ -328,16 +372,19 @@ export class DurableIngestOutbox {
   /** Compatibility/testing helper; production transport uses entriesPage. */
   async entries() {
     const values = [];
-    let after = null;
+    let after: number | null = null;
     while (true) {
       const page = await this.entriesPage(after, SNAPSHOT_MAX_RECORDS);
       values.push(...page);
       if (page.length < SNAPSHOT_MAX_RECORDS) return values;
-      after = page.at(-1).source_seq;
+      after = last(page).source_seq;
     }
   }
 
-  async enqueueDelivery({ delivery, change, parentChange = null, payloadDigest, now = Date.now }, guard = {}) {
+  async enqueueDelivery(
+    { delivery, change, parentChange = null, payloadDigest, now = Date.now }: DeliveryInput,
+    guard: TransactionGuard = {},
+  ) {
     const assertCurrent = () => {
       guard.signal?.throwIfAborted();
       guard.assertCurrent?.();
@@ -370,7 +417,7 @@ export class DurableIngestOutbox {
         const parent = parentChange === null ? null
           : await appendChange(tx, meta, parentChange, 'passive', this.idFactory());
         const item = await appendChange(tx, meta, change, 'passive', delivery.delivery_id);
-        const result = {
+        const result: DeliveryResult = {
           ok: true, delivery_id: delivery.delivery_id, accepted: true,
           source_seq: item?.source_seq ?? null, material_transition: parent !== null || item !== null,
         };
@@ -393,7 +440,7 @@ export class DurableIngestOutbox {
     });
   }
 
-  async enqueue(change, eventId = this.idFactory(), origin = 'passive') {
+  async enqueue(change: RawIngestChange, eventId = this.idFactory(), origin: Origin = 'passive') {
     return this.queueMutation(async () => {
       const item = await this.storage.runTransaction(
         'readwrite',
@@ -418,7 +465,9 @@ export class DurableIngestOutbox {
     });
   }
 
-  async enqueueMessageWithParent(messageChange, parentChange, origin = 'passive') {
+  async enqueueMessageWithParent(
+    messageChange: RawIngestChange, parentChange: RawIngestChange, origin: Origin = 'passive',
+  ) {
     if (messageChange?.type !== 'message.upsert' || parentChange?.type !== 'chat.upsert') {
       throw new Error('Dependency-closed capture requires chat.upsert then message.upsert');
     }
@@ -449,21 +498,23 @@ export class DurableIngestOutbox {
       );
       this.meta = clone(committed.meta);
       return {
-        items: [committed.parent, committed.message].filter(Boolean).map(clone),
+        items: [committed.parent, committed.message].filter(item => item !== null).map(clone),
         messageItem: clone(committed.message),
         parentCreated: committed.parent !== null,
       };
     });
   }
 
-  async updateAcquisitionState(work) {
+  async updateAcquisitionState(work: (state: CatchupControl) => unknown) {
     return this.queueMutation(() => this.storage.runTransaction('readwrite',
       [INGESTION_STORES.meta, INGESTION_STORES.historyJobs], async tx => {
         const meta = await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY);
-        const state = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control')
+        if (!meta) throw new Error('Stored account-partitioned Agent state is missing');
+        const state: HistoryJob = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control')
           ?? { job_id: 'catchup:control', kind: 'catchup_control', schema_version: 1,
             account_epoch: meta.account_epoch };
         if (this.invalidated) throw new Error('Account epoch changed');
+        if (state.kind !== 'catchup_control') throw new Error('Invalid acquisition control row');
         state.account_epoch = meta.account_epoch;
         await work(state);
         await tx.put(INGESTION_STORES.historyJobs, state);
@@ -471,7 +522,9 @@ export class DurableIngestOutbox {
       }));
   }
 
-  async saveHistoryJob(job, validateAuthorization = null, guard = {}) {
+  async saveHistoryJob<Job extends HistoryJob>(
+    job: Job, validateAuthorization: ValidateAuthorization | null = null, guard: TransactionGuard = {},
+  ) {
     assertNonEmptyString(job?.job_id, 'history job_id');
     return this.queueMutation(async () => this.storage.runTransaction(
       'readwrite',
@@ -479,11 +532,12 @@ export class DurableIngestOutbox {
       async (tx) => {
         if (validateAuthorization !== null) await validateAuthorization();
         const meta = await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY);
+        if (!meta) throw new Error('Stored account-partitioned Agent state is missing');
         if (job.account_epoch !== meta.account_epoch) throw new Error('History job account epoch is stale');
         if (validateAuthorization !== null) await validateAuthorization();
         const saved = await tx.get(INGESTION_STORES.historyJobs, job.job_id);
         const next = clone(job);
-        if (job.kind === 'catchup' && saved?.check_id === job.check_id) {
+        if (next.kind === 'catchup' && saved?.kind === 'catchup' && saved.check_id === next.check_id) {
           next.passive_heads = { ...next.passive_heads, ...saved.passive_heads };
         }
         await tx.put(INGESTION_STORES.historyJobs, next);
@@ -506,7 +560,7 @@ export class DurableIngestOutbox {
     );
   }
 
-  async historyJobsPage(afterJobId = null, limit = 500) {
+  async historyJobsPage(afterJobId: string | null = null, limit = 500) {
     await this.initialize();
     if (afterJobId !== null && (typeof afterJobId !== 'string' || afterJobId.length === 0)) {
       throw new Error('History job page cursor must be a non-empty job_id or null');
@@ -524,7 +578,7 @@ export class DurableIngestOutbox {
     );
   }
 
-  async historyJob(jobId) {
+  async historyJob(jobId: string) {
     await this.initialize();
     assertNonEmptyString(jobId, 'history job_id');
     return this.storage.runTransaction(
@@ -535,8 +589,8 @@ export class DurableIngestOutbox {
   }
 
   async historyConversationJobsPage(
-    generationId,
-    { afterJobId = null, limit = 500 } = {},
+    generationId: string,
+    { afterJobId = null, limit = 500 }: { afterJobId?: string | null; limit?: number } = {},
   ) {
     await this.initialize();
     const generation = assertNonEmptyString(generationId, 'history generation_id');
@@ -575,16 +629,18 @@ export class DurableIngestOutbox {
     );
   }
 
-  async hasChatOutsideHistoryGeneration(generationId) {
+  async hasChatOutsideHistoryGeneration(generationId: string) {
     await this.initialize();
     const generation = assertNonEmptyString(generationId, 'history generation_id');
     return this.storage.runTransaction(
       'readonly',
       [INGESTION_STORES.chats, INGESTION_STORES.historyJobs],
       async (tx) => {
-        let afterKey = null;
+        let afterKey: string | null = null;
         while (true) {
-          const page = await tx.getPage(INGESTION_STORES.chats, { afterKey, limit: 100 });
+          const page: { key: string; value: EntityEnvelope<ChatMaterial> }[] = await tx.getPage(
+            INGESTION_STORES.chats, { afterKey, limit: 100 },
+          );
           for (const row of page) {
             if (row.value?.tombstone === true) continue;
             const member = await tx.get(
@@ -598,7 +654,7 @@ export class DurableIngestOutbox {
             ) return true;
           }
           if (page.length < 100) return false;
-          afterKey = page.at(-1).key;
+          afterKey = last(page).key;
         }
       },
     );
@@ -611,25 +667,27 @@ export class DurableIngestOutbox {
       [INGESTION_STORES.chats],
       async (tx) => {
         const ids = [];
-        let afterKey = null;
+        let afterKey: string | null = null;
         while (true) {
-          const page = await tx.getPage(INGESTION_STORES.chats, { afterKey, limit: 100 });
+          const page: { key: string; value: EntityEnvelope<ChatMaterial> }[] = await tx.getPage(
+            INGESTION_STORES.chats, { afterKey, limit: 100 },
+          );
           for (const row of page) {
             if (row.value?.tombstone !== true) ids.push(row.key);
           }
           if (page.length < 100) break;
-          afterKey = page.at(-1).key;
+          afterKey = last(page).key;
         }
         return ids;
       },
     );
   }
 
-  async coverageEvidenceForGeneration(generationId) {
+  async coverageEvidenceForGeneration(generationId: string) {
     await this.initialize();
     const prefix = `${generationId}:`;
     const values = [];
-    let after = null;
+    let after: string | null = null;
     while (true) {
       const page = await this.storage.runTransaction(
         'readonly',
@@ -643,7 +701,7 @@ export class DurableIngestOutbox {
         if (String(row.key).startsWith(prefix)) values.push(clone(row.value.evidence));
       }
       if (page.length < 100) return values;
-      after = page.at(-1).key;
+      after = last(page).key;
     }
   }
 
@@ -665,7 +723,7 @@ export class DurableIngestOutbox {
     validateAuthorization = null,
     signal = null,
     assertCurrent = null,
-  }) {
+  }: CommitPageOptions) {
     return this.queueMutation(async () => {
       const result = await this.storage.runTransaction(
         'readwrite',
@@ -690,7 +748,7 @@ export class DurableIngestOutbox {
           for (const change of changes) {
             const prepared = ['inventory', 'catchup'].includes(job.kind) && change.type === 'chat.upsert'
               ? { ...change, chat: inventoryChatMaterial(
-                materialFromEnvelope(await tx.get(INGESTION_STORES.chats, change.chat.chat_id)),
+                materialFromEnvelope<ChatMaterial>(await tx.get(INGESTION_STORES.chats, change.chat.chat_id)),
                 change.chat,
               ) }
               : change;
@@ -711,16 +769,15 @@ export class DurableIngestOutbox {
             if (item !== null) appended.push(item);
           }
           if (this.invalidated) throw new Error('Account partition was invalidated');
-          const nextJob = {
-            ...clone(job),
-            ...clone(jobPatch),
+          const nextJob = clone(job);
+          Object.assign(nextJob, clone(jobPatch), {
             ...(job.kind === 'catchup' ? { final_source_seq: meta.last_source_seq,
               passive_heads: job.passive_heads ?? {} } : {}),
             cursor: nextCursor,
             boundary,
             committed_pages: (job.committed_pages ?? 0) + 1,
             updated_at: new Date().toISOString(),
-          };
+          });
           await tx.put(INGESTION_STORES.historyJobs, nextJob);
           for (const spawned of spawnJobs) {
             if (spawned.account_epoch !== meta.account_epoch) {
@@ -729,9 +786,7 @@ export class DurableIngestOutbox {
             const existingSpawn = await tx.get(INGESTION_STORES.historyJobs, spawned.job_id);
             if (existingSpawn === undefined) {
               await tx.put(INGESTION_STORES.historyJobs, clone(spawned));
-            } else if (['job_id', 'generation_id', 'kind', 'conversation_id', 'as_of',
-              'account_epoch', 'creator_account_id', 'authorization_revision', 'authorized_platform_creator_id']
-              .some((field) => existingSpawn[field] !== spawned[field])) {
+            } else if (!sameHistoryJob(existingSpawn, spawned)) {
               throw new InvariantViolation(
                 'history_job_conflict',
                 `History job ${spawned.job_id} was reused with conflicting state`,
@@ -775,7 +830,7 @@ export class DurableIngestOutbox {
           }
           await tx.clear(INGESTION_STORES.snapshotChunks);
           await tx.clear(INGESTION_STORES.snapshotOverrides);
-          const manifest = {
+          const manifest: SnapshotManifest = {
             snapshot_id: snapshotId,
             through_seq: meta.last_source_seq,
             state: 'building',
@@ -826,28 +881,28 @@ export class DurableIngestOutbox {
           if (manifest.state === 'ready') return { manifest, chunk: null, meta };
 
           const kind = SNAPSHOT_KINDS[manifest.scan_kind_index];
-          const storeName = STORE_FOR_KIND[kind];
+          if (kind === undefined) throw new Error('Invalid snapshot scan position');
           const page = kind === 'coverage_evidence'
             ? await tx.getPageFromIndex(
-                storeName,
+                STORE_FOR_KIND[kind],
                 COVERAGE_SOURCE_SEQUENCE_INDEX,
                 {
-                  afterIndexKey: manifest.scan_after_key,
+                  afterIndexKey: typeof manifest.scan_after_key === 'number' ? manifest.scan_after_key : null,
                   limit: SNAPSHOT_MAX_RECORDS,
                 },
               )
-            : await tx.getPage(storeName, {
-                afterKey: manifest.scan_after_key,
+            : await tx.getPage(STORE_FOR_KIND[kind], {
+                afterKey: typeof manifest.scan_after_key === 'string' ? manifest.scan_after_key : null,
                 limit: SNAPSHOT_MAX_RECORDS,
               });
-          const records = [];
+          const records: SnapshotRecord[] = [];
           let consumedKey = manifest.scan_after_key;
           for (const row of page) {
             const override = await tx.get(
               INGESTION_STORES.snapshotOverrides,
               snapshotOverrideKey(kind, row.key),
             );
-            const scanKey = kind === 'coverage_evidence' ? row.indexKey : row.key;
+            const scanKey = 'indexKey' in row ? row.indexKey : row.key;
             const envelope = override?.snapshot_id === manifest.snapshot_id
               ? override.envelope
               : row.value.last_source_seq <= manifest.through_seq
@@ -857,7 +912,7 @@ export class DurableIngestOutbox {
               consumedKey = scanKey;
               continue;
             }
-            const record = snapshotRecord(kind, envelope);
+            const record = snapshotRecord(envelope);
             if (encodedBytes(record) > SNAPSHOT_MAX_RECORD_BYTES) {
               throw new InvariantViolation(
                 'snapshot_record_oversize',
@@ -872,7 +927,7 @@ export class DurableIngestOutbox {
             consumedKey = scanKey;
           }
 
-          let chunk = null;
+          let chunk: SnapshotChunk | null = null;
           if (records.length > 0) {
             chunk = {
               key: snapshotChunkKey(manifest.snapshot_id, manifest.next_chunk_index),
@@ -883,13 +938,11 @@ export class DurableIngestOutbox {
             };
             await tx.put(INGESTION_STORES.snapshotChunks, chunk);
             manifest.next_chunk_index += 1;
-            manifest.record_counts[countField(kind)] += records.length;
+            manifest.record_counts[STORE_FOR_KIND[kind]] += records.length;
           }
           manifest.scan_after_key = consumedKey;
-          const consumedWholePage = page.length === 0
-            || consumedKey === (
-              kind === 'coverage_evidence' ? page.at(-1)?.indexKey : page.at(-1)?.key
-            );
+          const end = page.at(-1);
+          const consumedWholePage = end === undefined || consumedKey === ('indexKey' in end ? end.indexKey : end.key);
           if (consumedWholePage && page.length < SNAPSHOT_MAX_RECORDS) {
             manifest.scan_kind_index += 1;
             manifest.scan_after_key = null;
@@ -922,9 +975,9 @@ export class DurableIngestOutbox {
   async snapshotBeginFrame() {
     await this.initialize();
     const manifest = await this.currentSnapshotManifest();
-    if (manifest?.state !== 'ready') throw new Error('Snapshot chunks are not finalized');
+    if (manifest?.state !== 'ready' || manifest.chunk_count === null) throw new Error('Snapshot chunks are not finalized');
     return {
-      frame_kind: 'begin',
+      frame_kind: 'begin' as const,
       snapshot_id: manifest.snapshot_id,
       through_seq: manifest.through_seq,
       chunk_count: manifest.chunk_count,
@@ -933,10 +986,10 @@ export class DurableIngestOutbox {
     };
   }
 
-  async snapshotChunkFrame(chunkIndex) {
+  async snapshotChunkFrame(chunkIndex: number) {
     await this.initialize();
     const manifest = await this.currentSnapshotManifest();
-    if (manifest?.state !== 'ready') throw new Error('Snapshot chunks are not finalized');
+    if (manifest?.state !== 'ready' || manifest.chunk_count === null) throw new Error('Snapshot chunks are not finalized');
     const chunk = await this.storage.runTransaction(
       'readonly',
       [INGESTION_STORES.snapshotChunks],
@@ -947,7 +1000,7 @@ export class DurableIngestOutbox {
     );
     if (chunk === undefined) throw new Error(`Snapshot chunk ${chunkIndex} is missing`);
     return {
-      frame_kind: 'chunk',
+      frame_kind: 'chunk' as const,
       snapshot_id: manifest.snapshot_id,
       chunk_index: chunk.chunk_index,
       entity_kind: chunk.entity_kind,
@@ -957,28 +1010,33 @@ export class DurableIngestOutbox {
 
   async snapshotCommitFrame() {
     const manifest = await this.currentSnapshotManifest();
-    if (manifest?.state !== 'ready') throw new Error('Snapshot chunks are not finalized');
+    if (manifest?.state !== 'ready' || manifest.chunk_count === null) throw new Error('Snapshot chunks are not finalized');
     return {
-      frame_kind: 'commit',
+      frame_kind: 'commit' as const,
       snapshot_id: manifest.snapshot_id,
       chunk_count: manifest.chunk_count,
     };
   }
 
   async currentSnapshotManifest() {
-    await this.initialize();
-    if (this.meta.pending_snapshot === null) return null;
+    const { pending_snapshot: pending } = await this.initialize();
+    if (pending === null) return null;
     return this.storage.runTransaction(
       'readonly',
       [INGESTION_STORES.snapshotManifests],
       async (tx) => clone(await tx.get(
         INGESTION_STORES.snapshotManifests,
-        this.meta.pending_snapshot.snapshot_id,
+        pending.snapshot_id,
       )),
     );
   }
 
-  async acknowledge(committedSourceSeq, snapshotId = null, snapshotProgress = null, controls = {}) {
+  async acknowledge(
+    committedSourceSeq: number,
+    snapshotId: string | null = null,
+    snapshotProgress: SnapshotProgress | null = null,
+    controls: TransactionGuard = {},
+  ) {
     return this.queueMutation(async () => {
       const result = await this.storage.runTransaction(
         'readwrite',
@@ -1007,7 +1065,7 @@ export class DurableIngestOutbox {
                 INGESTION_STORES.snapshotManifests,
                 snapshotProgress.snapshot_id,
               );
-              if (manifest?.state !== 'ready' || committedSourceSeq < manifest.through_seq) {
+              if (manifest?.state !== 'ready' || manifest.chunk_count === null || committedSourceSeq < manifest.through_seq) {
                 throw new Error('Snapshot commit acknowledgement does not cover the manifest');
               }
               for (let index = 0; index < manifest.chunk_count; index += 1) {
@@ -1025,14 +1083,16 @@ export class DurableIngestOutbox {
 
           const newCheckpoint = Math.max(meta.acknowledged_source_seq, committedSourceSeq);
           if (snapshotProgress === null || snapshotProgress.committed) {
-            let after = null;
+            let after: number | null = null;
             while (true) {
-              const page = await tx.getPage(INGESTION_STORES.outbox, { afterKey: after, limit: 100 });
+              const page: { key: number; value: OutboxItem }[] = await tx.getPage(
+                INGESTION_STORES.outbox, { afterKey: after, limit: 100 },
+              );
               const removable = page.filter(({ key }) => key <= newCheckpoint);
               for (const row of removable) await tx.delete(INGESTION_STORES.outbox, row.key);
               meta.outbox_count -= removable.length;
-              if (page.length < 100 || page.at(-1).key > newCheckpoint) break;
-              after = page.at(-1).key;
+              if (page.length < 100 || last(page).key > newCheckpoint) break;
+              after = last(page).key;
             }
             meta.acknowledged_source_seq = newCheckpoint;
           }
@@ -1060,7 +1120,7 @@ export class DurableIngestOutbox {
     );
   }
 
-  async saveAppliedConfig(document, controls = {}) {
+  async saveAppliedConfig(document: AgentConfigDocumentResponse, controls: TransactionGuard = {}) {
     return this.queueMutation(async () => {
       const result = await this.storage.runTransaction(
         'readwrite',
@@ -1101,32 +1161,6 @@ export class DurableIngestOutbox {
     });
   }
 
-  async loadCommandState() {
-    await this.initialize();
-    return this.storage.runTransaction(
-      'readonly',
-      [INGESTION_STORES.commandResults],
-      async (tx) => clone((await tx.get(
-        INGESTION_STORES.commandResults,
-        COMMAND_STATE_KEY,
-      ))?.state ?? null),
-    );
-  }
-
-  async saveCommandState(state) {
-    return this.queueMutation(() => this.storage.runTransaction(
-      'readwrite',
-      [INGESTION_STORES.commandResults],
-      async (tx) => {
-        await tx.put(INGESTION_STORES.commandResults, {
-          key: COMMAND_STATE_KEY,
-          state: clone(state),
-        });
-        if (this.invalidated) throw new Error('Account partition was invalidated');
-      },
-    ));
-  }
-
   invalidateAccountEpoch() {
     this.invalidated = true;
     const invalidate = this.writeChain.then(() => this.storage.runTransaction(
@@ -1143,7 +1177,7 @@ export class DurableIngestOutbox {
     return invalidate;
   }
 
-  async queueMutation(operation) {
+  protected async queueMutation<T>(operation: () => Promise<T>) {
     await this.initialize();
     if (this.invalidated) throw new Error('Account partition was invalidated');
     const write = this.writeChain.then(() => {

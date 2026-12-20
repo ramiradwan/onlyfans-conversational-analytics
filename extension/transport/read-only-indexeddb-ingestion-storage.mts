@@ -1,7 +1,8 @@
 import {
   COVERAGE_SOURCE_SEQUENCE_INDEX,
   INGESTION_STORES,
-} from './read-only-durable-outbox.mjs';
+} from './read-only-durable-outbox.mts';
+import type { IngestionRows, IngestionStorage, TransactionGuard } from './ingestion-types.mts';
 import {
   ENCRYPTION_KEY_CHECK_STORE,
   createEncryptedIndexedDbStorage,
@@ -12,7 +13,38 @@ export const LEGACY_INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-rea
 export const INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-encrypted-account-v1';
 export const INGESTION_DATABASE_VERSION = 5;
 
-const STORE_SPECS = Object.freeze({
+type Protection = 'hmac' | 'clear' | 'history-job';
+interface StoreSpec {
+  primaryField: string | null;
+  primaryProtection: Protection;
+  indexes: Readonly<Record<string, Protection>>;
+}
+type Schema = Readonly<Record<string, StoreSpec>>;
+type StoreLayout<Rows> = {
+  [S in keyof Rows]: StoreSpec & {
+    primaryField: S extends 'meta' ? null : keyof Rows[S] & string;
+  };
+};
+type KeyRangeFactory = Pick<typeof IDBKeyRange, 'lowerBound'>;
+export type DatabaseFactory = Pick<IDBFactory, 'open'> & { keyRangeFactory?: KeyRangeFactory };
+type NativeTransaction = IDBTransaction & { __ofca_hold_for_async_work?: () => () => void };
+type StorageMode = 'readonly' | 'readwrite';
+
+export interface StorageOptions {
+  creatorAccountId?: string;
+  installationId?: string;
+  databaseName?: string | null;
+  cryptoApi?: Crypto;
+  keyRangeFactory?: KeyRangeFactory;
+  encryptionKey?: string | Uint8Array | ArrayBuffer;
+  transactionKeepAlive?: boolean;
+}
+
+export type AccountStorage<Rows extends IngestionRows = IngestionRows> =
+  IngestionStorage<Rows> & { readonly databaseName: Promise<string> };
+
+// One layout drives both the on-disk schema and the encryption adapter.
+export const STORE_SPECS = Object.freeze({
   [INGESTION_STORES.meta]: Object.freeze({
     primaryField: null,
     primaryProtection: 'hmac',
@@ -73,9 +105,11 @@ const STORE_SPECS = Object.freeze({
     primaryProtection: 'hmac',
     indexes: Object.freeze({}),
   }),
-});
+} satisfies StoreLayout<IngestionRows>);
 
-export async function accountDatabaseName(creatorAccountId, installationId, cryptoApi = globalThis.crypto) {
+export async function partitionName(
+  prefix: string, creatorAccountId: string | undefined, installationId: string | undefined, cryptoApi = globalThis.crypto,
+) {
   if (typeof creatorAccountId !== 'string' || creatorAccountId.length === 0) {
     throw new Error('creatorAccountId is required for account-partitioned IndexedDB');
   }
@@ -90,18 +124,22 @@ export async function accountDatabaseName(creatorAccountId, installationId, cryp
   const hash = [...new Uint8Array(digest)]
     .map((value) => value.toString(16).padStart(2, '0'))
     .join('');
-  return `${INGESTION_DATABASE_NAME_PREFIX}-${hash}`;
+  return `${prefix}-${hash}`;
 }
 
-function requestResult(request) {
-  return new Promise((resolve, reject) => {
+export function accountDatabaseName(creatorAccountId: string, installationId: string, cryptoApi = globalThis.crypto) {
+  return partitionName(INGESTION_DATABASE_NAME_PREFIX, creatorAccountId, installationId, cryptoApi);
+}
+
+function requestResult<T>(request: IDBRequest<T>) {
+  return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
   });
 }
 
-function openDatabase(indexedDb, databaseName) {
-  return new Promise((resolve, reject) => {
+function openDatabase(indexedDb: DatabaseFactory, databaseName: string, schema: Schema) {
+  return new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDb.open(databaseName, INGESTION_DATABASE_VERSION);
     let settled = false;
 
@@ -110,56 +148,20 @@ function openDatabase(indexedDb, databaseName) {
       if (!database.objectStoreNames.contains(ENCRYPTION_KEY_CHECK_STORE)) {
         database.createObjectStore(ENCRYPTION_KEY_CHECK_STORE);
       }
-      if (!database.objectStoreNames.contains(INGESTION_STORES.meta)) {
-        database.createObjectStore(INGESTION_STORES.meta);
-      }
-      if (!database.objectStoreNames.contains(INGESTION_STORES.outbox)) {
-        database.createObjectStore(INGESTION_STORES.outbox, { keyPath: 'source_seq' });
-      }
-      if (!database.objectStoreNames.contains(INGESTION_STORES.chats)) {
-        database.createObjectStore(INGESTION_STORES.chats, { keyPath: 'chat_id' });
-      }
-      if (!database.objectStoreNames.contains(INGESTION_STORES.messages)) {
-        const messages = database.createObjectStore(
-          INGESTION_STORES.messages,
-          { keyPath: 'message_id' },
-        );
-        messages.createIndex('chat_id', 'chat_id', { unique: false });
-      }
-      let coverageStore;
-      if (!database.objectStoreNames.contains(INGESTION_STORES.coverageEvidence)) {
-        coverageStore = database.createObjectStore(
-          INGESTION_STORES.coverageEvidence,
-          { keyPath: 'evidence_key' },
-        );
-      } else if (event.oldVersion < 3) {
-        coverageStore = request.transaction.objectStore(INGESTION_STORES.coverageEvidence);
-      }
-      if (coverageStore !== undefined) {
-        const indexes = coverageStore.indexNames;
-        if (indexes === undefined || !indexes.contains(COVERAGE_SOURCE_SEQUENCE_INDEX)) {
-          coverageStore.createIndex(
-            COVERAGE_SOURCE_SEQUENCE_INDEX,
-            'last_source_seq',
-            { unique: true },
-          );
+      for (const [name, spec] of Object.entries(schema)) {
+        let store;
+        if (!database.objectStoreNames.contains(name)) {
+          store = database.createObjectStore(name, spec.primaryField === null ? {} : { keyPath: spec.primaryField });
+        } else if (name === INGESTION_STORES.coverageEvidence && event.oldVersion < 3) {
+          if (!request.transaction) throw new Error('Missing IndexedDB upgrade transaction');
+          store = request.transaction.objectStore(name);
+        } else {
+          continue;
         }
-      }
-      if (!database.objectStoreNames.contains(INGESTION_STORES.deliveryReceipts)) {
-        const receipts = database.createObjectStore(INGESTION_STORES.deliveryReceipts, { keyPath: 'delivery_id' });
-        receipts.createIndex('expires_at', 'expires_at', { unique: false });
-      }
-      const keyedStores = [
-        [INGESTION_STORES.historyJobs, 'job_id'],
-        [INGESTION_STORES.config, 'key'],
-        [INGESTION_STORES.snapshotManifests, 'snapshot_id'],
-        [INGESTION_STORES.snapshotChunks, 'key'],
-        [INGESTION_STORES.snapshotOverrides, 'key'],
-        [INGESTION_STORES.credentials, 'key'],
-      ];
-      for (const [storeName, keyPath] of keyedStores) {
-        if (!database.objectStoreNames.contains(storeName)) {
-          database.createObjectStore(storeName, { keyPath });
+        for (const index of Object.keys(spec.indexes)) {
+          if (!store.indexNames.contains(index)) {
+            store.createIndex(index, index, { unique: index === COVERAGE_SOURCE_SEQUENCE_INDEX });
+          }
         }
       }
     };
@@ -188,8 +190,8 @@ function openDatabase(indexedDb, databaseName) {
   });
 }
 
-function transactionCompletion(transaction) {
-  return new Promise((resolve, reject) => {
+function transactionCompletion(transaction: IDBTransaction) {
+  return new Promise<void>((resolve, reject) => {
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(
       transaction.error ?? new Error('IndexedDB transaction was aborted'),
@@ -200,9 +202,31 @@ function transactionCompletion(transaction) {
   });
 }
 
-function transactionHandle(transaction, storeNames, isActive, keyRangeFactory) {
+function cursorPage<T>(
+  request: IDBRequest<IDBCursorWithValue | null>, limit: number,
+  project: (cursor: IDBCursorWithValue) => T, errorMessage: string,
+) {
+  return new Promise<T[]>((resolve, reject) => {
+    const rows: T[] = [];
+    request.onerror = () => reject(request.error ?? new Error(errorMessage));
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor === null || rows.length >= limit) {
+        resolve(rows);
+        return;
+      }
+      rows.push(project(cursor));
+      cursor.continue();
+    };
+  });
+}
+
+// Raw values stay unknown until the encryption adapter authenticates and decodes each record.
+function transactionHandle(
+  transaction: IDBTransaction, storeNames: string[], isActive: () => boolean, keyRangeFactory: KeyRangeFactory,
+) {
   const allowedStores = new Set(storeNames);
-  const objectStore = (storeName) => {
+  const objectStore = (storeName: string) => {
     if (!isActive()) throw new Error('IndexedDB transaction handle is no longer active');
     if (!allowedStores.has(storeName)) {
       throw new Error(`Object store ${storeName} is outside this transaction`);
@@ -211,19 +235,22 @@ function transactionHandle(transaction, storeNames, isActive, keyRangeFactory) {
   };
 
   return Object.freeze({
-    get(storeName, key) {
-      return requestResult(objectStore(storeName).get(key));
+    get(storeName: string, key: IDBValidKey) {
+      return requestResult<unknown>(objectStore(storeName).get(key));
     },
-    getAll(storeName) {
-      return requestResult(objectStore(storeName).getAll());
+    getAll(storeName: string) {
+      return requestResult<unknown[]>(objectStore(storeName).getAll());
     },
-    getAllKeys(storeName) {
+    getAllKeys(storeName: string) {
       return requestResult(objectStore(storeName).getAllKeys());
     },
-    getAllKeysFromIndex(storeName, indexName, key) {
+    getAllKeysFromIndex(storeName: string, indexName: string, key: IDBValidKey) {
       return requestResult(objectStore(storeName).index(indexName).getAllKeys(key));
     },
-    getPage(storeName, { afterKey = null, limit = 100 } = {}) {
+    getPage(
+      storeName: string,
+      { afterKey = null, limit = 100 }: { afterKey?: IDBValidKey | null; limit?: number } = {},
+    ) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
         throw new Error('IndexedDB page limit must be between 1 and 10000');
       }
@@ -231,25 +258,14 @@ function transactionHandle(transaction, storeNames, isActive, keyRangeFactory) {
       const range = afterKey === null
         ? undefined
         : keyRangeFactory.lowerBound(afterKey, true);
-      return new Promise((resolve, reject) => {
-        const rows = [];
-        const request = store.openCursor(range);
-        request.onerror = () => reject(request.error ?? new Error('IndexedDB cursor failed'));
-        request.onsuccess = () => {
-          const cursor = request.result;
-          if (cursor === null || rows.length >= limit) {
-            resolve(rows);
-            return;
-          }
-          rows.push({ key: structuredClone(cursor.primaryKey), value: structuredClone(cursor.value) });
-          cursor.continue();
-        };
-      });
+      return cursorPage(store.openCursor(range), limit, cursor => ({
+        key: structuredClone(cursor.primaryKey),
+        value: structuredClone<unknown>(cursor.value),
+      }), 'IndexedDB cursor failed');
     },
     getPageFromIndex(
-      storeName,
-      indexName,
-      { afterIndexKey = null, limit = 100 } = {},
+      storeName: string, indexName: string,
+      { afterIndexKey = null, limit = 100 }: { afterIndexKey?: IDBValidKey | null; limit?: number } = {},
     ) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
         throw new Error('IndexedDB index page limit must be between 1 and 10000');
@@ -258,33 +274,20 @@ function transactionHandle(transaction, storeNames, isActive, keyRangeFactory) {
       const range = afterIndexKey === null
         ? undefined
         : keyRangeFactory.lowerBound(afterIndexKey, true);
-      return new Promise((resolve, reject) => {
-        const rows = [];
-        const request = index.openCursor(range);
-        request.onerror = () => reject(request.error ?? new Error('IndexedDB index cursor failed'));
-        request.onsuccess = () => {
-          const cursor = request.result;
-          if (cursor === null || rows.length >= limit) {
-            resolve(rows);
-            return;
-          }
-          rows.push({
-            key: structuredClone(cursor.primaryKey),
-            indexKey: structuredClone(cursor.key),
-            value: structuredClone(cursor.value),
-          });
-          cursor.continue();
-        };
-      });
+      return cursorPage(index.openCursor(range), limit, cursor => ({
+        key: structuredClone(cursor.primaryKey),
+        indexKey: structuredClone(cursor.key),
+        value: structuredClone<unknown>(cursor.value),
+      }), 'IndexedDB index cursor failed');
     },
-    put(storeName, value, key = undefined) {
+    put(storeName: string, value: unknown, key?: IDBValidKey) {
       const store = objectStore(storeName);
       return requestResult(key === undefined ? store.put(value) : store.put(value, key));
     },
-    delete(storeName, key) {
+    delete(storeName: string, key: IDBValidKey) {
       return requestResult(objectStore(storeName).delete(key));
     },
-    clear(storeName) {
+    clear(storeName: string) {
       return requestResult(objectStore(storeName).clear());
     },
   });
@@ -295,30 +298,31 @@ function transactionHandle(transaction, storeNames, isActive, keyRangeFactory) {
  * native IndexedDB transaction, and closes the connection, so correctness never depends on a
  * service worker retaining a live connection between wakes.
  */
-function createRawReadOnlyIndexedDbIngestionStorage(
-  indexedDb = globalThis.indexedDB,
+function createRawStorage(
+  indexedDb: DatabaseFactory, prefix: string, schema: Schema,
   {
     creatorAccountId,
     installationId,
     databaseName = null,
     cryptoApi = globalThis.crypto,
-    keyRangeFactory = globalThis.IDBKeyRange,
-  } = {},
+    keyRangeFactory = indexedDb?.keyRangeFactory ?? globalThis.IDBKeyRange,
+  }: StorageOptions,
 ) {
   if (typeof indexedDb?.open !== 'function') throw new Error('IndexedDB is unavailable');
   if (databaseName === null && (typeof creatorAccountId !== 'string' || creatorAccountId.length === 0)) {
     throw new Error('creatorAccountId is required unless an explicit test databaseName is supplied');
   }
-  const ranges = keyRangeFactory ?? {
-    lowerBound: (value, open = false) => ({ __fake_lower_bound: value, __fake_open: open }),
-  };
   const resolvedName = databaseName === null
-    ? accountDatabaseName(creatorAccountId, installationId, cryptoApi)
+    ? partitionName(prefix, creatorAccountId, installationId, cryptoApi)
     : Promise.resolve(databaseName);
 
   return Object.freeze({
     databaseName: resolvedName,
-    async runTransaction(mode, storeNames, work, { signal, assertCurrent } = {}) {
+    async runTransaction<T>(
+      mode: StorageMode, storeNames: string[],
+      work: (handle: ReturnType<typeof transactionHandle>) => Promise<T>,
+      { signal, assertCurrent }: TransactionGuard = {},
+    ) {
       signal?.throwIfAborted();
       assertCurrent?.();
       if (mode !== 'readonly' && mode !== 'readwrite') {
@@ -330,10 +334,10 @@ function createRawReadOnlyIndexedDbIngestionStorage(
       if (typeof work !== 'function') throw new Error('IndexedDB transaction work is required');
 
       const openedName = await resolvedName;
-      const database = await openDatabase(indexedDb, openedName);
+      const database = await openDatabase(indexedDb, openedName, schema);
       let active = true;
-      let transaction;
-      let requests;
+      let transaction: NativeTransaction | undefined;
+      let requests: { handle: ReturnType<typeof transactionHandle>; stop(): void } | undefined;
       const abort = () => {
         try { transaction?.abort(); } catch { /* Already completed. */ }
       };
@@ -350,7 +354,7 @@ function createRawReadOnlyIndexedDbIngestionStorage(
           transaction,
           transactionStores,
           () => active,
-          ranges,
+          keyRangeFactory,
         );
         requests = scheduleIndexedDbRequests(transaction, transactionStores[0], handle);
         let result;
@@ -385,10 +389,9 @@ function createRawReadOnlyIndexedDbIngestionStorage(
   });
 }
 
-export function createReadOnlyIndexedDbIngestionStorage(
-  indexedDb = globalThis.indexedDB,
-  options = {},
-) {
+export function createAccountStorage<Rows extends IngestionRows>(
+  indexedDb: DatabaseFactory, options: StorageOptions, prefix: string, schema: StoreLayout<Rows>,
+): AccountStorage<Rows> {
   const {
     encryptionKey,
     cryptoApi = globalThis.crypto,
@@ -397,12 +400,19 @@ export function createReadOnlyIndexedDbIngestionStorage(
   if (encryptionKey === undefined || encryptionKey === null) {
     throw new Error('Full-mode encryption key is required');
   }
-  const raw = createRawReadOnlyIndexedDbIngestionStorage(indexedDb, options);
+  const raw = createRawStorage(indexedDb, prefix, schema, options);
   return createEncryptedIndexedDbStorage(raw, {
     encryptionKey,
     databaseName: raw.databaseName,
-    storeSpecs: STORE_SPECS,
+    storeSpecs: schema,
     cryptoApi,
     transactionKeepAlive,
   });
+}
+
+export function createReadOnlyIndexedDbIngestionStorage(
+  indexedDb: DatabaseFactory = globalThis.indexedDB,
+  options: StorageOptions = {},
+) {
+  return createAccountStorage<IngestionRows>(indexedDb, options, INGESTION_DATABASE_NAME_PREFIX, STORE_SPECS);
 }

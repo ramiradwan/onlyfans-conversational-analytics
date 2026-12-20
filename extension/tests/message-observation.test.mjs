@@ -5,11 +5,11 @@ import { rawMessage } from '../protocol/read-only-validation.mts';
 import { rawMessage as authoringMessage } from '../protocol/validation.mts';
 import { isAgentToBrainMessage } from '../protocol/read-only.mts';
 import { isAgentToBrainMessage as authoringValid } from '../protocol/index.mts';
-import { mergeMessage } from '../transport/entity-merge.mjs';
+import { mergeMessage } from '../transport/entity-merge.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
 import { mapPlatformObservation as authoringCapture } from '../transport/capture-ingestion.mjs';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
-import { DurableIngestOutbox as AuthoringOutbox } from '../transport/durable-outbox.mjs';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
+import { DurableIngestOutbox as AuthoringOutbox } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 const sent = '2026-01-02T03:04:05.000Z';

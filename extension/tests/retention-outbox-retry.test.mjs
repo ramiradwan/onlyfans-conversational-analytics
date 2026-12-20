@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const ACCOUNT = 'dev-creator-account';

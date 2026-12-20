@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mjs';
@@ -8,7 +8,7 @@ import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-co
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
 import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { ConsentController } from '../runtime/consent-controller.mjs';
 
 const START = Date.parse('2026-09-29T12:00:00Z');
@@ -760,7 +760,7 @@ test('coordinated acquisition preserves a trigger that arrives while acquisition
 
 for (const twin of ['read-only-durable-outbox', 'durable-outbox']) {
   test(`stale job save preserves a passive mover in ${twin}`, async () => {
-    const { DurableIngestOutbox: Outbox } = await import(`../transport/${twin}.mjs`);
+    const { DurableIngestOutbox: Outbox } = await import(`../transport/${twin}.mts`);
     const r = await rig({ Outbox, list: [conversation('101', stamp(-900_001))],
       messages: { '102': [message('live', '102', 1), message('missed', '102')] } });
     const save = r.outbox.saveHistoryJob.bind(r.outbox);

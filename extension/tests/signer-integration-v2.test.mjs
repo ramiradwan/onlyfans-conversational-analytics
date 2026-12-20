@@ -13,10 +13,10 @@ import {
   INGESTION_META_KEY,
   INGESTION_STORES,
   SNAPSHOT_MAX_FRAME_BYTES,
-} from '../transport/durable-outbox.mjs';
+} from '../transport/durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
 import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import {
   normalizeSignerConversation as normalizeReadOnlySignerConversation,
   normalizeSignerMessage as normalizeReadOnlySignerMessage,

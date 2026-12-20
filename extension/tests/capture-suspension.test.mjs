@@ -10,7 +10,7 @@ import {
   CaptureIngestionService,
   createCaptureMessageBridge,
 } from '../transport/capture-ingestion.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const ACCOUNT_ID = 'synthetic-account';

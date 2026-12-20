@@ -1,17 +1,22 @@
-import { CAPTURE_LIMITS } from '../capture/delivery-queue.mjs';
+import { CAPTURE_LIMITS } from '../capture/limits.mjs';
+import type { DeliveryEnvelope, DeliveryInput, DeliveryResult, TransactionGuard } from './ingestion-types.mts';
 
 export const DELIVERY_RECEIPT_SCHEMA = 'ofca-delivery-receipt/v1';
 export const DELIVERY_RECEIPT_RETENTION_MS = 10 * 60_000;
 
-function stable(value) {
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable);
-  if (value !== null && typeof value === 'object') {
+  if (isObject(value)) {
     return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stable(value[key])]));
   }
   return value;
 }
 
-export function assertDeliveryFresh(delivery, now = Date.now()) {
+export function assertDeliveryFresh(delivery: DeliveryEnvelope, now = Date.now()) {
   if (!Number.isSafeInteger(delivery?.created_at_ms)
     || delivery.created_at_ms > now
     || now - delivery.created_at_ms >= CAPTURE_LIMITS.retryWindowMs) {
@@ -19,14 +24,32 @@ export function assertDeliveryFresh(delivery, now = Date.now()) {
   }
 }
 
+interface AcceptancePorts {
+  transport: { flushOutbox(): unknown };
+  outbox: { enqueueDelivery(input: DeliveryInput, guard: TransactionGuard): Promise<DeliveryResult> };
+  now?: () => number;
+  cryptoApi?: Crypto;
+}
+
+export type DeliveryTransport = AcceptancePorts['transport'] & { outbox: AcceptancePorts['outbox'] | null };
+type AcceptanceInput = Pick<DeliveryInput, 'delivery' | 'change' | 'parentChange'> & { guard?: TransactionGuard };
+
 export class DeliveryAcceptance {
-  constructor({ transport, outbox, now = Date.now, cryptoApi = globalThis.crypto }) {
+  readonly transport: AcceptancePorts['transport'];
+  readonly outbox: AcceptancePorts['outbox'];
+  readonly now: () => number;
+  readonly cryptoApi: Crypto;
+
+  constructor({ transport, outbox, now = Date.now, cryptoApi = globalThis.crypto }: AcceptancePorts) {
     if (typeof transport?.flushOutbox !== 'function') throw new Error('Capture transport is required');
     if (typeof outbox?.enqueueDelivery !== 'function') throw new Error('Transactional delivery outbox is required');
-    Object.assign(this, { transport, outbox, now, cryptoApi });
+    this.transport = transport;
+    this.outbox = outbox;
+    this.now = now;
+    this.cryptoApi = cryptoApi;
   }
 
-  async accept({ delivery, change, parentChange = null, guard = {} }) {
+  async accept({ delivery, change, parentChange = null, guard = {} }: AcceptanceInput) {
     guard.signal?.throwIfAborted();
     guard.assertCurrent?.();
     assertDeliveryFresh(delivery, this.now());

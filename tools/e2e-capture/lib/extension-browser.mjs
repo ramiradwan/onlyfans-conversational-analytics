@@ -2,7 +2,7 @@ import { chromium } from '@playwright/test';
 
 // Taken from the shipping module rather than restated, so a rename of the
 // account partition cannot leave this proof matching a name nothing writes.
-import { INGESTION_DATABASE_NAME_PREFIX } from '../../../extension/transport/read-only-indexeddb-ingestion-storage.mjs';
+import { INGESTION_DATABASE_NAME_PREFIX } from '../../../extension/transport/read-only-indexeddb-ingestion-storage.mts';
 import { EXTENSION_DIST } from './paths.mjs';
 
 const RECONCILE_ALARM_NAME = 'ofca-agent-reconcile';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DurableIngestOutbox, INGESTION_STORES } from '../transport/durable-outbox.mjs';
-import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { DurableIngestOutbox, INGESTION_STORES } from '../transport/durable-outbox.mts';
+import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
 import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';

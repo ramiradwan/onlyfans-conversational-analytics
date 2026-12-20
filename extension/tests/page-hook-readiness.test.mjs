@@ -232,7 +232,7 @@ test('own socket echo crosses worker ingestion into the durable outbound outbox'
   assert.equal(h.captures().length, 1);
   const { page_epoch: _epoch, ...observation } = h.captures()[0].observation;
   for (const prefix of ['', 'read-only-']) {
-    const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mjs`);
+    const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mts`);
     const { DeliveryCaptureIngestionService } = await import(`../transport/${prefix}delivery-capture-ingestion.mjs`);
     const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(),
       creatorAccountId: 'synthetic-account' });

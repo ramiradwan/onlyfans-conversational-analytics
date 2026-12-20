@@ -22,7 +22,7 @@ const dispatch = (listener, message) => new Promise((resolve) => {
 });
 
 for (const prefix of ['', 'read-only-']) {
-  const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mjs`);
+  const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mts`);
   const { DeliveryCaptureIngestionService } = await import(`../transport/${prefix}delivery-capture-ingestion.mjs`);
   const { CaptureIngestionService } = await import(`../transport/${prefix}capture-ingestion.mjs`);
   async function harness() {

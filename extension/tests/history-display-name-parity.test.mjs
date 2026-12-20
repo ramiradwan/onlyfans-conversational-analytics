@@ -6,7 +6,7 @@ import { parseTypedResponse } from 'local-authenticated-read-connector/browser-s
 import { normalizeChatRecord } from '../capture/normalization.mjs';
 import { mapPlatformObservation } from '../transport/capture-ingestion.mjs';
 import { mapPlatformObservation as mapReadOnlyPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
-import { mergeChat } from '../transport/entity-merge.mjs';
+import { mergeChat } from '../transport/entity-merge.mts';
 import { normalizeSignerConversation } from '../transport/signer-normalization.mjs';
 import { normalizeSignerConversation as normalizeReadOnlySignerConversation } from '../transport/read-only-signer-normalization.mjs';
 
