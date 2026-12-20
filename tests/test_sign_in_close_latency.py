@@ -1,6 +1,6 @@
 """Sign-in close latency with a healthy wait: Provider admission to the helper frame and to the paired end control."""
 import asyncio
-import time
+from datetime import timedelta
 
 import pytest
 
@@ -11,13 +11,14 @@ from app.onboarding.helper_events import BrowserTaskEventResponse
 from app.onboarding.task_ends import BrowserTaskEnds
 from test_browser_task_ends import ADVERTISEMENT, ends_of, opened
 from test_browser_task_events import Served
-from test_companion_browser_controls import ACCOUNT
+from test_companion_browser_controls import ACCOUNT, Channel
 from test_desktop_authentication import accept, auth  # noqa: F401 - fixture
 from test_desktop_ceremonies import authorized, setup  # noqa: F401 - fixture
 
 pytestmark = [pytest.mark.ci_tier("fast")]
 LATENCY = 0.1
-BUDGET = 0.8
+# The admission frame and two reconciliation reads fit. A fourth wait does not.
+BUDGET = 0.4
 
 
 @pytest.fixture(autouse=True)
@@ -30,11 +31,60 @@ def reset_manager():
     transport_manager.browser_task_advertised = None
 
 
-class Slow:
-    """Every Provider request takes LATENCY before it reaches the scripted client."""
+class VirtualClock:
+    """Advance asyncio timers when only timed or signalled work is pending."""
 
-    def __init__(self, client):
+    def __init__(self, monkeypatch, wall_clock):
+        self.seconds = 0.0
+        self.running = 0
+        self.loop = asyncio.get_running_loop()
+        self.wall_clock = wall_clock
+        self.select = self.loop._selector.select
+        self.to_thread = asyncio.to_thread
+        monkeypatch.setattr(self.loop, "time", lambda: self.seconds)
+        monkeypatch.setattr(self.loop._selector, "select", self.select_ready)
+        monkeypatch.setattr(asyncio, "to_thread", self.offload)
+
+    def select_ready(self, timeout=None):
+        if not timeout:
+            return self.select(timeout)
+        if self.running:
+            # Local thread work takes no virtual time. Its completion wakes the loop.
+            return self.select(None)
+        ready = self.select(0)
+        if not ready:
+            self.seconds += timeout
+            self.wall_clock[0] += timedelta(seconds=timeout)
+        return ready
+
+    async def offload(self, function, /, *args, **kwargs):
+        self.running += 1
+        task = asyncio.create_task(self.to_thread(function, *args, **kwargs))
+        task.add_done_callback(self.finished)
+        return await asyncio.shield(task)
+
+    def finished(self, task):
+        self.running -= 1
+        if not task.cancelled():
+            task.exception()
+
+    def sleep_in_thread(self, delay):
+        async def wait():
+            self.running -= 1
+            try:
+                await asyncio.sleep(delay)
+            finally:
+                self.running += 1
+
+        asyncio.run_coroutine_threadsafe(wait(), self.loop).result()
+
+
+class Slow:
+    """Every provider request takes LATENCY before it reaches the scripted client."""
+
+    def __init__(self, client, clock):
         self._client = client
+        self._clock = clock
 
     def __getattr__(self, name):
         value = getattr(self._client, name)
@@ -42,7 +92,7 @@ class Slow:
             return value
 
         def delayed(*args, **kwargs):
-            time.sleep(LATENCY)
+            self._clock.sleep_in_thread(LATENCY)
             return value(*args, **kwargs)
         return delayed
 
@@ -50,13 +100,15 @@ class Slow:
 class Waits:
     """A held outcome wait. Its first frame and each later frame arrive LATENCY after the server state."""
 
-    def __init__(self):
+    def __init__(self, clock):
+        self.clock = clock
         self.revision = 1
         self.changed = asyncio.Event()
+        self.held = asyncio.Event()
 
     def envelope(self, request, *, before_send):
         before_send()
-        time.sleep(LATENCY)
+        self.clock.sleep_in_thread(LATENCY)
         return request
 
     async def hints(self, envelope):
@@ -64,6 +116,7 @@ class Waits:
         while True:
             if sent == self.revision:
                 self.changed.clear()
+                self.held.set()
                 await self.changed.wait()
             await asyncio.sleep(LATENCY)
             sent = self.revision
@@ -74,19 +127,14 @@ class Waits:
         self.changed.set()
 
 
-async def _until(condition, timeout=2):
-    async with asyncio.timeout(timeout):
-        while not condition():
-            await asyncio.sleep(0.002)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run", range(5))
-async def test_admission_reaches_the_helper_and_the_paired_session_within_budget(auth, run):
-    coordinator, _, authentication, client, _, native, _ = auth
-    authentication.client = Slow(client)
-    authentication.ceremonies.client = Slow(authentication.ceremonies.client)
-    waits = Waits()
+async def test_admission_reaches_the_helper_and_the_paired_session_within_budget(auth, run, monkeypatch):
+    coordinator, _, authentication, client, _, native, wall_clock = auth
+    clock = VirtualClock(monkeypatch, wall_clock)
+    authentication.client = Slow(client, clock)
+    authentication.ceremonies.client = Slow(authentication.ceremonies.client, clock)
+    waits = Waits(clock)
     authentication.waits = waits
     operation, _ = accept(auth)
     identifier = operation["operation_id"]
@@ -112,6 +160,15 @@ async def test_admission_reaches_the_helper_and_the_paired_session_within_budget
     task = coordinator.admissions.task(browser.identifier, generation=browser.generation)
 
     ends = BrowserTaskEnds(coordinator, transport_manager)
+    paired_end = clock.loop.create_future()
+    send = Channel.send
+
+    async def observe_send(channel, value):
+        await send(channel, value)
+        if value.get("action") == "browser.task.end" and not paired_end.done():
+            paired_end.set_result(clock.seconds)
+
+    monkeypatch.setattr(Channel, "send", observe_send)
     channel, session = await opened()
     await session.capabilities(ADVERTISEMENT)
     ends.record(task, transport_manager.browser_task_pairing(ACCOUNT, session.token))
@@ -121,32 +178,28 @@ async def test_admission_reaches_the_helper_and_the_paired_session_within_budget
         event, value = await served.frame()
         assert (event, value["state"]) == ("browser-task", "pending")
         # Startup recovery and the wait's first frame settle before the server admits.
-        await asyncio.sleep(0.5)
-        await _until(lambda: not coordinator._workers)
+        async with asyncio.timeout(5):
+            await waits.held.wait()
+            await coordinator.drain()
         assert ends_of(channel) == []
 
-        loop = asyncio.get_running_loop()
         client.attempts[client.current]["state"] = "admitted"
-        admitted = loop.time()
+        admitted = clock.seconds
         waits.admit()
-        helper_closed = paired_closed = None
 
         async def helper():
-            nonlocal helper_closed
             while True:
-                event, value = await served.frame(timeout=BUDGET * 3)
-                if value.get("state") == "completed":
-                    helper_closed = loop.time() - admitted
-                    return
+                event, value = await served.frame()
+                if (event, value.get("state")) == ("browser-task", "completed"):
+                    return clock.seconds
 
-        async def paired():
-            nonlocal paired_closed
-            await _until(lambda: ends_of(channel), timeout=BUDGET * 3)
-            paired_closed = loop.time() - admitted
-
-        await asyncio.gather(helper(), paired())
-        assert helper_closed < BUDGET, f"helper frame after {helper_closed:.3f} s"
-        assert paired_closed < BUDGET, f"paired end after {paired_closed:.3f} s"
+        async with asyncio.timeout(BUDGET * 3):
+            helper_at, paired_at = await asyncio.gather(helper(), paired_end)
+        helper_closed = round(helper_at - admitted, 6)
+        paired_closed = round(paired_at - admitted, 6)
+        assert max(helper_closed, paired_closed) < BUDGET, (
+            f"helper frame after {helper_closed:.3f} s, paired end after {paired_closed:.3f} s"
+        )
         sent = ends_of(channel)
         assert len(sent) == 1 and (sent[0]["task_id"], sent[0]["admission_generation"]) == (
             task["task_id"], task["admission_generation"])
