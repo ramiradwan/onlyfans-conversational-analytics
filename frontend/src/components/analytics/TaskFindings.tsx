@@ -70,36 +70,41 @@ function CountingLine({ result, task, id, focus }: Scope & { id?: string; focus?
   const dates = dateLine(result);
   const comparison = compareNote(result, task);
   const countId = useId();
+  const partial = task.availability === 'partial' && task.complete_messages > 0;
   const basis = !id && task.complete_messages ? countBasis(result.direction, task) : null;
-  const mode = line?.icon === 'pause' ? 'Paused' : line?.icon === 'clock' ? 'Enabled' : 'Partial';
+  const mode = line?.icon === 'pause' ? 'Paused' : line?.icon === 'clock' ? 'Reading' : partial ? labels.partial : null;
+  const compact = '@container (max-width: 14rem)';
   const full = task.availability === 'current';
   const abbreviateAt = (width: number) => ({
     ['@container (max-width: ' + width + 'rem)']: { fontSize: 0, whiteSpace: 'pre' },
   });
   return <Box sx={{ ...grid, containerType: 'inline-size' }}>
     <Typography component="div" variant="body2" data-visual="counting-line" id={id}
-      sx={{ display: 'flex', alignItems: 'center', gap: 1, fontVariantNumeric: 'tabular-nums',
-        color: line?.icon ? 'text.primary' : 'text.secondary',
-        '@container (max-width: 13rem)': { fontSize: '0.75rem', gap: 0.25 } }}>
-      <Box sx={{ flex: 1, minWidth: 0, '& span': { transitionProperty: 'none' } }}>
+      sx={{ display: 'grid', alignItems: 'center',
+        gridTemplateColumns: 'minmax(0, 1fr) auto 40px',
+        columnGap: partial ? 0.25 : 1, fontVariantNumeric: 'tabular-nums', color: line?.icon ? 'text.primary' : 'text.secondary',
+        '@container (max-width: 19rem)': { fontSize: '0.75rem', columnGap: 0.25 },
+        [compact]: { gridTemplateColumns: 'minmax(0, 1fr) 40px', gridTemplateRows: 'auto 1.25rem' } }}>
+      <Box sx={{ minWidth: 0, '& span': { transitionProperty: 'none' }, [compact]: { gridColumn: '1 / -1' } }}>
         {basis ? <>
           <Box component="span" sx={abbreviateAt(full ? 20 : 29)}>{basis.lead}</Box>
           {basis.amount}
-          <Box component="span" sx={full ? undefined : abbreviateAt(19)}>{basis.unit}</Box>
+          <Box component="span" sx={full ? undefined : abbreviateAt(18)}>{basis.unit}</Box>
           <Box component="span" sx={abbreviateAt(full ? 20 : 24)}>{basis.scope}</Box>
         </> : line?.text}
       </Box>{' '}
       <ButtonBase aria-haspopup="dialog" aria-labelledby={countId} data-dialog-first={focus || undefined}
         onClick={event => setAnchor(event.currentTarget)}
-        sx={{ order: 1, width: 40, height: 40, flex: 'none', borderRadius: '50%', color: 'primary.main', '&:hover': { bgcolor: 'action.hover' } }}>
+        sx={{ gridColumn: 3, gridRow: 1, [compact]: { gridColumn: 2, gridRow: 2 }, width: 40, height: 40,
+          borderRadius: '50%', color: 'primary.main', '&:hover': { bgcolor: 'action.hover' } }}>
         <InfoOutlined aria-hidden sx={{ fontSize: 20 }} />
         <span hidden id={countId}>{labels.count}</span>
       </ButtonBase>
-      {line?.icon && <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, width: '4.5rem', typography: 'caption',
-        '@container (max-width: 14rem)': { width: 20 } }}>
-        <Icon aria-hidden sx={{ fontSize: 20 }} />
-        <Box component="span" sx={{ '@container (max-width: 14rem)': visuallyHidden }}>{mode}</Box>
-        {line.status && <Box component="span" sx={visuallyHidden}>{line.status}</Box>}
+      {mode && <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, minWidth: '5rem',
+        typography: 'caption', whiteSpace: 'nowrap', [compact]: { gridColumn: 1, gridRow: 2 } }}>
+        <Icon aria-hidden sx={{ fontSize: '1.25rem' }} />
+        <span>{mode}</span>
+        {line?.status && <Box component="span" sx={visuallyHidden}>{line.status}</Box>}
       </Box>}
     </Typography>
     <Popover anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
@@ -284,6 +289,10 @@ function FindingsSummary({ result, title, first, updating, changing, selected, c
   const rows = rankRows(task).slice(0, CARD_ROWS);
   const action = task.complete_messages > 0;
   const answer = headline(result, task);
+  const titleLayout = rows.length > 0 && headline(result, task, false).length < 28 ? {
+    maxWidth: '8em',
+    '@container (max-width: 20rem)': { maxWidth: 'max(4em, 70%)' },
+  } : {};
   return <>
     <FindingsCard title={title} first={first} updating={updating} rows={(rows.length > 0 || action) && <Stack spacing={2.5} aria-hidden={changing} inert={changing}
       sx={{ minWidth: 0, ...(changing && { '&& button': loadingBlock }) }}>
@@ -296,9 +305,9 @@ function FindingsSummary({ result, title, first, updating, changing, selected, c
       <Box aria-hidden={changing} inert={changing} sx={changing ? { '&& h3, && [data-visual="counting-line"]': loadingBlock } : {}}>
         <Box sx={{ ...grid, mb: 1.5 }}>
           <Box component="h3" className="onboarding-surface-title" data-visual="findings-headline"
-            sx={{ ...cell, ...(rows.length > 0 && answer.length < 28 && { '@container (max-width: 797px)': { maxWidth: '8em' } }) }}>{answer}</Box>
+            sx={{ ...cell, ...titleLayout }}>{answer}</Box>
           {!!rows.length && task.availability !== 'pending' &&
-            <Box className="onboarding-surface-title" data-findings-reserve aria-hidden sx={{ ...cell, visibility: 'hidden' }}>
+            <Box className="onboarding-surface-title" data-findings-reserve aria-hidden sx={{ ...cell, ...titleLayout, visibility: 'hidden' }}>
               {headline(result, task, true)}
             </Box>}
         </Box>

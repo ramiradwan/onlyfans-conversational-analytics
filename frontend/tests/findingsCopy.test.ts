@@ -20,7 +20,7 @@ describe('Topics honesty', () => {
   it('01 distinguishes unfinished and incomplete reads from complete reads', () => {
     const { result, task } = sample();
     expect(countingLine(result, task)).toEqual({
-      icon: 'clock', text: 'Based on 2 of 7 messages from fans.', status: 'Reading was enabled. To pause it, go to Settings.',
+      icon: 'clock', text: 'Based on 2 of 7 messages from fans.', status: 'To pause reading, go to Settings.',
     });
     task.availability = 'partial';
     expect(countingLine(result, task)).toEqual({ icon: 'info', text: 'Based on 2 of 7 messages from fans.' });

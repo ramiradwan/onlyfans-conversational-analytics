@@ -290,6 +290,25 @@ describe('TaskFindings', () => {
     expect(store.getState().result?.category_filter).toBeNull();
   });
 
+  it.each([
+    ['reading', 412, 'Reading'], ['paused', 412, 'Paused'], ['partly', 1180, 'Partly read'],
+  ] as const)('keeps the %s status alongside the count at 320 px with double text', async (scenario, count, word) => {
+    setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
+    const card = await screen.findByRole('region', { name: 'Your first insights are ready' });
+    const line = card.querySelector<HTMLElement>('[data-visual="counting-line"]')!;
+    expect(line.textContent).toContain(formatCount(count) + ' of ' + formatCount(1284));
+    const label = within(line).getByText(word);
+    expect(label.closest('[hidden], [aria-hidden="true"]')).toBeNull();
+    expect(line.textContent).not.toMatch(/Enabled|Partial/i);
+    const rules = Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules));
+    const styles = (element: Element) => rules.filter(rule =>
+      Array.from(element.classList).some(name => rule.cssText.includes('.' + name + ' '))).map(rule => rule.cssText).join(' ');
+    expect(styles(label)).not.toMatch(/clip(-path)?:|display:\s*none|visibility:\s*hidden|font-size:\s*0[; ]/);
+    const icon = label.parentElement!.querySelector('svg')!;
+    expect(styles(icon)).toMatch(/font-size:\s*[\d.]+(?:r?em)\b/);
+    expect(styles(icon)).not.toMatch(/font-size:\s*\d+px/);
+  });
+
   it.each(['normal', 'reading', 'partly', 'paused'])('explains the %s count and reading status from the same control', async scenario => {
     setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
     const button = await screen.findByRole('button', { name: 'How this is counted' });
@@ -314,7 +333,7 @@ describe('TaskFindings', () => {
     for (const scope of [replacement, baseline]) {
       h.rerender(scope);
       await waitFor(() => expect(store.getState().result?.publication.publication_id).toBe(scope.publication_id));
-      const status = screen.getByText(scope === replacement ? /Reading was paused/ : /Reading was enabled/);
+      const status = screen.getByText(scope === replacement ? /Reading was paused/ : /To pause reading/);
       expect(link.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(screen.getByRole('button', { name: /^Custom requests/ })).toBe(row);
       expect(screen.getByRole('button', { name: 'Show phrases' })).toBe(phrases);

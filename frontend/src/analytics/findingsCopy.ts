@@ -100,7 +100,7 @@ export function countingLine({ direction, processing_mode }: FindingsResponse, t
       : paused ? 'No messages have been read in full yet.' : 'Messages are still being found.';
   const status = paused
     ? c ? 'Reading was paused. To read the rest, go to Settings.' : 'Reading was paused. To read them, go to Settings.'
-    : 'Reading was enabled. To pause it, go to Settings.';
+    : 'To pause reading, go to Settings.';
   return { icon: paused ? 'pause' : 'clock', text, status };
 }
 
