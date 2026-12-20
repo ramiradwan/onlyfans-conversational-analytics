@@ -21,7 +21,7 @@ test('the browser keeps six stable script names and a read-only service worker',
 for (const [output, entry] of Object.entries(BROWSER_ENTRIES)) {
   test(`${output} applies the same module boundaries to mixed JS and TS sources`, () => {
     const common = ['capture/limits.js', 'contracts/capabilities.mts', 'protocol/read-only.ts',
-      'transport/agent-runtime-core.mjs', 'transport/read-only-agent-runtime.mjs', '../shared/browser-tasks/wire.mjs'];
+      'transport/agent-runtime-core.mts', 'transport/read-only-agent-runtime.mts', '../shared/browser-tasks/wire.mjs'];
     const mandatory = [entry, ...(required[output] ?? [])];
     const inputs = [...mandatory, ...common];
     const sources = auditBrowserGraph(output, inputs.map(name => name.replaceAll('/', '\\')));

@@ -3,9 +3,9 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { createChromeBrowserSigningProvider } from 'local-authenticated-read-connector/browser-signing';
 
-import { createLazyAccountSigner } from '../transport/agent-runtime-core.mjs';
-import { createAgentRuntime } from '../transport/agent-runtime.mjs';
-import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mjs';
+import { createLazyAccountSigner } from '../transport/agent-runtime-core.mts';
+import { createAgentRuntime } from '../transport/agent-runtime.mts';
+import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
 

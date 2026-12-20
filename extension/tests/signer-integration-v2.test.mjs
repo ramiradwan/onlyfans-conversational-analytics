@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import {
@@ -15,12 +14,7 @@ import {
   SNAPSHOT_MAX_FRAME_BYTES,
 } from '../transport/durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
-import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
-import {
-  normalizeSignerConversation as normalizeReadOnlySignerConversation,
-  normalizeSignerMessage as normalizeReadOnlySignerMessage,
-} from '../transport/read-only-signer-normalization.mts';
 import {
   normalizeSignerConversation,
   normalizeSignerMessage,
@@ -29,10 +23,6 @@ import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 const ACCOUNT = 'creator-account-1';
-const COORDINATOR_VARIANTS = [
-  { name: 'authoring coordinator', Coordinator: HistoryAcquisitionCoordinator },
-  { name: 'shipped read-only coordinator', Coordinator: ReadOnlyHistoryAcquisitionCoordinator },
-];
 let idSequence = 0;
 const id = () => `10000000-0000-4000-8000-${String(++idSequence).padStart(12, '0')}`;
 const chat = (overrides = {}) => ({
@@ -668,93 +658,89 @@ function authorizedConfiguration(enabled = true, overrides = {}) {
 }
 
 test('history bootstrap failure stays visible through retry and clears only after recovery', async (t) => {
-  for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
-    for (const [failure, expected] of [
-      ['browser_unavailable', 'history_unavailable'],
-      ['account_mismatch', 'identity_required'],
-      ['packaged_rule_invalid', 'software_update_required'],
-      ['parameter_engine_unsupported', 'software_update_required'],
-      ['parameter_publication_expired', 'history_dependency_wait'],
-      ['private-error-marker', 'history_unavailable'],
-    ]) await t.test(`${name}: ${failure}`, async () => {
-      const durable = outbox();
-      const state = await durable.initialize();
-      let clock = 0, attempt = 0, releaseIdentity;
-      let config = authorizedConfiguration();
-      const coordinator = new Coordinator({
-        outbox: durable, idFactory: id, clock: () => clock,
-        configuration: () => config,
-        session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
-        signer: { async read(request) {
-          if (request.operation === 'identity') {
-            if (attempt++ === 0) throw Object.assign(new Error('private-message-marker'), { code: failure });
-            await new Promise((resolve) => { releaseIdentity = resolve; });
-            return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
-          }
-          return { operation: 'conversations', success: true,
-            data: { items: [], continuation: null, boundary: 'inventory_end' } };
-        } },
-      });
-      await assert.rejects(coordinator.wake());
-      assert.deepEqual((await durable.historyJobs()).filter((job) => job.kind === 'inventory'), []);
-      assert.equal(coordinator.historyErrorCode(), expected);
-      assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
-      assert.equal(coordinator.historyErrorCode(), expected);
-      config = authorizedConfiguration(true, { consent_revision: 'different-consent' });
-      assert.equal(coordinator.historyErrorCode(), null, 'failure belongs to its original authorization');
-      config = authorizedConfiguration();
-      clock = 3_000;
-      const retry = coordinator.wake();
-      while (releaseIdentity === undefined) await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(coordinator.historyErrorCode(), expected, 'starting a retry is not recovery');
-      releaseIdentity();
-      await retry;
-      assert.equal(coordinator.historyErrorCode(), null);
-      assert.doesNotMatch(JSON.stringify(await durable.historyJobs()), /private-.*-marker/);
+  for (const [failure, expected] of [
+    ['browser_unavailable', 'history_unavailable'],
+    ['account_mismatch', 'identity_required'],
+    ['packaged_rule_invalid', 'software_update_required'],
+    ['parameter_engine_unsupported', 'software_update_required'],
+    ['parameter_publication_expired', 'history_dependency_wait'],
+    ['private-error-marker', 'history_unavailable'],
+  ]) await t.test(failure, async () => {
+    const durable = outbox();
+    const state = await durable.initialize();
+    let clock = 0, attempt = 0, releaseIdentity;
+    let config = authorizedConfiguration();
+    const coordinator = new HistoryAcquisitionCoordinator({
+      outbox: durable, idFactory: id, clock: () => clock,
+      configuration: () => config,
+      session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
+      signer: { async read(request) {
+        if (request.operation === 'identity') {
+          if (attempt++ === 0) throw Object.assign(new Error('private-message-marker'), { code: failure });
+          await new Promise((resolve) => { releaseIdentity = resolve; });
+          return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
+        }
+        return { operation: 'conversations', success: true,
+          data: { items: [], continuation: null, boundary: 'inventory_end' } };
+      } },
     });
-  }
+    await assert.rejects(coordinator.wake());
+    assert.deepEqual((await durable.historyJobs()).filter((job) => job.kind === 'inventory'), []);
+    assert.equal(coordinator.historyErrorCode(), expected);
+    assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
+    assert.equal(coordinator.historyErrorCode(), expected);
+    config = authorizedConfiguration(true, { consent_revision: 'different-consent' });
+    assert.equal(coordinator.historyErrorCode(), null, 'failure belongs to its original authorization');
+    config = authorizedConfiguration();
+    clock = 3_000;
+    const retry = coordinator.wake();
+    while (releaseIdentity === undefined) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(coordinator.historyErrorCode(), expected, 'starting a retry is not recovery');
+    releaseIdentity();
+    await retry;
+    assert.equal(coordinator.historyErrorCode(), null);
+    assert.doesNotMatch(JSON.stringify(await durable.historyJobs()), /private-.*-marker/);
+  });
 });
 
 test('history bootstrap health distinguishes deadlines from cancelled or stale work', async (t) => {
-  for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
-    for (const action of ['deadline', 'cancel', 'stop', 'consent-change', 'session-loss']) {
-      await t.test(`${name}: ${action}`, async () => {
-        const durable = outbox();
-        const state = await durable.initialize();
-        let config = authorizedConfiguration();
-        let session = { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch };
-        let resolveIdentity, rejectIdentity, expire;
-        const coordinator = new Coordinator({
-          outbox: durable, idFactory: id,
-          configuration: () => config, session: () => session,
-          setTimeoutImpl(handler) { expire = handler; return 1; },
-          clearTimeoutImpl() {},
-          signer: { read() {
-            return new Promise((resolve, reject) => { resolveIdentity = resolve; rejectIdentity = reject; });
-          } },
-        });
-        const running = coordinator.wake();
-        while (resolveIdentity === undefined) await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(coordinator.historyErrorCode(), null);
-        if (action === 'deadline') expire();
-        else if (action === 'cancel') coordinator.cancelCurrent();
-        else if (action === 'stop') coordinator.stop();
-        else {
-          if (action === 'consent-change') config = authorizedConfiguration(true, { consent_revision: 'changed-consent' });
-          else session = null;
-          rejectIdentity(Object.assign(new Error('private-message-marker'), { code: 'browser_unavailable' }));
-        }
-        await assert.rejects(running);
-        assert.equal(coordinator.historyErrorCode(), action === 'deadline' ? 'history_unavailable' : null);
-        resolveIdentity({ operation: 'identity', success: true, data: { id: 'creator-platform-1' } });
-        await new Promise((resolve) => setImmediate(resolve));
-        config = authorizedConfiguration();
-        session = { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch };
-        assert.equal(coordinator.historyErrorCode(), action === 'deadline' ? 'history_unavailable' : null);
-        assert.deepEqual((await durable.historyJobs()).filter((job) => job.kind === 'inventory'), []);
-        assert.deepEqual(await durable.entries(), []);
+  for (const action of ['deadline', 'cancel', 'stop', 'consent-change', 'session-loss']) {
+    await t.test(action, async () => {
+      const durable = outbox();
+      const state = await durable.initialize();
+      let config = authorizedConfiguration();
+      let session = { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch };
+      let resolveIdentity, rejectIdentity, expire;
+      const coordinator = new HistoryAcquisitionCoordinator({
+        outbox: durable, idFactory: id,
+        configuration: () => config, session: () => session,
+        setTimeoutImpl(handler) { expire = handler; return 1; },
+        clearTimeoutImpl() {},
+        signer: { read() {
+          return new Promise((resolve, reject) => { resolveIdentity = resolve; rejectIdentity = reject; });
+        } },
       });
-    }
+      const running = coordinator.wake();
+      while (resolveIdentity === undefined) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(coordinator.historyErrorCode(), null);
+      if (action === 'deadline') expire();
+      else if (action === 'cancel') coordinator.cancelCurrent();
+      else if (action === 'stop') coordinator.stop();
+      else {
+        if (action === 'consent-change') config = authorizedConfiguration(true, { consent_revision: 'changed-consent' });
+        else session = null;
+        rejectIdentity(Object.assign(new Error('private-message-marker'), { code: 'browser_unavailable' }));
+      }
+      await assert.rejects(running);
+      assert.equal(coordinator.historyErrorCode(), action === 'deadline' ? 'history_unavailable' : null);
+      resolveIdentity({ operation: 'identity', success: true, data: { id: 'creator-platform-1' } });
+      await new Promise((resolve) => setImmediate(resolve));
+      config = authorizedConfiguration();
+      session = { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch };
+      assert.equal(coordinator.historyErrorCode(), action === 'deadline' ? 'history_unavailable' : null);
+      assert.deepEqual((await durable.historyJobs()).filter((job) => job.kind === 'inventory'), []);
+      assert.deepEqual(await durable.entries(), []);
+    });
   }
 });
 
@@ -921,52 +907,50 @@ test('history commit rechecks consent and account epoch after the signed page re
   }
 });
 
-for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
-  test(`${name}: paused policy survives reconstruction and an immediate resume fences stale delivery`, async () => {
-    const durable = outbox();
-    const state = await durable.initialize();
-    let enabled = false, finish;
-    const calls = [];
-    const build = () => new Coordinator({
-      outbox: durable, idFactory: id,
-      configuration: () => authorizedConfiguration(enabled),
-      session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
-      signer: {
-        pause() { this.paused = true; calls.push('pause'); },
-        resume() { this.paused = false; calls.push('resume'); },
-        async read({ operation }) {
-          assert.equal(this.paused, false);
-          calls.push(operation);
-          if (operation === 'identity') return { success: true, operation, data: { id: 'creator-platform-1' } };
-          if (!finish) await new Promise(resolve => { finish = resolve; });
-          return { success: true, operation, data: { items: [], continuation: null, boundary: 'inventory_end' } };
-        },
+test('paused policy survives reconstruction and an immediate resume fences stale delivery', async () => {
+  const durable = outbox();
+  const state = await durable.initialize();
+  let enabled = false, finish;
+  const calls = [];
+  const build = () => new HistoryAcquisitionCoordinator({
+    outbox: durable, idFactory: id,
+    configuration: () => authorizedConfiguration(enabled),
+    session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
+    signer: {
+      pause() { this.paused = true; calls.push('pause'); },
+      resume() { this.paused = false; calls.push('resume'); },
+      async read({ operation }) {
+        assert.equal(this.paused, false);
+        calls.push(operation);
+        if (operation === 'identity') return { success: true, operation, data: { id: 'creator-platform-1' } };
+        if (!finish) await new Promise(resolve => { finish = resolve; });
+        return { success: true, operation, data: { items: [], continuation: null, boundary: 'inventory_end' } };
       },
-    });
-    const old = build();
-    await old.wake();
-    old.stop();
-    const coordinator = build();
-    await coordinator.wake();
-    await coordinator.wake();
-    assert.deepEqual(calls, ['pause', 'pause', 'pause']);
-    enabled = true;
-    const stale = assert.rejects(coordinator.wake(), { code: 'operator_paused' });
-    while (!finish) await new Promise(resolve => setImmediate(resolve));
-    enabled = false;
-    coordinator.syncHistoryPolicy();
-    enabled = true;
-    const fresh = coordinator.wake();
-    finish();
-    await stale;
-    assert.equal((await fresh).pages, 1);
-    assert.deepEqual(calls.slice(3), ['resume', 'identity', 'conversations', 'pause', 'resume', 'conversations']);
-    const ended = (await durable.entries()).filter(entry => entry.change.evidence?.type === 'inventory.ended');
-    assert.equal(ended.length, 1);
-    assert.equal(coordinator.failureStreak, 0);
-    coordinator.stop();
+    },
   });
-}
+  const old = build();
+  await old.wake();
+  old.stop();
+  const coordinator = build();
+  await coordinator.wake();
+  await coordinator.wake();
+  assert.deepEqual(calls, ['pause', 'pause', 'pause']);
+  enabled = true;
+  const stale = assert.rejects(coordinator.wake(), { code: 'operator_paused' });
+  while (!finish) await new Promise(resolve => setImmediate(resolve));
+  enabled = false;
+  coordinator.syncHistoryPolicy();
+  enabled = true;
+  const fresh = coordinator.wake();
+  finish();
+  await stale;
+  assert.equal((await fresh).pages, 1);
+  assert.deepEqual(calls.slice(3), ['resume', 'identity', 'conversations', 'pause', 'resume', 'conversations']);
+  const ended = (await durable.entries()).filter(entry => entry.change.evidence?.type === 'inventory.ended');
+  assert.equal(ended.length, 1);
+  assert.equal(coordinator.failureStreak, 0);
+  coordinator.stop();
+});
 
 test('pause aborts the in-flight signer and a late page cannot commit or consume retry budget', async () => {
   const durable = outbox();
@@ -1024,196 +1008,166 @@ test('pause aborts the in-flight signer and a late page cannot commit or consume
   assert.equal(inventory.cursor, null);
 });
 
-test('coordinator deadline arming, backoff, and fence apply to both modules', async (t) => {
-  for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
-    await t.test(name, async () => {
-      const durable = outbox();
-      const state = await durable.initialize();
-      const timers = [];
-      let clock = 0;
-      let resolveLatePage;
-      let conversationReads = 0;
-      const signer = {
-        async read(request) {
-          if (request.operation === 'identity') {
-            return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
-          }
-          conversationReads += 1;
-          if (conversationReads === 1) {
-            return new Promise((resolve) => { resolveLatePage = resolve; });
-          }
-          return {
-            operation: 'conversations',
-            success: true,
-            data: { items: [], continuation: null, boundary: 'inventory_end' },
-          };
-        },
-      };
-      const coordinator = new Coordinator({
-        outbox: durable,
-        signer,
-        idFactory: id,
-        now: () => '2026-07-19T09:00:00Z',
-        configuration: () => authorizedConfiguration(true),
-        session: () => ({
-          creator_account_id: ACCOUNT,
-          applied_config_revision: 'config-1',
-          account_epoch: state.account_epoch,
-        }),
-        setTimeoutImpl(handler, delay) {
-          const timer = { handler, delay, cleared: false };
-          timers.push(timer);
-          return timer;
-        },
-        clearTimeoutImpl(timer) { timer.cleared = true; },
-        clock: () => clock,
-      });
-
-      const abandoned = coordinator.wake();
-      while (resolveLatePage === undefined) await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(timers[0].delay, 20_000, 'deadline must arm at the signer bound');
-      timers[0].handler();
-      const settlement = await Promise.race([
-        abandoned.then(() => 'resolved', () => 'rejected'),
-        new Promise((resolve) => setImmediate(() => resolve('pending'))),
-      ]);
-      assert.equal(settlement, 'rejected', 'deadline abort must settle a pending signer read');
-      await assert.rejects(abandoned, (error) => error?.name === 'AbortError');
-      const entriesBeforeLateCompletion = (await durable.entries()).length;
-
-      resolveLatePage({
+test('the history deadline fences a late page and defers the next attempt', async () => {
+  const durable = outbox();
+  const state = await durable.initialize();
+  const timers = [];
+  let clock = 0;
+  let resolveLatePage;
+  let conversationReads = 0;
+  const signer = {
+    async read(request) {
+      if (request.operation === 'identity') {
+        return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
+      }
+      conversationReads += 1;
+      if (conversationReads === 1) {
+        return new Promise((resolve) => { resolveLatePage = resolve; });
+      }
+      return {
         operation: 'conversations',
         success: true,
-        data: { items: [{ id: 'late-chat' }], continuation: null, boundary: 'inventory_end' },
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(
-        (await durable.entries()).length,
-        entriesBeforeLateCompletion,
-        'late signer result must not re-enter the abandoned run',
-      );
-
-      assert.deepEqual(
-        await coordinator.wake(),
-        { status: 'deferred', pages: 0 },
-        'deadline failure must back off the next wake',
-      );
-      clock = 3_000;
-      assert.deepEqual(
-        await coordinator.wake(),
-        { status: 'progressed', pages: 1 },
-        'deadline backoff must release at three seconds',
-      );
-      assert.equal(conversationReads, 2, 'released wake must make one replacement signer read');
-    });
-  }
-});
-
-test('session loss during cold history bootstrap backs off despite disabled wakes and fresh sessions', async (t) => {
-  for (const { name, Coordinator } of COORDINATOR_VARIANTS) await t.test(name, async () => {
-    const durable = outbox();
-    const state = await durable.initialize();
-    let time = 0, reads = 0, session = true;
-    const coordinator = new Coordinator({ outbox: durable, idFactory: id,
-      configuration: () => authorizedConfiguration(true),
-      session: () => session ? { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch } : null,
-      clock: () => time,
-      signer: { read() { reads += 1; return new Promise(() => {}); } },
-    });
-    for (const delay of [3_000, 6_000, 12_000, 24_000, 48_000, 60_000]) {
-      const expected = reads + 1;
-      const running = coordinator.wake();
-      while (reads !== expected) await new Promise((resolve) => setImmediate(resolve));
-      coordinator.cancelCurrent('Agent session ended');
-      await assert.rejects(running);
-      session = false;
-      assert.deepEqual(await coordinator.wake(), { status: 'disabled', pages: 0 });
-      session = true;
-      for (let wake = 0; wake < 20; wake += 1) {
-        assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
-      }
-      time += delay - 1;
-      assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
-      assert.equal(reads, expected);
-      time += 1;
-    }
-    coordinator.stop();
-    assert.equal((await durable.entries()).length, 0);
+        data: { items: [], continuation: null, boundary: 'inventory_end' },
+      };
+    },
+  };
+  const coordinator = new HistoryAcquisitionCoordinator({
+    outbox: durable,
+    signer,
+    idFactory: id,
+    now: () => '2026-07-19T09:00:00Z',
+    configuration: () => authorizedConfiguration(true),
+    session: () => ({
+      creator_account_id: ACCOUNT,
+      applied_config_revision: 'config-1',
+      account_epoch: state.account_epoch,
+    }),
+    setTimeoutImpl(handler, delay) {
+      const timer = { handler, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutImpl(timer) { timer.cleared = true; },
+    clock: () => clock,
   });
-});
 
-test('the run deadline reaches the global timer without a coordinator receiver', async (t) => {
-  for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
-    await t.test(name, async () => {
-      const durable = outbox();
-      const state = await durable.initialize();
-      const signer = {
-        async read(request) {
-          if (request.operation === 'identity') {
-            return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
-          }
-          return {
-            operation: 'conversations',
-            success: true,
-            data: { items: [], continuation: null, boundary: 'inventory_end' },
-          };
-        },
-      };
-      const globalTimer = globalThis.setTimeout;
-      const receivers = [];
-      let coordinator = null;
-      globalThis.setTimeout = function recordingSetTimeout(handler, delay) {
-        receivers.push(this);
-        return globalTimer(handler, delay);
-      };
-      try {
-        coordinator = new Coordinator({
-          outbox: durable,
-          signer,
-          idFactory: id,
-          now: () => '2026-07-19T09:00:00Z',
-          delay: async () => {},
-          configuration: () => authorizedConfiguration(true, { pages_per_wake: 1 }),
-          session: () => ({
-            creator_account_id: ACCOUNT,
-            applied_config_revision: 'config-1',
-            account_epoch: state.account_epoch,
-          }),
-        });
-        await coordinator.wake();
-      } finally {
-        globalThis.setTimeout = globalTimer;
-      }
+  const abandoned = coordinator.wake();
+  while (resolveLatePage === undefined) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers[0].delay, 20_000, 'deadline must arm at the signer bound');
+  timers[0].handler();
+  const settlement = await Promise.race([
+    abandoned.then(() => 'resolved', () => 'rejected'),
+    new Promise((resolve) => setImmediate(() => resolve('pending'))),
+  ]);
+  assert.equal(settlement, 'rejected', 'deadline abort must settle a pending signer read');
+  await assert.rejects(abandoned, (error) => error?.name === 'AbortError');
+  const entriesBeforeLateCompletion = (await durable.entries()).length;
 
-      assert.equal(receivers.length > 0, true, 'a run must arm its deadline through the timer');
-      // A browser rejects its own timer function invoked with any other receiver,
-      // so a wake that arms its deadline as a coordinator method throws there and
-      // never throws under this runtime.
-      for (const receiver of receivers) {
-        assert.notEqual(receiver, coordinator, 'the timer must not carry the coordinator');
-      }
-    });
-  }
-});
-
-test('read-only coordinator may differ only in its signer-normalization import', async () => {
-  const primary = (await readFile(
-    new URL('../transport/read-only-history-coordinator.mts', import.meta.url),
-    'utf8',
-  )).replaceAll('\r\n', '\n');
-  const shipped = (await readFile(
-    new URL('../transport/read-only-history-coordinator.mts', import.meta.url),
-    'utf8',
-  )).replaceAll('\r\n', '\n');
-  const expectedShipped = primary.replace(
-    "from './signer-normalization.mjs';",
-    "from './read-only-signer-normalization.mjs';",
-  );
+  resolveLatePage({
+    operation: 'conversations',
+    success: true,
+    data: { items: [{ id: 'late-chat' }], continuation: null, boundary: 'inventory_end' },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(
-    shipped === expectedShipped,
-    true,
-    'shipped read-only coordinator must remain a source twin apart from normalization',
+    (await durable.entries()).length,
+    entriesBeforeLateCompletion,
+    'late signer result must not re-enter the abandoned run',
   );
+
+  assert.deepEqual(
+    await coordinator.wake(),
+    { status: 'deferred', pages: 0 },
+    'deadline failure must back off the next wake',
+  );
+  clock = 3_000;
+  assert.deepEqual(
+    await coordinator.wake(),
+    { status: 'progressed', pages: 1 },
+    'deadline backoff must release at three seconds',
+  );
+  assert.equal(conversationReads, 2, 'released wake must make one replacement signer read');
+});
+
+test('session loss during cold history bootstrap backs off despite disabled wakes and fresh sessions', async () => {
+  const durable = outbox();
+  const state = await durable.initialize();
+  let time = 0, reads = 0, session = true;
+  const coordinator = new HistoryAcquisitionCoordinator({ outbox: durable, idFactory: id,
+    configuration: () => authorizedConfiguration(true),
+    session: () => session ? { creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch } : null,
+    clock: () => time,
+    signer: { read() { reads += 1; return new Promise(() => {}); } },
+  });
+  for (const delay of [3_000, 6_000, 12_000, 24_000, 48_000, 60_000]) {
+    const expected = reads + 1;
+    const running = coordinator.wake();
+    while (reads !== expected) await new Promise((resolve) => setImmediate(resolve));
+    coordinator.cancelCurrent('Agent session ended');
+    await assert.rejects(running);
+    session = false;
+    assert.deepEqual(await coordinator.wake(), { status: 'disabled', pages: 0 });
+    session = true;
+    for (let wake = 0; wake < 20; wake += 1) {
+      assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
+    }
+    time += delay - 1;
+    assert.deepEqual(await coordinator.wake(), { status: 'deferred', pages: 0 });
+    assert.equal(reads, expected);
+    time += 1;
+  }
+  coordinator.stop();
+  assert.equal((await durable.entries()).length, 0);
+});
+
+test('the run deadline reaches the global timer without a coordinator receiver', async () => {
+  const durable = outbox();
+  const state = await durable.initialize();
+  const signer = {
+    async read(request) {
+      if (request.operation === 'identity') {
+        return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
+      }
+      return {
+        operation: 'conversations',
+        success: true,
+        data: { items: [], continuation: null, boundary: 'inventory_end' },
+      };
+    },
+  };
+  const globalTimer = globalThis.setTimeout;
+  const receivers = [];
+  let coordinator = null;
+  globalThis.setTimeout = function recordingSetTimeout(handler, delay) {
+    receivers.push(this);
+    return globalTimer(handler, delay);
+  };
+  try {
+    coordinator = new HistoryAcquisitionCoordinator({
+      outbox: durable,
+      signer,
+      idFactory: id,
+      now: () => '2026-07-19T09:00:00Z',
+      delay: async () => {},
+      configuration: () => authorizedConfiguration(true, { pages_per_wake: 1 }),
+      session: () => ({
+        creator_account_id: ACCOUNT,
+        applied_config_revision: 'config-1',
+        account_epoch: state.account_epoch,
+      }),
+    });
+    await coordinator.wake();
+  } finally {
+    globalThis.setTimeout = globalTimer;
+  }
+
+  assert.equal(receivers.length > 0, true, 'a run must arm its deadline through the timer');
+  // A browser rejects its own timer function invoked with any other receiver,
+  // so a wake that arms its deadline as a coordinator method throws there and
+  // never throws under this runtime.
+  for (const receiver of receivers) {
+    assert.notEqual(receiver, coordinator, 'the timer must not carry the coordinator');
+  }
 });
 
 test('lease loss and shutdown abort signer work without recording a failed page', async (t) => {
@@ -1491,10 +1445,6 @@ test('nullable conversation timestamps and message directions preserve the canon
     normalizeSignerConversation(conversationPage.data.items[0], conversationContext),
     observedChat,
   );
-  assert.deepEqual(
-    normalizeReadOnlySignerConversation(conversationPage.data.items[0], conversationContext),
-    observedChat,
-  );
 
   const messagePage = parseTypedResponse({
     operation: 'message-page',
@@ -1524,10 +1474,6 @@ test('nullable conversation timestamps and message directions preserve the canon
   });
   assert.deepEqual(
     normalizeSignerMessage(messagePage.data.items[0], messageContext),
-    observedMessage,
-  );
-  assert.deepEqual(
-    normalizeReadOnlySignerMessage(messagePage.data.items[0], messageContext),
     observedMessage,
   );
 });

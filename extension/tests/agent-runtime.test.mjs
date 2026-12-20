@@ -5,7 +5,7 @@ import {
   AgentRuntime,
   createAccountSigningPersistence,
   createAgentRuntime,
-} from '../transport/agent-runtime.mjs';
+} from '../transport/agent-runtime.mts';
 import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 

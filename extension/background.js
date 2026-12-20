@@ -12,7 +12,7 @@ import { onboardingHostedOrigin } from './runtime/onboarding-release-config.mjs'
 import { registerOnboardingWorkspace } from './runtime/onboarding-entry.mjs';
 import { retireSetupTransfer } from './runtime/setup-transfer-retirement.mjs';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './runtime/browser-surface.mjs';
-import { createAgentRuntime } from './transport/agent-runtime.mjs';
+import { createAgentRuntime } from './transport/agent-runtime.mts';
 import { createObserverSigningProvider } from './runtime/observer-signer.mjs';
 import { AgentWebSocketClient } from './transport/agent-websocket.mts';
 import { createCompanionClient } from './runtime/companion-client.mjs';

@@ -15,10 +15,32 @@ test('permission recovery requests only the origins required by the active mode'
 });
 
 test('both runtime graphs propagate the manifest version into transport construction', async () => {
-  for (const file of ['../transport/agent-runtime.mjs', '../transport/read-only-agent-runtime.mjs']) {
-    const source = await readFile(new URL(file, import.meta.url), 'utf8');
-    assert.match(source, /getManifest\(\)\.version/);
-    assert.match(source, /extensionVersion,/);
+  const { createAgentRuntime } = await import('../transport/agent-runtime.mts');
+  const { createReadOnlyAgentRuntime } = await import('../transport/read-only-agent-runtime.mts');
+  for (const createRuntime of [createAgentRuntime, createReadOnlyAgentRuntime]) {
+    const versions = [];
+    const runtime = createRuntime({
+      chromeApi: { runtime: { getManifest: () => ({ version: '42.1.7' }) } },
+      chromeAdapter: {
+        onWake: () => () => {},
+        loadBrainBinding: async () => ({ creatorAccountId: 'fixture', authTicket: 'fixture' }),
+        loadAgentInstallationId: async () => 'fixture-installation',
+      },
+      ingestionStorageFactory: () => ({ runTransaction() {} }),
+      outboxFactory: () => ({ initialize: async () => ({ agent_stream_id: 'stream' }) }),
+      configHttpFactory: () => ({}),
+      configClientFactory: () => ({ async initialize() {} }),
+      transportFactory({ extensionVersion }) {
+        versions.push(extensionVersion);
+        return { start() {}, stop() {} };
+      },
+    });
+    try {
+      await runtime.start();
+      assert.deepEqual(versions, ['42.1.7']);
+    } finally {
+      await runtime.suspend();
+    }
   }
 });
 

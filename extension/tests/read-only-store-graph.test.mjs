@@ -9,7 +9,7 @@ import {
   parseAgentToBrainMessage,
 } from '../protocol/read-only.mts';
 import { calculateConfigDigest } from '../transport/read-only-agent-config-client.mts';
-import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mjs';
+import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';

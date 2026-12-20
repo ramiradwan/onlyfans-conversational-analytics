@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createLifecycleStorage } from '../runtime/lifecycle-storage.mjs';
+import { createLifecycleStorage } from '../runtime/lifecycle-storage.mts';
 import { OperationScope, SerialExecutor } from '../runtime/operation-scope.mjs';
-import { AgentRuntime } from '../transport/agent-runtime-core.mjs';
+import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 
 test('operation scope invalidates admitted work and drains before reopen', async () => {
   const scope = new OperationScope();
@@ -50,6 +50,7 @@ test('lifecycle storage rejects a transaction whose runtime is suspended before 
     },
   };
   const storage = createLifecycleStorage(raw, controller.signal);
+  assert.equal(storage.databaseName, raw.databaseName);
   await assert.rejects(
     storage.runTransaction('readwrite', ['x'], async () => {
       controller.abort(new Error('stopped'));

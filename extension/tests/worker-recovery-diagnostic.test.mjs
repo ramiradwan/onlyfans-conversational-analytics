@@ -6,7 +6,7 @@ import { readCatchupMessageIds } from '../../tools/e2e-capture/lib/catchup-diagn
 import { createExtensionStateWait } from '../../tools/e2e-capture/lib/wait-for-extension-state.mjs';
 import { readAgentDiagnosticSnapshot } from '../runtime/agent-diagnostic-snapshot.mts';
 import * as diagnostics from '../../tools/e2e-capture/lib/stable-connection-diagnostic.mjs';
-import { AgentRuntime } from '../transport/agent-runtime-core.mjs';
+import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 
 for (const [status, body, code] of [
   [409, { detail: 'cursor_stale' }, 'cursor_stale'],

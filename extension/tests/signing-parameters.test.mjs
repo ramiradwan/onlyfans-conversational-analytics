@@ -10,9 +10,8 @@ import { createObserverSigningProvider } from '../runtime/observer-signer.mjs';
 import { createSignerReleaseFixture, RULE, TIMESTAMP } from './signer-release-fixture.mjs';
 import { syntheticTrust, publications } from './synthetic-publications.mjs';
 import { AcquisitionAllowance } from '../transport/acquisition-allowance.mts';
-import { createLazyAccountSigner } from '../transport/agent-runtime-core.mjs';
+import { createLazyAccountSigner } from '../transport/agent-runtime-core.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
-import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
@@ -424,9 +423,9 @@ test('a concurrent final page reservation refuses proof before identity accounti
   assert.equal(state.used, 1);
 });
 
-for (const [variant, Coordinator, Outbox, storageFactory] of [
-  ['authoring', HistoryAcquisitionCoordinator, DurableIngestOutbox, createIndexedDbIngestionStorage],
-  ['read-only', ReadOnlyCoordinator, ReadOnlyOutbox, createReadOnlyIndexedDbIngestionStorage],
+for (const [variant, Outbox, storageFactory] of [
+  ['authoring', DurableIngestOutbox, createIndexedDbIngestionStorage],
+  ['read-only', ReadOnlyOutbox, createReadOnlyIndexedDbIngestionStorage],
 ]) test(`${variant} real encrypted jobs wait for exact B across worker reconstruction without cursor or allowance debit`, async () => {
   const indexedDb = new FakeIndexedDb(), h = chromeStorage();
   const f = createSignerReleaseFixture({ observeExisting: true });
@@ -452,7 +451,7 @@ for (const [variant, Coordinator, Outbox, storageFactory] of [
       factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
         { observer: { helper: null }, observationWindowMs: 50 }),
     });
-    const coordinator = new Coordinator({ outbox, signer, configuration: () => traversalConfiguration(),
+    const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer, configuration: () => traversalConfiguration(),
       session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }),
       now: () => TRAVERSAL_TIME, clock: () => clock });
     return { storage, outbox, coordinator, controller };

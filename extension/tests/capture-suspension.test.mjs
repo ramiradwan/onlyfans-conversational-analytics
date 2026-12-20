@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { parseAgentToBrainMessage } from '../protocol/index.mts';
-import { createAgentRuntime } from '../transport/agent-runtime.mjs';
+import { createAgentRuntime } from '../transport/agent-runtime.mts';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import {
   CAPTURE_MESSAGE_TYPE,

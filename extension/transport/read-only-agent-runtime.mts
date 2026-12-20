@@ -7,10 +7,76 @@ import { READ_ONLY_CAPABILITIES, READ_ONLY_HELLO_CAPABILITIES } from '../contrac
 import { DurableIngestOutbox } from './read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import { createReadOnlyIndexedDbIngestionStorage } from './read-only-indexeddb-ingestion-storage.mts';
-import { createLifecycleStorage } from '../runtime/lifecycle-storage.mjs';
-import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mjs';
+import { createLifecycleStorage } from '../runtime/lifecycle-storage.mts';
+import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mts';
 
-export function createReadOnlyAgentRuntime(options = {}) {
+import type { ConfigOptions } from './read-only-agent-config-client.mts';
+import type { SocketOptions, ReadOnlyAgentWebSocketClient } from './read-only-agent-websocket.mts';
+import type { IngestionRows, IngestionStorage } from './ingestion-types.mts';
+import type { StorageOptions } from './read-only-indexeddb-ingestion-storage.mts';
+import type { HistoryCoordinatorOptions } from './read-only-history-coordinator.mts';
+import type { CatchupCoordinatorOptions } from './catchup-coordinator.mts';
+import type { LazyAccountSignerOptions } from './agent-runtime-core.mts';
+
+interface Binding {
+  creatorAccountId: string;
+  authTicket: string;
+  installationId?: string | undefined;
+  storageKey?: StorageOptions['encryptionKey'];
+}
+
+interface BindingAdapter {
+  onWake(listener: () => void): () => void;
+  loadBrainBinding(context: { signal?: AbortSignal }): Promise<Binding>;
+  loadAgentInstallationId?(): Promise<string>;
+  loadAgentIdentity(): Promise<{ agentInstallationId: string }>;
+  loadReconnectAuthTicket?(accountId: string, controls: { signal: AbortSignal }): Promise<string | null>;
+  saveReconnectAuthTicket?(credential: {
+    creatorAccountId: string; authTicket: string; configAuthTicket: string; agentInstallationId: string;
+  }, controls: { signal: AbortSignal; assertCurrent: () => void }): Promise<unknown>;
+}
+
+interface Variant<Rows extends IngestionRows> {
+  ingestionStorageFactory: (options: StorageOptions) => IngestionStorage<Rows>;
+  outboxFactory: (options: { creatorAccountId: string; storage: IngestionStorage<Rows> }) => DurableIngestOutbox;
+  configClientFactory: (options: ConfigOptions) => ReadOnlyAgentConfigClient;
+  capabilities: NonNullable<ConfigOptions['capabilities']>;
+  helloCapabilities: NonNullable<SocketOptions['capabilities']>;
+}
+
+type History = HistoryAcquisitionCoordinator | ReturnType<typeof coordinateAcquisition>;
+type FactoryOptions = Omit<SocketOptions, 'webSocketFactory'>;
+export interface RuntimeOptions<Rows extends IngestionRows = IngestionRows> extends Partial<Binding> {
+  chromeApi?: typeof chrome;
+  extensionVersion?: string;
+  chromeAdapter: BindingAdapter;
+  configHttpFactory: () => ConfigOptions['http'];
+  transportFactory: (options: FactoryOptions) => ReadOnlyAgentWebSocketClient;
+  ingestionStorageFactory?: Variant<Rows>['ingestionStorageFactory'];
+  outboxFactory?: Variant<Rows>['outboxFactory'];
+  configActivatorFactory?: () => AtomicConfigActivator;
+  configClientFactory?: Variant<Rows>['configClientFactory'];
+  historyCoordinatorFactory?: (options: HistoryCoordinatorOptions) => HistoryAcquisitionCoordinator;
+  signerFactory?: LazyAccountSignerOptions['factory'];
+  parameterOwner?: LazyAccountSignerOptions['parameterOwner'];
+  catchupRpc?: CatchupCoordinatorOptions['rpc'];
+  captureState?: CatchupCoordinatorOptions['captureState'];
+  onConfigurationChanged?: () => void;
+  onHistoryStateChanged?: () => void;
+  onStartupError?: (error: unknown) => void;
+}
+
+export function createReadOnlyAgentRuntime(options: RuntimeOptions) {
+  return composeAgentRuntime(options, {
+    ingestionStorageFactory: settings => createReadOnlyIndexedDbIngestionStorage(undefined, settings),
+    outboxFactory: settings => new DurableIngestOutbox(settings),
+    configClientFactory: settings => new ReadOnlyAgentConfigClient(settings),
+    capabilities: READ_ONLY_CAPABILITIES,
+    helloCapabilities: READ_ONLY_HELLO_CAPABILITIES,
+  });
+}
+
+export function composeAgentRuntime<Rows extends IngestionRows>(options: RuntimeOptions<Rows>, variant: Variant<Rows>) {
   const workerInstanceId = crypto.randomUUID();
   const chromeApi = options.chromeApi ?? globalThis.chrome;
   const extensionVersion = options.extensionVersion ?? chromeApi.runtime.getManifest().version;
@@ -18,26 +84,26 @@ export function createReadOnlyAgentRuntime(options = {}) {
   if (!chromeAdapter || typeof options.configHttpFactory !== 'function' || typeof options.transportFactory !== 'function') {
     throw new Error('Authenticated companion adapters are required');
   }
-  const ingestionStorageFactory = options.ingestionStorageFactory
-    ?? ((storageOptions) => createReadOnlyIndexedDbIngestionStorage(undefined, storageOptions));
-  const outboxFactory = options.outboxFactory ?? ((outboxOptions) => new DurableIngestOutbox(outboxOptions));
-  const configActivatorFactory = options.configActivatorFactory ?? (() => new AtomicConfigActivator());
-  const configHttpFactory = options.configHttpFactory;
-  const configClientFactory = options.configClientFactory ?? ((configOptions) => new ReadOnlyAgentConfigClient(configOptions));
-  const transportFactory = options.transportFactory;
-  const historyCoordinatorFactory = options.historyCoordinatorFactory
-    ?? ((historyOptions) => new HistoryAcquisitionCoordinator(historyOptions));
+  const {
+    ingestionStorageFactory = variant.ingestionStorageFactory,
+    outboxFactory = variant.outboxFactory,
+    configActivatorFactory = () => new AtomicConfigActivator(),
+    configHttpFactory,
+    configClientFactory = variant.configClientFactory,
+    transportFactory,
+    historyCoordinatorFactory = (settings: HistoryCoordinatorOptions) => new HistoryAcquisitionCoordinator(settings),
+  } = options;
   const signerFactory = options.signerFactory ?? null;
-  const resolveBinding = (context = {}) => (
+  const resolveBinding = (context: { signal?: AbortSignal }): Binding | Promise<Binding> => (
     options.creatorAccountId && options.authTicket
       ? { creatorAccountId: options.creatorAccountId, installationId: options.installationId,
           authTicket: options.authTicket, storageKey: options.storageKey }
       : chromeAdapter.loadBrainBinding(context)
   );
-  const bindingFingerprint = (binding) => JSON.stringify([binding.installationId, binding.creatorAccountId]);
+  const bindingFingerprint = (binding: Binding) => JSON.stringify([binding.installationId, binding.creatorAccountId]);
   return new AgentRuntime({
     registerWakeListeners: (listener) => chromeAdapter.onWake(listener),
-    onStartupError: options.onStartupError,
+    ...(options.onStartupError && { onStartupError: options.onStartupError }),
     resolveBindingFingerprint: async (context) => {
       const binding = await resolveBinding(context);
       return { fingerprint: bindingFingerprint(binding), authTicket: binding.authTicket };
@@ -58,8 +124,11 @@ export function createReadOnlyAgentRuntime(options = {}) {
         ? await chromeAdapter.loadAgentInstallationId()
         : (await chromeAdapter.loadAgentIdentity()).agentInstallationId;
       signal.throwIfAborted();
-      const rawStorage = ingestionStorageFactory({ creatorAccountId, installationId: binding.installationId,
-        encryptionKey: binding.storageKey });
+      const rawStorage = ingestionStorageFactory({
+        creatorAccountId,
+        ...(binding.installationId && { installationId: binding.installationId }),
+        ...(binding.storageKey && { encryptionKey: binding.storageKey }),
+      });
       const accountStorage = createLifecycleStorage(rawStorage, signal);
       const durableOutbox = outboxFactory({ storage: accountStorage, creatorAccountId });
       const ingestionState = await durableOutbox.initialize();
@@ -71,13 +140,13 @@ export function createReadOnlyAgentRuntime(options = {}) {
         appliedConfigRevision: ingestionState.applied_config_revision,
         accountEpoch: ingestionState.account_epoch,
       };
-      let transport = null;
-      let history = null;
-      let lazySigner = null;
+      let transport: ReadOnlyAgentWebSocketClient | null = null;
+      let history: History | null = null;
+      let lazySigner: ReturnType<typeof createLazyAccountSigner> | null = null;
       const configuration = configClientFactory({
         signal,
         identity,
-        capabilities: READ_ONLY_CAPABILITIES,
+        capabilities: variant.capabilities,
         creatorAccountId,
         http: configHttpFactory(),
         persistence: durableOutbox,
@@ -96,7 +165,7 @@ export function createReadOnlyAgentRuntime(options = {}) {
       signal.throwIfAborted();
       if (signerFactory !== null) {
         lazySigner = createLazyAccountSigner({
-          parameterOwner: options.parameterOwner,
+          parameterOwner: options.parameterOwner ?? null,
           parameterContext: {
             creatorAccountId, installationId: binding.installationId, agentInstallationId, signal,
             configAuthTicket: () => configuration.configAuthTicket,
@@ -120,7 +189,7 @@ export function createReadOnlyAgentRuntime(options = {}) {
           configuration: () => configuration.activeDocument,
           onStateChanged: options.onHistoryStateChanged,
           onPageCommitted: () => {
-            if (!signal.aborted) return transport?.flushOutbox?.();
+            return signal.aborted ? undefined : transport?.flushOutbox();
           },
           session: () => transport?.session == null ? null : { ...transport.session, applied_config_revision: identity.appliedConfigRevision },
         });
@@ -138,17 +207,18 @@ export function createReadOnlyAgentRuntime(options = {}) {
       signal.throwIfAborted();
       transport = transportFactory({
         identity,
-        capabilities: READ_ONLY_HELLO_CAPABILITIES,
+        capabilities: variant.helloCapabilities,
         creatorAccountId,
         authTicket,
         reconnectAuthTicket,
         extensionVersion,
         signal,
-        persistReconnectAuthTicket: typeof chromeAdapter.saveReconnectAuthTicket === 'function'
-          ? (ticket, configAuthTicket, controls = {}) => chromeAdapter.saveReconnectAuthTicket({
+        ...(chromeAdapter.saveReconnectAuthTicket && {
+          persistReconnectAuthTicket: async (ticket, configAuthTicket, controls = { signal, assertCurrent: () => signal.throwIfAborted() }) =>
+            chromeAdapter.saveReconnectAuthTicket?.({
               creatorAccountId, authTicket: ticket, configAuthTicket, agentInstallationId,
-            }, { ...controls, signal: controls.signal ? AbortSignal.any([signal, controls.signal]) : signal }) : undefined,
-        persistence: durableOutbox,
+            }, { ...controls, signal: controls.signal ? AbortSignal.any([signal, controls.signal]) : signal }),
+        }),
         outbox: durableOutbox,
         configClient: configuration,
         health: () => configuration.healthSummary(),
@@ -156,14 +226,26 @@ export function createReadOnlyAgentRuntime(options = {}) {
           if (signal.aborted) return;
           history?.syncHistoryPolicy?.();
           void Promise.resolve(lazySigner?.refreshParameters({ force: true })).catch(() => undefined)
-            .then(() => history?.wake('admission')).catch(() => undefined);
+            .then(async () => { await history?.wake('admission'); }).catch(() => undefined);
         },
-        onConfigAvailable: options.onConfigurationChanged,
-        onSessionLost: () => history?.cancelCurrent?.('Agent session ended'),
-        onIngestAcknowledged: (payload) => { if (!signal.aborted) void history?.onIngestAcknowledged?.(payload)?.catch?.(() => undefined); },
+        ...(options.onConfigurationChanged && { onConfigAvailable: options.onConfigurationChanged }),
+        onSessionLost: () => { void history?.cancelCurrent?.('Agent session ended'); },
+        onIngestAcknowledged: () => {
+          if (!signal.aborted && history && 'onIngestAcknowledged' in history) {
+            void history.onIngestAcknowledged().catch(() => undefined);
+          }
+        },
       });
       signal.throwIfAborted();
-      return { transport, configuration, history, drain: async () => { await options.parameterOwner?.suspend(); await options.parameterOwner?.drain(); await accountStorage.drain(); }, bindingFingerprint: bindingFingerprint(binding) };
+      return {
+        transport, configuration, history,
+        async drain() {
+          await options.parameterOwner?.suspend();
+          await options.parameterOwner?.drain();
+          await accountStorage.drain();
+        },
+        bindingFingerprint: bindingFingerprint(binding),
+      };
     },
   });
 }

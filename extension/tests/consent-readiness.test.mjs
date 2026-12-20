@@ -12,7 +12,7 @@ import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '..
 import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mjs';
 import { clearExtensionLocalData } from '../runtime/local-data.mjs';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mjs';
-import { AgentRuntime } from '../transport/agent-runtime-core.mjs';
+import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
