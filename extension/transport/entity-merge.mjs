@@ -1,4 +1,4 @@
-import { mergeObservation } from '../protocol/message-observation.mjs';
+import { mergeObservation } from '../protocol/message-observation.mts';
 
 export class InvariantViolation extends Error {
   constructor(code, detail) {

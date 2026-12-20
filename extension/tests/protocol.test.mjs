@@ -8,7 +8,7 @@ import {
   isAgentConfigGetRequest,
   isAgentToBrainMessage,
   isBrainToAgentMessage,
-} from '../protocol/index.mjs';
+} from '../protocol/index.mts';
 
 const fixtureRoot = fileURLToPath(new URL('../../shared/fixtures/protocol/v2/', import.meta.url));
 const agentToBrain = new Set([

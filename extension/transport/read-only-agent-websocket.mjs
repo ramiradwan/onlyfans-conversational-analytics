@@ -4,7 +4,7 @@ import {
   READ_ONLY_CAPABILITIES,
   parseAgentToBrainMessage,
   parseBrainToAgentMessage,
-} from '../protocol/read-only.mjs';
+} from '../protocol/read-only.mts';
 
 const CONNECTING = 0;
 const OPEN = 1;

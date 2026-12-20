@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import * as authoring from '../protocol/index.mjs';
-import * as readOnly from '../protocol/read-only.mjs';
+import * as authoring from '../protocol/index.mts';
+import * as readOnly from '../protocol/read-only.mts';
 import { AUTHORING_HELLO_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';

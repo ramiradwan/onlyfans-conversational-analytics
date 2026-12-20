@@ -7,7 +7,7 @@ import {
   READ_ONLY_CAPABILITIES,
   parseAgentConfigDocumentResponse,
   parseAgentToBrainMessage,
-} from '../protocol/read-only.mjs';
+} from '../protocol/read-only.mts';
 import { calculateConfigDigest } from '../transport/read-only-agent-config-client.mjs';
 import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';

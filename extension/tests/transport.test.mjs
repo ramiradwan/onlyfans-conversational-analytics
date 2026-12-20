@@ -13,7 +13,7 @@ import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-webso
 import {
   parseAgentToBrainMessage,
   parseBrainToAgentMessage,
-} from '../protocol/index.mjs';
+} from '../protocol/index.mts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_ROOT = path.resolve(HERE, '../../shared/fixtures/protocol/v2');

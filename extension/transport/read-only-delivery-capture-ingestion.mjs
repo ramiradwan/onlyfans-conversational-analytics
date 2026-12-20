@@ -1,4 +1,4 @@
-import { rawIngestChange } from '../protocol/read-only-validation.mjs';
+import { rawIngestChange } from '../protocol/read-only-validation.mts';
 import {
   captureIsEnabled,
   mapPlatformObservation,

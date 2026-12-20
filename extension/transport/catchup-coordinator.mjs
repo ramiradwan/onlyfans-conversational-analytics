@@ -3,7 +3,7 @@ import { MAX_CURSOR_LENGTH, SAFE_CURSOR } from 'local-authenticated-read-connect
 import { normalizeSignerConversation, normalizeSignerMessagePage } from './read-only-signer-normalization.mjs';
 import { historyReadOptions } from './history-page.mjs';
 import { AcquisitionAllowance, emptyCounters } from './acquisition-allowance.mjs';
-import { parseCaptureStateReportResponse, parseHistoryCheckBeginResponse } from '../protocol/read-only.mjs';
+import { parseCaptureStateReportResponse, parseHistoryCheckBeginResponse } from '../protocol/read-only.mts';
 
 const ACTIVE = 'catchup:active';
 const terminal = job => !job || ['completed', 'abandoned'].includes(job.phase);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseAgentToBrainMessage } from '../protocol/index.mjs';
+import { parseAgentToBrainMessage } from '../protocol/index.mts';
 import { createAgentRuntime } from '../transport/agent-runtime.mjs';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
 import {

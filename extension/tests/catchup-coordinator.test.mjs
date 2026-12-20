@@ -6,7 +6,7 @@ import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-sc
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mjs';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
-import { parseAgentToBrainMessage } from '../protocol/read-only.mjs';
+import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
 import { ConsentController } from '../runtime/consent-controller.mjs';

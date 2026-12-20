@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CAPTURE_PROTOCOL_VERSION, CAPTURE_MESSAGE_TYPE, isCaptureEnvelope } from '../capture/envelopes.mjs';
-import { rawMessage } from '../protocol/read-only-validation.mjs';
-import { rawMessage as authoringMessage } from '../protocol/validation.mjs';
-import { isAgentToBrainMessage } from '../protocol/read-only.mjs';
-import { isAgentToBrainMessage as authoringValid } from '../protocol/index.mjs';
+import { rawMessage } from '../protocol/read-only-validation.mts';
+import { rawMessage as authoringMessage } from '../protocol/validation.mts';
+import { isAgentToBrainMessage } from '../protocol/read-only.mts';
+import { isAgentToBrainMessage as authoringValid } from '../protocol/index.mts';
 import { mergeMessage } from '../transport/entity-merge.mjs';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
 import { mapPlatformObservation as authoringCapture } from '../transport/capture-ingestion.mjs';

@@ -3,7 +3,7 @@ import { LOCAL_SERVICE_WS } from './local-service-endpoints.mjs';
 import {
   parseAgentToBrainMessage,
   parseBrainToAgentMessage,
-} from '../protocol/index.mjs';
+} from '../protocol/index.mts';
 import { AgentCommandService } from './agent-command-service.mjs';
 
 const CONNECTING = 0;

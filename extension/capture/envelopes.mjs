@@ -1,6 +1,6 @@
 import { CAPTURE_LIMITS, fitsUtf8 } from './limits.mjs';
 import { validProfileLabels } from './profile-labels.mjs';
-import { isPassiveObservation } from '../protocol/message-observation.mjs';
+import { isPassiveObservation } from '../protocol/message-observation.mts';
 
 export const CAPTURE_MESSAGE_TYPE = 'ofca.capture.observation';
 export const CAPTURE_PROTOCOL_VERSION = '3';

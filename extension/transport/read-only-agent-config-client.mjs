@@ -1,7 +1,7 @@
 import {
   READ_ONLY_CAPABILITIES,
   parseAgentConfigDocumentResponse,
-} from '../protocol/read-only.mjs';
+} from '../protocol/read-only.mts';
 
 const defaultScheduler = {
   setTimeout: (handler, delay) => setTimeout(handler, delay),

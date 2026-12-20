@@ -40,23 +40,19 @@ interface Validators {
   nullable: (check: Check) => Check;
 }
 
-export function defineAgentHello<Capability extends string>(allowed: readonly Capability[]) {
-  type Input = HelloFields<string, readonly Capability[], number, string | null> & { messageId: string };
-  type Envelope = {
-    type: typeof AGENT_HELLO;
-    protocol_version: '2';
-    message_id: string;
-    payload: ReturnType<typeof payload<string, readonly Capability[], number, string | null>>;
-  };
+export function agentHelloMessage<Capability extends string>(
+  input: HelloFields<string, readonly Capability[], number, string | null> & { messageId: string },
+) {
+  return {
+    type: AGENT_HELLO,
+    protocol_version: '2',
+    message_id: input.messageId,
+    payload: payload(input),
+  } as const;
+}
 
-  function message(input: Input): Envelope {
-    return {
-      type: AGENT_HELLO,
-      protocol_version: '2',
-      message_id: input.messageId,
-      payload: payload(input),
-    };
-  }
+export function defineAgentHello<Capability extends string>(allowed: readonly Capability[]) {
+  const message = agentHelloMessage<Capability>;
 
   // Each parser supplies its own primitives so validation failures retain its error class.
   function requiredFields(check: Validators) {

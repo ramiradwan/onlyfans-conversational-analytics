@@ -1,4 +1,4 @@
-import { rawIngestChange } from '../protocol/validation.mjs';
+import { rawIngestChange } from '../protocol/validation.mts';
 import {
   captureIsEnabled,
   mapPlatformObservation,

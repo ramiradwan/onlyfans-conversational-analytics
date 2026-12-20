@@ -2,7 +2,7 @@
 /* JSON-lines test boundary around the production outbox; contains no delivery rules. */
 import readline from 'node:readline';
 import { readFile } from 'node:fs/promises';
-import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mjs';
+import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mts';
 import { DurableIngestOutbox, INGESTION_STORES } from '../transport/read-only-durable-outbox.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';

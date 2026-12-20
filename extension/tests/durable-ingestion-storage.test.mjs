@@ -11,7 +11,7 @@ import {
   accountDatabaseName,
   createIndexedDbIngestionStorage,
 } from '../transport/indexeddb-ingestion-storage.mjs';
-import { isAgentToBrainMessage } from '../protocol/index.mjs';
+import { isAgentToBrainMessage } from '../protocol/index.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const ACCOUNT_A = 'creator-account-a';

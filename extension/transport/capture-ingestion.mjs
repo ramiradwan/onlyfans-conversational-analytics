@@ -1,7 +1,7 @@
 import { CHAT_DISPLAY_NAME_ALIASES } from '../capture/normalization.mjs';
 import { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION } from '../capture/envelopes.mjs';
-import { isPassiveObservation } from '../protocol/message-observation.mjs';
-import { rawIngestChange } from '../protocol/validation.mjs';
+import { isPassiveObservation } from '../protocol/message-observation.mts';
+import { rawIngestChange } from '../protocol/validation.mts';
 
 export { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION };
 

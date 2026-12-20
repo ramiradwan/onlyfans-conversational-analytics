@@ -1,4 +1,4 @@
-import { isMessageObservation } from '../protocol/message-observation.mjs';
+import { isMessageObservation } from '../protocol/message-observation.mts';
 
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Reflect.ownKeys(value).length === keys.length

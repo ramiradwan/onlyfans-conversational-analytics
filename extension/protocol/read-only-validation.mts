@@ -1,75 +1,91 @@
-import { isMessageObservation } from './message-observation.mjs';
+import { isMessageObservation, type MessageObservation } from './message-observation.mts';
 
 export class ProtocolValidationError extends Error {
-  constructor(path, message) {
+  constructor(path: string, message: string) {
     super(`${path}: ${message}`);
     this.name = 'ProtocolValidationError';
   }
 }
 
-function record(value, path) {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new ProtocolValidationError(path, 'expected object');
-  }
+// Both wire variants derive their types from these checks. A successful parse
+// returns the original object, preserving its optional fields and key order.
+export type Validator<T> = (value: unknown, path: string) => asserts value is T;
+export type Validated<V> = V extends Validator<infer T> ? T : never;
+type Fields = Record<string, Validator<unknown>>;
+type Shape<R extends Fields, O extends Fields> =
+  { [K in keyof R]: Validated<R[K]> } & { [K in keyof O]?: Validated<O[K]> };
+
+export function validated<T>(validate: Validator<T>, value: unknown, path = '$'): T {
+  validate(value, path);
   return value;
 }
 
-export function object(required, optional = {}) {
+function record(value: unknown, path: string): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ProtocolValidationError(path, 'expected object');
+  }
+}
+
+export function object<R extends Fields, O extends Fields = Record<never, never>>(
+  required: R, optional?: O,
+): Validator<Shape<R, O>> {
+  const requiredFields = Object.entries(required);
+  const optionalFields = optional ? Object.entries(optional) : [];
+  const allowed = new Set([...Object.keys(required), ...Object.keys(optional ?? {})]);
   return (value, path) => {
-    const candidate = record(value, path);
-    const allowed = new Set([...Object.keys(required), ...Object.keys(optional)]);
-    for (const key of Object.keys(candidate)) {
+    record(value, path);
+    for (const key of Object.keys(value)) {
       if (!allowed.has(key)) throw new ProtocolValidationError(`${path}.${key}`, 'unknown field');
     }
-    for (const [key, validator] of Object.entries(required)) {
-      if (!Object.hasOwn(candidate, key)) {
+    for (const [key, validate] of requiredFields) {
+      if (!Object.hasOwn(value, key)) {
         throw new ProtocolValidationError(`${path}.${key}`, 'missing required field');
       }
-      validator(candidate[key], `${path}.${key}`);
+      validated(validate, value[key], `${path}.${key}`);
     }
-    for (const [key, validator] of Object.entries(optional)) {
-      if (Object.hasOwn(candidate, key)) validator(candidate[key], `${path}.${key}`);
+    for (const [key, validate] of optionalFields) {
+      if (Object.hasOwn(value, key)) validated(validate, value[key], `${path}.${key}`);
     }
   };
 }
 
-export const nonEmptyString = (value, path) => {
+export const nonEmptyString: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || value.length === 0) {
     throw new ProtocolValidationError(path, 'expected non-empty string');
   }
 };
 
-export const string = (value, path) => {
+export const string: Validator<string> = (value, path) => {
   if (typeof value !== 'string') throw new ProtocolValidationError(path, 'expected string');
 };
 
-export const boolean = (value, path) => {
+export const boolean: Validator<boolean> = (value, path) => {
   if (typeof value !== 'boolean') throw new ProtocolValidationError(path, 'expected boolean');
 };
 
-export function integer(minimum = Number.MIN_SAFE_INTEGER, maximum = Number.MAX_SAFE_INTEGER) {
+export function integer(minimum = Number.MIN_SAFE_INTEGER, maximum = Number.MAX_SAFE_INTEGER): Validator<number> {
   return (value, path) => {
-    if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) {
       throw new ProtocolValidationError(path, `expected integer from ${minimum} through ${maximum}`);
     }
   };
 }
 
-export function literal(...allowed) {
+export function literal<const T extends string | number | boolean>(...allowed: T[]): Validator<T> {
   return (value, path) => {
-    if (!allowed.includes(value)) {
+    if (!allowed.some(item => item === value)) {
       throw new ProtocolValidationError(path, `expected one of ${allowed.join(', ')}`);
     }
   };
 }
 
-export function nullable(validator) {
+export function nullable<T>(validator: Validator<T>): Validator<T | null> {
   return (value, path) => {
     if (value !== null) validator(value, path);
   };
 }
 
-export function array(validator, minimumLength = 0, maximumLength = Number.MAX_SAFE_INTEGER) {
+export function array<T>(validator: Validator<T>, minimumLength = 0, maximumLength = Number.MAX_SAFE_INTEGER): Validator<T[]> {
   return (value, path) => {
     if (
       !Array.isArray(value)
@@ -81,46 +97,44 @@ export function array(validator, minimumLength = 0, maximumLength = Number.MAX_S
         `expected array with ${minimumLength} through ${maximumLength} item(s)`,
       );
     }
-    value.forEach((item, index) => validator(item, `${path}[${index}]`));
+    value.forEach((item: unknown, index) => validator(item, `${path}[${index}]`));
   };
 }
 
-export const uuid = (value, path) => {
+export const uuid: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
     throw new ProtocolValidationError(path, 'expected UUID');
   }
 };
 
-export const isoDateTime = (value, path) => {
+export const isoDateTime: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) || Number.isNaN(Date.parse(value))) {
     throw new ProtocolValidationError(path, 'expected ISO 8601 datetime with timezone');
   }
 };
 
-export const digest = (value, path) => {
+export const digest: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(value)) {
     throw new ProtocolValidationError(path, 'expected sha256 digest');
   }
 };
 
-export function discriminated(variants) {
-  return (value, path) => {
-    const candidate = record(value, path);
-    if (typeof candidate.type !== 'string' || !(candidate.type in variants)) {
-      throw new ProtocolValidationError(`${path}.type`, 'unknown discriminator');
-    }
-    variants[candidate.type](value, path);
-  };
+export function discriminated<V extends Fields>(variants: V): Validator<Validated<V[keyof V]>> {
+  return discriminatedBy('type', variants);
 }
 
-export function discriminatedBy(discriminator, variants) {
+export function discriminatedBy<V extends Fields>(
+  discriminator: string, variants: V,
+): Validator<Validated<V[keyof V]>> {
   return (value, path) => {
-    const candidate = record(value, path);
-    const variant = String(candidate[discriminator]);
-    if (!Object.hasOwn(variants, variant)) {
+    record(value, path);
+    const key = value[discriminator];
+    const variant = String(key);
+    const validate = variants[variant];
+    if ((discriminator === 'type' && typeof key !== 'string') || !Object.hasOwn(variants, variant) || !validate) {
       throw new ProtocolValidationError(`${path}.${discriminator}`, 'unknown discriminator');
     }
-    variants[variant](value, path);
+    validated(validate, value, path);
   };
 }
 
@@ -145,14 +159,11 @@ export const rawChat = discriminatedBy('record_kind', {
   placeholder: placeholderChat,
 });
 
-const rawMessageFields = object({
-  message_id: nonEmptyString,
-  chat_id: nonEmptyString,
-  sender_platform_user_id: nonEmptyString,
-  text: string,
-  sent_at: isoDateTime,
-  direction: literal('inbound', 'outbound'),
-}, { observation: record, event_kind: nullable((value, path) => {
+export interface HistoryEventKind extends Record<string, unknown> {
+  context: Record<string, unknown> & { account_id: string; conversation_id: string };
+}
+
+function historyEventKind(value: unknown, path: string): asserts value is HistoryEventKind {
   record(value, path);
   record(value.context, `${path}.context`);
   nonEmptyString(value.context.account_id, `${path}.context.account_id`);
@@ -160,14 +171,25 @@ const rawMessageFields = object({
   if (new TextEncoder().encode(JSON.stringify(value)).byteLength > 16384) {
     throw new ProtocolValidationError(path, 'history kind exceeds its bound');
   }
-}) });
+}
 
-export function rawMessage(value, path) {
-  rawMessageFields(value, path);
-  if (Object.hasOwn(value, 'observation') && !isMessageObservation(value.observation, value.message_id)) {
+const rawMessageFields = object({
+  message_id: nonEmptyString,
+  chat_id: nonEmptyString,
+  sender_platform_user_id: nonEmptyString,
+  text: string,
+  sent_at: isoDateTime,
+  direction: literal('inbound', 'outbound'),
+}, { observation: record, event_kind: nullable(historyEventKind) });
+
+export type RawMessage = Omit<Validated<typeof rawMessageFields>, 'observation'> & { observation?: MessageObservation };
+
+export function rawMessage(value: unknown, path: string): asserts value is RawMessage {
+  const message = validated(rawMessageFields, value, path);
+  if (Object.hasOwn(message, 'observation') && !isMessageObservation(message.observation, message.message_id)) {
     throw new ProtocolValidationError(`${path}.observation`, 'invalid message observation');
   }
-  if (value.event_kind != null && value.event_kind.context.conversation_id !== value.chat_id) {
+  if (message.event_kind != null && message.event_kind.context.conversation_id !== message.chat_id) {
     throw new ProtocolValidationError(path, 'history kind conversation differs');
   }
 }
@@ -230,7 +252,7 @@ export const coverageEvidence = discriminated({
   }),
 });
 
-export const rawIngestChange = discriminated({
+const changeShape = discriminated({
   'chat.upsert': object({ type: literal('chat.upsert'), chat: rawChat }),
   'chat.delete': object({ type: literal('chat.delete'), chat_id: nonEmptyString }),
   'message.upsert': object({ type: literal('message.upsert'), message: rawMessage }),
@@ -238,9 +260,13 @@ export const rawIngestChange = discriminated({
   'coverage.observed': object({ type: literal('coverage.observed'), evidence: coverageEvidence }),
 });
 
+export type RawIngestChange = Validated<typeof changeShape>;
+export function rawIngestChange(value: unknown, path: string): asserts value is RawIngestChange {
+  validated(changeShape, value, path);
+}
+
 export const captureRule = object({ resource: literal('chats', 'messages', 'presence'), url_pattern: nonEmptyString, enabled: boolean });
 export const capturePolicy = object({ observation_interval_seconds: integer(5, 3600), rules: array(captureRule, 1) });
-export const commandPolicy = object({ allowed_actions: array(literal('message.send')), max_text_length: integer(1), require_idempotency: boolean });
 const historyAcquisitionShape = object({
   enabled: boolean,
   consent_revision: nullable(nonEmptyString),
@@ -251,9 +277,9 @@ const historyAcquisitionShape = object({
   request_interval_ms: integer(0),
   retry_limit: integer(0),
 });
-export const historyAcquisition = (value, path) => {
-  historyAcquisitionShape(value, path);
-  const candidate = record(value, path);
+export type HistoryAcquisition = Validated<typeof historyAcquisitionShape>;
+export const historyAcquisition: Validator<HistoryAcquisition> = (value, path) => {
+  const candidate = validated(historyAcquisitionShape, value, path);
   if (
     candidate.enabled === true
     && (candidate.consent_revision === null || candidate.authorized_platform_creator_id === null)
@@ -274,7 +300,7 @@ export const catchupFreshness = object({
   last_closed_at: nullable(isoDateTime), observing_since: nullable(isoDateTime), evaluated_at: isoDateTime,
 });
 
-const utcDay = (value, path) => {
+const utcDay: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)
       || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) {
     throw new ProtocolValidationError(path, 'expected UTC calendar day');
@@ -308,3 +334,15 @@ export const historyCheckBeginResponse = discriminatedBy('result', {
     uncertain_since: nullable(isoDateTime), granted_at: isoDateTime, blind: boolean, page_budget: integer(1),
     lease_expires_at: isoDateTime, resume: boolean}),
 });
+
+export type RawChat = Validated<typeof rawChat>;
+export type CoverageEvidence = Validated<typeof coverageEvidence>;
+export type CaptureRule = Validated<typeof captureRule>;
+export type CapturePolicy = Validated<typeof capturePolicy>;
+export type CatchupFreshness = Validated<typeof catchupFreshness>;
+export type CaptureStateReportRequest = Validated<typeof captureStateReportRequest>;
+export type CaptureStateReportResponse = Validated<typeof captureStateReportResponse>;
+export type HistoryCheckBeginRequest = Validated<typeof historyCheckBeginRequest>;
+export type HistoryCheckBeginResponse = Validated<typeof historyCheckBeginResponse>;
+export type CheckCounts = Validated<typeof checkCounts>;
+export type CheckHead = Validated<typeof checkHead>;

@@ -1,5 +1,5 @@
 import { AUTHORING_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
-import { parseAgentConfigDocumentResponse } from '../protocol/index.mjs';
+import { parseAgentConfigDocumentResponse } from '../protocol/index.mts';
 
 const defaultScheduler = {
   setTimeout: (handler, delay) => setTimeout(handler, delay),
