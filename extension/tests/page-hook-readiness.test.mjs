@@ -9,8 +9,8 @@ import { readBoundedJson } from '../capture/bounded-json.mjs';
 import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
 import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
 import { normalizeSignerMessage } from '../transport/signer-normalization.mjs';
-import { mapPlatformObservation } from '../transport/capture-ingestion.mjs';
-import { mapPlatformObservation as mapReadOnlyPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
+import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
+import { mapPlatformObservation as mapReadOnlyPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
@@ -233,7 +233,7 @@ test('own socket echo crosses worker ingestion into the durable outbound outbox'
   const { page_epoch: _epoch, ...observation } = h.captures()[0].observation;
   for (const prefix of ['', 'read-only-']) {
     const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mts`);
-    const { DeliveryCaptureIngestionService } = await import(`../transport/${prefix}delivery-capture-ingestion.mjs`);
+    const { DeliveryCaptureIngestionService } = await import(`../transport/read-only-delivery-capture-ingestion.mts`);
     const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(),
       creatorAccountId: 'synthetic-account' });
     await outbox.initialize();

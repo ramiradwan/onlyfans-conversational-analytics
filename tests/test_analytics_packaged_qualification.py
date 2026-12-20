@@ -255,7 +255,7 @@ import { readFileSync } from 'node:fs';
 import { seedMessage, appendedMessage, editedMessages, historicalMessages, interleavedMessage }
   from './tools/e2e-capture/lib/packaged-analytics-fixture.mjs';
 import { normalizeMessageRecord } from './extension/capture/normalization.mjs';
-import { mapPlatformObservation } from './extension/transport/read-only-capture-ingestion.mjs';
+import { mapPlatformObservation } from './extension/transport/read-only-capture-ingestion.mts';
 
 const input = JSON.parse(readFileSync(0, 'utf8'));
 const offered = new Map(), canonical = new Map();

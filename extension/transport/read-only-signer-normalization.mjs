@@ -1,7 +1,7 @@
 import { rawMessage } from '../protocol/read-only-validation.mts';
 import { normalizedTimestamp } from '../capture/normalization.mjs';
 import { normalizeIdentifier } from 'local-authenticated-read-connector/browser-signing';
-import { mapPlatformObservation } from './read-only-capture-ingestion.mjs';
+import { mapPlatformObservation } from './read-only-capture-ingestion.mts';
 import { normalizeHistoryPage } from './history-page.mjs';
 
 const CONVERSATION_KEYS = Object.freeze([

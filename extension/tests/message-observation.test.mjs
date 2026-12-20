@@ -2,12 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CAPTURE_PROTOCOL_VERSION, CAPTURE_MESSAGE_TYPE, isCaptureEnvelope } from '../capture/envelopes.mjs';
 import { rawMessage } from '../protocol/read-only-validation.mts';
-import { rawMessage as authoringMessage } from '../protocol/validation.mts';
 import { isAgentToBrainMessage } from '../protocol/read-only.mts';
 import { isAgentToBrainMessage as authoringValid } from '../protocol/index.mts';
 import { mergeMessage } from '../transport/entity-merge.mts';
-import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
-import { mapPlatformObservation as authoringCapture } from '../transport/capture-ingestion.mjs';
+import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { DurableIngestOutbox as AuthoringOutbox } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
@@ -29,26 +27,22 @@ test('capture admits a single passive source and cannot assert authenticated pro
   assert.equal(isCaptureEnvelope(envelope(sparse)), true);
   assert.equal(isCaptureEnvelope({ ...envelope(sparse), protocol_version: '2' }), false);
   assert.equal(isCaptureEnvelope(envelope(rich)), false);
-  for (const map of [mapPlatformObservation, authoringCapture]) {
-    assert.deepEqual(map(incoming(sparse)).change.message, withEvidence(sparse));
-    assert.equal(map(incoming(rich)).ok, false);
-    assert.equal(map(incoming({ ...sparse, sources: ['passive-history', 'passive-message'] })).ok, false);
-  }
+  assert.deepEqual(mapPlatformObservation(incoming(sparse)).change.message, withEvidence(sparse));
+  assert.equal(mapPlatformObservation(incoming(rich)).ok, false);
+  assert.equal(mapPlatformObservation(incoming({ ...sparse, sources: ['passive-history', 'passive-message'] })).ok, false);
 });
 
-test('strict message validators enforce bounds and refuse untrusted nested evidence', () => {
-  for (const validate of [rawMessage, authoringMessage]) {
-    validate(message, '$');
-    validate(withEvidence({ ...rich, reply: ['ref', 'x'.repeat(200)] }), '$');
-    assert.throws(() => validate(withEvidence(null), '$'));
-    for (const change of [{ v: 2 }, { media_count: true }, { is_from_queue: 0 }, { media_count: 2147483648 },
-      { reply: ['ref', 'source'] }, { reply: ['ref', 'x'.repeat(201)] }, { reply: ['ref', 'bad id'] },
-      { reply: ['ref', { id: 'target' }] }, { reply: ['null', 'target'] }, { extra: 'unexpected' },
-      { sources: [] }, { sources: ['passive-message', 'authenticated-history'] }, { sources: ['unknown'] },
-      { changed_at: '2026-02-29T00:00:00.000Z' }, { changed_at: '2026-01-01T00:00:00Z' }]) {
-      assert.throws(() => validate(withEvidence({ ...rich, ...change }), '$'));
-      assert.equal(isCaptureEnvelope(envelope({ ...sparse, ...change })), false);
-    }
+test('the shared message validator enforces bounds and refuses untrusted nested evidence', () => {
+  rawMessage(message, '$');
+  rawMessage(withEvidence({ ...rich, reply: ['ref', 'x'.repeat(200)] }), '$');
+  assert.throws(() => rawMessage(withEvidence(null), '$'));
+  for (const change of [{ v: 2 }, { media_count: true }, { is_from_queue: 0 }, { media_count: 2147483648 },
+    { reply: ['ref', 'source'] }, { reply: ['ref', 'x'.repeat(201)] }, { reply: ['ref', 'bad id'] },
+    { reply: ['ref', { id: 'target' }] }, { reply: ['null', 'target'] }, { extra: 'unexpected' },
+    { sources: [] }, { sources: ['passive-message', 'authenticated-history'] }, { sources: ['unknown'] },
+    { changed_at: '2026-02-29T00:00:00.000Z' }, { changed_at: '2026-01-01T00:00:00Z' }]) {
+    assert.throws(() => rawMessage(withEvidence({ ...rich, ...change }), '$'));
+    assert.equal(isCaptureEnvelope(envelope({ ...sparse, ...change })), false);
   }
 });
 

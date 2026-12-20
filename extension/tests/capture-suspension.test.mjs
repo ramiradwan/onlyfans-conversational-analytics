@@ -9,7 +9,7 @@ import {
   CAPTURE_PROTOCOL_VERSION,
   CaptureIngestionService,
   createCaptureMessageBridge,
-} from '../transport/capture-ingestion.mjs';
+} from '../transport/read-only-capture-ingestion.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 

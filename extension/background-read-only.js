@@ -18,8 +18,8 @@ import { ReadOnlyAgentWebSocketClient } from './transport/read-only-agent-websoc
 import { createCompanionClient } from './runtime/companion-client.mjs';
 import { createProvisioningCompanionGuard } from './runtime/provisioning-companion-guard.mjs';
 import { accountDatabaseName } from './transport/read-only-indexeddb-ingestion-storage.mts';
-import { CaptureDiagnostics } from './transport/read-only-capture-ingestion.mjs';
-import { DeliveryCaptureIngestionService } from './transport/read-only-delivery-capture-ingestion.mjs';
+import { CaptureDiagnostics } from './transport/read-only-capture-ingestion.mts';
+import { DeliveryCaptureIngestionService } from './transport/read-only-delivery-capture-ingestion.mts';
 import { createAccountBoundCaptureMessageBridge } from './transport/account-bound-capture-bridge.mjs';
 import { createProvisioningIdentityBridge } from './transport/provisioning-identity.mjs';
 import { LOCAL_SERVICE_ORIGIN } from './transport/local-service-endpoints.mjs';

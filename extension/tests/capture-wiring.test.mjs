@@ -13,7 +13,7 @@ import {
   CaptureIngestionService,
   createCaptureMessageBridge,
   mapPlatformObservation,
-} from '../transport/capture-ingestion.mjs';
+} from '../transport/read-only-capture-ingestion.mts';
 
 /** Argument count of every call to `name`, one entry per call site. */
 function callArgumentCounts(source, name) {

@@ -1,7 +1,7 @@
 import { CHAT_DISPLAY_NAME_ALIASES } from '../capture/normalization.mjs';
 import { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION } from '../capture/envelopes.mjs';
 import { isPassiveObservation } from '../protocol/message-observation.mts';
-import { rawIngestChange } from '../protocol/read-only-validation.mts';
+import { rawIngestChange, type CaptureRule, type RawIngestChange } from '../protocol/read-only-validation.mts';
 
 export { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION };
 
@@ -46,18 +46,38 @@ const KNOWN_DROP_REASONS = new Set([
   'unrecognized_event',
 ]);
 
-function isRecord(value) {
+type ChatChange = Extract<RawIngestChange, { type: 'chat.upsert' }>;
+type MessageChange = Extract<RawIngestChange, { type: 'message.upsert' }>;
+type Observation = {
+  source_path: string;
+  record: Record<string, unknown>;
+  creator_platform_user_id: unknown;
+  context_chat_id: unknown;
+};
+type Mapping = {
+  ok: true;
+  eventType: 'chat.observed' | 'message.observed';
+  resource: 'chats' | 'messages';
+  sourcePath: string;
+  change: ChatChange | MessageChange;
+} | {
+  ok: false;
+  reason: string;
+  eventType: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function hasExactKeys(value, expected) {
+function hasExactKeys(value: object, expected: readonly string[]) {
   const keys = Object.keys(value);
   return keys.length === expected.length && keys.every((key) => expected.includes(key));
 }
 
-function firstDefined(record, paths) {
+function firstDefined(record: Record<string, unknown>, paths: readonly (readonly string[])[]): unknown {
   for (const path of paths) {
-    let value = record;
+    let value: unknown = record;
     for (const segment of path) {
       if (!isRecord(value) || !Object.hasOwn(value, segment)) {
         value = undefined;
@@ -70,14 +90,14 @@ function firstDefined(record, paths) {
   return undefined;
 }
 
-function identifier(value) {
+function identifier(value: unknown) {
   if (typeof value === 'string' && value.trim().length > 0) return value.trim();
-  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
   return null;
 }
 
-function timestamp(value) {
-  let milliseconds;
+function timestamp(value: unknown) {
+  let milliseconds: number;
   if (typeof value === 'number' && Number.isFinite(value)) {
     milliseconds = Math.abs(value) < 1_000_000_000_000 ? value * 1000 : value;
   } else if (
@@ -91,24 +111,24 @@ function timestamp(value) {
   if (!Number.isFinite(milliseconds)) return null;
   try {
     return new Date(milliseconds).toISOString();
-  } catch (_error) {
+  } catch {
     return null;
   }
 }
 
-function contextChatId(observation) {
+function contextChatId(observation: Observation) {
   const explicit = identifier(observation.context_chat_id);
   if (explicit !== null) return explicit;
   const match = /^\/api2\/v2\/chats\/([^/]+)\/messages\/?$/.exec(observation.source_path);
-  if (!match) return null;
+  if (!match?.[1]) return null;
   try {
     return identifier(decodeURIComponent(match[1]));
-  } catch (_error) {
+  } catch {
     return identifier(match[1]);
   }
 }
 
-function messageDirection(record, senderId, creatorId) {
+function messageDirection(record: Record<string, unknown>, senderId: string, creatorId: string | null) {
   const explicit = firstDefined(record, [['direction']]);
   if (typeof explicit === 'string') {
     const normalized = explicit.toLowerCase();
@@ -132,7 +152,7 @@ function messageDirection(record, senderId, creatorId) {
   return null;
 }
 
-function mapChat(observation, observedAt) {
+function mapChat(observation: Observation, observedAt: string): ChatChange | null {
   const { record } = observation;
   const chatId = identifier(firstDefined(record, [
     ['chat_id'],
@@ -172,7 +192,7 @@ function mapChat(observation, observedAt) {
   };
 }
 
-function mapMessage(observation) {
+function mapMessage(observation: Observation): MessageChange | null {
   const { record } = observation;
   const messageId = identifier(firstDefined(record, [
     ['message_id'],
@@ -210,25 +230,24 @@ function mapMessage(observation) {
     || typeof rawText !== 'string'
     || sentAt === null
     || direction === null
-    || (Object.hasOwn(record, 'observation') && !isPassiveObservation(record.observation, messageId))
   ) return null;
-  return {
-    type: 'message.upsert',
-    message: {
-      message_id: messageId,
-      chat_id: chatId,
-      sender_platform_user_id: senderId,
-      text: rawText,
-      sent_at: sentAt,
-      direction,
-      ...(record.observation ? { observation: structuredClone(record.observation) } : {}),
-    },
+  const message: MessageChange['message'] = {
+    message_id: messageId,
+    chat_id: chatId,
+    sender_platform_user_id: senderId,
+    text: rawText,
+    sent_at: sentAt,
+    direction,
   };
+  if (Object.hasOwn(record, 'observation')) {
+    if (!isPassiveObservation(record.observation, messageId)) return null;
+    message.observation = structuredClone(record.observation);
+  }
+  return { type: 'message.upsert', message };
 }
 
-function placeholderChatForMessage(change) {
-  const { message } = change;
-  return {
+export function placeholderChatForMessage({ message }: MessageChange): ChatChange {
+  const parent: ChatChange = {
     type: 'chat.upsert',
     chat: {
       chat_id: message.chat_id,
@@ -238,20 +257,24 @@ function placeholderChatForMessage(change) {
       updated_at: null,
     },
   };
+  rawIngestChange(parent, '$.parent_change');
+  return parent;
 }
 
-function invalid(reason, eventType = 'unknown') {
+function invalid(reason: string, eventType = 'unknown'): Mapping {
   return { ok: false, reason, eventType };
 }
 
 /** Maps one page observation to exactly one protocol-v2 raw-ingest change. */
-export function mapPlatformObservation(observation) {
+export function mapPlatformObservation(observation: unknown): Mapping {
   if (!isRecord(observation) || typeof observation.event_type !== 'string') {
     return invalid('malformed_observation');
   }
   if (observation.event_type === 'hook.diagnostic') {
     if (
       !hasExactKeys(observation, HOOK_DIAGNOSTIC_KEYS)
+      || typeof observation.source_event_type !== 'string'
+      || typeof observation.code !== 'string'
       || !['http.response', 'websocket.message'].includes(observation.source_event_type)
       || !['invalid_json', 'unrecognized_payload', 'capture_too_large'].includes(observation.code)
       || timestamp(observation.observed_at) === null
@@ -265,7 +288,7 @@ export function mapPlatformObservation(observation) {
       'hook.diagnostic',
     );
   }
-  if (!['chat.observed', 'message.observed'].includes(observation.event_type)) {
+  if (observation.event_type !== 'chat.observed' && observation.event_type !== 'message.observed') {
     return invalid('unrecognized_event');
   }
   if (
@@ -286,9 +309,15 @@ export function mapPlatformObservation(observation) {
 
   const observedAt = timestamp(observation.observed_at);
   if (observedAt === null) return invalid('malformed_observation', observation.event_type);
+  const input = {
+    record: observation.record,
+    source_path: observation.source_path,
+    creator_platform_user_id: observation.creator_platform_user_id,
+    context_chat_id: observation.context_chat_id,
+  };
   const change = observation.event_type === 'chat.observed'
-    ? mapChat(observation, observedAt)
-    : mapMessage(observation);
+    ? mapChat(input, observedAt)
+    : mapMessage(input);
   if (change === null) {
     return invalid(
       observation.event_type === 'chat.observed' ? 'invalid_chat' : 'invalid_message',
@@ -297,7 +326,7 @@ export function mapPlatformObservation(observation) {
   }
   try {
     rawIngestChange(change, '$.change');
-  } catch (_error) {
+  } catch {
     return invalid(
       observation.event_type === 'chat.observed' ? 'invalid_chat' : 'invalid_message',
       observation.event_type,
@@ -312,11 +341,11 @@ export function mapPlatformObservation(observation) {
   };
 }
 
-function normalizePath(path) {
+function normalizePath(path: string) {
   return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
 }
 
-function globMatches(pattern, sourcePath) {
+function globMatches(pattern: string, sourcePath: string) {
   if (typeof pattern !== 'string' || !pattern.startsWith('/')) return false;
   const expression = pattern
     .split('*')
@@ -325,7 +354,15 @@ function globMatches(pattern, sourcePath) {
   return new RegExp(`^${expression}$`).test(normalizePath(sourcePath));
 }
 
-export function captureIsEnabled(document, resource, sourcePath) {
+type CaptureConfiguration = { capture_policy: { rules: CaptureRule[] } };
+export type CaptureRuntime<T> = {
+  configuration?: { activeDocument?: CaptureConfiguration | null } | null;
+  wake(): Promise<T | { retryAfterMs: number }>;
+};
+
+export function captureIsEnabled(
+  document: CaptureConfiguration | null | undefined, resource: CaptureRule['resource'], sourcePath: string,
+) {
   const rules = document?.capture_policy?.rules;
   if (!Array.isArray(rules)) return false;
   return rules.some((rule) => (
@@ -335,13 +372,17 @@ export function captureIsEnabled(document, resource, sourcePath) {
   ));
 }
 
+type Diagnostic = Readonly<{ reason: string; event_type: string; count: number }>;
+
 export class CaptureDiagnostics {
-  constructor(report = () => {}) {
+  readonly report: (diagnostic: Diagnostic) => void;
+  readonly counts = new Map<string, number>();
+
+  constructor(report: (diagnostic: Diagnostic) => void = () => {}) {
     this.report = report;
-    this.counts = new Map();
   }
 
-  record(reason, eventType = 'unknown') {
+  record(reason: string, eventType = 'unknown') {
     const safeReason = KNOWN_DROP_REASONS.has(reason) ? reason : 'enqueue_failed';
     const safeEventType = KNOWN_EVENT_TYPES.has(eventType) ? eventType : 'unknown';
     const key = `${safeEventType}:${safeReason}`;
@@ -354,7 +395,7 @@ export class CaptureDiagnostics {
     });
     try {
       this.report(diagnostic);
-    } catch (_error) {
+    } catch {
       // Diagnostics never affect capture durability.
     }
     return diagnostic;
@@ -365,8 +406,27 @@ export class CaptureDiagnostics {
   }
 }
 
+type CaptureItem = { source_seq: number } | null;
+interface CaptureTransport {
+  captureDelta(change: ChatChange): Promise<CaptureItem>;
+  captureMessageWithParent(change: MessageChange, parent: ChatChange): Promise<CaptureItem>;
+}
+
+export function hasRetryDelay(transport: unknown): transport is { retryAfterMs: unknown } {
+  return isRecord(transport) && transport.retryAfterMs !== undefined;
+}
+
+export function failureCode(error: unknown) {
+  return isRecord(error) && typeof error.code === 'string' ? error.code : 'enqueue_failed';
+}
+
 export class CaptureIngestionService {
-  constructor({ runtime, diagnostics = new CaptureDiagnostics() }) {
+  readonly runtime: CaptureRuntime<CaptureTransport>;
+  readonly diagnostics: CaptureDiagnostics;
+
+  constructor({ runtime, diagnostics = new CaptureDiagnostics() }: {
+    runtime: CaptureRuntime<CaptureTransport>; diagnostics?: CaptureDiagnostics;
+  }) {
     if (typeof runtime?.wake !== 'function') throw new Error('Agent runtime is required');
     this.runtime = runtime;
     this.diagnostics = diagnostics;
@@ -377,7 +437,7 @@ export class CaptureIngestionService {
     return { ok: false, code: 'invalid_bridge_message', retryable: false };
   }
 
-  async ingest(observation) {
+  async ingest(observation: unknown) {
     const mapped = mapPlatformObservation(observation);
     if (!mapped.ok) {
       this.diagnostics.record(mapped.reason, mapped.eventType);
@@ -386,7 +446,7 @@ export class CaptureIngestionService {
 
     try {
       const transport = await this.runtime.wake();
-      if (transport?.retryAfterMs !== undefined) {
+      if (hasRetryDelay(transport)) {
         this.diagnostics.record('companion_recovery_backoff', mapped.eventType);
         return { ok: false, code: 'companion_recovery_backoff', retryable: true };
       }
@@ -407,7 +467,6 @@ export class CaptureIngestionService {
           throw new Error('Agent transport cannot capture a dependency-closed message');
         }
         const parent = placeholderChatForMessage(mapped.change);
-        rawIngestChange(parent, '$.parent_change');
         item = await transport.captureMessageWithParent(mapped.change, parent);
       } else {
         item = await transport.captureDelta(mapped.change);
@@ -419,7 +478,7 @@ export class CaptureIngestionService {
         material_transition: item !== null,
       };
     } catch (error) {
-      const code = error?.code === 'companion_recovery_backoff'
+      const code = failureCode(error) === 'companion_recovery_backoff'
         ? 'companion_recovery_backoff' : 'enqueue_failed';
       this.diagnostics.record(code, mapped.eventType);
       return { ok: false, code, retryable: true };
@@ -427,16 +486,20 @@ export class CaptureIngestionService {
   }
 }
 
-function isTrustedContentSender(sender, chromeApi) {
-  if (sender?.id !== chromeApi.runtime.id || sender?.frameId !== 0) return false;
+interface BridgeApi {
+  runtime: Pick<typeof chrome.runtime, 'id' | 'onMessage'>;
+}
+
+function isTrustedContentSender(sender: chrome.runtime.MessageSender, chromeApi: BridgeApi) {
+  if (sender?.id !== chromeApi.runtime.id || sender?.frameId !== 0 || !sender.url) return false;
   try {
     return new URL(sender.url).origin === 'https://onlyfans.com';
-  } catch (_error) {
+  } catch {
     return false;
   }
 }
 
-function isCaptureRuntimeMessage(message) {
+function isCaptureRuntimeMessage(message: unknown): message is { observation: unknown } {
   return isRecord(message)
     && hasExactKeys(message, ['type', 'protocol_version', 'observation'])
     && message.type === CAPTURE_MESSAGE_TYPE
@@ -447,16 +510,16 @@ function isCaptureRuntimeMessage(message) {
 export function createCaptureMessageBridge({
   ingestion,
   chromeApi = globalThis.chrome,
-}) {
+}: { ingestion: Pick<CaptureIngestionService, 'ingest' | 'rejectBridgeMessage'>; chromeApi?: BridgeApi }) {
   if (typeof ingestion?.ingest !== 'function') throw new Error('Capture ingestion service is required');
   if (!chromeApi?.runtime?.onMessage?.addListener) {
     throw new Error('chrome.runtime.onMessage is unavailable');
   }
   let registered = false;
 
-  const listener = (message, sender, sendResponse) => {
+  const listener = (message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (value: unknown) => void) => {
     if (!isTrustedContentSender(sender, chromeApi)) return false;
-    if (message?.type !== CAPTURE_MESSAGE_TYPE) return false;
+    if (!isRecord(message) || message.type !== CAPTURE_MESSAGE_TYPE) return false;
     if (!isCaptureRuntimeMessage(message)) {
       sendResponse(ingestion.rejectBridgeMessage());
       return false;

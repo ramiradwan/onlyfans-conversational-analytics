@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
 import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
+import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
+import { CaptureIngestionService } from '../transport/read-only-capture-ingestion.mts';
 import { OperationScope } from '../runtime/operation-scope.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
@@ -23,8 +25,6 @@ const dispatch = (listener, message) => new Promise((resolve) => {
 
 for (const prefix of ['', 'read-only-']) {
   const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mts`);
-  const { DeliveryCaptureIngestionService } = await import(`../transport/${prefix}delivery-capture-ingestion.mjs`);
-  const { CaptureIngestionService } = await import(`../transport/${prefix}capture-ingestion.mjs`);
   async function harness() {
     const session = {};
     const listeners = [];

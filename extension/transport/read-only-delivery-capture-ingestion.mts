@@ -1,28 +1,26 @@
-import { rawIngestChange } from '../protocol/validation.mts';
 import {
-  captureIsEnabled,
-  mapPlatformObservation,
-} from './capture-ingestion.mjs';
-import { DeliveryAcceptance } from './delivery-acceptance-core.mts';
+  captureIsEnabled, failureCode, hasRetryDelay, mapPlatformObservation, placeholderChatForMessage,
+  type CaptureDiagnostics, type CaptureRuntime,
+} from './read-only-capture-ingestion.mts';
+import { DeliveryAcceptance, type DeliveryTransport } from './delivery-acceptance-core.mts';
+import type { DeliveryEnvelope, TransactionGuard } from './ingestion-types.mts';
 
-function placeholderChatForMessage(change) {
-  return {
-    type: 'chat.upsert',
-    chat: {
-      chat_id: change.message.chat_id,
-      record_kind: 'placeholder',
-      platform_user_id: null,
-      display_name: null,
-      updated_at: null,
-    },
-  };
-}
+type DeliveryOptions = {
+  delivery?: DeliveryEnvelope;
+  transport?: DeliveryTransport | null;
+  guard?: TransactionGuard;
+};
 
 export class DeliveryCaptureIngestionService {
-  constructor({ runtime, diagnostics }) {
+  readonly runtime: CaptureRuntime<DeliveryTransport>;
+  readonly diagnostics: Pick<CaptureDiagnostics, 'record'>;
+  readonly acceptances = new WeakMap<DeliveryTransport, DeliveryAcceptance>();
+
+  constructor({ runtime, diagnostics }: {
+    runtime: CaptureRuntime<DeliveryTransport>; diagnostics: Pick<CaptureDiagnostics, 'record'>;
+  }) {
     this.runtime = runtime;
     this.diagnostics = diagnostics;
-    this.acceptances = new WeakMap();
   }
 
   rejectBridgeMessage() {
@@ -30,7 +28,9 @@ export class DeliveryCaptureIngestionService {
     return { ok: false, code: 'invalid_bridge_message', retryable: false };
   }
 
-  async ingest(observation, { delivery, transport: admittedTransport = null, guard = {} } = {}) {
+  async ingest(observation: unknown, {
+    delivery, transport: admittedTransport = null, guard = {},
+  }: DeliveryOptions = {}) {
     const mapped = mapPlatformObservation(observation);
     if (!mapped.ok) {
       this.diagnostics.record(mapped.reason, mapped.eventType);
@@ -41,7 +41,7 @@ export class DeliveryCaptureIngestionService {
       guard.signal?.throwIfAborted();
       guard.assertCurrent?.();
       const transport = admittedTransport ?? await this.runtime.wake();
-      if (transport?.retryAfterMs !== undefined) {
+      if (hasRetryDelay(transport)) {
         this.diagnostics.record('companion_recovery_backoff', mapped.eventType);
         return { ok: false, code: 'companion_recovery_backoff', retryable: true };
       }
@@ -52,14 +52,11 @@ export class DeliveryCaptureIngestionService {
       }
       let acceptance = this.acceptances.get(transport);
       if (!acceptance) {
+        if (!transport.outbox) throw new Error('Capture requires a durable outbox');
         acceptance = new DeliveryAcceptance({ transport, outbox: transport.outbox });
         this.acceptances.set(transport, acceptance);
       }
-      let parentChange = null;
-      if (mapped.change.type === 'message.upsert') {
-        parentChange = placeholderChatForMessage(mapped.change);
-        rawIngestChange(parentChange, '$.parent_change');
-      }
+      const parentChange = mapped.change.type === 'message.upsert' ? placeholderChatForMessage(mapped.change) : null;
       const commitGuard = { ...guard, assertCurrent: () => {
         guard.assertCurrent?.();
         if (!captureIsEnabled(this.runtime.configuration?.activeDocument, mapped.resource, mapped.sourcePath)) {
@@ -71,8 +68,8 @@ export class DeliveryCaptureIngestionService {
     } catch (error) {
       const permanent = ['delivery_id_conflict', 'delivery_expired', 'capture_disabled',
         'stale_capture_context', 'account_mismatch', 'identity_required'];
-      const code = error?.code === 'companion_recovery_backoff'
-        ? error.code : permanent.includes(error?.code) ? error.code : 'enqueue_failed';
+      const reason = failureCode(error);
+      const code = reason === 'companion_recovery_backoff' || permanent.includes(reason) ? reason : 'enqueue_failed';
       this.diagnostics.record(code, mapped.eventType);
       return { ok: false, code, retryable: code === 'enqueue_failed' || code === 'companion_recovery_backoff' };
     }
