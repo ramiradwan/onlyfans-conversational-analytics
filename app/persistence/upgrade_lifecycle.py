@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from app.persistence.database import CanonicalSQLite, LocalSQLite, canonical_validation_cache, open_encrypted_sqlite
 from app.persistence.migrations import (MigrationRunner, SchemaInspection, SchemaCompatibilityError,
-                                       cancellable_sql, copy_with_progress,
+                                       admit_history, cancellable_sql, copy_with_progress, retained_files,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
 from app.persistence.private_files import (private_file_identity, reject_path_aliases,
     apply_private_file_security, apply_private_directory_security, file_sha256, sync_file, sync_directory)
@@ -79,7 +79,7 @@ def _existing_snapshot(root: Path, store: UpgradeStore, should_cancel: Callable[
 
 def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
                             should_cancel: Callable[[], bool] = lambda: False,
-                            lineage_only: bool = False) -> dict[str, SchemaInspection]:
+                            lineage_only: bool = False, retained_start: bool = False) -> dict[str, SchemaInspection]:
     """Open all retained stores with existing keys, no SQL or ACL repair.
 
     Immutable opening is limited to a closed database without a WAL, under the
@@ -95,8 +95,8 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
         if not path.exists():
             continue
         with _existing_snapshot(root, store, should_cancel) as (connection, _):
-            cache = (canonical_validation_cache(connection)
-                     if store.key_scope == "canonical" and not lineage_only else nullcontext())
+            large = store.key_scope == "canonical" or (retained_start and store.key_scope == "analytics-projection")
+            cache = canonical_validation_cache(connection) if large and not lineage_only else nullcontext()
             with cache:
                 result[store.filename] = inspect(connection, migrations_dir=store.catalog)
     return result
@@ -104,10 +104,21 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
 
 def _defer_history_checks(root, stores, inspections, should_cancel, checks):
     def validate(store):
-        # Each owner checks the pages and references before its first reader.
-        observed = inspect_existing_stores(root, (store,), should_cancel=should_cancel, lineage_only=True)
-        if observed.get(store.filename) != inspections[store.filename]:
+        path = root / store.filename
+        before = retained_files(path)
+        authentication = store.filename == "auth.sqlite3" and os.name == "nt"
+        if authentication:
+            from app.persistence.auth import remember_auth_validation, auth_snapshot_identity
+            auth = auth_snapshot_identity(path, store.catalog)
+        observed = inspect_existing_stores(root, (store,), should_cancel=should_cancel, retained_start=True)
+        if observed.get(store.filename) != inspections[store.filename] or before != retained_files(path):
             raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+        if authentication:
+            if auth is None or auth != auth_snapshot_identity(path, store.catalog):
+                raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+            remember_auth_validation(auth)
+        else:
+            admit_history(path, before)
 
     for store in stores:
         if store.filename not in inspections:

@@ -80,6 +80,39 @@ def test_broken_status_reader_requests_cancellation():
         emitter.close()
 
 
+def test_locked_backup_cancels_on_first_busy(tmp_path):
+    from app.persistence.database import AuthSQLite
+    from app.persistence.migrations import MigrationCancelled, MigrationRunner
+
+    db = AuthSQLite(tmp_path / "auth.sqlite3")
+    runner = MigrationRunner(db, migrations_dir=Path("app/persistence/auth_sql"))
+    runner.run()
+    before = set(runner.backups_dir.iterdir())
+    attempts = []
+
+    def copy(destination, *, pages, progress):
+        path = Path(destination.execute("PRAGMA database_list").fetchone()[2])
+        lock = db.open_detached(path)
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+
+            def notify(status, remaining, total):
+                attempts.append(status)
+                if len(attempts) == 3:
+                    lock.rollback()
+                progress(status, remaining, total)
+
+            source.backup(destination, pages=pages, progress=notify, sleep=0.01)
+        finally:
+            lock.close()
+
+    runner.should_cancel = lambda: bool(attempts)
+    with db.read() as source, pytest.raises(MigrationCancelled):
+        runner._backup(SimpleNamespace(backup=copy), {}, 1)
+    assert attempts == [5]  # SQLITE_BUSY
+    assert set(runner.backups_dir.iterdir()) == before
+
+
 def test_stalled_backup_reaches_silence_limit(tmp_path, monkeypatch):
     from app.persistence.database import AuthSQLite
     from app.persistence.migrations import MigrationRunner

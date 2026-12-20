@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, TypeVar
 from uuid import uuid4
 
+from app.core.bootstrap_status import poll_without_progress
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import LocalSQLite, ProjectionsSQLite, _checked_capacity_rows, _checked_durable_capacity
@@ -91,13 +92,41 @@ class SchemaInspection:
 _PROCESS_MIGRATION_MUTEXES: dict[str, threading.Lock] = {}
 _PROCESS_MIGRATION_MUTEXES_GUARD = threading.Lock()
 _STARTUP_CANCELLATION: ContextVar[Callable[[], bool] | None] = ContextVar("startup_migration_cancellation", default=None)
-_RETAINED_HISTORY: ContextVar[tuple[Path, ...]] = ContextVar("retained_history", default=())
+_RETAINED_HISTORY: ContextVar[dict | None] = ContextVar("retained_history", default=None)
+
+
+def retained_files(path: Path):
+    """Observe the database and any committed journal under the startup writer lease."""
+    def stamp(file):
+        stat = file.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    try:
+        wal = stamp(path.with_name(path.name + "-wal"))
+    except FileNotFoundError:
+        wal = None
+    return stamp(path), wal if wal and wal[2] else None
+
+
+def admit_history(path: Path, files):
+    history = _RETAINED_HISTORY.get()
+    if history is not None and path in history:
+        history[path] = files
+
+
+def _consume_history(path: Path) -> bool:
+    history = _RETAINED_HISTORY.get()
+    if not history or path not in history:
+        return False
+    if history.pop(path) != retained_files(path):
+        raise MigrationFileChangedError("retained store changed before opening")
+    return True
 
 
 @contextmanager
 def startup_migration_supervision(should_cancel: Callable[[], bool], *, retained_history: tuple[Path, ...] = ()):
     """Carry parent observation through ordinary constructors and ASGI startup."""
-    history = _RETAINED_HISTORY.set(retained_history)
+    history = _RETAINED_HISTORY.set(dict.fromkeys(retained_history))
     inherited = _STARTUP_CANCELLATION.get()
     token = _STARTUP_CANCELLATION.set(
         should_cancel if inherited is None else lambda: should_cancel() or inherited()
@@ -110,8 +139,8 @@ def startup_migration_supervision(should_cancel: Callable[[], bool], *, retained
 
 
 @contextmanager
-def cancellable_sql(connection, should_cancel, *, instructions=1000):
-    connection.set_progress_handler(lambda: int(should_cancel()), instructions)
+def cancellable_sql(connection, should_cancel):
+    connection.set_progress_handler(lambda: int(should_cancel()), 1000)
     try:
         yield
     except sqlite3.DatabaseError:
@@ -127,8 +156,9 @@ def copy_with_progress(source, destination, should_cancel):
 
     def progress(status, remaining, _total):
         nonlocal remaining_pages
-        # A busy or locked retry has copied no pages.
         if status != sqlite3.SQLITE_OK or (remaining_pages is not None and remaining >= remaining_pages):
+            if poll_without_progress(should_cancel):
+                raise MigrationCancelled("startup maintenance cancelled")
             return
         remaining_pages = remaining
         if should_cancel():
@@ -360,24 +390,17 @@ class MigrationRunner:
         with process_migration_mutex(self.lock_path), InstallationMigrationLock(
             self.lock_path, timeout_seconds=self.lock_timeout_seconds
         ):
-            retained = self.database.path in _RETAINED_HISTORY.get()
-            opening = closing(self.database.connect(existing_only=True)) if retained else self.database.read()
-            with opening as connection, cancellable_sql(connection, self.should_cancel):
+            admitted = _consume_history(self.database.path)
+            with self.database.read() as connection, cancellable_sql(connection, self.should_cancel):
                 completed = self._process_migrations(connection)
                 self._check_cancellation()
-                connection.execute("BEGIN")
-                try:
-                    if completed or validate_current is None or not validate_current(connection):
-                        self._validate_database(connection)
-                    if retained:
-                        self._require_startup_file(connection._secured_file_identity)
-                except sqlite3.DatabaseError as error:
-                    if retained and not self.should_cancel():
-                        # An unreadable retained store cannot be replaced during admission.
-                        raise MigrationError("retained validation failed") from error
-                    raise
-                finally:
-                    connection.rollback()
+                if not admitted or completed:
+                    connection.execute("BEGIN")
+                    try:
+                        if completed or validate_current is None or not validate_current(connection):
+                            self._validate_database(connection)
+                    finally:
+                        connection.rollback()
                 return completed
 
     @classmethod
@@ -413,7 +436,7 @@ class MigrationRunner:
         self,
         reader: Callable[[sqlite3.Connection], _ValidatedReadResult],
     ) -> tuple[list[int], _ValidatedReadResult]:
-        """Read materialized startup rows in the exact post-migration validation snapshot.
+        """Read startup rows after admission under the root lease or local validation.
 
         The callback runs while BEGIN IMMEDIATE excludes concurrent writers. It
         may only read, cannot finish or replace that transaction, and must
@@ -424,34 +447,24 @@ class MigrationRunner:
         with process_migration_mutex(self.lock_path), InstallationMigrationLock(
             self.lock_path, timeout_seconds=self.lock_timeout_seconds
         ), self.database.exclusive_lifecycle(self.database.path):
-            retained = self.database.path in _RETAINED_HISTORY.get()
-            before_open = private_file_identity(self.database.path, missing_ok=not retained,
-                                                repair_permissions=not retained)
-            opening = (self.database.read() if not retained
-                       else closing(self.database.connect(existing_only=True)))
-            with opening as connection, cancellable_sql(
-                connection, self.should_cancel, instructions=10_000 if retained else 1000
-            ):
+            admitted = _consume_history(self.database.path)
+            before_open = private_file_identity(self.database.path, missing_ok=not admitted,
+                                                repair_permissions=not admitted)
+            with self.database.read() as connection, cancellable_sql(connection, self.should_cancel):
                 identity = getattr(connection, "_secured_file_identity", None)
                 if identity is None:
                     raise MigrationError("startup validation file identity unavailable")
                 if before_open is not None and identity != before_open:
                     raise MigrationFileChangedError("startup validation file changed during opening")
                 self._require_startup_file(identity)
-                if not retained:
-                    completed = self._process_migrations(connection)
-                else:
-                    # A retained restart cannot apply migrations before admission.
-                    inspection = self.inspect_lineage(connection, migrations_dir=self.migrations_dir)
-                    if inspection.pending_versions:
-                        raise SchemaCompatibilityError("retained schema changed before startup")
-                    completed = []
+                completed = self._process_migrations(connection)
                 self._require_startup_file(identity)
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     connection.execute("PRAGMA query_only = ON")
                     self._require_startup_snapshot(connection, identity)
-                    self._validate_database(connection)
+                    if not admitted or completed:
+                        self._validate_database(connection)
                     self._require_startup_snapshot(connection, identity)
                     rejected = False
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -16,6 +17,7 @@ MAX_FRAMES = 256
 MAX_TOTAL_BYTES = 65536
 HEARTBEAT_SECONDS = 5
 MAINTENANCE_PROGRESS_SECONDS = 4
+_REPORT_PROGRESS = ContextVar("report_maintenance_progress", default=True)
 PHASES = ("starting", "checking", "checkpointing", "migrating", "validating",
           "ready-to-check-listener", "recovery-required")
 REASONS = {"retained-data", "writer-conflict", "maintenance", "cancelled", "installation"}
@@ -44,6 +46,15 @@ def _descriptor(value: str) -> int:
         os.close(descriptor)
         raise
     return descriptor
+
+
+def poll_without_progress(should_cancel):
+    """Observe cancellation during a retry without renewing the silence deadline."""
+    token = _REPORT_PROGRESS.set(False)
+    try:
+        return should_cancel()
+    finally:
+        _REPORT_PROGRESS.reset(token)
 
 
 class BootstrapStatus:
@@ -91,7 +102,7 @@ class BootstrapStatus:
             self.stopped.set()
 
     def cancelled(self) -> bool:
-        if self.terminal:
+        if self.terminal or not _REPORT_PROGRESS.get():
             return self.stopped.is_set()
         with self._lock:
             interval = min(HEARTBEAT_SECONDS, MAINTENANCE_PROGRESS_SECONDS)

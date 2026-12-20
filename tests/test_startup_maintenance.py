@@ -388,137 +388,313 @@ raise SystemExit(1)
     assert snapshot(tmp_path) == before
 
 
-@pytest.mark.parametrize("maintenance", [False, True])
-def test_one_physical_validation_per_retained_store(tmp_path, monkeypatch, maintenance):
+def _retained_stores():
+    from app.persistence.upgrade_lifecycle import UpgradeStore
+
+    return (
+        UpgradeStore("auth.sqlite3", "auth", Path("app/persistence/auth_sql")),
+        UpgradeStore("canonical.sqlite3", "canonical", Path("app/persistence/sql")),
+        UpgradeStore("projections.sqlite3", "projection", Path("app/persistence/projection_sql")),
+        UpgradeStore("analytics-projections.sqlite3", "analytics-projection", Path("app/analytics/sql")),
+    )
+
+
+def _owner(store):
     from app.analytics.database import ProjectionsDatabase
     from app.persistence.auth import SQLiteAuthenticationStore
-    from app.persistence.factory import create_canonical_repositories, open_canonical_history
+    from app.persistence.factory import open_canonical_history
     from app.persistence.history import ProjectionRepository
-    from app.persistence.migrations import MigrationRunner, startup_migration_supervision
-    from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores
 
-    canonical = tmp_path / "canonical.sqlite3"
-    projection = tmp_path / "projections.sqlite3"
-    auth = tmp_path / "auth.sqlite3"
-    analytics = tmp_path / "analytics-projections.sqlite3"
-    SQLiteAuthenticationStore(auth)
-    create_canonical_repositories("sqlite", canonical_path=canonical, projection_path=projection)
-    ProjectionsDatabase(analytics)
-    stores = (
-        UpgradeStore(auth.name, "auth", Path("app/persistence/auth_sql")),
-        UpgradeStore(canonical.name, "canonical", Path("app/persistence/sql")),
-        UpgradeStore(projection.name, "projection", Path("app/persistence/projection_sql")),
-        UpgradeStore(analytics.name, "analytics-projection", Path("app/analytics/sql")),
-    )
-    checks = []
-    validated = []
-    original = MigrationRunner._validate_database
+    return {
+        "auth": SQLiteAuthenticationStore,
+        "canonical": open_canonical_history,
+        "projection": ProjectionRepository.open_database,
+        "analytics-projection": lambda path: ProjectionsDatabase.open_with_validated_read(path, lambda c: None),
+    }[store.key_scope]
 
-    def record(connection):
+
+def _gate(root, store):
+    from app.persistence.upgrade_lifecycle import maintain_existing_stores
+
+    checks = {}
+    assert not maintain_existing_stores(root, (store,), release_id="synthetic", deferred_checks=checks)
+    if store.filename in checks:
+        checks[store.filename]()
+
+
+def _trace_checks(monkeypatch):
+    from app.persistence import sqlite_api
+
+    statements = []
+    connect = sqlite_api.connect
+
+    def trace(path, sql):
+        statement = sql.strip().rstrip(";").lower()
+        if statement in ("pragma integrity_check", "pragma foreign_key_check"):
+            statements.append((path, statement))
+
+    def observe(*args, **kwargs):
+        connection = connect(*args, **kwargs)
         path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
-        original(connection)
-        assert connection.in_transaction
-        if path == analytics:
-            assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
-            validated.append(connection)
-        checks.append(path)
+        connection.set_trace_callback(lambda sql: trace(path, sql))
+        return connection
 
-    monkeypatch.setattr(MigrationRunner, "_validate_database", staticmethod(record))
-    deferred = {}
-    if maintenance:
-        assert not maintain_existing_stores(tmp_path, stores, release_id="synthetic", deferred_checks=deferred)
-        assert set(deferred) == {canonical.name, projection.name, analytics.name}
-    SQLiteAuthenticationStore(auth)
-    assert checks == [auth]
-    with startup_migration_supervision(lambda: False, retained_history=tuple(tmp_path / name for name in deferred)):
-        for path, owner in ((canonical, open_canonical_history), (projection, ProjectionRepository.open_database)):
+    monkeypatch.setattr(sqlite_api, "connect", observe)
+    return statements
+
+
+def _pair(path):
+    return [(path, "pragma integrity_check"), (path, "pragma foreign_key_check")]
+
+
+@pytest.mark.parametrize("maintenance", [False, True])
+def test_one_physical_validation_per_retained_store(tmp_path, monkeypatch, maintenance):
+    from app.persistence.migrations import startup_migration_supervision
+
+    stores = _retained_stores()
+    paths = [tmp_path / s.filename for s in stores]
+    for store, path in zip(stores, paths):
+        _owner(store)(path)
+    statements = _trace_checks(monkeypatch)
+    with startup_migration_supervision(lambda: False, retained_history=tuple(paths[1:]) if maintenance else ()):
+        for store, path in zip(stores, paths):
             if maintenance:
-                deferred[path.name]()
-            assert path not in checks
-            owner(path)
-            assert checks.count(path) == 1
-        if maintenance:
-            deferred[analytics.name]()
-
-        def read(connection):
-            assert checks == [auth, canonical, projection, analytics]
-            assert connection.in_transaction
-            assert validated == [connection]
-            assert connection.execute("SELECT 1").fetchone()[0] == 1
-
-        ProjectionsDatabase.open_with_validated_read(analytics, read)
-    assert checks == [auth, canonical, projection, analytics]
+                _gate(tmp_path, store)
+                assert statements == _pair(path)
+            _owner(store)(path)
+            # POSIX authentication opens cannot reuse a raw file digest under SQLite locks.
+            rechecked = maintenance and store.key_scope == "auth" and os.name != "nt"
+            assert statements == _pair(path) * (2 if rechecked else 1)
+            statements.clear()
 
 
-def test_deferred_lineage_refuses_change_without_a_physical_scan(tmp_path, monkeypatch):
-    from app.persistence.database import CanonicalSQLite
-    from app.persistence.migrations import MigrationChecksumError, MigrationRunner
-    from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores
+def test_deferred_lineage_refuses_changed_target(tmp_path):
+    from app.persistence.factory import open_canonical_history
+    from app.persistence.upgrade_lifecycle import UpgradeRecoveryRequired, UpgradeStore, maintain_existing_stores
 
-    path = tmp_path / "canonical.sqlite3"
-    db = CanonicalSQLite(path)
-    MigrationRunner(db).run()
-    store = UpgradeStore(path.name, "canonical", Path("app/persistence/sql"))
+    store = _retained_stores()[1]
+    path = tmp_path / store.filename
+    db = open_canonical_history(path).database
+    catalog = shutil.copytree(store.catalog, tmp_path / "catalog")
     deferred = {}
-    assert not maintain_existing_stores(tmp_path, (store,), release_id="synthetic", deferred_checks=deferred)
-    monkeypatch.setattr(MigrationRunner, "_validate_database",
-                        staticmethod(lambda _: pytest.fail("unexpected physical scan")))
-    deferred[path.name]()
-    with db.transaction() as connection:
-        connection.execute("UPDATE schema_migrations SET checksum='changed' WHERE version=1")
-    with pytest.raises(MigrationChecksumError):
+    with db.read() as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+    assert not maintain_existing_stores(tmp_path, (UpgradeStore(path.name, "canonical", catalog),),
+                                        release_id="synthetic", deferred_checks=deferred)
+    (catalog / f"{version + 1:04d}_another.sql").write_bytes(b"CREATE TABLE another(a INTEGER);\n")
+    with pytest.raises(UpgradeRecoveryRequired, match="upgrade_retained_state_changed"):
         deferred[path.name]()
 
 
-@pytest.mark.parametrize("filename", ["canonical.sqlite3", "projections.sqlite3", "analytics-projections.sqlite3"])
-def test_retained_owner_refuses_broken_reference_before_reader(tmp_path, filename):
-    from app.analytics.database import ProjectionsDatabase
-    from app.persistence.factory import open_canonical_history
-    from app.persistence.history import ProjectionRepository
-    from app.persistence.migrations import MigrationIntegrityError, startup_migration_supervision
-    from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores
+def _crash_with_wal(path, store, *, broken):
+    script = """
+import os, sys, tests.conftest
+from app.persistence.database import LocalSQLite
+db = LocalSQLite(sys.argv[1], key_scope=sys.argv[2]).connect()
+db.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
+if sys.argv[3] == 'broken':
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("CREATE TABLE child(id INTEGER REFERENCES wal_test)")
+    db.execute("INSERT INTO child VALUES(1)")
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, str(path), store.key_scope, "broken" if broken else "valid"],
+                   check=True, timeout=30, cwd=ROOT)
 
-    path = tmp_path / filename
-    if filename == "canonical.sqlite3":
-        db = open_canonical_history(path).database
-        owner = open_canonical_history
-        catalog = "persistence/sql"
-    elif filename == "projections.sqlite3":
-        db = ProjectionRepository.open_database(path)
-        owner = ProjectionRepository.open_database
-        catalog = "persistence/projection_sql"
-    else:
-        db = ProjectionsDatabase(path)
-        owner = lambda p: ProjectionsDatabase.open_with_validated_read(p, lambda _: pytest.fail("unguarded read"))
-        catalog = "analytics/sql"
+
+@pytest.mark.parametrize("index", range(4), ids=["auth", "canonical", "inbox", "analytics"])
+def test_failed_retained_wal_preserves_recovery_files(tmp_path, index):
+    from app.persistence.migrations import MigrationIntegrityError
+
+    store = _retained_stores()[index]
+    path = tmp_path / store.filename
+    _owner(store)(path)
+    _crash_with_wal(path, store, broken=True)
+    wal = path.with_name(path.name + "-wal")
+    before = path.read_bytes(), wal.read_bytes()
+    assert before[1]
+    with pytest.raises(MigrationIntegrityError, match="foreign-key"):
+        _gate(tmp_path, store)
+        _owner(store)(path)
+    assert wal.exists()
+    assert before == (path.read_bytes(), wal.read_bytes())
+
+
+def test_failed_retained_inbox_preserves_compaction_marker(tmp_path):
+    from app.persistence.database import ProjectionsSQLite
+    from app.persistence.migrations import MigrationIntegrityError, MigrationRunner
+
+    store = _retained_stores()[2]
+    path = tmp_path / store.filename
+    db = ProjectionsSQLite(path, key_scope=store.key_scope)
+    runner = MigrationRunner(db, migrations_dir=store.catalog)
     with db.read() as connection:
+        runner._ensure_ledger(connection)
+        for migration in runner._load_catalog(connection):
+            runner._apply(connection, migration)
         connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute("CREATE TABLE broken_parent(id INTEGER PRIMARY KEY)")
-        connection.execute("CREATE TABLE broken_child(id INTEGER REFERENCES broken_parent)")
-        connection.execute("INSERT INTO broken_child VALUES (1)")
-    store = UpgradeStore(filename, db.key_scope, Path("app") / catalog)
-    deferred = {}
-    assert not maintain_existing_stores(tmp_path, (store,), release_id="synthetic", deferred_checks=deferred)
-    deferred[filename]()
-    with startup_migration_supervision(lambda: False, retained_history=(path,)):
-        with pytest.raises(MigrationIntegrityError, match="foreign-key"):
-            owner(path)
+        connection.execute("INSERT INTO projection_analytics VALUES ('fixture',0,'{}')")
+    before = path.read_bytes()
+    with pytest.raises(MigrationIntegrityError, match="foreign-key"):
+        _gate(tmp_path, store)
+        _owner(store)(path)
+    assert path.read_bytes() == before
+    with db.read_snapshot() as connection:
+        assert connection.execute("SELECT 1 FROM sqlite_schema WHERE name='inbox_compaction_pending'").fetchone()
 
 
 def test_retained_inbox_scan_error_does_not_replace_file(tmp_path, monkeypatch):
     from app.persistence import sqlite_api
-    from app.persistence.history import ProjectionRepository
-    from app.persistence.migrations import MigrationError, MigrationRunner, startup_migration_supervision
+    from app.persistence.migrations import MigrationRunner
 
-    path = tmp_path / "projections.sqlite3"
-    ProjectionRepository.open_database(path)
+    store = _retained_stores()[2]
+    path = tmp_path / store.filename
+    _owner(store)(path)
     original = path.stat().st_ino
 
     def unreadable(connection):
         raise sqlite_api.DatabaseError("retained scan failed")
 
     monkeypatch.setattr(MigrationRunner, "_validate_database", staticmethod(unreadable))
-    with startup_migration_supervision(lambda: False, retained_history=(path,)):
-        with pytest.raises(MigrationError, match="retained"):
-            ProjectionRepository.open_database(path)
+    with pytest.raises(sqlite_api.DatabaseError, match="retained"):
+        _gate(tmp_path, store)
     assert path.stat().st_ino == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows file identity and WAL handling")
+@pytest.mark.parametrize("maintenance", [False, True])
+@pytest.mark.parametrize("live", [False, True], ids=["interrupted", "live"])
+def test_auth_wal_validated_once_until_changed(tmp_path, monkeypatch, live, maintenance):
+    from app.persistence.auth import SQLiteAuthenticationStore
+    from app.persistence.migrations import MigrationIntegrityError
+
+    store = _retained_stores()[0]
+    path = tmp_path / store.filename
+    db = SQLiteAuthenticationStore(path).database
+    with db.read() if live else nullcontext() as writer:
+        if live:
+            writer.execute("CREATE TABLE wal_test(id INTEGER PRIMARY KEY)")
+        else:
+            _crash_with_wal(path, store, broken=False)
+        wal = path.with_name(path.name + "-wal")
+        assert wal.stat().st_size
+        statements = _trace_checks(monkeypatch)
+        if maintenance:
+            _gate(tmp_path, store)
+        for _ in range(3):
+            SQLiteAuthenticationStore(path)
+        assert statements == _pair(path)
+        with db.read() as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("CREATE TABLE child(id INTEGER REFERENCES wal_test)")
+            connection.execute("INSERT INTO child VALUES (1)")
+        with pytest.raises(MigrationIntegrityError):
+            SQLiteAuthenticationStore(path)
+        assert statements == _pair(path) * 2
+
+
+def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
+    from app.core import bootstrap_status, process_lifetime, startup_maintenance
+    from app.core.config import settings
+    from app.onboarding import timing
+    from app.persistence.auth import SQLiteAuthenticationStore
+
+    path = tmp_path / "auth.sqlite3"
+    monkeypatch.setenv("LOCAL_ANALYTICS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(packaged_entry.PROVISIONING_HANDOFF_ENVIRONMENT_VARIABLE, "fixture")
+    monkeypatch.setattr(settings, "auth_database_path", path)
+    monkeypatch.setattr(timing, "_sink", None)
+    with SQLiteAuthenticationStore(path).database.read() as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        connection.execute("CREATE TABLE child(id INTEGER REFERENCES parent)")
+        connection.execute("INSERT INTO child VALUES(1)")
+    frames = []
+    status = SimpleNamespace(emit=lambda *args: frames.append(args), maintenance_phase=lambda phase: None,
+                             heartbeats=nullcontext, cancelled=lambda: False)
+    state = startup_maintenance.RetainedState(tmp_path, "configured", (path.name,))
+    monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)
+    monkeypatch.setattr(startup_maintenance, "_validate_configuration", lambda root: None)
+    monkeypatch.setattr(packaged_entry, "runtime_configuration_file", lambda *args: path)
+    monkeypatch.setattr(packaged_entry, "hold_running_application_mutex", lambda *args: True)
+    monkeypatch.setattr(packaged_entry, "supervised_server", lambda *args: pytest.fail("unexpected server"))
+    monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda stopped: nullcontext(status))
+    assert packaged_entry.main(("--brain",)) == 78
+    assert frames == [("recovery-required", "maintenance")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", ["canonical", "analytics"])
+async def test_retained_restore_opens_both_readers(tmp_path, monkeypatch, restore):
+    from threading import Event
+    from unittest.mock import AsyncMock
+    from starlette.datastructures import State
+    from starlette.responses import Response
+    from app import main
+    from app.analytics.database import ProjectionsDatabase
+    from app.persistence.backup import backup_canonical_database, backup_projections_database, restore_backup
+    from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+    from app.persistence.upgrade_lifecycle import maintain_existing_stores
+    from app.services import retention_maintenance
+
+    stores = _retained_stores()
+    for name, store in zip(("auth", "canonical", "projection", "analytics_projection"), stores):
+        monkeypatch.setattr(main.settings, name + "_database_path", tmp_path / store.filename)
+    canonical = _owner(stores[1])(main.settings.canonical_database_path).database
+    _owner(stores[2])(main.settings.projection_database_path)
+    analytics = ProjectionsDatabase(main.settings.analytics_projection_database_path)
+    backup = tmp_path / "backup.db"
+    if restore == "canonical":
+        backup_canonical_database(canonical, backup)
+        restore_canonical_with_deletion_barriers(backup, canonical.path)
+    else:
+        backup_projections_database(analytics, backup)
+        restore_backup(backup, analytics.path, expected_store="projections", overwrite=True)
+    checks = {}
+    assert not maintain_existing_stores(tmp_path, stores[1:], release_id="synthetic", deferred_checks=checks)
+    state = State()
+    state.retained_history_checks = checks
+    monkeypatch.setattr(main.app, "state", state)
+    for name in ("canonical_store", "bridge_store", "analytics_source"):
+        monkeypatch.setattr(main, name, type(getattr(main, name))("fixture"))
+    monkeypatch.setattr(main, "new_transport", lambda repos: SimpleNamespace(start=AsyncMock(), projection=repos.projection))
+    monkeypatch.setattr(main, "prepare_optional_analytics", lambda: None)
+    monkeypatch.setattr(main, "start_optional_dependencies", AsyncMock())
+    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    monkeypatch.setattr(main, "account_bound_to_session", lambda *args: "fixture")
+    owner = SimpleNamespace(start_default_analytics_runtime=AsyncMock(), startup_services_bound=lambda runtime: True)
+    reads = []
+
+    def open_projection():
+        database, row = ProjectionsDatabase.open_with_validated_read(
+            analytics.path, lambda c: c.execute("SELECT store_id FROM projection_store_identity").fetchone())
+        assert row
+        reads.append(database.store_identity())
+
+    projections = SimpleNamespace(ensure_ready=open_projection, startup_readiness=lambda: "ready")
+    runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None)
+    monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
+    monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
+    await main._start_durable_history(Event())
+    assert await main.startup_readiness(Response(), None) == {"inbox": "ready", "analytics": "ready"}
+    main.bridge_store.require("fixture").projection.snapshot("fixture")
+    main.analytics_source.require("fixture")
+    assert len(reads) == 1
+
+
+def test_retained_gate_rejects_later_edit_before_analytics_reader(tmp_path):
+    from app.analytics.database import ProjectionsDatabase
+    from app.persistence.migrations import MigrationFileChangedError, startup_migration_supervision
+
+    store = _retained_stores()[3]
+    path = tmp_path / store.filename
+    db = ProjectionsDatabase(path)
+    reads = []
+    with startup_migration_supervision(lambda: False, retained_history=(path,)):
+        _gate(tmp_path, store)
+        with db.transaction() as connection:
+            connection.execute("CREATE TABLE after_gate(id INTEGER)")
+        with pytest.raises(MigrationFileChangedError):
+            ProjectionsDatabase.open_with_validated_read(path, reads.append)
+    assert not reads
