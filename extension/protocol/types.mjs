@@ -8,12 +8,12 @@
 /** @typedef {{message_id: string, chat_id: string, sender_platform_user_id: string, text: string, sent_at: string, direction: 'inbound'|'outbound', event_kind?: object|null, observation?: MessageObservation}} RawMessage */
 /** @typedef {{type:'generation.started',generation_id:string,as_of:string,authorization_revision:string}|{type:'inventory.member',generation_id:string,conversation_id:string}|{type:'inventory.ended',generation_id:string,observed_at:string}|{type:'conversation.history_started',generation_id:string,conversation_id:string,earliest_observed_at:string|null,observed_at:string}|{type:'conversation.head_reconciled',generation_id:string,conversation_id:string,reconciled_through:string}|{type:'generation.closed',generation_id:string,closed_at:string}|CheckEvidence} CoverageEvidence */
 /** @typedef {{type: 'chat.upsert', chat: RawChat}|{type: 'chat.delete', chat_id: string}|{type: 'message.upsert', message: RawMessage}|{type: 'message.delete', message_id: string, chat_id: string}|{type:'coverage.observed',evidence:CoverageEvidence}} RawIngestChange */
-/** @typedef {{capability: 'capture.chats'|'capture.messages'|'capture.presence'|'history.sync'|'history.catchup.v1'|'command.message.send', status: 'active'|'degraded'|'unsupported', detail: string|null}} CapabilityStatus */
+/** @typedef {{capability: import('./authoring-capabilities.mts').AuthoringCapability, status: 'active'|'degraded'|'unsupported', detail: string|null}} CapabilityStatus */
 /** @typedef {{type: 'message.send', conversation_id: string, text: string, media_url: string|null}} CommandAction */
 /** @typedef {{external_message_id: string|null}} CommandOutput */
 /** @typedef {{code: 'rejected'|'deadline_exceeded'|'platform_error'|'execution_error', detail: string, retryable: boolean}} CommandError */
 
-/** @typedef {{auth_ticket: string, agent_installation_id: string, requested_creator_account_id: string, capabilities: Array<'capture.chats'|'capture.messages'|'capture.presence'|'history.sync'|'history.catchup.v1'|'command.message.send'>, extension_version: string, agent_stream_id: string, last_acknowledged_source_seq: number, applied_config_revision: string|null}} AgentHelloPayload */
+/** @typedef {ReturnType<typeof import('./authoring-capabilities.mts').AUTHORING_HELLO.message>['payload']} AgentHelloPayload */
 /** @typedef {{connection_id: string, fencing_token: string, creator_account_id: string, agent_installation_id: string, agent_stream_id: string, committed_source_seq: number, resume_action: 'resume'|'snapshot_required', required_config_revision: string, reconnect_auth_ticket:string, config_auth_ticket:string, pending_snapshot_id:string|null,next_expected_chunk_index:number,lease: {heartbeat_interval_seconds: number, lease_timeout_seconds: number}}} AgentSessionPayload */
 /** @typedef {{connection_id: string, fencing_token: string, creator_account_id: string, applied_config_revision: string|null, health: HealthSummary}} AgentHeartbeatPayload */
 /** @typedef {{connection_id: string, creator_account_id: string, reason: 'unknown_stream'|'missing_checkpoint'|'sequence_gap'|'local_reset'|'invariant_failed', expected_agent_stream_id: string|null, expected_next_source_seq: number,pending_snapshot_id:string|null,next_expected_chunk_index:number,snapshot:{include_chats:true,include_messages:true,include_coverage_evidence:true,max_frame_bytes:524288,max_records_per_chunk:100}}} SyncRequiredPayload */
@@ -31,7 +31,7 @@
 /** @typedef {{connection_id: string, fencing_token: string, creator_account_id: string, command_id: string, result_id: string, status: 'accepted'|'succeeded'|'failed', completed_at: string, output: CommandOutput|null, error: CommandError|null}} CommandResultPayload */
 /** @typedef {{connection_id: string, creator_account_id: string, command_id: string, result_id: string, recorded_at: string}} CommandResultAckPayload */
 
-/** @typedef {Envelope<'agent.hello', AgentHelloPayload>} AgentHelloMessage */
+/** @typedef {Envelope<typeof import('../contracts/hello.mts').AGENT_HELLO, AgentHelloPayload>} AgentHelloMessage */
 /** @typedef {Envelope<'agent.session', AgentSessionPayload>} AgentSessionMessage */
 /** @typedef {Envelope<'agent.heartbeat', AgentHeartbeatPayload>} AgentHeartbeatMessage */
 /** @typedef {Envelope<'sync.required', SyncRequiredPayload>} SyncRequiredMessage */

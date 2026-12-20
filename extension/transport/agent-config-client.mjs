@@ -1,3 +1,4 @@
+import { AUTHORING_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
 import { parseAgentConfigDocumentResponse } from '../protocol/index.mjs';
 
 const defaultScheduler = {
@@ -238,13 +239,7 @@ export class AgentConfigClient {
     this.scheduler = options.scheduler ?? defaultScheduler;
     this.cryptoApi = options.cryptoApi ?? globalThis.crypto;
     this.supportedSchemaVersions = ['2'];
-    this.capabilities = options.capabilities ?? [
-      'capture.chats',
-      'capture.messages',
-      'capture.presence',
-      'history.sync',
-      'command.message.send',
-    ];
+    this.capabilities = options.capabilities ?? AUTHORING_CAPABILITIES;
     this.retryBaseMs = options.retryBaseMs ?? 1_000;
     this.retryMaxMs = options.retryMaxMs ?? 30_000;
     this.activeDocument = null;

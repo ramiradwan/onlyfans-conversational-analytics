@@ -1,3 +1,4 @@
+import { AUTHORING_HELLO_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
 import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator.mjs';
 import {
   AgentConfigClient,
@@ -138,7 +139,7 @@ export function createAgentRuntime(options = {}) {
       signal.throwIfAborted();
       transport = transportFactory({
         identity,
-        capabilities: ['capture.chats', 'capture.messages', 'capture.presence', 'history.sync', 'command.message.send', 'history.catchup.v1', 'signing.parameters.v1'],
+        capabilities: AUTHORING_HELLO_CAPABILITIES,
         creatorAccountId,
         authTicket,
         reconnectAuthTicket,

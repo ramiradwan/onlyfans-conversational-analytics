@@ -1,3 +1,4 @@
+import { AUTHORING_CAPABILITIES, AUTHORING_HELLO } from '../protocol/authoring-capabilities.mts';
 import { LOCAL_SERVICE_WS } from './local-service-endpoints.mjs';
 import {
   parseAgentToBrainMessage,
@@ -55,13 +56,7 @@ export class AgentWebSocketClient {
       throw new TypeError('An explicit extension version is required');
     }
     this.extensionVersion = options.extensionVersion;
-    this.capabilities = options.capabilities ?? [
-      'capture.chats',
-      'capture.messages',
-      'capture.presence',
-      'history.sync',
-      'command.message.send',
-    ];
+    this.capabilities = options.capabilities ?? AUTHORING_CAPABILITIES;
     if (typeof options.webSocketFactory !== 'function') {
       throw new TypeError('An authenticated companion socket factory is required');
     }
@@ -367,21 +362,14 @@ export class AgentWebSocketClient {
         return;
       }
       if (this.reconnectAuthTicket === null) this.bootstrapAuthTicketUsed = true;
-      const hello = {
-        type: 'agent.hello',
-        protocol_version: '2',
-        message_id: this.idFactory(),
-        payload: {
-          auth_ticket: authTicket,
-          agent_installation_id: this.identity.agentInstallationId,
-          requested_creator_account_id: this.creatorAccountId,
-          capabilities: this.capabilities,
-          extension_version: this.extensionVersion,
-          agent_stream_id: this.identity.agentStreamId,
-          last_acknowledged_source_seq: this.identity.lastAcknowledgedSourceSeq,
-          applied_config_revision: this.identity.appliedConfigRevision,
-        },
-      };
+      const hello = AUTHORING_HELLO.message({
+        messageId: this.idFactory(),
+        authTicket,
+        identity: this.identity,
+        creatorAccountId: this.creatorAccountId,
+        capabilities: this.capabilities,
+        extensionVersion: this.extensionVersion,
+      });
       socket.send(JSON.stringify(parseAgentToBrainMessage(hello)));
     };
     socket.onmessage = (event) => this.handleRawMessage(socket, event.data);

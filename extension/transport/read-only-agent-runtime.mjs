@@ -3,7 +3,7 @@ import {
   AtomicConfigActivator,
   ReadOnlyAgentConfigClient,
 } from './read-only-agent-config-client.mjs';
-import { READ_ONLY_CAPABILITIES } from '../protocol/read-only.mjs';
+import { READ_ONLY_CAPABILITIES, READ_ONLY_HELLO_CAPABILITIES } from '../contracts/capabilities.mts';
 import { DurableIngestOutbox } from './read-only-durable-outbox.mjs';
 import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from './read-only-indexeddb-ingestion-storage.mjs';
@@ -138,7 +138,7 @@ export function createReadOnlyAgentRuntime(options = {}) {
       signal.throwIfAborted();
       transport = transportFactory({
         identity,
-        capabilities: [...READ_ONLY_CAPABILITIES, 'history.catchup.v1', 'signing.parameters.v1'],
+        capabilities: READ_ONLY_HELLO_CAPABILITIES,
         creatorAccountId,
         authTicket,
         reconnectAuthTicket,

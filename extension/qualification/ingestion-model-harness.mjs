@@ -2,10 +2,11 @@
 /* JSON-lines test boundary around the production outbox; contains no delivery rules. */
 import readline from 'node:readline';
 import { readFile } from 'node:fs/promises';
-import { DurableIngestOutbox, INGESTION_STORES } from '../transport/durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mjs';
+import { DurableIngestOutbox, INGESTION_STORES } from '../transport/read-only-durable-outbox.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
 import { FakeIndexedDb } from '../tests/fake-indexeddb.mjs';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
 
 const ACCOUNT = 'qualification-account';
 const { version: extensionVersion } = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
@@ -35,11 +36,30 @@ async function connect(fence, committed, resumeAction='resume', pendingSnapshotI
   // Each qualification `connect` models a newly constructed worker/client.
   // Stop the previous client before opening the next session.
   client?.stop();
-  transportErrors=[];
-  client=new AgentWebSocketClient({ extensionVersion, creatorAccountId:ACCOUNT, authTicket:'ticket', outbox,
-    identity:{agentInstallationId:'50000000-0000-4000-8000-000000000001',agentStreamId:identity.agent_stream_id,lastAcknowledgedSourceSeq:identity.acknowledged_source_seq,appliedConfigRevision:'config-1'},
-    idFactory:id, webSocketFactory:()=>{ socket=new Socket(); return socket; }, scheduler:{setTimeout:(callback)=>{ scheduledCallbacks.push(callback); return callback; },clearTimeout:(callback)=>{ scheduledCallbacks=scheduledCallbacks.filter((item)=>item!==callback); },setInterval:()=>null,clearInterval:()=>{}},
-    persistReconnectAuthTicket:async()=>{}, onValidationError:(error)=>transportErrors.push(error.message) });
+  transportErrors = [];
+  client = new ReadOnlyAgentWebSocketClient({
+    extensionVersion,
+    capabilities: READ_ONLY_HELLO_CAPABILITIES,
+    creatorAccountId: ACCOUNT,
+    authTicket: 'ticket',
+    outbox,
+    identity: {
+      agentInstallationId: '50000000-0000-4000-8000-000000000001',
+      agentStreamId: identity.agent_stream_id,
+      lastAcknowledgedSourceSeq: identity.acknowledged_source_seq,
+      appliedConfigRevision: 'config-1',
+    },
+    idFactory: id,
+    webSocketFactory: () => { socket = new Socket(); return socket; },
+    scheduler: {
+      setTimeout: (callback) => { scheduledCallbacks.push(callback); return callback; },
+      clearTimeout: (callback) => { scheduledCallbacks = scheduledCallbacks.filter((item) => item !== callback); },
+      setInterval: () => null,
+      clearInterval: () => {},
+    },
+    persistReconnectAuthTicket: async () => {},
+    onValidationError: (error) => transportErrors.push(error.message),
+  });
   const sessionCommitted=committed ?? identity.acknowledged_source_seq;
   client.start(); socket.open(); socket.receive(session(fence, sessionCommitted, resumeAction, pendingSnapshotId, nextExpectedChunkIndex));
   for (let turn=0; turn<20; turn+=1) {
@@ -67,8 +87,13 @@ async function reconnectSameClient(fence, committed) {
 
 async function start() {
   outbox = new DurableIngestOutbox({
-    storage: createIndexedDbIngestionStorage(indexedDb, { creatorAccountId: ACCOUNT, databaseName: 'qualification', encryptionKey: KEY }),
-    creatorAccountId: ACCOUNT, idFactory: id,
+    storage: createReadOnlyIndexedDbIngestionStorage(indexedDb, {
+      creatorAccountId: ACCOUNT,
+      databaseName: 'qualification',
+      encryptionKey: KEY,
+    }),
+    creatorAccountId: ACCOUNT,
+    idFactory: id,
   });
   await outbox.initialize();
 }
