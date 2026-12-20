@@ -102,6 +102,7 @@ export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind
   const sources = createQuestionApi({ fetcher });
   return {
     evidence: sources.evidence,
+    context: sources.context,
     async read(request: PageRequest, signal: AbortSignal) {
       const params = new URLSearchParams({ ...reportPin(request.baseline), conversation_id: request.conversationId });
       if (request.rowCursor !== undefined) params.set('row_cursor', request.rowCursor);
