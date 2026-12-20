@@ -14,6 +14,16 @@ function observationWithoutPageEpoch(observation) {
   return mapped;
 }
 
+/** @param {{
+ * ingestion: import('./read-only-delivery-capture-ingestion.mts').DeliveryCaptureIngestionService,
+ * runtime: import('./agent-runtime-core.mts').AgentRuntime,
+ * provisioningIdentityBridge: ReturnType<typeof import('./provisioning-identity.mjs').createProvisioningIdentityBridge>,
+ * allowsCapture: () => boolean,
+ * currentConsent: () => { mode: string, consent_epoch: string },
+ * ensureReady: () => Promise<unknown>,
+ * diagnostics: import('./read-only-capture-ingestion.mts').CaptureDiagnostics,
+ * operationScope: import('../runtime/operation-scope.mjs').OperationScope
+ * }} options */
 export function createAccountBoundCaptureMessageBridge({
   ingestion,
   runtime,

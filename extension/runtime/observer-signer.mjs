@@ -4,6 +4,10 @@ const OBSERVATION_WINDOW_MS = 3_000;
 
 // Keep one provider/store writer while the observer owner serializes helper
 // recovery. Each retry opens a new document-bound operation in the connector.
+/** @param {unknown} options
+ * @param {{
+ * observer: import('./consent-controller.mjs').ConsentController['observer']
+ * }} dependencies */
 export async function createObserverSigningProvider(options, {
   observer,
   createProvider = createChromeBrowserSigningProvider,

@@ -8,49 +8,34 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BROWSER_AUTH_KEY, BROWSER_AUTH_WAITING_KEY, WAITING_PAGE, createBrowserAuth, parseBrowserAuthReturn } from '../runtime/browser-auth.mjs';
+import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const ORIGIN = 'https://provider.example';
 
-test('both backgrounds send closed popup removal observations locally', () => {
-  for (const file of ['background.js', 'background-read-only.js']) {
-    const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
-    assert.match(source, /onRemoved: observePopupRemoval/u);
-  }
-});
+for (const entry of workerEntries) {
+  test(`${entry} reports valid popup creation and removal times over the fixed local socket`, async () => {
+    const { worker, observations } = await workerFixture(entry);
+    const { onCreated, onRemoved } = worker.browserAuth;
+    for (const value of [NaN, Infinity, -1, 3600001, '2']) {
+      onCreated(value);
+      onRemoved(value);
+    }
+    assert.equal(observations.sockets.length, 0);
+    onCreated(30.6);
+    onRemoved(12.4);
+    assert.equal(observations.sockets.length, 2);
+    for (const socket of observations.sockets) {
+      assert.equal(socket.url, 'ws://127.0.0.1:17871/api/v1/browser-tasks/timing');
+      socket.onopen();
+    }
+    assert.deepEqual(observations.sockets.map(socket => socket.message), [
+      { operation: 'extension', phase: 'popup-create', status: 'ok', elapsed_ms: 31 },
+      { operation: 'extension', phase: 'popup-remove', status: 'ok', elapsed_ms: 12 },
+    ]);
+  });
+}
 
-test('popup timing sends only a finite delta over the fixed local socket', async t => {
-  const prior = globalThis.WebSocket, sockets = [];
-  globalThis.WebSocket = class {
-    constructor(url) { this.url = url; sockets.push(this); }
-    send(value) { this.value = JSON.parse(value); this.onclose(); }
-    close() { this.onclose(); }
-  };
-  t.after(() => { globalThis.WebSocket = prior; });
-  const { observePopupRemoval } = await import('../runtime/sign-in-timing.mjs');
-  for (const value of [NaN, Infinity, -1, 3600001, '2']) observePopupRemoval(value);
-  assert.equal(sockets.length, 0);
-  observePopupRemoval(12.4); sockets[0].onopen();
-  assert.equal(sockets[0].url, 'ws://127.0.0.1:17871/api/v1/browser-tasks/timing');
-  assert.deepEqual(sockets[0].value, { operation: 'extension', phase: 'popup-remove', status: 'ok', elapsed_ms: 12 });
-});
-test('both backgrounds send closed popup creation observations locally', async t => {
-  for (const file of ['background.js', 'background-read-only.js']) {
-    const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
-    assert.match(source, /onCreated: observePopupCreation/u);
-  }
-  const prior = globalThis.WebSocket, sockets = [];
-  globalThis.WebSocket = class {
-    constructor(url) { this.url = url; sockets.push(this); }
-    send(value) { this.value = JSON.parse(value); this.onclose(); }
-    close() { this.onclose(); }
-  };
-  t.after(() => { globalThis.WebSocket = prior; });
-  const { observePopupCreation } = await import('../runtime/sign-in-timing.mjs');
-  observePopupCreation(-1); assert.equal(sockets.length, 0);
-  observePopupCreation(30.6); sockets[0].onopen();
-  assert.deepEqual(sockets[0].value, { operation: 'extension', phase: 'popup-create', status: 'ok', elapsed_ms: 31 });
-});
 const RETURN = 'https://' + 'a'.repeat(32) + '.chromiumapp.org/browser-ceremony/v1/complete';
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));

@@ -153,11 +153,11 @@ export class ConsentController {
     captureScope = new OperationScope(),
     legalScope = new OperationScope(),
     controlQueue = new SerialExecutor(),
-    activationEvidenceStore = null,
+    activationEvidenceStore = /** @type {import('./activation-evidence.mjs').ActivationEvidenceStore | null} */ (null),
     runtimeSummary = () => ({}),
     hasSavedPairing = async () => false,
     scheduler = globalThis,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = /** @type {() => Promise<{ ok: boolean }>} */ (globalThis.fetch),
     now = () => new Date(),
   }) {
     if (!chromeApi?.storage?.local || !chromeApi?.scripting || !chromeApi?.permissions) {
@@ -345,6 +345,7 @@ export class ConsentController {
     return this.captureScope.isOpen && this.phase === 'full' && this.state.mode === 'full';
   }
 
+  /** @returns {Promise<import('../transport/acquisition-types.mts').CaptureState>} */
   async captureState() {
     const { tabs, drops, drop_sources } = this.observer.snapshot();
     const counts = { armed: 0, frozen: 0, discarded: 0 };

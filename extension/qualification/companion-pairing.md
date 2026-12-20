@@ -1,6 +1,6 @@
 # Agent companion pairing
 
-<!-- CODE-VERIFY: Check background-read-only.js, background.js, runtime/companion-client.mjs, runtime/companion-pairing-store.mjs, runtime/packaged-snow.mjs, transport/companion-noise-session.mjs, build.mjs, manifest.json, the companion browser drivers, and .github/workflows/native-snow-brain-feasibility.yml before changing shipping or qualification claims. -->
+<!-- CODE-VERIFY: Check background-read-only.mts, background.mts, runtime/companion-client.mjs, runtime/companion-pairing-store.mjs, runtime/packaged-snow.mjs, transport/companion-noise-session.mjs, build.mjs, manifest.json, the companion browser drivers, and .github/workflows/native-snow-brain-feasibility.yml before changing shipping or qualification claims. -->
 
 The shipping read-only background connects Full mode through `createCompanionClient`. Agent verifies Brain's installation proof and grants. The operator compares Agent's pairing code with Bridge before approving the peer key.
 
@@ -10,7 +10,7 @@ The [pairing contract](../../docs/companion-pairing-contract.md) defines the ide
 
 ## Shipping composition
 
-`background-read-only.js` supplies the companion client's storage, configuration and WebSocket adapters to the read-only runtime. `background.js` uses the same client for the authoring runtime. The popup opens a persistent comparison window; Bridge provides the authenticated confirmation and revocation controls.
+`background-read-only.mts` supplies the companion client's storage, configuration and WebSocket adapters to the read-only runtime. `background.mts` uses the same client for the authoring runtime. The popup opens a persistent comparison window; Bridge provides the authenticated confirmation and revocation controls.
 
 The build packages the production grant trust set, static Snow glue and WASM. Directory and ZIP audits check their identities and the exact manifest policy. The CSP permits locally packaged WASM and `ws://127.0.0.1:17871`; the manifest grants no local host permission. Brain rejects credentials on socket opening and serves no Bridge HTTP content on that origin. Bridge remains at `http://bridge.localhost:17871`.
 

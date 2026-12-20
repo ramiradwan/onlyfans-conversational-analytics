@@ -33,7 +33,7 @@ Consented history reads use packaged signing logic for one validated platform re
 
 ## Runtime variants
 
-Chrome and Edge use one distribution build. The build maps `background-read-only.js` to the manifest's `background.js`. The local command-capable worker has a separate entry point. Its command modules must stay out of every distribution bundle.
+Chrome and Edge use one distribution build. The build maps `background-read-only.mts` to the manifest's `background.js`. The local command-capable worker has a separate entry point. Its command modules must stay out of every distribution bundle.
 
 The read-only worker advertises four configurable capture and history capabilities plus two session capabilities for catch-up and signing parameters. Configuration reports cover only the four configurable capabilities. The wire names live in `contracts/capabilities.mts`. The local worker adds its command capability separately.
 

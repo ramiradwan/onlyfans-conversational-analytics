@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { build } from 'esbuild';
+import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import { readCatchupMessageIds } from '../../tools/e2e-capture/lib/catchup-diagnostics.mjs';
 import { createExtensionStateWait } from '../../tools/e2e-capture/lib/wait-for-extension-state.mjs';
 import { readAgentDiagnosticSnapshot } from '../runtime/agent-diagnostic-snapshot.mts';
@@ -251,19 +252,65 @@ test('the state wait returns the last observed state and respects the caller’s
 });
 
 test('both worker entries ship the shared diagnostic reader and export the snapshot', async () => {
-  const entries = ['background.js', 'background-read-only.js'];
   const { metafile } = await build({
     absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
-    entryPoints: entries, outdir: 'dist', bundle: true, write: false,
+    entryPoints: workerEntries, outdir: 'dist', bundle: true, write: false,
     format: 'esm', platform: 'browser', target: 'chrome132', metafile: true,
   });
   const outputs = Object.values(metafile.outputs);
-  for (const file of entries) {
+  for (const file of workerEntries) {
     const output = outputs.find(entry => entry.entryPoint === file);
     assert.ok(output?.exports.includes('agentDiagnosticSnapshot'), file);
+    assert.ok(output.inputs['runtime/worker.mts']?.bytesInOutput > 0, file);
     assert.ok(output.inputs['runtime/agent-diagnostic-snapshot.mts']?.bytesInOutput > 0, file);
   }
 });
+
+for (const entry of workerEntries) {
+  test(`${entry} reads Full intent for the requested account without changing capture`, async () => {
+    const { worker, observations } = await workerFixture(entry);
+    const intent = { journey_id: crypto.randomUUID(), request_id: crypto.randomUUID(), disclosure_bundle_id: 'a'.repeat(64) };
+    observations.intent = intent;
+    const { readFullPresentationIntent, readCaptureControlStatus } = observations.companion;
+    assert.deepEqual(await readFullPresentationIntent('synthetic-creator'), intent);
+    observations.intent = null;
+    assert.equal(await readFullPresentationIntent('synthetic-creator'), null);
+    assert.deepEqual(observations.intentAccounts, ['synthetic-creator', 'synthetic-creator']);
+    assert.equal(await readCaptureControlStatus({ creator_account_id: 'synthetic-creator', pairing_id: 'pin' }), null);
+    const snapshot = await worker.agentDiagnosticSnapshot();
+    assert.equal(snapshot.consentMode, 'off');
+    assert.equal(snapshot.runtimeReady, false);
+  });
+
+  test(`${entry} forwards the capture guard and reports the committed pause after restart`, async () => {
+    const local = {};
+    const { worker, observations } = await workerFixture(entry, { local });
+    await worker.consentController.setMode('full');
+    const { readCaptureControlStatus, onCaptureControl } = observations.companion;
+    const identity = { creator_account_id: 'synthetic-creator', pairing_id: 'pin' };
+    const initial = await readCaptureControlStatus(identity);
+    assert.equal(initial.capture, 'active');
+    assert.equal(initial.receipt, null);
+    const command = {
+      operation_id: crypto.randomUUID(), action: 'pause', owner_scope: initial.owner_scope,
+      consent_epoch: initial.consent_epoch, policy_revision: initial.policy_revision,
+    };
+    await assert.rejects(onCaptureControl(command, identity, () => { throw Error('channel closed'); }), /channel closed/);
+    assert.deepEqual(await readCaptureControlStatus(identity), initial);
+    await onCaptureControl(command, identity, () => {});
+    const paused = await readCaptureControlStatus(identity);
+    assert.equal(paused.capture, 'paused');
+    assert.notEqual(paused.consent_epoch, initial.consent_epoch);
+    assert.deepEqual(structuredClone(paused.receipt), {
+      operation_id: command.operation_id, action: 'pause',
+      previous_consent_epoch: initial.consent_epoch, outcome: 'applied',
+    });
+    const restarted = await workerFixture(entry, { local });
+    const readStatus = restarted.observations.companion.readCaptureControlStatus;
+    assert.deepEqual(structuredClone(await readStatus(identity)), structuredClone(paused));
+    assert.equal((await readStatus({ ...identity, pairing_id: 'other' })).receipt, null);
+  });
+}
 
 function workerSnapshot(agentRuntime, credentialRotation = { attempts: 0, completed: 0 }) {
   let instanceId = null;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -16,6 +16,18 @@ import {
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
   createProvisioningIdentityBridge,
 } from '../transport/provisioning-identity.mjs';
+
+test('worker composition can construct the identity bridge before the consent owner', () => {
+  const chromeApi = {
+    runtime: { onMessage: { addListener() {} } },
+    storage: { session: {} },
+  };
+  const bridge = createProvisioningIdentityBridge({
+    chromeApi,
+    currentConsent: () => assert.fail('consent is unavailable during construction'),
+  });
+  assert.equal(typeof bridge.register, 'function');
+});
 
 const CONSENT = { mode: 'full', consent_epoch: '10000000-0000-4000-8000-000000000008' };
 const CONTENT_SENDER = Object.freeze({
@@ -436,12 +448,18 @@ test('identity updates are document-bound and replace stale context for the same
   assert.deepEqual(repeated, 'creator-b');
 });
 
-test('background binds capture to provisioning identity before consent-controlled ingestion', async () => {
-  const source = await readFile(new URL('../background.js', import.meta.url), 'utf8');
-  assert.match(source, /createAccountBoundCaptureMessageBridge/);
-  assert.match(source, /provisioningIdentityBridge,\s*\n\s*allowsCapture/);
-  assert.match(source, /provisioningIdentityBridge,\s*\n\s*previewMetrics/);
-});
+for (const entry of workerEntries) {
+  test(`${entry} binds capture and consent to the same provisioning identity`, async () => {
+    const { worker } = await workerFixture(entry);
+    const { captureMessageBridge, consentController, provisioningIdentityBridge } = worker;
+    assert.ok(provisioningIdentityBridge);
+    assert.equal(captureMessageBridge.provisioningIdentityBridge, provisioningIdentityBridge);
+    assert.equal(consentController.provisioningIdentityBridge, provisioningIdentityBridge);
+    assert.equal(captureMessageBridge.ingestion, worker.captureIngestion);
+    assert.equal(captureMessageBridge.allowsCapture(), false);
+    assert.equal(captureMessageBridge.currentConsent(), consentController.state);
+  });
+}
 
 test('identity changes fence admitted writes immediately and permit the new document context', async () => {
   const h = bridgeHarness();
@@ -674,11 +692,24 @@ test('I5 I6: different frame, document or consent cannot restore a fenced confir
   }
 });
 
-test('production runtime subscribes only to authority invalidation while surfaces still observe fences', async () => {
-  const source = await readFile(new URL('../background.js', import.meta.url), 'utf8');
-  assert.match(source, /provisioningIdentityBridge\.onAuthorityInvalidated\(\(\) => companionClient\.invalidate\(\)\)/);
-  assert.match(source, /provisioningIdentityBridge\.onAccountChange\(signalSurfaces\)/);
-});
+for (const entry of workerEntries) {
+  test(`${entry} signals account changes without closing the channel on every document fence`, async () => {
+    const { observations, accountChange, authorityInvalidated, chrome } = await workerFixture(entry);
+    const before = observations.notifications;
+    accountChange.emit();
+    assert.ok(observations.notifications > before);
+    assert.equal(observations.invalidations, 0);
+    authorityInvalidated.emit();
+    if (entry === 'background-read-only.mts') {
+      assert.equal(observations.invalidations, 0);
+      chrome.runtime.onMessage.emit(update('creator-a'), CONTENT_SENDER);
+      chrome.runtime.onMessage.emit(update('creator-a', PAGE_EPOCH_B), CONTENT_SENDER);
+      assert.equal(observations.invalidations, 0);
+      chrome.runtime.onMessage.emit(update('creator-b', PAGE_EPOCH_C), CONTENT_SENDER);
+    }
+    assert.equal(observations.invalidations, 1);
+  });
+}
 
 test('withdrawal survives a worker restart and an unconfirmed hook acknowledgement', async () => {
   const h = identityNavigation(); await h.confirm();

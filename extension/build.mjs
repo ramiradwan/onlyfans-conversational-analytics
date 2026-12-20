@@ -85,7 +85,7 @@ const FORBIDDEN_PERMISSIONS = Object.freeze([
 ]);
 // Browser-visible names stay fixed when their source files move to TypeScript.
 export const BROWSER_ENTRIES = Object.freeze({
-  'background.js': 'background-read-only.js',
+  'background.js': 'background-read-only.mts',
   'content.js': 'content.js',
   'page-hook.js': 'page-hook.js',
   'popup.js': 'popup.js',

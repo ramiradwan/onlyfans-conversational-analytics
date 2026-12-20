@@ -3,11 +3,11 @@ import test from 'node:test';
 
 import {
   ACTIVE_ACCOUNT_PARTITION_KEY,
-  PartitionAwareConsentController,
-} from '../runtime/partition-aware-consent-controller.mjs';
+  ConsentController,
+} from '../runtime/consent-controller.mjs';
 
 function controllerHarness() {
-  const controller = new PartitionAwareConsentController({
+  const controller = new ConsentController({
     chromeApi: {
       storage: { local: {}, session: {}, onChanged: {} },
       scripting: {},

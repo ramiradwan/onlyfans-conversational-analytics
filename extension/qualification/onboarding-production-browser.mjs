@@ -13,7 +13,7 @@ if (outputIndex !== -1 && !process.argv[outputIndex + 1]) throw new Error('--out
 const output = outputIndex === -1 ? path.join(root, 'report.json') : path.resolve(process.argv[outputIndex + 1]);
 const directory = path.join(root, 'extension');
 await cp(fileURLToPath(new URL('../dist', import.meta.url)), directory, { recursive: true });
-if (variant === 'normal-development') await build({ entryPoints: [fileURLToPath(new URL('../background.js', import.meta.url))],
+if (variant === 'normal-development') await build({ entryPoints: [fileURLToPath(new URL('../background.mts', import.meta.url))],
   outfile: path.join(directory, 'background.js'), bundle: true, format: 'esm', platform: 'browser', target: ['chrome132'],
   sourcemap: false, minify: false });
 const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));

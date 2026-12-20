@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
 import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mjs';
-import { PartitionAwareConsentController } from '../runtime/partition-aware-consent-controller.mjs';
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
 
 const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
@@ -70,7 +69,7 @@ function silenceControl(h, action) {
     ? new Promise(() => {}) : send(id, message);
 }
 
-async function harness({ initialMode = 'full', document = true, bridgeFirst = false, Controller = PartitionAwareConsentController } = {}) {
+async function harness({ initialMode = 'full', document = true, bridgeFirst = false } = {}) {
   const local = { [CONSENT_STORAGE_KEY]: {
     schema: 'ofca-consent/v2', mode: initialMode, resume_mode: initialMode === 'paused' ? 'full' : null,
     policy_revision: '1', updated_at: null, authorization_event_id: crypto.randomUUID(),
@@ -159,7 +158,7 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
   };
   async function restart() {
     chromeApi.runtime.onMessage.listeners.length = 0;
-    controller = new Controller(options);
+    controller = new ConsentController(options);
     await controller.initialize();
     await flush();
     return controller;
@@ -449,28 +448,26 @@ test('a queued account switch stays hard when followed by a Full epoch replaceme
   assert.equal((await h.controller.status()).reload_required, false);
 });
 
-for (const [name, Controller] of [['normal', ConsentController], ['packaged', PartitionAwareConsentController]]) {
-  test(`${name} first partition keeps observed identity and socket; replacement still fences the old account`, async () => {
-    const h = await harness({ Controller });
-    const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
-    const hook = h.hook;
-    h.messages.length = 0;
-    h.controller.storageListener({ active_account_partition_v5: { newValue: 'partition-a' } }, 'session');
-    await flush();
-    h.controller.storageListener({ active_account_partition_v5: { oldValue: 'partition-a', newValue: 'partition-a' } }, 'session');
-    await flush();
-    socket.emit('first-bound-observation'); await flush();
-    assert.equal(h.hook, hook);
-    assert.equal(h.messages.some((message) => message.action === 'reset_identity'), false);
-    assert.deepEqual(h.captureIds(), ['first-bound-observation']);
-    h.controller.storageListener({ active_account_partition_v5: { oldValue: 'partition-a', newValue: 'partition-b' } }, 'session');
-    await h.controller.status(); await flush();
-    socket.emit('retired-account-observation'); await flush();
-    assert.equal(h.messages.some((message) => message.action === 'reset_identity'), true);
-    assert.deepEqual(h.captureIds(), ['first-bound-observation']);
-    assert.equal((await h.controller.status()).reload_required, false);
-  });
-}
+test(`first partition keeps observed identity and socket; replacement still fences the old account`, async () => {
+  const h = await harness();
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  const hook = h.hook;
+  h.messages.length = 0;
+  h.controller.storageListener({ active_account_partition_v5: { newValue: 'partition-a' } }, 'session');
+  await flush();
+  h.controller.storageListener({ active_account_partition_v5: { oldValue: 'partition-a', newValue: 'partition-a' } }, 'session');
+  await flush();
+  socket.emit('first-bound-observation'); await flush();
+  assert.equal(h.hook, hook);
+  assert.equal(h.messages.some((message) => message.action === 'reset_identity'), false);
+  assert.deepEqual(h.captureIds(), ['first-bound-observation']);
+  h.controller.storageListener({ active_account_partition_v5: { oldValue: 'partition-a', newValue: 'partition-b' } }, 'session');
+  await h.controller.status(); await flush();
+  socket.emit('retired-account-observation'); await flush();
+  assert.equal(h.messages.some((message) => message.action === 'reset_identity'), true);
+  assert.deepEqual(h.captureIds(), ['first-bound-observation']);
+  assert.equal((await h.controller.status()).reload_required, false);
+});
 
 test('Full to Preview and back reuses the same socket while each mode keeps its delivery boundary', async () => {
   const h = await harness(); const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');

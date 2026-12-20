@@ -1,6 +1,4 @@
 [
-  "background-read-only.js",
-  "background.js",
   "capture/bounded-json.mjs",
   "capture/delivery-queue.mjs",
   "capture/envelopes.mjs",
@@ -47,7 +45,6 @@
   "runtime/operation-scope.mjs",
   "runtime/packaged-snow.mjs",
   "runtime/paired-browser-tasks.mjs",
-  "runtime/partition-aware-consent-controller.mjs",
   "runtime/permission-recovery.mjs",
   "runtime/popup-context.mjs",
   "runtime/preview-metrics.mjs",
