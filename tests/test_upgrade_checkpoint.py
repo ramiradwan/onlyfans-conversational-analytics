@@ -52,6 +52,56 @@ def value(root, store, *, snapshot=False):
         return connection.execute("SELECT value FROM retained").fetchone()[0]
 
 
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_copy_verification_polls_during_integrity_check(tmp_path, monkeypatch, checkpoint):
+    store = catalogs(tmp_path)[0]
+    root = tmp_path / "retained"
+    database = LocalSQLite(root / store.filename, key_scope=store.key_scope)
+    runner = MigrationRunner(database, migrations_dir=store.catalog)
+    runner.run()
+    with database.transaction() as connection:
+        connection.executemany("INSERT INTO retained VALUES (?)", [("row",)] * 2000)
+    inspection = upgrade.inspect_existing_stores(root, (store,))[store.filename]
+    verifying = False
+
+    def observe(statement):
+        nonlocal verifying
+        if statement.lower().startswith("pragma integrity_check"):
+            verifying = True
+
+    def cancelled():
+        return verifying
+
+    if checkpoint:
+        def watch(path, *args, **kwargs):
+            connection = open_encrypted_sqlite(path, *args, **kwargs)
+            if path.name.endswith(".tmp") and kwargs.get("read_only"):
+                connection.set_trace_callback(observe)
+            return connection
+
+        monkeypatch.setattr(upgrade, "open_encrypted_sqlite", watch)
+        target = root / "snapshot.bak"
+        with pytest.raises(MigrationCancelled):
+            upgrade._snapshot_database(root, store, target, inspection, cancelled)
+        assert not target.exists()
+    else:
+        original = database.open_detached
+
+        def watch_copy(*args, **kwargs):
+            connection = original(*args, **kwargs)
+            connection.set_trace_callback(observe)
+            return connection
+
+        monkeypatch.setattr(database, "open_detached", watch_copy)
+        runner.should_cancel = cancelled
+        prior = set(runner.backups_dir.iterdir())
+        with database.read() as connection, pytest.raises(MigrationCancelled):
+            runner._backup(connection, {1: None}, 2)
+        assert set(runner.backups_dir.iterdir()) == prior
+    assert verifying
+    assert value(root, store) == "before migration"
+
+
 def test_complete_verified_checkpoint_precedes_first_authoritative_migration(tmp_path):
     stores = catalogs(tmp_path)
     root = tmp_path / "retained"

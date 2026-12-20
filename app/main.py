@@ -414,7 +414,9 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
             await _check_retained_store("projections.sqlite3")
             return await asyncio.to_thread(ProjectionRepository.open_database, settings.projection_database_path)
 
-    with startup_migration_supervision(cancel.is_set):
+    checks = getattr(app.state, "retained_history_checks", {})
+    retained = tuple(settings.auth_database_path.parent / name for name in checks)
+    with startup_migration_supervision(cancel.is_set, retained_history=retained):
         bridge_open = asyncio.create_task(open_bridge(), name="bridge-store-checks")
         try:
             with startup_span("startup.canonical_gate"):
@@ -437,7 +439,8 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                 deletion_ready=lambda: storage_ready.is_set() and (bridge_store.value is not None or bridge_store.failed),
             )
             if analytics_after_bridge is None:
-                analytics_after_bridge = bool(await asyncio.to_thread(deletions.pending_accounts))
+                pending = await asyncio.to_thread(deletions.pending_accounts)
+                analytics_after_bridge = bool(pending) or "analytics-projections.sqlite3" in checks
         except Exception:
             canonical_store.failed = canonical_store.value is None
             bridge_store.failed = analytics_source.failed = True

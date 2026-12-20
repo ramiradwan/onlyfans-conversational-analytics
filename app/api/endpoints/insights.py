@@ -422,10 +422,11 @@ async def conversation_subjects(request: Request, response: Response,
 
 class _ProtectedFindingsReadRoute(APIRoute):
     def get_route_handler(self):
-        from app.analytics.nlp_report_read import check_response_expiry
         handler = super().get_route_handler()
 
         async def protected(request: Request):
+            from app.analytics.nlp_report_read import check_response_expiry
+
             try:
                 with check_response_expiry():
                     return await handler(request)

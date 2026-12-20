@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -189,10 +189,13 @@ def open_encrypted_sqlite(
         raise
 
 
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def retention_utc_us(timestamp: str) -> int:
     """Preserve the exact instant, including offsets and fractional seconds."""
-    instant = datetime.fromisoformat(timestamp)
-    return (instant - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    delta = datetime.fromisoformat(timestamp) - _UTC_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:
@@ -244,6 +247,7 @@ def _connection_locks(path: Path) -> tuple[RLock, RLock]:
 
 class _TrackedConnection(sqlite3.Connection):
     _tracked_path: Path | None = None
+    _opened_in_wal: bool = False
     _owner_token: object | None = None
     _transition_lock: RLock | None = None
     _tracking_closed: bool = False
@@ -599,8 +603,10 @@ class LocalSQLite:
                 self._configure_cipher(connection)
                 connection.row_factory = sqlite3.Row
                 connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-                journal = "PRAGMA journal_mode" if existing_only else "PRAGMA journal_mode = WAL"
-                journal_mode = connection.execute(journal).fetchone()[0]
+                journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+                connection._opened_in_wal = str(journal_mode).lower() == "wal"
+                if not existing_only and not connection._opened_in_wal:
+                    journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
                 if os.name == "nt":
                     # A new or converted database defers opening the WAL until
                     # its first read. Pin it before another connection can close.
