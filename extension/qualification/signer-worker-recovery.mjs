@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium } from '@playwright/test';
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner } from './signer-release.mjs';
-import { TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS,
+import { TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS, TRAVERSAL_TIME,
   expectedTraversalMessage } from '../tests/signer-traversal-scenario.mjs';
 
 const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -73,9 +73,14 @@ try {
     await page.evaluate(() => { globalThis.qaWorker.terminate(); globalThis.qaWorker = null; });
     terminatedWorkers += 1;
   };
+  // A worker restart does not replace the synthetic tab or reset its clock.
+  let documentId;
+  let wakeIndex = 0;
   const request = async (action, extras = {}) => {
-    const result = await page.evaluate((message) => globalThis.qaRequest(message), { action, ...extras });
+    if (action === 'wake') extras = { ...extras, wakeIndex: wakeIndex++ };
+    const result = await page.evaluate((message) => globalThis.qaRequest(message), { action, documentId, ...extras });
     assert.notEqual(result.stage, 'failed', `QA worker rejected ${action}: ${JSON.stringify(result.error)}`);
+    documentId = result.snapshot?.documentId ?? documentId;
     return result;
   };
   const account = (result) => {
@@ -106,7 +111,14 @@ try {
 
   await startWorker();
   const rolledBack = await request('snapshot');
-  assert.deepEqual(durableProjection(rolledBack.snapshot), durableProjection(first.snapshot),
+  // The request reservation commits before the interrupted page transaction.
+  // Only that reservation survives. The page and its checkpoint must roll back.
+  const afterRequest = structuredClone(durableProjection(first.snapshot));
+  const allowance = afterRequest.jobs.find(job => job.kind === 'catchup_control');
+  allowance.days[TRAVERSAL_TIME.slice(0, 10)].requests.history_list += 1;
+  allowance.history_at += 60_000;
+  allowance.minute += 1;
+  assert.deepEqual(durableProjection(rolledBack.snapshot), afterRequest,
     'termination must roll back material, coverage, cursor, sequence and outbox atomically');
   let final;
   let completedWakes = 1;
@@ -126,7 +138,7 @@ try {
     if (final.jobs.find((job) => job.kind === 'inventory').phase === 'closed') break;
   }
   assert.equal(final.jobs.find((job) => job.kind === 'inventory').phase, 'closed');
-  assert.ok(final.jobs.every((job) => job.cursor === null));
+  assert.ok(final.jobs.filter(job => job.kind !== 'catchup_control').every(job => job.cursor === null));
   const conversations = final.jobs.filter((job) => job.kind === 'conversation');
   assert.deepEqual(conversations.map((job) => job.conversation_id).sort(), TRAVERSAL_CHAT_IDS);
   assert.ok(conversations.every((job) => job.phase === 'complete'));

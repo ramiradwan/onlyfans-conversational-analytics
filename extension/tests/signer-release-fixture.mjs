@@ -45,10 +45,13 @@ function event(onAdd = () => {}) {
 }
 
 /** Installed signer behind the consumer's real frozen-tab proxy; only Chrome/network/storage are doubles. */
-export function createSignerReleaseFixture({ initialState = null, expectedIdentity = EXPECTED_ID, observeExisting = false, ownedHelpers = false } = {}) {
+export function createSignerReleaseFixture({
+  initialState = null, expectedIdentity = EXPECTED_ID, observeExisting = false,
+  ownedHelpers = false, initialDocumentId = 'synthetic-document-0',
+} = {}) {
   let saved = structuredClone(initialState);
   let serial = 0;
-  let documentId = 'synthetic-document-0';
+  let documentId = initialDocumentId;
   const calls = { loads: 0, saves: 0, reloads: 0, reads: [], aborts: [], captures: [], created: [], removed: [], navigations: [] };
   const helperTabs = new Map();
   const helperDocuments = new Map();
