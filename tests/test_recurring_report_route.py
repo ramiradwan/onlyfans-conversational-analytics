@@ -27,17 +27,25 @@ PUBLICATION = '/api/v1/insights/findings/publication'
 
 
 @contextmanager
-def report_client(x, path, monkeypatch, *, organization=None, navigation=None):
+def report_client(x, path, monkeypatch, *, organization=None, navigation=None, session=None):
     with monkeypatch.context() as patch:
-        context = x.runner.canonical_execution.context
         patch.setattr(settings, 'websocket_auth_mode', 'local_session')
         patch.setattr(settings, 'bridge_origin', 'http://testserver')
         patch.setattr(settings, 'identity_binding_source', 'verified_grants')
-        scope = {name: getattr(context, name) for name in
-                 ('organization_id', 'installation_id', 'installation_key_id', 'installation_key_jkt')}
-        if organization is not None:
-            scope['organization_id'] = organization
-        identity = make_identity_fixture(path, creator_account_id=ACCOUNT, now=x.f.clock.now, scope=scope)
+        if session is None:
+            context = x.runner.canonical_execution.context
+            scope = {name: getattr(context, name) for name in
+                     ('organization_id', 'installation_id', 'installation_key_id', 'installation_key_jkt')}
+            if organization is not None:
+                scope['organization_id'] = organization
+            identity = make_identity_fixture(path, creator_account_id=ACCOUNT, now=x.f.clock.now, scope=scope)
+        else:
+            from app.persistence.auth import SQLiteAuthenticationStore
+
+            assert organization is None
+            now = x.f.clock.now
+            auth = SQLiteAuthenticationStore(path, clock=lambda: now)
+            identity = SimpleNamespace(auth=auth, session=session, policy=auth.read_bridge_session(session.session_value).policy)
         patch.setattr(settings, 'auth_database_path', identity.auth.database.path)
         patch.setattr(security, 'SQLiteAuthenticationStore', Mock(return_value=identity.auth,
             read_current_bridge_session=lambda _, value: identity.auth.read_bridge_session(value)))
