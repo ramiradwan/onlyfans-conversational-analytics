@@ -1,6 +1,8 @@
 """Sign-in close latency with a healthy wait: Provider admission to the helper frame and to the paired end control."""
 import asyncio
-from datetime import timedelta
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from threading import Event
 
 import pytest
 
@@ -34,16 +36,25 @@ def reset_manager():
 class VirtualClock:
     """Advance asyncio timers when only timed or signalled work is pending."""
 
-    def __init__(self, monkeypatch, wall_clock):
+    def __init__(self, wall_clock):
         self.seconds = 0.0
         self.running = 0
+        self.offloads = set()
         self.loop = asyncio.get_running_loop()
         self.wall_clock = wall_clock
         self.select = self.loop._selector.select
         self.to_thread = asyncio.to_thread
-        monkeypatch.setattr(self.loop, "time", lambda: self.seconds)
-        monkeypatch.setattr(self.loop._selector, "select", self.select_ready)
-        monkeypatch.setattr(asyncio, "to_thread", self.offload)
+
+    @asynccontextmanager
+    async def installed(self, monkeypatch):
+        with monkeypatch.context() as patches:
+            patches.setattr(self.loop, "time", lambda: self.seconds)
+            patches.setattr(self.loop._selector, "select", self.select_ready)
+            patches.setattr(asyncio, "to_thread", self.offload)
+            try:
+                yield
+            finally:
+                await self.drain()
 
     def select_ready(self, timeout=None):
         if not timeout:
@@ -60,13 +71,20 @@ class VirtualClock:
     async def offload(self, function, /, *args, **kwargs):
         self.running += 1
         task = asyncio.create_task(self.to_thread(function, *args, **kwargs))
+        self.offloads.add(task)
         task.add_done_callback(self.finished)
         return await asyncio.shield(task)
 
     def finished(self, task):
+        self.offloads.remove(task)
         self.running -= 1
         if not task.cancelled():
             task.exception()
+
+    async def drain(self):
+        while self.offloads:
+            await asyncio.wait(self.offloads)
+        assert self.running == 0
 
     def sleep_in_thread(self, delay):
         async def wait():
@@ -128,10 +146,51 @@ class Waits:
 
 
 @pytest.mark.asyncio
+async def test_virtual_clock_drains_offload_after_caller_cancels(monkeypatch):
+    clock = VirtualClock([datetime.fromtimestamp(0, timezone.utc)])
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = Event()
+
+    def worker():
+        clock.loop.call_soon_threadsafe(started.set)
+        release.wait()
+        clock.loop.call_soon_threadsafe(finished.set)
+
+    try:
+        async with clock.installed(monkeypatch):
+            caller = asyncio.create_task(asyncio.to_thread(worker))
+            try:
+                await started.wait()
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                assert not finished.is_set()
+            finally:
+                # The worker can finish only once context exit yields to the loop.
+                clock.loop.call_soon(release.set)
+        assert finished.is_set()
+        assert not clock.offloads
+    finally:
+        await clock.drain()
+
+
+@pytest.fixture
+async def sign_in_clock(auth, monkeypatch):
+    *_, wall_clock = auth
+    clock = VirtualClock(wall_clock)
+    async with clock.installed(monkeypatch):
+        yield clock
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("run", range(5))
-async def test_admission_reaches_the_helper_and_the_paired_session_within_budget(auth, run, monkeypatch):
-    coordinator, _, authentication, client, _, native, wall_clock = auth
-    clock = VirtualClock(monkeypatch, wall_clock)
+async def test_admission_reaches_the_helper_and_the_paired_session_within_budget(auth, run, monkeypatch, sign_in_clock):
+    """Measure sequential waits and product timers from admission to both ends.
+
+    Local compute and thread scheduling add no virtual time.
+    """
+    coordinator, _, authentication, client, _, native, _ = auth
+    clock = sign_in_clock
     authentication.client = Slow(client, clock)
     authentication.ceremonies.client = Slow(authentication.ceremonies.client, clock)
     waits = Waits(clock)
