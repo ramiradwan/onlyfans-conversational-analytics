@@ -294,6 +294,31 @@ for (const [width, scale] of [[320, 1], [390, 1], [320, 2]]) test('All topics ha
   } finally { await page.close(); }
 });
 
+test('the first partly read layout keeps the first topic in place under reduced motion', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', locale: 'en-US' });
+  try {
+    await page.goto(harness.base + '?stability=findings&state=reading&mode=light');
+    const card = page.locator('[data-visual="findings-summary"]');
+    await card.getByRole('button', { name: /^Custom requests / }).waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const positions = await card.evaluateHandle(node => {
+      const top = () => node.querySelector('li button').getBoundingClientRect().top + scrollY;
+      const sample = { before: top() };
+      const observer = new MutationObserver(() => {
+        if (!node.querySelector('[data-visual="counting-line"]')?.textContent.includes('1,180 of')) return;
+        observer.disconnect();
+        sample.first = top();
+      });
+      observer.observe(node, { childList: true, characterData: true, subtree: true });
+      window.dispatchEvent(new CustomEvent('findings:publish', { detail: 'partly' }));
+      return sample;
+    });
+    await card.locator('[data-visual="counting-line"]').filter({ hasText: '1,180 of' }).waitFor();
+    const { before, first } = await positions.jsonValue();
+    assert.equal(first, before, 'First topic moved during partly');
+  } finally { await page.close(); }
+});
+
 test('the movement check rejects a missing reserve', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   try {

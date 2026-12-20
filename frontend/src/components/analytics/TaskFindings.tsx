@@ -81,7 +81,7 @@ function CountingLine({ result, task, id, focus }: Scope & { id?: string; focus?
   return <Box sx={{ ...grid, containerType: 'inline-size' }}>
     <Typography component="div" variant="body2" data-visual="counting-line" id={id}
       sx={{ display: 'grid', alignItems: 'center',
-        gridTemplateColumns: 'minmax(0, 1fr) auto 40px',
+        gridTemplateColumns: 'minmax(0, 1fr) auto 40px', transitionProperty: 'none',
         columnGap: partial ? 0.25 : 1, fontVariantNumeric: 'tabular-nums', color: line?.icon ? 'text.primary' : 'text.secondary',
         '@container (max-width: 19rem)': { fontSize: '0.75rem', columnGap: 0.25 },
         [compact]: { gridTemplateColumns: 'minmax(0, 1fr) 40px', gridTemplateRows: 'auto 1.25rem' } }}>
