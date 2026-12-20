@@ -35,13 +35,12 @@ class Settlement:
     source_ref: str
     version: str
     state: str
-    digest: str | None = None
     terminal: str = ''
     invalid: str | None = None
     outcome: str | None = None
 
     def values(self):
-        return [self.source_ref, self.version, self.state, self.digest, self.terminal, self.invalid, self.outcome]
+        return [self.source_ref, self.version, self.state, self.terminal, self.invalid, self.outcome]
 
 
 @dataclass(frozen=True)
@@ -253,8 +252,8 @@ class QueueChanges:
                 result = ReportMaintenance._validate_child(child, live, scope, now, guard, selection,
                                                             (message.location.conversation_id, key))
                 if result.outcome == 'valid':
-                    record, digest = result.records[0]
-                    marks.append(Settlement(*source, 'done', digest=digest, outcome=mention_outcome(record)))
+                    record, _ = result.records[0]
+                    marks.append(Settlement(*source, 'done', outcome=mention_outcome(record)))
                 elif result.outcome == 'invalid':
                     marks.append(Settlement(*source, 'abandoned', invalid=result.reason))
                 elif result.outcome == 'not_readable':
@@ -267,14 +266,14 @@ class QueueChanges:
             return False
         return db.execute("""
             INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,
-                                 state,lane,record_digest,terminal_reason,integrity_reason,mention_outcome)
+                                 state,lane,terminal_reason,integrity_reason,mention_outcome)
             SELECT s.account_ref,s.source_ref,s.source_version,?,?,json_extract(m.value,'$[2]'),s.lane,
-                   json_extract(m.value,'$[3]'),json_extract(m.value,'$[4]'),json_extract(m.value,'$[5]'),json_extract(m.value,'$[6]')
+                   json_extract(m.value,'$[3]'),json_extract(m.value,'$[4]'),json_extract(m.value,'$[5]')
               FROM json_each(?) m CROSS JOIN nlp_sources s
              WHERE s.account_ref=? AND s.source_ref=json_extract(m.value,'$[0]')
                AND s.source_version=json_extract(m.value,'$[1]') AND s.seen_epoch=?
             ON CONFLICT(account_ref,source_ref) DO UPDATE SET state=excluded.state,
-                record_digest=excluded.record_digest,terminal_reason=excluded.terminal_reason,
+                terminal_reason=excluded.terminal_reason,
                 integrity_reason=excluded.integrity_reason,mention_outcome=excluded.mention_outcome
             WHERE nlp_jobs.state='pending' AND nlp_jobs.source_version=excluded.source_version
               AND nlp_jobs.selection_epoch=excluded.selection_epoch AND nlp_jobs.admission_epoch=excluded.admission_epoch

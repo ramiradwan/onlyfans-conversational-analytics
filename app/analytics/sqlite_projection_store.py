@@ -643,7 +643,7 @@ class SQLiteAnalyticsProjectionStore:
             witness = self.activation.get(generation)
 
             self._validate_read(row, account, db, witness, first)
-            if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] == 47:
+            if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] in (47, 48):
                 from app.analytics.summary_buckets import consume_summary
 
                 if not self._summary_verified(db, row, witness):
@@ -1962,7 +1962,7 @@ class SQLiteAnalyticsProjectionStore:
             if "startup_receipt" in candidate.keys() and candidate["graph_layout"] == "analysis":
                 from app.analytics.validation_receipt import content_stamp, generation_binding, publication_receipt
                 stamp = reused.stamp if reused else None
-                if not reused and connection.execute("PRAGMA user_version").fetchone()[0] == 47:
+                if not reused and connection.execute("PRAGMA user_version").fetchone()[0] in (47, 48):
                     # The activation transaction just performed the full check.
                     stamp = content_stamp(connection)
                 if stamp:

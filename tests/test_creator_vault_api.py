@@ -292,7 +292,7 @@ if retirement:
         return apply(db, migration)
 
     def held_compaction(runner, db):
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 47
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 48
         compaction_entered.set()
         assert compaction_release.wait(15)
         if failure == 'retirement_compaction_failure':
@@ -578,7 +578,7 @@ with TestClient(app) as client:
                         'retryable': True,
                     }}
                     with previous.read() as db:
-                        expected_version = 42 if failure == 'retirement_failure' else 47
+                        expected_version = 42 if failure == 'retirement_failure' else 48
                         assert db.execute('PRAGMA user_version').fetchone()[0] == expected_version
                     if failure == 'retirement_failure':
                         retry_retirement.set()

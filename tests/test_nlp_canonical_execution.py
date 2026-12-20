@@ -471,11 +471,13 @@ def test_actual_runner_seals_before_origin_bound_projection_and_holds_no_worker_
 
 def assert_done(runner, raw, profile):
     from app.nlp.v2 import read_record
-    binding = read_record(bytes(raw), profile=profile).source
+    from app.analytics.nlp_findings_store import mention_outcome
+    record = read_record(bytes(raw), profile=profile)
+    binding = record.source
     with runner.findings.database.read() as db:
         assert [tuple(row) for row in db.execute(
-            "SELECT source_ref,source_version,record_digest FROM nlp_jobs WHERE state='done'")] == [
-                (binding.source_ref, binding.source_version, hashlib.sha256(raw).hexdigest())]
+            "SELECT source_ref,source_version,mention_outcome FROM nlp_jobs WHERE state='done'")] == [
+                (binding.source_ref, binding.source_version, mention_outcome(record))]
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
 
 

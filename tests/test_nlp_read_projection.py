@@ -310,7 +310,7 @@ def test_mutable_jobs_and_source_index_cannot_change_published_counts(ready):
     before = ready.resources.findings(ready.policy, ready.request)
     with ready.fixture.stores.database.transaction() as db:
         db.execute("DELETE FROM nlp_jobs")
-        db.execute("UPDATE nlp_sources SET read_metadata='{}'")
+        db.execute("DELETE FROM nlp_sources")
     assert ready.resources.findings(ready.policy, ready.request) == before
 
 

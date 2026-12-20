@@ -208,7 +208,7 @@ def test_interrupted_queue_work_replays_without_a_second_model_call(env, monkeyp
     drain(x)
     assert len(x.adapter.requests) == before+1 and not scopes(x,'queue')
     with x.f.stores.projections.database.transaction() as db:
-        db.execute("UPDATE nlp_jobs SET state='pending',record_digest=NULL WHERE account_ref=? AND "
+        db.execute("UPDATE nlp_jobs SET state='pending',mention_outcome=NULL WHERE account_ref=? AND "
                    "source_ref=(SELECT source_ref FROM nlp_sources WHERE message_id='interrupted')", (account_ref(ACCOUNT),))
     drain(x)
     assert len(x.adapter.requests) == before+1

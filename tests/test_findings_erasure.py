@@ -345,8 +345,8 @@ async def test_completed_account_erase_does_not_erase_later_import_on_scoped_del
     )
     with fixture.stores.database.read() as db:
         assert dict(db.execute("SELECT message_id,record_sha256 FROM nlp_report_sources")) == {keep: digest}
-        assert dict(db.execute("SELECT message_id,record_digest FROM nlp_sources JOIN nlp_jobs "
-                               "USING(account_ref,source_ref)")) == {keep: digest}
+        assert dict(db.execute("SELECT message_id,state FROM nlp_sources JOIN nlp_jobs "
+                               "USING(account_ref,source_ref)")) == {keep: 'done'}
         assert (
             db.execute(
                 "SELECT covered_account_revision FROM nlp_erasure_state"
@@ -559,7 +559,7 @@ async def test_pending_erasure_fences_late_completion_and_report_publication(fix
     operation = delete_all(fixture)
     assert not service.reconcile(ACCOUNT)
     assert not r.findings.valid_claim(claim)
-    assert not r.findings.finish_claim(claim, "a" * 64, "assessed")
+    assert not r.findings.finish_claim(claim, "assessed")
     assert x.maintenance.run(ACCOUNT).reason == 'report_erasure_pending'
     await drain(service, operation)
     r.findings.select(ACCOUNT, x.profile)
@@ -816,7 +816,7 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     actual, recorded = read(latest)
     assert actual == previous_rows
     with latest.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 47
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 48
         assert content_stamp(db) == recorded
 
 
