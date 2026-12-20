@@ -11,7 +11,7 @@ import {
   INGESTION_STORES,
   SNAPSHOT_MAX_FRAME_BYTES,
   SNAPSHOT_MAX_RECORDS,
-} from '../transport/durable-outbox.mjs';
+} from '../transport/read-only-durable-outbox.mjs';
 
 const messageCountArgument = process.argv.find((argument) => argument.startsWith('--messages='));
 const MESSAGE_COUNT = messageCountArgument === undefined
@@ -45,8 +45,8 @@ const PRIMARY_KEYS = Object.freeze({
   [INGESTION_STORES.messages]: 'message_id',
   [INGESTION_STORES.coverageEvidence]: 'evidence_key',
   [INGESTION_STORES.historyJobs]: 'job_id',
-  [INGESTION_STORES.commandResults]: 'key',
   [INGESTION_STORES.config]: 'key',
+  [INGESTION_STORES.deliveryReceipts]: 'delivery_id',
   [INGESTION_STORES.snapshotManifests]: 'snapshot_id',
   [INGESTION_STORES.snapshotChunks]: 'key',
   [INGESTION_STORES.snapshotOverrides]: 'key',
