@@ -686,8 +686,50 @@ def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
     assert frames == [("recovery-required", "maintenance")]
 
 
+def _observe_restored_open(monkeypatch, database, events, *, fault):
+    from contextlib import closing
+    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
+    from app.persistence.database import CanonicalSQLite, LocalSQLite
+    from app.services import retention_maintenance
+
+    path = database.path
+    with closing(database.open_detached(path, read_only=True)) as restored:
+        assert restored.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    connect = LocalSQLite.connect
+
+    def observe(self, **kwargs):
+        connection = connect(self, **kwargs)
+        if self.path == path and (path, "wal") not in events:
+            events.append((path, connection.execute("PRAGMA journal_mode").fetchone()[0]))
+            if fault:
+                connection.execute("PRAGMA foreign_keys=OFF")
+                connection.execute("CREATE TABLE probe_parent(id INTEGER PRIMARY KEY)")
+                connection.execute("CREATE TABLE probe_child(id INTEGER REFERENCES probe_parent)")
+                connection.execute("INSERT INTO probe_child VALUES(1)")
+                connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    monkeypatch.setattr(LocalSQLite, "connect", observe)
+    if isinstance(database, CanonicalSQLite):
+        retain = retention_maintenance.apply_startup_retention
+
+        def retention(db):
+            events.append((path, "reader"))
+            return retain(db)
+
+        monkeypatch.setattr(retention_maintenance, "apply_startup_retention", retention)
+    else:
+        read = SQLiteAnalyticsProjectionStore._read_startup_generations
+
+        def generations(connection):
+            events.append((path, "reader"))
+            return read(connection)
+
+        monkeypatch.setattr(SQLiteAnalyticsProjectionStore, "_read_startup_generations", staticmethod(generations))
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["canonical", "analytics", "valid_edit", "broken_edit"])
+@pytest.mark.parametrize("case", ["canonical", "analytics", "canonical_fault", "analytics_fault", "valid_edit", "broken_edit"])
 async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     import asyncio
     from threading import Event
@@ -711,12 +753,15 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     _owner(stores[2])(main.settings.projection_database_path)
     analytics = ProjectionsDatabase(main.settings.analytics_projection_database_path)
     backup = tmp_path / "backup.db"
-    if case == "canonical":
+    restored = None
+    if case in ("canonical", "canonical_fault"):
         backup_canonical_database(canonical, backup)
         restore_canonical_with_deletion_barriers(backup, canonical.path)
-    elif case == "analytics":
+        restored = canonical
+    elif case in ("analytics", "analytics_fault"):
         backup_projections_database(analytics, backup)
         restore_backup(backup, analytics.path, expected_store="projections", overwrite=True)
+        restored = analytics
     checks = {}
     assert not maintain_existing_stores(tmp_path, stores[1:], release_id="synthetic", deferred_checks=checks)
     original = analytics.path.stat().st_ino
@@ -753,8 +798,24 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
     events = _trace_checks(monkeypatch)
+    fault = case.endswith("_fault")
+    if restored is not None:
+        _observe_restored_open(monkeypatch, restored, events, fault=fault)
     try:
         await asyncio.wait_for(main._start_durable_history(Event()), timeout=30)
+        if restored is not None:
+            path = restored.path
+            sequence = _pair(path) + [(path, "wal")] + _pair(path)
+            if not fault:
+                sequence.append((path, "reader"))
+            assert [event for event in events if event[0] == path] == sequence
+            if fault:
+                inbox = "unavailable" if restored is canonical else "ready"
+                assert await main.startup_readiness(Response(), None) == {"inbox": inbox, "analytics": "unavailable"}
+                with pytest.raises(StoreUnavailable):
+                    main.analytics_source.require("fixture")
+                assert not list(tmp_path.glob(".*.quarantine*"))
+                return
         expected = "unavailable" if case == "broken_edit" else "ready"
         assert await main.startup_readiness(Response(), None) == {"inbox": "ready", "analytics": expected}
         assert analytics.path.stat().st_ino == original

@@ -540,7 +540,7 @@ class MigrationRunner:
                 connection.execute("DROP VIEW inbox_compaction_pending")
                 self._validate_database(connection)
             return completed, True
-        return completed, admitted and not completed
+        return completed, admitted and not completed and connection._opened_in_wal
 
     def _compact_graph_retirement(self, connection: sqlite3.Connection) -> None:
         if not connection.execute("PRAGMA freelist_count").fetchone()[0]:
