@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { expectedAccountRef, parseQuestionResult, parseSourceEvidence } from '../src/analytics/questionContract';
 import { initialQuestionDates, makeQuestionPlan } from '../src/analytics/questionWindow';
-import { createQuestionApi } from '../src/services/questionApi';
+import { contextFailure, createQuestionApi } from '../src/services/questionApi';
+import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
 import { ACCOUNT, ACCOUNT_REF, answer, catalog, evidence, limitedQuestions, NOW, plan, stalledBody } from './questionFixture';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -83,6 +84,23 @@ describe('Question calendar windows', () => {
     'rejects invalid dates %s to %s', (start, end) => {
       expect(() => makeQuestionPlan(plan.question, start, end, NOW)).toThrow();
     });
+});
+
+it.each([401, 403, 404, 503])('rechecks the quote after a context refusal and handles status %i', async status => {
+  const reference = findingsResponse().evidence_page.items[0].reference;
+  const request = { reference, request_version: 'analytics-findings-request.v1' as const,
+    expected_publication_id: reference.report_publication, before: 5, after: 5, include_reply: true };
+  const calls: string[] = [];
+  const client = createQuestionApi({ csrf: () => 'synthetic', fetcher: async url => {
+    calls.push(String(url).split('/').pop()!);
+    return calls.length === 1 ? Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 })
+      : Response.json({}, { status });
+  } });
+  const result = await client.context(request, findingsSource(reference)).catch(contextFailure);
+  expect(calls).toEqual(['context', 'evidence']);
+  expect(result).toEqual(status === 503
+    ? { contextError: 'We couldn’t open the surrounding messages. Try again.' }
+    : { source: null, sourceError: 'This message is no longer available.' });
 });
 
 describe('Question limits', () => {

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { parseFindings, type FindingsResponse } from '../src/analytics/findingsContract';
 import type { SourceEvidence } from '../src/analytics/questionContract';
+import { QuestionApiError } from '../src/services/questionApi';
 import { createFindingsPresentation, createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { expectedAccountRef } from '../src/analytics/questionContract';
 import { findingsBaselineFixture as baseline, findingsResponse, findingsFilteredResponse, findingsSource, findingsSubsetResponse } from '../src/story-only/findingsFixtures';
@@ -295,15 +296,25 @@ it('distinguishes a quote timeout from a failed verification', async () => {
   expect(store.getState().source).toBeNull();
 });
 
-it('retries nearby messages in place without asking to refresh the results', async () => {
+it('retries surrounding messages in place without asking to refresh the results', async () => {
   const api = setup();
   await ready();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
   const source = store.getState().source;
   await store.actions.showContext();
-  expect(store.getState().contextError).toBe('We couldn’t open the nearby messages. Try again.');
+  expect(store.getState().contextError).toBe('We couldn’t open the surrounding messages. Try again.');
   expect(store.getState().source).toBe(source);
   await store.actions.showContext();
   expect(api.context).toHaveBeenCalledTimes(2);
   expect(api.read).toHaveBeenCalledTimes(1);
+});
+
+it('removes a quote whose report is no longer available during expansion', async () => {
+  setup({ context: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
+  await ready();
+  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
+  expect(store.getState().source).toBeTruthy();
+  await store.actions.showContext();
+  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.',
+    contextError: null, contextLoading: false });
 });

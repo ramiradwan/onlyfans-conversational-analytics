@@ -14,7 +14,7 @@ const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
   })).outputFiles[0].text));
 const flush = async () => { for (let i = 0; i < 12; i += 1) await new Promise(setImmediate); };
 const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); } });
-const control = (action) => ({ type: 'ofca.capture.control', version: 1, action });
+const control = (action) => ({ type: 'ofca.capture.control', version: 2, action });
 const frame = (id) => ({ type: 'new_message', data: {
   id, text: 'Synthetic', chat_id: 'chat-a', chatUserId: 'peer-a', fromUser: { id: 'peer-a' },
   createdAt: '2030-01-01T00:00:00Z',
@@ -331,6 +331,26 @@ for (const refusal of ['undefined', 'null', 'rejected']) test(`a legacy bridge w
   socket.emit('legacy-pause'); await flush();
   assert.equal(h.delivered.length, count);
   assert.equal((await h.controller.status()).reload_required, false);
+});
+
+test('capture suspension closes history before reporting and a paused restart starts no signer', async () => {
+  const h = await harness();
+  const order = [];
+  const runtime = h.controller.runtime;
+  runtime.history = {
+    pause() { order.push('pause'); },
+    async reportCaptureState() { order.push('report'); },
+  };
+  runtime.start = async () => { order.push('start'); };
+  runtime.suspend = async () => { runtime.history = null; order.push('suspend'); };
+  const pausing = h.controller.setMode('pause');
+  assert.deepEqual(order.slice(0, 2), ['pause', 'report']);
+  await pausing;
+  await h.restart();
+  assert.equal(h.controller.state.mode, 'paused');
+  assert.equal(order.includes('start'), false);
+  await h.controller.setMode('resume');
+  assert.equal(order.filter(event => event === 'start').length, 1);
 });
 
 test('automatic Full pause and a new paused document keep forwarding closed', async () => {

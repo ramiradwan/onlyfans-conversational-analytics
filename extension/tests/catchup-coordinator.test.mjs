@@ -61,6 +61,22 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
   return r;
 }
 
+test('a provider pause stops catch-up without a retry or cursor commit', async () => {
+  const r = await rig({ read: async () => ({ success: false, response: { failure_code: 'operator_paused' } }) });
+  r.coordinator.signer.pause = function pause() { this.paused = true; };
+  try {
+    await r.coordinator.wake('admission');
+    assert.equal(r.coordinator.signer.paused, true);
+    const before = await r.job();
+    assert.equal(before.retries, 0);
+    assert.equal(before.cursor, null);
+    await r.coordinator.wake('alarm');
+    await r.coordinator.wake('observing');
+    assert.equal(r.calls.length, 1);
+    assert.deepEqual(await r.job(), before);
+  } finally { r.coordinator.stop(); }
+});
+
 test('disabled history keeps catch-up dormant until configuration enables it', async () => {
   const r = await rig();
   r.config = traversalConfiguration({ enabled: false });
@@ -90,6 +106,23 @@ test('ties, missing heads and new chats have exact budgets and frozen heads', as
   assert.equal((await r.evidence('check.chat_reconciled'))[0].target_head.sent_at, stamp(-900_000));
 });
 
+test('catch-up binds observations to the inventory peer independently of the conversation ID', async () => {
+  const r = await rig({ read: async (request) => {
+    if (request.operation === 'conversations') {
+      assert.equal(Object.hasOwn(request, 'historyEvidence'), false);
+      return page(request.operation, [{ ...conversation('room'), platform_user_id: 'peer' }]);
+    }
+    assert.equal(request.historyEvidence, 'connector-history/v1');
+    assert.equal(request.counterpartyId, 'peer');
+    assert.deepEqual(request.parameters, { conversationId: 'room', query: { limit: 100, cursor: null } });
+    return page(request.operation, [{ ...message('older', 'room'), sender_platform_user_id: 'peer' }]);
+  } });
+  await r.coordinator.wake('admission');
+  assert.deepEqual(await r.ids(), ['older']);
+  assert.equal(r.calls.length, 2);
+  assert.equal((await r.evidence('check.chat_reconciled'))[0].reached, 'history_start');
+});
+
 test('internal gap below a stored newest message is read to boundary', async () => {
   const r = await rig({ read: async (q) => q.operation === 'conversations'
     ? page(q.operation, [conversation('101', stamp(-60_000))])
@@ -108,6 +141,8 @@ test('mover omitted during scan is reconciled', async () => {
       await r.passive(message('live', '102', 1));
       return page(q.operation, [conversation('101', stamp(-900_001))]);
     }
+    assert.equal(q.historyEvidence, 'connector-history/v1');
+    assert.equal(Object.hasOwn(q, 'counterpartyId'), false);
     return page(q.operation, [message('live', '102', 1), message('missed', '102')]);
   } });
   await r.coordinator.wake();

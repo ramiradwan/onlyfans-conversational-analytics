@@ -1,6 +1,6 @@
 import { createVerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
 import { signingPublicationTrust } from './signing-publication-trust.mjs';
-import { parameterDependency, validateParameterWait } from '../protocol/signing-parameters.mjs';
+import { PARAMETER_FAILURES, parameterDependency, validateParameterWait } from '../protocol/signing-parameters.mjs';
 
 export const PARAMETER_STATE_KEY = 'signing_publication_authority_v1';
 export const PARAMETER_INITIALIZED_KEY = 'signing_publication_initialized_v1';
@@ -44,7 +44,13 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
   let activeContext = null;
   let activeOperation = null;
   let closed = false;
-  let nextRefresh = 0;
+  const nextRefresh = new Map();
+  const deferRefresh = (revision, delay) => {
+    // At most the connector's 128 volatile dependency hints, across accounts.
+    nextRefresh.delete(revision);
+    if (nextRefresh.size >= 128) nextRefresh.delete(nextRefresh.keys().next().value);
+    nextRefresh.set(revision, now() + delay);
+  };
   const waits = new Map();
   const source = () => sourcePromise ??= createVerifiedSigningParameterSource({ trust, persistence, now,
     resolver: async (request, controls) => {
@@ -72,7 +78,7 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
         context.signal?.throwIfAborted(); context.assertCurrent();
         return result;
       } catch (error) {
-        if (operation.revision && ['parameters_pending', 'parameters_unavailable', 'parameter_publication_rejected', 'parameter_engine_unsupported'].includes(error?.code)) {
+        if (operation.revision && PARAMETER_FAILURES.has(error?.code)) {
           error.neededRevision = operation.revision;
         }
         throw error;
@@ -89,24 +95,28 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
       await exclusive(context, async (current, operation) => {
         // Only admitted work may arm a deadline. Recheck inside the owner queue
         // so ordinary concurrent callers coalesce after a completed refresh.
-        if (!force && now() < nextRefresh) return;
+        if (!force && now() < (nextRefresh.get(revision) ?? 0)) return;
         operation.revision = revision;
         try {
           const result = await current.resolve(revision, { signal: context.signal, refresh: true });
           context.signal?.throwIfAborted(); context.assertCurrent();
-          nextRefresh = now() + REFRESH_MS;
+          deferRefresh(revision, REFRESH_MS);
           return result;
         } catch (error) {
           context.signal?.throwIfAborted(); context.assertCurrent();
           const dependency = parameterDependency({ ...error, neededRevision: revision });
-          if (dependency) nextRefresh = now() + dependency.retry_after_ms;
+          if (dependency) deferRefresh(revision, dependency.retry_after_ms);
           throw error;
         }
       });
     },
-    async prepareWait(context, wait) {
+    async prepareWait(context, wait, { providerPending = false } = {}) {
       validateParameterWait(wait);
       if (now() < wait.next_attempt_at) return false;
+      // Only a live provider retains the document-bound observation. Let it
+      // recheck that dependency once, including a possible document change.
+      // After worker reconstruction the saved exact revision still applies.
+      if (providerPending) return true;
       await exclusive(context, (current, operation) => {
         operation.revision = wait.needed_revision;
         return current.resolve(wait.needed_revision, { signal: context.signal, refresh: true });
@@ -129,6 +139,7 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
     async suspend() { waits.clear(); await chromeApi.alarms?.clear?.(PARAMETER_ALARM); },
     async close() {
       closed = true;
+      nextRefresh.clear();
       if (sourcePromise) await (await sourcePromise).close();
       await queue;
       await persistence.drain();

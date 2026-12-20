@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "assignment_basis": {
-    "status": "measured",
-    "method": "reviewed file-duration longest-first allocation",
+    "status": "provisional_unmeasured",
+    "method": "preserved existing assignments; new files assigned deterministically by declared test counts",
     "timing_seconds": {
       "tests/hardening/falsifiers/test_falsifiers.py": 1.9476603090000424,
       "tests/stateful/test_agent_delivery.py": 13.152106000999993,
@@ -369,6 +369,7 @@
     "tests/test_local_database_encryption.py": 4,
     "tests/test_lost_enrollment_evidence.py": 1,
     "tests/test_managed_recovery_publication.py": 2,
+    "tests/test_message_observations.py": 2,
     "tests/test_msix_packaging.py": 2,
     "tests/test_nlp_canonical_execution.py": 4,
     "tests/test_nlp_dependencies.py": 3,

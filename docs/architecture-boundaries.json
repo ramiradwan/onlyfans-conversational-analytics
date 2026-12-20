@@ -368,6 +368,7 @@
       "id": "canonical-persistence",
       "path_patterns": [
         "app/persistence/history.py",
+        "app/persistence/message_observations.py",
         "app/persistence/catchup.py",
         "app/persistence/catchup_events.py",
         "app/persistence/database.py",

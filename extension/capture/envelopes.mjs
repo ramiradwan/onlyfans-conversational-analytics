@@ -1,14 +1,16 @@
 import { CAPTURE_LIMITS, fitsUtf8 } from './limits.mjs';
 import { validProfileLabels } from './profile-labels.mjs';
+import { isPassiveObservation } from '../protocol/message-observation.mjs';
 
 export const CAPTURE_MESSAGE_TYPE = 'ofca.capture.observation';
-export const CAPTURE_PROTOCOL_VERSION = '2';
+export const CAPTURE_PROTOCOL_VERSION = '3';
 export const CAPTURE_DELIVERY_TYPE = 'ofca.capture.delivery';
 export const CAPTURE_DELIVERY_VERSION = 1;
 export const PREVIEW_MESSAGE_TYPE = 'ofca.preview.observation';
 export const PREVIEW_PROTOCOL_VERSION = 2;
 export const PAGE_CONTROL_MESSAGE_TYPE = 'ofca.capture.control';
-export const PAGE_CONTROL_VERSION = 1;
+// A retired bridge's delayed stop must never shut down a replacement page hook.
+export const PAGE_CONTROL_VERSION = 2;
 export const PAGE_CONTROL_STATUS_TYPE = 'ofca.capture.control.status';
 export const CAPTURE_STATE_QUERY_TYPE = 'ofca.capture.state.query';
 export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';
@@ -62,7 +64,9 @@ function isMessageRecord(value) {
       'text',
       'sent_at',
       'direction',
+      ...(Object.hasOwn(value, 'observation') ? ['observation'] : []),
     ])
+    && (!Object.hasOwn(value, 'observation') || isPassiveObservation(value.observation, value.message_id))
     && isIdentifier(value.message_id)
     && isIdentifier(value.chat_id)
     && isIdentifier(value.sender_platform_user_id)

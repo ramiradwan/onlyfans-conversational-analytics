@@ -190,12 +190,14 @@ export const evidenceContextRequest = z.object({
   reference: reportEvidence, request_version: z.literal('analytics-findings-request.v1'),
   expected_publication_id: publicationId,
   before: count.max(5).default(5), after: count.max(5).default(5),
+  include_reply: z.boolean().optional(),
 }).strict().refine(r => r.reference.report_publication === r.expected_publication_id);
 export type EvidenceContextRequest = z.infer<typeof evidenceContextRequest>;
 const contextItem = evidenceResponse.omit({ location: true, checked_at: true }).extend({ reference: reportEvidence });
 const evidenceContextResponse = z.object({
   schema_version: z.literal('analytics-evidence-context.v2'), reference: reportEvidence, checked_at: instant,
   anchor_index: count.max(10), items: z.array(contextItem).min(1).max(11),
+  reply_to: z.union([count.max(10), contextItem]).nullish(),
   has_earlier_stored_items: z.boolean(), has_later_stored_items: z.boolean(),
 }).strict();
 export type EvidenceContext = z.infer<typeof evidenceContextResponse>;
@@ -212,13 +214,19 @@ export function parseEvidenceContext(value: unknown, request: EvidenceContextReq
     || new Set(r.items.map((item) => item.reference.message_ref)).size !== r.items.length
     || evidenceKey(anchor.reference) !== evidenceKey(source.reference) || anchor.text !== source.text
     || anchor.direction !== source.direction || JSON.stringify(anchor.browser_span) !== JSON.stringify(source.browser_span)) throw new QuestionContractError();
+  const reply = r.reply_to;
+  if (reply != null && !request.include_reply) throw new QuestionContractError();
+  if (typeof reply === 'number' && (reply === r.anchor_index || !r.items[reply])) throw new QuestionContractError();
+  const extra = reply != null && typeof reply === 'object' ? reply : null;
+  if (extra && r.items.some(item => item.reference.message_ref === extra.reference.message_ref)) throw new QuestionContractError();
   let previous = -Infinity;
-  for (const [index, item] of r.items.entries()) {
+  const visible = extra ? [...r.items, extra] : r.items;
+  for (const [index, item] of visible.entries()) {
     const at = Date.parse(item.reference.sent_at);
     if (item.reference.report_publication !== request.expected_publication_id
       || item.reference.account_ref !== request.reference.account_ref
       || item.reference.conversation_ref !== request.reference.conversation_ref
-      || item.reference.source_revision !== request.reference.source_revision || at < previous
+      || item.reference.source_revision !== request.reference.source_revision || (index < r.items.length && at < previous)
       || (index !== r.anchor_index && (item.reference.span != null || item.browser_span !== null))) throw new QuestionContractError();
     previous = at;
     parseSourceEvidence({ ...item, location: source.location, checked_at: r.checked_at }, item.reference);

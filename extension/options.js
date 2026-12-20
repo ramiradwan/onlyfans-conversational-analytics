@@ -66,7 +66,8 @@ function render(model) {
   const drops = Object.values(status.delivery?.capture_drop_counts ?? {}).reduce((sum, count) => sum + (Number.isSafeInteger(count) ? count : 0), 0);
   text('capture-health', status.delivery?.startup_error_code ? 'Full analytics could not start. Open the desktop app.'
     : drops ? `${new Intl.NumberFormat().format(drops)} updates could not be recorded.` : 'No capture issues reported.');
-  text('history-health', status.delivery?.browser_tab_sleeping
+  text('history-health', status.delivery?.history_error_code === 'operator_paused' ? 'Message history is paused.'
+    : status.delivery?.browser_tab_sleeping
     ? 'Your browser paused the creator site. Open the tab to continue.'
     : status.delivery?.history_error_code ? 'Message history needs attention in the desktop app.' : '');
 }

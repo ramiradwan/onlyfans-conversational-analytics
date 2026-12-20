@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Annotated, Literal, Union
 from uuid import UUID
@@ -47,6 +48,39 @@ class RawChat(StrictModel):
         return self
 
 
+ObservationState = Literal["absent", "null", "unsupported", "conflict", "unavailable"]
+ObservationSource = Literal["authenticated-history", "passive-history", "passive-message"]
+
+
+class MessageObservation(StrictModel):
+    """Bounded evidence on a single accepted message. A reference carries only an ID."""
+
+    v: Annotated[int, Field(ge=1, le=1)]
+    sources: Annotated[list[ObservationSource], Field(min_length=1, max_length=3)]
+    basis: Literal["explicit", "flag", "participant", "page", "unknown"]
+    media_count: Annotated[int, Field(ge=0, le=2_147_483_647)] | ObservationState
+    is_from_queue: bool | ObservationState
+    changed_at: Annotated[str, Field(
+        pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"
+    )] | ObservationState
+    reply: Annotated[list[Annotated[str, Field(max_length=200)]], Field(min_length=1, max_length=2)]
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> "MessageObservation":
+        if self.sources != sorted(set(self.sources)):
+            raise ValueError("observation sources must be unique and sorted")
+        if self.changed_at.endswith("Z"):
+            datetime.fromisoformat(self.changed_at)
+        if self.reply[0] == "ref":
+            if len(self.reply) != 2 or not re.fullmatch(r"[a-zA-Z0-9_-]+", self.reply[1]):
+                raise ValueError("invalid reply target")
+        elif len(self.reply) != 1 or self.reply[0] not in (
+            "absent", "null", "no-id", "null-id", "unsupported", "conflict", "unavailable"
+        ):
+            raise ValueError("invalid reply state")
+        return self
+
+
 class RawMessage(StrictModel):
     message_id: NonEmptyString
     chat_id: NonEmptyString
@@ -55,9 +89,13 @@ class RawMessage(StrictModel):
     sent_at: Timestamp
     direction: Literal["inbound", "outbound"]
     event_kind: dict[str, object] | None = Field(default=None, exclude_if=lambda value: value is None)
+    observation: MessageObservation | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
-    def kind_is_bound_and_bounded(self) -> "RawMessage":
+    def evidence_is_bound_and_bounded(self) -> "RawMessage":
+        if "observation" in self.model_fields_set:
+            if self.observation is None or self.observation.reply == ["ref", self.message_id]:
+                raise ValueError("missing observation or self-reference")
         if self.event_kind is not None:
             import json
 

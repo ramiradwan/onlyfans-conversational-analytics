@@ -74,6 +74,54 @@ def test_exact_unicode_anchor_bounded_neighbors_and_unchanged_registration(store
     assert point.has_earlier_stored_items and point.has_later_stored_items
 
 
+def save_reference(db, reply, *, owner=ACCOUNT, message_id=LOCATION.message_id):
+    observation = dict(v=1, sources=['authenticated-history'], basis='participant',
+                       media_count=0, is_from_queue=False, changed_at='absent', reply=reply)
+    db.execute('INSERT OR REPLACE INTO message_observations VALUES (?,?,?,?)',
+               (owner, message_id, json.dumps(observation), NOW.isoformat()))
+
+
+def test_context_links_only_an_independently_stored_original_and_reuses_visible_rows(stored):
+    with stored.database.transaction() as db:
+        insert(db, 'original', (NOW - timedelta(hours=2)).isoformat())
+        save_reference(db, ['ref', 'original'])
+    resolver, ref, source = prepared(stored)
+    assert resolve(stored, resolver, ref, source).reply_to is None
+    response = resolve(stored, resolver, ref, source, include_reply=True)
+    assert response.anchor_index == 1 and response.reply_to == 0
+    outside = resolve(stored, resolver, ref, source, before=0, after=0, include_reply=True)
+    assert len(outside.items) == 1 and outside.reply_to is not None
+    assert outside.reply_to.reference.message_ref == response.items[0].reference.message_ref
+    assert outside.reply_to.reference.source_version_digest == response.items[0].reference.source_version_digest
+    assert outside.reply_to.reference.report_publication == outside.reference.report_publication
+    assert 'message_id' not in outside.model_dump_json()
+    for bad in (True, 1, 2, response.items[0]):
+        with pytest.raises(ValidationError):
+            ResolvedEvidenceContext.model_validate({**response.model_dump(), 'reply_to': bad})
+
+
+@pytest.mark.parametrize('fault', ['deleted', 'conflicting', 'retargeted'])
+def test_context_rechecks_original_at_delivery(stored, fault):
+    with stored.database.transaction() as db:
+        insert(db, 'original', (NOW - timedelta(hours=2)).isoformat())
+        insert(db, 'other', (NOW - timedelta(hours=3)).isoformat())
+        save_reference(db, ['ref', 'original'])
+    resolver, ref, source = prepared(stored)
+    plan = context_plan(ref, before=0, after=0, include_reply=True)
+    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000))
+    with stored.database.read_snapshot() as db:
+        page = evidence_context.neighbors(db, source, ACCOUNT, LOCATION, plan, resolver._clock(), budget)
+        assert page[-1] is not None
+    with stored.database.transaction() as db:
+        if fault == 'deleted':
+            db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='original'")
+        else:
+            save_reference(db, ['conflict'] if fault == 'conflicting' else ['ref', 'other'])
+    with stored.database.read_snapshot() as db:
+        result = evidence_context.verify_neighbors(db, ACCOUNT, plan, page, resolver._clock(), budget)
+        assert result.reply_to is None
+
+
 def test_offset_precision_and_canonical_ties_have_one_instant_order(stored):
     with stored.database.transaction() as db:
         db.execute('UPDATE account_messages SET sent_at=? WHERE creator_account_id=? AND message_id=?',
@@ -219,6 +267,75 @@ def test_authenticated_context_reuses_the_anchor_without_registering_neighbors(e
         neighbor = next(item for item in result.items if item.reference != result.reference)
         assert client.post(EVIDENCE, json=neighbor.reference.model_dump(mode='json')).status_code == 404
         assert not scheduled
+
+
+def test_published_context_resolves_one_original_without_granting_independent_access(env, tmp_path, monkeypatch):
+    from app.analytics.opaque_refs import message_ref
+    from tests.test_report_maintenance import ACCOUNT as owner
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, scheduled, _):
+        request = registered(client)
+        location = client.post(EVIDENCE, json=request['reference']).json()['location']
+        chat = location['conversation_id']
+        page = client.post(CONTEXT, json=request).json()
+        neighbor = next(item for item in page['items'] if item['reference'] != request['reference'])
+        with x.repository.database.transaction() as db:
+            ids = db.execute('SELECT message_id FROM account_messages WHERE creator_account_id=? AND chat_id=?',
+                             (owner, chat))
+            target = next(row[0] for row in ids
+                          if message_ref(owner, chat, row[0]) == neighbor['reference']['message_ref'])
+            save_reference(db, ['ref', target], owner=owner, message_id=location['message_id'])
+        assert 'reply_to' not in client.post(CONTEXT, json=request).json()
+        plan = dict(request, before=0, after=0, include_reply=True)
+        result = client.post(CONTEXT, json=plan)
+        assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+        assert result.json()['reply_to'] == neighbor
+        assert client.post(EVIDENCE, json=neighbor['reference']).status_code == 404
+        with x.repository.database.transaction() as db:
+            save_reference(db, ['conflict'], owner=owner, message_id=location['message_id'])
+        assert 'reply_to' not in client.post(CONTEXT, json=plan).json()
+        assert not scheduled
+
+
+def test_published_reimport(env, tmp_path, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.test_report_maintenance import ACCOUNT as owner, CHATS
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session1', monkeypatch) as (client, _, _):
+        first = registered(client)
+        loc = client.post(EVIDENCE, json=first['reference']).json()['location']
+        chat, anchor = loc['conversation_id'], loc['message_id']
+        with x.repository.database.transaction() as db:
+            target = db.execute("""SELECT message_id FROM account_messages WHERE creator_account_id=? AND chat_id=?
+                AND message_id<>? AND event_kind_json IS NULL ORDER BY sent_at LIMIT 1""", (owner, chat, anchor)).fetchone()[0]
+            save_reference(db, ['ref', target], owner=owner, message_id=anchor)
+        plan = dict(first, before=0, after=0, include_reply=True)
+        assert 'reply_to' in client.post(CONTEXT, json=plan).json()
+    now = x.now - timedelta(seconds=2)
+    retention = CreatorVaultRetention(x.repository.database, clock=lambda: now)
+    retention.set_policy(owner, 'finite', finite_horizon_days=365, creator_action_ref='enable')
+    retention.delete_message(owner, target)
+    now += timedelta(seconds=1)
+    retention.import_message(owner, action_ref='replacement',
+        message=dict(message_id=target, chat_id=chat, sender_platform_user_id=CHATS[chat],
+                     text='different synthetic text', sent_at=(x.now-timedelta(days=12)).isoformat(), direction='inbound'),
+        conversation=dict(chat_id=chat, platform_user_id=CHATS[chat]))
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session2', monkeypatch) as (client, _, _):
+        second = registered(client)
+        assert first['expected_publication_id'] != second['expected_publication_id']
+        assert second['reference']['message_ref'] == first['reference']['message_ref']
+        assert client.post(CONTEXT, json=plan).status_code != 200
+        result = client.post(CONTEXT, json=dict(second, before=0, after=0, include_reply=True))
+        assert result.status_code == 200
+        assert 'reply_to' not in result.json()
 
 
 @pytest.mark.parametrize('fault', ['publication', 'source', 'account', 'lease'])

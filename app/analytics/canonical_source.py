@@ -799,12 +799,13 @@ class UnreadableEvidence:
 
 
 def read_transaction_evidence(connection, account_id, location, budget, *, exclude_system=False,
-                              incoming_participant=False, distinguish_unreadable=False):
+                              incoming_participant=False, distinguish_unreadable=False, ordinary_only=False):
     """Resolve live evidence on the caller's existing canonical transaction."""
     location = EvidenceLocation.model_validate(location)
     budget.consume(2)
     row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
-                             incoming_participant=incoming_participant, distinguish_unreadable=distinguish_unreadable)
+                             incoming_participant=incoming_participant, distinguish_unreadable=distinguish_unreadable,
+                             ordinary_only=ordinary_only)
     budget.check()
     if row is None:
         return None
@@ -876,7 +877,7 @@ def incoming_participant_times(connection, account_id, locations):
             for row in _evidence_page(connection, account_id, locations, times_only=True)}
 
 
-def _evidence_page(connection, account_id, requested, *, times_only=False, incoming_only=True):
+def _evidence_page(connection, account_id, requested, *, times_only=False, incoming_only=True, ordinary_only=False):
     from app.analytics.query_facts import imported_history_kind
 
     placeholders = ",".join("(?,?)" for _ in requested)
@@ -884,6 +885,8 @@ def _evidence_page(connection, account_id, requested, *, times_only=False, incom
     columns = "m.sent_at,m.sender_platform_user_id" if times_only else _EVIDENCE_COLUMNS
     participant = "m.direction='inbound' AND length(trim(m.sender_platform_user_id))>0 AND m.sender_platform_user_id=c.platform_user_id"
     restriction = f"AND {participant}" if incoming_only else ""
+    if ordinary_only:
+        restriction += " AND m.lifecycle_origin='ordinary'"
     # CROSS JOIN keeps the requested page as the outer loop. Without it a full page makes the planner
     # read every message of the account once per page.
     rows = connection.execute(
@@ -901,15 +904,18 @@ def _evidence_page(connection, account_id, requested, *, times_only=False, incom
 
 
 def _read_evidence_row(connection, account_id, location, *, exclude_system, incoming_participant=False,
-                       distinguish_unreadable=False):
+                       distinguish_unreadable=False, ordinary_only=False):
     if incoming_participant:
-        return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)]), None)
+        return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)],
+                                   ordinary_only=ordinary_only), None)
     kind_column = ",m.event_kind_json" if exclude_system else ""
     columns = _EVIDENCE_COLUMNS
     restriction = f'AND {_EVIDENCE_TEXT_BOUNDS}'
     if distinguish_unreadable:
         columns = columns.replace('m.text', f'CASE WHEN {_EVIDENCE_TEXT_BOUNDS} THEN m.text END')
         restriction = ''
+    if ordinary_only:
+        restriction += " AND m.lifecycle_origin='ordinary'"
     text_bounds = (MAX_EVIDENCE_TEXT_CHARS, MAX_EVIDENCE_TEXT_CHARS * 4)
     location_params = (account_id, location.message_id, location.conversation_id)
     params = (*text_bounds, *location_params) if distinguish_unreadable else (*location_params, *text_bounds)

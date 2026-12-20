@@ -71,8 +71,13 @@ export async function createObserverSigningProvider(options, {
       return operation;
   };
   return Object.freeze({
+    get paused() { return provider.paused; },
+    pause: () => provider.pause(),
+    resume: () => provider.resume(),
+    status: () => provider.status(),
     read: (request) => run(request, (controls) => provider.read(controls)),
-    prepare: (request) => run(request, async ({ signal }) => {
+    prepare: (request) => run(request, async ({ signal, recheckPending }) => {
+      if (recheckPending) { await provider.refresh({ signal }); return; }
       const active = await provider.store.active();
       signal?.throwIfAborted();
       if (active && active.proof_policy_version === 3) {

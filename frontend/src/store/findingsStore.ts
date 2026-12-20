@@ -6,7 +6,7 @@ import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, 
 import { MESSAGES_PER_PAGE } from '../analytics/findingsCopy';
 import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
-import { quoteFailure } from '../services/questionApi';
+import { contextFailure, quoteFailure } from '../services/questionApi';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
 export interface FindingsState {
@@ -247,15 +247,14 @@ export function createFindingsStore(api?: FindingsClient, options: {
     const source = store.getState().source;
     if (!source || !selected || store.getState().contextLoading) return;
     if (!('report_publication' in source.reference) || source.reference.report_publication !== selected.baseline.publication_id) return;
-    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5 };
+    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5, include_reply: true };
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
     store.setState({ sourceContext: null, contextLoading: true, contextError: null });
     try {
       const result = parseEvidenceContext(await client.context(request, source, signal), request, source);
       if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
-    } catch {
-      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false,
-        contextError: 'We couldn’t open the nearby messages. Try again.' });
+    } catch (error) {
+      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false, ...contextFailure(error) });
     }
   }
   function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }

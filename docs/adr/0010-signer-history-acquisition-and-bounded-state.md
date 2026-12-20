@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-20 (message observations, explicit reply links and provider pause).
 - Amended: 2026-12-19 (align inbox storage with ADR 0020).
 - Amended: 2026-12-19 (repeated upstream deletions and restore authority).
 - Amended: 2026-12-19 (scoped snapshot replay and recovery after restore).
@@ -44,6 +45,27 @@ Canonical Brain identities are `(creator_account_id, chat_id)` and `(creator_acc
 - Passive and signer origins never determine precedence.
 
 Agent and Brain run the same merge-property fixture suite.
+
+### Optional message observations
+
+The Agent may send a bounded `observation` with each live message. The v1
+record preserves the acquisition source, direction basis, direct reply
+reference, reported media count, queue flag and source change timestamp.
+The [adoption contract](../analytics/history-kind-adoption.md) defines the
+states and merge rules. A delta has one source matching its acquisition
+origin. A snapshot can carry a union of previously observed sources.
+
+Brain commits this evidence with its source message in `message_observations`.
+Deleting the source retires its evidence. A link resolves only while both
+endpoints are independently available in the same account and chat. An
+observation alone cannot create a message or override a deletion barrier.
+Enrichment leaves text identity, analysis revisions and coverage unchanged.
+Saved-message context resolves the link again on the final authorized read.
+
+Pausing withdraws permission to deliver work and calls the scoped provider's
+pause control. The coordinator restores the decision before scheduling on
+restart. Resumption requires a current account and grant. Older work stays
+canceled even if resumption is immediate.
 
 ### Atomic page ingestion and coverage evidence
 
@@ -110,6 +132,11 @@ Bridge reports acquisition coverage, projection readiness, and live freshness in
 ## Security and extension packaging
 
 The signer generation is bound to the expected platform creator identity. The extension adds observation-only `webRequest` and forbids `webRequestBlocking`, cookie APIs, debugger, native messaging, remote code, and unexpected origins. A lockfile-pinned deterministic build bundles the signer into the MV3 worker and audits the resulting artifact.
+
+The page hook may use only the separately exported pure observations parser
+and its reviewed dependencies. Build checks reject the provider, browser
+host and persistence modules in page, content and UI bundles. Passive
+capture does not issue additional requests to obtain evidence.
 
 ## Consequences
 

@@ -1,3 +1,5 @@
+import { isMessageObservation } from './message-observation.mjs';
+
 export class ProtocolValidationError extends Error {
   constructor(path, message) {
     super(`${path}: ${message}`);
@@ -150,7 +152,7 @@ const rawMessageFields = object({
   text: string,
   sent_at: isoDateTime,
   direction: literal('inbound', 'outbound'),
-}, { event_kind: nullable((value, path) => {
+}, { observation: record, event_kind: nullable((value, path) => {
   record(value, path);
   record(value.context, `${path}.context`);
   nonEmptyString(value.context.account_id, `${path}.context.account_id`);
@@ -162,6 +164,9 @@ const rawMessageFields = object({
 
 export function rawMessage(value, path) {
   rawMessageFields(value, path);
+  if (Object.hasOwn(value, 'observation') && !isMessageObservation(value.observation, value.message_id)) {
+    throw new ProtocolValidationError(`${path}.observation`, 'invalid message observation');
+  }
   if (value.event_kind != null && value.event_kind.context.conversation_id !== value.chat_id) {
     throw new ProtocolValidationError(path, 'history kind conversation differs');
   }

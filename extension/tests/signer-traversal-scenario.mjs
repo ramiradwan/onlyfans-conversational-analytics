@@ -52,5 +52,7 @@ export function expectedTraversalMessage(id) {
     sender_platform_user_id: id === '901' ? TRAVERSAL_CREATOR : '101',
     text: `Synthetic message ${id}`, sent_at: '2026-09-10T11:00:00.000Z',
     direction: id === '901' ? 'outbound' : 'inbound',
+    observation: { v: 1, sources: ['authenticated-history'], basis: 'participant',
+      media_count: 'absent', is_from_queue: 'absent', changed_at: 'absent', reply: ['absent'] },
   };
 }

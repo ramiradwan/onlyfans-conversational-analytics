@@ -46,7 +46,7 @@ function captureEnvelope(chatId) {
   };
 }
 
-function harness({ timers = null } = {}) {
+function harness({ timers = null, legacy = null } = {}) {
   const pageListeners = [];
   const delivered = [];
   const controls = [];
@@ -91,6 +91,14 @@ function harness({ timers = null } = {}) {
     crypto,
     console,
   });
+  if (legacy) {
+    context.__OFCA_CAPTURE_BRIDGE_ACTIVE__ = true;
+    context.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = { version: 2, stop() {
+      legacy();
+      delete context.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
+      delete context.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
+    } };
+  }
   vm.runInContext(bundle, context);
   const dispatch = (envelope) => {
     const event = {
@@ -103,9 +111,9 @@ function harness({ timers = null } = {}) {
   return {
     delivered,
     pageControls,
-    control(action) { let response; for (const fn of controls) fn({ type: 'ofca.capture.control', version: 1, action }, {}, value => { response = value; }); return response; },
+    control(action) { let response; for (const fn of controls) fn({ type: 'ofca.capture.control', version: 2, action }, {}, value => { response = value; }); return response; },
     dispatch,
-    pause() { for (const control of controls) control({ type: 'ofca.capture.control', version: 1, action: 'pause' }, {}, () => {}); },
+    pause() { for (const control of controls) control({ type: 'ofca.capture.control', version: 2, action: 'pause' }, {}, () => {}); },
     resolveContext(response) {
       assert.equal(typeof contextCallback, 'function');
       const callback = contextCallback;
@@ -140,6 +148,18 @@ function fakeTimers() {
     },
   };
 }
+
+test('a replaced capture bridge stops once and the new bridge rechecks consent', async () => {
+  let stops = 0;
+  const h = harness({ legacy: () => { stops++; } });
+  assert.equal(stops, 1);
+  h.dispatch(captureEnvelope('before'));
+  h.resolveContext({ ok: true, mode: 'full', consent_epoch: CONSENT_EPOCH });
+  await flush();
+  h.dispatch(captureEnvelope('after'));
+  await flush();
+  assert.deepEqual(h.delivered.map(d => d.observation.record.chat_id), ['after']);
+});
 
 test('unconfirmed observations are dropped and confirmed Full observations are delivered in order', async () => {
   const h = harness();
@@ -183,7 +203,7 @@ test('page readiness changes wake the worker only after the status changes', asy
   const h = harness();
   const status = (socketOpen) => ({
     type: 'ofca.capture.control.status',
-    version: 1,
+    version: 2,
     status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: socketOpen },
   });
   h.dispatch(status(false));
@@ -199,7 +219,7 @@ test('100 alternating page statuses send at most 11 worker notifications in 10 s
   const timers = fakeTimers();
   const h = harness({ timers });
   const status = (socketOpen) => ({
-    type: 'ofca.capture.control.status', version: 1,
+    type: 'ofca.capture.control.status', version: 2,
     status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: socketOpen },
   });
   h.dispatch(status(false));

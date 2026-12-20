@@ -158,7 +158,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       const { value: context, body: request } = await readFromUi('/api/v1/insights/questions/evidence/context',
         () => dialog.getByRole('button', { name: 'Show surrounding messages', exact: true }).click());
       check(sameMeaning(request, { reference: item.reference, request_version: 'analytics-findings-request.v1',
-        expected_publication_id: baseline.publication.publication_id, before: 5, after: 5 })
+        expected_publication_id: baseline.publication.publication_id, before: 5, after: 5, include_reply: true })
         && context.schema_version === 'analytics-evidence-context.v2'
         && sameMeaning(context.reference, source.reference) && context.items.length === 2
         && context.items.every(entry => entry.reference.report_publication === baseline.publication.publication_id)

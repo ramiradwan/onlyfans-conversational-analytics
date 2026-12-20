@@ -6,6 +6,7 @@ import { build } from 'esbuild';
 import { parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
 import { CAPTURE_LIMITS } from '../capture/delivery-queue.mjs';
 import { readBoundedJson } from '../capture/bounded-json.mjs';
+import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
 import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
 import { normalizeSignerMessage } from '../transport/signer-normalization.mjs';
 import { mapPlatformObservation } from '../transport/capture-ingestion.mjs';
@@ -67,7 +68,7 @@ function harness(mode = 'full', confirmed = true, prerendering = false) {
   vm.runInContext(bundle, context);
   posts.length = 0;
   if (confirmed) listeners.get('message')?.({ source: window, origin: window.location.origin,
-    data: { type: 'ofca.capture.control', version: 1, action: 'resume' } });
+    data: { type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action: 'resume' } });
   async function respond(path, body, status = 200) {
     next = () => Promise.resolve(new Response(JSON.stringify(body), { status }));
     await window.fetch(path); await flush();
@@ -78,7 +79,7 @@ function harness(mode = 'full', confirmed = true, prerendering = false) {
     requests: () => requests,
     reinstall() { context.__OFCA_CAPTURE_MODE__ = mode; vm.runInContext(bundle, context); },
     control(action) { listeners.get('message')?.({ source: window, origin: window.location.origin,
-      data: { type: 'ofca.capture.control', version: 1, action } }); },
+      data: { type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action } }); },
     rawControl(data) { listeners.get('message')?.({ source: window, origin: window.location.origin, data }); },
     captures: () => posts.filter((post) => post.observation?.record),
   };
@@ -143,7 +144,9 @@ test('own echo, page HTTP, and history yield identical canonical message fields'
     fromUser: { id: 'creator-a' }, chatUserId: 'fan-a',
   };
   await h.respond('/api2/v2/chats/fan-a/messages', { list: [httpRaw] });
-  const http = h.captures()[1].observation.record;
+  const { observation: evidence, ...http } = h.captures()[1].observation.record;
+  assert.deepEqual(evidence, { v: 1, sources: ['passive-message'], basis: 'participant',
+    media_count: 0, is_from_queue: 'absent', changed_at: 'absent', reply: ['absent'] });
   const page = parseTypedResponse({ operation: 'message-page',
     parameters: { conversationId: 'fan-a' }, status: 200, contentType: 'application/json',
     body: { list: [httpRaw], hasMore: false },
@@ -157,6 +160,69 @@ test('own echo, page HTTP, and history yield identical canonical message fields'
   const { page_epoch: _epoch, ...observation } = h.captures()[0].observation;
   assert.deepEqual(mapPlatformObservation(observation).change.message, history);
   assert.deepEqual(mapReadOnlyPlatformObservation(observation), mapPlatformObservation(observation));
+});
+
+test('a partial or cursor page cannot select the first of two conflicting targets', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+  const row = { ...message, replyToMessage: { id: 'original' }, isFromQueue: false };
+  const other = { ...row, replyToMessage: { id: 'other' }, isFromQueue: true };
+  h.setFetch(async () => Response.json({ list: [row], messages: [other], hasMore: true }));
+  await h.window.fetch('/api2/v2/chats/chat-a/messages?id=oldest&order=desc&limit=2');
+  await flush();
+  assert.equal(h.captures().length, 1);
+  const { observation } = h.captures()[0].observation.record;
+  assert.deepEqual(observation.reply, ['conflict']);
+  assert.equal(observation.is_from_queue, 'conflict');
+  await h.respond('/api2/v2/chats/chat-a/messages', { list: [row], messages: [{ ...other, id: 'mismatch' }] });
+  assert.equal(h.captures().length, 1);
+});
+
+test('bounded GET and socket capture preserve the same reference without quoting the target', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+  const row = { ...message, responseType: 'message', isFromQueue: false, mediaCount: 0,
+    changedAt: '2029-12-31T19:00:00-05:00',
+    replyToMessage: { id: 'parent', text: 'synthetic-omitted', isCanceled: true } };
+  h.setFetch(async () => Response.json({ list: [row], hasMore: false }));
+  await h.window.fetch('/api2/v2/chats/chat-a/messages?order=desc&limit=2');
+  await flush();
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  socket.emit({ type: 'new_message', data: row });
+  const xhr = new h.Xhr();
+  xhr.getResponseHeader = () => 'application/json';
+  xhr.open('get', '/api2/v2/chats/chat-a/messages?limit=2&order=desc');
+  xhr.send();
+  xhr.complete({ list: [row], hasMore: false });
+  assert.equal(h.requests(), 2);
+  assert.equal(h.captures().length, 3);
+  for (const [index, capture] of h.captures().entries()) {
+    const source = index === 1 ? 'passive-message' : 'passive-history';
+    const { observation } = capture;
+    assert.ok(isCaptureObservation(observation));
+    assert.equal(observation.source_path, index === 1 ? '/ws' : '/api2/v2/chats/chat-a/messages');
+    assert.equal(Object.hasOwn(observation.record, 'event_kind'), false);
+    assert.deepEqual(observation.record.observation, { v: 1, sources: [source], basis: 'participant',
+      is_from_queue: false, media_count: 0, changed_at: '2030-01-01T00:00:00.000Z', reply: ['ref', 'parent'] });
+    assert.equal(JSON.stringify(capture).includes('synthetic-omitted'), false);
+    const { page_epoch, ...input } = observation;
+    for (const map of [mapPlatformObservation, mapReadOnlyPlatformObservation]) {
+      assert.deepEqual(map(input).change.message, observation.record);
+    }
+  }
+});
+
+test('a rejected GET page cannot be salvaged as individual messages or attributed to a different peer', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+  const other = { ...message, fromUser: { id: 'other' } };
+  const path = '/api2/v2/chats/chat-a/messages?order=desc';
+  h.setFetch(async () => Response.json({ list: [message, other], hasMore: false }));
+  await h.window.fetch(path);
+  await flush();
+  new h.window.WebSocket('wss://ws2.onlyfans.com/ws').emit({ type: 'new_message', data: other });
+  assert.equal(h.captures().length, 0);
+  assert.equal(h.requests(), 2);
 });
 
 test('own socket echo crosses worker ingestion into the durable outbound outbox', async () => {
@@ -211,12 +277,24 @@ test('soft pause drops delayed HTTP responses and paused socket frames across re
   assert.equal(h.captures().length, 1);
 });
 
+test('a delayed stop from the previous bridge cannot retire the new page hook', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  h.rawControl({ type: 'ofca.capture.control', version: 1, action: 'stop' });
+  socket.emit({ type: 'new_message', data: message });
+  assert.equal(h.captures().length, 1);
+  h.control('stop');
+  socket.emit({ type: 'new_message', data: message });
+  assert.equal(h.captures().length, 1);
+});
+
 test('new Full documents stay closed until confirmation and controls retain exact keys', async () => {
   const h = harness('full', false);
   await h.respond('/api2/v2/users/me', { id: 'creator-a' });
   const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
   socket.readyState = 1;
-  h.rawControl({ type: 'ofca.capture.control', version: 1, action: 'resume', extra: true });
+  h.rawControl({ type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action: 'resume', extra: true });
   socket.emit({ type: 'new_message', data: message });
   assert.equal(h.posts.length, 0);
   h.control('status');

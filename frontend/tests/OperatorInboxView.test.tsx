@@ -766,6 +766,7 @@ async function surroundingFixture(anchor: 'phrase' | 'next', expires_at: string 
   const context = { schema_version: 'analytics-evidence-context.v2', reference, checked_at: AS_OF, items,
     anchor_index: anchor === 'phrase' ? 0 : 1, has_earlier_stored_items: false, has_later_stored_items: false };
   const pending: { signal: AbortSignal; body: unknown; resolve: (response: Response) => void }[] = [];
+  let quoteUnavailable = false;
   const readSubjects = vi.fn((url: string) => {
     if (!paged) return Response.json(saved);
     if (!url.includes('row_cursor=')) return Response.json({ ...f.saved, row_page: { ...f.saved.row_page,
@@ -782,6 +783,7 @@ async function surroundingFixture(anchor: 'phrase' | 'next', expires_at: string 
     }
     const ref = JSON.parse(String(init.body));
     if (ref.conversation_ref !== otherChat) return f.evidence(init);
+    if (quoteUnavailable && ref.message_ref === reference.message_ref) return Response.json({}, { status: 404 });
     return Response.json({ ...items[ref.span ? 0 : 1], reference: ref,
       browser_span: ref.span ? { start: 3, end: 7 } : null, checked_at: AS_OF,
       location: { conversation_id: 'other', message_id: 'saved' } });
@@ -799,7 +801,11 @@ async function surroundingFixture(anchor: 'phrase' | 'next', expires_at: string 
   const finish = async (result = Response.json(context)) => {
     await act(async () => pending.at(-1)!.resolve(result));
   };
-  return { ...f, open, expand, pending, finish, reference, context, readSubjects, savedSubjects: saved };
+  const refuseQuote = () => {
+    quoteUnavailable = true;
+    return finish(Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 }));
+  };
+  return { ...f, open, expand, pending, finish, refuseQuote, reference, context, readSubjects, savedSubjects: saved };
 }
 
 it.each(['phrase', 'next'] as const)('opens surrounding messages once from the original chat for %s', async anchor => {
@@ -818,7 +824,7 @@ it.each(['phrase', 'next'] as const)('opens surrounding messages once from the o
     expect(f.pending).toHaveLength(1);
     expect(f.pending[0].body).toEqual({ reference: f.reference, request_version: 'analytics-findings-request.v1',
       expected_publication_id: f.publication.publication_id, before: 5, after: 5 });
-    expect(screen.getByRole('status').textContent).toBe('Opening nearby messages…');
+    expect(screen.getByRole('status').textContent).toBe('Opening surrounding messages…');
     expect(document.activeElement).toBe(button);
     expect(screen.getByRole('blockquote')).toBe(quote);
     await f.finish();
@@ -831,6 +837,41 @@ it.each(['phrase', 'next'] as const)('opens surrounding messages once from the o
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(viewport.scrollTop).toBe(42);
+  } finally { f.dispose(); }
+});
+
+it('keeps the verified quote, date and action in place when only surrounding messages are refused', async () => {
+  const f = await surroundingFixture('phrase');
+  try {
+    await f.open();
+    const quote = screen.getByRole('blockquote');
+    const date = within(screen.getByRole('dialog')).getByText(/^Received · /);
+    const action = screen.getByRole('button', { name: 'Show surrounding messages' });
+    action.focus();
+    f.expand();
+    await f.finish(Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 }));
+    expect(screen.queryByRole('blockquote') === quote).toBe(true);
+    expect(date.isConnected).toBe(true);
+    expect(document.activeElement === action).toBe(true);
+    const alert = screen.getByRole('alert');
+    expect(action.parentElement?.contains(alert)).toBe(true);
+    expect(alert.textContent).toBe('Surrounding messages aren’t available.');
+    expect(f.refresh).not.toHaveBeenCalled();
+    expect(action.getAttribute('aria-disabled')).toBe('true');
+    f.expand();
+    expect(f.pending).toHaveLength(1);
+  } finally { f.dispose(); }
+});
+
+it('clears the quote when a refused context read also fails the quote check', async () => {
+  const f = await surroundingFixture('phrase');
+  try {
+    await f.open();
+    f.expand();
+    await f.refuseQuote();
+    expect(screen.queryByRole('blockquote')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toBe('This message is no longer available.');
+    expect(f.refresh).toHaveBeenCalledOnce();
   } finally { f.dispose(); }
 });
 
@@ -852,7 +893,7 @@ it.each(['phrase', 'next'] as const)('allows retry and clears a refused surround
     expect(screen.queryByRole('blockquote')).toBeNull();
     expect(screen.queryByText('First part')).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Ping', hidden: true })).toBeNull();
-    expect(screen.getByRole('alert').textContent).toBe('We couldn’t open the surrounding messages.');
+    expect(screen.getByRole('alert').textContent).toBe('This message is no longer available.');
     await act(async () => refreshed());
   } finally { f.dispose(); }
 });
@@ -869,7 +910,7 @@ it.each(['report_evidence_changed', 'report_selection_changed', 'report_expired'
       expect(f.refresh).toHaveBeenCalledOnce();
       expect(trigger.isConnected).toBe(false);
       expect(screen.queryByRole('blockquote')).toBeNull();
-      expect(screen.getByRole('alert').textContent).toBe('We couldn’t open the surrounding messages.');
+      expect(screen.getByRole('alert').textContent).toBe('This message is no longer available.');
       expect(f.readSubjects).toHaveBeenCalledOnce();
       await act(async () => refreshed());
       await waitFor(() => expect(f.readSubjects).toHaveBeenCalledTimes(2));

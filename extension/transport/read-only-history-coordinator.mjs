@@ -1,10 +1,11 @@
 import { prepareSigningDependency } from '../runtime/signing-parameters.mjs';
 import { AcquisitionAllowance } from './acquisition-allowance.mjs';
+import { historyReadOptions } from './history-page.mjs';
 import { MAX_PAGE_LIMIT, MAX_CURSOR_LENGTH, SAFE_CURSOR, SIGNING_FAILURE_CODES,
   SIGNING_VALIDATION_CODES, publicSigningError } from 'local-authenticated-read-connector/browser-signing';
 import {
   normalizeSignerConversation,
-  normalizeSignerMessage,
+  normalizeSignerMessagePage,
 } from './read-only-signer-normalization.mjs';
 
 const TERMINAL_CONVERSATION_PHASES = new Set(['complete', 'failed']);
@@ -76,8 +77,9 @@ const IDENTITY_FAILURE_CODES = new Set([
 
 function publicHistoryFailure(code) {
   return IDENTITY_FAILURE_CODES.has(code) ? 'identity_required'
-    : code === 'parameter_engine_unsupported' ? 'software_update_required'
-    : ['parameters_pending', 'parameters_unavailable', 'parameter_publication_rejected'].includes(code) ? 'history_dependency_wait'
+    : code === 'operator_paused' ? 'operator_paused'
+    : ['parameter_engine_unsupported', 'packaged_rule_invalid'].includes(code) ? 'software_update_required'
+    : ['parameters_pending', 'parameters_unavailable', 'parameter_publication_rejected', 'parameter_publication_expired'].includes(code) ? 'history_dependency_wait'
     : code === 'unsupported_revision' ? 'unsupported_revision' : 'history_unavailable';
 }
 
@@ -246,7 +248,10 @@ export class HistoryAcquisitionCoordinator {
   /** Current bootstrap or durable job failure, without signing diagnostics. */
   historyErrorCode() {
     const authorization = this.#authorization();
-    if (authorization !== null && this.lastParameterFailure) return this.lastParameterFailure;
+    if (authorization !== null && this.signer.paused) return 'operator_paused';
+    if (authorization !== null && this.lastParameterFailure?.authorization === authorizationIdentity(authorization)) {
+      return this.lastParameterFailure.code;
+    }
     if (authorization !== null
       && this.bootstrapFailure?.authorization === authorizationIdentity(authorization)) {
       return this.bootstrapFailure.code;
@@ -255,15 +260,33 @@ export class HistoryAcquisitionCoordinator {
       ? this.lastFailureCode : null;
   }
 
+  // Only an explicit policy transition can reopen an existing provider.
+  // Consent suspension retires this coordinator and requires a fresh runtime.
+  syncHistoryPolicy() {
+    if (this.stopped) return;
+    if (this.configuration()?.history_acquisition?.enabled === false) {
+      if (!this.policyPaused) {
+        this.policyPaused = true;
+        this.cancelCurrent(Object.assign(abortError('History paused'), { code: 'operator_paused' }));
+        this.signer.pause?.();
+      }
+    } else if (this.policyPaused && this.#authorization() !== null) {
+      this.signer.resume?.();
+      this.policyPaused = false;
+    }
+  }
+
   wake() {
     if (this.stopped) return Promise.resolve({ status: 'stopped', pages: 0 });
+    this.syncHistoryPolicy();
     const authorization = this.#authorization();
+    if (authorization !== null && this.signer.paused) return Promise.resolve({ status: 'paused', pages: 0 });
     if (authorization !== null && this.running === null && this.clock() < this.backoffUntil) {
       return Promise.resolve({ status: 'deferred', pages: 0 });
     }
     const nextIdentity = authorization === null ? null : authorizationIdentity(authorization);
     if (this.running !== null) {
-      if (nextIdentity !== this.runAuthorizationIdentity) {
+      if (nextIdentity !== this.runAuthorizationIdentity || publicSigningError(this.runController.signal.reason).failure_code === 'operator_paused') {
         const staleRun = this.running;
         const staleSignal = this.runController?.signal;
         this.cancelCurrent(abortError('History acquisition authorization changed'));
@@ -297,7 +320,14 @@ export class HistoryAcquisitionCoordinator {
       (error) => {
         // Session loss during bootstrap is a failed attempt too. Otherwise the
         // next session can immediately repeat the same disruptive refresh.
-        if (authorization !== null && !this.stopped) {
+        const code = publicSigningError(error).failure_code;
+        if (code === 'operator_paused'
+          || publicSigningError(controller.signal.reason).failure_code === 'operator_paused') {
+          if (!controller.signal.aborted) this.signer.pause?.();
+        } else if (authorization !== null && !this.stopped) {
+          if (!controller.signal.aborted && ['packaged_rule_invalid', 'parameter_engine_unsupported', 'parameter_publication_expired'].includes(code)) {
+            this.lastParameterFailure = { authorization: authorizationIdentity(authorization), code: publicHistoryFailure(code) };
+          }
           this.failureStreak += 1;
           const ordinaryBackoff = Math.min(60_000, 3_000 * 2 ** (this.failureStreak - 1));
           this.backoffUntil = this.clock() + (error instanceof RateLimitedError
@@ -328,9 +358,13 @@ export class HistoryAcquisitionCoordinator {
   }
 
   stop() {
+    if (this.stopped) return;
     this.stopped = true;
     this.cancelCurrent(abortError('History acquisition coordinator stopped'));
+    this.signer.pause?.();
   }
+
+  pause() { this.stop(); }
 
   #authorization() {
     const document = this.configuration();
@@ -482,13 +516,25 @@ export class HistoryAcquisitionCoordinator {
 
   async #parameterReady(job, authorization, signal) {
     this.#assertActive(signal, authorization, job);
+    let wait = job.parameter_wait;
     const ready = await prepareSigningDependency({ signer: this.signer, job, signal, clock: this.clock,
       reserveProof: async () => { this.#assertActive(signal, authorization, job); return this.allowance.reserve('identity', authorization.policy.pages_per_wake, { requirePageCapacity: true }); },
-      save: (next) => { this.lastParameterFailure = next.parameter_wait?.reason === 'parameter_engine_unsupported' ? 'software_update_required' : 'history_dependency_wait'; return this.outbox.saveHistoryJob(next,
-        () => this.#assertActive(signal, authorization, next),
-        { signal, assertCurrent: () => this.#assertActive(signal, authorization, next) }); },
+      save: (next) => {
+        wait = next.parameter_wait;
+        return this.outbox.saveHistoryJob(next, () => this.#assertActive(signal, authorization, next),
+          { signal, assertCurrent: () => this.#assertActive(signal, authorization, next) });
+      },
     });
-    this.lastParameterFailure = ready ? null : this.lastParameterFailure ?? (job.parameter_wait?.reason === 'parameter_engine_unsupported' ? 'software_update_required' : 'history_dependency_wait');
+    let blocked = null;
+    if (!ready && this.signer.blockedReason && wait !== job.parameter_wait) {
+      try { blocked = await awaitWithAbort(this.signer.blockedReason(), signal); }
+      catch { /* Optional status cannot override an existing dependency. */ }
+      this.#assertActive(signal, authorization, job);
+    }
+    this.lastParameterFailure = ready ? null : {
+      authorization: authorizationIdentity(authorization),
+      code: blocked ?? (wait?.reason === 'parameter_engine_unsupported' ? 'software_update_required' : 'history_dependency_wait'),
+    };
     return ready;
   }
 
@@ -741,13 +787,15 @@ export class HistoryAcquisitionCoordinator {
       const recentCutoff = Date.parse(job.as_of) - policy.recent_window_days * 86_400_000;
       const spawnJobs = changes.map((change) => ({
         conversation_id: change.chat.chat_id,
+        counterparty_id: change.chat.platform_user_id,
         last_activity_at: change.chat.updated_at,
         recent_priority: Date.parse(change.chat.updated_at) >= recentCutoff,
-      })).map(({ conversation_id: conversationId, last_activity_at, recent_priority }) => ({
+      })).map(({ conversation_id: conversationId, counterparty_id, last_activity_at, recent_priority }) => ({
         job_id: `${job.generation_id}:conversation:${conversationId}`,
         generation_id: job.generation_id,
         kind: 'conversation',
         conversation_id: conversationId,
+        counterparty_id,
         phase: 'history',
         as_of: job.as_of,
         cursor: null,
@@ -793,15 +841,17 @@ export class HistoryAcquisitionCoordinator {
         : await this.#claim(job, authorization, signal);
       this.#assertActive(signal, authorization, job);
       const observedAt = this.now();
-      const data = assertPage(await this.#readSigner({
+      const read = await this.#readSigner({
         operation: 'message-page',
+        ...historyReadOptions(job.counterparty_id),
         parameters: {
           conversationId: job.conversation_id,
           query: { limit: policy.page_size, cursor: job.cursor },
         },
         refreshMode: 'allow',
         signal,
-      }, authorization, signal, attempt, job), 'message-page', policy.page_size);
+      }, authorization, signal, attempt, job);
+      const data = assertPage(read, 'message-page', policy.page_size);
       this.#assertActive(signal, authorization, job);
       if (data.boundary !== null && data.boundary !== 'history_start') {
         throw new Error('Message page returned the wrong boundary');
@@ -809,11 +859,12 @@ export class HistoryAcquisitionCoordinator {
       if (data.continuation !== null && data.continuation === job.cursor) {
         throw localFailure('cursor_repeated');
       }
-      const changes = data.items.map((item) => normalizeSignerMessage(item, {
+      const changes = normalizeSignerMessagePage(read, {
         observedAt,
         creatorPlatformId: policy.authorized_platform_creator_id,
         conversationId: job.conversation_id,
-      }));
+        counterpartyId: job.counterparty_id,
+      });
       let earliestObservedAt = job.earliest_observed_at;
       for (const change of changes) earliestObservedAt = earlier(
         earliestObservedAt,
@@ -853,6 +904,7 @@ export class HistoryAcquisitionCoordinator {
 
   async #recordFailure(job, error, authorization, signal) {
     this.#assertActive(signal, authorization, job);
+    if (publicSigningError(error).failure_code === 'operator_paused') throw error;
     const retries = (job.retry_count ?? 0) + 1;
     const claimed = job.lease_token === this.leaseToken
       ? job

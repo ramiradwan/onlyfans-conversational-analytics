@@ -4,6 +4,7 @@ import { readBoundedJson, parseBoundedJson } from './capture/bounded-json.mjs';
 import {
   identifier,
   normalizeChatRecord,
+  normalizeMessagePage,
   normalizeMessageRecord,
   previewChatObservation,
   previewMessageObservation,
@@ -26,7 +27,7 @@ import {
   if (!['identity', 'preview', 'full'].includes(mode)) return;
   // A compatible observer owns the document for its whole lifetime. Changing
   // consent fences in-flight responses without detaching existing sockets.
-  if (globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.version === 2) {
+  if (globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.version === CAPTURE_PROTOCOL_VERSION) {
     globalThis.__OFCA_PAGE_HOOK_CONTROLLER__.configure(mode);
     return;
   }
@@ -35,7 +36,7 @@ import {
   const MAX_PAYLOAD_WRAPPER_DEPTH = 3;
   const PAYLOAD_WRAPPER_KEYS = Object.freeze(['data', 'response', 'result']);
   const targetOrigin = window.location.origin;
-  const xhrUrls = new WeakMap();
+  const xhrRequests = new WeakMap();
   const socketListeners = new Set();
   let active = true;
   let forwarding = false;
@@ -237,9 +238,15 @@ import {
       for (const key of keys) {
         if (Object.hasOwn(payload, key) && Array.isArray(payload[key])) {
           const records = payload[key].filter(isRecord);
+          const dual = keys.includes('messages') && Object.hasOwn(payload, 'list') && Object.hasOwn(payload, 'messages');
           return {
             recognized: payload[key].length === 0 || records.length > 0,
             records,
+            // Unmatched partial pages have no validated page-level projection.
+            // Preserve row alignment or refuse this fallback entirely.
+            aliases: !dual ? null : (key === 'list' && records.length === payload.list.length
+              && Array.isArray(payload.messages) && payload.messages.length === records.length
+              ? payload.messages : []),
           };
         }
       }
@@ -290,7 +297,7 @@ import {
       { display_name: profile?.name, username: profile?.username });
   }
 
-  function emitRecords(resource, pathname, body, sourceEventType, ownership) {
+  function emitRecords(resource, pathname, body, sourceEventType, ownership, request) {
     if (!forwarding || !ownership.forwarding || ownership.captureGeneration !== captureGeneration) return;
     if (mode === 'identity') return;
     if (mode === 'full' && (!ownershipIsCurrent(ownership)
@@ -302,7 +309,10 @@ import {
     }
     const observedAt = new Date().toISOString();
     const routeChatId = resource === 'messages' ? contextChatId(pathname) : null;
-    for (const rawRecord of extraction.records) {
+    const page = resource === 'messages' && mode === 'full' ? normalizeMessagePage({
+      ...request, accountId: ownership.creatorPlatformUserId, conversationId: routeChatId, body,
+    }) : null;
+    for (const [index, rawRecord] of extraction.records.entries()) {
       if (resource === 'chats') {
         postPreview(previewChatObservation(rawRecord, observedAt, previewCreatorId ?? 'pending'), ownership);
         if (mode !== 'full') continue;
@@ -322,8 +332,11 @@ import {
 
       postPreview(previewMessageObservation(rawRecord, observedAt, previewCreatorId ?? 'pending', routeChatId), ownership);
       if (mode !== 'full') continue;
-      const record = normalizeMessageRecord(rawRecord, { contextChatId: routeChatId });
-      if (record === null) continue;
+      const record = page === null ? normalizeMessageRecord(rawRecord, {
+        contextChatId: routeChatId, creatorId: ownership.creatorPlatformUserId,
+        alias: extraction.aliases ? (extraction.aliases[index] ?? null) : undefined,
+      }) : page[index];
+      if (!record) continue;
       postObservation({
         event_type: 'message.observed',
         observed_at: observedAt,
@@ -336,7 +349,7 @@ import {
     }
   }
 
-  function handleResponseBody(url, body, sourceEventType, ownership, identitySequence = null) {
+  function handleResponseBody(url, body, sourceEventType, ownership, identitySequence, request) {
     if (!active) return;
     const resource = classifyPath(url.pathname);
     if (resource === 'identity') {
@@ -344,19 +357,21 @@ import {
       return;
     }
     if (resource === 'chats' || resource === 'messages') {
-      emitRecords(resource, url.pathname, body, sourceEventType, ownership);
+      emitRecords(resource, url.pathname, body, sourceEventType, ownership, { ...request, url });
     }
   }
 
-  async function observeFetchResponse(url, response, ownership, identitySequence) {
+  async function observeFetchResponse(url, response, ownership, identitySequence, method) {
     try {
       if (response.ok === false) throw new Error('capture_http_error');
+      if (classifyPath(url.pathname) === 'messages' && response.url && response.url !== url.href) return;
       handleResponseBody(
         url,
         await readBoundedJson(response.clone(), CAPTURE_LIMITS.responseBytes),
         'http.response',
         ownership,
         identitySequence,
+        { method, status: response.status, contentType: response.headers?.get?.('content-type') },
       );
     } catch (_error) {
       if (identitySequence !== null && identitySequence === identityRequestSequence) {
@@ -455,6 +470,7 @@ import {
                 webSocketContextChatId(rawRecord, frame, previewCreatorId)), ownership);
               if (mode !== 'full' || ownership.creatorPlatformUserId === null) continue;
               const record = normalizeMessageRecord(rawRecord, {
+                creatorId: ownership.creatorPlatformUserId,
                 contextChatId: webSocketContextChatId(
                   rawRecord,
                   frame,
@@ -487,12 +503,29 @@ import {
     window.WebSocket = installedWebSocket;
   }
 
+  // Snapshot the method before the caller can mutate its options. Do not
+  // invoke a method getter a second time on the page's behalf.
+  function fetchMethod(input, init) {
+    try {
+      if (init != null && 'method' in Object(init)) {
+        const method = Object.getOwnPropertyDescriptor(init, 'method');
+        if (!method || !Object.hasOwn(method, 'value')) return null;
+        if (method.value !== undefined) return typeof method.value === 'string' ? method.value.toUpperCase() : null;
+      }
+      if (typeof input === 'string' || input instanceof URL) return 'GET';
+      return typeof Request === 'function' && input instanceof Request ? input.method : null;
+    } catch {
+      return null;
+    }
+  }
+
   const originalFetch = window.fetch;
   if (typeof originalFetch === 'function') {
     installedFetch = async function observedFetch(...args) {
       const url = resolveUrl(args[0]);
       const resource = url?.origin === targetOrigin ? classifyPath(url.pathname) : null;
       const ownership = requestOwnership();
+      const method = resource === 'messages' && mode === 'full' ? fetchMethod(args[0], args[1]) : null;
       const identitySequence = resource === 'identity' ? ++identityRequestSequence : null;
       let response;
       try { response = await originalFetch.apply(this, args); }
@@ -505,7 +538,7 @@ import {
         active
         && resource !== null
         && (mode !== 'identity' || resource === 'identity')
-      ) void observeFetchResponse(url, response, ownership, identitySequence);
+      ) void observeFetchResponse(url, response, ownership, identitySequence, method);
       return response;
     };
     window.fetch = installedFetch;
@@ -513,12 +546,12 @@ import {
 
   const originalXhrOpen = XMLHttpRequest.prototype.open;
   const originalXhrSend = XMLHttpRequest.prototype.send;
-  installedXhrOpen = function observedOpen(_method, rawUrl, ...rest) {
-    xhrUrls.set(this, resolveUrl(rawUrl));
-    return originalXhrOpen.call(this, _method, rawUrl, ...rest);
+  installedXhrOpen = function observedOpen(method, rawUrl, ...rest) {
+    xhrRequests.set(this, { url: resolveUrl(rawUrl), method: typeof method === 'string' ? method.toUpperCase() : null });
+    return originalXhrOpen.call(this, method, rawUrl, ...rest);
   };
   installedXhrSend = function observedSend(...args) {
-    const url = xhrUrls.get(this);
+    const { url, method } = xhrRequests.get(this) ?? {};
     const resource = url?.origin === targetOrigin ? classifyPath(url.pathname) : null;
     if (
       active
@@ -532,9 +565,12 @@ import {
         if (resource === null || (mode === 'identity' && resource !== 'identity')) return;
         try {
           if (this.status < 200 || this.status >= 300) throw new Error('capture_http_error');
+          if (resource === 'messages' && this.responseURL && this.responseURL !== url.href) return;
           const body = parseBoundedJson(this.responseType === 'json'
             ? JSON.stringify(this.response) : this.responseText, CAPTURE_LIMITS.responseBytes);
-          handleResponseBody(url, body, 'http.response', ownership, identitySequence);
+          handleResponseBody(url, body, 'http.response', ownership, identitySequence, {
+            method, status: this.status, contentType: this.getResponseHeader?.('content-type'),
+          });
         } catch (_error) {
           if (identitySequence !== null && identitySequence === identityRequestSequence) {
             replaceCreatorIdentity(null, true, this.status === 401 || this.status === 403);
@@ -637,6 +673,8 @@ import {
     }
     postStatus();
   }
-  globalThis.__OFCA_PAGE_HOOK_CONTROLLER__ = Object.freeze({ version: 2, get mode() { return mode; }, configure, stop });
+  globalThis.__OFCA_PAGE_HOOK_CONTROLLER__ = Object.freeze({
+    version: CAPTURE_PROTOCOL_VERSION, get mode() { return mode; }, configure, stop,
+  });
   postStatus();
 })();
