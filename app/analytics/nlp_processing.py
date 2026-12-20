@@ -406,5 +406,5 @@ class FindingsRunner:
             raise ValueError('nlp_canonical_record_missing')
         if record is None:
             record = v2.read_record(frame)
-        return self.findings.finish_claim(claim, hashlib.sha256(frame).hexdigest(), mention_outcome(record),
+        return self.findings.finish_claim(claim, mention_outcome(record),
                                           connections=connections)

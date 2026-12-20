@@ -258,9 +258,10 @@ def test_canonical_runner_without_adapter_override_and_replay_no_open(retained,e
     else:
         assert x.runner.process_batch(ACCOUNT, maximum=1)
         assert rows(x,'text_analysis_intents')[0]['state']=='committed'
-        raw = bytes(rows(x,'knowledge_results')[0]['payload'])
+        binding = saved_records(x)[0].source
         with x.f.stores.database.read() as db:
-            assert db.execute("SELECT record_digest FROM nlp_jobs WHERE state='done'").fetchone()[0] == hashlib.sha256(raw).hexdigest()
+            assert tuple(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'").fetchone()) == (
+                binding.source_ref, binding.source_version)
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
         x.runner.findings.retry(ACCOUNT,rows(x,'knowledge_results')[0]['source_ref'])
     opened = names(e).count('open')
@@ -406,8 +407,8 @@ def test_turn_reuses_boundary_component_and_commits_before_second_claim(turn_sou
     assert not rows(x,'knowledge_jobs')
     assert all(row['ordinal']==0 for row in rows(x,'knowledge_results'))
     with x.f.stores.database.read() as db:
-        assert dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'")) == {
-            r.source.source_ref: hashlib.sha256(v2.encode_record(r, reference_profile=True)).hexdigest() for r in records}
+        assert dict(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'")) == {
+            r.source.source_ref: r.source.source_version for r in records}
 
 
 @pytest.mark.parametrize('failure_at',[2,3,4])
@@ -926,12 +927,13 @@ def test_admission_callback_cannot_extend_claim_window(turn_sources, monkeypatch
     members = rows(x, 'knowledge_results')
     assert len(members) == len(rows(x, 'knowledge_seals')) == expected
     with x.f.stores.database.read() as db:
-        done = dict(db.execute("SELECT source_ref,record_digest FROM nlp_jobs WHERE state='done'"))
+        done = dict(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'"))
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert len(done) == expected
     for member in members:
         frame = bytes(member['payload'])
-        assert done[v2.read_record(frame, profile=x.profile).source.source_ref] == hashlib.sha256(frame).hexdigest()
+        binding = v2.read_record(frame, profile=x.profile).source
+        assert done[binding.source_ref] == binding.source_version
 
 
 @pytest.mark.parametrize('missing,blocked', [(False, False), (True, False), (True, True)])

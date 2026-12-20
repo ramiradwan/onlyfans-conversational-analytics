@@ -278,7 +278,7 @@ class FindingsStore:
             pending=db.execute("SELECT count(*) FROM nlp_jobs INDEXED BY nlp_jobs_active_lane WHERE account_ref=? AND state IN ('pending','running')",(ref,)).fetchone()[0]
             if pending>=MAX_PENDING:
                 raise ValueError('nlp_queue_full')
-            changed=db.execute("UPDATE nlp_jobs SET state='pending',record_digest=NULL,mention_outcome=NULL,owner=NULL,expires_at=NULL,recoveries=0,terminal_reason='' "
+            changed=db.execute("UPDATE nlp_jobs SET state='pending',mention_outcome=NULL,owner=NULL,expires_at=NULL,recoveries=0,terminal_reason='' "
                 "WHERE account_ref=? AND source_ref=? AND state IN ('done','abandoned') "
                 "AND integrity_reason IS NULL",(ref,source_ref)).rowcount
             if changed:
@@ -300,7 +300,7 @@ class FindingsStore:
             if not self._valid_claim(db, claim):
                 raise ValueError('nlp_claim_stale')
             db.execute("UPDATE nlp_jobs SET state='abandoned',terminal_reason='',integrity_reason=?,"
-                       "owner=NULL,expires_at=NULL,record_digest=NULL WHERE account_ref=? AND source_ref=?",
+                       "owner=NULL,expires_at=NULL WHERE account_ref=? AND source_ref=?",
                        (reason, claim.account_ref, claim.source_ref))
             db.execute('UPDATE nlp_accounts SET queue_epoch=queue_epoch+1 WHERE account_ref=?',(claim.account_ref,))
 
@@ -348,13 +348,13 @@ class FindingsStore:
                         raise ValueError('nlp_locator_storage_limit')
                 remaining -= 1
             lane = 'live' if message.sent_at.timestamp() >= cut-86400 else 'backfill'
-            fields = (binding.source_version,binding.speaker_ref,state['scan_epoch'],lane,self._source_metadata(message),expires)
+            fields = (binding.source_version,binding.speaker_ref,state['scan_epoch'],lane,expires)
             if old is None:
-                db.execute('INSERT INTO nlp_sources(source_version,speaker_ref,seen_epoch,lane,read_metadata,queue_valid_until,'
-                           'account_ref,source_ref,conversation_id,message_id) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                db.execute('INSERT INTO nlp_sources(source_version,speaker_ref,seen_epoch,lane,queue_valid_until,'
+                           'account_ref,source_ref,conversation_id,message_id) VALUES(?,?,?,?,?,?,?,?,?)',
                            (*fields,ref,binding.source_ref,message.location.conversation_id,key))
             else:
-                db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,seen_epoch=?,lane=?,read_metadata=?,'
+                db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,seen_epoch=?,lane=?,'
                            'queue_valid_until=? WHERE account_ref=? AND source_ref=?', (*fields,ref,binding.source_ref))
             changed = True
         return changed
@@ -382,11 +382,6 @@ class FindingsStore:
         db.execute("UPDATE nlp_accounts SET scan_complete=0,"
                    'queue_epoch=queue_epoch+1 '
                    'WHERE account_ref=? AND NOT EXISTS(SELECT 1 FROM nlp_sources WHERE account_ref=?)', (ref,ref))
-
-    @staticmethod
-    def _source_metadata(source):
-        return encoded({'reference': source.reference().model_dump(mode='json'),
-                        'direction': source.direction, 'location': source.location.model_dump(mode='json')}).decode()
 
     def _fill(self, db, ref):
         try:
@@ -472,14 +467,14 @@ class FindingsStore:
                 "WHERE account_ref=? AND source_ref=? AND state='running' AND owner=? AND expires_at>?",
                 (claim.account_ref,claim.source_ref,claim.owner,self.clock()))
 
-    def finish_claim(self, claim, record_digest, outcome, *, connections=None):
-        """Mark a still-owned claim done with the digest of its committed canonical record."""
+    def finish_claim(self, claim, outcome, *, connections=None):
+        """Mark a still-owned claim done after its canonical record commits."""
         with self.database.transaction(connections=connections) as db:
             if not self._valid_claim(db, claim):
                 return False
-            changed = db.execute("UPDATE nlp_jobs SET state='done',record_digest=?,mention_outcome=?,owner=NULL,expires_at=NULL,"
+            changed = db.execute("UPDATE nlp_jobs SET state='done',mention_outcome=?,owner=NULL,expires_at=NULL,"
                 "terminal_reason='' WHERE account_ref=? AND source_ref=? AND state='running' AND owner=? AND expires_at>?",
-                (record_digest,outcome,claim.account_ref,claim.source_ref,claim.owner,self.clock())).rowcount
+                (outcome,claim.account_ref,claim.source_ref,claim.owner,self.clock())).rowcount
             if changed:
                 db.execute('UPDATE nlp_accounts SET queue_epoch=queue_epoch+1 '
                     'WHERE account_ref=?',(claim.account_ref,))

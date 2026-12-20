@@ -30,9 +30,9 @@ def _append_queue_sources(database, state, start, stop, lane):
     with database.transaction() as db:
         db.executemany(
             'INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,'
-            'conversation_id,message_id,seen_epoch,lane,read_metadata) VALUES(?,?,?,?,?,?,?,?,?)',
+            'conversation_id,message_id,seen_epoch,lane) VALUES(?,?,?,?,?,?,?,?)',
             [(state['account_ref'], f'{index:064x}', 'version', 'speaker', 'chat',
-              f'message-{index}', state['scan_epoch'], lane, '{}')
+              f'message-{index}', state['scan_epoch'], lane)
              for index in range(start, stop)],
         )
 
@@ -175,7 +175,8 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     assert store.valid_claim(claim)
     def content(database):
         with database.read() as db:
-            values = {table: [tuple(row) for row in db.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
+            values = {table: [tuple(row[k] for k in row.keys() if k not in ('read_metadata', 'record_digest'))
+                              for row in db.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
                       for table in ('nlp_sources', 'nlp_jobs')}
             removed = {'inventory_digest', 'scan_cursor', 'scan_identity', 'acknowledged_revision',
                        'availability_revision', 'completion_revision'}

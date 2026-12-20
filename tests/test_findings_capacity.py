@@ -400,9 +400,55 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 47
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 48
         plan = db.execute("""EXPLAIN QUERY PLAN SELECT coverage,unrepresentable FROM nlp_report_sources
             INDEXED BY nlp_report_sources_fan_coverage WHERE account_ref=? AND speaker_ref=? AND participant=1
             ORDER BY coverage DESC,unrepresentable DESC LIMIT 1""", ('fixture', 'fan')).fetchone()[-1]
         assert 'SEARCH' in plan and 'nlp_report_sources_fan_coverage' in plan
         assert equal(db)['account_rows'] == 0
+
+
+@pytest.mark.parametrize('restore', [False, True])
+def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, restore):
+    from app.analytics.validation_receipt import content_stamp, publication_receipt
+    from app.persistence.backup import restore_backup, verify_backup
+    from tests.retired_graph_fixture import earlier_catalog
+
+    path = tmp_path / 'queue.sqlite3'
+    prior = ProjectionsDatabase(path, migrations_dir=earlier_catalog(tmp_path, 47))
+    with prior.transaction() as db:
+        populate(db, historical=False)
+        db.execute("UPDATE nlp_sources SET read_metadata='{}',queue_valid_until=42,erasure_seen_epoch=7")
+        db.execute("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,"
+                   "state,lane,owner,expires_at) VALUES('a','r','v',1,2,'running','live','worker',99)")
+        db.execute("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,"
+                   "state,lane,record_digest,mention_outcome) VALUES('b','r','v',1,2,'done','live',?,'assessed')",
+                   ('a' * 64,))
+        totals = equal(db)
+    if restore:
+        backup = tmp_path / 'prior.backup'
+        manifest = backup_projections_database(prior, backup)
+        assert verify_backup(backup, expected_store='projections') == manifest
+        path = tmp_path / 'restored.sqlite3'
+        assert restore_backup(backup, path, expected_store='projections') == manifest
+    prior.release_wal_anchor()
+    with ProjectionsDatabase(path).transaction() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 48
+        assert 'read_metadata' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_sources)')}
+        assert 'record_digest' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_jobs)')}
+        indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
+        assert not indexes.intersection({'nlp_sources_scan_lane', 'nlp_jobs_record'})
+        assert {'nlp_report_sources_time', 'nlp_report_sources_expiry'} <= indexes
+        assert [tuple(r) for r in db.execute(
+            "SELECT has_job,queue_valid_until,erasure_seen_epoch,state,owner,expires_at,mention_outcome "
+            "FROM nlp_sources JOIN nlp_jobs USING(account_ref,source_ref) ORDER BY account_ref"
+        )] == [(1, 42, 7, 'running', 'worker', 99, None), (1, 42, 7, 'done', None, None, 'assessed')]
+        assert equal(db) == totals
+        stamp = content_stamp(db)
+        assert stamp and publication_receipt(db, stamp, 'binding')
+        db.execute("DELETE FROM nlp_jobs WHERE account_ref='a'")
+        assert db.execute("SELECT has_job FROM nlp_sources WHERE account_ref='a'").fetchone()[0] == 0
+        db.execute("DELETE FROM nlp_accounts WHERE account_ref='b'")
+        assert equal(db)['source_rows'] == 1
+        db.execute('DROP TRIGGER nlp_jobs_attach_source')
+        assert content_stamp(db) is None

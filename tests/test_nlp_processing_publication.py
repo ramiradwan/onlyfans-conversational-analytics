@@ -109,7 +109,7 @@ def test_expired_stolen_claim_cannot_complete_and_recovery_is_bounded(fixture):
     stolen=r.findings.claim(ACCOUNT)
     assert stolen and stolen.owner!=first.owner
     assert not r.findings.valid_claim(first)
-    assert not r.findings.finish_claim(first, 'a' * 64, 'assessed')
+    assert not r.findings.finish_claim(first, 'assessed')
     now[0] += 121
     assert r.findings.claim(ACCOUNT) is not None
     with fixture.stores.database.read() as db:

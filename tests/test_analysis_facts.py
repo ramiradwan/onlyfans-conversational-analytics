@@ -336,7 +336,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 47
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 48
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -427,7 +427,12 @@ async def test_scheduler_upgrades_layout_with_saved_state(pre_2b_legacy, monkeyp
                    "VALUES(?,'source','version',1,0,'pending','live')", (partition,))
         db.execute("INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase) VALUES(?,1,0,'complete')",
                    (partition,))
-        expected = {name: list(map(tuple, db.execute(f"SELECT * FROM {name} ORDER BY 1"))) for name in tables}
+        removed = {"nlp_sources": {"read_metadata"}, "nlp_jobs": {"record_digest"}}
+        expected = {
+            name: [{key: row[key] for key in row.keys() if key not in removed.get(name, ())}
+                   for row in db.execute(f"SELECT * FROM {name} ORDER BY 1")]
+            for name in tables
+        }
         predecessor = db.execute("SELECT generation_id FROM projection_generations WHERE status='active'").fetchone()[0]
     async def responses(pipeline, scheduler):
         runtime = SimpleNamespace(source=pre_2b_legacy.source, pipeline=pipeline, scheduler=scheduler)
@@ -458,7 +463,8 @@ async def test_scheduler_upgrades_layout_with_saved_state(pre_2b_legacy, monkeyp
         with store.database.read() as db:
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
             assert not db.execute("SELECT 1 FROM projection_generations WHERE generation_id=?", (predecessor,)).fetchone()
-            assert {name: list(map(tuple, db.execute(f"SELECT * FROM {name} ORDER BY 1"))) for name in tables} == expected
+            for name in tables:
+                assert [dict(row) for row in db.execute(f"SELECT * FROM {name} ORDER BY 1")] == expected[name]
             store.database.verify_capacity_in(db)
         backup = pre_2b_legacy.directory / "mixed-layout.backup"
         manifest = backup_projections_database(store.database, backup)
@@ -573,7 +579,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 47
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 48
     finally:
         assert await scheduler.close(timeout=15)
 
