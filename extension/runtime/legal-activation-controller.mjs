@@ -1,3 +1,11 @@
+import {
+  LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
+  LEGAL_ACCEPT_TERMS_MESSAGE_TYPE,
+  LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE,
+  LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE,
+  LEGAL_CHOOSE_MODE_MESSAGE_TYPE,
+  LEGAL_AUDIT_EXPORT_MESSAGE_TYPE,
+} from '../contracts/browser.mts';
 import { allowsUiMessage } from './ui-surfaces.mjs';
 import { validateLegalInstrumentBindings } from './legal-instruments.mjs';
 import { SerialExecutor } from './operation-scope.mjs';
@@ -8,12 +16,6 @@ import {
   persistedModeRecordAuthorizes,
 } from './legal-consent-authorization.mjs';
 
-export const LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE = 'ofca.legal-activation.status';
-export const LEGAL_ACCEPT_TERMS_MESSAGE_TYPE = 'ofca.legal-activation.accept-terms';
-export const LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE = 'ofca.legal-activation.acknowledge-risk';
-export const LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE = 'ofca.legal-activation.activate-software';
-export const LEGAL_CHOOSE_MODE_MESSAGE_TYPE = 'ofca.legal-activation.choose-mode';
-export const LEGAL_AUDIT_EXPORT_MESSAGE_TYPE = 'ofca.legal-activation.audit-export';
 export const LEGAL_ACTIVATION_FLOW_STORAGE_KEY = 'ofca_legal_activation_flow_v1';
 
 const ACTIVE_MODES = new Set(['preview', 'full']);

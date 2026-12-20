@@ -1,10 +1,12 @@
-import { UI_STATUS_MESSAGE_TYPE } from '../runtime/consent-controller.mjs';
-import { LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE } from '../runtime/legal-activation-controller.mjs';
-import { UI_OPEN_SURFACE_MESSAGE_TYPE } from '../runtime/ui-surfaces.mjs';
+import {
+  UI_STATUS_MESSAGE_TYPE,
+  LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
+  UI_OPEN_SURFACE_MESSAGE_TYPE,
+  DESKTOP_LINK_STORAGE_KEY,
+} from '../contracts/browser.mts';
 import { customerReleaseConfig } from '../runtime/customer-release-config.mjs';
 import { probeDesktopRuntime } from '../runtime/customer-journey.mjs';
 import { LOCAL_SERVICE_ORIGIN, assertLocalServiceUrl } from '../transport/local-service-endpoints.mjs';
-import { DESKTOP_LINK_STORAGE_KEY } from '../runtime/desktop-port.mjs';
 import { isReadinessResponse, READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mjs';
 import { projectSupportChannels } from './support-channels.mjs';
 

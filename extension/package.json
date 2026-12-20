@@ -6,7 +6,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "npm run typecheck && npm run lint && node --test tests/*.test.mjs",
-    "check:architecture": "depcruise --config .dependency-cruiser.cjs capture protocol transport runtime ui popup.js setup.js options.js",
+    "check:architecture": "depcruise --config .dependency-cruiser.cjs capture contracts protocol transport runtime ui popup.js setup.js options.js",
     "build": "node build.mjs",
     "audit": "node build.mjs --audit",
     "build:snow": "node crypto/snow/build.mjs",

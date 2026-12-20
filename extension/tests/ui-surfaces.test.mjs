@@ -1,6 +1,7 @@
+import { DESKTOP_HANDOFF_WINDOW_KEY, UI_OPEN_SURFACE_MESSAGE_TYPE } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { uiSurface, allowsUiMessage, registerSurfaceNavigation, UI_OPEN_SURFACE_MESSAGE_TYPE } from '../runtime/ui-surfaces.mjs';
+import { uiSurface, allowsUiMessage, registerSurfaceNavigation, openSurfacePage, DESKTOP_HANDOFF_STORAGE_KEY } from '../runtime/ui-surfaces.mjs';
 
 const runtime = { id: 'synthetic', getURL: (path) => `chrome-extension://synthetic/${path}` };
 const sender = (page, extra = {}) => ({ id: runtime.id, url: runtime.getURL(page), frameId: 0, ...extra });
@@ -49,7 +50,6 @@ test('concurrent opens reuse the setup tab and explicit section navigation stays
 });
 
 test('the desktop handoff opens a compact window centred on the desktop tab and records it', async () => {
-  const { openSurfacePage, DESKTOP_HANDOFF_STORAGE_KEY } = await import('../runtime/ui-surfaces.mjs');
   const created = [], stored = {};
   const api = { runtime: { ...runtime, getContexts: async () => [] },
     storage: { session: { async set(value) { Object.assign(stored, value); } } },
@@ -65,7 +65,6 @@ test('the desktop handoff opens a compact window centred on the desktop tab and 
 });
 
 test('the desktop handoff focuses an existing setup page instead of opening another', async () => {
-  const { openSurfacePage } = await import('../runtime/ui-surfaces.mjs');
   const updates = [], focused = [];
   const api = { runtime: { ...runtime, getContexts: async () => [{ tabId: 8, windowId: 3, documentUrl: runtime.getURL('setup.html') }] },
     storage: { session: { async set() {} } },
@@ -77,7 +76,6 @@ test('the desktop handoff focuses an existing setup page instead of opening anot
 });
 
 test('history handoff updates its owned popup scope without claiming a customer tab', async () => {
-  const { openSurfacePage, DESKTOP_HANDOFF_WINDOW_KEY } = await import('../runtime/ui-surfaces.mjs');
   for (const owned of [true, false]) {
     const priorUrl = runtime.getURL('options.html#connection');
     const saved = { [DESKTOP_HANDOFF_WINDOW_KEY]: { window_id: owned ? 3 : 99, url: priorUrl } };

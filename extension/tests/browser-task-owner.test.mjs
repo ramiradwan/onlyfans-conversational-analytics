@@ -1,3 +1,4 @@
+import { BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
@@ -6,7 +7,6 @@ import { createBrowserTaskOwner, attachInstalledHelpers } from '../runtime/brows
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 import { NATIVE_LAUNCH_KEY } from '../runtime/onboarding-native-launch.mjs';
 import { isObservation } from '../../shared/browser-tasks/wire.mjs';
-import { BROWSER_TASK_INSTANCE_KEY, BROWSER_TASK_ADOPTION_KEY } from '../runtime/browser-task-entry.mjs';
 
 for (const change of ['same creator', 'different creator', 'signed out', 'consent withdrawn', 'changed while reporting access']) {
   test(`first sign-in after Full consent requires the reviewed creator and scope (${change})`, async t => {

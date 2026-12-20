@@ -1,9 +1,9 @@
+import { DESKTOP_LINK_STORAGE_KEY } from '../contracts/browser.mts';
 // The only pre-pairing browser port: one declared task in its exact helper tab.
 import { LOCAL_SERVICE_ORIGIN } from '../transport/local-service-endpoints.mjs';
 import { PORT, exact, isPayload, isPayloadProjection, isObservation, isPreparingPayload, helperGeneration } from '../../shared/browser-tasks/wire.mjs';
 import { createAuthenticationTaskSession } from './authentication-task-session.mjs';
 export const DESKTOP_PORT_NAME = PORT;
-export const DESKTOP_LINK_STORAGE_KEY = 'desktop_link_v1';
 
 export function admitDesktopSender(sender, origin = LOCAL_SERVICE_ORIGIN) {
   return sender?.origin === origin && sender.id === undefined && sender.frameId === 0

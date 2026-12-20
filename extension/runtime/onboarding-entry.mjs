@@ -1,9 +1,9 @@
+import { WORKSPACE_MESSAGE_TYPE, BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contracts/browser.mts';
 import { createOnboardingWorkspace } from './onboarding-workspace.mjs';
 import { legalReleaseBindings } from './legal-release-bindings.mjs';
 import { FULL_REVIEW_INTENT_KEY, fullReviewIntent } from './onboarding-full-intent.mjs';
 import { attachInstalledHelpers } from './browser-task-owner.mjs';
-import { BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY, createBrowserTaskEntry, desktopAdopted } from './browser-task-entry.mjs';
-export const WORKSPACE_MESSAGE_TYPE = 'ofca.workspace.v1';
+import { createBrowserTaskEntry, desktopAdopted } from './browser-task-entry.mjs';
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 export function productionWorkspaceRoutes(chromeApi) {

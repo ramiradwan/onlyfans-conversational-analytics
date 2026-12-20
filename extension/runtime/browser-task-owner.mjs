@@ -1,6 +1,6 @@
 import { isParticipant, UUID } from '../../shared/browser-tasks/wire.mjs';
 import { NATIVE_LAUNCH_KEY } from './onboarding-native-launch.mjs';
-import { BROWSER_TASK_INSTANCE_KEY as INSTANCE, BROWSER_TASK_ADOPTION_KEY as ADOPTION } from './browser-task-entry.mjs';
+import { BROWSER_TASK_INSTANCE_KEY as INSTANCE, BROWSER_TASK_ADOPTION_KEY as ADOPTION } from '../contracts/browser.mts';
 
 /** Presentation evidence only. The existing consent and identity owners remain authoritative. */
 export function createBrowserTaskOwner({ chromeApi, onboarding, consentController, legalActivationController, identityBridge, openCreatorAccount,

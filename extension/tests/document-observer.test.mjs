@@ -1,6 +1,7 @@
+import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY, OBSERVER_STATE_TYPE } from '../runtime/document-observer.mjs';
+import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
 const event = () => { const listeners = []; return { addListener(fn) { listeners.push(fn); }, emit(...args) { for (const fn of listeners) fn(...args); } }; };
 function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/my/chats', frozen: false }] } = {}) {
   const stored = {}, session = {}, calls = [], documents = new Map(); let scans = 0;

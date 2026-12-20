@@ -1,4 +1,4 @@
-const ONLYFANS_ORIGIN_PATTERN = 'https://onlyfans.com/*';
+import { ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 
 export function requiredOriginsForMode(mode) {
   if (mode === 'preview') return [ONLYFANS_ORIGIN_PATTERN];

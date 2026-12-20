@@ -1,3 +1,4 @@
+import { DESKTOP_LINK_STORAGE_KEY, ONLYFANS_ORIGIN_PATTERN } from '../../../extension/contracts/browser.mts';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,6 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY } from '../../../extension/runtime/legal-activation-controller.mjs';
-import { DESKTOP_LINK_STORAGE_KEY } from '../../../extension/runtime/desktop-port.mjs';
 import {
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
@@ -15,7 +15,6 @@ import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs
 import {
   LOCAL_SERVICE_ORIGIN,
   LOCAL_SERVICE_ORIGIN_PATTERN,
-  ONLYFANS_ORIGIN_PATTERN,
   completePreModeLegalActions,
   configureSyntheticLegalBindings,
   enablePreviewAnalytics,

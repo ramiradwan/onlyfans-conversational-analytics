@@ -1,3 +1,4 @@
+import { WORKSPACE_MESSAGE_TYPE } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -22,10 +23,6 @@ const initiallyHidden = new Set([...readFileSync(new URL('../setup.html', import
 // workspace read, storage notifications and rendering. Only platform/UI ports
 // are replaced; Full-review state and intent code stay in the production bundle.
 const stubs = {
-  'document-observer.mjs': 'export const OBSERVER_REOPEN_TYPE="observer";',
-  'onboarding-entry.mjs': 'export const WORKSPACE_MESSAGE_TYPE="workspace";',
-  'onboarding-workspace.mjs': 'export const WORKSPACE_STATE_KEY="workspace-state";',
-  'legal-activation-controller.mjs': 'export const LEGAL_ACCEPT_TERMS_MESSAGE_TYPE="terms", LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE="risk", LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE="activate", LEGAL_CHOOSE_MODE_MESSAGE_TYPE="choose";',
   'surface-client.mjs': `export function createSurfaceClient(render) { return { model: fixture.model, async start() { render(this.model); } }; }
     export const send=fixture.send, openSurface=()=>{}, secureExternalUrl=()=>null;
     export class NoticeError extends Error {}`,
@@ -75,7 +72,7 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       if (message.action === 'browser_task') return options.task ?? null;
       if (message.action === 'desktop_adoption') return { adopted: options.adopted === true };
       if (message.action === 'draft' || message.action === 'dismiss_browser_task') return {};
-      return message.type === 'workspace' ? admittedRead : null;
+      return message.type === WORKSPACE_MESSAGE_TYPE ? admittedRead : null;
     } };
   runInNewContext(bundle.outputFiles[0].text, { fixture, sessionStorage: saved,
     location: { hash: `#journey=${admitted.journey_id}` },

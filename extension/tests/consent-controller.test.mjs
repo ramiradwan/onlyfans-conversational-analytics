@@ -1,14 +1,10 @@
+import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OBSERVER_HELPER_KEY, OBSERVER_STATE_TYPE } from '../runtime/document-observer.mjs';
+import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
 import { createConnectionRecovery, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mjs';
 
-import {
-  CONSENT_STORAGE_KEY,
-  CAPTURE_RECEIPT_KEY,
-  ConsentController,
-  ONLYFANS_ORIGIN_PATTERN,
-} from '../runtime/consent-controller.mjs';
+import { CONSENT_STORAGE_KEY, CAPTURE_RECEIPT_KEY, ConsentController } from '../runtime/consent-controller.mjs';
 
 function event() {
   const listeners = [];
@@ -818,4 +814,23 @@ test('history choice follows the authenticated account and the current applied d
   document.history_acquisition.enabled = true;
   configuration.configAuthTicket = null;
   assert.equal(await choice(), null);
+});
+
+test('delivery projects known history failures and rejects unrecognized diagnostics', async () => {
+  const summary = { history_error_code: 'unsupported_revision' };
+  const { controller } = harness({ runtimeSummary: () => summary });
+  await controller.initialize();
+  for (const code of ['unsupported_revision', 'operator_paused', 'history_dependency_wait']) {
+    summary.history_error_code = code;
+    assert.equal((await controller.status()).delivery.history_error_code, code);
+  }
+  Object.assign(summary, {
+    history_error_code: 'unsupported_browser',
+    startup_error_code: 'unknown',
+    transport_state: 'unknown',
+  });
+  const { delivery } = await controller.status();
+  assert.equal(delivery.history_error_code, null);
+  assert.equal(delivery.startup_error_code, null);
+  assert.equal(delivery.transport_state, 'disconnected');
 });

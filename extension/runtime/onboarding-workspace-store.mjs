@@ -1,6 +1,6 @@
+import { WORKSPACE_STATE_KEY } from '../contracts/browser.mts';
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-export const WORKSPACE_STATE_KEY = 'onboarding_workspace_state_v3';
 const stableJson = value => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 

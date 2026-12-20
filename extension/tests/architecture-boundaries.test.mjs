@@ -15,7 +15,7 @@ const FIXTURES_ROOT = path.join(EXTENSION_ROOT, 'test-fixtures', 'architecture-i
 const baseOptions = await extractDepcruiseOptions(CONFIG_PATH);
 
 test('production Agent dependency graph passes all architecture boundary rules', async () => {
-  const result = await cruise(['capture', 'protocol', 'transport', 'runtime'], {
+  const result = await cruise(['capture', 'contracts', 'protocol', 'transport', 'runtime', 'ui', 'setup.js', 'options.js', 'popup.js'], {
     ...baseOptions,
     baseDir: EXTENSION_ROOT,
   });
@@ -171,4 +171,17 @@ test('Rule B positive control: circular dependencies outside protected kernel ar
     0,
     'Cycles outside the protected kernel must not trigger its acyclicity rule'
   );
+});
+
+test('mixed JavaScript and TypeScript cannot bypass dependency direction', async () => {
+  const result = await cruise(['capture', 'runtime', 'contracts', 'ui'], {
+    ...baseOptions,
+    baseDir: path.join(FIXTURES_ROOT, 'mixed'),
+  });
+  const errors = result.output.summary.violations.map(({ from, rule }) => [from, rule.name]);
+  assert.deepEqual(errors.sort(), [
+    ['capture/observations.mts', 'rule-agent-capture-isolation'],
+    ['contracts/messages.ts', 'extension-contracts-are-independent'],
+    ['ui/page.mjs', 'extension-pages-use-message-contracts'],
+  ]);
 });

@@ -1,9 +1,8 @@
+import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
 import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
 
-export const OBSERVER_STATE_TYPE = 'ofca.observer.state';
 export const OBSERVER_HELPER_KEY = 'onboarding_observer_helper_v2';
 const HELPER_SESSION_KEY = 'onboarding_observer_session_v2';
-export const OBSERVER_REOPEN_TYPE = 'ofca.ui.reopen-background-tab';
 const ONLYFANS = 'https://onlyfans.com/*';
 const HELPER_URL = 'https://onlyfans.com/';
 export const SIGNING_HELPER_PAGE = 'signing-helper.html';

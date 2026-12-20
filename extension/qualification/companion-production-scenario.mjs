@@ -1,6 +1,6 @@
+import { LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE } from '../contracts/browser.mts';
 import { createCompanionClient } from '../runtime/companion-client.mjs';
 import { ConsentController } from '../runtime/consent-controller.mjs';
-import { LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE } from '../runtime/legal-activation-controller.mjs';
 import { openCompanionChannel } from '../transport/companion-channel.mjs';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mjs';
 

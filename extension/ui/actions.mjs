@@ -1,5 +1,9 @@
-import { ONLYFANS_ORIGIN_PATTERN, UI_HISTORY_CHOICE_MESSAGE_TYPE, UI_TRANSITION_MESSAGE_TYPE } from '../runtime/consent-controller.mjs';
-import { LEGAL_CHOOSE_MODE_MESSAGE_TYPE } from '../runtime/legal-activation-controller.mjs';
+import {
+  ONLYFANS_ORIGIN_PATTERN,
+  UI_HISTORY_CHOICE_MESSAGE_TYPE,
+  UI_TRANSITION_MESSAGE_TYPE,
+  LEGAL_CHOOSE_MODE_MESSAGE_TYPE,
+} from '../contracts/browser.mts';
 import { requiredOriginsForMode } from '../runtime/permission-recovery.mjs';
 import { NoticeError, send } from './surface-client.mjs';
 

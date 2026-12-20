@@ -1,3 +1,4 @@
+import { UI_RELOAD_TABS_MESSAGE_TYPE } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -5,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 import { ACTIVATION_EVIDENCE_DATABASE_NAME, ACTIVATION_EVIDENCE_STORE, ActivationEvidenceStore } from '../runtime/activation-evidence.mjs';
-import { CONSENT_STORAGE_KEY, ConsentController, UI_RELOAD_TABS_MESSAGE_TYPE } from '../runtime/consent-controller.mjs';
+import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mjs';
 import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mjs';
 import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mjs';
 import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mjs';
