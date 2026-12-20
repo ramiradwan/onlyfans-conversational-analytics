@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeMessagePage, normalizeMessageRecord } from '../capture/normalization.mjs';
-import { normalizeSignerMessagePage as authoring } from '../transport/signer-normalization.mjs';
-import { normalizeSignerMessagePage as shipped } from '../transport/read-only-signer-normalization.mjs';
+import { normalizeSignerMessagePage } from '../transport/read-only-signer-normalization.mts';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
 
 const now = '2026-03-01T10:00:00.000Z';
@@ -34,8 +33,7 @@ test('one-sided and mixed pages agree with individual observations without carry
   const incoming = native('2', { fromUser: { id: 'peer' }, systemType: 'call_ended', replyToMessage: null });
   for (const body of [page(outgoing), page(outgoing, incoming)]) {
     const read = await authenticated(body);
-    const changes = shipped(read, context);
-    assert.deepEqual(changes, authoring(read, context));
+    const changes = normalizeSignerMessagePage(read, context);
     assert.equal(changes.length, body.list.length);
     const { message } = changes[0];
     assert.equal(message.message_id, '3');
@@ -78,11 +76,9 @@ test('optional history cannot be rebound, leaked through a template or applied t
   ]) {
     const malformed = structuredClone(read);
     change(malformed);
-    for (const normalize of [shipped, authoring]) {
-      const messages = normalize(malformed, context).map(item => item.message);
-      assert.deepEqual(messages.map(message => message.message_id), ['3', '2']);
-      assert.ok(messages.every(message => !Object.hasOwn(message, 'observation') && !Object.hasOwn(message, 'event_kind')));
-    }
+    const messages = normalizeSignerMessagePage(malformed, context).map(item => item.message);
+    assert.deepEqual(messages.map(message => message.message_id), ['3', '2']);
+    assert.ok(messages.every(message => !Object.hasOwn(message, 'observation') && !Object.hasOwn(message, 'event_kind')));
   }
 });
 
@@ -92,13 +88,11 @@ test('unknown envelopes and contradictory senders fail before commit', async () 
   const conflict = await authenticated(page(other));
   assert.equal(single(other), null);
   assert.deepEqual(passive(page(other)), [null]);
-  for (const normalize of [shipped, authoring]) {
-    assert.throws(() => normalize({ ...read, schema: 'unknown' }, context));
-    assert.throws(() => normalize({ ...read, generation_id: '' }, context));
-    assert.throws(() => normalize(conflict, context));
-    assert.throws(() => normalize({ ...conflict, history: null }, context));
-    assert.throws(() => normalize(read, { ...context, conversationId: 'another' }));
-  }
+  assert.throws(() => normalizeSignerMessagePage({ ...read, schema: 'unknown' }, context));
+  assert.throws(() => normalizeSignerMessagePage({ ...read, generation_id: '' }, context));
+  assert.throws(() => normalizeSignerMessagePage(conflict, context));
+  assert.throws(() => normalizeSignerMessagePage({ ...conflict, history: null }, context));
+  assert.throws(() => normalizeSignerMessagePage(read, { ...context, conversationId: 'another' }));
 });
 
 test('receiving ID bounds reject oversized sources and mark oversized targets unsupported', async () => {
@@ -109,11 +103,9 @@ test('receiving ID bounds reject oversized sources and mark oversized targets un
   assert.deepEqual(single(long).observation.reply, ['unsupported']);
   assert.equal(single(native(target + 'x')), null);
   const read = await authenticated(page(source, long));
-  for (const normalize of [shipped, authoring]) {
-    const messages = normalize(read, context).map(item => item.message);
-    assert.deepEqual(messages.map(item => item.observation.reply), [['ref', target], ['unsupported']]);
-    const oversized = structuredClone(read);
-    oversized.data.items[0].id = target + 'x';
-    assert.throws(() => normalize(oversized, context));
-  }
+  const messages = normalizeSignerMessagePage(read, context).map(item => item.message);
+  assert.deepEqual(messages.map(item => item.observation.reply), [['ref', target], ['unsupported']]);
+  const oversized = structuredClone(read);
+  oversized.data.items[0].id = target + 'x';
+  assert.throws(() => normalizeSignerMessagePage(oversized, context));
 });

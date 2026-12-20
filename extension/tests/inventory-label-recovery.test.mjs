@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DurableIngestOutbox, INGESTION_STORES } from '../transport/durable-outbox.mts';
 import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 let sequence = 0;
@@ -16,17 +15,17 @@ const chat = (overrides = {}) => ({ type: 'chat.upsert', chat: {
 } });
 const renamed = () => chat({ display_name: 'Current profile label' });
 const variants = [
-  ['authoring', DurableIngestOutbox, HistoryAcquisitionCoordinator],
-  ['read-only', ReadOnlyOutbox, ReadOnlyCoordinator],
+  ['authoring', DurableIngestOutbox],
+  ['read-only', ReadOnlyOutbox],
 ];
 
-for (const [name, Outbox, Coordinator] of variants) {
+for (const [name, Outbox] of variants) {
   test(`${name}: unsupported bootstrap is a scoped public status and publishes no inventory`, async () => {
     const storage = new InMemoryIngestionStorage();
     const outbox = new Outbox({ storage, creatorAccountId: account, idFactory: id });
     const state = await outbox.initialize();
     let consent = 'consent-1', updates = 0;
-    const coordinator = new Coordinator({ outbox, idFactory: id, now: () => stamp, delay: async () => {},
+    const coordinator = new HistoryAcquisitionCoordinator({ outbox, idFactory: id, now: () => stamp, delay: async () => {},
       onStateChanged: () => updates++,
       configuration: () => ({ creator_account_id: account, config_revision: 'config-1', history_acquisition: {
         enabled: true, consent_revision: consent, authorized_platform_creator_id: 'creator-platform-1',
@@ -128,7 +127,7 @@ for (const [name, Outbox, Coordinator] of variants) {
     const outbox = new Outbox({ storage, creatorAccountId: account, idFactory: id });
     const state = await outbox.initialize();
     const calls = [];
-    const coordinator = new Coordinator({
+    const coordinator = new HistoryAcquisitionCoordinator({
       outbox, idFactory: id, now: () => '2026-07-20T09:00:00.000Z', delay: async () => {},
       configuration: () => ({ creator_account_id: account, config_revision: 'config-1', history_acquisition: {
         enabled: true, consent_revision: 'consent-1', authorized_platform_creator_id: 'creator-platform-1',

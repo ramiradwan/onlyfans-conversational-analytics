@@ -37,6 +37,10 @@ export function createParameterPersistence(storage) {
 }
 
 /** Exactly one verified publication owner per worker, across account owners. */
+/** @param {{
+ * chromeApi: typeof chrome,
+ * resolver: ReturnType<typeof import('./companion-client.mjs').createCompanionClient>['configAdapter']['resolveSigningParameters']
+ * }} options */
 export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now, trust = signingPublicationTrust } = {}) {
   const persistence = createParameterPersistence(chromeApi.storage.local);
   let sourcePromise = null;
@@ -157,6 +161,17 @@ export async function persistParameterWait({ error, job, save, owner, clock = Da
   return true;
 }
 
+/**
+ * @template {Exclude<import('../transport/acquisition-types.mts').HistoryJob, { kind: 'catchup_control' }>} Job
+ * @param {{
+ *   signer: import('../transport/acquisition-types.mts').AcquisitionSigner,
+ *   job: Job,
+ *   save: (next: Job) => Promise<unknown>,
+ *   signal: AbortSignal,
+ *   clock?: () => number,
+ *   reserveProof?: (() => Promise<boolean>) | null
+ * }} options
+ */
 export async function prepareSigningDependency({ signer, job, save, signal, clock = Date.now, reserveProof = null }) {
   if (!signer.prepare) return true;
   try {

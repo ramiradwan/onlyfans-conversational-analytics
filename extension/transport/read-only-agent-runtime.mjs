@@ -1,11 +1,11 @@
-import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator.mjs';
+import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator.mts';
 import {
   AtomicConfigActivator,
   ReadOnlyAgentConfigClient,
 } from './read-only-agent-config-client.mjs';
 import { READ_ONLY_CAPABILITIES, READ_ONLY_HELLO_CAPABILITIES } from '../contracts/capabilities.mts';
 import { DurableIngestOutbox } from './read-only-durable-outbox.mts';
-import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import { createReadOnlyIndexedDbIngestionStorage } from './read-only-indexeddb-ingestion-storage.mts';
 import { createLifecycleStorage } from '../runtime/lifecycle-storage.mjs';
 import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mjs';

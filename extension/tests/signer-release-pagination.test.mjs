@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSignerReleaseFixture, deferred } from './signer-release-fixture.mjs';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
@@ -315,7 +315,7 @@ for (const variant of variants) {
 }
 
 for (const prefix of ['', 'read-only-']) {
-  const { normalizeSignerConversation, normalizeSignerMessage } = await import(`../transport/${prefix}signer-normalization.mjs`);
+  const { normalizeSignerConversation, normalizeSignerMessage } = await import(`../transport/read-only-signer-normalization.mts`);
   test(`${prefix || 'authoring-'}canonical normalization never repairs malformed signer scalar types`, () => {
     const context = { creatorPlatformId: TRAVERSAL_CREATOR, conversationId: '101', observedAt: TRAVERSAL_TIME };
     const message = { id: '900', chat_id: '101', sender_platform_user_id: '101', text: 'Synthetic',

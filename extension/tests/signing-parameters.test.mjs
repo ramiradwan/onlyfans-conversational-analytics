@@ -9,10 +9,10 @@ import { createWorkerParameterOwner, createParameterPersistence, prepareSigningD
 import { createObserverSigningProvider } from '../runtime/observer-signer.mjs';
 import { createSignerReleaseFixture, RULE, TIMESTAMP } from './signer-release-fixture.mjs';
 import { syntheticTrust, publications } from './synthetic-publications.mjs';
-import { AcquisitionAllowance } from '../transport/acquisition-allowance.mjs';
+import { AcquisitionAllowance } from '../transport/acquisition-allowance.mts';
 import { createLazyAccountSigner } from '../transport/agent-runtime-core.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';

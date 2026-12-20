@@ -1,11 +1,11 @@
 import { AUTHORING_HELLO_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
-import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator.mjs';
+import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator.mts';
 import {
   AgentConfigClient,
   AtomicConfigActivator,
 } from './agent-config-client.mjs';
 import { DurableIngestOutbox } from './durable-outbox.mts';
-import { HistoryAcquisitionCoordinator } from './history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import { createIndexedDbIngestionStorage } from './indexeddb-ingestion-storage.mts';
 import { createLifecycleStorage } from '../runtime/lifecycle-storage.mjs';
 import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mjs';

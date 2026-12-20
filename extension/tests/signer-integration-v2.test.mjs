@@ -14,17 +14,17 @@ import {
   INGESTION_STORES,
   SNAPSHOT_MAX_FRAME_BYTES,
 } from '../transport/durable-outbox.mts';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import {
   normalizeSignerConversation as normalizeReadOnlySignerConversation,
   normalizeSignerMessage as normalizeReadOnlySignerMessage,
-} from '../transport/read-only-signer-normalization.mjs';
+} from '../transport/read-only-signer-normalization.mts';
 import {
   normalizeSignerConversation,
   normalizeSignerMessage,
-} from '../transport/signer-normalization.mjs';
+} from '../transport/read-only-signer-normalization.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
@@ -1198,11 +1198,11 @@ test('the run deadline reaches the global timer without a coordinator receiver',
 
 test('read-only coordinator may differ only in its signer-normalization import', async () => {
   const primary = (await readFile(
-    new URL('../transport/history-coordinator.mjs', import.meta.url),
+    new URL('../transport/read-only-history-coordinator.mts', import.meta.url),
     'utf8',
   )).replaceAll('\r\n', '\n');
   const shipped = (await readFile(
-    new URL('../transport/read-only-history-coordinator.mjs', import.meta.url),
+    new URL('../transport/read-only-history-coordinator.mts', import.meta.url),
     'utf8',
   )).replaceAll('\r\n', '\n');
   const expectedShipped = primary.replace(

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 const ACCOUNT = 'retention-history-account';

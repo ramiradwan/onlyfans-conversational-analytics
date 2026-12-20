@@ -2,7 +2,12 @@ import { rawMessage } from '../protocol/read-only-validation.mts';
 import { normalizedTimestamp } from '../capture/normalization.mjs';
 import { normalizeIdentifier } from 'local-authenticated-read-connector/browser-signing';
 import { mapPlatformObservation } from './read-only-capture-ingestion.mts';
-import { normalizeHistoryPage } from './history-page.mjs';
+import { normalizeHistoryPage } from './history-page.mts';
+
+import type { HistoryReadResult, ReadResult } from 'local-authenticated-read-connector/browser-signing';
+import type { HistoryPageContext, HistoryProjection } from './history-page.mts';
+
+type ObservationContext = Pick<HistoryPageContext, 'observedAt' | 'creatorPlatformId'>;
 
 const CONVERSATION_KEYS = Object.freeze([
   'id',
@@ -19,7 +24,9 @@ const MESSAGE_KEYS = Object.freeze([
   'direction',
 ]);
 
-function requireExactRecord(record, keys, label, optional = []) {
+function requireExactRecord(
+  record: unknown, keys: readonly string[], label: string, optional: readonly string[] = [],
+): asserts record is Record<string, unknown> {
   if (
     typeof record !== 'object'
     || record === null
@@ -29,18 +36,22 @@ function requireExactRecord(record, keys, label, optional = []) {
   ) throw new Error(`Signer returned a non-canonical ${label} item`);
 }
 
-function canonicalIdentifier(value) {
+function canonicalIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 200 && normalizeIdentifier(value) === value;
 }
 
-function invalidCanonical() {
+function invalidCanonical(): never {
   throw Object.assign(new Error('Signer returned a non-canonical item'), { code: 'invalid_response' });
 }
 
-function normalizedObservation({ eventType, record, observedAt, creatorPlatformId, conversationId }) {
+function normalizedObservation({ eventType, record, observedAt, creatorPlatformId, conversationId }: ObservationContext & {
+  record: Record<string, unknown>;
+  eventType: 'chat.observed' | 'message.observed';
+  conversationId: string | null;
+}) {
   const sourcePath = eventType === 'chat.observed'
     ? '/api2/v2/chats'
-    : `/api2/v2/chats/${encodeURIComponent(conversationId)}/messages`;
+    : `/api2/v2/chats/${encodeURIComponent(conversationId ?? '')}/messages`;
   const mapped = mapPlatformObservation({
     event_type: eventType,
     observed_at: observedAt,
@@ -53,7 +64,7 @@ function normalizedObservation({ eventType, record, observedAt, creatorPlatformI
   return mapped.change;
 }
 
-export function normalizeSignerConversation(record, context) {
+export function normalizeSignerConversation(record: unknown, context: ObservationContext) {
   requireExactRecord(record, CONVERSATION_KEYS, 'conversation', ['head_message_id', 'head_sent_at']);
   if ((Object.hasOwn(record, 'head_message_id') && !canonicalIdentifier(record.head_message_id))
     || (Object.hasOwn(record, 'head_sent_at') && (typeof record.head_sent_at !== 'string'
@@ -62,20 +73,22 @@ export function normalizeSignerConversation(record, context) {
     || (record.display_name !== null && typeof record.display_name !== 'string')
     || (record.updated_at !== null && (typeof record.updated_at !== 'string'
       || normalizedTimestamp(record.updated_at) === null))) invalidCanonical();
-  return normalizedObservation({
+  const change = normalizedObservation({
     eventType: 'chat.observed',
     record,
     observedAt: context.observedAt,
     creatorPlatformId: context.creatorPlatformId,
     conversationId: null,
   });
+  if (change.type !== 'chat.upsert' || change.chat.record_kind !== 'full') invalidCanonical();
+  return { type: change.type, chat: change.chat };
 }
 
-export function normalizeSignerMessagePage(result, context) {
+export function normalizeSignerMessagePage(result: ReadResult | HistoryReadResult, context: HistoryPageContext) {
   return normalizeHistoryPage(result, context, normalizeSignerMessage);
 }
 
-export function normalizeSignerMessage(record, context, projection = null) {
+export function normalizeSignerMessage(record: unknown, context: HistoryPageContext, projection?: HistoryProjection) {
   requireExactRecord(record, MESSAGE_KEYS, 'message', ['event_kind']);
   if (!canonicalIdentifier(record.id) || !canonicalIdentifier(record.sender_platform_user_id)
     || (record.chat_id !== null && !canonicalIdentifier(record.chat_id))
@@ -97,17 +110,23 @@ export function normalizeSignerMessage(record, context, projection = null) {
     creatorPlatformId: context.creatorPlatformId,
     conversationId: context.conversationId,
   });
+  if (change.type !== 'message.upsert') invalidCanonical();
   if (projection) {
-    change.message.observation = projection.observation;
-    change.message.event_kind = structuredClone(projection.event_kind);
-    rawMessage(change.message, 'history.message');
-  } else if (record.event_kind != null) {
-    if (record.event_kind.context?.account_id !== context.creatorPlatformId
-      || record.event_kind.context?.conversation_id !== context.conversationId) {
+    const message: unknown = { ...change.message, observation: projection.observation, event_kind: structuredClone(projection.event_kind) };
+    rawMessage(message, 'history.message');
+    return { type: change.type, message };
+  }
+  if (record.event_kind != null) {
+    const kind = record.event_kind;
+    const kindContext = typeof kind === 'object' && 'context' in kind ? kind.context : null;
+    if (!kindContext || typeof kindContext !== 'object'
+      || !('account_id' in kindContext) || kindContext.account_id !== context.creatorPlatformId
+      || !('conversation_id' in kindContext) || kindContext.conversation_id !== context.conversationId) {
       throw new Error('Signer history kind context differs from the authorized read');
     }
-    change.message.event_kind = structuredClone(record.event_kind);
-    rawMessage(change.message, 'history.message');
+    const message: unknown = { ...change.message, event_kind: structuredClone(kind) };
+    rawMessage(message, 'history.message');
+    return { type: change.type, message };
   }
   return change;
 }

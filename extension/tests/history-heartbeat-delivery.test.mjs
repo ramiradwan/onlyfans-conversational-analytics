@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox as ReadOnlyDurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
