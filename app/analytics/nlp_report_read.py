@@ -584,6 +584,15 @@ def _fan_time(db, account, *, newest=True):
     return _instant(row[0]) if row else None
 
 
+def _latest_admitted(db, account_ref, budget):
+    budget.consume()
+    row = db.execute('SELECT sent_at FROM nlp_report_sources INDEXED BY nlp_report_sources_time '
+                     'WHERE account_ref=? ORDER BY sent_at DESC LIMIT 1', (account_ref,)).fetchone()
+    if row is None:
+        raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+    return _instant(row[0])
+
+
 def _instant(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc)
 

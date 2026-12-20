@@ -12,7 +12,7 @@ from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, 
 from app.analytics.nlp_literal_read import literal_unavailable
 from app.analytics.nlp_literals import POLICY
 from app.analytics.nlp_report_read import (
-    ReportReadUnavailable, _coverage, _cursor, _cursor_page, _fan_time, _instant, _invalid_cursor,
+    ReportReadUnavailable, _coverage, _cursor, _cursor_page, _fan_time, _instant, _invalid_cursor, _latest_admitted,
     _position, _publication, _read_pages, _seek, read_page, read_report,
 )
 from app.analytics.opaque_refs import participant_ref
@@ -240,10 +240,7 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
         if unavailable is None:
             effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=_fan_time(db, account, newest=False),
                                         end=_fan_time(db, account))
-            latest = db.execute('SELECT sent_at FROM nlp_report_sources INDEXED BY nlp_report_sources_time '
-                                'WHERE account_ref=? ORDER BY sent_at DESC LIMIT 1', (account,)).fetchone()
-            if latest is not None:
-                through = _instant(latest[0])
+            through = _latest_admitted(db, account, budget)
             if state['earliest_expiry'] is not None:
                 expires = _instant(state['earliest_expiry'])
             if boundary is not None:

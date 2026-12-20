@@ -1,6 +1,9 @@
 """Bounded exact-source neighborhoods and report admission."""
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from shutil import copyfile
+from types import SimpleNamespace
 from uuid import uuid4
-from datetime import timedelta
 import json
 
 import pytest
@@ -16,7 +19,7 @@ from tests.test_analytics_evidence import (ACCOUNT, LOCATION, NOW, TEXT, policy,
 from tests.test_history_kind_adoption import synthetic_kind
 from app.analytics import evidence_context
 from app.models.question_evidence import ReportEvidenceReference
-from tests.test_recurring_report_route import EVIDENCE, REPORT, _pin, report_client
+from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, EVIDENCE, REPORT, _pin, report_client
 from tests.test_report_maintenance import authority_basis, drain, env, maintained  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
@@ -91,7 +94,8 @@ def test_offset_precision_and_canonical_ties_have_one_instant_order(stored):
 
 @pytest.mark.parametrize('field,value', [('before', True), ('after', '1'), ('before', -1), ('after', 6),
     ('expected_publication_id', True), ('request_version', 'unknown'), ('expected_generation', 2**53),
-    ('expected_generation', '1'), ('expected_projection_digest', 'bad'), ('extra', 1)])
+    ('expected_generation', '1'), ('expected_projection_digest', 'bad'), ('visible_through', NOW.isoformat()),
+    ('extra', 1)])
 def test_context_request_is_closed_and_strict(field, value):
     reference = {'account_ref': 'a1:'+'a'*64, 'conversation_ref': 'c1:'+'b'*64,
         'message_ref': 'm1:'+'c'*64, 'source_revision': 1, 'source_version_digest': 'sha256:'+'d'*64,
@@ -297,7 +301,6 @@ def test_context_timestamp_budget_caps_dense_buckets(stored):
 
 @pytest.mark.parametrize('replace', [True, False])
 def test_pinned_context_backfill_and_replacement(env, tmp_path, monkeypatch, replace):
-    from datetime import datetime
     from tests.test_report_maintenance import CHATS, ACCOUNT as owner
 
     x = env()
@@ -337,3 +340,204 @@ def test_pinned_context_backfill_and_replacement(env, tmp_path, monkeypatch, rep
             assert result.status_code == 200
             for field in ('items', 'anchor_index', 'has_earlier_stored_items', 'has_later_stored_items'):
                 assert result.json()[field] == before[field]
+
+
+def subject_pair(env, *, incoming=-15, oldest=False):
+    from tests.continuous_analytics_fixture import ACCOUNT as owner
+
+    messages = [
+        ('chat-a', 'phrase', 'fan-1', '🌙 ping', 0, 'inbound', False),
+        ('chat-a', 'reply', owner, 'Synthetic reply', 0, 'outbound', False),
+    ]
+    offsets = {'phrase': incoming, 'reply': 2}
+    if oldest:
+        messages.append(('chat-a', 'oldest', 'fan-1', 'Earlier', 0, 'inbound', False))
+        offsets['oldest'] = 1 - PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
+    x = env(messages=messages)
+    with x.repository.database.transaction() as db:
+        for name, seconds in offsets.items():
+            db.execute('UPDATE account_messages SET sent_at=? WHERE message_id=?',
+                       ((x.now + timedelta(seconds=seconds)).isoformat(), name))
+    drain(x)
+    maintained(x, x.cut)
+    return x
+
+
+@pytest.fixture
+def subject_case(env, tmp_path, tmp_path_factory, monkeypatch):
+    from tests.continuous_analytics_fixture import cleanup
+    from tests.test_analytics_evidence import _assert_no_journal
+    from tests.test_append_materialization_work import _reopen
+
+    # Expiry applies to the whole publication, so each timeline needs its own cut.
+    reports = {}
+    for variant, options in [('fan-behind', {}), ('both-ahead', {'incoming': 1}), ('expiry', {'oldest': True})]:
+        x = subject_pair(env, **options)
+        with report_client(x, tmp_path / variant, monkeypatch) as (client, _, identity):
+            pin = _pin(client)
+        paths = (x.repository.database.path, x.f.repositories.projection_database.path,
+                 x.f.stores.database.path, identity.auth.database.path)
+        for path in paths:
+            _assert_no_journal(path)
+        reports[variant] = x.now, identity.session, pin, paths
+
+    @contextmanager
+    def open_case(variant='fan-behind', *, advance=0):
+        now, session, pin, paths = reports[variant]
+        directory = tmp_path_factory.mktemp('subject')
+        for path in paths:
+            copyfile(path, directory / path.name)
+        f = _reopen(directory, now)
+        try:
+            f.clock.now += timedelta(seconds=advance)
+            case = SimpleNamespace(f=f, now=now, repository=f.repositories)
+            with monkeypatch.context() as patch:
+                with report_client(case, directory / variant, patch, session=session) as http:
+                    case.client, case.scheduled, case.identity = http
+                    case.requests = subject_requests(case.client, pin)
+                    case.patch = patch
+                    yield case
+        finally:
+            cleanup(f)
+
+    return open_case
+
+
+def subject_requests(client, pin):
+    response = client.get(CONVERSATION_SUBJECTS, params=dict(pin, conversation_id='chat-a'))
+    assert response.status_code == 200
+    mention = response.json()['row_page']['items'][0]['mentions'][0]
+    return [dict(pin, reference=reference, before=5, after=5)
+            for reference in (mention['reference'], mention['next']['reference'])]
+
+
+def test_conversation_subjects_context(subject_case, subtests):
+    # Keep the templates on one worker and isolate each case before registering its anchors.
+    for anchor, label in enumerate(('phrase', 'next')):
+        with subtests.test(f'clock-ahead-{label}-fan-behind'), subject_case() as case:
+            _clock_ahead(case, -15, anchor)
+        with subtests.test(f'clock-ahead-{label}-both-ahead'), subject_case('both-ahead') as case:
+            _clock_ahead(case, 1, anchor)
+        with subtests.test(f'retention-{label}'), subject_case('expiry') as case:
+            _retention(case, anchor)
+        for fault in ('publication', 'edit', 'delete', 'access', 'lease'):
+            with subtests.test(f'{fault}-{label}'), subject_case() as case:
+                _refuse_after_selection(case, anchor, fault)
+    with subtests.test('arrivals'), subject_case() as case:
+        _pinned_arrivals(case)
+    with subtests.test('later-clock'), subject_case(advance=3) as case:
+        _later_clock(case)
+
+
+def _clock_ahead(x, incoming, anchor):
+    from app.services import insights_service
+
+    quotes = [x.client.post(EVIDENCE, json=req['reference']) for req in x.requests]
+    assert [response.status_code for response in quotes] == [200, 200]
+    assert [datetime.fromisoformat(req['reference']['sent_at']) for req in x.requests] == [
+        x.now + timedelta(seconds=seconds) for seconds in (incoming, 2)]
+    entries = insights_service.analytics_runtime().questions.evidence._entries
+    registered_before = dict(entries)
+    response = x.client.post(CONTEXT, json=x.requests[anchor])
+    assert response.status_code == 200
+    result = response.json()
+    assert len(result['items']) == 2
+    assert result['anchor_index'] == anchor
+    assert result['reference'] == x.requests[anchor]['reference']
+    assert datetime.fromisoformat(result['checked_at']) == x.now
+    assert [item['text'] for item in result['items']] == [quote.json()['text'] for quote in quotes]
+    assert [item['browser_span'] for item in result['items']] == [
+        {'start': 3, 'end': 7} if anchor == 0 else None, None]
+    assert [item['reference']['span'] for item in result['items']] == [
+        {'start': 2, 'end': 6} if anchor == 0 else None, None]
+    assert dict(entries) == registered_before and not x.scheduled
+
+
+def _retention(x, anchor):
+    request = x.requests[anchor]
+    result = x.client.post(CONTEXT, json=request)
+    assert result.status_code == 200
+    assert len(result.json()['items']) == 3 and result.json()['anchor_index'] == anchor + 1
+    select = evidence_context.neighbors
+    verify = evidence_context.verify_neighbors
+    refused = []
+
+    def expire(*args, **kwargs):
+        page = select(*args, **kwargs)
+        x.f.clock.now += timedelta(seconds=1)
+        return page
+
+    def check_expiry(*args):
+        try:
+            return verify(*args)
+        except EvidenceUnavailable:
+            refused.append(True)
+            raise
+
+    x.patch.setattr(evidence_context, 'neighbors', expire)
+    x.patch.setattr(evidence_context, 'verify_neighbors', check_expiry)
+    assert x.client.post(CONTEXT, json=request).status_code == 404
+    assert refused == [True]
+
+
+def _pinned_arrivals(x):
+    from tests.continuous_analytics_fixture import ACCOUNT as owner
+
+    before = [x.client.post(CONTEXT, json=request).json() for request in x.requests]
+    with x.repository.database.transaction() as db:
+        for index, seconds in enumerate((-16, 1, 2, 3)):
+            item = dict(message_id=f'arrival-{index}', chat_id='chat-a', sender_platform_user_id='fan-1',
+                        direction='inbound', sent_at=(x.now + timedelta(seconds=seconds)).isoformat(),
+                        text='Synthetic arrival')
+            assert x.f.repositories.history._merge_message(db, owner, item, 1, 1002+index, None, x.now.isoformat())
+    for index, request in enumerate(x.requests):
+        response = x.client.post(CONTEXT, json=request)
+        assert response.status_code == 200 and len(response.json()['items']) == 2
+        assert response.json() == before[index]
+
+
+def _refuse_after_selection(x, anchor, fault):
+    request = x.requests[anchor]
+    original = evidence_context.neighbors
+    selected = []
+
+    def change(*args, **kwargs):
+        page = original(*args, **kwargs)
+        selected.append(len(page[0]))
+        if fault == 'publication':
+            with x.f.stores.database.transaction() as db:
+                db.execute('UPDATE nlp_report_state SET publication_id=?', (uuid4().hex,))
+        elif fault == 'access':
+            with x.identity.auth.database.transaction() as db:
+                db.execute('DELETE FROM nlp_dependency_authority')
+        elif fault == 'lease':
+            x.f.clock.now += timedelta(minutes=15)
+        else:
+            with x.repository.database.transaction() as db:
+                column, value = ('text', 'Changed') if fault == 'edit' else ('is_deleted', 1)
+                db.execute(f'UPDATE account_messages SET {column}=? WHERE message_id=?',
+                           (value, page[0][1-anchor].location.message_id))
+        return page
+
+    x.patch.setattr(evidence_context, 'neighbors', change)
+    result = x.client.post(CONTEXT, json=request)
+    assert selected == [2]
+    assert result.status_code == 404 and 'items' not in result.json()
+
+
+def _later_clock(x):
+    seen = []
+    request = x.requests[0]
+    locate = x.f.source.evidence_context_locations
+
+    def watch(*args, **kwargs):
+        seen.append(kwargs['now'])
+        page = locate(*args, **kwargs)
+        x.f.clock.now += timedelta(seconds=1)
+        return page
+
+    x.patch.setattr(x.f.source, 'evidence_context_locations', watch)
+    response = x.client.post(CONTEXT, json=request)
+    assert response.status_code == 200
+    assert seen == [x.now + timedelta(seconds=3)]
+    assert datetime.fromisoformat(response.json()['checked_at']) == x.now + timedelta(seconds=4)

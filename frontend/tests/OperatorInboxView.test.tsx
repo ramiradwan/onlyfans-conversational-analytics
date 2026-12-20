@@ -743,6 +743,354 @@ async function reviewedSubjectsFixture() {
   };
 }
 
+async function surroundingFixture(anchor: 'phrase' | 'next', expires_at: string | null = null, sharedReply = false, paged = false) {
+  const f = await reviewedSubjectsFixture();
+  const row = f.saved.row_page.items[0];
+  const mention = row.mentions[0];
+  const otherChat = 'c1:' + 'e'.repeat(64);
+  const phrase = { ...mention.reference, conversation_ref: otherChat, span: { start: 2, end: 6 } };
+  const next = { ...mention.next.reference, conversation_ref: otherChat };
+  const original = { ...mention, reference: phrase, next: { ...mention.next, reference: next } };
+  const mentions = [mention, original];
+  if (sharedReply) mentions.push({ ...original, reference: { ...phrase, message_ref: 'm1:' + '7'.repeat(64) } });
+  const subject = { ...row, messages: mentions.length, occurrences: mentions.length, mentions };
+  const saved = { ...f.saved, expires_at, row_page: { ...f.saved.row_page, items: [subject] } };
+  const reference = anchor === 'phrase' ? phrase : next;
+  const items = [
+    { reference: anchor === 'phrase' ? phrase : { ...phrase, span: null },
+      text: '🌙 Ping!', direction: 'inbound', browser_span: anchor === 'phrase' ? { start: 3, end: 7 } : null },
+    { reference: next, text: 'First part', direction: 'outbound', browser_span: null },
+    { reference: { ...next, message_ref: 'm1:' + 'f'.repeat(64), sent_at: '2026-09-20T10:01:00Z' },
+      text: 'Second part', direction: 'outbound', browser_span: null },
+  ];
+  const context = { schema_version: 'analytics-evidence-context.v2', reference, checked_at: AS_OF, items,
+    anchor_index: anchor === 'phrase' ? 0 : 1, has_earlier_stored_items: false, has_later_stored_items: false };
+  const pending: { signal: AbortSignal; body: unknown; resolve: (response: Response) => void }[] = [];
+  const readSubjects = vi.fn((url: string) => {
+    if (!paged) return Response.json(saved);
+    if (!url.includes('row_cursor=')) return Response.json({ ...f.saved, row_page: { ...f.saved.row_page,
+      next_cursor: readSubjects.mock.calls.length === 1 ? 'initial' : 'fresh' } });
+    return Response.json({ ...saved, row_page: { items: [{ ...subject, subject_id: 2, mentions: [original],
+      messages: 1, occurrences: 1 }], next_cursor: null, has_more: false } });
+  });
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST') return readSubjects(url);
+    if (url.endsWith('/evidence/context')) {
+      return new Promise<Response>(resolve => pending.push({
+        signal: init.signal!, body: JSON.parse(String(init.body)), resolve,
+      }));
+    }
+    const ref = JSON.parse(String(init.body));
+    if (ref.conversation_ref !== otherChat) return f.evidence(init);
+    return Response.json({ ...items[ref.span ? 0 : 1], reference: ref,
+      browser_span: ref.span ? { start: 3, end: 7 } : null, checked_at: AS_OF,
+      location: { conversation_id: 'other', message_id: 'saved' } });
+  });
+  f.analyticsStore.setState({ publication: f.publication });
+  f.render();
+  const open = async () => {
+    const trigger = await screen.findByRole('button', { name: anchor === 'phrase' ? /^Ping .*Quote 2$/ : /^Next from you .*Quote 2$/ });
+    trigger.focus();
+    fireEvent.click(trigger);
+    await screen.findByRole('blockquote');
+    return trigger;
+  };
+  const expand = () => fireEvent.click(screen.getByRole('button', { name: 'Show surrounding messages' }));
+  const finish = async (result = Response.json(context)) => {
+    await act(async () => pending.at(-1)!.resolve(result));
+  };
+  return { ...f, open, expand, pending, finish, reference, context, readSubjects, savedSubjects: saved };
+}
+
+it.each(['phrase', 'next'] as const)('opens surrounding messages once from the original chat for %s', async anchor => {
+  const f = await surroundingFixture(anchor);
+  try {
+    const trigger = await f.open();
+    const quote = screen.getByRole('blockquote');
+    expect(quote.textContent).toBe(anchor === 'phrase' ? '🌙 Ping!' : 'First part');
+    expect(f.pending).toHaveLength(0);
+    const viewport = trigger.closest('[data-reading-viewport]')!;
+    viewport.scrollTop = 42;
+    const button = screen.getByRole('button', { name: 'Show surrounding messages' });
+    button.focus();
+    f.expand();
+    f.expand();
+    expect(f.pending).toHaveLength(1);
+    expect(f.pending[0].body).toEqual({ reference: f.reference, request_version: 'analytics-findings-request.v1',
+      expected_publication_id: f.publication.publication_id, before: 5, after: 5 });
+    expect(screen.getByRole('status').textContent).toBe('Opening nearby messages…');
+    expect(document.activeElement).toBe(button);
+    expect(screen.getByRole('blockquote')).toBe(quote);
+    await f.finish();
+    const list = await screen.findByLabelText('Surrounding saved messages');
+    expect(within(list).getByText('Second part')).toBeTruthy();
+    expect(list.querySelector('[aria-current]')?.textContent).toContain(quote.textContent);
+    expect(list.querySelector('mark')?.textContent).toBe(anchor === 'phrase' ? 'Ping' : undefined);
+    expect(list.textContent).not.toMatch(/target|unanswered|in reply to/i);
+    expect(document.activeElement).toBe(list.closest('[tabindex]'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(viewport.scrollTop).toBe(42);
+  } finally { f.dispose(); }
+});
+
+it.each(['phrase', 'next'] as const)('allows retry and clears a refused surrounding request for %s', async anchor => {
+  const f = await surroundingFixture(anchor);
+  try {
+    await f.open();
+    f.expand();
+    await f.finish(Response.json({}, { status: 503 }));
+    expect(screen.getByRole('alert').textContent).toMatch(/try again/i);
+    expect(screen.getByRole('blockquote')).toBeTruthy();
+    expect(f.refresh).not.toHaveBeenCalled();
+    let refreshed!: () => void;
+    f.refresh.mockImplementationOnce(() => new Promise(resolve => { refreshed = resolve; }));
+    f.expand();
+    expect(f.pending).toHaveLength(2);
+    await f.finish(Response.json({}, { status: 404 }));
+    expect(f.refresh).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('blockquote')).toBeNull();
+    expect(screen.queryByText('First part')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Ping', hidden: true })).toBeNull();
+    expect(screen.getByRole('alert').textContent).toBe('We couldn’t open the surrounding messages.');
+    await act(async () => refreshed());
+  } finally { f.dispose(); }
+});
+
+it.each(['report_evidence_changed', 'report_selection_changed', 'report_expired', 'report_publication_changed'])(
+  'clears surrounding messages and refreshes on %s', async code => {
+    const f = await surroundingFixture('phrase');
+    try {
+      const trigger = await f.open();
+      let refreshed!: () => void;
+      f.refresh.mockImplementationOnce(() => new Promise(resolve => { refreshed = resolve; }));
+      f.expand();
+      await f.finish(Response.json({ detail: { code } }, { status: 503 }));
+      expect(f.refresh).toHaveBeenCalledOnce();
+      expect(trigger.isConnected).toBe(false);
+      expect(screen.queryByRole('blockquote')).toBeNull();
+      expect(screen.getByRole('alert').textContent).toBe('We couldn’t open the surrounding messages.');
+      expect(f.readSubjects).toHaveBeenCalledOnce();
+      await act(async () => refreshed());
+      await waitFor(() => expect(f.readSubjects).toHaveBeenCalledTimes(2));
+      expect(f.pending).toHaveLength(1);
+    } finally { f.dispose(); }
+  });
+
+it.each(['phrase', 'next', 'shared reply', 'removed'] as const)('restores subjects and focus after a surrounding refusal for %s', async choice => {
+  const f = await surroundingFixture(choice === 'next' || choice === 'shared reply' ? 'next' : 'phrase', null, choice === 'shared reply');
+  try {
+    const trigger = await f.open();
+    const label = trigger.getAttribute('aria-label')!;
+    const pane = trigger.closest('[data-reading-viewport]')!;
+    if (choice === 'removed') f.readSubjects.mockImplementationOnce(() => Response.json({
+      ...f.saved, row_page: { next_cursor: null, has_more: false, items: [] },
+    }));
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    await f.finish(Response.json({}, { status: 404 }));
+    expect(f.refresh).toHaveBeenCalledOnce();
+    expect(document.activeElement === screen.getByRole('button', { name: 'Close' })).toBe(true);
+    await waitFor(() => expect(f.readSubjects).toHaveBeenCalledTimes(2));
+    expect(trigger.isConnected).toBe(false);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const target = choice === 'removed' ? pane : await screen.findByRole('button', { name: label });
+    await waitFor(() => expect(document.activeElement === target).toBe(true));
+    expect(f.readSubjects).toHaveBeenCalledTimes(2);
+    expect(f.pending).toHaveLength(1);
+  } finally { f.dispose(); }
+});
+
+it('returns to the second subject page after a refusal using fresh cursors', async () => {
+  const f = await surroundingFixture('next', null, false, true);
+  try {
+    fireEvent.click(await screen.findByRole('button', { name: 'Show more' }));
+    const buttons = await screen.findAllByRole('button', { name: /^Next from you after Ping/ });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Next from you after Ping/ })).toHaveLength(2));
+    const pane = buttons[0].closest('[data-reading-viewport]')!;
+    const replies = () => within(pane as HTMLElement).getAllByRole('button', { name: /^Next from you after Ping/ });
+    replies()[1].focus();
+    fireEvent.click(replies()[1]);
+    await screen.findByRole('blockquote');
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    await f.finish(Response.json({}, { status: 404 }));
+    await waitFor(() => expect(pane.getAttribute('aria-busy')).toBe('false'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(f.readSubjects.mock.calls.map(([url]) => new URL(url, document.baseURI).searchParams.get('row_cursor')))
+      .toEqual([null, 'initial', null, 'fresh']);
+    expect(document.activeElement === replies()[1]).toBe(true);
+  } finally { f.dispose(); }
+});
+
+it.each(['before Escape', 'after Escape', 'after moving away'])('recovers the reading position on refresh %s', async timing => {
+  const f = await surroundingFixture('phrase');
+  try {
+    const label = /^Ping .*Quote 2$/;
+    const button = await screen.findByRole('button', { name: label });
+    const pane = button.closest<HTMLElement>('[data-reading-viewport]')!;
+    pane.scrollTop = 1135;
+    await f.open();
+    let resume!: () => void;
+    f.refresh.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    await f.finish(Response.json({}, { status: 404 }));
+    expect(button.isConnected).toBe(false);
+    pane.scrollTop = 0;
+    if (timing === 'before Escape') {
+      await act(async () => resume());
+      await waitFor(() => expect(pane.getAttribute('aria-busy')).toBe('false'));
+    }
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const outside = screen.getByRole('button', { name: 'What this fan raised' });
+    if (timing !== 'before Escape') {
+      expect(document.activeElement === pane).toBe(true);
+      if (timing === 'after moving away') outside.focus();
+      await act(async () => resume());
+    }
+    const returned = await screen.findByRole('button', { name: label });
+    expect(document.activeElement === (timing === 'after moving away' ? outside : returned)).toBe(true);
+    expect(pane.scrollTop).toBe(1135);
+  } finally { f.dispose(); }
+});
+
+it.each([true, false])('keeps a keyboard destination on replacement during expansion with subject present %s', async present => {
+  const f = await surroundingFixture('next');
+  try {
+    const button = await f.open();
+    const pane = button.closest<HTMLElement>('[data-reading-viewport]')!;
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    const publication = { ...f.publication, publication_revision: f.publication.publication_revision + 1,
+      publication_id: '11111111111141118111111111111111' };
+    const rows = f.savedSubjects.row_page.items.map(row => ({ ...row, mentions: row.mentions.map(m => ({ ...m,
+      reference: { ...m.reference, report_publication: publication.publication_id },
+      next: { ...m.next, reference: { ...m.next.reference, report_publication: publication.publication_id } },
+    })) }));
+    f.readSubjects.mockImplementationOnce(() => Response.json({ ...f.saved, publication,
+      row_page: { items: present ? rows : [], next_cursor: null, has_more: false } }));
+    act(() => f.analyticsStore.setState({ publication }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(f.pending[0].signal.aborted).toBe(true);
+    await f.finish();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(present ? document.activeElement?.closest('[data-subject]') === pane.querySelector('[data-subject]')
+      : document.activeElement === pane).toBe(true);
+  } finally { f.dispose(); }
+});
+
+it.each([
+  ['phrase', 'retained'], ['next', 'retained'], ['phrase', 'removed'], ['next', 'different reply'],
+] as const)('returns from %s after a newer mention arrives with the original %s', async (anchor, outcome) => {
+  const f = await surroundingFixture(anchor);
+  try {
+    const pane = (await f.open()).closest('[data-reading-viewport]')!;
+    const text = screen.getByRole('blockquote').textContent;
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    const publication = { ...f.publication, publication_revision: f.publication.publication_revision + 1,
+      source_revision: f.publication.source_revision + 1, publication_id: '11111111111141118111111111111111' };
+    const pin = { report_publication: publication.publication_id, source_revision: publication.source_revision };
+    const row = f.savedSubjects.row_page.items[0];
+    const [other, original] = row.mentions.map(m => ({ ...m, reference: { ...m.reference, ...pin },
+      next: { ...m.next, reference: { ...m.next.reference, ...pin } } }));
+    const sent_at = '2026-09-20T11:00:00Z';
+    const newer = { ...original, sent_at, reference: { ...original.reference, sent_at, message_ref: 'm1:' + '8'.repeat(64) },
+      next: { state: 'none_yet', reference: null } };
+    if (outcome === 'different reply') original.next.reference.message_ref = 'm1:' + '9'.repeat(64);
+    const mentions = outcome === 'removed' ? [newer, other] : [newer, other, original];
+    f.readSubjects.mockImplementationOnce(() => Response.json({ ...f.saved, publication,
+      effective_window: { ...f.saved.effective_window, end: sent_at },
+      row_page: { items: [{ ...row, last_seen: sent_at, messages: mentions.length, occurrences: mentions.length, mentions }],
+        next_cursor: null, has_more: false } }));
+    act(() => f.analyticsStore.setState({ publication }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(f.pending[0].signal.aborted).toBe(true);
+    await f.finish();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('Nothing from you after this in this report')).toBeTruthy();
+    if (outcome !== 'retained') {
+      expect(document.activeElement === pane).toBe(true);
+      return;
+    }
+    const name = anchor === 'phrase' ? /^Ping .*Quote 3$/ : /^Next from you .*Quote 3$/;
+    expect(document.activeElement?.getAttribute('aria-label')).toMatch(name);
+    fireEvent.click(document.activeElement!);
+    expect((await screen.findByRole('blockquote')).textContent).toBe(text);
+    f.expand();
+    expect(f.pending[1].body).toMatchObject({ reference: { ...f.reference, ...pin } });
+  } finally { f.dispose(); }
+});
+
+it('keeps focus on Close when surrounding messages arrive', async () => {
+  const f = await surroundingFixture('next');
+  try {
+    await f.open();
+    screen.getByRole('button', { name: 'Show surrounding messages' }).focus();
+    f.expand();
+    const close = screen.getByRole('button', { name: 'Close' });
+    close.focus();
+    await f.finish();
+    expect(await screen.findByLabelText('Surrounding saved messages')).toBeTruthy();
+    expect(document.activeElement).toBe(close);
+  } finally { f.dispose(); }
+});
+
+it.each(['close', 'switch quote', 'account', 'report', 'reconnect', 'fan'])(
+  'discards late surrounding messages after %s', async change => {
+    const f = await surroundingFixture('phrase');
+    try {
+      await f.open();
+      f.expand();
+      if (change === 'close' || change === 'switch quote') {
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+        if (change === 'switch quote') {
+          fireEvent.click(await screen.findByRole('button', { name: /^Next from you .*Quote 2$/ }));
+          expect((await screen.findByRole('blockquote')).textContent).toBe('First part');
+        }
+      } else if (change === 'account') act(() => f.store.bindAccount('another'));
+      else if (change === 'fan') act(() => {
+        f.store.applySnapshot(snapshot([conversation('bob', 'Bob', AS_OF, null)]));
+      });
+      else if (change === 'report') act(() => f.analyticsStore.setState({
+        publication: { ...f.publication, publication_id: 'a'.repeat(32) },
+      }));
+      else {
+        act(() => {
+          f.store.setConnection('disconnected');
+          f.analyticsStore.setState({ publication: null, publicationStatus: 'pending' });
+        });
+        act(() => {
+          f.store.setConnection('connected');
+          f.analyticsStore.setState({ publication: { ...f.publication }, publicationStatus: 'available' });
+        });
+      }
+      expect(f.pending[0].signal.aborted).toBe(true);
+      await f.finish();
+      expect(screen.queryByText('Second part')).toBeNull();
+      expect(f.pending).toHaveLength(1);
+      if (change === 'reconnect') await f.open();
+    } finally { f.dispose(); }
+  });
+
+it('clears surrounding messages when the open report expires', async () => {
+  const f = await surroundingFixture('next', new Date(Date.now() + 2000).toISOString());
+  try {
+    await f.open();
+    f.expand();
+    await f.finish();
+    expect(await screen.findByText('Second part')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByText('Second part')).toBeNull();
+      expect(f.refresh).toHaveBeenCalledOnce();
+    }, { timeout: 4000 });
+  } finally { f.dispose(); }
+});
+
 it.each([
   ['refused continuation', 422],
   ['expiry', 503],

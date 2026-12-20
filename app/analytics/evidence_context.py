@@ -5,7 +5,7 @@ from app.analytics.canonical_source import read_transaction_evidence
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.evidence_contracts import EvidenceContextItem, EvidenceContextRequest, ResolvedEvidenceContext
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
-from app.analytics.nlp_report_read import _accept, read_report
+from app.analytics.nlp_report_read import _accept, _latest_admitted, read_report
 from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
 from app.analytics.query_sql import bounded_sql
 from app.models.question_evidence import ReportEvidenceReference, SourceSpan
@@ -13,9 +13,10 @@ from app.models.question_evidence import ReportEvidenceReference, SourceSpan
 
 def neighbors(db, source, account, location, request, now, budget, *, report=None):
     ref = request.reference
+    visible_through = max(now, _latest_admitted(report, ref.account_ref, budget)) if report is not None else now
     locations, anchor, earlier, later = source.evidence_context_locations(
-        db, account, location, request.before, request.after, budget, cutoff=historical_retention_cutoff(now), now=now,
-        report=report)
+        db, account, location, request.before, request.after, budget,
+        cutoff=historical_retention_cutoff(now), now=visible_through, report=report)
     if (not 1 <= len(locations) <= request.before + request.after + 1
             or not 0 <= anchor < len(locations) or locations[anchor] != location):
         raise EvidenceUnavailable()
@@ -31,16 +32,17 @@ def neighbors(db, source, account, location, request, now, budget, *, report=Non
             if row is None or "sha256:" + row[0] != message.reference().source_version_digest:
                 raise EvidenceUnavailable()
         messages.append(message)
-    return messages, anchor, earlier, later
+    return messages, anchor, earlier, later, visible_through if report is not None else None
 
 
 def verify_neighbors(db, account, request, page, now, budget):
-    messages, anchor, earlier, later = page
+    messages, anchor, earlier, later, visible_through = page
+    cutoff = historical_retention_cutoff(now)
     items = []
     for index, observed in enumerate(messages):
         current = read_transaction_evidence(db, account, observed.location, budget, exclude_system=index == anchor)
         if (current is None or current.reference().source_version_digest != observed.reference().source_version_digest
-                or not historical_retention_cutoff(now) < observed.sent_at <= now):
+                or not cutoff < observed.sent_at <= (visible_through or now)):
             raise EvidenceUnavailable()
         span = request.reference.span if index == anchor else None
         ref = ReportEvidenceReference(**observed.reference(span).model_dump(exclude={"source_revision"}),

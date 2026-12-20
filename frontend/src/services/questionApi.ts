@@ -61,6 +61,7 @@ function httpError(status: number, value: unknown, method: string, path: string)
   if (status === 401 || status === 403) return new QuestionApiError('unavailable', 'Your session changed. Reload the app to sign in again.', true);
   if (code === 'analytics_pricing_not_qualified') return new QuestionApiError('unavailable', 'Pricing discussions are not available yet.');
   const invalidated = code === 'report_expired' || code === 'report_publication_changed'
+    || code === 'report_evidence_changed' || code === 'report_selection_changed'
     || code === 'analytics_question_cursor_stale' || code === 'analytics_question_cursor_invalid';
   if (status === 404 || invalidated) {
     return new QuestionApiError('stale', 'These results or source messages are no longer available. Run the question again.', true,

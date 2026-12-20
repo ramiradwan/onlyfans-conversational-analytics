@@ -5,14 +5,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   createConversationSubjectsClient, type ConversationSubjectMention, type ConversationSubjectsReport,
 } from '../../analytics/conversationSubjects';
-import { samePublication, type FindingsPublication } from '../../analytics/findingsPublication';
+import { reportPin, samePublication, type FindingsPublication } from '../../analytics/findingsPublication';
 import { formatDateLabel } from '../../analytics/formatAnalytics';
 import { literalKey, subjectKey } from '../../analytics/literalsContract';
-import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
+import { evidenceKey, expectedAccountRef, type EvidenceContext, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { savedPhraseGroupingUnavailable, savedReportReadError } from '../../analytics/recurringMentions';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
 import { QuestionApiError, quoteFailure } from '../../services/questionApi';
-import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
+import { analyticsStore, analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { MentionEvidenceDialog } from '../analytics/MentionEvidenceDialog';
 import { BoundedSummary } from '../ui/ReservedRegion';
@@ -21,7 +21,25 @@ import { StartupStatus } from '../ui/StartupStatus';
 type Subject = ConversationSubjectsReport['row_page']['items'][number];
 type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
   readiness: AnalyticsStoreState['publicationStatus'] };
-type SourceSelection = { source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
+type SourceSelection = {
+  source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void;
+  sourceContext?: EvidenceContext; contextLoading?: boolean; contextError?: string;
+};
+type QuoteOrigin = { key: string; scrollTop: number; offset: number };
+
+function quoteKey({ reference, next }: ConversationSubjectMention, control: 'phrase' | 'next') {
+  const { account_ref, conversation_ref, message_ref, span } = reference;
+  return JSON.stringify([account_ref, conversation_ref, message_ref, span?.start, span?.end,
+    control, control === 'next' ? next.reference?.message_ref : null]);
+}
+
+function quoteOrigin(button: HTMLButtonElement, key: string): QuoteOrigin {
+  const pane = button.closest<HTMLElement>('[data-reading-viewport]')!;
+  return {
+    key, scrollTop: pane.scrollTop, offset: button.getBoundingClientRect().top - pane.getBoundingClientRect().top,
+  };
+}
+
 const number = new Intl.NumberFormat();
 const nextStatus = {
   none_yet: 'Nothing from you after this in this report',
@@ -66,33 +84,53 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState(false);
   const [selection, setSelection] = useState<SourceSelection | null>(null);
+  const [refused, setRefused] = useState(false);
+  const [returnTo, setReturnTo] = useState<QuoteOrigin | null>(null);
+  const returnButton = useRef<HTMLButtonElement>(null);
   const [following, setFollowing] = useState<ReadonlyMap<string, string>>(new Map());
   const resolvedFollowing = useRef(new Set<string>());
   const pages = useRef(1);
   const scroll = useRef<HTMLDivElement>(null);
   const anchor = useRef<{ label: string; top: number } | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const quote = useRef<AbortController | null>(null);
+  const quote = useRef<{ controller: AbortController; origin: QuoteOrigin } | null>(null);
+  const expanding = useRef<AbortController | null>(null);
   const previews = useRef<AbortController | null>(null);
 
-  const clearRefusedReport = useCallback(() => {
+  const clearRefusedReport = useCallback((publication?: FindingsPublication) => {
     pending.current?.abort();
     pending.current = null;
-    quote.current?.abort();
+    quote.current?.controller.abort();
     previews.current?.abort();
     resolvedFollowing.current.clear();
-    pages.current = 1;
     setReport(null);
     setSubjects([]);
     setFollowing(new Map());
     setSelection(null);
-    setLoading(false);
-    setError(true);
-    void analyticsStoreActions.refreshFindings();
+    setLoading(Boolean(publication));
+    setError(!publication);
+    if (!publication) {
+      pages.current = 1;
+      void analyticsStoreActions.refreshFindings();
+      return;
+    }
+    setRefused(true);
+    const controller = new AbortController();
+    pending.current = controller;
+    void analyticsStoreActions.refreshFindings().then(() => {
+      if (controller.signal.aborted) return;
+      const current = analyticsStore.getState().publication;
+      // The store keeps the same publication object when the report is still available.
+      if (current && samePublication(current, publication)) setAttempt(previous => previous + 1);
+    });
   }, []);
 
   useLayoutEffect(() => {
     setSelection(null);
+    if (quote.current) {
+      setReport(null);
+      setSubjects([]);
+    }
     resolvedFollowing.current.clear();
     setFollowing(new Map());
     setError(false);
@@ -146,7 +184,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     });
     return () => {
       pending.current?.abort();
-      quote.current?.abort();
+      quote.current?.controller.abort();
       previews.current?.abort();
     };
   }, [account, attempt, baseline, clearRefusedReport, client, conversationId]);
@@ -159,6 +197,22 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     const row = [...node.querySelectorAll<HTMLElement>('[data-subject]')].find(item => item.dataset.subject === saved.label);
     if (row) node.scrollTop += row.getBoundingClientRect().top - saved.top;
   }, [subjects]);
+
+  useLayoutEffect(() => {
+    const pane = scroll.current;
+    if (!returnTo || !pane) return;
+    const active = document.activeElement;
+    const canFocus = active === document.body || active === pane;
+    if (loading || replacing) {
+      if (canFocus) pane.focus({ preventScroll: true });
+      return;
+    }
+    const target = returnButton.current;
+    pane.scrollTop = returnTo.scrollTop;
+    if (target) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - returnTo.offset;
+    if (canFocus) (target ?? pane).focus({ preventScroll: true });
+    setReturnTo(null);
+  }, [returnTo, loading, replacing]);
 
   useLayoutEffect(() => {
     const expiry = currentReport?.expires_at;
@@ -234,10 +288,10 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     }
   }
 
-  async function openSource(reference: ReportEvidence, mention?: ConversationSubjectMention, retried = false) {
-    quote.current?.abort();
+  async function openSource(reference: ReportEvidence, origin: QuoteOrigin, mention?: ConversationSubjectMention, retried = false) {
+    quote.current?.controller.abort();
     const controller = new AbortController();
-    quote.current = controller;
+    quote.current = { controller, origin };
     setSelection({ source: null, sourceError: null });
     try {
       const source = await client.evidence(reference, controller.signal);
@@ -250,7 +304,32 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     } catch (failure) {
       if (controller.signal.aborted) return;
       if (sourceRefused(failure)) clearRefusedReport();
-      else setSelection({ source: null, ...quoteFailure(failure, retried ? undefined : () => { if (!controller.signal.aborted) void openSource(reference, mention, true); }) });
+      else setSelection({ source: null, ...quoteFailure(failure, retried ? undefined : () => { if (!controller.signal.aborted) void openSource(reference, origin, mention, true); }) });
+    }
+  }
+
+  async function showContext() {
+    if (!quote.current) return;
+    const { controller } = quote.current;
+    const source = selection?.source;
+    if (controller.signal.aborted || expanding.current === controller
+      || !source || selection.sourceContext || !currentReport || !('report_publication' in source.reference)
+      || source.reference.report_publication !== currentReport.publication.publication_id) return;
+    expanding.current = controller;
+    setSelection({ source, sourceError: null, contextLoading: true });
+    try {
+      const request = { reference: source.reference, ...reportPin(currentReport.publication), before: 5, after: 5 };
+      const sourceContext = await client.context(request, source, controller.signal);
+      if (!controller.signal.aborted) setSelection({ source, sourceError: null, sourceContext });
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if (sourceRefused(failure)) {
+        clearRefusedReport(currentReport.publication);
+      } else {
+        setSelection({ source, sourceError: null, contextError: 'We couldn’t open the nearby messages. Try again.' });
+      }
+    } finally {
+      if (expanding.current === controller) expanding.current = null;
     }
   }
 
@@ -268,7 +347,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   return <FanReportCard>
     {startup && <StartupStatus message={startup} variant="body2" sx={{ gridArea: '1 / 1' }} />}
     {!startup && replacing && <Typography role="status" variant="body2" sx={{ gridArea: '1 / 1' }}>Finding mentions…</Typography>}
-    <Box ref={scroll} data-reading-viewport inert={replacing} aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
+    <Box ref={scroll} tabIndex={-1} data-reading-viewport inert={replacing} aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
       sx={{ gridArea: '1 / 1', minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', visibility: startup || replacing ? 'hidden' : 'visible' }}>
       <Typography role="status" variant="body2">{status}</Typography>
       {(error || (!baseline && readiness === 'unavailable')) &&
@@ -288,14 +367,19 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
         <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0 }}>
           {row.mentions.map((mention, index) => {
             const { state, reference: ref } = mention.next;
-            const preview = ref ? following.get(evidenceKey(ref)) : undefined;
+            const phraseKey = quoteKey(mention, 'phrase');
+            const nextKey = quoteKey(mention, 'next');
+            const preview = ref && following.get(evidenceKey(ref));
             return <Box component="li" key={evidenceKey(mention.reference)} sx={{ minWidth: 0, mb: 1 }}>
               <Button size="small" aria-label={`${mention.literal_key} · ${formatDateLabel(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
-                onClick={() => void openSource(mention.reference, mention)}>
+                ref={returnTo?.key === phraseKey ? returnButton : undefined}
+                onClick={event => void openSource(mention.reference, quoteOrigin(event.currentTarget, phraseKey), mention)}>
                 {mention.literal_key} · {formatDateLabel(mention.sent_at)}
               </Button>
               {ref ? <>
-                <Button size="small" aria-label={`Next from you after ${mention.literal_key} · Quote ${index + 1}`} onClick={() => void openSource(ref)}>Next from you</Button>
+                <Button size="small" aria-label={`Next from you after ${mention.literal_key} · Quote ${index + 1}`}
+                  ref={returnTo?.key === nextKey ? returnButton : undefined}
+                  onClick={event => void openSource(ref, quoteOrigin(event.currentTarget, nextKey))}>Next from you</Button>
                 <Typography variant="body2" noWrap sx={{ height: '1.25rem', px: 0.5 }}>
                   {preview && <BoundedSummary text={preview} maximum={80} />}
                 </Typography>
@@ -310,9 +394,19 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       )}
       {report?.row_page.has_more && <Button disabled={loading} onClick={() => void showMore()}>{loading ? 'Loading…' : 'Show more'}</Button>}
     </Box>
-    <MentionEvidenceDialog state={{ source: selection?.source ?? null,
+    <MentionEvidenceDialog state={{ ...selection, source: selection?.source ?? null,
       sourceLoading: Boolean(selection && !selection.source && !selection.sourceError),
-      sourceError: selection?.sourceError ?? null, retrySource: selection?.retrySource }}
-    actions={{ closeSource: () => { quote.current?.abort(); setSelection(null); } }} />
+      sourceError: refused ? 'We couldn’t open the surrounding messages.' : selection?.sourceError ?? null }}
+    actions={{ showContext, closeSource: () => {
+      quote.current?.controller.abort();
+      setSelection(null);
+      if (refused) setRefused(false);
+      else quote.current = null;
+    } }}
+    onExited={() => {
+      if (!quote.current || selection || refused) return;
+      setReturnTo(quote.current.origin);
+      quote.current = null;
+    }} />
   </FanReportCard>;
 }
