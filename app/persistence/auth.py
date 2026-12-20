@@ -22,9 +22,9 @@ from uuid import UUID, uuid4
 from app.core.lifecycle_receipts import startup_span
 from app.persistence.database import AuthSQLite
 from app.persistence.migrations import (
-    MigrationRunner, _parse_migration_sources, _validate_catalog_sequence, read_migration_sources,
+    MigrationRunner, _parse_migration_sources, _validate_catalog_sequence, read_migration_sources, retained_files,
 )
-from app.persistence.private_files import file_sha256
+from app.persistence.private_files import private_file_identity
 from app.security.grant_types import (
     ACCOUNT_AUTHORITY_GRANT_TYPES,
     AGENT_PAIRING_GRANT_TYPES,
@@ -785,36 +785,42 @@ class AccountBindingRefused(AuthenticationStateError):
 _SHA256_TEXT = re.compile(r"[0-9a-f]{64}")
 
 
-def _auth_file_observation(path: Path):
-    database = path.stat()
-    wal = path.with_name(path.name + "-wal")
-    try:
-        if wal.stat().st_size:
-            return None
-    except FileNotFoundError:
-        pass
-    return (database.st_dev, database.st_ino, database.st_size, database.st_mtime_ns)
+@dataclass(frozen=True, slots=True)
+class _AuthSnapshot:
+    path: Path
+    file: tuple[int, int]
+    sources: tuple[tuple[str, bytes], ...]
+    digest: bytes
+    wal: bytes | None
 
 
-def _auth_file_identity(database, connection):
-    """Hash the ciphertext only when the pinned snapshot needs no WAL frames."""
-    try:
-        before = _auth_file_observation(database.path)
-        if before is None:
-            return None
-        with startup_span("startup.migration_auth_ciphertext", store="auth"):
-            digest = file_sha256(database.path)
-        if before != _auth_file_observation(database.path):
-            return None
-        if database._restrict_permissions() != connection._secured_file_identity:
-            return None
-    except OSError:
+def auth_snapshot_identity(path: Path, catalog: Path) -> _AuthSnapshot | None:
+    """Bind the existing authentication check to the encrypted database and WAL."""
+    def fingerprint(file):
+        with file.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    before = retained_files(path)
+    identity = private_file_identity(path, repair_permissions=False)
+    with startup_span("startup.migration_auth_catalog_bytes", store="auth"):
+        sources = read_migration_sources(catalog)
+    with startup_span("startup.migration_auth_ciphertext", store="auth"):
+        digest = fingerprint(path)
+        wal = path.with_name(path.name + "-wal")
+        frames = fingerprint(wal) if before[1] else None
+    if before != retained_files(path):
         return None
-    return connection._secured_file_identity, digest
+    return _AuthSnapshot(path, identity, sources, digest, frames)
 
 
 _bridge_validation_lock = Lock()
-_bridge_validation = None
+_bridge_validation: tuple[_AuthSnapshot, ...] = ()
+
+
+def remember_auth_validation(identity: _AuthSnapshot):
+    global _bridge_validation
+    with _bridge_validation_lock:
+        _bridge_validation = (identity,)
 
 
 class SQLiteAuthenticationStore:
@@ -829,7 +835,8 @@ class SQLiteAuthenticationStore:
         migrations_dir: str | Path | None = None,
     ) -> None:
         self._initialize(path, busy_timeout_ms=busy_timeout_ms, clock=clock, migrations_dir=migrations_dir)
-        self._migration_runner.run()
+        validate = self._validate_current if os.name == "nt" and migrations_dir is None else None
+        self._migration_runner.run(validate_current=validate)
 
     def _initialize(self, path, *, busy_timeout_ms=5000, clock=None, migrations_dir=None):
         self.database = AuthSQLite(path, busy_timeout_ms=busy_timeout_ms)
@@ -852,43 +859,63 @@ class SQLiteAuthenticationStore:
             return cls(path).read_bridge_session(session_value)
         store = cls.__new__(cls)
         store._initialize(path)
-        with store.database.read_snapshot() as connection:
+        with store.database.read_snapshot() as connection, _bridge_validation_lock:
             version = connection.execute("PRAGMA data_version").fetchone()[0]
-            if store._validate_bridge_snapshot(connection):
+            identity = store._validate_bridge_snapshot(connection)
+            if identity is not None:
                 session = store._read_bridge_session(connection, session_value)
-                # Another connection may change authorization during the read.
-                connection.rollback()
-                if connection.execute("PRAGMA data_version").fetchone()[0] == version:
+                if store._finish_validation(connection, version, identity):
                     return session
         store._migration_runner.run()
         return store.read_bridge_session(session_value)
 
-    def _validate_bridge_snapshot(self, connection) -> bool:
-        global _bridge_validation
-        if not connection.execute("PRAGMA user_version").fetchone()[0]:
-            return False
-        file_identity = _auth_file_identity(self.database, connection)
-        if file_identity is None:
-            return False
-        with startup_span("startup.migration_auth_catalog_bytes", store="auth"):
-            sources = read_migration_sources(self._migration_runner.migrations_dir)
-        identity = (self.database.path, file_identity, sources)
+    def _validate_current(self, connection) -> bool:
         with _bridge_validation_lock:
-            if _bridge_validation == identity:
-                return True
-            if connection.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'"
-            ).fetchone() is None:
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            identity = self._validate_bridge_snapshot(connection)
+            return identity is not None and self._finish_validation(connection, version, identity)
+
+    def _validate_bridge_snapshot(self, connection) -> _AuthSnapshot | None:
+        if not connection.execute("PRAGMA user_version").fetchone()[0]:
+            return None
+        identity = auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir)
+        if (identity is None or identity.file != connection._secured_file_identity
+                or identity.file != self.database._restrict_permissions()):
+            return None
+        if identity in _bridge_validation:
+            return identity
+        if connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'"
+        ).fetchone() is None:
+            return None
+        with startup_span("startup.migration_ledger_validation", store="auth"):
+            catalog = _validate_catalog_sequence(_parse_migration_sources(identity.sources))
+            if len(MigrationRunner._validate_applied(connection, catalog)) != len(catalog):
+                return None
+        self._migration_runner._validate_database(connection)
+        if identity != auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir):
+            return None
+        return identity
+
+    def _finish_validation(self, connection, version, identity: _AuthSnapshot) -> bool:
+        global _bridge_validation
+        connection.rollback()
+        # A successful passive checkpoint also covers last-close removal of the WAL.
+        if identity in _bridge_validation and len(_bridge_validation) == 2:
+            return connection.execute("PRAGMA data_version").fetchone()[0] == version
+        accepted = (identity,)
+        if identity.wal is not None:
+            busy, frames, copied = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            after = auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir)
+            if after is None or after != replace(identity, digest=after.digest):
                 return False
-            with startup_span("startup.migration_ledger_validation", store="auth"):
-                catalog = _validate_catalog_sequence(_parse_migration_sources(sources))
-                if len(MigrationRunner._validate_applied(connection, catalog)) != len(catalog):
-                    return False
-            self._migration_runner._validate_database(connection)
-            if file_identity != _auth_file_identity(self.database, connection):
-                return False
-            _bridge_validation = identity
-            return True
+            accepted = (after,)
+            if not busy and frames == copied and frames > 0:
+                accepted += (replace(after, wal=None),)
+        if connection.execute("PRAGMA data_version").fetchone()[0] != version:
+            return False
+        _bridge_validation = accepted
+        return True
 
     def build_runtime_policy(
         self,

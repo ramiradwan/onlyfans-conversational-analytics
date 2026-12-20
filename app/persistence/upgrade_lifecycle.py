@@ -19,8 +19,8 @@ from typing import Callable
 from uuid import uuid4
 
 from app.persistence.database import CanonicalSQLite, LocalSQLite, canonical_validation_cache, open_encrypted_sqlite
-from app.persistence import sqlite_api as sqlite3
 from app.persistence.migrations import (MigrationRunner, SchemaInspection, SchemaCompatibilityError,
+                                       admit_history, cancellable_sql, copy_with_progress, retained_files,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
 from app.persistence.private_files import (private_file_identity, reject_path_aliases,
     apply_private_file_security, apply_private_directory_security, file_sha256, sync_file, sync_directory)
@@ -69,21 +69,17 @@ def _existing_snapshot(root: Path, store: UpgradeStore, should_cancel: Callable[
     key = database_key(path, store.key_scope, create_if_missing=False)
     with closing(open_encrypted_sqlite(path, key, read_only=True, immutable=not wal.exists(),
                                       canonical=store.key_scope == "canonical")) as connection:
-        connection.set_progress_handler(lambda: int(should_cancel()), 1000)
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        try:
+        with cancellable_sql(connection, should_cancel):
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
             yield connection, key
-        except sqlite3.DatabaseError:
-            _check_cancel(should_cancel)
-            raise
     if private_file_identity(path, repair_permissions=False) != identity:
         raise SchemaCompatibilityError("retained database changed during inspection")
 
 
 def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
                             should_cancel: Callable[[], bool] = lambda: False,
-                            lineage_only: bool = False) -> dict[str, SchemaInspection]:
+                            lineage_only: bool = False, retained_start: bool = False) -> dict[str, SchemaInspection]:
     """Open all retained stores with existing keys, no SQL or ACL repair.
 
     Immutable opening is limited to a closed database without a WAL, under the
@@ -99,8 +95,8 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
         if not path.exists():
             continue
         with _existing_snapshot(root, store, should_cancel) as (connection, _):
-            cache = (canonical_validation_cache(connection)
-                     if store.key_scope == "canonical" and not lineage_only else nullcontext())
+            large = store.key_scope == "canonical" or (retained_start and store.key_scope == "analytics-projection")
+            cache = canonical_validation_cache(connection) if large and not lineage_only else nullcontext()
             with cache:
                 result[store.filename] = inspect(connection, migrations_dir=store.catalog)
     return result
@@ -108,9 +104,21 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
 
 def _defer_history_checks(root, stores, inspections, should_cancel, checks):
     def validate(store):
-        observed = inspect_existing_stores(root, (store,), should_cancel=should_cancel)
-        if observed.get(store.filename) != inspections[store.filename]:
+        path = root / store.filename
+        before = retained_files(path)
+        authentication = store.filename == "auth.sqlite3" and os.name == "nt"
+        if authentication:
+            from app.persistence.auth import remember_auth_validation, auth_snapshot_identity
+            auth = auth_snapshot_identity(path, store.catalog)
+        observed = inspect_existing_stores(root, (store,), should_cancel=should_cancel, retained_start=True)
+        if observed.get(store.filename) != inspections[store.filename] or before != retained_files(path):
             raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+        if authentication:
+            if auth is None or auth != auth_snapshot_identity(path, store.catalog):
+                raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+            remember_auth_validation(auth)
+        else:
+            admit_history(path, before)
 
     for store in stores:
         if store.filename not in inspections:
@@ -418,12 +426,13 @@ def _snapshot_database(root: Path, store: UpgradeStore, path: Path, inspection: 
         if MigrationRunner.inspect(source, migrations_dir=store.catalog) != inspection:
             raise UpgradeRecoveryRequired("upgrade_source_changed")
         with closing(open_encrypted_sqlite(temporary, key, canonical=store.key_scope == "canonical")) as destination:
-            source.backup(destination, pages=1024, progress=lambda *_: _check_cancel(should_cancel))
+            copy_with_progress(source, destination, should_cancel)
     apply_private_file_security(temporary)
     with closing(open_encrypted_sqlite(temporary, key, read_only=True, immutable=True,
                                       canonical=store.key_scope == "canonical")) as verification:
-        if MigrationRunner.inspect(verification, migrations_dir=store.catalog) != inspection:
-            raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
+        with cancellable_sql(verification, should_cancel):
+            if MigrationRunner.inspect(verification, migrations_dir=store.catalog) != inspection:
+                raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
     sync_file(temporary)
     os.replace(temporary, path)
     sync_directory(path.parent)
@@ -447,12 +456,8 @@ def _verify_checkpoint(root: Path, cohort: Path, metadata: dict, stores, *,
         key = database_key(root / store.filename, store.key_scope, create_if_missing=False)
         with closing(open_encrypted_sqlite(cohort / (store.filename + ".bak"), key,
                                           read_only=True, immutable=True, canonical=store.key_scope == "canonical")) as connection:
-            connection.set_progress_handler(lambda: int(should_cancel()), 1000)
-            try:
+            with cancellable_sql(connection, should_cancel):
                 inspected = MigrationRunner.inspect(connection, migrations_dir=store.catalog)
-            except sqlite3.DatabaseError:
-                _check_cancel(should_cancel)
-                raise
         if inspected.current_version != metadata["schemas"][store.filename]["source"]:
             raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
 

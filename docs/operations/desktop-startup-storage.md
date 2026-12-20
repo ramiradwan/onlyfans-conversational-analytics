@@ -22,7 +22,11 @@ The native forwarding frame is pinned to `tauri-plugin-single-instance` 2.5.3. I
 
 Root inspection creates no configuration, keys or databases and repairs no permissions. It distinguishes fresh, saved provisioning and configured state. A retained runtime database without configuration, orphaned WAL/shared-memory files, an unknown database layout, unsafe paths or an unavailable original key refuses boot. Configured state must reference the same four managed database paths.
 
-Before any migrating constructor, schema admission opens each retained store with its original key and read-only SQLCipher. It reuses the migrator's exact lineage, contiguous ledger, checksums, integrity and foreign-key validation. Missing ledgers, future schemas and inconsistent checksums refuse.
+Schema admission opens each retained store read-only with its original key. It checks catalog lineage, ledger continuity, migration checksums and the schema version. Missing ledgers, future schemas and inconsistent checksums refuse.
+
+On a current installation, maintenance checks authentication before application setup. It checks each history store read-only when that store is needed. A failed check leaves the database, its WAL and any pending cleanup marker in place. The startup writer lease covers the handoff to each owner. A restored file can switch to WAL mode after validation. The analytics reader still runs in a protected transaction.
+
+Without maintenance, owners perform the full integrity and foreign key checks themselves. Authentication shares validation only for matching file identity, encrypted database and WAL contents, and migration sources. A complete checkpoint also permits the same validated database without its WAL. Pending upgrades still require full inspections before and after migration.
 
 An authoritative transition creates one verified encrypted auth/canonical checkpoint using SQLite backup, plus a current-user-protected copy of exact configuration and protected master-key material. Hardware-key references remain inside the encrypted auth snapshot; private hardware keys are not exported. The private, protected `.ofca-upgrade-state.dpapi` records intent only after the complete checkpoint verifies. Existing per-store `MigrationRunner` operations perform forward SQL under their ordinary locks. Completion requires all retained schemas and configuration material to validate before ordinary application construction.
 

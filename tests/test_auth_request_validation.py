@@ -56,6 +56,32 @@ def test_unchanged_auth_is_validated_once(request_store):
     assert len(checks) == 1
 
 
+def test_auth_owner_and_session_share_only_unchanged_validation(request_store):
+    client, database, _, _, checks = request_store
+    auth.SQLiteAuthenticationStore(database.path)
+    assert client.get("/protected").status_code == 200
+    auth.SQLiteAuthenticationStore(database.path)
+    assert len(checks) == 1
+    with database.transaction() as connection:
+        connection.execute("UPDATE bridge_sessions SET revoked_at=?", (datetime.now(timezone.utc).isoformat(),))
+    auth.SQLiteAuthenticationStore(database.path)
+    assert client.get("/protected").status_code == 401
+    assert len(checks) == 2
+
+
+def test_live_wal_session_reuses_only_verified_frames(request_store):
+    client, database, _, _, checks = request_store
+    with database.read() as writer:
+        writer.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
+        for _ in range(2):
+            assert client.get("/protected").status_code == 200
+            auth.SQLiteAuthenticationStore(database.path)
+        assert len(checks) == 1
+        writer.execute("UPDATE bridge_sessions SET revoked_at=?", (datetime.now(timezone.utc).isoformat(),))
+        assert client.get("/protected").status_code == 401
+        assert len(checks) == 2
+
+
 def test_auth_revocation_committed_during_validation_read_is_observed(request_store, monkeypatch):
     client, database, _, _, _ = request_store
     assert client.get("/protected").status_code == 200
