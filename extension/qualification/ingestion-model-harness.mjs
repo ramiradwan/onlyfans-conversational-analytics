@@ -24,6 +24,27 @@ let transportErrors = [];
 let scheduledCallbacks = [];
 class Socket { constructor() { this.readyState=0; this.sent=[]; } send(value) { this.sent.push(JSON.parse(value)); } open() { this.readyState=1; this.onopen?.(); } receive(value) { this.onmessage?.({data:JSON.stringify(value)}); } close() { this.readyState=3; this.onclose?.(); } }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+// The socket callback starts dispatch without returning its promise. Observe
+// completion through the real receive path, including any ACK-triggered sends.
+class ObservedClient extends ReadOnlyAgentWebSocketClient {
+  dispatch(...args) {
+    this.pendingDispatch = super.dispatch(...args);
+    return this.pendingDispatch;
+  }
+
+  async receive(frame, label) {
+    transportErrors = [];
+    this.pendingDispatch = null;
+    socket.receive(frame);
+    try {
+      await this.pendingDispatch;
+    } catch (error) {
+      // The client reports dispatch errors through onValidationError.
+      if (!transportErrors.length) throw error;
+    }
+    if (transportErrors.length) throw new Error(`AgentWebSocketClient rejected ${label}: ${transportErrors.join('; ')}`);
+  }
+}
 function session(fence, committed, resumeAction='resume', pendingSnapshotId=null, nextExpectedChunkIndex=0) { const identity=outbox.identityState(); return { type:'agent.session', protocol_version:'2', message_id:id(), payload:{ connection_id:`60000000-0000-4000-8000-${String(serial + 1).padStart(12, '0')}`, fencing_token:fence, creator_account_id:ACCOUNT, agent_installation_id:'50000000-0000-4000-8000-000000000001', agent_stream_id:identity.agent_stream_id, committed_source_seq:committed, resume_action:resumeAction, required_config_revision:'config-1', reconnect_auth_ticket:'reconnect', config_auth_ticket:'config', pending_snapshot_id:pendingSnapshotId, next_expected_chunk_index:nextExpectedChunkIndex, lease:{heartbeat_interval_seconds:60,lease_timeout_seconds:120} } }; }
 function observedFrames() {
   return socket.sent.filter((frame) => frame.type === 'ingest.delta' || frame.type === 'ingest.snapshot').map((frame) => ({
@@ -31,13 +52,24 @@ function observedFrames() {
     payload: structuredClone(frame.payload),
   }));
 }
+function observedTransport(fence) {
+  const frames = observedFrames();
+  return {
+    connected: client.session !== null,
+    fence,
+    sync_required: client.syncRequired,
+    replay: frames.filter((frame) => frame.type === 'ingest.delta').map((frame) => frame.payload.source_seq),
+    frames,
+    connection_id: client.session?.connection_id ?? null,
+  };
+}
 async function connect(fence, committed, resumeAction='resume', pendingSnapshotId=null, nextExpectedChunkIndex=0) {
   const identity=outbox.identityState();
   // Each qualification `connect` models a newly constructed worker/client.
   // Stop the previous client before opening the next session.
   client?.stop();
   transportErrors = [];
-  client = new ReadOnlyAgentWebSocketClient({
+  client = new ObservedClient({
     extensionVersion,
     capabilities: READ_ONLY_HELLO_CAPABILITIES,
     creatorAccountId: ACCOUNT,
@@ -68,7 +100,7 @@ async function connect(fence, committed, resumeAction='resume', pendingSnapshotI
     await new Promise((resolve)=>setTimeout(resolve,0));
   }
   await client.flushOutbox();
-  transport={connected:client.session!==null,fence, sync_required:client.syncRequired,replay:socket.sent.filter((x)=>x.type==='ingest.delta').map((x)=>x.payload.source_seq),frames:observedFrames(),connection_id:client.session?.connection_id ?? null};
+  transport = observedTransport(fence);
   return transport;
 }
 async function reconnectSameClient(fence, committed) {
@@ -81,7 +113,7 @@ async function reconnectSameClient(fence, committed) {
   if (!socket || socket.readyState !== 0) throw new Error('Scheduled reconnect did not open a socket');
   socket.open(); socket.receive(session(fence, committed ?? outbox.identityState().acknowledged_source_seq));
   await tick(); await client.flushOutbox();
-  transport={connected:client.session!==null,fence,sync_required:client.syncRequired,replay:socket.sent.filter((x)=>x.type==='ingest.delta').map((x)=>x.payload.source_seq),frames:observedFrames(),connection_id:client.session?.connection_id ?? null,scheduled_callbacks:scheduledCallbacks.filter((item)=>item===callback).length};
+  transport = { ...observedTransport(fence), scheduled_callbacks: scheduledCallbacks.filter((item) => item === callback).length };
   return transport;
 }
 
@@ -120,23 +152,18 @@ async function run(command) {
     }
     case 'ack': {
       if (!client?.session) return await outbox.acknowledge(command.committed_source_seq, command.snapshot_id ?? null, command.snapshot_progress ?? null);
-      transportErrors=[];
       const pendingBefore=outbox.identityState().pending_snapshot;
-      const frameCountBefore=observedFrames().length;
-      socket.receive({type:'ingest.ack',protocol_version:'2',message_id:id(),payload:{connection_id:client.session.connection_id,creator_account_id:ACCOUNT,agent_stream_id:outbox.identityState().agent_stream_id,snapshot_id:command.snapshot_id??null,committed_source_seq:command.committed_source_seq,snapshot_progress:command.snapshot_progress??null}});
-      // Wait for the asynchronous acknowledgement transaction.
-      for (let turn=0; turn<20; turn+=1) {
-        const durable=outbox.identityState().acknowledged_source_seq>=command.committed_source_seq;
-        const trimmed=(await outbox.entries()).every((item)=>item.source_seq>command.committed_source_seq);
-        const pending=outbox.identityState().pending_snapshot;
-        const progressSettled=command.snapshot_progress == null
-          || (command.snapshot_progress.committed ? pending === null : pending?.next_expected_chunk_index === command.snapshot_progress.next_expected_chunk_index);
-        const emittedRequiredFrame=command.snapshot_progress == null || command.snapshot_progress.committed || observedFrames().length > frameCountBefore;
-        if (durable && trimmed && progressSettled && emittedRequiredFrame) break;
-        await new Promise((resolve)=>setTimeout(resolve,0));
-      }
-      if (transportErrors.length) throw new Error(`AgentWebSocketClient rejected ACK: ${transportErrors.join('; ')}`);
-      transport={...transport,sync_required:client.syncRequired,frames:observedFrames(),connection_id:client.session.connection_id};
+      await client.receive({
+        type: 'ingest.ack', protocol_version: '2', message_id: id(),
+        payload: {
+          connection_id: client.session.connection_id, creator_account_id: ACCOUNT,
+          agent_stream_id: outbox.identityState().agent_stream_id,
+          snapshot_id: command.snapshot_id ?? null,
+          committed_source_seq: command.committed_source_seq,
+          snapshot_progress: command.snapshot_progress ?? null,
+        },
+      }, 'ACK');
+      transport = { ...transport, ...observedTransport(transport.fence) };
       return { committedSourceSeq:outbox.identityState().acknowledged_source_seq,
         snapshotAcknowledged:Boolean(command.snapshot_progress?.committed && pendingBefore?.snapshot_id === command.snapshot_id && outbox.identityState().pending_snapshot === null) };
     }
@@ -150,14 +177,19 @@ async function run(command) {
     case 'disconnect': socket?.close(); transport = { ...transport, connected: false }; return transport;
     case 'sync_required': {
       if (!client?.session) throw new Error('A live Agent session is required');
-      const snapshotFrameCountBefore=observedFrames().filter((frame) => frame.type === 'ingest.snapshot').length;
-      socket.receive({type:'sync.required',protocol_version:'2',message_id:id(),payload:{connection_id:client.session.connection_id,creator_account_id:ACCOUNT,reason:'sequence_gap',expected_agent_stream_id:outbox.identityState().agent_stream_id,expected_next_source_seq:outbox.identityState().acknowledged_source_seq+1,pending_snapshot_id:command.pending_snapshot_id ?? null,next_expected_chunk_index:command.next_expected_chunk_index ?? 0,snapshot:{include_chats:true,include_messages:true,include_coverage_evidence:true,max_frame_bytes:524288,max_records_per_chunk:100}}});
-      for (let turn=0; turn<20; turn+=1) {
-        if (transportErrors.length) throw new Error(`AgentWebSocketClient rejected sync.required: ${transportErrors.join('; ')}`);
-        if (observedFrames().filter((frame) => frame.type === 'ingest.snapshot').length > snapshotFrameCountBefore) break;
-        await new Promise((resolve)=>setTimeout(resolve,0));
-      }
-      transport={...transport,sync_required:client.syncRequired,frames:observedFrames(),connection_id:client.session.connection_id}; return transport;
+      await client.receive({
+        type: 'sync.required', protocol_version: '2', message_id: id(),
+        payload: {
+          connection_id: client.session.connection_id, creator_account_id: ACCOUNT, reason: 'sequence_gap',
+          expected_agent_stream_id: outbox.identityState().agent_stream_id,
+          expected_next_source_seq: outbox.identityState().acknowledged_source_seq + 1,
+          pending_snapshot_id: command.pending_snapshot_id ?? null,
+          next_expected_chunk_index: command.next_expected_chunk_index ?? 0,
+          snapshot: { include_chats: true, include_messages: true, include_coverage_evidence: true, max_frame_bytes: 524288, max_records_per_chunk: 100 },
+        },
+      }, 'sync.required');
+      transport = { ...transport, ...observedTransport(transport.fence) };
+      return transport;
     }
     case 'sync_resolved': transport = { ...transport, sync_required: false }; return transport;
     case 'read': return null;
