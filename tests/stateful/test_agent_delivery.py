@@ -220,9 +220,12 @@ class Driver:
     def _frames(self, reply: dict) -> None:
         oracle(self.model, reply, before=self.model.state(), expected_frames=self.expected_frames)
 
-    def _delta_frames(self, committed: int | None = None) -> list[dict]:
-        checkpoint = self.model.acknowledged_source_seq if committed is None else committed
-        return [{"type": "ingest.delta", "payload": {"event_id": item["event_id"], "source_seq": item["source_seq"], "acquisition_origin": item["acquisition_origin"], "change": item["change"]}} for item in self.model.outbox if item["source_seq"] > checkpoint]
+    def _delta_frames(self, *, already_sent: int = 0) -> list[dict]:
+        pending = {item["source_seq"]: item for item in self.model.outbox}
+        return [
+            {"type": "ingest.delta", "payload": deepcopy(pending[seq])}
+            for seq in self.model.replay[already_sent:]
+        ]
 
     def _snapshot_begin(self) -> dict:
         assert self.model.pending_snapshot is not None
@@ -282,6 +285,7 @@ class Driver:
                 else:
                     payload = {"frame_kind": "commit", "snapshot_id": snapshot["snapshot_id"], "chunk_count": manifest["chunk_count"]}
                 self.expected_frames.append({"type": "ingest.snapshot", "payload": payload})
+            self.expected_frames.extend(self._delta_frames(already_sent=len(before["transport"]["replay"])))
             oracle(self.model, reply, before=before, expected_result=expected, expected_frames=self.expected_frames)
             if snapshot is not None and not snapshot["committed"]:
                 frame = normalized_frames(reply)[-1]
@@ -343,7 +347,7 @@ class Driver:
         self.session_action = resume_action
         reply = self.harness.command("connect", fence=fence, committed_source_seq=committed, resume_action=resume_action, pending_snapshot_id=pending_snapshot_id, next_expected_chunk_index=next_expected_chunk_index)
         if resume_action == "resume":
-            self.expected_frames = self._delta_frames(committed)
+            self.expected_frames = self._delta_frames()
         elif pending_snapshot_id is None:
             self.expected_frames = [self._snapshot_begin()]
         else:
@@ -356,12 +360,6 @@ class Driver:
                 payload = {"frame_kind": "commit", "snapshot_id": pending_snapshot_id, "chunk_count": manifest["chunk_count"]}
             self.expected_frames = [{"type": "ingest.snapshot", "payload": payload}]
         oracle(self.model, reply, before=before, expected_result=self.model.transport_result(), expected_frames=self.expected_frames)
-        frames = self.expected_frames
-        if resume_action == "resume":
-            expected = [{"type": "ingest.delta", "payload": {"event_id": item["event_id"], "source_seq": item["source_seq"], "acquisition_origin": item["acquisition_origin"], "change": item["change"]}} for item in self.model.outbox if item["source_seq"] > (committed if committed is not None else self.model.acknowledged_source_seq)]
-            assert frames == expected
-        else:
-            assert frames == self.expected_frames
         self._record_trace(["AG04", "AG08"])
         return reply
 
@@ -371,7 +369,7 @@ class Driver:
         before = self.model.state(); self.model.connect(fence, committed)
         self.session_action = "resume"
         reply = self.harness.command("same_client_reconnect", fence=fence, committed_source_seq=committed)
-        self.expected_frames = self._delta_frames(committed)
+        self.expected_frames = self._delta_frames()
         oracle(self.model, reply, before=before, expected_result=self.model.transport_result(), expected_frames=self.expected_frames)
         self._record_trace(["AG08"])
         return reply
@@ -453,6 +451,32 @@ def test_ag01_to_ag04_capture_noop_atomic_ack_and_restart_replay() -> None:
         replies = replay.replay(trace)
         assert replies[-1]["state"]["identity"]["acknowledged_source_seq"] == 2
         assert all({"request_id", "command", "before", "after", "result", "error", "model", "context", "requirements"} <= item.keys() for item in trace)
+
+
+def test_ag04_ag08_replay_refills_only_acknowledged_slots_and_resumes_after_restart() -> None:
+    driver = Driver()
+    try:
+        for number in range(1, 7):
+            driver.capture(chat(number))
+        initial = driver.connect("fence-window")
+        assert initial["state"]["transport"]["replay"] == [1, 2, 3, 4]
+        assert [item["source_seq"] for item in initial["state"]["outbox"]] == [1, 2, 3, 4, 5, 6]
+
+        first = driver.acknowledge(1)
+        assert first["state"]["transport"]["replay"] == [1, 2, 3, 4, 5]
+        duplicate = driver.acknowledge(1)
+        assert normalized_frames(duplicate) == normalized_frames(first)
+
+        resumed = driver.same_client_reconnect("fence-resume")
+        assert resumed["state"]["transport"]["replay"] == [2, 3, 4, 5]
+        second = driver.acknowledge(2)
+        assert second["state"]["transport"]["replay"] == [2, 3, 4, 5, 6]
+        driver.restart()
+        restarted = driver.connect("fence-restart")
+        assert restarted["state"]["transport"]["replay"] == [3, 4, 5, 6]
+        assert driver.acknowledge(6)["state"]["outbox"] == []
+    finally:
+        driver.close()
 
 
 def test_persisted_successful_agent_trace_replays_every_transition() -> None:

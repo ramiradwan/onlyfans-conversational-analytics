@@ -32,7 +32,8 @@ import {
 } from '../lib/extension-browser.mjs';
 import { assertBuiltExtension, assertBuiltSpa } from '../lib/paths.mjs';
 import { readSqliteProof } from '../lib/sqlite-proof.mjs';
-import { buildStableConnectionDiagnostic, buildWorkerRecoveryDiagnostic, logWorkerRecoveryCheckpoint, redactStableConnectionAssertionError, withoutReportedExpectStep } from '../lib/stable-connection-diagnostic.mjs';
+import { createExtensionStateWait } from '../lib/wait-for-extension-state.mjs';
+import { buildWorkerRecoveryDiagnostic, logWorkerRecoveryCheckpoint, verifyStableConnection } from '../lib/stable-connection-diagnostic.mjs';
 const IDENTITY_PATH = '/api2/v2/users/me';
 const CHATS_PATH = '/api2/v2/chats';
 const MESSAGES_PATH = `/api2/v2/chats/${SYNTHETIC.chatId}/messages`;
@@ -58,23 +59,7 @@ function watchExtensionWorkers(context) {
   };
 }
 
-async function waitForExtensionState(
-  worker,
-  predicate,
-  message,
-  { timeoutMs = 20_000 } = {},
-) {
-  let latest = null;
-  try {
-    await expect.poll(async () => {
-      latest = await extensionState(worker);
-      return predicate(latest);
-    }, { message, timeout: timeoutMs }).toBe(true);
-  } catch {
-    throw new Error(`${message}\nworker-recovery-diagnostic: ${JSON.stringify(buildWorkerRecoveryDiagnostic(latest))}`);
-  }
-  return latest;
-}
+const waitForExtensionState = createExtensionStateWait({ expect, extensionState });
 
 async function waitForBrain(context, predicate, message, { timeoutMs = 25_000 } = {}) {
   let latest = null;
@@ -661,46 +646,28 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       let statusPolls = 0;
       let lastStatusPollAt = null;
       let popupClosedAt = null;
-      let summary = null;
       const recoveryPopup = await openPopup(context, extensionId(worker), pageErrors);
       try {
-        try {
-          await expect.poll(async () => {
-            statusPolls++;
-            lastStatusPollAt = Date.now();
-            await recoveryPopup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
-            return worker.evaluate(async () => (await chrome.storage.local.get(['companion_recovery_v1']))
-              .companion_recovery_v1?.attempts);
-          }, { timeout: 75_000, intervals: [1_000] }).toBe(0);
-        } finally {
-          await recoveryPopup.close();
-          popupClosedAt = Date.now();
-        }
-        summary = await readBrainSummary(context);
-        withoutReportedExpectStep(() => expect(summary.connectionToken).toBe(initialConnection), playwrightExpect);
-      } catch (error) {
-        redactStableConnectionAssertionError(error, summary?.connectionToken, initialConnection);
-        const liveWorker = context.serviceWorkers().find((candidate) =>
-          candidate.url().endsWith('/background.js'));
-        let state = null;
-        let stateError = null;
-        try { state = liveWorker ? await extensionState(liveWorker) : null; }
-        catch (failure) { stateError = failure; }
-        const diagnostic = JSON.stringify(buildStableConnectionDiagnostic({
-          at: Date.now(), statusPolls, lastStatusPollAt, popupClosedAt,
-          workerStartsDuringStep: watcher.creations.length,
-          originalWorkerAlive: liveWorker === worker,
-          brain: summary === null ? null : {
-            status: summary.agentStatus,
-            lastHeartbeatAt: summary.lastHeartbeatAt,
-            connectionPresent: summary.connectionToken !== null,
+        await verifyStableConnection({
+          initialConnection, expect, playwrightExpect, context, worker, extensionState,
+          attach: (name, options) => test.info().attach(name, options),
+          progress: () => ({ statusPolls, lastStatusPollAt, popupClosedAt, workerStartsDuringStep: watcher.creations.length }),
+          async readSummary() {
+            try {
+              await expect.poll(async () => {
+                statusPolls++;
+                lastStatusPollAt = Date.now();
+                await recoveryPopup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
+                return worker.evaluate(async () => (await chrome.storage.local.get(['companion_recovery_v1']))
+                  .companion_recovery_v1?.attempts);
+              }, { timeout: 75_000, intervals: [1_000] }).toBe(0);
+            } finally {
+              await recoveryPopup.close();
+              popupClosedAt = Date.now();
+            }
+            return readBrainSummary(context);
           },
-          extension: state,
-          stateError,
-        }));
-        console.error(`stable-connection-diagnostic: ${diagnostic}`);
-        await test.info().attach('stable-connection-diagnostic', { contentType: 'application/json', body: diagnostic });
-        throw error;
+        });
       } finally { watcher.stop(); }
     });
 

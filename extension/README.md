@@ -33,7 +33,18 @@ Consented history reads use packaged signing logic for one validated platform re
 
 ## Runtime variants
 
-The source tree retains the command-capable runtime used by the complete local product. `background-read-only.js` is a separate entry point for a read-only distribution artifact. Its build graph advertises only capture and history capabilities and excludes command execution modules. `build.mjs` audits both the module graph and emitted archive before packaging.
+Chrome and Edge use one distribution build. The build maps `background-read-only.js` to the manifest's `background.js`. The local command-capable worker has a separate entry point. Its command modules must stay out of every distribution bundle.
+
+The read-only worker advertises four configurable capture and history capabilities plus two session capabilities for catch-up and signing parameters. Configuration reports cover only the four configurable capabilities. The wire names live in `contracts/capabilities.mts`. The local worker adds its command capability separately.
+
+## Development and review
+
+Use Node 22.18 or a newer supported version. From this directory, install with `npm ci`. The tests import TypeScript modules directly. Use explicit `.mts` imports for new browser modules. The TypeScript compiler checks types and esbuild emits readable JavaScript with stable entry names.
+
+- `npm test` runs strict type checking, lint and the test suite. Remove each converted module from `qualification/legacy-sources.json`.
+- `npm run check:architecture` checks import direction and cycles. Extension pages import message names from `contracts/browser.mts`. The worker decides which pages may send those messages.
+- `npm run build` checks the six entry graphs and produces the development artifact. `npm run audit` checks that artifact. The package audit inspects the ZIP contents.
+- `npm run qualify:snapshot` checks reconstruction and bounded frame sizes with 100,000 synthetic messages. `node qualification/preview-writes.mjs` measures the storage traffic from five duplicate observations at the Preview limit.
 
 ## Security boundaries
 

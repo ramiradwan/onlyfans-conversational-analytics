@@ -1,32 +1,25 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { auditReadOnlyBackground, compileBrowserBundles } from '../build.mjs';
 
 import {
   READ_ONLY_CAPABILITIES,
   parseAgentConfigDocumentResponse,
   parseAgentToBrainMessage,
 } from '../protocol/read-only.mjs';
+import { calculateConfigDigest } from '../transport/read-only-agent-config-client.mjs';
+import { createReadOnlyAgentRuntime } from '../transport/read-only-agent-runtime.mjs';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
-const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const STORE_ENTRY = path.join(EXTENSION_ROOT, 'background-read-only.js');
-const FORBIDDEN_MODULE_SUFFIXES = Object.freeze([
-  '/protocol/index.mjs',
-  '/protocol/validation.mjs',
-  '/transport/agent-command-service.mjs',
-  '/transport/agent-config-client.mjs',
-  '/transport/agent-runtime.mjs',
-  '/transport/agent-websocket.mjs',
-  '/transport/capture-ingestion.mjs',
-  '/transport/chrome-adapter.mjs',
-  '/transport/config-http-adapter.mjs',
-  '/transport/durable-outbox.mjs',
-  '/transport/indexeddb-ingestion-storage.mjs',
-]);
+const EXPECTED_CONFIG_CAPABILITIES = [
+  'capture.chats',
+  'capture.messages',
+  'capture.presence',
+  'history.sync',
+];
 const FORBIDDEN_SURFACES = Object.freeze([
   /AgentCommandService/,
   /command\.execute/,
@@ -38,29 +31,6 @@ const FORBIDDEN_SURFACES = Object.freeze([
   /onCommand/,
   /saveCommandState/,
 ]);
-
-async function sourceGraph(entry) {
-  const bundle = await build({
-    absWorkingDir: EXTENSION_ROOT,
-    bundle: true,
-    entryPoints: [path.relative(EXTENSION_ROOT, entry)],
-    external: ['local-authenticated-read-connector/*'],
-    format: 'esm',
-    metafile: true,
-    platform: 'browser',
-    target: ['chrome132'],
-    treeShaking: true,
-    write: false,
-  });
-  const graph = new Map();
-  for (const input of Object.keys(bundle.metafile.inputs)) {
-    const filename = path.resolve(EXTENSION_ROOT, input);
-    if (filename.startsWith(EXTENSION_ROOT + path.sep)) {
-      graph.set(filename, await readFile(filename, 'utf8'));
-    }
-  }
-  return { graph, bundledSource: bundle.outputFiles[0].text };
-}
 
 class FakeSocket {
   constructor() {
@@ -112,20 +82,14 @@ function session() {
 }
 
 test('Store background graph contains only read-only transport and protocol surfaces', async () => {
-  const { graph, bundledSource } = await sourceGraph(STORE_ENTRY);
-  const relativeNames = [...graph.keys()].map((filename) => (
-    `/${path.relative(EXTENSION_ROOT, filename).replaceAll('\\', '/')}`
-  ));
-  for (const suffix of FORBIDDEN_MODULE_SUFFIXES) {
-    assert.deepEqual(
-      relativeNames.filter((filename) => filename.endsWith(suffix)),
-      [],
-      suffix,
-    );
-  }
-  for (const [filename, source] of graph) {
+  const bundles = await compileBrowserBundles();
+  const worker = bundles.get('background.js');
+  const bundledSource = new TextDecoder().decode(worker.bytes);
+  auditReadOnlyBackground(bundledSource);
+  for (const filename of worker.sources) {
+    const source = await readFile(new URL(`../${filename}`, import.meta.url), 'utf8');
     for (const expression of FORBIDDEN_SURFACES) {
-      assert.doesNotMatch(source, expression, path.relative(EXTENSION_ROOT, filename));
+      assert.doesNotMatch(source, expression, filename);
     }
   }
   for (const expression of FORBIDDEN_SURFACES) {
@@ -133,13 +97,58 @@ test('Store background graph contains only read-only transport and protocol surf
   }
 });
 
-test('read-only handshake advertises exactly the four analytics capabilities', () => {
-  assert.deepEqual(READ_ONLY_CAPABILITIES, [
-    'capture.chats',
-    'capture.messages',
-    'capture.presence',
-    'history.sync',
+test('read-only runtime advertises six capabilities in agent.hello and four in config.applied', { timeout: 5_000 }, async (t) => {
+  const socket = new FakeSocket();
+  const admission = session();
+  const document = configDocument();
+  document.digest = await calculateConfigDigest(document);
+  const configured = Promise.withResolvers();
+  const runtime = createReadOnlyAgentRuntime({
+    extensionVersion: '2.0.4',
+    creatorAccountId: admission.payload.creator_account_id,
+    installationId: 'fixture-installation',
+    authTicket: 'bootstrap-1',
+    storageKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    chromeAdapter: {
+      onWake: () => () => {},
+      loadAgentInstallationId: async () => admission.payload.agent_installation_id,
+    },
+    ingestionStorageFactory: (options) => createReadOnlyIndexedDbIngestionStorage(new FakeIndexedDb(), options),
+    configHttpFactory: () => ({
+      fetchConfig: async () => ({ status: 200, etag: document.etag, document }),
+    }),
+    onConfigurationChanged: configured.resolve,
+    transportFactory: (options) => new ReadOnlyAgentWebSocketClient({
+      ...options,
+      webSocketFactory: () => socket,
+      onValidationError: configured.reject,
+    }),
+  });
+  t.after(() => runtime.suspend());
+  await runtime.start();
+  socket.open();
+  const [hello] = socket.sent;
+  assert.equal(hello.type, 'agent.hello');
+  assert.deepEqual(hello.payload.capabilities, [
+    ...EXPECTED_CONFIG_CAPABILITIES,
+    'history.catchup.v1',
+    'signing.parameters.v1',
   ]);
+
+  admission.payload.agent_stream_id = hello.payload.agent_stream_id;
+  socket.receive(admission);
+  await configured.promise;
+  const applied = socket.sent.find((frame) => frame.type === 'config.applied');
+  assert.ok(applied, 'runtime did not send config.applied');
+  assert.equal(applied.payload.outcome, 'applied');
+  assert.equal(applied.payload.config_revision, document.config_revision);
+  assert.deepEqual(applied.payload.capabilities, EXPECTED_CONFIG_CAPABILITIES.map(
+    (capability) => ({ capability, status: 'active', detail: null }),
+  ));
+});
+
+test('standalone read-only client defaults to four capabilities and rejects command frames', () => {
+  assert.deepEqual(READ_ONLY_CAPABILITIES, EXPECTED_CONFIG_CAPABILITIES);
   const sockets = [];
   const validationErrors = [];
   const client = new ReadOnlyAgentWebSocketClient({
@@ -203,8 +212,8 @@ test('read-only protocol rejects an added capability before transport', () => {
   }), /capabilities/);
 });
 
-test('read-only configuration accepts no platform action policy', () => {
-  const document = {
+function configDocument() {
+  return {
     operation: 'agent.config.document',
     protocol_version: '2',
     creator_account_id: 'creator-1',
@@ -233,6 +242,10 @@ test('read-only configuration accepts no platform action policy', () => {
       retry_limit: 3,
     },
   };
+}
+
+test('read-only configuration accepts no platform action policy', () => {
+  const document = configDocument();
   assert.equal(parseAgentConfigDocumentResponse(structuredClone(document)).config_revision, 'config-1');
   document.command_policy.allowed_actions.push('unsupported.action');
   assert.throws(() => parseAgentConfigDocumentResponse(document), /allowed_actions/);

@@ -1,31 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { expect } from '@playwright/test';
 import playwrightUtil from '../node_modules/playwright/lib/util.js';
 import playwrightExpect from '../node_modules/playwright/lib/matchers/expect.js';
 import { base as reporter } from 'playwright/lib/runner';
-import { buildStableConnectionDiagnostic, redactStableConnectionAssertionError, withoutReportedExpectStep } from '../../tools/e2e-capture/lib/stable-connection-diagnostic.mjs';
+import { buildStableConnectionDiagnostic, redactStableConnectionAssertionError, verifyStableConnection, withoutReportedExpectStep } from '../../tools/e2e-capture/lib/stable-connection-diagnostic.mjs';
 
 const { serializeError } = playwrightUtil;
 
 async function renderStableFailure(actual = null) {
-  const source = await readFile(new URL('../../tools/e2e-capture/tests/capture.spec.mjs', import.meta.url), 'utf8');
-  const step = source.split("test.step('a stable connection resets persisted recovery history through normal UI polling'")[1];
-  const handler = step.split('} catch (error) {')[1].split('} finally { watcher.stop(); }')[0];
   const initialConnection = 'synthetic_expected_token';
-  let error;
-  try { expect(actual).toBe(initialConnection); } catch (failure) { error = failure; }
   const worker = { url: () => '/background.js' };
   const attachments = [];
   const output = [];
-  const dependencies = {
-    error, initialConnection, worker,
-    summary: { connectionToken: actual, lastHeartbeatAt: '2026-01-01T00:00:00Z', agentStatus: 'private_status' },
+  const error = await verifyStableConnection({
+    expect, playwrightExpect, initialConnection, worker,
+    readSummary: async () => ({ connectionToken: actual, lastHeartbeatAt: '2026-01-01T00:00:00Z', agentStatus: 'private_status' }),
     context: { serviceWorkers: () => [worker] },
-    statusPolls: 2, lastStatusPollAt: 90, popupClosedAt: 95,
-    watcher: { creations: [] },
+    progress: () => ({ statusPolls: 2, lastStatusPollAt: 90, popupClosedAt: 95, workerStartsDuringStep: 0 }),
     extensionState: async () => ({
       connectionToken: initialConnection, workerInstanceId: 'private_worker',
       runtimeReady: true, socketOpen: false, sessionBound: false,
@@ -33,15 +26,12 @@ async function renderStableFailure(actual = null) {
         at, event: 'channel-close', code: 4001, reason: 'private_reason', wasStable: true,
       })),
     }),
-    test: { info: () => ({ attach: async (name, options) => {
+    attach: async (name, options) => {
       attachments.push({ name, ...options, body: Buffer.from(options.body) });
-    } }) },
-    console: { error: (...values) => output.push(values.join(' ')) },
-    buildStableConnectionDiagnostic, redactStableConnectionAssertionError,
-  };
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await assert.rejects(new AsyncFunction(...Object.keys(dependencies), handler)(...Object.values(dependencies)),
-    (failure) => failure === error);
+    },
+    log: line => output.push(line),
+  }).catch(failure => failure);
+  assert.equal(error?.matcherResult?.name, 'toBe');
   const result = { status: 'failed', retry: 0, errors: [serializeError(error)], attachments, steps: [] };
   const testCase = {
     expectedStatus: 'passed', results: [result], tags: [],
@@ -191,11 +181,29 @@ test('stable token redaction covers colored overlapping values while retaining u
 });
 
 test('stable step keeps the token equality assertion and attaches diagnostics', async () => {
-  const source = await readFile(new URL('../../tools/e2e-capture/tests/capture.spec.mjs', import.meta.url), 'utf8');
-  const step = source.split("test.step('a stable connection resets persisted recovery history through normal UI polling'")[1].split('let pendingEncryptedOutbox')[0];
-  assert.match(step, /expect\(summary\.connectionToken\)\.toBe\(initialConnection\)/u);
-  assert.match(step, /withoutReportedExpectStep\(\(\) => expect\(summary\.connectionToken\)\.toBe\(initialConnection\), playwrightExpect\)/u);
-  assert.match(step, /test\.info\(\)\.attach\(/u);
-  assert.match(step, /redactStableConnectionAssertionError\(error, summary\?\.connectionToken, initialConnection\)/u);
-  assert.doesNotMatch(step, /throw new Error\(`Stable connection diagnostic:/u);
+  const initialConnection = 'synthetic_expected_token';
+  const original = new Error('Original assertion failure');
+  const attachments = [];
+  const run = actual => verifyStableConnection({
+    initialConnection, playwrightExpect,
+    readSummary: async () => ({ connectionToken: actual }),
+    expect(value) {
+      assert.equal(value, actual);
+      assert.equal(playwrightExpect.expectConfig().testInfo, null);
+      return { toBe(expected) {
+        assert.equal(expected, initialConnection);
+        if (value !== expected) throw original;
+      } };
+    },
+    worker: {}, context: { serviceWorkers: () => [] },
+    progress: () => ({}), log() {},
+    attach: async (name, options) => { attachments.push({ name, ...options }); },
+  });
+  await run(initialConnection);
+  assert.equal(attachments.length, 0);
+  await assert.rejects(run('synthetic_changed_token'), error => error === original);
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].name, 'stable-connection-diagnostic');
+  assert.equal(attachments[0].contentType, 'application/json');
+  assert.equal(JSON.parse(attachments[0].body).workerChangedDuringStep, true);
 });

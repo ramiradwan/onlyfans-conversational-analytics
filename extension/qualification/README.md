@@ -8,13 +8,22 @@ Install the pinned automation browser with `npx playwright install chromium`.
 `build.mjs` owns the Chrome 132 target, output isolation, deterministic compilation,
 read-only graph, dependency integrity and exact ZIP audits. `--outdir=<directory>`
 selects a fresh candidate directory. A failed candidate is never promoted over an
-existing release. Package and manifest versions must agree. Signer 0.2.0 is bound
-to its reviewed archive digest and numeric release coordinates in
-`signer-release.mjs`; both build audits check those identities.
-See [signer integration qualification](signer-0.2.0.md) for its evidence and rule gate.
+existing release. Package and manifest versions must agree. The connector archive
+and release coordinates are pinned in `signer-release.mjs`. The build checks
+the installed connector against that archive. The verifier rejects raw signing
+rule overrides.
+
+Supply the release configuration and the paths to both browsers. For example,
+with the corresponding environment variables set in PowerShell, run
 
 ```powershell
-npm run verify:release -- --packaged-signing-rule=<rule.json> --legal-release-bindings=<bindings.json> --privacy-policy-url=<https-url> --chromium-min=<chromium-132.exe> --chromium-current=<current-chromium.exe> --acceptance-evidence=<acceptance.json>
+npm run verify:release -- `
+  "--customer-release-config=$env:CUSTOMER_RELEASE_CONFIG" `
+  "--legal-release-bindings=$env:LEGAL_RELEASE_BINDINGS" `
+  "--privacy-policy-url=$env:PRIVACY_POLICY_URL" `
+  "--chromium-min=$env:CHROMIUM_132" `
+  "--chromium-current=$env:CHROMIUM_CURRENT" `
+  "--acceptance-evidence=$env:ACCEPTANCE_EVIDENCE"
 ```
 
 The runner requires a clean source revision. It runs unit tests and architecture
@@ -24,7 +33,10 @@ It checks the ZIP digest again before promotion. Releases are retained under
 `dist/release/<sha256>/` with their reports; an earlier release is preserved.
 Failed candidates remain at the printed temporary path for investigation.
 
-Automation uses persistent Chromium contexts and real popup actions. It covers
+Both browsers check toolbar listener registration and navigate from the popup to setup.
+Current Chromium also dispatches the toolbar action against a blank tab and
+checks that setup opens. Chromium 132 lacks that automation command.
+The remaining checks cover
 fresh install with only the required local Bridge access, legal choices while analytics stays off,
 absence of HTTP requests during the observed popup actions, and deletion followed by reacceptance in
 the same worker. `OFCA_HEADLESS=1` selects headless Chromium. These tests do not

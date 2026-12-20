@@ -6,7 +6,7 @@ import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
 import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mjs';
-import { guardSignerRefresh } from '../transport/signer-refresh-budget.mjs';
+import { reserveSignerRecovery } from '../transport/signer-refresh-budget.mjs';
 
 const realStorage = createReadOnlyIndexedDbIngestionStorage(indexedDB, {
   databaseName: 'synthetic-signer-worker-recovery', encryptionKey: TRAVERSAL_KEY,
@@ -14,8 +14,13 @@ const realStorage = createReadOnlyIndexedDbIngestionStorage(indexedDB, {
 let pausePageCommit = false;
 let enteredPageCommit = false;
 const cursors = [];
-const f = createSignerReleaseFixture();
-f.reply = (request) => f.response(nativeTraversalBody(request));
+function createFixture(initialDocumentId) {
+  const fixture = createSignerReleaseFixture({ initialDocumentId });
+  fixture.reply = (request) => fixture.response(nativeTraversalBody(request));
+  fixture.persistence = createAccountSigningPersistence(realStorage, TRAVERSAL_ACCOUNT);
+  return fixture;
+}
+let f;
 const storage = {
   runTransaction(mode, stores, work, controls) {
     return realStorage.runTransaction(mode, stores, async (tx) => {
@@ -37,7 +42,6 @@ outbox.commitPage = async (options) => {
   try { return await commitPage(options); }
   finally { enteredPageCommit = false; }
 };
-f.persistence = createAccountSigningPersistence(realStorage, TRAVERSAL_ACCOUNT);
 let coordinator;
 
 async function snapshot() {
@@ -49,23 +53,25 @@ async function snapshot() {
       evidence: (await tx.getAll('coverage_evidence')).sort((a, b) => a.source_seq - b.source_seq),
       outbox: (await tx.getAll('outbox')).sort((a, b) => a.source_seq - b.source_seq),
     }));
-  return { identity: outbox.identityState(), jobs, ...material, cursors, reloads: f.calls.reloads };
+  return { identity: outbox.identityState(), jobs, ...material, cursors, reloads: f.calls.reloads, documentId: f.currentDocument() };
 }
 
 onmessage = async ({ data }) => {
   try {
+    f ??= createFixture(data.documentId);
     if (data.action === 'refresh-budget') {
-      const guarded = guardSignerRefresh(f.chromeApi, { storage: realStorage,
-        creatorAccountId: TRAVERSAL_ACCOUNT, now: () => Date.parse(TRAVERSAL_TIME) + (data.advanceMs ?? 0) });
-      if (data.interruptAfterReservation) {
-        f.chromeApi.tabs.reload = async () => {
+      let blocked = false;
+      try {
+        await reserveSignerRecovery({
+          storage: realStorage, creatorAccountId: TRAVERSAL_ACCOUNT,
+          now: () => Date.parse(TRAVERSAL_TIME) + (data.advanceMs ?? 0),
+        });
+        if (data.interruptAfterReservation) {
           postMessage({ stage: 'refresh-reserved' });
           await new Promise(() => {});
-        };
-      }
-      let blocked = false;
-      try { await guarded.tabs.reload(f.tab.id); }
-      catch (error) {
+        }
+        await f.chromeApi.tabs.reload(f.tab.id);
+      } catch (error) {
         if (error.code !== 'history_refresh_backoff') throw error;
         blocked = true;
       }
@@ -99,7 +105,7 @@ onmessage = async ({ data }) => {
       return;
     }
     if (data.action !== 'wake') throw new Error('Unknown QA action');
-    const provider = await f.createProvider();
+    const provider = await f.createProvider({ idFactory: () => crypto.randomUUID() });
     coordinator = new HistoryAcquisitionCoordinator({
       outbox,
       signer: { async read(request) {
@@ -110,6 +116,7 @@ onmessage = async ({ data }) => {
       configuration: () => traversalConfiguration(),
       session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }),
       now: () => TRAVERSAL_TIME,
+      clock: () => Date.parse(TRAVERSAL_TIME) + data.wakeIndex * 60_000,
     });
     pausePageCommit = data.pausePageCommit === true;
     const result = await coordinator.wake();

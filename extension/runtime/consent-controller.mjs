@@ -1,4 +1,16 @@
-import { DocumentObserverCoordinator, OBSERVER_STATE_TYPE, OBSERVER_REOPEN_TYPE } from './document-observer.mjs';
+import {
+  UI_STATUS_MESSAGE_TYPE,
+  UI_HISTORY_CHOICE_MESSAGE_TYPE,
+  UI_TRANSITION_MESSAGE_TYPE,
+  UI_CLEAR_PREVIEW_MESSAGE_TYPE,
+  UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
+  UI_RELOAD_TABS_MESSAGE_TYPE,
+  ONLYFANS_ORIGIN_PATTERN,
+  OBSERVER_STATE_TYPE,
+  OBSERVER_REOPEN_TYPE,
+} from '../contracts/browser.mts';
+import { localHistoryError, startupError, transportState } from '../contracts/delivery.mts';
+import { DocumentObserverCoordinator } from './document-observer.mjs';
 import { allowsUiMessage } from './ui-surfaces.mjs';
 import { OperationScope, SerialExecutor } from './operation-scope.mjs';
 import { DELETE_INTENT_KEY, deletionIntent } from './deletion-state.mjs';
@@ -16,13 +28,6 @@ export const CONSENT_STORAGE_KEY = 'ofca_consent_v1';
 export const ACTIVE_ACCOUNT_PARTITION_KEY = 'active_account_partition_v5';
 export const CONSENT_POLICY_REVISION = '1';
 export const CAPTURE_RECEIPT_KEY = 'ofca_capture_receipt_v1';
-export const UI_STATUS_MESSAGE_TYPE = 'ofca.ui.status';
-export const UI_HISTORY_CHOICE_MESSAGE_TYPE = 'ofca.ui.history-choice';
-export const UI_TRANSITION_MESSAGE_TYPE = 'ofca.ui.transition';
-export const UI_CLEAR_PREVIEW_MESSAGE_TYPE = 'ofca.ui.clear-preview';
-export const UI_DELETE_LOCAL_DATA_MESSAGE_TYPE = 'ofca.ui.delete-local-data';
-export const UI_RELOAD_TABS_MESSAGE_TYPE = 'ofca.ui.reload-tabs';
-export const ONLYFANS_ORIGIN_PATTERN = 'https://onlyfans.com/*';
 export const LOCAL_ANALYTICS_ORIGIN_PATTERN = LOCAL_SERVICE_PATTERN;
 export const LOCAL_ANALYTICS_HEALTH_URL = LOCAL_SERVICE_HEALTH;
 export const PREVIEW_PRUNE_ALARM_NAME = 'ofca-preview-retention';
@@ -895,16 +900,13 @@ export class ConsentController {
       brain_bound: this.phase === 'full',
       preview,
       delivery: {
-        startup_error_code: ['startup_failed', 'local_service_unavailable', 'local_service_timeout'].includes(runtime.startup_error_code)
-          ? runtime.startup_error_code : null,
-        history_error_code: ['history_unavailable', 'unsupported_browser', 'identity_required', 'history_dependency_wait', 'software_update_required', 'operator_paused'].includes(runtime.history_error_code)
-          ? runtime.history_error_code : null,
+        startup_error_code: startupError(runtime.startup_error_code),
+        history_error_code: localHistoryError(runtime.history_error_code),
         browser_tab_sleeping: this.phase === 'full'
           && onlyFansTabs.some((tab) => Number.isInteger(tab?.id))
           && onlyFansTabs.every((tab) => Object.hasOwn(tab, 'frozen') && tab.frozen === true),
         capture_drop_counts: structuredClone(runtime.capture_drop_counts ?? {}),
-        transport_state: ['authenticated', 'authenticating', 'disconnected'].includes(runtime.transport_state)
-          ? runtime.transport_state : 'disconnected',
+        transport_state: transportState(runtime.transport_state),
         runtime_ready: runtime.runtime_ready === true,
         socket_open: runtime.socket_open === true,
         pending_entries: Number.isSafeInteger(runtime.pending_entries)

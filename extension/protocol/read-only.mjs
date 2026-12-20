@@ -23,16 +23,13 @@ import {
   uuid,
 } from './read-only-validation.mjs';
 
-export const READ_ONLY_CAPABILITIES = Object.freeze([
-  'capture.chats',
-  'capture.messages',
-  'capture.presence',
-  'history.sync',
-]);
+import { AGENT_HELLO } from '../contracts/hello.mts';
+import { READ_ONLY_HELLO, READ_ONLY_HELLO_CAPABILITIES } from '../contracts/capabilities.mts';
+export { READ_ONLY_CAPABILITIES, READ_ONLY_HELLO_CAPABILITIES } from '../contracts/capabilities.mts';
 
 const healthSummary = object({ status: literal('healthy', 'degraded'), detail: nullable(string) });
 const capabilityStatus = object({
-  capability: literal(...READ_ONLY_CAPABILITIES, 'history.catchup.v1', 'signing.parameters.v1'),
+  capability: literal(...READ_ONLY_HELLO_CAPABILITIES),
   status: literal('active', 'degraded', 'unsupported'),
   detail: nullable(string),
 });
@@ -102,16 +99,9 @@ const snapshotFrame = discriminatedBy('frame_kind', {
 });
 
 const payloadValidators = {
-  'agent.hello': object({
-    auth_ticket: nonEmptyString,
-    agent_installation_id: uuid,
-    requested_creator_account_id: nonEmptyString,
-    capabilities: array(literal(...READ_ONLY_CAPABILITIES, 'history.catchup.v1', 'signing.parameters.v1'), 1),
-    extension_version: nonEmptyString,
-    agent_stream_id: uuid,
-    last_acknowledged_source_seq: integer(0),
-    applied_config_revision: nullable(string),
-  }),
+  [AGENT_HELLO]: object(READ_ONLY_HELLO.requiredFields({
+    nonEmptyString, uuid, string, integer, literal, array, nullable,
+  })),
   'agent.session': object({
     connection_id: uuid,
     fencing_token: nonEmptyString,
@@ -224,7 +214,7 @@ const payloadValidators = {
   }),
 };
 
-const agentToBrainTypes = new Set(['agent.hello', 'agent.heartbeat', 'ingest.snapshot', 'ingest.delta', 'presence.observed', 'config.applied']);
+const agentToBrainTypes = new Set([AGENT_HELLO, 'agent.heartbeat', 'ingest.snapshot', 'ingest.delta', 'presence.observed', 'config.applied']);
 const brainToAgentTypes = new Set(['agent.session', 'sync.required', 'ingest.ack', 'ingest.rejected', 'protocol.error', 'config.available']);
 
 function parseDirectional(value, allowedTypes) {

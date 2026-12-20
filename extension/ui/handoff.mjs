@@ -1,4 +1,4 @@
-import { DESKTOP_HANDOFF_WINDOW_KEY } from '../runtime/ui-surfaces.mjs';
+import { DESKTOP_HANDOFF_WINDOW_KEY } from '../contracts/browser.mts';
 
 // Only a compact window opened for the desktop app closes itself.
 export function createHandoffFinisher() {

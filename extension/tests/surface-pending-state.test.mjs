@@ -11,59 +11,68 @@ function event() {
   return { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn),
     emit: (...args) => { for (const fn of listeners) fn(...args); } };
 }
-async function surface(t, entry, mode = 'off') {
-  const source = new URL(`../${entry}.js`, import.meta.url);
-  const bundle = await build({ stdin: { contents: `${await readFile(source, 'utf8')}\nglobalThis.probe = {page, client};`,
-    resolveDir: fileURLToPath(new URL('../', import.meta.url)), sourcefile: `${entry}.js` },
-  bundle: true, write: false, format: 'iife' });
+async function surface(t, entry, mode = 'off', { unavailable = false } = {}) {
+  const bundle = await build({
+    entryPoints: [fileURLToPath(new URL(`../${entry}.js`, import.meta.url))],
+    bundle: true, write: false, format: 'iife',
+  });
   const nodes = new Map();
   const node = (id) => {
     if (!nodes.has(id)) {
       const listeners = new Map();
       nodes.set(id, { dataset: {}, disabled: false, checked: false, textContent: '',
         classList: { toggle(name, value) { if (name === 'hidden') nodes.get(id).hidden = value; } },
-        setAttribute() {}, removeAttribute() {}, getClientRects: () => [], scrollIntoView() {}, querySelector: () => null,
+        attributes: {}, setAttribute(name, value) { this.attributes[name] = value; },
+        removeAttribute(name) { delete this.attributes[name]; },
+        getClientRects: () => [], scrollIntoView() {}, querySelector: () => null,
         addEventListener: (type, fn) => listeners.set(type, fn), dispatch: (type) => listeners.get(type)?.() });
     }
     return nodes.get(id);
   };
   const model = { status: { consent: { mode, resume_mode: mode === 'paused' ? 'full' : null }, phase: mode },
     legal: { configured: true, flow: { stage: 'pre_mode', transaction_id: 'fixture-review', terms_event_id: null, risk_event_id: null } } };
-  let action = null, desktopControl = false, releaseStatus = null;
+  let action = null, desktopControl = false;
+  const pagehide = event(), storageChanged = event();
   const port = { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage(message) {
     if (message.type === 'status') queueMicrotask(() => port.onMessage.emit({ state: 'unavailable', desktop_control: desktopControl }));
   } };
   const sandbox = {
-    chrome: { runtime: { getURL: () => 'fixture', connect: () => port, async sendMessage(message) {
-      if (message.type === 'ofca.ui.status') {
-        const status = structuredClone(model.status);
-        if (releaseStatus) await releaseStatus.promise;
-        return { ok: true, status };
-      }
+    chrome: { runtime: { getURL: () => 'fixture', connect() {
+      if (unavailable) throw new Error('worker_unavailable');
+      return port;
+    }, async sendMessage(message) {
+      if (unavailable) throw new Error('worker_unavailable');
+      if (message.type === 'ofca.ui.status') return { ok: true, status: structuredClone(model.status) };
       if (message.type === 'ofca.legal-activation.status') return { ok: true, result: structuredClone(model.legal) };
       if (action) return action(message);
       throw new Error('unexpected_command');
-    } }, storage: { onChanged: event(), session: { async get() { return {}; } } } },
+    } }, storage: { onChanged: storageChanged, session: { async get() { return {}; } } } },
     URL, TextEncoder, AbortController, setTimeout, clearTimeout, requestAnimationFrame: setImmediate, HTMLElement: class {},
     location: { hash: '' }, sessionStorage: { getItem() { return null; } },
-    window: { addEventListener() {}, removeEventListener() {} },
-    document: { getElementById: node, querySelector: node, activeElement: null, body: null,
+    window: { addEventListener(name, fn) { if (name === 'pagehide') pagehide.addListener(fn); }, removeEventListener() {} },
+    document: { visibilityState: 'visible', getElementById: node, querySelector: node, activeElement: null, body: null,
       querySelectorAll: (selector) => selector === 'button, input' ? [...nodes.values()] : [],
       addEventListener() {}, removeEventListener() {} },
     fetch: async () => ({ json: async () => ({}) }),
   };
   runInNewContext(bundle.outputFiles[0].text, sandbox);
-  const { page, client } = sandbox.probe;
-  t.after(() => client.stop());
-  for (let i = 0; i < 30 && node('main').dataset.ready !== 'true'; i++) await tick();
-  assert.equal(node('main').dataset.ready, 'true');
-  return { node, model, port, page, client, setAction(fn) { action = fn; },
-    setControl(value) { desktopControl = value; },
-    holdRefresh() {
-      let resolve;
-      releaseStatus = { promise: new Promise((done) => { resolve = done; }) };
-      return () => { resolve(); releaseStatus = null; };
-    } };
+  t.after(() => pagehide.emit());
+  await tick();
+  assert.equal(node('main').dataset[unavailable ? 'initialized' : 'ready'], 'true');
+  return {
+    node, model, port, queried: id => nodes.has(id),
+    setAction(fn) { action = fn; },
+    async setControl(value) {
+      desktopControl = value;
+      port.onMessage.emit({ type: 'surface_changed' });
+      await tick();
+    },
+    async recover() {
+      unavailable = false;
+      storageChanged.emit({ recovery: { newValue: true } }, 'local');
+      await tick();
+    },
+  };
 }
 
 for (const [id, command, field] of [
@@ -72,7 +81,7 @@ for (const [id, command, field] of [
 ]) test(`${id} writes only its own action and recovers a lost response`, async (t) => {
   const h = await surface(t, 'setup'); const messages = [];
   await h.node('start-preview').dispatch('click');
-  await h.client.sync(); await tick();
+  await tick();
   h.setAction((message) => {
     messages.push(message);
     h.model.legal.flow[field] = 'fixture-receipt';
@@ -80,7 +89,7 @@ for (const [id, command, field] of [
   });
   h.node(id).checked = true;
   await h.node(id).dispatch('change');
-  assert.equal(h.page.busy, false);
+  assert.equal(h.node('main').attributes['aria-busy'], 'false');
   assert.equal(h.node(id).checked, true);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].type, `ofca.legal-activation.${command}`);
@@ -91,15 +100,11 @@ for (const [id, command, field] of [
 test('paused Full remains a desktop handoff as control sessions change', async (t) => {
   const h = await surface(t, 'popup', 'paused');
   assert.equal(h.node('journey-primary').textContent, 'Continue in the desktop app');
-  h.setControl(true);
-  h.port.onMessage.emit({ type: 'surface_changed' });
-  await h.client.refresh();
-  await tick();
+  await h.setControl(true);
+  assert.equal(h.node('desktop-status').textContent, 'Connected');
   assert.equal(h.node('journey-primary').textContent, 'Continue in the desktop app');
-  h.setControl(false);
-  h.port.onMessage.emit({ type: 'surface_changed' });
-  await h.client.refresh();
-  await tick();
+  await h.setControl(false);
+  assert.equal(h.node('desktop-status').textContent, 'Not connected');
   assert.equal(h.node('journey-primary').textContent, 'Continue in the desktop app');
 });
 
@@ -122,80 +127,12 @@ test('setup and popup omit #retry-runtime and recover passively through surface-
     assert.doesNotMatch(section, /Try again/i);
     assert.ok(section.includes(page === 'setup' ? 'The app can’t connect right now.' : "The app can't connect right now."));
 
-    const source = new URL(`../${page}.js`, import.meta.url);
-    const bundle = await build({
-      stdin: {
-        contents: `${await readFile(source, 'utf8')}\nglobalThis.probe = {client};`,
-        resolveDir: fileURLToPath(new URL('../', import.meta.url)),
-        sourcefile: `${page}.js`,
-      },
-      bundle: true, write: false, format: 'iife',
-    });
-    const nodes = new Map();
-    const queried = new Set();
-    const node = (id) => {
-      queried.add(id);
-      if (!nodes.has(id)) {
-        const classes = new Set();
-        nodes.set(id, {
-          dataset: {}, disabled: false, checked: false, textContent: '',
-          classList: {
-            toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
-            contains(name) { return classes.has(name); },
-          },
-          setAttribute() {}, removeAttribute() {},
-          addEventListener() {}, querySelector: () => null,
-        });
-      }
-      return nodes.get(id);
-    };
-    let runtimeDown = true, connectAllowed = false;
-    const windowListeners = new Map();
-    const storageChanged = event();
-    const port = { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage() {} };
-    const sandbox = {
-      chrome: {
-        runtime: {
-          getURL: () => 'fixture',
-          connect() {
-            if (!connectAllowed) throw new Error('worker_unavailable');
-            return port;
-          },
-          async sendMessage(message) {
-            if (runtimeDown) throw new Error('worker_unavailable');
-            if (message.type === 'ofca.ui.status') return { ok: true, status: { consent: { mode: 'off', resume_mode: null }, phase: 'off' } };
-            if (message.type === 'ofca.legal-activation.status') {
-              return { ok: true, result: { configured: true, flow: { stage: 'pre_mode', terms_event_id: null, risk_event_id: null } } };
-            }
-            return { ok: true, result: null };
-          },
-        },
-        storage: { onChanged: storageChanged, session: { async get() { return {}; } } },
-      },
-      URL, TextEncoder, AbortController, setTimeout, clearTimeout, HTMLElement: class {},
-      location: { hash: '' }, sessionStorage: { getItem() { return null; } },
-      window: {
-        addEventListener(name, fn) { windowListeners.set(name, fn); },
-        removeEventListener() {},
-      },
-      document: {
-        visibilityState: 'visible',
-        getElementById: node, querySelector: node, querySelectorAll: () => [],
-        addEventListener() {}, removeEventListener() {},
-      },
-      fetch: async () => ({ json: async () => ({}) }),
-    };
-    runInNewContext(bundle.outputFiles[0].text, sandbox);
-    t.after(() => sandbox.probe.client.stop());
-    for (let i = 0; i < 30 && node('main').dataset.initialized !== 'true'; i++) await tick();
-    assert.equal(node('main').dataset.initialized, 'true');
-    assert.equal(queried.has('retry-runtime'), false, `${page}.js must not bind #retry-runtime`);
-    assert.equal(node('runtime-unavailable').classList.contains('hidden'), false);
-    assert.equal(node('runtime-body').textContent, 'Connection interrupted. Reconnecting…');
-    runtimeDown = false; connectAllowed = true;
-    storageChanged.emit({ recovery: { newValue: true } }, 'local');
-    for (let i = 0; i < 30 && node('main').dataset.ready !== 'true'; i++) await tick();
-    assert.equal(node('runtime-unavailable').classList.contains('hidden'), true);
-    assert.equal(node('main').dataset.ready, 'true');
+    const h = await surface(t, page, 'off', { unavailable: true });
+    assert.equal(h.queried('retry-runtime'), false, `${page}.js must not bind #retry-runtime`);
+    assert.equal(h.node('runtime-unavailable').hidden, false);
+    assert.equal(h.node('runtime-body').textContent, 'Connection interrupted. Reconnecting…');
+    await h.recover();
+    assert.equal(h.node('runtime-unavailable').hidden, true);
+    assert.equal(h.node('main').dataset.ready, 'true');
   }
 });

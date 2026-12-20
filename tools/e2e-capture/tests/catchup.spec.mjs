@@ -1,3 +1,4 @@
+import { ONLYFANS_ORIGIN_PATTERN } from '../../../extension/contracts/browser.mts';
 import { cp, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,6 @@ import { BrainProcess } from '../lib/brain.mjs';
 import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture,
   readServedRuntimeConfig } from '../lib/brain-probe.mjs';
 import {
-  ONLYFANS_ORIGIN_PATTERN,
   acceptNativeHostPermissionPrompt,
   connectFullAnalytics,
   openManageExtension,

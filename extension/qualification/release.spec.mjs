@@ -3,6 +3,35 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { UUID } from '../../shared/browser-tasks/wire.mjs';
 
+async function expectSetup(page, extensionId) {
+  const setupPage = `chrome-extension://${extensionId}/setup.html`;
+  await page.waitForURL(url => {
+    const journeyId = url.hash.slice('#journey='.length);
+    return UUID.test(journeyId) && url.href === `${setupPage}#journey=${journeyId}`;
+  });
+  await expect(page.locator('#legal-unavailable')).toBeHidden();
+  await expect(page.locator('#start-choice')).toBeVisible();
+}
+
+async function exerciseToolbar(context, extensionId) {
+  // The browser dispatches the action against the initial blank tab. The
+  // extracted worker and manifest are unchanged throughout this test.
+  const browser = await context.browser().newBrowserCDPSession();
+  try {
+    const { targetInfos } = await browser.send('Target.getTargets', { filter: [{ type: 'tab' }] });
+    expect(targetInfos).toHaveLength(1);
+    const targetId = targetInfos[0].targetId;
+    const [setup] = await Promise.all([
+      context.waitForEvent('page'),
+      browser.send('Extensions.triggerAction', { id: extensionId, targetId }),
+    ]);
+    await expectSetup(setup, extensionId);
+    await setup.close();
+  } finally {
+    await browser.detach();
+  }
+}
+
 test('extracted release starts disabled, records UI choices and deletes without a companion', async () => {
   if (!process.env.EXTENSION_ARTIFACT_DIR) throw new Error('EXTENSION_ARTIFACT_DIR is required');
   const directory = path.resolve(process.env.EXTENSION_ARTIFACT_DIR);
@@ -29,6 +58,15 @@ test('extracted release starts disabled, records UI choices and deletes without 
     context.on('request', (request) => {
       if (/^(https?:|wss?:)/.test(request.url())) requests.push(new URL(request.url()).origin);
     });
+    // Chromium 132 predates Extensions.triggerAction. Record only listener
+    // registration and the separate popup route on that browser.
+    await expect.poll(() => worker.evaluate(() => chrome.action?.onClicked.hasListeners())).toBe(true);
+    const scenarios = ['toolbar_listener_registered'];
+    if (major !== 132) {
+      await exerciseToolbar(context, extensionId);
+      await expectOnlyBridgeAccess();
+      scenarios.push('toolbar_opens_setup');
+    }
     const popup = await context.newPage();
     await popup.goto(`chrome-extension://${extensionId}/popup.html`);
     await expect(popup.locator('#mode-label')).toHaveText('Analytics off');
@@ -36,13 +74,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     const openedSetup = context.waitForEvent('page');
     await popup.locator('#journey-primary').click();
     const setup = await openedSetup;
-    const setupPage = `chrome-extension://${extensionId}/setup.html`;
-    await setup.waitForURL(url => {
-      const journeyId = url.hash.slice('#journey='.length);
-      return UUID.test(journeyId) && url.href === `${setupPage}#journey=${journeyId}`;
-    });
-    await expect(setup.locator('#legal-unavailable')).toBeHidden();
-    await expect(setup.locator('#start-choice')).toBeVisible();
+    await expectSetup(setup, extensionId);
     await setup.locator('#start-preview').click();
     await expect(setup.locator('#pre-mode')).toBeVisible();
     await setup.locator('#not-now-preview').click();
@@ -82,7 +114,8 @@ test('extracted release starts disabled, records UI choices and deletes without 
       extension_id: extensionId,
       minimum_chrome_version: manifest.minimum_chrome_version,
       result: 'passed',
-      scenarios: ['fresh_install_off', 'legal_ui_choices', 'no_http_during_popup_actions', 'delete_reaccept_same_worker'],
+      scenarios: [...scenarios, 'popup_opens_setup', 'fresh_install_off', 'legal_ui_choices',
+        'no_http_during_popup_actions', 'delete_reaccept_same_worker'],
     };
     if (process.env.OFCA_BROWSER_REPORT) {
       await writeFile(process.env.OFCA_BROWSER_REPORT, `${JSON.stringify(report, null, 2)}\n`);

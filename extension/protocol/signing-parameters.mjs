@@ -1,5 +1,5 @@
 export const SIGNING_PARAMETER_METHOD = 'agent.signing-rule.resolve';
-export const SIGNING_PARAMETER_CAPABILITY = 'signing.parameters.v1';
+export { SIGNING_PARAMETER_CAPABILITY } from '../contracts/capabilities.mts';
 export const PARAMETER_FAILURES = new Set(['parameters_pending', 'parameters_unavailable',
   'parameter_publication_rejected', 'parameter_engine_unsupported']);
 export function validateParameterRequest(request) {

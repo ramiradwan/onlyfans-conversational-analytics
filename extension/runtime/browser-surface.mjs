@@ -1,3 +1,5 @@
+import { historyError } from '../contracts/delivery.mts';
+
 // The extension's own state as reported to Brain over an authenticated
 // companion session (ADR 0045). It names no account, count, or identifier.
 export const BROWSER_SURFACE_SCHEMA = 'ofca-browser-surface/v2';
@@ -15,8 +17,7 @@ export function browserSurface({ consent, legal, historyErrorCode = null }) {
     site_access: siteAccess,
     history_permission: consent?.history_permission === true ? 'granted' : 'missing',
     legal_review_required: legal?.requires_reauthorization === true,
-    history_error_code: ['identity_required', 'unsupported_revision', 'history_unavailable', 'history_dependency_wait', 'software_update_required'].includes(historyErrorCode)
-      ? historyErrorCode : null,
+    history_error_code: historyError(historyErrorCode),
   };
 }
 

@@ -1,5 +1,13 @@
+import {
+  UI_OPEN_SURFACE_MESSAGE_TYPE,
+  DESKTOP_HANDOFF_WINDOW_KEY,
+  UI_HISTORY_CHOICE_MESSAGE_TYPE,
+  UI_TRANSITION_MESSAGE_TYPE,
+  UI_CLEAR_PREVIEW_MESSAGE_TYPE,
+  UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
+  LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
+} from '../contracts/browser.mts';
 // Packaged UI admission and navigation. These checks do not authorize capture.
-export const UI_OPEN_SURFACE_MESSAGE_TYPE = 'ofca.ui.open-surface';
 const PAGES = Object.freeze(['popup', 'setup', 'options']);
 
 export function uiSurface(sender, chromeApi) {
@@ -14,13 +22,13 @@ export function uiSurface(sender, chromeApi) {
 export function allowsUiMessage(sender, message, chromeApi) {
   const surface = uiSurface(sender, chromeApi);
   if (!surface) return false;
-  if (message?.type === 'ofca.ui.history-choice') return surface === 'options';
-  if (message?.type === 'ofca.ui.delete-local-data' || message?.type === 'ofca.ui.clear-preview') {
+  if (message?.type === UI_HISTORY_CHOICE_MESSAGE_TYPE) return surface === 'options';
+  if (message?.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE || message?.type === UI_CLEAR_PREVIEW_MESSAGE_TYPE) {
     return surface === 'options';
   }
   if (typeof message?.type === 'string' && message.type.startsWith('ofca.legal-activation.')
-    && message.type !== 'ofca.legal-activation.status') return surface === 'setup';
-  if (message?.type === 'ofca.ui.transition') {
+    && message.type !== LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE) return surface === 'setup';
+  if (message?.type === UI_TRANSITION_MESSAGE_TYPE) {
     if (surface === 'popup') return ['pause', 'resume'].includes(message.mode);
     if (message.mode === 'revoked') return surface === 'options';
   }
@@ -28,7 +36,6 @@ export function allowsUiMessage(sender, message, chromeApi) {
 }
 
 export const DESKTOP_HANDOFF_STORAGE_KEY = 'desktop_handoff_v1';
-export const DESKTOP_HANDOFF_WINDOW_KEY = 'desktop_handoff_window_v1';
 const SECTIONS = Object.freeze({ setup: ['', 'full', 'desktop'], options: ['', 'connection', 'data', 'history'] });
 const WINDOW_SIZE = Object.freeze({ width: 480, height: 760 });
 

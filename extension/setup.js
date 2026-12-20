@@ -1,16 +1,21 @@
+import {
+  OBSERVER_REOPEN_TYPE,
+  WORKSPACE_MESSAGE_TYPE,
+  WORKSPACE_STATE_KEY,
+  LEGAL_ACCEPT_TERMS_MESSAGE_TYPE,
+  LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE,
+  LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE,
+  LEGAL_CHOOSE_MODE_MESSAGE_TYPE,
+  BROWSER_TASK_ENTRY_KEY,
+  BROWSER_TASK_ADOPTION_KEY,
+} from './contracts/browser.mts';
 // Extension-owned setup presentation. Existing runtime controllers retain authority.
-import { OBSERVER_REOPEN_TYPE } from './runtime/document-observer.mjs';
-import { WORKSPACE_MESSAGE_TYPE } from './runtime/onboarding-entry.mjs';
-import { WORKSPACE_STATE_KEY } from './runtime/onboarding-workspace.mjs';
 import { FULL_REVIEW_INTENT_KEY, createFullReviewIntentConsumer, createFullReviewPersistence } from './runtime/onboarding-full-intent.mjs';
-import { LEGAL_ACCEPT_TERMS_MESSAGE_TYPE, LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE,
-  LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE, LEGAL_CHOOSE_MODE_MESSAGE_TYPE } from './runtime/legal-activation-controller.mjs';
 import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mjs';
 import { customerJourney, hasModeAccess, manualPairingAction, modeChoiceAvailable, needsAgreement } from './ui/presentation.mjs';
 import { element, show, text, renderLoading, renderJourney, renderLegalLinks, createPageActions } from './ui/dom.mjs';
 import { requestAnalyticsAccess, transition, restoreAccess, openCreatorAccount } from './ui/actions.mjs';
 import { createDesktopLaunch } from './ui/desktop-launch.mjs';
-import { BROWSER_TASK_ENTRY_KEY, BROWSER_TASK_ADOPTION_KEY } from './runtime/browser-task-entry.mjs';
 import { createSetupChoice } from './ui/setup-choice.mjs';
 import { previewCounts } from './ui/preview-counts.mjs';
 import { setupRequirement } from './ui/setup-requirement.mjs';

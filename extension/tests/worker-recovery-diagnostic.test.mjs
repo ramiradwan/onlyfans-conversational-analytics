@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { build } from 'esbuild';
+import { readCatchupMessageIds } from '../../tools/e2e-capture/lib/catchup-diagnostics.mjs';
+import { createExtensionStateWait } from '../../tools/e2e-capture/lib/wait-for-extension-state.mjs';
+import { readAgentDiagnosticSnapshot } from '../runtime/agent-diagnostic-snapshot.mts';
 import * as diagnostics from '../../tools/e2e-capture/lib/stable-connection-diagnostic.mjs';
 import { AgentRuntime } from '../transport/agent-runtime-core.mjs';
 
@@ -14,14 +17,14 @@ for (const [status, body, code] of [
   [500, { detail: 'arbitrary response text', items: [{ text: 'arbitrary message text' }] }, 'unavailable'],
   [502, null, 'unavailable'],
 ]) {
-  test(`catchup message diagnostics retain status ${status} and code ${code}`, async () => {
-    const { readCatchupMessageIds } = await import('../../tools/e2e-capture/lib/catchup-diagnostics.mjs');
+  test(`catchup message diagnostics retain status ${status} and code ${code}`, async t => {
     let calls = 0;
     const controller = new AbortController();
-    const read = runInNewContext(`(${readCatchupMessageIds.toString()})`, {
-      setTimeout, clearTimeout,
-      AbortSignal: { timeout(milliseconds) { assert.equal(milliseconds, 10_000); return controller.signal; } },
-      fetch: async url => {
+    t.mock.method(AbortSignal, 'timeout', milliseconds => {
+      assert.equal(milliseconds, 10_000);
+      return controller.signal;
+    });
+    t.mock.method(globalThis, 'fetch', async url => {
       calls++;
       assert.equal(url, '/api/v1/conversations/103/messages?limit=100');
       return { status, ok: status === 200, async json() {
@@ -29,8 +32,8 @@ for (const [status, body, code] of [
         if (body === null) throw new SyntaxError('arbitrary response text');
         return body;
       } };
-    } });
-    await assert.rejects(read('103'), error => {
+    });
+    await assert.rejects(readCatchupMessageIds('103'), error => {
       const attempts = code === 'cursor_stale' ? 2 : 1;
       const outcome = code === 'cursor_stale' ? 'deadline' : 'response_rejected';
       assert.equal(error.message, `Catch-up messages unavailable: chat=103 status=${status} code=${code} attempts=${attempts} outcome=${outcome}`);
@@ -40,63 +43,56 @@ for (const [status, body, code] of [
   });
 }
 
-test('catchup message diagnostics preserve readable message identifiers', async () => {
-  const { readCatchupMessageIds } = await import('../../tools/e2e-capture/lib/catchup-diagnostics.mjs');
-  const read = runInNewContext(`(${readCatchupMessageIds.toString()})`, { AbortSignal, fetch: async () => ({
+test('catchup message diagnostics preserve readable message identifiers', async t => {
+  t.mock.method(globalThis, 'fetch', async () => ({
     status: 200, ok: true, json: async () => ({ items: [{ message_id: 'missing103' }] }),
-  }) });
-  assert.equal(JSON.stringify(await read('103')), '["missing103"]');
+  }));
+  assert.deepEqual(await readCatchupMessageIds('103'), ['missing103']);
 });
 
-test('catchup message read recovers a stale first page without a cursor', async () => {
-  const { readCatchupMessageIds } = await import('../../tools/e2e-capture/lib/catchup-diagnostics.mjs');
+test('catchup message read recovers a stale first page without a cursor', async t => {
   const requests = [];
-  const read = runInNewContext(`(${readCatchupMessageIds.toString()})`, { AbortSignal, setTimeout, clearTimeout, fetch: async (url, options) => {
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
     requests.push({ url, signal: options?.signal });
     return requests.length === 1
       ? { status: 409, ok: false, json: async () => ({ detail: 'cursor_stale' }) }
       : { status: 200, ok: true, json: async () => ({ items: [{ message_id: 'missing102' }] }) };
-  } });
-  assert.equal(JSON.stringify(await read('102')), '["missing102"]');
+  });
+  assert.deepEqual(await readCatchupMessageIds('102'), ['missing102']);
   assert.deepEqual(requests.map(request => request.url), Array(2).fill('/api/v1/conversations/102/messages?limit=100'));
   assert.ok(requests[0].signal instanceof AbortSignal);
   assert.equal(requests[0].signal, requests[1].signal);
 });
 
-test('catchup message read stops when a stale response becomes an unrelated refusal', async () => {
-  const { readCatchupMessageIds } = await import('../../tools/e2e-capture/lib/catchup-diagnostics.mjs');
+test('catchup message read stops when a stale response becomes an unrelated refusal', async t => {
   let calls = 0;
-  const read = runInNewContext(`(${readCatchupMessageIds.toString()})`, { AbortSignal, setTimeout, clearTimeout, fetch: async () => {
+  t.mock.method(globalThis, 'fetch', async () => {
     calls++;
     return calls === 1
       ? { status: 409, ok: false, json: async () => ({ detail: 'cursor_stale' }) }
       : { status: 503, ok: false, json: async () => ({ detail: 'projection_unavailable' }) };
-  } });
-  await assert.rejects(read('102'), { message: 'Catch-up messages unavailable: chat=102 status=503 code=projection_unavailable attempts=2 outcome=response_rejected' });
+  });
+  await assert.rejects(readCatchupMessageIds('102'), { message: 'Catch-up messages unavailable: chat=102 status=503 code=projection_unavailable attempts=2 outcome=response_rejected' });
   assert.equal(calls, 2);
 });
 
-test('catchup message read shares a ten-second deadline across the stale retry', async () => {
-  const { readCatchupMessageIds } = await import('../../tools/e2e-capture/lib/catchup-diagnostics.mjs');
+test('catchup message read shares a ten-second deadline across the stale retry', async t => {
   const controller = new AbortController();
   let calls = 0, deadlines = 0;
-  const read = runInNewContext(`(${readCatchupMessageIds.toString()})`, {
-    setTimeout, clearTimeout,
-    AbortSignal: { timeout(milliseconds) {
-      assert.equal(milliseconds, 10_000);
-      deadlines++;
-      return controller.signal;
-    } },
-    fetch: async (_url, options) => {
-      calls++;
-      if (calls === 1) return { status: 409, ok: false, json: async () => ({ detail: 'cursor_stale' }) };
-      return new Promise((_resolve, reject) => {
-        options.signal.addEventListener('abort', () => reject(new Error('arbitrary network detail')), { once: true });
-        controller.abort();
-      });
-    },
+  t.mock.method(AbortSignal, 'timeout', milliseconds => {
+    assert.equal(milliseconds, 10_000);
+    deadlines++;
+    return controller.signal;
   });
-  await assert.rejects(read('102'), { message: 'Catch-up messages unavailable: chat=102 status=unavailable code=unavailable attempts=2 outcome=deadline' });
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    calls++;
+    if (calls === 1) return { status: 409, ok: false, json: async () => ({ detail: 'cursor_stale' }) };
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('arbitrary network detail')), { once: true });
+      controller.abort();
+    });
+  });
+  await assert.rejects(readCatchupMessageIds('102'), { message: 'Catch-up messages unavailable: chat=102 status=unavailable code=unavailable attempts=2 outcome=deadline' });
   assert.equal(calls, 2);
   assert.equal(deadlines, 1);
 });
@@ -230,33 +226,68 @@ test('worker recovery diagnostics are bounded and exclude arbitrary snapshot dat
 });
 
 test('the failing state wait prints only the allowlisted recovery report', async () => {
-  const source = await readFile(new URL('../../tools/e2e-capture/tests/capture.spec.mjs', import.meta.url), 'utf8');
-  const code = source.slice(source.indexOf('async function waitForExtensionState('), source.indexOf('async function waitForBrain('));
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const wait = new AsyncFunction('expect', 'extensionState', 'buildWorkerRecoveryDiagnostic', `${code}\nreturn waitForExtensionState;`);
-  const probe = { poll: (fn) => ({ async toBe() { await fn(); throw new Error('private_failure'); } }) };
-  const handler = await wait(probe, async () => ({ workerInstanceId: 'private_worker', socketOpen: false,
-    connectionEvents: [{ event: 'facade-close', reason: 'credential_store_failed' }] }), diagnostics.buildWorkerRecoveryDiagnostic);
-  await assert.rejects(handler({ evaluate: async () => ({ token: 'private_identity' }) }, () => false, 'recovery_failed'), (error) => {
+  const wait = createExtensionStateWait({
+    expect: { poll: (fn) => ({ async toBe() { await fn(); throw new Error('private_failure'); } }) },
+    extensionState: async () => ({ workerInstanceId: 'private_worker', socketOpen: false,
+      connectionEvents: [{ event: 'facade-close', reason: 'credential_store_failed' }] }),
+  });
+  await assert.rejects(wait({ evaluate: async () => ({ token: 'private_identity' }) }, () => false, 'recovery_failed'), (error) => {
     assert.doesNotMatch(`${error.stack}${JSON.stringify(error.cause)}`, /private_/);
     assert.match(error.message, /credential_store_failed/);
     return true;
   });
 });
 
-test('both worker snapshots expose stopped and retry authorization state', async () => {
-  for (const file of ['background.js', 'background-read-only.js']) {
-    const source = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
-    const body = source.slice(source.indexOf('export async function agentDiagnosticSnapshot('), source.indexOf("Object.defineProperty(globalThis, '__OFCA_AGENT_DIAGNOSTIC_SNAPSHOT__'"));
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const snapshot = new AsyncFunction('agentRuntime', 'chrome', 'consentController', 'agentWorkerInstanceId', 'companionClient', 'captureDiagnostics', 'WebSocket',
-      `${body.replace('export ', '')}\nreturn agentDiagnosticSnapshot();`);
-    const state = await snapshot({ transport: { stopped: true, reconnectAllowed: false } },
-      { alarms: { get: async () => undefined }, storage: { local: { get: async () => ({}) } } },
-      { status: async () => ({ consent: { mode: 'full' } }) }, 'private_worker', { diagnosticEvents: [] }, { snapshot: () => ({}) }, { OPEN: 1 });
-    assert.equal(state.transportStopped, true, file);
-    assert.equal(state.reconnectAllowed, false, file);
+test('the state wait returns the last observed state and respects the caller’s deadline', async () => {
+  const worker = {}, state = { runtimeReady: true };
+  const wait = createExtensionStateWait({
+    expect: { poll(fn, options) {
+      assert.deepEqual(options, { message: 'not_ready', timeout: 500 });
+      return { async toBe(value) { assert.equal(value, true); assert.equal(await fn(), value); } };
+    } },
+    extensionState: async candidate => { assert.equal(candidate, worker); return state; },
+  });
+  assert.equal(await wait(worker, snapshot => snapshot.runtimeReady, 'not_ready', { timeoutMs: 500 }), state);
+});
+
+test('both worker entries ship the shared diagnostic reader and export the snapshot', async () => {
+  const entries = ['background.js', 'background-read-only.js'];
+  const { metafile } = await build({
+    absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
+    entryPoints: entries, outdir: 'dist', bundle: true, write: false,
+    format: 'esm', platform: 'browser', target: 'chrome132', metafile: true,
+  });
+  const outputs = Object.values(metafile.outputs);
+  for (const file of entries) {
+    const output = outputs.find(entry => entry.entryPoint === file);
+    assert.ok(output?.exports.includes('agentDiagnosticSnapshot'), file);
+    assert.ok(output.inputs['runtime/agent-diagnostic-snapshot.mts']?.bytesInOutput > 0, file);
   }
+});
+
+function workerSnapshot(agentRuntime, credentialRotation = { attempts: 0, completed: 0 }) {
+  let instanceId = null;
+  return readAgentDiagnosticSnapshot({
+    agentRuntime,
+    chromeApi: {
+      alarms: { async get(name) { assert.equal(name, 'ofca-agent-reconcile'); } },
+      storage: { local: { async get() { return {}; } } },
+    },
+    consentController: { async status() {
+      instanceId = 'private_worker';
+      return { consent: { mode: 'full' } };
+    } },
+    getWorkerInstanceId: () => instanceId,
+    companionClient: { diagnosticEvents: [], credentialRotation },
+    captureDiagnostics: { snapshot: () => ({}) },
+  });
+}
+
+test('both worker snapshots expose stopped and retry authorization state', async () => {
+  const state = await workerSnapshot({ transport: { stopped: true, reconnectAllowed: false } });
+  assert.equal(state.transportStopped, true);
+  assert.equal(state.reconnectAllowed, false);
+  assert.equal(state.workerInstanceId, 'private_worker', 'read the instance assigned during status refresh');
 });
 
 test('startup backoff needs another wake after its delay and before the minute alarm', async () => {
@@ -302,26 +333,17 @@ test('recovery output includes sanitized rotation and configuration state', () =
 });
 
 test('both worker snapshots expose rotation failure and configuration progress without revision values', async () => {
-  for (const file of ['background.js', 'background-read-only.js']) {
-    const source = await readFile(new URL('../' + file, import.meta.url), 'utf8');
-    const body = source.slice(source.indexOf('export async function agentDiagnosticSnapshot('), source.indexOf("Object.defineProperty(globalThis, '__OFCA_AGENT_DIAGNOSTIC_SNAPSHOT__'"));
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const snapshot = new AsyncFunction('agentRuntime', 'chrome', 'consentController', 'agentWorkerInstanceId', 'companionClient', 'captureDiagnostics', 'WebSocket',
-      body.replace('export ', '') + '\nreturn agentDiagnosticSnapshot();');
-    const state = await snapshot({ transport: { stopped: false, reconnectAllowed: false }, configuration: {
-      activeDocument: { config_revision: 'bundled-safe-2' }, identity: { appliedConfigRevision: null },
-      required: { revision: 'private_revision' }, configAuthTicket: null, refreshPromise: null,
-      retryTimer: null, retryAttempt: 0, lastFailure: { code: 'fetch_failed', message: 'private_message' },
-    } }, { alarms: { get: async () => undefined }, storage: { local: { get: async () => ({}) } } },
-    { status: async () => ({ consent: { mode: 'full' } }) }, 'private_worker',
-    { diagnosticEvents: [], credentialRotation: { attempts: 1, completed: 0 } }, { snapshot: () => ({}) }, { OPEN: 1 });
-    assert.equal(state.credentialRotation.attempts, 1, file);
-    assert.equal(state.configuration.bundled, true, file);
-    assert.equal(state.configuration.required, true, file);
-    assert.equal(state.configuration.applied, false, file);
-    assert.equal(state.configuration.failureCode, 'fetch_failed', file);
-    assert.doesNotMatch(JSON.stringify(state.configuration), /private_/);
-  }
+  const state = await workerSnapshot({ transport: { stopped: false, reconnectAllowed: false }, configuration: {
+    activeDocument: { config_revision: 'bundled-safe-2' }, identity: { appliedConfigRevision: null },
+    required: { revision: 'private_revision' }, configAuthTicket: null, refreshPromise: null,
+    retryTimer: null, retryAttempt: 0, lastFailure: { code: 'fetch_failed', message: 'private_message' },
+  } }, { attempts: 1, completed: 0 });
+  assert.equal(state.credentialRotation.attempts, 1);
+  assert.equal(state.configuration.bundled, true);
+  assert.equal(state.configuration.required, true);
+  assert.equal(state.configuration.applied, false);
+  assert.equal(state.configuration.failureCode, 'fetch_failed');
+  assert.doesNotMatch(JSON.stringify(state.configuration), /private_/);
 });
 
 test('catchup failure prints rotation close circuit and configuration evidence', async () => {

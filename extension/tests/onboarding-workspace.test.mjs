@@ -1,7 +1,13 @@
+import { WORKSPACE_STATE_KEY } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityNavigation, tick } from '../test-fixtures/identity-navigation.mjs';
-import { createOnboardingWorkspace, WORKSPACE_RECORD_KEY, WORKSPACE_ACTIVITY_KEY, WORKSPACE_IDENTITY_KEY, WORKSPACE_STATE_KEY } from '../runtime/onboarding-workspace.mjs';
+import {
+  createOnboardingWorkspace,
+  WORKSPACE_RECORD_KEY,
+  WORKSPACE_ACTIVITY_KEY,
+  WORKSPACE_IDENTITY_KEY,
+} from '../runtime/onboarding-workspace.mjs';
 
 const journey = 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fed';
 const scope = { scope_id: 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fea', disclosure_bundle_id: 'a'.repeat(64) };

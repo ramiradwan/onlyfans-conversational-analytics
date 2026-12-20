@@ -1,3 +1,4 @@
+import { readAgentDiagnosticSnapshot } from './runtime/agent-diagnostic-snapshot.mts';
 import { createWorkerParameterOwner } from './runtime/signing-parameters.mjs';
 import { openCreatorAccount } from './ui/actions.mjs';
 import { createSurfaceOpener, registerSurfaceNavigation } from './runtime/ui-surfaces.mjs';
@@ -179,65 +180,11 @@ Object.defineProperty(globalThis, '__OFCA_LEGAL_ACTIVATION_AUDIT__', {
   writable: false,
 });
 
-export async function agentDiagnosticSnapshot(alarmName = 'ofca-agent-reconcile') {
-  const transport = agentRuntime.transport;
-  const durableMeta = transport?.outbox?.meta ?? null;
-  const rules = agentRuntime.configuration?.activeDocument?.capture_policy?.rules ?? [];
-  const alarm = await chrome.alarms.get(alarmName);
-  const consent = await consentController.status();
-  const recovery = (await chrome.storage.local.get(['companion_recovery_v1'])).companion_recovery_v1;
-  return {
-    capturedAt: Date.now(),
-    workerInstanceId: agentWorkerInstanceId,
-    consentMode: consent.consent.mode,
-    capturePhase: consent.phase,
-    runtimeReady: transport !== null,
-    transportStopped: transport?.stopped ?? null,
-    reconnectAllowed: transport?.reconnectAllowed ?? null,
-    socketOpen: transport?.socket?.readyState === WebSocket.OPEN,
-    sessionBound: transport?.session !== null && transport?.session !== undefined,
-    heartbeatTimerPresent: transport?.heartbeatTimer !== null && transport?.heartbeatTimer !== undefined,
-    lastHeartbeatSentAt: transport?.lastHeartbeatSentAt === null || transport?.lastHeartbeatSentAt === undefined
-      ? null : Math.round(performance.timeOrigin + transport.lastHeartbeatSentAt),
-    reconnectTimerPresent: transport?.reconnectTimer !== null && transport?.reconnectTimer !== undefined,
-    connectionEvents: companionClient.diagnosticEvents,
-    credentialRotation: companionClient.credentialRotation,
-    configuration: {
-      documentPresent: agentRuntime.configuration?.activeDocument != null,
-      bundled: agentRuntime.configuration?.activeDocument?.config_revision === 'bundled-safe-2',
-      applied: agentRuntime.configuration?.identity?.appliedConfigRevision != null,
-      required: agentRuntime.configuration?.required?.revision != null,
-      revisionsMatch: agentRuntime.configuration?.required?.revision != null
-        ? agentRuntime.configuration.required.revision === agentRuntime.configuration.identity?.appliedConfigRevision : null,
-      authorized: agentRuntime.configuration?.configAuthTicket != null,
-      refreshPending: agentRuntime.configuration?.refreshPromise != null,
-      retryScheduled: agentRuntime.configuration?.retryTimer != null,
-      retryAttempt: agentRuntime.configuration?.retryAttempt ?? null,
-      failureCode: agentRuntime.configuration?.lastFailure?.code ?? null,
-    },
-    recoveryAttempts: recovery?.attempts ?? null,
-    recoveryNextAttemptInMs: recovery === undefined ? null
-      : Math.max(0, recovery.next_attempt_at - Date.now()),
-    syncRequired: transport?.syncRequired ?? null,
-    appliedConfigRevision: agentRuntime.configuration?.activeDocument?.config_revision ?? null,
-    enabledResources: rules.filter((rule) => rule.enabled === true).map((rule) => rule.resource).sort(),
-    reconcileAlarm: alarm === undefined ? null : {
-      name: alarm.name,
-      scheduledTime: alarm.scheduledTime,
-      periodInMinutes: alarm.periodInMinutes ?? null,
-    },
-    drops: captureDiagnostics.snapshot(),
-    preview: consent.preview,
-    outbox: durableMeta === null ? null : {
-      lastSourceSeq: durableMeta.last_source_seq,
-      acknowledgedSourceSeq: durableMeta.acknowledged_source_seq,
-      pendingEntries: durableMeta.outbox_count,
-      chatCount: durableMeta.entity_counts.chats,
-      messageCount: durableMeta.entity_counts.messages,
-      coverageEvidenceCount: durableMeta.entity_counts.coverage_evidence,
-      pendingSnapshot: durableMeta.pending_snapshot !== null,
-    },
-  };
+export function agentDiagnosticSnapshot(alarmName) {
+  return readAgentDiagnosticSnapshot({
+    agentRuntime, chromeApi: chrome, consentController, companionClient, captureDiagnostics, alarmName,
+    getWorkerInstanceId: () => agentWorkerInstanceId,
+  });
 }
 Object.defineProperty(globalThis, '__OFCA_AGENT_DIAGNOSTIC_SNAPSHOT__', {
   configurable: false,

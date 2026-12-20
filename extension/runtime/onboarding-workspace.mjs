@@ -1,7 +1,6 @@
 // Preview drafts and exact browser-task ownership. The onboarding tab is always an extension page.
 import { workspaceAppLink, NATIVE_LAUNCH_KEY, NATIVE_LAUNCH_TTL_MS } from './onboarding-native-launch.mjs';
 import { createWorkspaceStore } from './onboarding-workspace-store.mjs';
-export { WORKSPACE_STATE_KEY } from './onboarding-workspace-store.mjs';
 export const WORKSPACE_RECORD_KEY = 'onboarding_workspace_v1';
 export const WORKSPACE_TAB_KEY = 'onboarding_workspace_tab_v1';
 export const WORKSPACE_ACTIVITY_KEY = 'onboarding_workspace_activity_v1';

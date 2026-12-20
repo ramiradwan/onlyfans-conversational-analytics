@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+# A session can have at most four unacknowledged deltas on the wire.
+DELTA_WINDOW = 4
+
+
 class ModelError(ValueError):
     """A rejected local command (the harness calls it invariant_failed)."""
 
@@ -194,6 +198,7 @@ class AgentDeliveryModel:
         checkpoint = max(self.acknowledged_source_seq, committed_source_seq)
         if snapshot_progress is None or snapshot_progress.get("committed"):
             self.outbox = [item for item in self.outbox if item["source_seq"] > checkpoint]; self.acknowledged_source_seq = checkpoint
+            self._fill_delta_window(checkpoint)
         return {"snapshotAcknowledged": snapshot_acknowledged, "committedSourceSeq": self.acknowledged_source_seq}
 
     def create_snapshot(self, snapshot_id: str) -> dict[str, Any]:
@@ -238,7 +243,16 @@ class AgentDeliveryModel:
         committed = self.acknowledged_source_seq if committed_source_seq is None else committed_source_seq
         if committed > self.last_source_seq: raise ModelError("Session checkpoint exceeds local sequence")
         self.connected, self.fence, self.sync_required = True, fence, resume_action == "snapshot_required"
-        self.replay = [] if self.sync_required else [item["source_seq"] for item in self.outbox if item["source_seq"] > committed]
+        self.replay = []
+        self._fill_delta_window(committed)
+
+    def _fill_delta_window(self, checkpoint: int) -> None:
+        if not self.connected or self.sync_required:
+            return
+        # Replay records all deltas emitted on this connection. An ACK advances
+        # the eligible prefix without resending the overlapping part of it.
+        eligible = [item["source_seq"] for item in self.outbox if item["source_seq"] > checkpoint]
+        self.replay.extend(seq for seq in eligible[:DELTA_WINDOW] if seq not in self.replay)
 
     def identity_result(self) -> dict[str, Any]:
         return clone(self.state()["identity"])

@@ -91,6 +91,7 @@ def test_extension_has_no_native_messaging_or_retired_full_state_channel():
     assert not (ROOT / "extension/runtime/onboarding-port.mjs").exists()
     assert not (ROOT / "extension/runtime/onboarding-workspace-probe.mjs").exists()
     for folder in [
+        "extension/contracts",
         "extension/runtime",
         "extension/transport",
         "extension/ui",
@@ -98,7 +99,7 @@ def test_extension_has_no_native_messaging_or_retired_full_state_channel():
         "frontend/onboarding",
     ]:
         for path in (ROOT / folder).rglob("*"):
-            if path.suffix in {".js", ".mjs", ".ts", ".tsx"}:
+            if path.suffix in {".js", ".mjs", ".mts", ".ts", ".tsx"}:
                 source = path.read_text(encoding="utf-8")
                 assert (
                     "connectNative(" not in source

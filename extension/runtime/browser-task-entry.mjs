@@ -1,8 +1,6 @@
+import { BROWSER_TASK_ENTRY_KEY } from '../contracts/browser.mts';
 import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mjs';
 
-export const BROWSER_TASK_ENTRY_KEY = 'browser_task_entry_v1';
-export const BROWSER_TASK_ADOPTION_KEY = 'browser_task_adoption_v1';
-export const BROWSER_TASK_INSTANCE_KEY = 'browser_task_instance_v1';
 const sameScope = (left, right) => left?.scope_id === right?.scope_id
   && left?.disclosure_bundle_id === right?.disclosure_bundle_id;
 const validScope = value => exact(value, ['scope_id', 'disclosure_bundle_id'])

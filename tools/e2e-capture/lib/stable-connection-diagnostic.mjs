@@ -171,6 +171,37 @@ export function redactStableConnectionAssertionError(error, actual, expected) {
   return error;
 }
 
+// Keep the assertion and its failure reporting together so every reporter sees the same redacted error.
+export async function verifyStableConnection({
+  initialConnection, expect, playwrightExpect, context, worker, extensionState,
+  readSummary, progress, attach, log = console.error,
+}) {
+  let summary = null;
+  try {
+    summary = await readSummary();
+    withoutReportedExpectStep(() => expect(summary.connectionToken).toBe(initialConnection), playwrightExpect);
+  } catch (error) {
+    redactStableConnectionAssertionError(error, summary?.connectionToken, initialConnection);
+    const liveWorker = context.serviceWorkers().find(candidate => candidate.url().endsWith('/background.js'));
+    let state = null;
+    let stateError = null;
+    try { state = liveWorker ? await extensionState(liveWorker) : null; }
+    catch (failure) { stateError = failure; }
+    const diagnostic = JSON.stringify(buildStableConnectionDiagnostic({
+      at: Date.now(), ...progress(), originalWorkerAlive: liveWorker === worker,
+      brain: summary === null ? null : {
+        lastHeartbeatAt: summary.lastHeartbeatAt,
+        connectionPresent: summary.connectionToken !== null,
+      },
+      extension: state,
+      stateError,
+    }));
+    log(`stable-connection-diagnostic: ${diagnostic}`);
+    await attach('stable-connection-diagnostic', { contentType: 'application/json', body: diagnostic });
+    throw error;
+  }
+}
+
 export function buildStableConnectionDiagnostic({
   at, statusPolls, lastStatusPollAt, popupClosedAt, workerStartsDuringStep,
   originalWorkerAlive, brain, extension, stateError,

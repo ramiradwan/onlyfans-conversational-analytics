@@ -1,6 +1,7 @@
+import { BROWSER_TASK_ENTRY_KEY } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBrowserTaskEntry, desktopAdopted, BROWSER_TASK_ENTRY_KEY } from '../runtime/browser-task-entry.mjs';
+import { createBrowserTaskEntry, desktopAdopted } from '../runtime/browser-task-entry.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 function fixture() {

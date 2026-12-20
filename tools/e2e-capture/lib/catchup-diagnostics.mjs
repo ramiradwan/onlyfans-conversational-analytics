@@ -181,7 +181,7 @@ export function catchupDiagnosticFields(summary, requestCounts, worker) {
     extension: {
       consentMode: enumValue(status?.consentMode, ['off', 'preview', 'full', 'paused', 'revoked']),
       phase: enumValue(status?.phase, ['booting', 'transitioning', 'off', 'preview', 'full', 'paused', 'revoked', 'identity', 'permission_required', 'unavailable']),
-      historyError: enumValue(status?.historyError, ['history_unavailable', 'unsupported_browser', 'identity_required']),
+      historyError: enumValue(status?.historyError, ['history_unavailable', 'unsupported_revision', 'identity_required', 'history_dependency_wait', 'software_update_required', 'operator_paused']),
       startupError: enumValue(status?.startupError, ['startup_failed', 'local_service_unavailable', 'local_service_timeout']),
       transportState: enumValue(status?.transportState, ['authenticated', 'authenticating', 'disconnected']),
       historyPermission: boolean(status?.historyPermission), historyEnabled: boolean(status?.historyEnabled),

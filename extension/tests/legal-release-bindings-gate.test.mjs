@@ -12,6 +12,7 @@ import { auditLegalBindingLiterals } from '../qualification/legal-binding-litera
 
 import {
   canonicalLegalBindingsJson,
+  packageChromeArtifact,
   validateLegalReleaseBindingsDocument,
 } from '../build.mjs';
 
@@ -30,12 +31,6 @@ const CONTRACT_VECTOR_BYTE_LENGTH = 979;
 const CONTRACT_VECTOR_DIGEST =
   'ba66e07ff67cd341f979791c71b1208ff7d274aa9217692a2e3e8d167eb1f2e9';
 const PRIVACY_POLICY_URL = 'https://legal-evidence.example.com/legal/privacy';
-// Removing this one line lets a package reach the archive writer with no
-// bindings, which is how the audit's own refusal is exercised.
-const PACKAGE_GATE =
-  '  const legalBindings = await verifyLegalReleaseBindings({ required: packageRequested });';
-const PACKAGE_GATE_REMOVED =
-  '  const legalBindings = await verifyLegalReleaseBindings({ required: false });';
 const SYNTHETIC_SIGNING_RULE = {
   schema: 'local-packaged-signing-rule/v1',
   source_revision: 'test-fixture-revision',
@@ -67,19 +62,17 @@ async function readBuildMetadata() {
 }
 
 /** Run a build script and report its exit status and combined output. */
-async function runBuildScript(script, argumentList) {
+const customerRelease = fileURLToPath(new URL('./fixtures/customer-release.synthetic.json', import.meta.url));
+
+async function runBuild(argumentList, config = customerRelease) {
   try {
-    const { stdout, stderr } = await run(process.execPath, [script, `--customer-release-config=${fileURLToPath(new URL('./fixtures/customer-release.synthetic.json', import.meta.url))}`, ...argumentList], {
+    const { stdout, stderr } = await run(process.execPath, [BUILD_SCRIPT, `--customer-release-config=${config}`, ...argumentList], {
       cwd: EXTENSION_ROOT,
     });
     return { code: 0, output: stdout + stderr };
   } catch (error) {
     return { code: error.code ?? 1, output: (error.stdout ?? '') + (error.stderr ?? '') };
   }
-}
-
-async function runBuild(argumentList) {
-  return runBuildScript(BUILD_SCRIPT, argumentList);
 }
 
 /** Archives the package step leaves in the extension's dist directory. */
@@ -372,24 +365,19 @@ test('a production package is refused when the bindings file is pretty-printed',
 });
 
 test('an archive that fails its own audit is not left behind', async () => {
-  const source = await readFile(BUILD_SCRIPT, 'utf8');
-  assert.ok(source.includes(PACKAGE_GATE), 'the package gate no longer matches the build script');
-  const withoutGate = path.join(EXTENSION_ROOT, 'build.package-gate-removed.mjs');
-  await writeFile(withoutGate, source.replace(PACKAGE_GATE, PACKAGE_GATE_REMOVED, 1), 'utf8');
-  try {
-    await withScratchDirectory(async ({ signingRule }) => {
-      await clearPackagedArchives();
-      const result = await runBuildScript(withoutGate, [
-        '--package',
-        `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
-      ]);
-      assert.notEqual(result.code, 0, result.output);
-      assert.match(result.output, /The artifact records none/);
-      assert.deepEqual(await packagedArchives(), [], 'a refused package left an archive behind');
-    });
-  } finally {
-    await rm(withoutGate, { force: true });
-  }
+  // The CLI rejects unbound release builds before they reach the writer.
+  // Exercise the writer independently on a legitimate unbound development build.
+  await withScratchDirectory(async ({ directory }) => {
+    const config = path.join(directory, 'development.json');
+    const release = JSON.parse(await readFile(customerRelease, 'utf8'));
+    await writeFile(config, JSON.stringify({ ...release, hosted_api_origin: '', setup_transfer_receiver_url: '' }));
+    const result = await runBuild([`--privacy-policy-url=${PRIVACY_POLICY_URL}`], config);
+    assert.equal(result.code, 0, result.output);
+    await clearPackagedArchives();
+    const metadata = await readBuildMetadata();
+    await assert.rejects(packageChromeArtifact(metadata, null, null, {}), /The artifact records none/);
+    assert.deepEqual(await packagedArchives(), [], 'a refused package left an archive behind');
+  });
 });
 
 test('a development build stays permitted without Legal release bindings', async () => {
