@@ -8,8 +8,8 @@ import {
   AgentConfigClient,
   AtomicConfigActivator,
   calculateConfigDigest,
-} from '../transport/agent-config-client.mjs';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
+} from '../transport/agent-config-client.mts';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_ROOT = path.resolve(HERE, '../../shared/fixtures/protocol/v2');

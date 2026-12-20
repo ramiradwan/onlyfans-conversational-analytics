@@ -2,21 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyHistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import { DurableIngestOutbox as ReadOnlyDurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
 
-const twins = [
-  { name: 'generic', Outbox: DurableIngestOutbox, Transport: AgentWebSocketClient,
-    Coordinator: HistoryAcquisitionCoordinator },
-  { name: 'read-only', Outbox: ReadOnlyDurableIngestOutbox, Transport: ReadOnlyAgentWebSocketClient,
-    Coordinator: ReadOnlyHistoryAcquisitionCoordinator },
+const variants = [
+  { name: 'generic', Outbox: DurableIngestOutbox, Transport: AgentWebSocketClient },
+  { name: 'read-only', Outbox: ReadOnlyDurableIngestOutbox, Transport: ReadOnlyAgentWebSocketClient },
 ];
 
-async function rig({ Outbox, Transport, Coordinator }, { immediate = false, rejectFirstDrain = false, snapshotFence = false, enabled = true } = {}) {
+async function rig({ Outbox, Transport }, { immediate = false, rejectFirstDrain = false, snapshotFence = false, enabled = true } = {}) {
   const outbox = new Outbox({ storage: new InMemoryIngestionStorage(), creatorAccountId: TRAVERSAL_ACCOUNT });
   const state = await outbox.initialize();
   const sent = [];
@@ -37,7 +34,7 @@ async function rig({ Outbox, Transport, Coordinator }, { immediate = false, reje
   transport.startHeartbeat(25_000);
   let notices = 0;
   const drains = [];
-  const history = new Coordinator({ outbox,
+  const history = new HistoryAcquisitionCoordinator({ outbox,
     ...(immediate ? { onPageCommitted: () => {
       notices++;
       const work = rejectFirstDrain && notices === 1
@@ -66,9 +63,9 @@ async function rig({ Outbox, Transport, Coordinator }, { immediate = false, reje
   } };
 }
 
-for (const twin of twins) {
-  test(`${twin.name} heartbeat delivers committed history without passive capture and advances ACK`, async () => {
-    const r = await rig(twin);
+for (const variant of variants) {
+  test(`${variant.name} heartbeat delivers committed history without passive capture and advances ACK`, async () => {
+    const r = await rig(variant);
     const entries = await r.outbox.entries();
     assert.ok(entries.some(item => item.change.evidence?.type === 'generation.started'));
     assert.ok(entries.some(item => item.change.evidence?.type === 'generation.closed'));
@@ -90,8 +87,8 @@ for (const twin of twins) {
     assert.equal(r.errors.length, 0);
   });
 
-  test(`${twin.name} committed history requests delivery before the first heartbeat`, async () => {
-    const r = await rig(twin, { immediate: true });
+  test(`${variant.name} committed history requests delivery before the first heartbeat`, async () => {
+    const r = await rig(variant, { immediate: true });
     const expected = (await r.outbox.entries()).map(item => item.source_seq);
     assert.ok(r.notices > 0);
     assert.equal(r.sent.filter(message => message.type === 'agent.heartbeat').length, 0);
@@ -109,21 +106,21 @@ for (const twin of twins) {
     assert.equal(r.errors.length, 0);
   });
 
-  test(`${twin.name} committed-page delivery cannot bypass snapshot repair or start disabled history`, async () => {
-    const fenced = await rig(twin, { immediate: true, snapshotFence: true });
+  test(`${variant.name} committed-page delivery cannot bypass snapshot repair or start disabled history`, async () => {
+    const fenced = await rig(variant, { immediate: true, snapshotFence: true });
     assert.ok(fenced.notices > 0);
     assert.equal(fenced.sent.filter(message => message.type === 'ingest.delta').length, 0);
     assert.ok((await fenced.outbox.entries()).length > 0);
     fenced.transport.syncRequired = false;
     await fenced.tick();
     assert.equal(fenced.sent.filter(message => message.type === 'ingest.delta').length, 4);
-    const disabled = await rig(twin, { immediate: true, enabled: false });
+    const disabled = await rig(variant, { immediate: true, enabled: false });
     assert.equal(disabled.notices, 0);
     assert.equal((await disabled.outbox.entries()).length, 0);
   });
 
-  test(`${twin.name} failed delivery hint does not roll back or retry a committed history page`, async () => {
-    const r = await rig(twin, { immediate: true, rejectFirstDrain: true });
+  test(`${variant.name} failed delivery hint does not roll back or retry a committed history page`, async () => {
+    const r = await rig(variant, { immediate: true, rejectFirstDrain: true });
     const entries = await r.outbox.entries();
     assert.equal(entries.filter(item => item.change.evidence?.type === 'generation.started').length, 1);
     assert.equal(entries.filter(item => item.change.evidence?.type === 'generation.closed').length, 1);
@@ -132,8 +129,8 @@ for (const twin of twins) {
     assert.equal(r.errors.length, 0);
   });
 
-  test(`${twin.name} heartbeat preserves the snapshot fence before delivering queued history`, async () => {
-    const r = await rig(twin);
+  test(`${variant.name} heartbeat preserves the snapshot fence before delivering queued history`, async () => {
+    const r = await rig(variant);
     r.transport.syncRequired = true;
     await r.tick();
     assert.equal(r.sent.filter(message => message.type === 'ingest.delta').length, 0);
@@ -143,8 +140,8 @@ for (const twin of twins) {
     assert.equal(r.sent.filter(message => message.type === 'ingest.delta').length, 4);
   });
 
-  test(`${twin.name} heartbeat reports a failed drain without losing committed history`, async () => {
-    const r = await rig(twin);
+  test(`${variant.name} heartbeat reports a failed drain without losing committed history`, async () => {
+    const r = await rig(variant);
     const failure = new Error('Synthetic storage failure');
     const readPage = r.outbox.entriesPage;
     r.outbox.entriesPage = async () => { throw failure; };

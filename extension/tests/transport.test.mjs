@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   AgentWebSocketClient,
   LEASE_EXPIRED_CLOSE_CODE,
-} from '../transport/agent-websocket.mjs';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+} from '../transport/agent-websocket.mts';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 
 import {
   parseAgentToBrainMessage,

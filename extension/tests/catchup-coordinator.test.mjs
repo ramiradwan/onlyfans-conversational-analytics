@@ -5,7 +5,7 @@ import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';

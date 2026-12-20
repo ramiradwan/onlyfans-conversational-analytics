@@ -2,7 +2,7 @@ import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator
 import {
   AtomicConfigActivator,
   ReadOnlyAgentConfigClient,
-} from './read-only-agent-config-client.mjs';
+} from './read-only-agent-config-client.mts';
 import { READ_ONLY_CAPABILITIES, READ_ONLY_HELLO_CAPABILITIES } from '../contracts/capabilities.mts';
 import { DurableIngestOutbox } from './read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';

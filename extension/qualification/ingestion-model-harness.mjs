@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mts';
 import { DurableIngestOutbox, INGESTION_STORES } from '../transport/read-only-durable-outbox.mts';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { FakeIndexedDb } from '../tests/fake-indexeddb.mjs';
 
 const ACCOUNT = 'qualification-account';

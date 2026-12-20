@@ -14,7 +14,7 @@ import { retireSetupTransfer } from './runtime/setup-transfer-retirement.mjs';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './runtime/browser-surface.mjs';
 import { createReadOnlyAgentRuntime } from './transport/read-only-agent-runtime.mjs';
 import { createObserverSigningProvider } from './runtime/observer-signer.mjs';
-import { ReadOnlyAgentWebSocketClient } from './transport/read-only-agent-websocket.mjs';
+import { ReadOnlyAgentWebSocketClient } from './transport/read-only-agent-websocket.mts';
 import { createCompanionClient } from './runtime/companion-client.mjs';
 import { createProvisioningCompanionGuard } from './runtime/provisioning-companion-guard.mjs';
 import { accountDatabaseName } from './transport/read-only-indexeddb-ingestion-storage.mts';

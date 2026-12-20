@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py extension/transport/durable-outbox.mts extension/transport/entity-merge.mts extension/transport/agent-websocket.mjs -->
+<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py extension/transport/read-only-durable-outbox.mts extension/transport/entity-merge.mts extension/transport/read-only-indexeddb-ingestion-storage.mts extension/transport/read-only-agent-websocket.mts -->
 
 # Ingestion state contract
 
@@ -677,10 +677,10 @@ Reference models do not import production persistence or merge code.
   - `stored_entities`: dictionary of local entity state.
   - `pending_snapshot`: active snapshot building state.
 - **Harness architecture:**
-  - The real JavaScript implementation (`DurableIngestOutbox`, `entity-merge.mjs`) is driven via a thin persistent Node command harness (`extension/qualification/ingestion-model-harness.mjs`).
+  - The Node harness (`extension/qualification/ingestion-model-harness.mjs`) drives the Store worker’s TypeScript outbox, merge rules, IndexedDB adapter and WebSocket client. The local worker extends these implementations with command support.
   - Python tests issue JSON-line commands over stdin and receive structured state snapshots over stdout.
   - Node process remains alive for the duration of a generated test case to avoid per-step process creation overhead.
-  - DO NOT reimplement the JavaScript outbox in Python and claim it qualifies production Agent behavior.
+  - A Python model alone cannot qualify production Agent behavior. Run it against the production outbox through the harness.
 
 ---
 

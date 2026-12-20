@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';

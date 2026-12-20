@@ -1,30 +1,86 @@
-import { AUTHORING_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
-import { parseAgentConfigDocumentResponse } from '../protocol/index.mts';
+import { READ_ONLY_CAPABILITIES, parseAgentConfigDocumentResponse } from '../protocol/read-only.mts';
+import type { AgentConfigDocumentResponse as ConfigDocument, ConfigAppliedPayload, HealthSummary } from '../protocol/types.mts';
+import type { AuthoringCapability } from '../protocol/authoring-capabilities.mts';
 
+export interface ConfigIdentity {
+  agentInstallationId: string;
+  appliedConfigRevision: string | null;
+}
+
+type Controls = { signal: AbortSignal; assertCurrent: () => void };
+type RequiredConfig = { revision: string; digest: string | null };
+type Requirement = { required_config_revision: string; digest?: string | null };
+type RefreshResult =
+  | { status: 'current' | 'unauthorized' | 'cancelled' }
+  | { status: 'reused' | 'applied'; document: ConfigDocument }
+  | { status: 'failed'; error: ConfigActivationError };
+
+export type ConfigurationReport = Omit<ConfigAppliedPayload, 'connection_id' | 'fencing_token' | 'creator_account_id'>;
+interface ConfigPersistence {
+  loadAppliedConfig?(): Promise<unknown>;
+  saveAppliedConfig(document: ConfigDocument, controls: Controls): Promise<unknown>;
+  clearAppliedConfig?(): Promise<unknown>;
+}
+
+export interface ConfigOptions {
+  signal?: AbortSignal;
+  identity: ConfigIdentity;
+  creatorAccountId: string;
+  configAuthTicket?: string;
+  http: {
+    fetchConfig(input: {
+      signal: AbortSignal;
+      authTicket: string;
+      agentInstallationId: string;
+      creatorAccountId: string;
+      currentEtag: string | null;
+      currentConfigRevision: string | null;
+      supportedSchemaVersions: readonly ['2'];
+    }): Promise<{ status: number; document?: unknown; etag: string | null }>;
+  };
+  persistence: ConfigPersistence;
+  activator?: { activate(document: ConfigDocument): void | Promise<void> };
+  reportApplied?: (report: ConfigurationReport) => boolean;
+  onUnauthorized?: (error: ConfigActivationError) => void;
+  scheduler?: { setTimeout(handler: () => void, delay: number): number; clearTimeout(handle: number): void };
+  cryptoApi?: Crypto;
+  capabilities?: readonly AuthoringCapability[];
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+}
+
+export interface ConfigPolicy {
+  parse(value: unknown): ConfigDocument;
+  checkFeatures?(document: ConfigDocument, capabilities: readonly AuthoringCapability[]): void;
+}
+
+const readOnlyPolicy: ConfigPolicy = { parse: parseAgentConfigDocumentResponse };
 const defaultScheduler = {
-  setTimeout: (handler, delay) => setTimeout(handler, delay),
-  clearTimeout: (handle) => clearTimeout(handle),
+  setTimeout: (handler: () => void, delay: number) => setTimeout(handler, delay),
+  clearTimeout: (handle: number) => clearTimeout(handle),
 };
 
-const clone = (value) => JSON.parse(JSON.stringify(value));
-
-function canonicalValue(value) {
+function canonicalValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((key) => [key, canonicalValue(value[key])]),
+      Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .map(([key, item]) => [key, canonicalValue(item)]),
     );
   }
   return value;
 }
 
-export async function calculateConfigDigest(document, cryptoApi = globalThis.crypto) {
+function failureMessage(error: unknown, fallback: string): string {
+  return typeof error === 'object' && error && 'message' in error && typeof error.message === 'string'
+    ? error.message : fallback;
+}
+
+export async function calculateConfigDigest(document: ConfigDocument, cryptoApi = globalThis.crypto) {
   if (!cryptoApi?.subtle) throw new Error('Web Crypto digest support is unavailable');
-  const content = clone(document);
-  delete content.digest;
-  delete content.etag;
+  const content = Object.fromEntries(
+    Object.entries(document).filter(([field]) => field !== 'digest' && field !== 'etag'),
+  );
   const bytes = new TextEncoder().encode(JSON.stringify(canonicalValue(content)));
   const hash = await cryptoApi.subtle.digest('SHA-256', bytes);
   const hex = [...new Uint8Array(hash)]
@@ -34,7 +90,10 @@ export async function calculateConfigDigest(document, cryptoApi = globalThis.cry
 }
 
 export class ConfigActivationError extends Error {
-  constructor(code, detail, outcome = 'rejected') {
+  readonly code;
+  readonly outcome;
+
+  constructor(code: string, detail: string, outcome: 'degraded' | 'rejected' = 'rejected') {
     super(detail);
     this.name = 'ConfigActivationError';
     this.code = code;
@@ -43,34 +102,47 @@ export class ConfigActivationError extends Error {
 }
 
 export class AtomicConfigActivator {
-  constructor(initialDocument = null) {
-    this.document = initialDocument === null ? null : clone(initialDocument);
+  private document: ConfigDocument | null;
+
+  constructor(initialDocument: ConfigDocument | null = null) {
+    this.document = initialDocument === null ? null : structuredClone(initialDocument);
   }
 
-  async activate(document) {
-    this.document = clone(document);
+  activate(document: ConfigDocument) {
+    this.document = structuredClone(document);
   }
 
   current() {
-    return this.document === null ? null : clone(this.document);
+    return this.document === null ? null : structuredClone(this.document);
   }
 }
 
-async function validateDocument(document, context) {
-  if (document?.config_schema_version !== '2') {
+interface ValidationContext {
+  creatorAccountId: string;
+  expectedRevision: string | null;
+  expectedDigest: string | null;
+  responseEtag: string | null;
+  capabilities: readonly AuthoringCapability[];
+  cryptoApi: Crypto;
+}
+
+async function validateDocument(document: unknown, context: ValidationContext, policy: ConfigPolicy) {
+  const schema = document && typeof document === 'object' && 'config_schema_version' in document
+    ? document.config_schema_version : undefined;
+  if (schema !== '2') {
     throw new ConfigActivationError(
       'unsupported_schema',
-      `Unsupported configuration schema ${String(document?.config_schema_version)}`,
+      `Unsupported configuration schema ${String(schema)}`,
     );
   }
 
-  let parsed;
+  let parsed: ConfigDocument;
   try {
-    parsed = parseAgentConfigDocumentResponse(clone(document));
+    parsed = policy.parse(structuredClone(document));
   } catch (error) {
     throw new ConfigActivationError(
       'invalid_document',
-      error?.message ?? 'Configuration document failed protocol validation',
+      failureMessage(error, 'Configuration document failed protocol validation'),
     );
   }
   if (parsed.creator_account_id !== context.creatorAccountId) {
@@ -152,7 +224,7 @@ async function validateDocument(document, context) {
     chats: 'capture.chats',
     messages: 'capture.messages',
     presence: 'capture.presence',
-  };
+  } as const;
   for (const rule of parsed.capture_policy.rules) {
     if (
       rule.enabled
@@ -164,15 +236,7 @@ async function validateDocument(document, context) {
       );
     }
   }
-  if (
-    parsed.command_policy.allowed_actions.includes('message.send')
-    && !context.capabilities.includes('command.message.send')
-  ) {
-    throw new ConfigActivationError(
-      'unsupported_capability',
-      'Configuration requires unsupported capability command.message.send',
-    );
-  }
+  policy.checkFeatures?.(parsed, context.capabilities);
   if (parsed.history_acquisition.enabled && !context.capabilities.includes('history.sync')) {
     throw new ConfigActivationError(
       'unsupported_capability',
@@ -182,8 +246,8 @@ async function validateDocument(document, context) {
   return parsed;
 }
 
-async function bundledSafeDocument(creatorAccountId, cryptoApi) {
-  const document = {
+async function bundledSafeDocument(creatorAccountId: string, cryptoApi: Crypto) {
+  const document: ConfigDocument = {
     operation: 'agent.config.document',
     protocol_version: '2',
     creator_account_id: creatorAccountId,
@@ -222,8 +286,35 @@ async function bundledSafeDocument(creatorAccountId, cryptoApi) {
   return document;
 }
 
-export class AgentConfigClient {
-  constructor(options) {
+export class ReadOnlyAgentConfigClient {
+  readonly signal;
+  sessionAbort: AbortController;
+  readonly identity;
+  readonly creatorAccountId;
+  configAuthTicket: string | null;
+  authorizationEpoch: number;
+  readonly http;
+  readonly persistence;
+  readonly activator;
+  readonly reportApplied;
+  readonly onUnauthorized;
+  readonly scheduler;
+  readonly cryptoApi;
+  readonly supportedSchemaVersions;
+  readonly capabilities;
+  readonly retryBaseMs;
+  readonly retryMaxMs;
+  activeDocument: ConfigDocument | null;
+  lastFailure: ConfigActivationError | null;
+  required: RequiredConfig | null;
+  refreshPromise: Promise<RefreshResult> | null;
+  retryTimer: number | null;
+  retryAttempt: number;
+
+  private readonly policy;
+
+  constructor(options: ConfigOptions, policy: ConfigPolicy = readOnlyPolicy) {
+    this.policy = policy;
     this.signal = options.signal ?? null;
     this.sessionAbort = new AbortController();
     this.signal?.addEventListener('abort', () => this.clearSessionAuthorization(), { once: true });
@@ -238,8 +329,8 @@ export class AgentConfigClient {
     this.onUnauthorized = options.onUnauthorized ?? (() => {});
     this.scheduler = options.scheduler ?? defaultScheduler;
     this.cryptoApi = options.cryptoApi ?? globalThis.crypto;
-    this.supportedSchemaVersions = ['2'];
-    this.capabilities = options.capabilities ?? AUTHORING_CAPABILITIES;
+    this.supportedSchemaVersions = ['2'] as const;
+    this.capabilities = options.capabilities ?? READ_ONLY_CAPABILITIES;
     this.retryBaseMs = options.retryBaseMs ?? 1_000;
     this.retryMaxMs = options.retryMaxMs ?? 30_000;
     this.activeDocument = null;
@@ -262,16 +353,17 @@ export class AgentConfigClient {
           responseEtag: null,
           capabilities: this.capabilities,
           cryptoApi: this.cryptoApi,
-        });
+        }, this.policy);
         this.signal?.throwIfAborted();
         await this.activator.activate(validated);
         this.signal?.throwIfAborted();
-        this.activeDocument = clone(validated);
+        this.activeDocument = structuredClone(validated);
         this.identity.appliedConfigRevision = validated.config_revision;
         this.lastFailure = null;
-        return { source: 'persisted', document: clone(validated) };
+        return { source: 'persisted', document: structuredClone(validated) };
       } catch (error) {
-        this.lastFailure = error;
+        this.lastFailure = error instanceof ConfigActivationError ? error
+          : new ConfigActivationError('invalid_document', failureMessage(error, 'Invalid saved configuration'));
         this.identity.appliedConfigRevision = null;
       }
     }
@@ -291,17 +383,17 @@ export class AgentConfigClient {
     this.signal?.throwIfAborted();
     await this.activator.activate(bundled);
     this.signal?.throwIfAborted();
-    this.activeDocument = clone(bundled);
-    return { source: 'bundled', document: clone(bundled) };
+    this.activeDocument = structuredClone(bundled);
+    return { source: 'bundled', document: structuredClone(bundled) };
   }
 
-  healthSummary() {
+  healthSummary(): HealthSummary {
     return this.lastFailure === null
       ? { status: 'healthy', detail: null }
       : { status: 'degraded', detail: this.lastFailure.message };
   }
 
-  bindSessionAuthorization(configAuthTicket, requiredRevision) {
+  bindSessionAuthorization(configAuthTicket: string, requiredRevision: string) {
     if (typeof configAuthTicket !== 'string' || configAuthTicket.length === 0) {
       throw new Error('A session-issued configuration authorization ticket is required');
     }
@@ -320,7 +412,7 @@ export class AgentConfigClient {
     this.#clearRetry();
   }
 
-  async requireConfig(requirement, options = {}) {
+  async requireConfig(requirement: Requirement, options: { force?: boolean } = {}): Promise<RefreshResult> {
     this.required = {
       revision: requirement.required_config_revision,
       digest: requirement.digest ?? null,
@@ -350,7 +442,7 @@ export class AgentConfigClient {
     }
 
     const targetRevision = this.required.revision;
-    this.refreshPromise = this.#refresh();
+    this.refreshPromise = this.#refresh(this.required);
     let result;
     try {
       result = await this.refreshPromise;
@@ -372,8 +464,7 @@ export class AgentConfigClient {
     return result;
   }
 
-  async #refresh() {
-    const required = { ...this.required };
+  async #refresh(required: RequiredConfig): Promise<RefreshResult> {
     const authTicket = this.configAuthTicket;
     const authorizationEpoch = this.authorizationEpoch;
     const signal = this.signal === null ? this.sessionAbort.signal
@@ -420,7 +511,7 @@ export class AgentConfigClient {
         );
         this.lastFailure = error;
         this.onUnauthorized(error);
-        await this.#reportFailure(error);
+        this.#reportFailure(error);
         return { status: 'unauthorized' };
       }
       if (result.status >= 500) {
@@ -430,7 +521,7 @@ export class AgentConfigClient {
           'degraded',
         );
       }
-      let candidate;
+      let candidate: unknown;
       if (result.status === 304) {
         if (this.activeDocument === null) {
           throw new ConfigActivationError(
@@ -455,12 +546,12 @@ export class AgentConfigClient {
         responseEtag: result.etag,
         capabilities: this.capabilities,
         cryptoApi: this.cryptoApi,
-      });
+      }, this.policy);
       assertCurrent();
       await this.#activate(validated, { signal, assertCurrent });
       return {
         status: result.status === 304 ? 'reused' : 'applied',
-        document: clone(validated),
+        document: structuredClone(validated),
       };
     } catch (error) {
       if (signal.aborted || authorizationEpoch !== this.authorizationEpoch) return { status: 'cancelled' };
@@ -468,22 +559,22 @@ export class AgentConfigClient {
         error instanceof ConfigActivationError
           ? error
           : new ConfigActivationError(
-              error?.code ?? 'fetch_failed',
-              error?.message ?? 'Configuration fetch failed',
+              error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'fetch_failed',
+              failureMessage(error, 'Configuration fetch failed'),
               'degraded',
             );
       this.lastFailure = failure;
-      await this.#reportFailure(failure);
+      this.#reportFailure(failure);
       this.#scheduleRetry();
       return { status: 'failed', error: failure };
     }
   }
 
-  async #activate(document, controls) {
+  async #activate(document: ConfigDocument, controls: Controls) {
     controls.assertCurrent();
     const previous = this.activeDocument === null
       ? null
-      : clone(this.activeDocument);
+      : structuredClone(this.activeDocument);
     await this.activator.activate(document);
     try {
       controls.assertCurrent();
@@ -493,12 +584,12 @@ export class AgentConfigClient {
       if (previous !== null) await this.activator.activate(previous);
       throw new ConfigActivationError(
         'persistence_failed',
-        error?.message ?? 'Could not persist the activated configuration',
+        failureMessage(error, 'Could not persist the activated configuration'),
         'degraded',
       );
     }
     controls.assertCurrent();
-    this.activeDocument = clone(document);
+    this.activeDocument = structuredClone(document);
     this.identity.appliedConfigRevision = document.config_revision;
     this.lastFailure = null;
     this.retryAttempt = 0;
@@ -511,17 +602,17 @@ export class AgentConfigClient {
     });
   }
 
-  async #reportFailure(error) {
+  #reportFailure(error: ConfigActivationError) {
     if (this.activeDocument === null) return;
     this.reportApplied({
       config_revision: this.activeDocument.config_revision,
       digest: this.activeDocument.digest,
-      outcome: error.outcome ?? 'degraded',
+      outcome: error.outcome,
       capabilities: this.#capabilityStatus('degraded', error.message),
     });
   }
 
-  #capabilityStatus(status, detail) {
+  #capabilityStatus(status: 'active' | 'degraded', detail: string | null) {
     return this.capabilities.map((capability) => ({
       capability,
       status,
@@ -543,6 +634,7 @@ export class AgentConfigClient {
     this.retryAttempt += 1;
     this.retryTimer = this.scheduler.setTimeout(() => {
       this.retryTimer = null;
+      if (!this.required) return;
       void this.requireConfig(
         {
           required_config_revision: this.required.revision,
@@ -558,4 +650,3 @@ export class AgentConfigClient {
     this.retryTimer = null;
   }
 }
-

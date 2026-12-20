@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { parseAgentToBrainMessage } from '../protocol/index.mts';
 import { createAgentRuntime } from '../transport/agent-runtime.mjs';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import {
   CAPTURE_MESSAGE_TYPE,
   CAPTURE_PROTOCOL_VERSION,

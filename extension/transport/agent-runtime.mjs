@@ -3,7 +3,7 @@ import { CatchupCoordinator, coordinateAcquisition } from './catchup-coordinator
 import {
   AgentConfigClient,
   AtomicConfigActivator,
-} from './agent-config-client.mjs';
+} from './agent-config-client.mts';
 import { DurableIngestOutbox } from './durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import { createIndexedDbIngestionStorage } from './indexeddb-ingestion-storage.mts';

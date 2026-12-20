@@ -4,8 +4,8 @@ import test from 'node:test';
 import * as authoring from '../protocol/index.mts';
 import * as readOnly from '../protocol/read-only.mts';
 import { AUTHORING_HELLO_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 
 const fixture = JSON.parse(readFileSync(new URL('../../shared/fixtures/protocol/v2/agent.hello.json', import.meta.url), 'utf8'));
 

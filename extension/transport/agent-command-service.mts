@@ -1,10 +1,23 @@
-const clone = (value) => JSON.parse(JSON.stringify(value));
+import type { AgentSessionPayload, CommandAction, CommandExecutePayload, CommandPolicy, CommandResultAckPayload } from '../protocol/types.mts';
+import type { CommandState, DurableIngestOutbox } from './durable-outbox.mts';
+
+type StoredCommand = CommandState['records'][string];
+export type CommandResult = StoredCommand['result'];
+type Outcome = Pick<CommandResult, 'status' | 'output' | 'error'>;
+type Executor = { execute(action: CommandAction): Promise<Outcome> };
+export interface CommandOptions {
+  executor?: Executor;
+  appliedConfig?: () => { command_policy: CommandPolicy } | null;
+  persistence?: Partial<Pick<DurableIngestOutbox, 'loadCommandState' | 'saveCommandState'>>;
+  now?: () => number;
+  idFactory?: () => string;
+}
 
 const VALID_OUTCOMES = new Set(['accepted', 'succeeded', 'failed']);
 
 export class UnsupportedCommandExecutor {
-  async execute(_action) {
-    return {
+  execute(): Promise<Outcome> {
+    return Promise.resolve({
       status: 'failed',
       output: null,
       error: {
@@ -12,12 +25,22 @@ export class UnsupportedCommandExecutor {
         detail: 'Command action is unsupported by the default executor',
         retryable: false,
       },
-    };
+    });
   }
 }
 
 export class AgentCommandService {
-  constructor(options = {}) {
+  persistence: NonNullable<CommandOptions['persistence']>;
+  executor: Executor;
+  readonly appliedConfig;
+  readonly now;
+  readonly idFactory;
+  records: Map<string, StoredCommand>;
+  pendingCommandIds: Set<string>;
+  inFlight: Map<string, Promise<CommandResult>>;
+  initialization: Promise<void> | null;
+
+  constructor(options: CommandOptions = {}) {
     this.persistence = options.persistence ?? {};
     this.executor = options.executor ?? new UnsupportedCommandExecutor();
     this.appliedConfig = options.appliedConfig ?? (() => null);
@@ -35,23 +58,23 @@ export class AgentCommandService {
     return this.initialization;
   }
 
-  async execute(payload, session, correlationId = null) {
+  async execute(payload: CommandExecutePayload, session: AgentSessionPayload, correlationId: string | null = null) {
     await this.initialize();
     const active = this.inFlight.get(payload.command_id);
-    if (active) return clone(await active);
+    if (active) return structuredClone(await active);
     const existing = this.records.get(payload.command_id);
-    if (existing) return clone(existing.result);
+    if (existing) return structuredClone(existing.result);
 
     const execution = this.#executeOnce(payload, session, correlationId);
     this.inFlight.set(payload.command_id, execution);
     try {
-      return clone(await execution);
+      return structuredClone(await execution);
     } finally {
       this.inFlight.delete(payload.command_id);
     }
   }
 
-  async acknowledge(payload) {
+  async acknowledge(payload: CommandResultAckPayload) {
     await this.initialize();
     const record = this.records.get(payload.command_id);
     if (
@@ -64,19 +87,19 @@ export class AgentCommandService {
     return true;
   }
 
-  async pendingResults(creatorAccountId = null) {
+  async pendingResults(creatorAccountId: string | null = null) {
     await this.initialize();
     return [...this.pendingCommandIds]
       .map((commandId) => this.records.get(commandId))
-      .filter(Boolean)
+      .filter((record) => record !== undefined)
       .filter((record) => creatorAccountId === null || record.creator_account_id === creatorAccountId)
-      .map((record) => clone(record));
+      .map((record) => structuredClone(record));
   }
 
-  async storedResult(commandId) {
+  async storedResult(commandId: string) {
     await this.initialize();
     const record = this.records.get(commandId);
-    return record ? clone(record.result) : null;
+    return record ? structuredClone(record.result) : null;
   }
 
   async #load() {
@@ -89,7 +112,7 @@ export class AgentCommandService {
     ) return;
     for (const [commandId, record] of Object.entries(saved.records)) {
       if (record?.result?.command_id === commandId) {
-        this.records.set(commandId, clone(record));
+        this.records.set(commandId, structuredClone(record));
       }
     }
     const pending = Array.isArray(saved.pending_command_ids)
@@ -100,8 +123,8 @@ export class AgentCommandService {
     }
   }
 
-  async #executeOnce(payload, session, correlationId) {
-    let outcome;
+  async #executeOnce(payload: CommandExecutePayload, session: AgentSessionPayload, correlationId: string | null) {
+    let outcome: Outcome;
     if (payload.creator_account_id !== session.creator_account_id) {
       outcome = this.#refused('Command account does not match the active Agent binding');
     } else if (
@@ -142,9 +165,9 @@ export class AgentCommandService {
       } else {
         try {
           outcome = this.#normalizeOutcome(
-            await this.executor.execute(clone(payload.action)),
+            await this.executor.execute(structuredClone(payload.action)),
           );
-        } catch (_error) {
+        } catch {
           outcome = {
             status: 'failed',
             output: null,
@@ -168,7 +191,7 @@ export class AgentCommandService {
     };
     this.records.set(payload.command_id, {
       creator_account_id: payload.creator_account_id,
-      result: clone(result),
+      result: structuredClone(result),
       correlation_id: correlationId,
     });
     this.pendingCommandIds.add(payload.command_id);
@@ -176,7 +199,7 @@ export class AgentCommandService {
     return result;
   }
 
-  #refused(detail) {
+  #refused(detail: string): Outcome {
     return {
       status: 'failed',
       output: null,
@@ -188,7 +211,7 @@ export class AgentCommandService {
     };
   }
 
-  #normalizeOutcome(outcome) {
+  #normalizeOutcome(outcome: Outcome): Outcome {
     if (!outcome || !VALID_OUTCOMES.has(outcome.status)) {
       return {
         status: 'failed',
@@ -214,7 +237,7 @@ export class AgentCommandService {
       records: Object.fromEntries(
         [...this.records.entries()].map(([commandId, record]) => [
           commandId,
-          clone(record),
+          structuredClone(record),
         ]),
       ),
       pending_command_ids: [...this.pendingCommandIds],

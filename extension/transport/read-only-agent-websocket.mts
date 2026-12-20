@@ -1,10 +1,80 @@
-import { READ_ONLY_HELLO } from '../contracts/capabilities.mts';
+import { agentHelloMessage } from '../contracts/hello.mts';
 import { LOCAL_SERVICE_WS } from './local-service-endpoints.mjs';
 import {
   READ_ONLY_CAPABILITIES,
   parseAgentToBrainMessage,
   parseBrainToAgentMessage,
 } from '../protocol/read-only.mts';
+
+import type {
+  AgentSessionPayload, AgentToBrainMessage, BrainToAgentMessage, ConfigAvailablePayload, HealthSummary,
+  IngestAckPayload, IngestRejectedPayload, PresenceObservedPayload, ProtocolErrorPayload, RawIngestChange, SyncRequiredPayload,
+} from '../protocol/types.mts';
+import type { ConfigIdentity, ConfigurationReport, ConfigOptions, ReadOnlyAgentConfigClient } from './read-only-agent-config-client.mts';
+import type { DurableIngestOutbox } from './read-only-durable-outbox.mts';
+import type { OutboxItem } from './ingestion-types.mts';
+
+export interface AgentIdentity extends ConfigIdentity {
+  agentStreamId: string;
+  lastAcknowledgedSourceSeq: number;
+  accountEpoch: number;
+}
+
+export type SessionMessage = Exclude<BrainToAgentMessage, { type: 'agent.session' | 'protocol.error' }>;
+export interface CompanionSocket {
+  readonly readyState: number;
+  authTicket?: string | null;
+  retryAfterMs?: number;
+  send(data: string): void;
+  close(code: number, reason: string): void;
+  onopen: (() => void) | null;
+  onerror: (() => void) | null;
+  onclose: (() => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+}
+export interface SocketFactory {
+  (url: string): CompanionSocket;
+  retryAfterMs?(): number | Promise<number>;
+}
+
+type Controls = { signal: AbortSignal; assertCurrent: () => void };
+type Persistence = { saveAcknowledgedSourceSeq?(sequence: number, controls: Controls): Promise<unknown> };
+export interface SocketOptions {
+  url?: string;
+  signal?: AbortSignal;
+  sessionDeadlineMs?: number;
+  identity: AgentIdentity;
+  creatorAccountId: string;
+  authTicket: string;
+  reconnectAuthTicket?: string | null;
+  persistReconnectAuthTicket?: (ticket: string, configAuthTicket: string, controls: Controls) => Promise<unknown>;
+  extensionVersion: string;
+  capabilities?: ConfigOptions['capabilities'];
+  webSocketFactory: SocketFactory;
+  scheduler?: ConfigOptions['scheduler'];
+  idFactory?: () => string;
+  monotonicNow?: () => number;
+  persistence?: Persistence;
+  outbox?: DurableIngestOutbox;
+  configClient?: ReadOnlyAgentConfigClient;
+  onSession?: (payload: AgentSessionPayload) => void;
+  onSessionLost?: (event: { reason: 'stopped' | 'disconnected' }) => void;
+  onSyncRequired?: (payload: SyncRequiredPayload) => void;
+  onIngestAcknowledged?: (payload: IngestAckPayload) => void;
+  onIngestRejected?: (payload: IngestRejectedPayload) => void;
+  onConfigAvailable?: (payload: ConfigAvailablePayload) => void;
+  onProtocolError?: (payload: ProtocolErrorPayload) => void;
+  onValidationError?: (error: unknown) => void;
+  health?: () => HealthSummary;
+}
+
+function recoverableRotationFailure(error: unknown) {
+  if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'companion_session_refused'
+    || !('diagnostic' in error)) return false;
+  const details = error.diagnostic;
+  return !!details && typeof details === 'object' && 'cause' in details
+    && (details.cause === 'rpc_capacity' || details.cause === 'rpc_backlog' || details.cause === 'wire_closed');
+}
 
 const CONNECTING = 0;
 const OPEN = 1;
@@ -15,20 +85,62 @@ export const LEASE_EXPIRED_CLOSE_CODE = 4001;
 // The WebSocket API accepts only close code 1000 or the 3000-4999 range; passing
 // a reserved code (1002/1008/1011) throws InvalidAccessError and leaves the
 // socket to flap. Map reserved codes into the application range.
-function safeCloseCode(code) {
+function safeCloseCode(code: number) {
   return code === 1000 || (code >= 3000 && code <= 4999) ? code : 4000 + (code % 1000);
 }
 
-const defaultScheduler = {
+const defaultScheduler: NonNullable<ConfigOptions['scheduler']> = {
   setTimeout: (handler, delay) => setTimeout(handler, delay),
   clearTimeout: (handle) => clearTimeout(handle),
 };
 
 const noOp = () => {};
-const asyncNoOp = async () => {};
+const asyncNoOp = () => Promise.resolve();
 
 export class ReadOnlyAgentWebSocketClient {
-  constructor(options) {
+  readonly url: string;
+  readonly signal;
+  connectionAbort: AbortController;
+  readonly sessionDeadlineMs;
+  sessionTimer: number | null;
+  readonly identity;
+  readonly creatorAccountId;
+  authTicket: string;
+  reconnectAuthTicket: string | null;
+  readonly persistReconnectAuthTicket;
+  bootstrapAuthTicketUsed: boolean;
+  readonly extensionVersion;
+  readonly capabilities;
+  readonly webSocketFactory;
+  readonly scheduler;
+  readonly idFactory;
+  readonly monotonicNow;
+  readonly persistence;
+  readonly outbox;
+  readonly onSession;
+  readonly onSessionLost;
+  readonly onSyncRequired;
+  readonly onIngestAcknowledged;
+  readonly onIngestRejected;
+  readonly onConfigAvailable;
+  readonly configClient;
+  readonly onProtocolError;
+  readonly onValidationError;
+  readonly health;
+  socket: CompanionSocket | null;
+  session: AgentSessionPayload | null;
+  reconnectTimer: number | null;
+  heartbeatTimer: number | null;
+  heartbeatIntervalMs: number | null;
+  lastHeartbeatSentAt: number | null;
+  stopped: boolean;
+  reconnectAllowed: boolean;
+  syncRequired: boolean;
+  sentSourceSeqs: Set<number>;
+  flushPromise: Promise<void> | null;
+  snapshotSendPromise: Promise<void> | null;
+
+  constructor(options: SocketOptions) {
     this.url = options.url ?? LOCAL_SERVICE_WS;
     if (this.url !== LOCAL_SERVICE_WS) throw new Error('invalid_agent_websocket_endpoint');
     this.signal = options.signal ?? null;
@@ -75,7 +187,7 @@ export class ReadOnlyAgentWebSocketClient {
     this.configClient = options.configClient ?? null;
     this.onProtocolError = options.onProtocolError ?? noOp;
     this.onValidationError = options.onValidationError ?? noOp;
-    this.health = options.health ?? (() => ({ status: 'healthy', detail: null }));
+    this.health = options.health ?? ((): HealthSummary => ({ status: 'healthy', detail: null }));
     this.socket = null;
     this.session = null;
     this.reconnectTimer = null;
@@ -125,7 +237,7 @@ export class ReadOnlyAgentWebSocketClient {
     if (this.reconnectTimer !== null) {
       const timer = this.reconnectTimer;
       if (typeof this.webSocketFactory.retryAfterMs === 'function') {
-        void Promise.resolve().then(() => this.webSocketFactory.retryAfterMs()).then((delay) => {
+        void Promise.resolve().then(() => this.webSocketFactory.retryAfterMs?.()).then((delay) => {
           if (delay !== 0 || this.reconnectTimer !== timer || this.stopped || !this.reconnectAllowed) return;
           if (this.socket && [CONNECTING, OPEN].includes(this.socket.readyState)) return;
           this.clearReconnect();
@@ -139,7 +251,7 @@ export class ReadOnlyAgentWebSocketClient {
     this.openSocket();
   }
 
-  replaceAuthTicket(authTicket) {
+  replaceAuthTicket(authTicket: string) {
     if (typeof authTicket !== 'string' || authTicket.length === 0) {
       throw new Error('A Brain authTicket is required');
     }
@@ -169,7 +281,7 @@ export class ReadOnlyAgentWebSocketClient {
     socket?.close(1000, 'Agent stopped');
   }
 
-  sendSnapshot(snapshot) {
+  sendSnapshot(snapshot: object) {
     return this.sendBound('ingest.snapshot', {
       ...snapshot,
       agent_installation_id: this.identity.agentInstallationId,
@@ -177,7 +289,7 @@ export class ReadOnlyAgentWebSocketClient {
     });
   }
 
-  sendDelta(delta) {
+  sendDelta(delta: OutboxItem | RawIngestChange) {
     if (this.outbox === null) {
       return this.sendBound('ingest.delta', {
         ...delta,
@@ -185,19 +297,20 @@ export class ReadOnlyAgentWebSocketClient {
         agent_stream_id: this.identity.agentStreamId,
       });
     }
-    return this.captureDelta(delta.change ?? delta, delta.event_id ?? null);
+    return 'change' in delta ? this.captureDelta(delta.change, delta.event_id) : this.captureDelta(delta);
   }
 
-  async captureDelta(change, eventId = null) {
+  async captureDelta(change: RawIngestChange, eventId: string | null = null) {
     if (change?.type === 'message.upsert') {
       throw new Error('message.upsert capture requires captureMessageWithParent');
     }
+    if (!this.outbox) throw new Error('Delta capture requires a durable outbox');
     const item = await this.outbox.enqueue(change, eventId ?? this.idFactory());
     await this.flushOutbox();
     return item;
   }
 
-  async captureMessageWithParent(messageChange, parentChange) {
+  async captureMessageWithParent(messageChange: RawIngestChange, parentChange: RawIngestChange) {
     if (this.outbox === null) {
       throw new Error('Dependency-closed capture requires a durable outbox');
     }
@@ -206,9 +319,10 @@ export class ReadOnlyAgentWebSocketClient {
     return result.messageItem;
   }
 
-  async flushOutbox() {
+  async flushOutbox(): Promise<boolean> {
+    const outbox = this.outbox;
     if (
-      this.outbox === null ||
+      outbox === null ||
       this.syncRequired ||
       !this.session ||
       !this.socket ||
@@ -223,9 +337,9 @@ export class ReadOnlyAgentWebSocketClient {
       controls.assertCurrent();
       let after = this.identity.lastAcknowledgedSourceSeq;
       while (!this.syncRequired) {
-        const entries = typeof this.outbox.entriesPage === 'function'
-          ? await this.outbox.entriesPage(after, 100)
-          : await this.outbox.entries();
+        const entries = typeof outbox.entriesPage === 'function'
+          ? await outbox.entriesPage(after, 100)
+          : await outbox.entries();
         controls.assertCurrent();
         for (const item of entries) {
           if (this.syncRequired || this.sentSourceSeqs.has(item.source_seq)) continue;
@@ -242,8 +356,10 @@ export class ReadOnlyAgentWebSocketClient {
           if (!sent) return;
           this.sentSourceSeqs.add(item.source_seq);
         }
-        if (entries.length < 100 || typeof this.outbox.entriesPage !== 'function') break;
-        after = entries.at(-1).source_seq;
+        if (entries.length < 100 || typeof outbox.entriesPage !== 'function') break;
+        const last = entries.at(-1);
+        if (!last) break;
+        after = last.source_seq;
       }
     })();
     try {
@@ -254,11 +370,11 @@ export class ReadOnlyAgentWebSocketClient {
     }
   }
 
-  sendPresenceObservation(observation) {
+  sendPresenceObservation(observation: Omit<PresenceObservedPayload, 'connection_id' | 'fencing_token' | 'creator_account_id'>) {
     return this.sendBound('presence.observed', observation);
   }
 
-  sendConfigApplied(report) {
+  sendConfigApplied(report: ConfigurationReport) {
     return this.sendBound('config.applied', report);
   }
 
@@ -287,7 +403,15 @@ export class ReadOnlyAgentWebSocketClient {
     return this.sendHeartbeat();
   }
 
-  sendBound(type, payload, correlationId = null) {
+  protected parseOutbound(value: unknown): AgentToBrainMessage {
+    return parseAgentToBrainMessage(value);
+  }
+
+  protected parseInbound(value: unknown): BrainToAgentMessage {
+    return parseBrainToAgentMessage(value);
+  }
+
+  protected sendBound(type: AgentToBrainMessage['type'], payload: object, correlationId: string | null = null) {
     if (this.stopped || this.signal?.aborted || !this.session || !this.socket || this.socket.readyState !== OPEN) return false;
     const document = {
       type,
@@ -301,7 +425,7 @@ export class ReadOnlyAgentWebSocketClient {
         creator_account_id: this.session.creator_account_id,
       },
     };
-    const validated = parseAgentToBrainMessage(document);
+    const validated = this.parseOutbound(document);
     this.socket.send(JSON.stringify(validated));
     return true;
   }
@@ -331,7 +455,7 @@ export class ReadOnlyAgentWebSocketClient {
         return;
       }
       if (this.reconnectAuthTicket === null) this.bootstrapAuthTicketUsed = true;
-      const hello = READ_ONLY_HELLO.message({
+      const hello = agentHelloMessage({
         messageId: this.idFactory(),
         authTicket,
         identity: this.identity,
@@ -339,16 +463,16 @@ export class ReadOnlyAgentWebSocketClient {
         capabilities: this.capabilities,
         extensionVersion: this.extensionVersion,
       });
-      socket.send(JSON.stringify(parseAgentToBrainMessage(hello)));
+      socket.send(JSON.stringify(this.parseOutbound(hello)));
     };
     socket.onmessage = (event) => this.handleRawMessage(socket, event.data);
     socket.onerror = noOp;
     socket.onclose = () => this.handleClose(socket);
   }
 
-  handleRawMessage(socket, raw) {
+  handleRawMessage(socket: CompanionSocket, raw: unknown) {
     if (socket !== this.socket) return;
-    let decoded;
+    let decoded: unknown;
     try {
       decoded = JSON.parse(String(raw));
     } catch (error) {
@@ -356,9 +480,9 @@ export class ReadOnlyAgentWebSocketClient {
       socket.close(safeCloseCode(1002), 'Malformed JSON from Brain');
       return;
     }
-    let message;
+    let message: BrainToAgentMessage;
     try {
-      message = parseBrainToAgentMessage(decoded);
+      message = this.parseInbound(decoded);
     } catch (error) {
       this.onValidationError(error);
       socket.close(safeCloseCode(1002), 'Invalid protocol frame from Brain');
@@ -394,7 +518,7 @@ export class ReadOnlyAgentWebSocketClient {
     this.dispatch(message).catch((error) => { if (!controls.signal.aborted) this.onValidationError(error); });
   }
 
-  acceptSession(session) {
+  acceptSession(session: AgentSessionPayload) {
     if (
       session.creator_account_id !== this.creatorAccountId ||
       session.agent_installation_id !== this.identity.agentInstallationId ||
@@ -417,8 +541,7 @@ export class ReadOnlyAgentWebSocketClient {
         if (controls.signal.aborted) return;
         try { controls.assertCurrent(); } catch { return; }
         // Channel loss permits a fresh authenticated session, never rotation replay.
-        this.reconnectAllowed = this.reconnectAllowed && error?.code === 'companion_session_refused'
-          && ['rpc_capacity', 'rpc_backlog', 'wire_closed'].includes(error?.diagnostic?.cause);
+        this.reconnectAllowed = this.reconnectAllowed && recoverableRotationFailure(error);
         this.onValidationError(error);
         this.socket?.close(safeCloseCode(1011), 'Agent reconnect credential could not be stored');
       });
@@ -460,7 +583,7 @@ export class ReadOnlyAgentWebSocketClient {
     }
   }
 
-  async handleSyncRequired(payload, controls = this.connectionContext()) {
+  async handleSyncRequired(payload: SyncRequiredPayload, controls = this.connectionContext()) {
     controls.assertCurrent();
     this.syncRequired = true;
     this.onSyncRequired(payload);
@@ -477,12 +600,12 @@ export class ReadOnlyAgentWebSocketClient {
     this.sendSnapshot(begin);
   }
 
-  async reconcileLocalSnapshot(session, controls = this.connectionContext()) {
+  async reconcileLocalSnapshot(session: AgentSessionPayload, controls = this.connectionContext()) {
     controls.assertCurrent();
     if (this.outbox === null || typeof this.outbox.currentSnapshotManifest !== 'function') return;
     const manifest = await this.outbox.currentSnapshotManifest();
     controls.assertCurrent();
-    if (manifest === null || session.committed_source_seq < manifest.through_seq) return;
+    if (manifest?.state !== 'ready' || manifest.chunk_count === null || session.committed_source_seq < manifest.through_seq) return;
     await this.outbox.acknowledge(
       session.committed_source_seq,
       manifest.snapshot_id,
@@ -497,22 +620,24 @@ export class ReadOnlyAgentWebSocketClient {
     this.syncRequired = false;
   }
 
-  async sendNextSnapshotFrame(nextExpectedChunkIndex) {
+  async sendNextSnapshotFrame(nextExpectedChunkIndex: number) {
+    const outbox = this.outbox;
+    if (!outbox) throw new Error('Snapshot delivery requires a durable outbox');
     if (this.snapshotSendPromise !== null) return this.snapshotSendPromise;
     const controls = this.connectionContext();
     this.snapshotSendPromise = (async () => {
       controls.assertCurrent();
-      const manifest = await this.outbox.currentSnapshotManifest();
+      const manifest = await outbox.currentSnapshotManifest();
       controls.assertCurrent();
-      if (manifest === null || manifest.state !== 'ready') {
+      if (manifest?.state !== 'ready' || manifest.chunk_count === null) {
         throw new Error('A ready local snapshot is required');
       }
       if (nextExpectedChunkIndex < manifest.chunk_count) {
-        const frame = await this.outbox.snapshotChunkFrame(nextExpectedChunkIndex);
+        const frame = await outbox.snapshotChunkFrame(nextExpectedChunkIndex);
         controls.assertCurrent();
         this.sendSnapshot(frame);
       } else if (nextExpectedChunkIndex === manifest.chunk_count) {
-        const frame = await this.outbox.snapshotCommitFrame();
+        const frame = await outbox.snapshotCommitFrame();
         controls.assertCurrent();
         this.sendSnapshot(frame);
       } else {
@@ -526,96 +651,96 @@ export class ReadOnlyAgentWebSocketClient {
     }
   }
 
-  matchesSession(message) {
+  matchesSession(message: SessionMessage) {
+    if (!this.session) return false;
     const payload = message.payload;
     if (payload.connection_id !== this.session.connection_id) return false;
     if (payload.creator_account_id !== this.session.creator_account_id) return false;
-    if (message.type === 'ingest.ack' && payload.agent_stream_id !== this.identity.agentStreamId) {
+    if (message.type === 'ingest.ack' && message.payload.agent_stream_id !== this.identity.agentStreamId) {
       return false;
     }
     return true;
   }
 
-  async dispatch(message, controls = this.connectionContext()) {
+  async dispatch(message: SessionMessage, controls = this.connectionContext()) {
     controls.assertCurrent();
-    switch (message.type) {
-      case 'sync.required':
-        await this.handleSyncRequired(message.payload);
-        return;
-      case 'ingest.ack': {
-        let snapshotAcknowledged = false;
-        if (this.outbox !== null) {
-          const result = await this.outbox.acknowledge(
-            message.payload.committed_source_seq,
-            message.payload.snapshot_id,
-            message.payload.snapshot_progress,
-            controls,
-          );
-          controls.assertCurrent();
-          snapshotAcknowledged = result.snapshotAcknowledged;
-        }
-        const committed = Math.max(
-          this.identity.lastAcknowledgedSourceSeq,
+    if (message.type === 'sync.required') {
+      await this.handleSyncRequired(message.payload);
+      return;
+    }
+    if (message.type === 'ingest.ack') {
+      let snapshotAcknowledged = false;
+      if (this.outbox !== null) {
+        const result = await this.outbox.acknowledge(
           message.payload.committed_source_seq,
+          message.payload.snapshot_id,
+          message.payload.snapshot_progress,
+          controls,
         );
-        this.identity.lastAcknowledgedSourceSeq = committed;
         controls.assertCurrent();
-        await (this.persistence.saveAcknowledgedSourceSeq?.(committed, controls) ?? asyncNoOp());
-        controls.assertCurrent();
-        this.sentSourceSeqs = new Set(
-          [...this.sentSourceSeqs].filter((sourceSeq) => sourceSeq > committed),
+        snapshotAcknowledged = result.snapshotAcknowledged;
+      }
+      const committed = Math.max(
+        this.identity.lastAcknowledgedSourceSeq,
+        message.payload.committed_source_seq,
+      );
+      this.identity.lastAcknowledgedSourceSeq = committed;
+      controls.assertCurrent();
+      await (this.persistence.saveAcknowledgedSourceSeq?.(committed, controls) ?? asyncNoOp());
+      controls.assertCurrent();
+      this.sentSourceSeqs = new Set(
+        [...this.sentSourceSeqs].filter((sourceSeq) => sourceSeq > committed),
+      );
+      this.onIngestAcknowledged(message.payload);
+      if (snapshotAcknowledged) {
+        this.syncRequired = false;
+        await this.flushOutbox();
+      } else if (message.payload.snapshot_progress !== null) {
+        await this.sendNextSnapshotFrame(
+          message.payload.snapshot_progress.next_expected_chunk_index,
         );
-        this.onIngestAcknowledged(message.payload);
-        if (snapshotAcknowledged) {
-          this.syncRequired = false;
-          await this.flushOutbox();
-        } else if (message.payload.snapshot_progress !== null) {
-          await this.sendNextSnapshotFrame(
-            message.payload.snapshot_progress.next_expected_chunk_index,
-          );
-        } else {
-          await this.flushOutbox();
-        }
+      } else {
+        await this.flushOutbox();
+      }
+      return;
+    }
+    if (message.type === 'ingest.rejected') {
+      this.onIngestRejected(message.payload);
+      if (message.payload.code === 'stale_fence') {
+        this.forceReconnect('Agent lease fencing token is stale');
         return;
       }
-      case 'ingest.rejected':
-        this.onIngestRejected(message.payload);
-        if (message.payload.code === 'stale_fence') {
-          this.forceReconnect('Agent lease fencing token is stale');
-          return;
-        }
-        if (!message.payload.retryable) this.syncRequired = true;
-        if (message.payload.code === 'sequence_gap') {
-          await this.handleSyncRequired({
-            connection_id: this.session.connection_id,
-            creator_account_id: this.session.creator_account_id,
-            reason: 'sequence_gap',
-            expected_agent_stream_id: this.identity.agentStreamId,
-            expected_next_source_seq: this.identity.lastAcknowledgedSourceSeq + 1,
-            pending_snapshot_id: null,
-            next_expected_chunk_index: 0,
-            snapshot: {
-              include_chats: true,
-              include_messages: true,
-              include_coverage_evidence: true,
-              max_frame_bytes: 524_288,
-              max_records_per_chunk: 100,
-            },
-          });
-        }
-        return;
-      case 'config.available':
-        this.onConfigAvailable(message.payload);
-        if (this.configClient !== null) {
-          await this.configClient.requireConfig(message.payload, { force: true });
-        }
-        return;
-      default:
-        return;
+      if (!message.payload.retryable) this.syncRequired = true;
+      if (message.payload.code === 'sequence_gap' && this.session) {
+        await this.handleSyncRequired({
+          connection_id: this.session.connection_id,
+          creator_account_id: this.session.creator_account_id,
+          reason: 'sequence_gap',
+          expected_agent_stream_id: this.identity.agentStreamId,
+          expected_next_source_seq: this.identity.lastAcknowledgedSourceSeq + 1,
+          pending_snapshot_id: null,
+          next_expected_chunk_index: 0,
+          snapshot: {
+            include_chats: true,
+            include_messages: true,
+            include_coverage_evidence: true,
+            max_frame_bytes: 524_288,
+            max_records_per_chunk: 100,
+          },
+        });
+      }
+      return;
+    }
+    if (message.type === 'config.available') {
+      this.onConfigAvailable(message.payload);
+      if (this.configClient !== null) {
+        await this.configClient.requireConfig(message.payload, { force: true });
+      }
+      return;
     }
   }
 
-  startHeartbeat(delay) {
+  startHeartbeat(delay: number) {
     this.clearHeartbeat();
     this.heartbeatIntervalMs = Math.min(delay, 25_000);
     this.lastHeartbeatSentAt = this.monotonicNow();
@@ -624,7 +749,7 @@ export class ReadOnlyAgentWebSocketClient {
 
   scheduleHeartbeat() {
     if (this.heartbeatTimer !== null) this.scheduler.clearTimeout(this.heartbeatTimer);
-    if (this.heartbeatIntervalMs === null) return;
+    if (this.heartbeatIntervalMs === null || this.lastHeartbeatSentAt === null) return;
     const remaining = this.lastHeartbeatSentAt + this.heartbeatIntervalMs - this.monotonicNow();
     this.heartbeatTimer = this.scheduler.setTimeout(() => {
       this.heartbeatTimer = null;
@@ -641,12 +766,12 @@ export class ReadOnlyAgentWebSocketClient {
     }
     try {
       socket.close(LEASE_EXPIRED_CLOSE_CODE, reason);
-    } catch (_error) {
+    } catch {
       this.handleClose(socket);
     }
   }
 
-  handleClose(socket) {
+  handleClose(socket: CompanionSocket) {
     if (this.socket !== socket) return;
     this.connectionAbort.abort(new Error('agent_disconnected'));
     this.clearSessionDeadline();

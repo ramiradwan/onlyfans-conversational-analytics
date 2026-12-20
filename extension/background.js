@@ -14,7 +14,7 @@ import { retireSetupTransfer } from './runtime/setup-transfer-retirement.mjs';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './runtime/browser-surface.mjs';
 import { createAgentRuntime } from './transport/agent-runtime.mjs';
 import { createObserverSigningProvider } from './runtime/observer-signer.mjs';
-import { AgentWebSocketClient } from './transport/agent-websocket.mjs';
+import { AgentWebSocketClient } from './transport/agent-websocket.mts';
 import { createCompanionClient } from './runtime/companion-client.mjs';
 import { accountDatabaseName } from './transport/indexeddb-ingestion-storage.mts';
 import { CaptureDiagnostics } from './transport/read-only-capture-ingestion.mts';
