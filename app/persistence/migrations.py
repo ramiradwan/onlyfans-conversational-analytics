@@ -118,9 +118,7 @@ def _consume_history(path: Path) -> bool:
     history = _RETAINED_HISTORY.get()
     if not history or path not in history:
         return False
-    if history.pop(path) != retained_files(path):
-        raise MigrationFileChangedError("retained store changed before opening")
-    return True
+    return history.pop(path) == retained_files(path)
 
 
 @contextmanager
@@ -392,9 +390,9 @@ class MigrationRunner:
         ):
             admitted = _consume_history(self.database.path)
             with self.database.read() as connection, cancellable_sql(connection, self.should_cancel):
-                completed = self._process_migrations(connection)
+                completed, validated = self._process_migrations(connection, admitted=admitted)
                 self._check_cancellation()
-                if not admitted or completed:
+                if not validated:
                     connection.execute("BEGIN")
                     try:
                         if completed or validate_current is None or not validate_current(connection):
@@ -457,13 +455,13 @@ class MigrationRunner:
                 if before_open is not None and identity != before_open:
                     raise MigrationFileChangedError("startup validation file changed during opening")
                 self._require_startup_file(identity)
-                completed = self._process_migrations(connection)
+                completed, validated = self._process_migrations(connection, admitted=admitted)
                 self._require_startup_file(identity)
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     connection.execute("PRAGMA query_only = ON")
                     self._require_startup_snapshot(connection, identity)
-                    if not admitted or completed:
+                    if not validated:
                         self._validate_database(connection)
                     self._require_startup_snapshot(connection, identity)
                     rejected = False
@@ -505,7 +503,8 @@ class MigrationRunner:
             raise MigrationError("startup validation snapshot is invalid")
         self._require_startup_file(identity)
 
-    def _process_migrations(self, connection: sqlite3.Connection) -> list[int]:
+    def _process_migrations(self, connection: sqlite3.Connection, *, admitted: bool) -> tuple[list[int], bool]:
+        """Return applied versions and whether validation covers the resulting store."""
         self._check_cancellation()
         with startup_span("startup.migration_ledger_validation"):
             self._ensure_ledger(connection)
@@ -536,8 +535,12 @@ class MigrationRunner:
         ).fetchone():
             if applied:
                 self._compact_graph_retirement(connection)
-            connection.execute("DROP VIEW inbox_compaction_pending")
-        return completed
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DROP VIEW inbox_compaction_pending")
+                self._validate_database(connection)
+            return completed, True
+        return completed, admitted and not completed
 
     def _compact_graph_retirement(self, connection: sqlite3.Connection) -> None:
         if not connection.execute("PRAGMA freelist_count").fetchone()[0]:
