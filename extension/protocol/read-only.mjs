@@ -1,3 +1,4 @@
+import { validDeltaSource } from './message-observation.mjs';
 import {
   ProtocolValidationError,
   captureStateReportRequest, captureStateReportResponse, historyCheckBeginRequest, historyCheckBeginResponse,
@@ -238,6 +239,9 @@ function parseDirectional(value, allowedTypes) {
     { type: literal(type), protocol_version: literal('2'), message_id: uuid, payload: payloadValidators[type] },
     { correlation_id: nullable(uuid) },
   )(value, '$');
+  if (type === 'ingest.delta' && !validDeltaSource(value.payload)) {
+    throw new ProtocolValidationError('$.payload.acquisition_origin', 'message observation source differs');
+  }
   if (
     type === 'ingest.snapshot'
     && new TextEncoder().encode(JSON.stringify(value)).byteLength > 524_288

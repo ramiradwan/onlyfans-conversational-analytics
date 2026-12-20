@@ -7,7 +7,7 @@ import { reportPin, type FindingsScope } from '../analytics/findingsPublication'
 import { createLiteralsClient, type LiteralsClient } from '../analytics/literalsClient';
 import { literalKey, subjectKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
-import { quoteFailure } from '../services/questionApi';
+import { contextFailure, quoteFailure } from '../services/questionApi';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
 export interface LiteralsState {
@@ -101,15 +101,14 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     const source = store.getState().source;
     if (!source || !selected || store.getState().contextLoading) return;
     if (!('report_publication' in source.reference) || source.reference.report_publication !== selected.baseline.publication_id) return;
-    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5 };
+    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5, include_reply: true };
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
     store.setState({ sourceContext: null, contextLoading: true, contextError: null });
     try {
       const result = parseEvidenceContext(await api.context(request, source, signal), request, source);
       if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
-    } catch {
-      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false,
-        contextError: 'We couldn’t open the nearby messages. Try again.' });
+    } catch (error) {
+      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false, ...contextFailure(error) });
     }
   }
   function closeSource() { abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }

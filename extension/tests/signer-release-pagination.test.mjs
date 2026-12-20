@@ -36,6 +36,13 @@ for (const [name, Coordinator, Outbox, storageFactory] of variants) {
       f.persistence = createAccountSigningPersistence(storage, TRAVERSAL_ACCOUNT);
       const provider = await f.createProvider();
       const coordinator = new Coordinator({ outbox, signer: { async read(request) {
+        if (request.operation === 'message-page') {
+          assert.equal(request.historyEvidence, 'connector-history/v1');
+          assert.equal(request.counterpartyId, request.parameters.conversationId);
+        } else {
+          assert.equal(Object.hasOwn(request, 'historyEvidence'), false);
+          assert.equal(Object.hasOwn(request, 'counterpartyId'), false);
+        }
         cursors.push({ operation: request.operation, conversationId: request.parameters?.conversationId,
           cursor: request.parameters?.query?.cursor });
         return provider.read(request);
@@ -153,17 +160,36 @@ for (const variant of variants) {
     h.coordinator.stop();
   });
 
-  test(`${name}: installed valid pages cannot repeat a durable opaque message cursor`, async () => {
+  test(`${name}: conflicting same-ID senders never advance the page or coverage`, async () => {
+    const h = await releaseHarness(variant);
+    const message = sender => ({ id: '900', fromUser: { id: sender }, text: 'Synthetic', createdAt: TRAVERSAL_TIME });
+    h.f.reply = request => h.f.response(request.operation === 'identity' ? { id: TRAVERSAL_CREATOR }
+      : request.operation === 'conversations' ? { list: [{ id: 'room', withUser: { id: '101' } }], hasMore: false }
+        : { list: [message('101'), message(TRAVERSAL_CREATOR)], hasMore: false });
+    await h.coordinator.wake();
+    await assert.rejects(h.coordinator.wake(), { code: 'invalid_response' });
+    const job = (await h.outbox.historyJobs()).find(item => item.kind === 'conversation');
+    assert.equal(job.counterparty_id, '101');
+    assert.equal(job.last_validation_error, 'conflicting_page_items');
+    assert.equal(job.cursor, null);
+    assert.equal(job.boundary, null);
+    assert.equal(job.head_reconciled, false);
+    assert.equal(h.outbox.identityState().entity_counts.messages, 0);
+    h.coordinator.stop();
+  });
+
+  test(`${name}: the installed signer rejects a repeated durable opaque cursor before it reaches the coordinator`, async () => {
     const h = await releaseHarness(variant);
     h.f.reply = (request) => h.f.response(request.operation === 'identity' ? { id: TRAVERSAL_CREATOR }
       : request.operation === 'conversations' ? { list: [{ id: '101', withUser: { id: '101' } }], hasMore: false }
         : { list: [{ id: '900', fromUser: { id: '101' }, text: 'Synthetic', createdAt: TRAVERSAL_TIME }], hasMore: true });
     await h.coordinator.wake(); await h.coordinator.wake();
     const before = h.outbox.identityState().entity_counts.messages;
-    await assert.rejects(h.coordinator.wake(), { code: 'cursor_repeated' });
+    await assert.rejects(h.coordinator.wake(), { code: 'invalid_response' });
     const job = (await h.outbox.historyJobs().then(jobs => jobs.filter(job => job.kind !== 'catchup_control'))).find((item) => item.kind === 'conversation');
     assert.equal(job.cursor, 'msg1.101.900'); assert.equal(job.boundary, null);
-    assert.equal(job.last_error_code, 'cursor_repeated');
+    assert.equal(job.last_error_code, 'invalid_response');
+    assert.equal(job.last_validation_error, 'invalid_continuation');
     assert.equal(h.outbox.identityState().entity_counts.messages, before);
     h.coordinator.stop();
   });

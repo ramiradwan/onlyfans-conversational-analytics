@@ -7,6 +7,7 @@ import {
   auditExecutableSource,
   auditReadOnlyBackground,
   auditReadOnlyModuleGraph,
+  auditPassiveModuleGraph,
   auditSigningRuleBinding,
   deriveExtensionId,
   signerWrapperSource,
@@ -15,6 +16,17 @@ import {
   validateSigningRuleDocument,
   projectSupportChannels,
 } from '../build.mjs';
+
+test('only the reviewed pure connector graph may load on the page', () => {
+  const root = 'node_modules/local-authenticated-read-connector/src/';
+  const inputs = [root + 'observations.js', root + 'signing/response.js'];
+  auditPassiveModuleGraph(inputs, true);
+  assert.throws(() => auditPassiveModuleGraph([], true), /omitted/);
+  for (const forbidden of [root + 'signing/index.js', root + 'index.js',
+    'packaged-signer-rule:packaged-signer-rule', (root + 'signing/host.js').replaceAll('/', '\\')]) {
+    assert.throws(() => auditPassiveModuleGraph([...inputs, forbidden]), /passive/);
+  }
+});
 
 test('support projection matches the Brain vectors', () => {
   const vectors = JSON.parse(readFileSync(new URL('./fixtures/support-channels.json', import.meta.url), 'utf8'));

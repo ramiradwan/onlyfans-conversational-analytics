@@ -224,7 +224,7 @@ def publish(root: Path) -> None:
     # It must survive resume even though the encrypted checkpoint predates it.
     assert observe(root)["auth_version"] == 33
     assert observe(root)["canonical_version"] == 11
-    with tarfile.open(fileobj=io.BytesIO((REPOSITORY / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.4.tgz").read_bytes()), mode="r:gz") as archive:
+    with tarfile.open(fileobj=io.BytesIO((REPOSITORY / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.6.tgz").read_bytes()), mode="r:gz") as archive:
         vectors = json.load(archive.extractfile("package/publication/vectors.json"))
     fixture = vectors["fixtures"][0]
     keys = verify_keyset(fixture["keyset"], vectors["trust"], now=fixture["now"])

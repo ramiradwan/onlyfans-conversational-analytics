@@ -1,6 +1,7 @@
 import { prepareSigningDependency } from '../runtime/signing-parameters.mjs';
 import { MAX_CURSOR_LENGTH, SAFE_CURSOR } from 'local-authenticated-read-connector/browser-signing';
-import { normalizeSignerConversation, normalizeSignerMessage } from './read-only-signer-normalization.mjs';
+import { normalizeSignerConversation, normalizeSignerMessagePage } from './read-only-signer-normalization.mjs';
+import { historyReadOptions } from './history-page.mjs';
 import { AcquisitionAllowance, emptyCounters } from './acquisition-allowance.mjs';
 import { parseCaptureStateReportResponse, parseHistoryCheckBeginResponse } from '../protocol/read-only.mjs';
 
@@ -33,6 +34,18 @@ export function coordinateAcquisition(history, catchup) {
   return {
     catchup,
     initial: history,
+    syncHistoryPolicy() {
+      history.syncHistoryPolicy?.();
+      if (history.signer?.paused) {
+        pending.length = 0;
+        catchup.pause();
+      }
+    },
+    pause() {
+      pending.length = 0;
+      catchup.pause();
+      history.stop();
+    },
     wake(trigger = 'alarm') {
       return queue(trigger);
     },
@@ -75,7 +88,7 @@ export class CatchupCoordinator {
 
   wake(trigger = 'alarm') {
     if (this.stopped) return Promise.resolve();
-    if (!this.#enabled()) { this.cancelCurrent(); return Promise.resolve(); }
+    if (this.signer.paused || !this.#enabled()) { this.cancelCurrent(); return Promise.resolve(); }
     if (trigger === 'alarm') {
       if (this.reporting) return this.reporting;
       if (this.running) return this.running;
@@ -90,7 +103,7 @@ export class CatchupCoordinator {
     if (this.stopped) return Promise.resolve();
     if (this.running) return this.running;
     this.running = (async () => {
-      while (!this.stopped && this.pendingTriggers.length > 0) {
+      while (!this.stopped && !this.signer.paused && this.pendingTriggers.length > 0) {
         const trigger = this.pendingTriggers.shift();
         this.controller = new AbortController();
         try {
@@ -111,6 +124,7 @@ export class CatchupCoordinator {
   }
 
   cancelCurrent() { this.controller?.abort(); this.renewed = null; clearTimeout(this.renewTimer); }
+  pause() { this.pendingTriggers.length = 0; this.cancelCurrent(); }
   stop() { this.stopped = true; this.cancelCurrent(); }
 
   reportCaptureState() {
@@ -154,6 +168,7 @@ export class CatchupCoordinator {
 
   async #assert(expected) {
     this.controller.signal.throwIfAborted();
+    if (this.signer.paused) throw failure('operator_paused');
     if (expected !== this.#identity()) throw failure('authorization_changed');
     const config = this.configuration();
     const session = this.session();
@@ -335,7 +350,11 @@ export class CatchupCoordinator {
     let job = await this.outbox.historyJob(ACTIVE);
     const expected = this.#identity();
     try { await this.#assert(expected); }
-    catch { if (job?.lease_token === this.leaseToken) await this.#abandon(job, state.reason === 'paused' ? 'paused' : 'authorization_changed'); return; }
+    catch {
+      if (this.controller.signal.aborted || this.signer.paused) return;
+      if (job?.lease_token === this.leaseToken) await this.#abandon(job, state.reason === 'paused' ? 'paused' : 'authorization_changed');
+      return;
+    }
     if (terminal(job) && job && this.outbox.identityState().acknowledged_source_seq < job.final_source_seq) {
       return ['admission', 'observing', 'tab_runnable'].includes(trigger)
         ? { wait_for_ack: true, trigger } : undefined;
@@ -413,11 +432,13 @@ export class CatchupCoordinator {
             signal.addEventListener('abort', cancel, { once: true });
           });
           const result = await Promise.race([interrupted, this.signer.read({ operation, refreshMode: 'allow', signal,
+            ...(inventory ? {} : historyReadOptions(chat.counterparty_id)),
             ...(this.signer.parameterOwner ? { reserveProof: async () => { await this.#assert(expected); return this.allowance.reserve('identity', policy.pages_per_wake); } } : {}),
             parameters: { ...(inventory ? {} : { conversationId: chatId }), query: { limit: policy.page_size, cursor } } })])
             .finally(() => signal.removeEventListener('abort', cancel));
           await this.#assert(expected);
           const data = result?.data;
+          if (result?.response?.failure_code === 'operator_paused') throw failure('operator_paused');
           if (result?.success !== true) throw Object.assign(failure('read_failed'), { retryAfter: result?.response?.retry_after_ms });
           if (!data || !Array.isArray(data.items) || data.items.length > policy.page_size
             || (data.continuation === null ? data.boundary !== (inventory ? 'inventory_end' : 'history_start')
@@ -466,11 +487,11 @@ export class CatchupCoordinator {
                       ...(item.head_sent_at ? { head_sent_at: item.head_sent_at } : {}) });
                 } else if (job.queue.length < 3) {
                   job.queue.push(item.id);
-                  job.frozen[item.id] = { target: {}, cursor: null, seen_cursors: [], probe: true };
+                  job.frozen[item.id] = { target: {}, counterparty_id: item.platform_user_id, cursor: null, seen_cursors: [], probe: true };
                 }
               } else if (!item.head_sent_at || Date.parse(item.head_sent_at) >= job.B) {
                 job.queue.push(item.id);
-                job.frozen[item.id] = { target: head(item), cursor: null, seen_cursors: [], probe: !known };
+                job.frozen[item.id] = { target: head(item), counterparty_id: item.platform_user_id, cursor: null, seen_cursors: [], probe: !known };
                 job.changed++;
               }
               const strategy = known ? 'timestamp' : 'probe';
@@ -478,7 +499,7 @@ export class CatchupCoordinator {
             }
             if (data.continuation === null || job.grant.kind === 'canary') job.phase = 'messages';
           } else {
-            changes = data.items.map(item => normalizeSignerMessage(item, context));
+            changes = normalizeSignerMessagePage(result, { ...context, counterpartyId: chat.counterparty_id });
             if (!Object.keys(chat.target).length && data.items[0]) chat.target = { message_id: data.items[0].id, sent_at: data.items[0].sent_at };
             const reached = data.items.some(item => Date.parse(item.sent_at) < job.B) ? 'boundary'
               : data.boundary === 'history_start' ? 'history_start' : null;
@@ -499,6 +520,7 @@ export class CatchupCoordinator {
         } catch (error) {
           job = await this.outbox.historyJob(ACTIVE);
           if (this.controller.signal.aborted) break;
+          if (error.code === 'operator_paused') { this.pause(); this.signer.pause?.(); return; }
           if (['paused', 'account_changed', 'authorization_changed', 'cursor_invalid'].includes(error.code)) {
             await this.#abandon(job, error.code); break;
           }

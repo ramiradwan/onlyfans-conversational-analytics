@@ -458,6 +458,9 @@ export class ConsentController {
   }
 
   async #suspendRuntime() {
+    // Close read and commit permission before an asynchronous state report.
+    // A resumed consent initializes a fresh account-bound runtime.
+    this.runtime.history?.pause?.();
     if (typeof this.runtime.history?.reportCaptureState === 'function') {
       try { await this.runtime.history.reportCaptureState(); } catch {}
     }
@@ -894,7 +897,7 @@ export class ConsentController {
       delivery: {
         startup_error_code: ['startup_failed', 'local_service_unavailable', 'local_service_timeout'].includes(runtime.startup_error_code)
           ? runtime.startup_error_code : null,
-        history_error_code: ['history_unavailable', 'unsupported_browser', 'identity_required', 'history_dependency_wait', 'software_update_required'].includes(runtime.history_error_code)
+        history_error_code: ['history_unavailable', 'unsupported_browser', 'identity_required', 'history_dependency_wait', 'software_update_required', 'operator_paused'].includes(runtime.history_error_code)
           ? runtime.history_error_code : null,
         browser_tab_sleeping: this.phase === 'full'
           && onlyFansTabs.some((tab) => Number.isInteger(tab?.id))

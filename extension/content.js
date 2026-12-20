@@ -2,6 +2,7 @@ import {
   CAPTURE_DELIVERY_TYPE,
   CAPTURE_DELIVERY_VERSION,
   CAPTURE_MESSAGE_TYPE,
+  CAPTURE_PROTOCOL_VERSION,
   PAGE_CONTROL_MESSAGE_TYPE,
   PAGE_CONTROL_VERSION,
   PAGE_CONTROL_STATUS_TYPE,
@@ -14,10 +15,12 @@ import {
 import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
 
 (function installCaptureBridge() {
-  if (globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__?.version === 2) {
-    void globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__.resume();
+  const previous = globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
+  if (previous?.version === CAPTURE_PROTOCOL_VERSION) {
+    void previous.resume();
     return;
   }
+  previous?.stop?.();
   if (globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__) return;
   globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__ = true;
 
@@ -259,13 +262,13 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
       sendResponse?.({ ok: true });
       return false;
     }
-    if (message.action !== 'stop') return false;
+    if (message.action !== 'stop' || message.version !== PAGE_CONTROL_VERSION) return false;
     stop();
     sendResponse?.({ ok: true });
     return false;
   };
   chrome.runtime.onMessage.addListener(runtimeMessageListener);
-  globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: 2, resume, stop });
+  globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_PROTOCOL_VERSION, resume, stop });
   window.addEventListener('message', pageMessageListener);
   window.addEventListener('pagehide', stop);
   void resume();

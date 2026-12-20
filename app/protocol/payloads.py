@@ -186,6 +186,14 @@ class IngestDeltaPayload(StrictModel):
     change: RawIngestChange
     check_id: UUID | None = None
 
+    @model_validator(mode="after")
+    def observation_origin(self) -> "IngestDeltaPayload":
+        if self.change.type == "message.upsert" and self.change.message.observation is not None:
+            sources = self.change.message.observation.sources
+            if len(sources) != 1 or (sources[0] == "authenticated-history") != (self.acquisition_origin == "signer"):
+                raise ValueError("message observation source differs from acquisition origin")
+        return self
+
 
 class SnapshotProgress(StrictModel):
     snapshot_id: UUID

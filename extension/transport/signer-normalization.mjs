@@ -2,6 +2,7 @@ import { rawMessage } from '../protocol/validation.mjs';
 import { normalizedTimestamp } from '../capture/normalization.mjs';
 import { normalizeIdentifier } from 'local-authenticated-read-connector/browser-signing';
 import { mapPlatformObservation } from './capture-ingestion.mjs';
+import { normalizeHistoryPage } from './history-page.mjs';
 
 const CONVERSATION_KEYS = Object.freeze([
   'id',
@@ -29,7 +30,7 @@ function requireExactRecord(record, keys, label, optional = []) {
 }
 
 function canonicalIdentifier(value) {
-  return typeof value === 'string' && normalizeIdentifier(value) === value;
+  return typeof value === 'string' && value.length <= 200 && normalizeIdentifier(value) === value;
 }
 
 function invalidCanonical() {
@@ -70,7 +71,11 @@ export function normalizeSignerConversation(record, context) {
   });
 }
 
-export function normalizeSignerMessage(record, context) {
+export function normalizeSignerMessagePage(result, context) {
+  return normalizeHistoryPage(result, context, normalizeSignerMessage);
+}
+
+export function normalizeSignerMessage(record, context, projection = null) {
   requireExactRecord(record, MESSAGE_KEYS, 'message', ['event_kind']);
   if (!canonicalIdentifier(record.id) || !canonicalIdentifier(record.sender_platform_user_id)
     || (record.chat_id !== null && !canonicalIdentifier(record.chat_id))
@@ -92,7 +97,11 @@ export function normalizeSignerMessage(record, context) {
     creatorPlatformId: context.creatorPlatformId,
     conversationId: context.conversationId,
   });
-  if (record.event_kind != null) {
+  if (projection) {
+    change.message.observation = projection.observation;
+    change.message.event_kind = structuredClone(projection.event_kind);
+    rawMessage(change.message, 'history.message');
+  } else if (record.event_kind != null) {
     if (record.event_kind.context?.account_id !== context.creatorPlatformId
       || record.event_kind.context?.conversation_id !== context.conversationId) {
       throw new Error('Signer history kind context differs from the authorized read');

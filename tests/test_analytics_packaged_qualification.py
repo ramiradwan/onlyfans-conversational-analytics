@@ -261,7 +261,7 @@ const input = JSON.parse(readFileSync(0, 'utf8'));
 const offered = new Map(), canonical = new Map();
 function capture(records) {
   for (const raw of records) {
-    const record = normalizeMessageRecord(raw, { contextChatId: raw.chat_id });
+    const record = normalizeMessageRecord(raw, { contextChatId: raw.chat_id, creatorId: input.synthetic_account_id });
     assert.notEqual(record, null, 'The offered record must survive the page-hook normalizer');
     const mapped = mapPlatformObservation({ event_type: 'message.observed',
       observed_at: input.evaluation_clock,
@@ -282,7 +282,9 @@ for (const batch of [0, 99]) {
 }
 const missingCounterparty = { ...seedMessage(0, input.size, input) };
 delete missingCounterparty.chatUserId;
-assert.equal(normalizeMessageRecord(missingCounterparty, { contextChatId: missingCounterparty.chat_id }), null);
+assert.equal(normalizeMessageRecord(missingCounterparty, {
+  contextChatId: missingCounterparty.chat_id, creatorId: input.synthetic_account_id,
+}), null);
 process.stdout.write(JSON.stringify([...canonical.values()]));
 '''
     result = subprocess.run([node, "--input-type=module", "-e", script], cwd=root,

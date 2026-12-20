@@ -1,12 +1,29 @@
 import { formatMessageTime } from '../src/analytics/formatAnalytics';
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MentionEvidenceDialog } from '../src/components/analytics/MentionEvidenceDialog';
 import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
 
 afterEach(cleanup);
+it.each([true, false])('focuses one verified original and returns to the reply, nearby=%s', nearby => {
+  const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
+  const anchor = { reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span };
+  const target = { ...anchor, reference: { ...anchor.reference, message_ref: `m1:${'0'.repeat(64)}`, span: null },
+    text: 'Synthetic original', browser_span: null };
+  render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null, sourceContext: {
+    schema_version: 'analytics-evidence-context.v2', reference: source.reference, checked_at: source.checked_at,
+    anchor_index: nearby ? 1 : 0, items: nearby ? [target, anchor] : [anchor],
+    reply_to: nearby ? 0 : target, has_earlier_stored_items: true, has_later_stored_items: false,
+  } }} actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
+  fireEvent.click(screen.getByRole('button', { name: 'Go to original message' }));
+  expect(document.activeElement?.contains(screen.getByText('Synthetic original'))).toBe(true);
+  if (!nearby) expect(document.activeElement?.textContent).toContain('The message this replied to');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to reply' }));
+  expect(document.activeElement?.getAttribute('aria-current')).toBe('true');
+});
+
 it('opens saved context and renders its cited highlight and retained-history indicators', () => {
   const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
   const showContext = vi.fn();
@@ -22,16 +39,48 @@ it('opens saved context and renders its cited highlight and retained-history ind
     expect(scroll).toHaveBeenCalledWith({ block: 'nearest' });
   } finally { HTMLElement.prototype.scrollIntoView = original; }
   expect(screen.queryByRole('button', { name: 'Show surrounding messages' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Go to original message' })).toBeNull();
   expect(screen.queryByText(/Checked against the saved message/)).toBeNull();
-  expect(screen.queryByText(/messages after this|Later messages not shown/)).toBeNull();
-  expect(screen.getByText(/Some messages may be missing/)).toBeTruthy();
+  expect(screen.queryByText(/messages after this|[Ll]ater messages/)).toBeNull();
+  expect(screen.queryByText(/Some messages may be missing/)).toBeNull();
   const neighborhood = screen.getByLabelText('Surrounding saved messages');
-  expect(within(neighborhood).getByText('Earlier messages not shown.')).toBeTruthy();
+  expect(within(neighborhood).getByText('Earlier messages aren’t shown, and some in between may be missing.')).toBeTruthy();
   expect(neighborhood.closest('[tabindex]')?.getAttribute('tabindex')).toBe('0');
   const label = within(neighborhood).getByText(/^This quote · Received · /);
-  expect(screen.getByText(/^Received · /).textContent).toBe(label.textContent?.replace('This quote · ', ''));
+  expect(label.textContent).toBe('This quote · Received · ' + formatMessageTime(source.reference.sent_at));
   expect(label.textContent).not.toMatch(/\d+:\d+:\d+/);
   expect(neighborhood.querySelector('mark')?.textContent).toBe(source.text.slice(source.browser_span!.start, source.browser_span!.end));
+});
+
+it.each([
+  [false, false, 'Some messages may be missing.'],
+  [false, true, 'Later messages aren’t shown, and some in between may be missing.'],
+  [true, true, 'Earlier and later messages aren’t shown, and some in between may be missing.'],
+] as const)('shows one history notice and dates only the quote row (earlier=%s, later=%s)', (earlier, later, notice) => {
+  const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
+  render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null,
+    sourceContext: { schema_version: 'analytics-evidence-context.v2', reference: source.reference,
+      checked_at: source.checked_at, anchor_index: 0, items: [source],
+      has_earlier_stored_items: earlier, has_later_stored_items: later } }}
+    actions={{ closeSource: vi.fn(), showContext: vi.fn() }} /></ThemeProvider>);
+  expect(screen.getAllByText(/may be missing/).map(item => item.textContent)).toEqual([notice]);
+  expect(screen.getAllByText(formatMessageTime(source.reference.sent_at), { exact: false })).toHaveLength(1);
+});
+
+it('blocks repeat requests only while the surrounding messages are unavailable', () => {
+  const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
+  const showContext = vi.fn();
+  const view = (contextError: string) => <ThemeProvider theme={theme}><MentionEvidenceDialog
+    actions={{ closeSource: vi.fn(), showContext }}
+    state={{ source, sourceLoading: false, sourceError: null, contextError }} /></ThemeProvider>;
+  const { rerender } = render(view('Surrounding messages aren’t available.'));
+  const button = screen.getByRole('button', { name: 'Show surrounding messages' });
+  fireEvent.click(button);
+  expect(showContext).not.toHaveBeenCalled();
+  expect(button.getAttribute('aria-disabled')).toBe('true');
+  rerender(view('We couldn’t open the surrounding messages. Try again.'));
+  fireEvent.click(button);
+  expect(showContext).toHaveBeenCalledOnce();
 });
 
 it('puts an overflowing ordinary quote before the action in forward tab order', () => {
@@ -76,6 +125,24 @@ it('keeps progress and errors together with the action outside a long scrolling 
     expect(scroller.contains(feedback)).toBe(false);
     expect(screen.getByRole('button', { name: 'Show surrounding messages' })).toBe(action);
   }
+});
+
+it.each([
+  [null, null],
+  ['We couldn’t open the surrounding messages. Try again.', "Couldn't open these messages. Try again."],
+  ['Surrounding messages aren’t available.', 'Surrounding messages aren’t available.'],
+])('keeps the narrow status line padded like the sides for %s', (contextError, expected) => {
+  vi.stubGlobal('matchMedia', (media: string) => ({ matches: media.includes('max-width'), media,
+    addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  try {
+    const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
+    render(<ThemeProvider theme={theme}><MentionEvidenceDialog actions={{ closeSource: vi.fn(), showContext: vi.fn() }}
+      state={{ source, sourceLoading: false, sourceError: null, contextError }} /></ThemeProvider>);
+    const footer = screen.getByRole('button', { name: 'Show surrounding messages' }).parentElement!;
+    const style = getComputedStyle(footer);
+    expect(style.paddingBottom).toBe(style.paddingLeft);
+    if (expected) expect(screen.getByRole('alert').textContent).toBe(expected);
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it.each([false, true])('starts tall quotes at their label and reveals a distant highlight when needed (%s)', distant => {

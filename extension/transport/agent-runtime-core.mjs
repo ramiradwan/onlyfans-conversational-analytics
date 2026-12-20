@@ -1,6 +1,6 @@
 import { assertOnlyFansTabCanRun, guardMainWorldDispatch } from './read-only-frozen-tab-guard.mjs';
 import { reserveSignerRecovery } from './signer-refresh-budget.mjs';
-import { executeTypedReadInPage } from 'local-authenticated-read-connector/browser-signing';
+import { executeTypedReadInPage, publicSigningError } from 'local-authenticated-read-connector/browser-signing';
 
 const noOp = () => {};
 const SIGNER_STATE_KEY = 'signer-state';
@@ -76,6 +76,14 @@ export function createLazyAccountSigner({
   const persistence = createAccountSigningPersistence(storage, creatorAccountId);
   let owner = null;
   let construction = Promise.resolve();
+  // Capture this scope before queue admission. A quick resume must never
+  // admit an old waiter, even if it had not reached the provider yet.
+  let admission = new AbortController();
+  const operationScope = (caller) => {
+    const scope = AbortSignal.any(caller ? [signal, admission.signal, caller] : [signal, admission.signal]);
+    scope.throwIfAborted();
+    return scope;
+  };
   let proofDispatchGuard = null;
   const proofGuardedChrome = chromeApi == null ? chromeApi : new Proxy(chromeApi, {
     get(target, property, receiver) {
@@ -134,9 +142,10 @@ export function createLazyAccountSigner({
           expectedIdentity: requestedIdentity,
           signal: AbortSignal.any([ownerSignal, operationSignal]),
         });
+        if (operationSignal.aborted && publicSigningError(operationSignal.reason).failure_code === 'operator_paused') provider.pause?.();
         operationSignal.throwIfAborted();
         if (identity() !== requestedIdentity) throw identityChanged();
-        owner = { identity: requestedIdentity, provider, controller, signal: ownerSignal };
+        owner = { identity: requestedIdentity, provider, controller, signal: ownerSignal, pendingRevision: null };
         return owner;
       } catch (error) {
         controller.abort(error);
@@ -148,11 +157,44 @@ export function createLazyAccountSigner({
   };
   return Object.freeze({
     parameterOwner,
+    get paused() { return admission.signal.aborted; },
+    pause() {
+      if (admission.signal.aborted) return;
+      const current = admission;
+      // The provider cancels its own work. The outer scope also covers
+      // preparation, refresh, helper recovery and work waiting in our queues.
+      current.abort(Object.assign(new Error('History paused'), { code: 'operator_paused' }));
+      if (admission === current) owner?.provider.pause?.();
+    },
+    resume() {
+      signal.throwIfAborted();
+      if (!admission.signal.aborted) return;
+      const requestedIdentity = identity();
+      parameterContext?.assertCurrent();
+      if (owner?.identity === requestedIdentity) owner.provider.resume?.();
+      else if (owner) {
+        // Never resume the previous identity, even after a second switch.
+        owner.controller.abort(identityChanged());
+        owner = null;
+      }
+      admission = new AbortController();
+    },
+    async blockedReason() {
+      if (admission.signal.aborted) return 'operator_paused';
+      const current = owner;
+      if (!current || signal.aborted || current.identity !== expectedIdentity()) return null;
+      const status = await current.provider.status?.();
+      if (signal.aborted || current !== owner || current.identity !== expectedIdentity()) return null;
+      if (admission.signal.aborted || status?.readiness?.operator_paused) return 'operator_paused';
+      // Use this provider's dependency, never another account's pending work.
+      return status?.parameters?.state === 'unsupported_engine' ? 'software_update_required' : null;
+    },
     async prepare({ signal: callerSignal, parameterWait = null, reserveProof = null } = {}) {
+      const operationSignal = operationScope(callerSignal);
       if (parameterOwner === null) return true;
-      const operationSignal = callerSignal ? AbortSignal.any([signal, callerSignal]) : signal;
       const context = { ...parameterContext, signal: operationSignal };
       const persisted = await persistence.load();
+      operationSignal.throwIfAborted();
       const activeRevision = persisted?.active?.config?.source_revision;
       let allowRecovery = true;
       const withdrawnActivation = async (error, revision) => {
@@ -168,9 +210,13 @@ export function createLazyAccountSigner({
           allowRecovery = false;
         }
       }
+      let pendingProvider = null;
       if (parameterWait) {
         try {
-          if (!await parameterOwner.prepareWait(context, parameterWait)) return false;
+          if (parameterWait.reason === 'parameters_pending' && owner?.pendingRevision === parameterWait.needed_revision
+            && owner?.identity === identity()) pendingProvider = owner;
+          if (!await parameterOwner.prepareWait(context, parameterWait, { providerPending: pendingProvider !== null })) return false;
+          if (pendingProvider) allowRecovery = false;
         } catch (error) {
           // Only a formerly proved activation may inspect browser-owned document
           // identity for replacement. A freshly observed missing revision stays
@@ -181,15 +227,26 @@ export function createLazyAccountSigner({
       }
       return parameterOwner.operation(context, async (_source, operation) => {
         const state = await persistence.load();
-        operation.revision = state?.active?.config?.source_revision ?? null;
         const requestedIdentity = identity();
         const current = await resolveOwner(requestedIdentity, operationSignal);
+        if (pendingProvider && current !== pendingProvider) throw identityChanged();
+        if (pendingProvider && current.pendingRevision !== parameterWait.needed_revision) return false;
+        operation.revision = current.pendingRevision ?? state?.active?.config?.source_revision ?? null;
         proofDispatchGuard = async () => {
           operationSignal.throwIfAborted(); context.assertCurrent();
           if (reserveProof && !await reserveProof()) throw Object.assign(new Error('Signing proof allowance unavailable'), { code: 'history_allowance_exhausted' });
           operationSignal.throwIfAborted(); context.assertCurrent();
         };
-        try { await current.provider.prepare?.({ signal: operationSignal, allowRecovery }); }
+        try {
+          await current.provider.prepare?.({ signal: operationSignal, allowRecovery,
+            recheckPending: current.pendingRevision !== null });
+          operationSignal.throwIfAborted();
+          current.pendingRevision = null;
+        } catch (error) {
+          operationSignal.throwIfAborted();
+          if (publicSigningError(error).failure_code === 'parameters_pending') current.pendingRevision = operation.revision;
+          throw error;
+        }
         finally { proofDispatchGuard = null; }
         operationSignal.throwIfAborted();
         if (identity() !== requestedIdentity) throw identityChanged();
@@ -197,14 +254,15 @@ export function createLazyAccountSigner({
       });
     },
     async refreshParameters({ force = false } = {}) {
-      if (parameterOwner === null) return;
+      if (parameterOwner === null || admission.signal.aborted) return;
+      const operationSignal = operationScope();
       const state = await persistence.load();
-      await parameterOwner.refresh(parameterContext, state?.active?.config?.source_revision, { force });
+      operationSignal.throwIfAborted();
+      await parameterOwner.refresh({ ...parameterContext, signal: operationSignal }, state?.active?.config?.source_revision, { force });
     },
     async read(request) {
       const { reserveProof = null, reservedIdentity = false, ...providerRequest } = request;
-      const operationSignal = request.signal ? AbortSignal.any([signal, request.signal]) : signal;
-      operationSignal.throwIfAborted();
+      const operationSignal = operationScope(request.signal);
       const requestedIdentity = identity();
       const current = await resolveOwner(requestedIdentity, operationSignal);
       const readSignal = AbortSignal.any([operationSignal, current.signal]);

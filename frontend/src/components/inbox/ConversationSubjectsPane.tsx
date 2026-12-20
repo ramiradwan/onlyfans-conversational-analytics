@@ -11,7 +11,7 @@ import { literalKey, subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type EvidenceContext, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { savedPhraseGroupingUnavailable, savedReportReadError } from '../../analytics/recurringMentions';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
-import { QuestionApiError, quoteFailure } from '../../services/questionApi';
+import { contextFailure, messageUnavailable, QuestionApiError, quoteFailure } from '../../services/questionApi';
 import { analyticsStore, analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { MentionEvidenceDialog } from '../analytics/MentionEvidenceDialog';
@@ -326,7 +326,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       if (sourceRefused(failure)) {
         clearRefusedReport(currentReport.publication);
       } else {
-        setSelection({ source, sourceError: null, contextError: 'We couldn’t open the nearby messages. Try again.' });
+        setSelection({ source, sourceError: null, ...contextFailure(failure) });
       }
     } finally {
       if (expanding.current === controller) expanding.current = null;
@@ -396,7 +396,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     </Box>
     <MentionEvidenceDialog state={{ ...selection, source: selection?.source ?? null,
       sourceLoading: Boolean(selection && !selection.source && !selection.sourceError),
-      sourceError: refused ? 'We couldn’t open the surrounding messages.' : selection?.sourceError ?? null }}
+      sourceError: refused ? messageUnavailable : selection?.sourceError ?? null }}
     actions={{ showContext, closeSource: () => {
       quote.current?.controller.abort();
       setSelection(null);
