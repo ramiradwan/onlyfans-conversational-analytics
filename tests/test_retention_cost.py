@@ -287,7 +287,7 @@ def samples(tmp_path_factory):
         cases = ["idle", "one", "ten", "message", "conversation", "person", "insert", "year", "hour"]
         cases.append("absence")
         for case in cases:
-            if size == 100000 and case in ("ten", "message", "absence"):
+            if record and size == 100000 and case in ("ten", "message", "absence"):
                 times[case] = []
                 for _ in range(1 if case == "absence" else 3):
                     trial = _copy(db, root / "trial.db")

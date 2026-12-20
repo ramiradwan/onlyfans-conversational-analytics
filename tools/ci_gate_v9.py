@@ -1,4 +1,4 @@
-"""Production v9 coverage contract, with v8 checks retained for historical source.
+"""Coverage contract for the v9 Windows partition and split scale lane, with v8 checks retained for historical source.
 
 The focused Windows selection and the exhaustive complement are independent
 of the Linux classifier. Every removed duplicate must execute on Windows.
@@ -25,7 +25,10 @@ PARTITION = FULL + FOCUSED
 QUALIFICATION = "windows-qualification"
 PREFLIGHT = "candidate-preflight"
 SPECS = {lane: spec for lane, spec in gate.SPECS.items()
-         if lane not in {*gate.WINDOWS_FULL_LANES, *gate.WINDOWS_PLATFORM_LANES, "analytics-windows-contract"}}
+         if lane not in {gate.SCALE_LANE, *gate.WINDOWS_FULL_LANES, *gate.WINDOWS_PLATFORM_LANES, "analytics-windows-contract"}}
+SCALE = tuple(f"{gate.SCALE_LANE}-{n}" for n in (1, 2))
+for lane in SCALE:
+    SPECS[lane] = gate.ReportSpec(lane, "Windows", producer_job=gate.SCALE_LANE)
 for lane, spec in tuple(SPECS.items()):
     if spec.job == "windows-platform-contract-1":
         SPECS[lane] = replace(spec, job=QUALIFICATION, producer_job=QUALIFICATION)
@@ -52,7 +55,7 @@ WINDOWS_COMPLEMENT_SKIPS = {node: reason for (node, system), reason in gate.PR_S
 
 def required_lanes(event):
     gate.required_report_lanes(event)
-    return set(SPECS) - ({gate.SCALE_LANE, *FULL} if event == "pull_request" else set())
+    return set(SPECS) - ({*SCALE, *FULL} if event == "pull_request" else set())
 
 
 def load_plan(root=ROOT):
@@ -160,13 +163,13 @@ def validate_coverage(reports, *, event="push", plan=None, contracts=None):
             raise gate.GateError(f"{node}: selected coverage has an unreviewed skip")
         if system == "Windows" and {SPECS[lane].logical_job for lane in lanes if node in outcomes[lane]} != {gate.PR_WINDOWS_SKIP_LANES.get(node)}:
             raise gate.GateError(f"{node}: reviewed Windows skip moved out of required lane")
-    scale = gate._validate_profiles_and_scale(reports, inventories, outcomes, SPECS, event)
+    scale = gate._validate_profiles_and_scale(reports, inventories, outcomes, SPECS, event, scale_lanes=SCALE)
     return {"legacy_linux": len(legacy["Linux"]), "legacy_windows": len(legacy["Windows"]),
             "required_windows": len(required_windows), "scale": len(scale), "reports": len(reports)}
 
 
 def validate_needs(needs, jobs, *, event="push"):
-    gate.validate_needs(needs, jobs, event=event, needed_jobs=NEEDED, actual_jobs=ACTUAL, full_jobs=FULL_JOBS)
+    gate.validate_needs(needs, jobs, event=event, needed_jobs=NEEDED, actual_jobs=ACTUAL, full_jobs=FULL_JOBS.union(SCALE))
 
 
 def load_reports(directory, *, source_commit, run_id, jobs, event="push"):

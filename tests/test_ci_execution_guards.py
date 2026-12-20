@@ -268,7 +268,7 @@ def test_gate_keeps_attempt_artifacts_separate_and_compatibility_checks_block() 
 
 def test_main_and_manual_qualification_are_explicit_without_duplicate_schedule_or_path_filters() -> None:
     workflow = _workflow_document()
-    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v9-pr-cutover"
+    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v10-pr-cutover"
     events = workflow["on"]
     assert set(events) == {"push", "pull_request", "workflow_dispatch"}
     dispatch = events["workflow_dispatch"]
@@ -291,9 +291,15 @@ def test_analytics_scale_qualification_uses_complete_analytics_populations() -> 
     job = jobs["analytics-scale-qualification"]
     assert job["if"] == "${{ always() && !cancelled() && (github.event_name != 'pull_request') && needs.fixed-sqlcipher-wheel.result == 'success' }}"
     steps = job["steps"]
-    execution = next(step for step in steps if step.get("env", {}).get("CI_TEST_LANE") == "analytics-scale-qualification")
+    lane = "analytics-scale-qualification-${{ matrix.shard }}"
+    assert job["name"] == lane
+    assert job["strategy"] == {"fail-fast": False, "max-parallel": 2, "matrix": {"shard": [1, 2]}}
+    execution = next(step for step in steps if step.get("env", {}).get("CI_TEST_LANE") == lane)
+    assert execution["env"]["CI_REPORT_DIR"] == "artifacts/ci-tests/" + lane
+    upload = next(step for step in steps if step.get("name") == "Retain backend timing and selection")
+    assert upload["with"]["name"] == "ci-tests-" + lane + "-${{ env.PRODUCT_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}"
     assert execution["run"] == (
-        "python tools/test_backend.py scale -- --ignore=tests/test_packaged_runtime.py "
+        "python tools/test_backend.py scale --shard ${{ matrix.shard }} -- --ignore=tests/test_packaged_runtime.py "
         "--ignore=tests/test_installation_key.py"
     )
     contract_steps = jobs["analytics-windows-contract"]["steps"]

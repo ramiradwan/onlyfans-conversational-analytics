@@ -138,6 +138,9 @@ REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES = (
     "analytics-windows-contract-1", "analytics-windows-contract-2",
     "candidate-preflight", "windows-qualification", "web-build-assets",
 }
+REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES = (
+    REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES - {"analytics-scale-qualification"}
+) | {"analytics-scale-qualification-1", "analytics-scale-qualification-2"}
 
 
 def _v9_reuse_condition(event_condition: str = "true") -> str:
@@ -837,7 +840,7 @@ def _validate_sharded_v2_source(
     job_source: str, *, pr_cutover: bool = False, browser_aggregate: bool = False,
     native_contracts: bool = False, extended_windows_budget: bool = False,
     extended_analytics_budget: bool = False, platform_shards: bool = False,
-    full_windows_shards: int = 2, v9: bool = False,
+    full_windows_shards: int = 2, v9: bool = False, split_scale: bool = False,
 ) -> None:
     jobs = _ci_literal_mapping(job_source, 2)
     matrix_jobs = [
@@ -850,11 +853,15 @@ def _validate_sharded_v2_source(
         matrix_jobs.append(("windows-platform-contract", "windows-platform-contract", "windows-latest", "60", 5 if v9 else 3))
     if v9:
         matrix_jobs.append(("analytics-windows-contract", "analytics-windows-contract", "windows-latest", "20", 2))
+    if split_scale:
+        matrix_jobs.append(("analytics-scale-qualification", "analytics-scale-qualification", "windows-latest", "45", 2))
     for job_id, name, runner, timeout, count in matrix_jobs:
         fields = _ci_literal_mapping(jobs[job_id], 4)
         expected_if = WINDOWS_FULL_CUTOVER_CONDITION if pr_cutover and job_id == "windows-full-shards" else None
         if v9 and job_id != "analytics-integration":
             expected_if = _v9_reuse_condition("github.event_name == 'push' || github.event_name == 'workflow_dispatch'" if job_id == "windows-full-shards" else "true")
+        if job_id == "analytics-scale-qualification":
+            expected_if = _v9_reuse_condition("github.event_name != 'pull_request'")
         if (fields.get("name") != name + "-${{ matrix.shard }}"
                 or fields.get("runs-on") != runner
                 or fields.get("timeout-minutes") != timeout
@@ -909,7 +916,7 @@ def _validate_sharded_v3_source(
     job_source: str, policy_source: bytes | None, *, pr_cutover: bool = False,
     native_contracts: bool = False, extended_windows_budget: bool = False,
     extended_analytics_budget: bool = False, platform_shards: bool = False,
-    full_windows_shards: int = 2, v9: bool = False,
+    full_windows_shards: int = 2, v9: bool = False, split_scale: bool = False,
 ) -> None:
     """Require the reviewed policy at the candidate SHA, not today's checkout."""
     if policy_source is None:
@@ -934,6 +941,9 @@ def _validate_sharded_v3_source(
             "required_conclusion_for_main_push": "skipped",
         }},
     }
+    if split_scale:
+        expected["policy_version"] = "sharded-v10-pr-cutover"
+        expected["required_job_names"] = sorted(REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES)
     if policy != expected or type(policy.get("schema_version")) is not int:
         raise ContractError("sharded-v3 Product CI source policy differs from the complete qualification contract")
     _validate_sharded_v2_source(job_source, pr_cutover=pr_cutover, browser_aggregate=True,
@@ -941,7 +951,7 @@ def _validate_sharded_v3_source(
                                 extended_windows_budget=extended_windows_budget,
                                 extended_analytics_budget=extended_analytics_budget,
                                 platform_shards=platform_shards,
-                                full_windows_shards=full_windows_shards, v9=v9)
+                                full_windows_shards=full_windows_shards, v9=v9, split_scale=split_scale)
     jobs = _ci_literal_mapping(job_source, 2)
     if v9:
         for name, runner, timeout in (("candidate-preflight", "ubuntu-latest", "5"),
@@ -958,6 +968,8 @@ def _validate_sharded_v3_source(
             elif "if" in fields or "needs" in fields:
                 raise ContractError(f"{name}: v9 producer must run independently")
         scale = _ci_literal_mapping(jobs["analytics-scale-qualification"], 4)
+        if not split_scale and ("strategy" in scale or "name" in scale):
+            raise ContractError("v9 analytics scale must remain a single job")
         if (scale.get("if") != _v9_reuse_condition("github.event_name != 'pull_request'")
                 or set(_ci_literal_list(scale.get("needs", ""))) != {"fixed-sqlcipher-wheel", "web-build-assets"}
                 or scale.get("continue-on-error", "false") != "false"):
@@ -1088,6 +1100,7 @@ def product_ci_job_policy(workflow_source: bytes, policy_source: bytes | None = 
         "sharded-v7-pr-cutover": (SHARDED_V4_PRODUCT_CI_JOB_IDS, REQUIRED_SHARDED_V7_PRODUCT_CI_JOB_NAMES),
         "sharded-v8-pr-cutover": (SHARDED_V4_PRODUCT_CI_JOB_IDS, REQUIRED_SHARDED_V8_PRODUCT_CI_JOB_NAMES),
         "sharded-v9-pr-cutover": (SHARDED_V9_PRODUCT_CI_JOB_IDS, REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES),
+        "sharded-v10-pr-cutover": (SHARDED_V9_PRODUCT_CI_JOB_IDS, REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES),
     }
     if len(versions) != 1 or versions[0] not in policies or source.count("CI_POLICY_VERSION") != 1:
         raise ContractError("Product CI source declares an unknown or ambiguous job policy")
@@ -1100,10 +1113,11 @@ def product_ci_job_policy(workflow_source: bytes, policy_source: bytes | None = 
         raise ContractError("sharded Product CI source does not declare the exact required job set")
     if version in {"sharded-v2", "sharded-v2-pr-cutover"}:
         _validate_sharded_v2_source(job_block, pr_cutover=version == "sharded-v2-pr-cutover")
-    elif version == "sharded-v9-pr-cutover":
+    elif version in {"sharded-v9-pr-cutover", "sharded-v10-pr-cutover"}:
         _validate_sharded_v3_source(job_block, policy_source, pr_cutover=True, native_contracts=True,
                                     extended_windows_budget=True, extended_analytics_budget=True,
-                                    platform_shards=True, full_windows_shards=8, v9=True)
+                                    platform_shards=True, full_windows_shards=8, v9=True,
+                                    split_scale=version == "sharded-v10-pr-cutover")
     elif version in {"sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover"}:
         _validate_sharded_v3_source(job_block, policy_source, pr_cutover=version != "sharded-v3",
                                     native_contracts=version in {"sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover"},
@@ -1111,8 +1125,9 @@ def product_ci_job_policy(workflow_source: bytes, policy_source: bytes | None = 
                                     extended_analytics_budget=version in {"sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover"},
                                     platform_shards=version in {"sharded-v7-pr-cutover", "sharded-v8-pr-cutover"},
                                     full_windows_shards=3 if version == "sharded-v8-pr-cutover" else 2)
-    if version in {"sharded-v2-pr-cutover", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"}:
-        _validate_cutover_triggers(blocks[0], browser_qualification=version != "sharded-v2-pr-cutover", allow_cold_control=version == "sharded-v9-pr-cutover")
+    if version in {"sharded-v2-pr-cutover", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover", "sharded-v10-pr-cutover"}:
+        _validate_cutover_triggers(blocks[0], browser_qualification=version != "sharded-v2-pr-cutover", allow_cold_control=version in {
+            "sharded-v9-pr-cutover", "sharded-v10-pr-cutover"})
     return set(required_names)
 
 
@@ -1331,7 +1346,7 @@ def qualify_product_ci_source(client: GitHubApi, *, source_commit: str) -> int:
         client, PRODUCT_REPOSITORY, PRODUCT_CI_WORKFLOW, source_commit
     )
     policy_source = None
-    if re.search(rb"(?m)^  CI_POLICY_VERSION: (?:sharded-v3(?:-pr-cutover)?|sharded-v4-pr-cutover|sharded-v5-pr-cutover|sharded-v6-pr-cutover|sharded-v7-pr-cutover|sharded-v8-pr-cutover|sharded-v9-pr-cutover)\r?$", workflow_source):
+    if re.search(rb"(?m)^  CI_POLICY_VERSION: (?:sharded-v3(?:-pr-cutover)?|sharded-v4-pr-cutover|sharded-v5-pr-cutover|sharded-v6-pr-cutover|sharded-v7-pr-cutover|sharded-v8-pr-cutover|sharded-v9-pr-cutover|sharded-v10-pr-cutover)\r?$", workflow_source):
         _, policy_source = fetch_git_blob(
             client, PRODUCT_REPOSITORY, PRODUCT_CI_POLICY_PATH, source_commit
         )

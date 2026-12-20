@@ -31,7 +31,7 @@ SOURCE_COMMIT = "b" * 40
 BASELINE_COMMIT = "a" * 40
 RELEASE_TAG = "v2.0.3"
 RELEASE_VERSION = "2.0.3"
-BROWSER_CI_POLICIES = ["sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"]
+BROWSER_CI_POLICIES = ["sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover", "sharded-v10-pr-cutover"]
 PRODUCT_CI_POLICIES = [None, "sharded-v1", "sharded-v2", "sharded-v2-pr-cutover", *BROWSER_CI_POLICIES]
 
 
@@ -175,6 +175,7 @@ class QualificationApi:
             "sharded-v7-pr-cutover": producer.REQUIRED_SHARDED_V7_PRODUCT_CI_JOB_NAMES,
             "sharded-v8-pr-cutover": producer.REQUIRED_SHARDED_V8_PRODUCT_CI_JOB_NAMES,
             "sharded-v9-pr-cutover": producer.REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES,
+            "sharded-v10-pr-cutover": producer.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES,
         }
         self.product_ci_jobs = [
             {
@@ -190,7 +191,9 @@ class QualificationApi:
         ]
         if ci_policy in BROWSER_CI_POLICIES:
             next(job for job in self.product_ci_jobs if job["name"] == "browser-e2e-serial-control")["conclusion"] = "skipped"
-        if ci_policy in {"sharded-v2", "sharded-v2-pr-cutover", "sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"}:
+        if ci_policy == "sharded-v10-pr-cutover":
+            self.product_ci_source = (ROOT / ".github/workflows/ci.yml").read_bytes()
+        elif ci_policy in {"sharded-v2", "sharded-v2-pr-cutover", "sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"}:
             self.product_ci_source = (ROOT / f"tests/fixtures/product-ci-{ci_policy}.yml").read_bytes()
         else:
             source_jobs = (producer.SHARDED_PRODUCT_CI_JOB_IDS if ci_policy
@@ -1226,5 +1229,19 @@ def test_v9_release_requires_every_new_producer(job, fault):
         api.product_ci_jobs = [row for row in api.product_ci_jobs if row["name"] != job]
     else:
         next(row for row in api.product_ci_jobs if row["name"] == job)["conclusion"] = fault
+    with pytest.raises(producer.ContractError):
+        _qualify_source(api)
+
+
+@pytest.mark.parametrize("shard", [1, 2])
+@pytest.mark.parametrize("fault", ["missing", "failure", "skipped", "cancelled"])
+def test_release_requires_both_scale_jobs(shard, fault):
+    api = QualificationApi(ci_policy="sharded-v10-pr-cutover")
+    assert _qualify_source(api).product_ci_run_id == 43
+    job = next(row for row in api.product_ci_jobs if row["name"] == f"analytics-scale-qualification-{shard}")
+    if fault == "missing":
+        api.product_ci_jobs.remove(job)
+    else:
+        job["conclusion"] = fault
     with pytest.raises(producer.ContractError):
         _qualify_source(api)

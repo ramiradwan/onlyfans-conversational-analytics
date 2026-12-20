@@ -168,8 +168,10 @@ def build_command(args: argparse.Namespace, extra: list[str], manifest: dict[str
         raise SelectionError("Choose a lane, for example: python tools/test_backend.py fast")
     if args.list_lane and not listing:
         raise SelectionError("Pytest arguments must follow --")
-    if args.shard is not None and lane not in {"integration", "windows-platform", "legacy-windows"}:
-        raise SelectionError("--shard is only valid for integration, windows-platform or windows-full-regression")
+    if args.shard is not None and lane not in {"integration", "windows-platform", "legacy-windows", "scale"}:
+        raise SelectionError("--shard is only valid for integration, scale, windows-platform or windows-full-regression")
+    if lane == "scale" and args.shard not in (None, 1, 2):
+        raise SelectionError("Scale has exactly two shards")
     if lane == "windows-platform" and args.shard not in (None, 1, 2, 3):
         raise SelectionError("Windows platform contract has exactly three shards: --shard 1, 2 or 3")
     if lane == "legacy-windows" and args.shard not in (None, *windows_shards.SHARDS):
@@ -201,6 +203,8 @@ def build_command(args: argparse.Namespace, extra: list[str], manifest: dict[str
                 "windows-analytics": "analytics-windows-contract"}.get(lane, lane)
     if lane == "integration" and args.shard:
         identity = f"analytics-integration-{args.shard}"
+    elif lane == "scale" and args.shard:
+        identity = f"analytics-scale-qualification-{args.shard}"
     elif lane == "windows-platform" and args.shard:
         identity = f"windows-platform-contract-{args.shard}"
     elif lane == "stateful":

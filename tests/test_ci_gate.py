@@ -79,7 +79,8 @@ def _reports():
             profile_nodes[lane] = {row(selector + ("::runTest" if "::Test" in selector else ""),
                                        ["stateful_tier_b" if spec.platform == "Windows" else "stateful_tier_a"])
                                    for selector in spec.selectors}
-    scales = {row(f"tests/test_scale_family{number}.py::test_large", ["slow"]) for number in range(1, 5)}
+    scales = {row(f"tests/test_scale_family{number}.py::test_large", ["slow"]) for number in range(1, 4)}
+    scales.add(row("tests/test_report_maintenance.py::test_large", ["slow"]))
     row("tests/test_packaged_runtime.py::test_large", ["slow"])
     row("tests/test_installation_key.py::test_large", ["slow"])
     loop_nodes = {row(node, ["ci_tier", "parametrize", "skipif"], windows=True, contract="platform")
@@ -780,7 +781,7 @@ def test_pr_cutover_keeps_focused_contracts_browser_and_stable_aggregate_blockin
         gate.validate_needs(needs, jobs, event="pull_request")
 
 
-@pytest.mark.parametrize("name", [*gate.WINDOWS_FULL_LANES, "windows-full-regression-"])
+@pytest.mark.parametrize("name", [*gate.WINDOWS_FULL_LANES, "windows-full-regression-", "analytics-scale-qualification-1"])
 @pytest.mark.parametrize("result", ["success", "failure", "cancelled", "timed_out", None])
 def test_pr_refuses_any_unexpected_actual_exhaustive_execution(name, result):
     jobs, needs, _ = _pr_inputs()
@@ -1206,6 +1207,12 @@ def _v9_reports(monkeypatch, *, event="push"):
     monkeypatch.setattr(gate, "PR_WINDOWS_SKIP_LANES", {})
     partition = candidate_groups(windows.values(), plan, contracts)
     selected = {key: reports[key] for key in v9.SPECS if key in reports}
+    scale = reports[gate.SCALE_LANE]
+    for number in (1, 2):
+        lane = f"analytics-scale-qualification-{number}"
+        report = selected[lane] = dict(scale, lane=lane)
+        _replace_selection(report, [node for node in scale["selected"]
+                                    if node.startswith("tests/test_report_maintenance.py::") == (number == 1)])
     for lane, report in selected.items():
         report["job_id"] = v9.SPECS[lane].logical_job
         report.update(python_implementation="CPython", pytest="9.1.1")
@@ -1259,8 +1266,8 @@ def test_v9_requires_all_producers_and_exact_latest_artifacts(tmp_path, monkeypa
     needs = {name: {"result": "success"} for name in v9.NEEDED}
     if event == "pull_request":
         for name in (gate.SCALE_LANE, "windows-full-shards"): needs[name]["result"] = "skipped"
-        jobs[gate.SCALE_LANE]["conclusion"] = "skipped"
-        for name in v9.FULL_JOBS: del jobs[name]
+        for name in (*v9.FULL_JOBS, *v9.SCALE):
+            del jobs[name]
     for lane, report in reports.items():
         spec = v9.SPECS[lane]
         path = tmp_path / f"ci-tests-{spec.artifact_job or spec.job}-{SHA}-{RUN}-1" / lane / "report.json"
@@ -1274,3 +1281,25 @@ def test_v9_requires_all_producers_and_exact_latest_artifacts(tmp_path, monkeypa
     jobs["windows-platform-contract-5"]["conclusion"] = "failure"
     with pytest.raises(gate.GateError, match="latest mandatory"):
         v9.validate_needs(needs, jobs, event=event)
+
+
+@pytest.mark.parametrize("fault", ["missing", "overlap", "swap", "skip", "omit"])
+def test_split_scale_requires_both_exact_selections(monkeypatch, fault):
+    from tools import ci_gate_v9 as v9
+
+    reports, plan, contracts = _v9_reports(monkeypatch)
+    first, second = (reports[name] for name in v9.SCALE)
+    if fault == "missing":
+        del reports[v9.SCALE[1]]
+    elif fault == "overlap":
+        _replace_selection(second, second["selected"] + first["selected"])
+    elif fault == "swap":
+        left, right = first["selected"], second["selected"]
+        _replace_selection(first, right)
+        _replace_selection(second, left)
+    elif fault == "skip":
+        _skip(first, first["selected"][0])
+    else:
+        _replace_selection(second, second["selected"][1:])
+    with pytest.raises(gate.GateError):
+        v9.validate_coverage(reports, plan=plan, contracts=contracts)

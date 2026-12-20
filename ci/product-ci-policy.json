@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "policy_version": "sharded-v9-pr-cutover",
+  "policy_version": "sharded-v10-pr-cutover",
   "workflow": ".github/workflows/ci.yml",
   "job_ids": [
     "analytics-integration",
@@ -30,7 +30,8 @@
     "analytics-integration-2",
     "analytics-integration-3",
     "analytics-integration-4",
-    "analytics-scale-qualification",
+    "analytics-scale-qualification-1",
+    "analytics-scale-qualification-2",
     "analytics-windows-contract-1",
     "analytics-windows-contract-2",
     "backend-fast",
