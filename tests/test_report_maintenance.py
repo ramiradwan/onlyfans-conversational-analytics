@@ -2832,7 +2832,7 @@ def test_report_admission_rejects_an_extra_committed_child_or_record_byte(tmp_pa
 
 def _scale_seal(repository, template, profile, policy, source, sources, *, mentions_per_result=1):
     from app.analytics.nlp_findings_store import source_binding
-    from app.models.knowledge_contributions import SourceMemberSpec, inventory_digest
+    from app.models.knowledge_contributions import MemberIdentity, SourceMemberSpec, inventory_digest
 
     refs, frames = [], {}
     component = profile.components[0]
@@ -2856,6 +2856,7 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
                     'inventory_sha256': inventory_digest(members), 'source_count': len(members)})})
             repository.create_job_in(db, spec, members, profile_bytes=profile_bytes, policy=policy)
             token = repository.claim_attempt_in(db, job, expected_fence=0, lease_seconds=120, policy=policy)
+            staged = []
             for member, message in zip(members, messages, strict=True):
                 spans = [(0, len(message.text))] if mentions_per_result == 1 else [
                     match.span() for match in re.finditer(r'\S+', message.text)
@@ -2870,12 +2871,21 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
                             coverage=dict(source_codepoints=len(message.text), examined=(dict(start=0,end=len(message.text)),), excluded=(), limits_reached=()),
                             reason='none', findings=() if binding.task == 'message_topics' else mentions))))
                          for binding in profile.bindings]
-                frame = v2.encode_record(v2.SubsetEnrichmentRecord.model_validate(dict(source=member.source, profile=profile,
+                frame = canonical_bytes(v2.SubsetEnrichmentRecord.model_validate(dict(source=member.source, profile=profile,
                     analyzed_at=message.sent_at.strftime('%Y-%m-%dT%H:%M:%SZ'), tasks=tuple(tasks))))
-                repository.stage_member_in(db, token, member.ordinal, frame, policy=policy)
-                raw = v2.encode_record(v2.read_record(frame), reference_profile=True)
-                frames[member.location.message_id] = (member.source, spec.contribution_id, _sha(raw), len(raw))
-            manifest = repository.commit_in(db, token, policy=policy)
+                identity_row = MemberIdentity(ordinal=member.ordinal, source_member_sha256=record_digest(member),
+                    record_sha256=_sha(frame), producing_attempt_fence=token.attempt_fence,
+                    producing_job_attempt_id=token.job_attempt_id)
+                staged.append((job, member.ordinal, frame, canonical_bytes(identity_row),
+                               token.attempt_fence, token.job_attempt_id))
+            # Seed staging only. Commit validates every member and reads back the sealed frames.
+            db.executemany('INSERT INTO knowledge_members VALUES(?,?,?,?,?,?)', staged)
+            result = repository.commit_in(db, token, policy=policy, return_capture=True)
+            manifest = result.manifest
+            for saved in result.capture.seal.members:
+                member = saved.source
+                frames[member.location.message_id] = (member.source, manifest.contribution_id,
+                                                       _sha(saved.frame), len(saved.frame))
         refs.append((manifest.contribution_id, record_digest(manifest)))
         if (chunk + len(members)) % 10_000 == 0:
             print(f'sealed_members={chunk + len(members)}', flush=True)
@@ -2947,6 +2957,7 @@ def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_p
         advance(db)
     refs, frames = _scale_seal(repository, template, profile, policy, f.source,
                               [(message, chats[i % 2]) for i, message in enumerate(messages[:records])])
+    assert len(frames) == records
     with repository.database.transaction() as db:
         for i in range(records, count):
             _insert_message(db, now, 0, chats[i % 2], messages[i], ('fan-a', 'fan-b')[i % 2], 'pending', 1, 'inbound', False)

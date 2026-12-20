@@ -486,3 +486,19 @@ def test_local_parallel_rejects_incomplete_worker_evidence():
         parallel.validate_execution(["a::test_one"], [{"selected": [], "reports": [], "complete": True}])
     with pytest.raises(ValueError, match="executed"):
         parallel.validate_execution(["a::test_one"], [{"selected": ["a::test_one"], "reports": [], "complete": True}])
+
+
+def test_scale_shards_keep_report_maintenance_together_and_include_new_cases(monkeypatch):
+    monkeypatch.delenv("CI_TEST_LANE", raising=False)
+    cases = [Item(f"tests/test_{name}.py::test_large", [mark("ci_tier", "scale"), mark("slow")])
+             for name in ("report_maintenance", "new", "retention_cost")]
+    assert selection.select_items(cases, manifest(), "scale")[0] == cases
+    for shard, expected in ((1, cases[:1]), (2, cases[1:])):
+        assert selection.select_items(cases, manifest(), "scale", shard=shard)[0] == expected
+        args = runner.parser().parse_args(["scale", "--shard", str(shard)])
+        command, environment = runner.build_command(args, [], manifest())
+        assert command[command.index("--ci-shard") + 1] == str(shard)
+        assert environment["CI_TEST_LANE"] == f"analytics-scale-qualification-{shard}"
+        assert runner.worker_count(args) == 0
+    with pytest.raises(selection.SelectionError):
+        runner.build_command(runner.parser().parse_args(["scale", "--shard", "3"]), [], manifest())

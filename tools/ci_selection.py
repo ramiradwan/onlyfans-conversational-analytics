@@ -108,8 +108,8 @@ def select_item(metadata: dict[str, Any], lane: str, shard: int | None = None,
     if lane not in LANES:
         raise SelectionError(f"Unknown CI lane: {lane}")
     if shard is not None and (type(shard) is not int or shard not in {
-            "integration": (1, 2, 3, 4), "windows-platform": (1, 2, 3)}.get(lane, ())):
-        raise SelectionError("--shard must be 1..4 for integration or 1..3 for windows-platform")
+            "integration": (1, 2, 3, 4), "windows-platform": (1, 2, 3), "scale": (1, 2)}.get(lane, ())):
+        raise SelectionError("--shard must be 1..4 for integration, 1..3 for windows-platform or 1..2 for scale")
     if lane == "all":
         return True
     if lane.startswith("legacy-"):
@@ -124,7 +124,8 @@ def select_item(metadata: dict[str, Any], lane: str, shard: int | None = None,
             raise SelectionError("The stateful lane requires --profile")
         return profile in metadata["stateful_profiles"]
     if lane == "scale":
-        return metadata["tier"] == "scale"
+        owner = 1 if metadata["path"] == "tests/test_report_maintenance.py" else 2
+        return metadata["tier"] == "scale" and (shard is None or shard == owner)
     return (metadata["tier"] == lane and metadata["legacy_linux"]
             and (shard is None or metadata["shard"] == shard))
 

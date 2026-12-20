@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   PRODUCT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  CI_POLICY_VERSION: sharded-v9-pr-cutover
+  CI_POLICY_VERSION: sharded-v10-pr-cutover
   BROWSER_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.browser_qualification }}
   BROWSER_SERIAL_CONTROL: ${{ github.event_name == 'workflow_dispatch' && inputs.browser_serial_control }}
 jobs:
@@ -891,6 +891,14 @@ jobs:
             *) echo "Unsupported Product CI event"; exit 1 ;;
           esac
   analytics-scale-qualification:
+    name: analytics-scale-qualification-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard:
+          - 1
+          - 2
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request') && needs.fixed-sqlcipher-wheel.result == 'success' }}
     needs:
       - fixed-sqlcipher-wheel
@@ -991,20 +999,20 @@ jobs:
         run: ./tools/ci_windows_host.ps1 -StartCounters
       - name: Qualify analytics scale on Windows
         env:
-          CI_TEST_LANE: analytics-scale-qualification
-          CI_REPORT_DIR: artifacts/ci-tests/analytics-scale-qualification
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/analytics-scale-qualification/junit.xml -o faulthandler_timeout=0
-        run: python tools/test_backend.py scale -- --ignore=tests/test_packaged_runtime.py --ignore=tests/test_installation_key.py
+          CI_TEST_LANE: analytics-scale-qualification-${{ matrix.shard }}
+          CI_REPORT_DIR: artifacts/ci-tests/analytics-scale-qualification-${{ matrix.shard }}
+          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/analytics-scale-qualification-${{ matrix.shard }}/junit.xml -o faulthandler_timeout=0
+        run: python tools/test_backend.py scale --shard ${{ matrix.shard }} -- --ignore=tests/test_packaged_runtime.py --ignore=tests/test_installation_key.py
       - name: Stop host counter sampling
         if: always()
         continue-on-error: true
         shell: pwsh
-        run: ./tools/ci_windows_host.ps1 -StopCounters -Destination artifacts/ci-tests/analytics-scale-qualification
+        run: ./tools/ci_windows_host.ps1 -StopCounters -Destination artifacts/ci-tests/analytics-scale-qualification-${{ matrix.shard }}
       - name: Retain backend timing and selection
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ci-tests-analytics-scale-qualification-${{ env.PRODUCT_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-tests-analytics-scale-qualification-${{ matrix.shard }}-${{ env.PRODUCT_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/ci-tests/
           retention-days: 14
           if-no-files-found: error

@@ -218,10 +218,10 @@ def validate_needs(needs: Any, jobs: dict[str, dict[str, Any]], *, event: str = 
             raise GateError(f"latest mandatory job {name} did not complete with required result {expected!r}")
     if event == "pull_request":
         for name, job in jobs.items():
-            if name.startswith("windows-full-regression-") and (
+            if (name == SCALE_LANE or name.startswith(("windows-full-regression-", SCALE_LANE + "-"))) and (
                 job.get("status") != "completed" or job.get("conclusion") != "skipped"
             ):
-                raise GateError("pull-request exhaustive Windows execution did not remain skipped")
+                raise GateError(f"pull-request exhaustive Windows execution did not remain skipped for {name}")
 
 
 def inventory(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -512,7 +512,7 @@ def _common_selection(reports, inventories, specs):
     return legacy, linux_lanes, linux_owners
 
 
-def _validate_profiles_and_scale(reports, inventories, outcomes, specs, event):
+def _validate_profiles_and_scale(reports, inventories, outcomes, specs, event, *, scale_lanes=(SCALE_LANE,)):
     for lane, spec in specs.items():
         if spec.selectors and any(value == "skipped" for value in outcomes[lane].values()):
             raise GateError(f"{lane}: a mandatory explicit profile test was skipped")
@@ -523,9 +523,14 @@ def _validate_profiles_and_scale(reports, inventories, outcomes, specs, event):
                           and not any(_matches(node, path) for path in SEPARATELY_QUALIFIED_SLOW_FILES)}
         if not scale_expected:
             raise GateError("analytics scale qualification no longer collects any independent slow cases")
-        _exact_selection(reports[SCALE_LANE], scale_expected, "analytics scale qualification")
-        if any(value == "skipped" for value in outcomes[SCALE_LANE].values()):
-            raise GateError("analytics scale qualification skipped a mandatory case")
+        expected = (scale_expected,)
+        if len(scale_lanes) == 2:
+            maintenance = {node for node in scale_expected if _matches(node, "tests/test_report_maintenance.py")}
+            expected = (maintenance, scale_expected - maintenance)
+        for lane, nodes in zip(scale_lanes, expected, strict=True):
+            _exact_selection(reports[lane], nodes, "analytics scale qualification" if lane == SCALE_LANE else lane)
+            if any(value == "skipped" for value in outcomes[lane].values()):
+                raise GateError("analytics scale qualification skipped a mandatory case")
     return scale_expected
 
 
@@ -677,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     specs, actual_jobs = SPECS, ACTUAL_JOBS
     try:
         policy = os.environ.get("CI_POLICY_VERSION", "sharded-v8-pr-cutover")
-        if policy == "sharded-v9-pr-cutover":
+        if policy == "sharded-v10-pr-cutover":
             from tools import ci_gate_v9 as v9
             # Direct script invocation needs the repository package on sys.path.
             specs, actual_jobs = v9.SPECS, v9.ACTUAL

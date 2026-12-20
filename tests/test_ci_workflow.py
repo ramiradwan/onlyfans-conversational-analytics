@@ -493,7 +493,7 @@ def test_windows_hang_diagnostics_preserve_bounded_job_limits_and_test_execution
     assert execution_lanes == {
         "candidate-platform-${{ matrix.shard }}", "windows-production-boot", "windows-persistence-general",
         "windows-persistence-deletion", "windows-persistence-smoke", "candidate-analytics-${{ matrix.shard }}",
-        "candidate-full-${{ matrix.shard }}", "analytics-scale-qualification",
+        "candidate-full-${{ matrix.shard }}", "analytics-scale-qualification-${{ matrix.shard }}",
         "windows-python313-loop-contract",
     }
 
@@ -529,7 +529,7 @@ def test_windows_platform_groups_are_independent_and_auxiliary_work_runs_once() 
 
 
 def _assert_windows_pr_cutover(workflow: dict[str, Any]) -> None:
-    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v9-pr-cutover"
+    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v10-pr-cutover"
     triggers = workflow["on"]
     assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}, "Product CI must not schedule duplicate exhaustive runs"
     assert triggers["push"] == {"branches": ["main"]}
@@ -1442,8 +1442,22 @@ def test_attested_wheel_reuse_is_optional_and_published_only_from_protected_main
     assert save["with"]["key"] == "ofca-sqlcipher-wheel-v1-${{ steps.stage.outputs.fingerprint }}"
 
 
-def test_active_product_ci_source_qualifies_under_v9_policy():
+def test_active_product_ci_source_qualifies_under_v10_policy():
     from tools import engineering_attestation as attestation
     source = WORKFLOW.read_bytes()
     policy = (ROOT / attestation.PRODUCT_CI_POLICY_PATH).read_bytes()
-    assert attestation.product_ci_job_policy(source, policy) == attestation.REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES
+    assert attestation.product_ci_job_policy(source, policy) == attestation.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES
+
+
+@pytest.mark.parametrize("old,new", [("max-parallel: 2", "max-parallel: 1"),
+                                      ("fail-fast: false", "fail-fast: true"),
+                                      ("- 2", "- 3")])
+def test_scale_matrix_requires_both_producers(old, new):
+    from tools import engineering_attestation as attestation
+
+    source = WORKFLOW.read_text(encoding="utf-8")
+    block = source.split("  analytics-scale-qualification:\n", 1)[1].split("  browser-reporting-safety:\n", 1)[0]
+    assert old in block
+    changed = source.replace(block, block.replace(old, new, 1), 1)
+    with pytest.raises(attestation.ContractError):
+        attestation.product_ci_job_policy(changed.encode(), (ROOT / attestation.PRODUCT_CI_POLICY_PATH).read_bytes())

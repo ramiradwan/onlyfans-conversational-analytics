@@ -1,5 +1,6 @@
 """Gap proofs, source fences and channel continuity use a simulated clock."""
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
@@ -88,8 +89,8 @@ def test_expired_capture_reason_does_not_override_current_settings(rig):
     assert state(rig)["reason"] == "not_observing"
 
 
-def row(r):
-    with r.h.database.read() as c:
+def row(r, observer=None):
+    with r.h.database.read() if observer is None else nullcontext(observer) as c:
         return dict(c.execute("SELECT * FROM message_catchup WHERE creator_account_id=?", (ACCOUNT_ID,)).fetchone())
 
 
@@ -538,10 +539,11 @@ async def test_channel_rotation_and_late_replacement(tmp_path, monkeypatch):
 @pytest.mark.serial
 @pytest.mark.asyncio
 async def test_channel_rotation_24_hours_and_late_replacement(rig):
-    await _check_channel_rotation(rig, hours=24)
+    with rig.h.database.read() as observer:
+        await _check_channel_rotation(rig, hours=24, observer=observer)
 
 
-async def _check_channel_rotation(r, *, hours):
+async def _check_channel_rotation(r, *, hours, observer=None):
     from app.transport.manager import InMemoryTransportManager
     start = r.clock.now
     manager = InMemoryTransportManager(r.repos)
@@ -562,7 +564,7 @@ async def _check_channel_rotation(r, *, hours):
         r.l.report(ACCOUNT_ID, report(r.clock.now, minute + 1), now=r.clock.now)
         if minute % 15 == 0:
             await manager.disconnect_agent(lease.connection_id)
-            assert row(r)["observing"] == 1
+            assert row(r, observer)["observing"] == 1
             assert state(r)["status"] == "current"
             lease = await admit()
         result = r.l.begin(ACCOUNT_ID, request(), now=r.clock.now)
@@ -570,15 +572,17 @@ async def _check_channel_rotation(r, *, hours):
             assert result["kind"] == "canary"
             finish(r, result, heads=[])
             canaries += 1
-        assert row(r)["observing"] == 1 and not row(r)["gap_open"]
+        observed = row(r, observer)
+        assert observed["observing"] == 1 and not observed["gap_open"]
         assert state(r)["status"] == "current"
     assert canaries == hours
     await manager.disconnect_agent(lease.connection_id)
     last_heartbeat = r.clock.now
     r.clock.now += timedelta(seconds=61)
     lease = await admit()
-    assert row(r)["gap_open"] == 1
-    assert row(r)["uncertain_since"] == last_heartbeat.isoformat()
+    replaced = row(r, observer)
+    assert replaced["gap_open"] == 1
+    assert replaced["uncertain_since"] == last_heartbeat.isoformat()
 
 
 async def _noop(*args, **kwargs):
