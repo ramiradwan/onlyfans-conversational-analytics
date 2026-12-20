@@ -1,23 +1,29 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import { build } from 'esbuild';
+import ts from 'typescript';
+import { compileBrowserBundles } from '../build.mjs';
+import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
+import { openCreatorAccount } from '../ui/actions.mjs';
 
-test('the packaged worker routes a creator click without changing settings', async () => {
-  const buildSource = await readFile(new URL('../build.mjs', import.meta.url), 'utf8');
-  const entry = buildSource.match(/entryPoints: \[path.join\(ROOT, '(background[^']+)'\)\]/)[1];
-  const compiled = await build({ entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))], bundle: true, write: false, format: 'esm', platform: 'browser' });
-  assert.match(compiled.outputFiles[0].text, /createBrowserTaskOwner\(\{[^}]*authentication: browserAuth[^}]*\}\)/u);
-  // Evaluate a closed bundle so renamed imports remain the production code.
-  const navigation = await build({ stdin: { contents: `
-    export { createBrowserTaskOwner } from './runtime/browser-task-owner.mjs';
-    export { openCreatorAccount } from './ui/actions.mjs';`,
-    resolveDir: fileURLToPath(new URL('../', import.meta.url)) },
-  bundle: true, write: false, format: 'iife', globalName: 'navigation', platform: 'browser' });
-  const { createBrowserTaskOwner, openCreatorAccount } = runInNewContext(navigation.outputFiles[0].text + '\nnavigation;', { crypto, Date, TextEncoder, URL });
+test('the compiled Store worker gives the task owner the same authentication instance', async () => {
+  const worker = (await compileBrowserBundles()).get('background.js');
+  const tree = ts.createSourceFile('background.js', new TextDecoder().decode(worker.bytes), ts.ScriptTarget.Latest);
+  const declarations = tree.statements.filter(ts.isVariableStatement)
+    .flatMap(statement => [...statement.declarationList.declarations]);
+  function initializedBy(factory) {
+    const matches = declarations.filter(({ initializer }) =>
+      initializer && ts.isCallExpression(initializer) && initializer.expression.text === factory);
+    assert.equal(matches.length, 1, factory);
+    return matches[0];
+  }
+  const auth = initializedBy('createBrowserAuth');
+  const options = initializedBy('createBrowserTaskOwner').initializer.arguments[0];
+  const binding = options.properties.find(property => property.name?.text === 'authentication');
+  assert.equal(binding?.initializer?.text, auth.name.text);
+});
+
+test('the task owner routes a creator click without changing settings', async () => {
   for (const existing of [true, false]) {
     const calls = [];
     const chromeApi = { tabs: {

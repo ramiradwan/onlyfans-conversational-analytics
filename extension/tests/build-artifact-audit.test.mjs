@@ -6,8 +6,7 @@ import test from 'node:test';
 import {
   auditExecutableSource,
   auditReadOnlyBackground,
-  auditReadOnlyModuleGraph,
-  auditPassiveModuleGraph,
+  auditBrowserGraph,
   auditSigningRuleBinding,
   deriveExtensionId,
   signerWrapperSource,
@@ -19,12 +18,12 @@ import {
 
 test('only the reviewed pure connector graph may load on the page', () => {
   const root = 'node_modules/local-authenticated-read-connector/src/';
-  const inputs = [root + 'observations.js', root + 'signing/response.js'];
-  auditPassiveModuleGraph(inputs, true);
-  assert.throws(() => auditPassiveModuleGraph([], true), /omitted/);
+  const inputs = ['page-hook.js', root + 'observations.js', root + 'signing/response.js'];
+  auditBrowserGraph('page-hook.js', inputs);
+  assert.throws(() => auditBrowserGraph('page-hook.js', ['page-hook.js']), /omitted the observations parser/);
   for (const forbidden of [root + 'signing/index.js', root + 'index.js',
     'packaged-signer-rule:packaged-signer-rule', (root + 'signing/host.js').replaceAll('/', '\\')]) {
-    assert.throws(() => auditPassiveModuleGraph([...inputs, forbidden]), /passive/);
+    assert.throws(() => auditBrowserGraph('page-hook.js', [...inputs, forbidden]), /passive/);
   }
 });
 
@@ -145,31 +144,6 @@ test('packaged signing rule grammar rejects extra and missing fields', () => {
   }));
 });
 
-test('read-only module graph excludes full command and protocol modules', () => {
-  const allowed = [
-    'background-read-only.js',
-    'protocol/read-only.mjs',
-    'transport/agent-runtime-core.mjs',
-    'transport/read-only-agent-runtime.mjs',
-  ];
-  assert.deepEqual(auditReadOnlyModuleGraph(allowed), [...allowed].sort());
-  for (const forbidden of [
-    'transport/chrome-adapter-core.mjs',
-    'transport/read-only-chrome-adapter.mjs',
-    'transport/read-only-config-http-adapter.mjs',
-    'transport/secure-local-fetch.mjs',
-    'background.js',
-    'protocol/index.mjs',
-    'protocol/validation.mjs',
-    'transport/agent-command-service.mjs',
-    'transport/agent-runtime.mjs',
-    'transport/agent-websocket.mjs',
-    'tests/helper.mjs',
-  ]) {
-    assert.throws(() => auditReadOnlyModuleGraph([...allowed, forbidden]), forbidden);
-  }
-});
-
 test('read-only background binds exactly four capabilities and rejects mutation channels', () => {
   const source = `
     const READ_ONLY_CAPABILITIES = Object.freeze([
@@ -182,6 +156,8 @@ test('read-only background binds exactly four capabilities and rejects mutation 
     const hello = { capabilities: this.capabilities };
   `;
   auditReadOnlyBackground(source);
+  assert.throws(() => auditReadOnlyBackground(source.replace("'history.sync'", "'history.sync', 'extra'")), /exact read-only/);
+  assert.throws(() => auditReadOnlyBackground(source.replace("'history.sync'", "'capture.chats'")), /exact read-only/);
   for (const forbidden of [
     "'command.execute'",
     "'command.result'",

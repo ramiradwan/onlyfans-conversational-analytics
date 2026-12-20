@@ -83,20 +83,21 @@ const FORBIDDEN_PERMISSIONS = Object.freeze([
   'tabs',
   'webRequestBlocking',
 ]);
-const BUNDLED_SCRIPT_FILES = Object.freeze([
-  'background.js',
-  'content.js',
-  'page-hook.js',
-  'popup.js',
-  'setup.js',
-  'options.js',
-]);
+// Browser-visible names stay fixed when their source files move to TypeScript.
+export const BROWSER_ENTRIES = Object.freeze({
+  'background.js': 'background-read-only.js',
+  'content.js': 'content.js',
+  'page-hook.js': 'page-hook.js',
+  'popup.js': 'popup.js',
+  'setup.js': 'setup.js',
+  'options.js': 'options.js',
+});
 const MODE_SCRIPT_FILES = Object.freeze([
   'page-hook-mode-identity.js',
   'page-hook-mode-preview.js',
   'page-hook-mode-full.js',
 ]);
-const SCRIPT_FILES = Object.freeze([...BUNDLED_SCRIPT_FILES, ...MODE_SCRIPT_FILES]);
+const SCRIPT_FILES = Object.freeze([...Object.keys(BROWSER_ENTRIES), ...MODE_SCRIPT_FILES]);
 const NOTICE_FILE = 'THIRD_PARTY_NOTICES.txt';
 const ICON_FILES = Object.freeze(['icons/icon48.png', 'icons/icon128.png']);
 const STATIC_UI_FILES = Object.freeze(['popup.html', 'popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
@@ -318,7 +319,7 @@ export function signerWrapperSource(signingRule) {
   ].join('\n');
 }
 
-const LEGAL_BINDINGS_MODULE = /(^|[\\/])runtime[\\/]legal-release-bindings\.mjs$/;
+const LEGAL_BINDINGS_MODULE = /(^|[\\/])runtime[\\/]legal-release-bindings\.m?[jt]s$/;
 
 /**
  * Source of the runtime binding module the background service worker imports.
@@ -388,45 +389,19 @@ function packagedSignerPlugin(signingRule) {
   };
 }
 
-const FORBIDDEN_BACKGROUND_INPUTS = Object.freeze([
-  /(^|\/)background\.js$/,
-  /(^|\/)protocol\/(?:index|types|validation)\.mjs$/,
-  /(^|\/)transport\/agent-command-service\.mjs$/,
-  /(^|\/)transport\/agent-config-client\.mjs$/,
-  /(^|\/)transport\/agent-runtime\.mjs$/,
-  /(^|\/)transport\/agent-websocket\.mjs$/,
-  /(^|\/)transport\/capture-ingestion\.mjs$/,
-  /(^|\/)transport\/chrome-adapter\.mjs$/,
-  /(^|\/)transport\/chrome-adapter-core\.mjs$/,
-  /(^|\/)transport\/read-only-chrome-adapter\.mjs$/,
-  /(^|\/)transport\/config-http-adapter\.mjs$/,
-  /(^|\/)transport\/read-only-config-http-adapter\.mjs$/,
-  /(^|\/)transport\/secure-local-fetch\.mjs$/,
-  /(^|\/)transport\/durable-outbox\.mjs$/,
-  /(^|\/)transport\/history-coordinator\.mjs$/,
-  /(^|\/)transport\/indexeddb-ingestion-storage\.mjs$/,
-  /(^|\/)transport\/signer-normalization\.mjs$/,
-  /(^|\/)(?:qa|qualification|tests|tools)\//,
+const EXCLUDED_MODULES = Object.freeze([
+  'background',
+  'protocol/index', 'protocol/types', 'protocol/validation', 'protocol/authoring-capabilities',
+  'transport/agent-command-service', 'transport/agent-config-client', 'transport/agent-runtime',
+  'transport/agent-websocket', 'transport/capture-ingestion', 'transport/delivery-capture-ingestion',
+  'transport/chrome-adapter', 'transport/chrome-adapter-core', 'transport/read-only-chrome-adapter',
+  'transport/config-http-adapter', 'transport/read-only-config-http-adapter', 'transport/secure-local-fetch',
+  'transport/durable-outbox', 'transport/history-coordinator', 'transport/indexeddb-ingestion-storage',
+  'transport/signer-normalization',
 ]);
-
-export function auditReadOnlyModuleGraph(inputNames) {
-  const normalized = inputNames.map((input) => input.replaceAll('\\', '/'));
-  assert.equal(
-    normalized.some((input) => /(^|\/)background-read-only\.js$/.test(input)),
-    true,
-    'background build does not use the read-only entry',
-  );
-  for (const input of normalized) {
-    for (const forbidden of FORBIDDEN_BACKGROUND_INPUTS) {
-      assert.equal(
-        forbidden.test(input),
-        false,
-        `read-only background includes forbidden module: ${input}`,
-      );
-    }
-  }
-  return Object.freeze([...normalized].sort());
-}
+const CONNECTOR_PREFIX = `node_modules/${SIGNER_PACKAGE}/`;
+const SIGNER_WRAPPER = 'packaged-signer-rule:packaged-signer-rule';
+const SNOW_GLUE = 'vendor/companion-snow/ofca_snow_wasm.js';
 
 // The passive parser shares pure response modules with history. Never allow
 // the provider, browser host, or storage into an unprivileged bundle.
@@ -437,19 +412,50 @@ const PASSIVE_CONNECTOR_FILES = new Set([
     'history-observations', 'history-normalization'].map((name) => `src/signing/${name}.js`),
 ]);
 
-export function auditPassiveModuleGraph(inputs, requireParser = false) {
-  let parser = false;
-  for (const input of inputs) {
-    const name = input.replaceAll('\\', '/');
-    assert.ok(!name.includes('packaged-signer-rule'), 'passive bundle includes provider wrapper');
-    const marker = `${SIGNER_PACKAGE}/`;
-    const start = name.lastIndexOf(marker);
-    if (start < 0) continue;
-    const file = name.slice(start + marker.length);
-    assert.ok(PASSIVE_CONNECTOR_FILES.has(file), `unreviewed passive connector module: ${file}`);
-    if (file === 'src/observations.js') parser = true;
+// esbuild reports these paths relative to ROOT. Only first-party sources use
+// interchangeable suffixes. The virtual signer and reviewed files keep exact names.
+export function auditBrowserGraph(output, inputNames) {
+  assert.ok(Object.hasOwn(BROWSER_ENTRIES, output), `unknown browser bundle: ${output}`);
+  const entry = BROWSER_ENTRIES[output];
+  const worker = output === 'background.js';
+  const inputs = new Set(inputNames.map(name => name.replaceAll('\\', '/')));
+  assert.ok(inputs.has(entry), `${output} omitted its source entry ${entry}`);
+  const sources = [];
+  const modules = new Set();
+  for (const name of inputs) {
+    if (name === SIGNER_WRAPPER || name === SNOW_GLUE) {
+      assert.ok(worker, `passive bundle ${output} includes worker input: ${name}`);
+      continue;
+    }
+    if (name.startsWith(CONNECTOR_PREFIX)) {
+      // The connector plugin checks each JS file against the pinned archive.
+      const file = name.slice(CONNECTOR_PREFIX.length);
+      assert.match(file, /^src\/(?:[\w-]+\/)*[\w-]+\.js$/u, `unexpected connector path: ${name}`);
+      assert.ok(worker || PASSIVE_CONNECTOR_FILES.has(file), `unreviewed passive connector module: ${file}`);
+      continue;
+    }
+    const module = name.replace(/\.m?[jt]s$/u, '');
+    const allowed = name === entry || module === '../shared/browser-tasks/wire'
+      || /^(?:capture|contracts|protocol|runtime|transport|ui)\/(?:[\w-]+\/)*[\w-]+$/u.test(module);
+    const excluded = EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
+      || /(?:^|\/)(?:qa|qualification|test-fixtures|tests|tools|vendor|node_modules)\//u.test(module);
+    assert.ok(allowed && module !== name && !excluded, `${output} includes forbidden module: ${name}`);
+    assert.ok(!modules.has(module), `${output} includes two sources for ${module}`);
+    modules.add(module);
+    sources.push(name);
   }
-  if (requireParser) assert.ok(parser, 'page hook omitted the observations parser');
+  if (worker) {
+    for (const required of ['background-read-only', 'runtime/packaged-snow', 'runtime/desktop-port', 'runtime/browser-surface']) {
+      assert.ok(modules.has(required), `background omitted ${required}`);
+    }
+    for (const required of [SNOW_GLUE, SIGNER_WRAPPER, `${CONNECTOR_PREFIX}src/signing/index.js`]) {
+      assert.ok(inputs.has(required), `background omitted ${required}`);
+    }
+  }
+  if (output === 'page-hook.js') {
+    assert.ok(inputs.has(`${CONNECTOR_PREFIX}src/observations.js`), 'page hook omitted the observations parser');
+  }
+  return Object.freeze(sources.sort());
 }
 
 async function compileOnce(signingRule, legalBindings) {
@@ -459,11 +465,12 @@ async function compileOnce(signingRule, legalBindings) {
     ? [packagedSignerPlugin(signingRule)]
     : [packagedSignerPlugin(signingRule), legalBindingsPlugin(legalBindings)];
   plugins.push({ name: 'onboarding-release-origin', setup(context) {
-    context.onLoad({ filter: /[\\/]runtime[\\/]onboarding-release-config\.mjs$/ }, () => ({
+    context.onLoad({ filter: /[\\/]runtime[\\/]onboarding-release-config\.m?[jt]s$/ }, () => ({
       contents: `export const onboardingHostedOrigin = ${JSON.stringify(workspaceHostedOrigin)};`, loader: 'js',
     }));
   } });
   const common = {
+    absWorkingDir: ROOT,
     bundle: true,
     charset: 'utf8',
     legalComments: 'none',
@@ -477,70 +484,25 @@ async function compileOnce(signingRule, legalBindings) {
     treeShaking: true,
     write: false,
   };
-  const [background, content, pageHook, popup, setup, options] = await Promise.all([
-    build({
+  return new Map(await Promise.all(Object.entries(BROWSER_ENTRIES).map(async ([output, source]) => {
+    const bundle = await build({
       ...common,
-      entryPoints: [path.join(ROOT, 'background-read-only.js')],
-      format: 'esm',
-      outfile: path.join(DIST, 'background.js'),
-    }),
-    build({
-      ...common,
-      entryPoints: [path.join(ROOT, 'content.js')],
-      format: 'iife',
-      outfile: path.join(DIST, 'content.js'),
-    }),
-    build({
-      ...common,
-      entryPoints: [path.join(ROOT, 'page-hook.js')],
-      format: 'iife',
-      outfile: path.join(DIST, 'page-hook.js'),
-    }),
-    build({
-      ...common,
-      entryPoints: [path.join(ROOT, 'popup.js')],
-      format: 'iife',
-      outfile: path.join(DIST, 'popup.js'),
-    }),
-    ...['setup', 'options'].map((page) => build({ ...common, entryPoints: [path.join(ROOT, `${page}.js`)],
-      format: 'iife', outfile: path.join(DIST, `${page}.js`) })),
-  ]);
-
-  auditReadOnlyModuleGraph(Object.keys(background.metafile.inputs));
-  for (const bundle of [content, pageHook, popup, setup, options]) {
-    auditPassiveModuleGraph(Object.keys(bundle.metafile.inputs), bundle === pageHook);
-  }
-  const backgroundInputs = Object.keys(background.metafile.inputs).map((input) => input.replaceAll('\\', '/'));
-  for (const required of [
-    'runtime/packaged-snow.mjs',
-    'runtime/desktop-port.mjs',
-    'runtime/browser-surface.mjs',
-    'vendor/companion-snow/ofca_snow_wasm.js',
-  ]) {
-    assert.ok(backgroundInputs.some((input) => input.endsWith(required)), `background omitted ${required}`);
-  }
-
-  const signerInputs = Object.keys(background.metafile.inputs)
-    .map((input) => input.replaceAll('\\', '/'))
-    .filter((input) => input.includes(`${SIGNER_PACKAGE}/src/signing/`));
-  assert.ok(signerInputs.length > 0, 'background bundle did not include the local signer package');
-
-  return new Map([
-    ['background.js', outputBytes(background, 'background.js')],
-    ['content.js', outputBytes(content, 'content.js')],
-    ['page-hook.js', outputBytes(pageHook, 'page-hook.js')],
-    ['popup.js', outputBytes(popup, 'popup.js')],
-    ['setup.js', outputBytes(setup, 'setup.js')],
-    ['options.js', outputBytes(options, 'options.js')],
-  ]);
+      entryPoints: [source],
+      format: output === 'background.js' ? 'esm' : 'iife',
+      outfile: path.join(DIST, output),
+    });
+    const sources = auditBrowserGraph(output, Object.keys(bundle.metafile.inputs));
+    return [output, { sources, bytes: outputBytes(bundle, output) }];
+  })));
 }
 
 function verifyIdenticalBuilds(first, second) {
   assert.deepEqual([...first.keys()], [...second.keys()]);
-  for (const [filename, bytes] of first) {
+  for (const [filename, { bytes, sources }] of first) {
+    assert.deepEqual(sources, second.get(filename).sources);
     assert.equal(
       sha256(bytes),
-      sha256(second.get(filename)),
+      sha256(second.get(filename).bytes),
       `${filename} was not byte-for-byte deterministic`,
     );
   }
@@ -978,7 +940,7 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
   }
   await mkdir(path.join(DIST, 'icons'), { recursive: true });
 
-  for (const [filename, bytes] of compiled) {
+  for (const [filename, { bytes }] of compiled) {
     await writeFile(path.join(DIST, filename), bytes);
   }
   for (const filename of [...MODE_SCRIPT_FILES, ...STATIC_UI_FILES]) {
@@ -1068,18 +1030,35 @@ async function writeChromeArchive(metadata) {
   return filename;
 }
 
+export async function packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels) {
+  const filename = await writeChromeArchive(metadata);
+  try {
+    const { digest } = await auditChromeArchive(filename, signingRule, legalBindings, expectedSupportChannels);
+    return { filename, digest };
+  } catch (error) {
+    // A refused package must never be mistaken for a release candidate.
+    await rm(filename, { force: true });
+    throw error;
+  }
+}
+
+export async function compileBrowserBundles(signingRule = null, legalBindings = null) {
+  await auditDependencyLock();
+  verifiedSnow = await auditPackagedSnow();
+  const first = await compileOnce(signingRule, legalBindings);
+  const second = await compileOnce(signingRule, legalBindings);
+  verifyIdenticalBuilds(first, second);
+  return first;
+}
+
 async function buildArtifact(
   signingRule,
   extensionConfig,
   legalBindings,
   { requirePrivacyPolicy, expectedSupportChannels },
 ) {
-  await auditDependencyLock();
-  verifiedSnow = await auditPackagedSnow();
-  const first = await compileOnce(signingRule, legalBindings);
-  const second = await compileOnce(signingRule, legalBindings);
-  verifyIdenticalBuilds(first, second);
-  const metadata = await writeArtifact(first, signingRule, extensionConfig, legalBindings);
+  const compiled = await compileBrowserBundles(signingRule, legalBindings);
+  const metadata = await writeArtifact(compiled, signingRule, extensionConfig, legalBindings);
   await auditDirectory(signingRule, {
     requirePrivacyPolicy,
     expectedLegalBindings: legalBindings,
@@ -1165,17 +1144,8 @@ async function main() {
     expectedSupportChannels,
   });
   if (packageRequested) {
-    const filename = await writeChromeArchive(metadata);
-    // An archive that fails its own audit is removed, so a refused package
-    // leaves nothing a release path could mistake for a Store candidate.
-    let result;
-    try {
-      result = await auditChromeArchive(filename, signingRule, legalBindings, expectedSupportChannels);
-    } catch (error) {
-      await rm(filename, { force: true });
-      throw error;
-    }
-    process.stdout.write(`Chrome package created: ${filename} (${result.digest}).\n`);
+    const { filename, digest } = await packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels);
+    process.stdout.write(`Chrome package created: ${filename} (${digest}).\n`);
     return;
   }
   process.stdout.write('Deterministic extension build and audit passed.\n');
