@@ -20,6 +20,7 @@ from app.persistence.database import (
     ProjectionsSQLite,
 )
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
+from app.persistence.message_observations import observe_message, observe_snapshot
 from app.persistence.catchup import CatchupLedger, CatchupEvidenceError
 
 
@@ -72,6 +73,7 @@ def _staged_message(record: dict[str, Any]) -> tuple[Any, ...]:
         )
     message = dict(record["message"])
     message.pop("record_kind", None)
+    message.pop("observation", None)
     if message.get("event_kind") is None:
         message.pop("event_kind", None)
     return (
@@ -560,6 +562,7 @@ class HistoryRepository:
             raise InvariantViolation("message references an unknown or deleted chat")
         clean = dict(message)
         clean.pop("record_kind", None)
+        clean.pop("observation", None)
         if clean.get("event_kind") is None:
             clean.pop("event_kind", None)
         content_hash = _hash(clean)
@@ -993,6 +996,7 @@ class HistoryRepository:
                     SELECT message_id FROM snapshot_changed_messages WHERE erase=1
                 )""", (now, account_id),
         )
+        observe_snapshot(connection, scope, now)
         return bool(connection.execute(
             "SELECT EXISTS(SELECT 1 FROM snapshot_changed_chats) OR EXISTS(SELECT 1 FROM snapshot_changed_messages)"
         ).fetchone()[0])
@@ -1051,6 +1055,7 @@ class HistoryRepository:
             entity_kind = "message"
             material = dict(change["message"])
             material.pop("record_kind", None)
+            material.pop("observation", None)
             entity_id = material["message_id"]
         else:
             return
@@ -1588,6 +1593,7 @@ class HistoryRepository:
                 conversation_id = change["message"]["chat_id"]
                 changed = self._merge_message(connection, key.creator_account_id, change["message"], epoch,
                                               payload.source_seq, str(payload.event_id), now, document.get("check_id"))
+                observe_message(connection, key, str(payload.event_id), change["message"], now)
                 connection.execute(
                     """INSERT INTO stream_message_membership(
                            creator_account_id,agent_installation_id,agent_stream_id,message_id,chat_id,

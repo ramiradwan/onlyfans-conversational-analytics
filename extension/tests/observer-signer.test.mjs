@@ -46,6 +46,21 @@ async function harness({ observeExisting = false } = {}) {
 const request = signal => ({ operation: 'identity', parameters: {}, refreshMode: 'allow', signal });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('the installed provider cannot release work queued before an immediate resume', async () => {
+  const h = await harness({ observeExisting: true });
+  assert.equal((await h.signer.read(request())).success, true);
+  const before = h.fixture.calls.reads.length;
+  const queued = Array.from({ length: 3 }, () => assert.rejects(h.signer.read(request()), { code: 'operator_paused' }));
+  h.signer.pause();
+  assert.equal(h.signer.paused, true);
+  h.signer.resume();
+  await Promise.all(queued);
+  assert.equal(h.fixture.calls.reads.length, before);
+  assert.equal((await h.signer.read(request())).success, true);
+  assert.equal(h.fixture.calls.reads.length, before + 1);
+  assert.equal(h.constructions(), 1);
+});
+
 test('a silent user document bootstraps one helper with observation registered before navigation', async () => {
   const h = await harness();
   const original = h.fixture.currentDocument();

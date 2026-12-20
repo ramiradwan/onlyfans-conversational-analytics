@@ -672,6 +672,9 @@ test('history bootstrap failure stays visible through retry and clears only afte
     for (const [failure, expected] of [
       ['browser_unavailable', 'history_unavailable'],
       ['account_mismatch', 'identity_required'],
+      ['packaged_rule_invalid', 'software_update_required'],
+      ['parameter_engine_unsupported', 'software_update_required'],
+      ['parameter_publication_expired', 'history_dependency_wait'],
       ['private-error-marker', 'history_unavailable'],
     ]) await t.test(`${name}: ${failure}`, async () => {
       const durable = outbox();
@@ -917,6 +920,53 @@ test('history commit rechecks consent and account epoch after the signed page re
     });
   }
 });
+
+for (const { name, Coordinator } of COORDINATOR_VARIANTS) {
+  test(`${name}: paused policy survives reconstruction and an immediate resume fences stale delivery`, async () => {
+    const durable = outbox();
+    const state = await durable.initialize();
+    let enabled = false, finish;
+    const calls = [];
+    const build = () => new Coordinator({
+      outbox: durable, idFactory: id,
+      configuration: () => authorizedConfiguration(enabled),
+      session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
+      signer: {
+        pause() { this.paused = true; calls.push('pause'); },
+        resume() { this.paused = false; calls.push('resume'); },
+        async read({ operation }) {
+          assert.equal(this.paused, false);
+          calls.push(operation);
+          if (operation === 'identity') return { success: true, operation, data: { id: 'creator-platform-1' } };
+          if (!finish) await new Promise(resolve => { finish = resolve; });
+          return { success: true, operation, data: { items: [], continuation: null, boundary: 'inventory_end' } };
+        },
+      },
+    });
+    const old = build();
+    await old.wake();
+    old.stop();
+    const coordinator = build();
+    await coordinator.wake();
+    await coordinator.wake();
+    assert.deepEqual(calls, ['pause', 'pause', 'pause']);
+    enabled = true;
+    const stale = assert.rejects(coordinator.wake(), { code: 'operator_paused' });
+    while (!finish) await new Promise(resolve => setImmediate(resolve));
+    enabled = false;
+    coordinator.syncHistoryPolicy();
+    enabled = true;
+    const fresh = coordinator.wake();
+    finish();
+    await stale;
+    assert.equal((await fresh).pages, 1);
+    assert.deepEqual(calls.slice(3), ['resume', 'identity', 'conversations', 'pause', 'resume', 'conversations']);
+    const ended = (await durable.entries()).filter(entry => entry.change.evidence?.type === 'inventory.ended');
+    assert.equal(ended.length, 1);
+    assert.equal(coordinator.failureStreak, 0);
+    coordinator.stop();
+  });
+}
 
 test('pause aborts the in-flight signer and a late page cannot commit or consume retry budget', async () => {
   const durable = outbox();

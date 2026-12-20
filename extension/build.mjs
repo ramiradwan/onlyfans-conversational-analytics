@@ -42,6 +42,7 @@ const SIGNER_ROOT = path.join(ROOT, 'node_modules', SIGNER_PACKAGE);
 let verifiedSignerFiles = null;
 let verifiedSnow = null;
 const SIGNER_ENTRY = fileURLToPath(import.meta.resolve(`${SIGNER_PACKAGE}/browser-signing`));
+const OBSERVATIONS_ENTRY = fileURLToPath(import.meta.resolve(`${SIGNER_PACKAGE}/observations`));
 const SIGNING_RULE_FILE = 'packaged-signing-rule.json';
 const PUBLICATION_TRUST_FILE = 'signing-publication-trust.json';
 const PARAMETER_RELEASE_FILE = 'signing-parameter-release.json';
@@ -427,6 +428,30 @@ export function auditReadOnlyModuleGraph(inputNames) {
   return Object.freeze([...normalized].sort());
 }
 
+// The passive parser shares pure response modules with history. Never allow
+// the provider, browser host, or storage into an unprivileged bundle.
+const PASSIVE_CONNECTOR_FILES = new Set([
+  'src/observations.js', 'src/errors.js',
+  ...['operations', 'message-continuation', 'response', 'canonical-page', 'validation-limits',
+    'diagnostics', 'history-evidence', 'history-event-kind', 'history-source', 'history-reply',
+    'history-observations', 'history-normalization'].map((name) => `src/signing/${name}.js`),
+]);
+
+export function auditPassiveModuleGraph(inputs, requireParser = false) {
+  let parser = false;
+  for (const input of inputs) {
+    const name = input.replaceAll('\\', '/');
+    assert.ok(!name.includes('packaged-signer-rule'), 'passive bundle includes provider wrapper');
+    const marker = `${SIGNER_PACKAGE}/`;
+    const start = name.lastIndexOf(marker);
+    if (start < 0) continue;
+    const file = name.slice(start + marker.length);
+    assert.ok(PASSIVE_CONNECTOR_FILES.has(file), `unreviewed passive connector module: ${file}`);
+    if (file === 'src/observations.js') parser = true;
+  }
+  if (requireParser) assert.ok(parser, 'page hook omitted the observations parser');
+}
+
 async function compileOnce(signingRule, legalBindings) {
   // An unbound build compiles the checked-in module verbatim, so the path that
   // fails activation closed is the one development actually exercises.
@@ -482,6 +507,9 @@ async function compileOnce(signingRule, legalBindings) {
   ]);
 
   auditReadOnlyModuleGraph(Object.keys(background.metafile.inputs));
+  for (const bundle of [content, pageHook, popup, setup, options]) {
+    auditPassiveModuleGraph(Object.keys(bundle.metafile.inputs), bundle === pageHook);
+  }
   const backgroundInputs = Object.keys(background.metafile.inputs).map((input) => input.replaceAll('\\', '/'));
   for (const required of [
     'runtime/packaged-snow.mjs',
@@ -623,6 +651,8 @@ async function auditDependencyLock() {
   const archiveBytes = await readFile(SIGNER_TARBALL);
   verifiedSignerFiles = signerReleaseFiles(archiveBytes);
   await auditInstalledSigner({ files: verifiedSignerFiles, root: SIGNER_ROOT, entry: SIGNER_ENTRY });
+  assert.equal(OBSERVATIONS_ENTRY, path.join(SIGNER_ROOT, 'src/observations.js'),
+    'unexpected observations export');
   const packageDocument = await readJson(path.join(ROOT, 'package.json'));
   assert.equal(packageDocument.version, SOURCE_MANIFEST.version, 'package and manifest versions differ');
   assert.equal(packageDocument.dependencies?.[SIGNER_PACKAGE], SIGNER_SPEC);

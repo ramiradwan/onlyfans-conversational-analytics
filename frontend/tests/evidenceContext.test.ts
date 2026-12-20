@@ -8,6 +8,20 @@ function response() { return { schema_version: 'analytics-evidence-context.v2', 
   items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
   has_earlier_stored_items: true, has_later_stored_items: false }; }
 describe('saved evidence context contract', () => {
+  it('accepts only requested, same-conversation, distinct, unquoted originals', () => {
+    const plan = { ...request, include_reply: true };
+    const target = { ...response().items[0], browser_span: null, reference: { ...reference, span: null,
+      message_ref: `m1:${'0'.repeat(64)}`, sent_at: '2021-01-01T00:00:00Z' } };
+    const linked = { ...response(), reply_to: target };
+    expect(parseEvidenceContext(linked, plan, source).reply_to).toEqual(target);
+    expect(() => parseEvidenceContext(linked, request, source)).toThrow();
+    const nearby = { ...linked, reply_to: 0, anchor_index: 1, items: [target, ...linked.items] };
+    expect(parseEvidenceContext(nearby, plan, source).reply_to).toBe(0);
+    for (const reply_to of [target, 1, 2, false, { ...target, reference: { ...target.reference,
+      message_ref: `m1:${'3'.repeat(64)}`, conversation_ref: `c1:${'a'.repeat(64)}` } }]) {
+      expect(() => parseEvidenceContext({ ...nearby, reply_to }, plan, source)).toThrow();
+    }
+  });
   it('accepts equal-time stored neighbors without ordering opaque references and rejects invalid neighbors', () => {
     const neighbor = { reference: { ...reference, message_ref: `m1:${'0'.repeat(64)}`, span: null }, text: 'A saved reply', direction: source.direction, browser_span: null };
     const value = { ...response(), anchor_index: 1, items: [neighbor, response().items[0], { ...neighbor, reference: { ...neighbor.reference, message_ref: `m1:${'f'.repeat(64)}` } }] };

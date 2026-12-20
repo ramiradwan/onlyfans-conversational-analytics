@@ -894,7 +894,7 @@ test('cold Full worker preserves the live bridge and recovers via a bounded iden
   h.chromeApi.tabs.sendMessage = async (tabId, message, options) => {
     assert.equal(tabId, 1);
     if (message.action !== 'refresh_identity') return;
-    assert.equal(message.version, 1);
+    assert.equal(message.version, 2);
     assert.deepEqual(options, { frameId: 0 });
     h.bind();
   };

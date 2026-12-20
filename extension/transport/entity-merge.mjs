@@ -1,3 +1,5 @@
+import { mergeObservation } from '../protocol/message-observation.mjs';
+
 export class InvariantViolation extends Error {
   constructor(code, detail) {
     super(detail);
@@ -153,13 +155,18 @@ export function mergeMessage(existing, incoming) {
       value: nextTombstone,
     };
   }
-  const { event_kind: existingKind, ...existingRecord } = existing;
-  const { event_kind: incomingKind, ...incomingRecord } = incoming;
+  const { event_kind: existingKind, observation: prior, ...existingRecord } = existing;
+  const { event_kind: incomingKind, observation: next, ...incomingRecord } = incoming;
   if (normalizedMaterialEqual(existingRecord, incomingRecord)) {
-    if (incomingKind == null || normalizedMaterialEqual(existingKind, incomingKind)) {
+    const observation = mergeObservation(prior, next);
+    if ((incomingKind == null || normalizedMaterialEqual(existingKind, incomingKind))
+      && normalizedMaterialEqual(prior, observation)) {
       return { action: 'noop', value: clone(existing) };
     }
-    return { action: 'replace', value: clone(incoming) };
+    const value = { ...existing };
+    if (incomingKind != null) value.event_kind = incomingKind;
+    if (observation) value.observation = observation;
+    return { action: 'replace', value: clone(value) };
   }
   throw new InvariantViolation(
     'material_conflict',

@@ -5,6 +5,7 @@ import ChevronRight from '@mui/icons-material/ChevronRight';
 import InfoOutlined from '@mui/icons-material/InfoOutlined';
 import PauseCircleOutline from '@mui/icons-material/PauseCircleOutlined';
 import PersonOutline from '@mui/icons-material/PersonOutlined';
+import PieChartOutline from '@mui/icons-material/PieChartOutlined';
 import Schedule from '@mui/icons-material/Schedule';
 import { Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Popover, Skeleton, Stack,
   ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
@@ -15,8 +16,8 @@ import { useStore } from 'zustand';
 import { LiteralFindings } from './LiteralFindings';
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import type { FindingsCategoryFilter, FindingsDirection, FindingsResponse, FindingsTask } from '../../analytics/findingsContract';
-import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countingLine, countLines, dateLine, from, groupSentence, headline,
-  labels, lineReserve, messagesSentence, messageTitle, nameOf, notFound, notFoundTitle, openMessage, pageRange, percentLabel,
+import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, countingLine, countLines, dateLine, from, groupSentence, headline,
+  labels, messagesSentence, messageTitle, nameOf, notFound, notFoundTitle, openMessage, pageRange, percentLabel,
   rankRows, rowShare, rowTag, rowTrend, shownTask, spokenShare, taskWords, type Topic } from '../../analytics/findingsCopy';
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatMessageTime } from '../../analytics/formatAnalytics';
@@ -50,7 +51,7 @@ function Switch<T extends string>({ label, value, options, change, chips = false
       event.preventDefault();
       const step = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : -1;
       const index = (options.findIndex(item => item.id === value) + step + options.length) % options.length;
-      event.currentTarget.querySelectorAll('button')[index].focus();
+      event.currentTarget.querySelectorAll('button')[index].focus({ preventScroll: true });
       change(options[index].id);
     }} sx={{ flexWrap: 'wrap', maxWidth: '100%', width: 'fit-content', minWidth: 0, gap: chips ? 0.75 : 0,
       ...(chips && { bgcolor: 'transparent', border: 0, boxShadow: 'none', p: 0 }),
@@ -65,31 +66,53 @@ function CountingLine({ result, task, id, focus }: Scope & { id?: string; focus?
   const titleId = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const line = countingLine(result, task);
-  const Icon = line?.icon === 'pause' ? PauseCircleOutline : line?.icon === 'clock' ? Schedule : InfoOutlined;
+  const Icon = line?.icon === 'pause' ? PauseCircleOutline : line?.icon === 'clock' ? Schedule : PieChartOutline;
   const dates = dateLine(result);
   const comparison = compareNote(result, task);
-  const linkStyle = { display: 'inline-block', verticalAlign: 'baseline', maxWidth: '100%', font: 'inherit' };
-  const content = (sizer: boolean) => <Typography component="div" variant="body2" data-visual={sizer ? undefined : 'counting-line'} id={sizer ? undefined : id}
-    aria-hidden={sizer || undefined} data-findings-reserve={sizer || undefined}
-    sx={{ ...cell, visibility: sizer ? 'hidden' : undefined, display: 'flex', alignItems: 'start', gap: 1,
-      fontVariantNumeric: 'tabular-nums', color: line?.icon ? 'text.primary' : 'text.secondary' }}>
-    {(sizer || line?.icon) && <Icon aria-hidden sx={{ fontSize: 20 }} />}
-    <Box sx={{ minWidth: 0 }}>
-      {sizer ? lineReserve(task) : line?.text}{' '}
-      {sizer ? <Box component="span" sx={linkStyle}>{labels.count}</Box> :
-        <ButtonBase aria-haspopup="dialog" data-dialog-first={focus || undefined} onClick={event => setAnchor(event.currentTarget)}
-          sx={{ ...linkStyle, textAlign: 'start', textDecoration: 'underline', textUnderlineOffset: '3px',
-            '&::after': { content: '""', position: 'absolute', inset: '-11.5px 0' } }}>{labels.count}</ButtonBase>}
-    </Box>
-  </Typography>;
-  return <Box sx={grid}>
-    {content(false)}
-    {task.eligible_messages > 0 && content(true)}
+  const countId = useId();
+  const partial = task.availability === 'partial' && task.complete_messages > 0;
+  const basis = !id && task.complete_messages ? countBasis(result.direction, task) : null;
+  const mode = line?.icon === 'pause' ? 'Paused' : line?.icon === 'clock' ? 'Reading' : partial ? labels.partial : null;
+  const compact = '@container (max-width: 14rem)';
+  const full = task.availability === 'current';
+  const abbreviateAt = (width: number) => ({
+    ['@container (max-width: ' + width + 'rem)']: { fontSize: 0, whiteSpace: 'pre' },
+  });
+  return <Box sx={{ ...grid, containerType: 'inline-size' }}>
+    <Typography component="div" variant="body2" data-visual="counting-line" id={id}
+      sx={{ display: 'grid', alignItems: 'center',
+        gridTemplateColumns: 'minmax(0, 1fr) auto 40px', transitionProperty: 'none',
+        columnGap: partial ? 0.25 : 1, fontVariantNumeric: 'tabular-nums', color: line?.icon ? 'text.primary' : 'text.secondary',
+        '@container (max-width: 19rem)': { fontSize: '0.75rem', columnGap: 0.25 },
+        [compact]: { gridTemplateColumns: 'minmax(0, 1fr) 40px', gridTemplateRows: 'auto 1.25rem' } }}>
+      <Box sx={{ minWidth: 0, '& span': { transitionProperty: 'none' }, [compact]: { gridColumn: '1 / -1' } }}>
+        {basis ? <>
+          <Box component="span" sx={abbreviateAt(full ? 20 : 29)}>{basis.lead}</Box>
+          {basis.amount}
+          <Box component="span" sx={full ? undefined : abbreviateAt(18)}>{basis.unit}</Box>
+          <Box component="span" sx={abbreviateAt(full ? 20 : 24)}>{basis.scope}</Box>
+        </> : line?.text}
+      </Box>{' '}
+      <ButtonBase aria-haspopup="dialog" aria-labelledby={countId} data-dialog-first={focus || undefined}
+        onClick={event => setAnchor(event.currentTarget)}
+        sx={{ gridColumn: 3, gridRow: 1, [compact]: { gridColumn: 2, gridRow: 2 }, width: 40, height: 40,
+          borderRadius: '50%', color: 'primary.main', '&:hover': { bgcolor: 'action.hover' } }}>
+        <InfoOutlined aria-hidden sx={{ fontSize: 20 }} />
+        <span hidden id={countId}>{labels.count}</span>
+      </ButtonBase>
+      {mode && <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, minWidth: '5rem',
+        typography: 'caption', whiteSpace: 'nowrap', [compact]: { gridColumn: 1, gridRow: 2 } }}>
+        <Icon aria-hidden sx={{ fontSize: '1.25rem' }} />
+        <span>{mode}</span>
+        {line?.status && <Box component="span" sx={visuallyHidden}>{line.status}</Box>}
+      </Box>}
+    </Typography>
     <Popover anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
       anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
       slotProps={{ paper: { role: 'dialog', 'aria-labelledby': titleId, sx: { width: '24rem', p: 2.5, overflowWrap: 'anywhere' } } }}>
       <Stack spacing={1.5}>
         <Typography id={titleId} component="h2" variant="h6">{labels.count}</Typography>
+        {line && <Typography variant="body2">{line.text} {line.status}</Typography>}
         {dates && <Typography variant="body2">{dates}</Typography>}
         <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto', gap: 1, m: 0, typography: 'body2' }}>
           {countLines(task).map(item => <Box component="div" key={item.label} sx={{ display: 'contents' }}>
@@ -190,25 +213,22 @@ function AllTopicsDialog({ result, task: initial, selected, choose, close }: Sco
   </Dialog>;
 }
 
-function FindingsCard({ title, first = false, busy = false, 'data-journey-state': journeyState, children, rows }: {
-  title: string; first?: boolean; busy?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
+function CardLabel({ text, short }: { text: string; short: string }) {
+  return <>
+    <Box component="span" sx={{ '@container (max-width: 18rem)': { display: 'none' } }}>{text}</Box>
+    <Box component="span" sx={{ display: 'none', '@container (max-width: 18rem)': { display: 'inline' } }}>{short}</Box>
+  </>;
+}
+
+function FindingsCard({ title, first = false, busy = false, updating, 'data-journey-state': journeyState, children, rows }: {
+  title: string; first?: boolean; busy?: boolean; updating?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
 }) {
   const titleId = useId();
-  const surface = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const node = surface.current;
-    if (!node || busy || journeyState) return;
-    const retain = () => { node.style.minHeight = node.getBoundingClientRect().height + 'px'; };
-    const reset = () => { node.style.minHeight = ''; retain(); };
-    retain();
-    window.addEventListener('resize', reset);
-    return () => window.removeEventListener('resize', reset);
-  });
-  return <Box ref={surface} component="section" className="onboarding-surface" data-composition="first-value"
+  return <Box component="section" className="onboarding-surface" data-composition="first-value"
     aria-label={busy ? title : undefined} aria-labelledby={busy ? undefined : titleId} aria-busy={busy || undefined}
     data-visual="findings-summary" data-journey-state={journeyState}
     sx={theme => ({ width: '100%', maxWidth: '68rem', fontFamily: theme.typography.fontFamily, containerType: 'inline-size',
-      '&.onboarding-surface': { p: { xs: '24px', md: '40px' }, ...(first && theme.effects.ambientGlow(theme)) } })}>
+      '&.onboarding-surface': { py: '20px', px: { xs: '24px', md: '40px' }, ...(first && theme.effects.ambientGlow(theme)) } })}>
     <Box sx={{ ...grid, gap: '20px', ...((rows || busy) && {
       '@container (min-width: 798px)': { gridTemplateColumns: 'minmax(0,1fr) minmax(0,1.15fr)', gap: '40px' } }) }}>
       <Box sx={{ minWidth: 0 }}>
@@ -224,11 +244,16 @@ function FindingsCard({ title, first = false, busy = false, 'data-journey-state'
             <Box role="status" aria-live="polite"><LoadingCaption variant="caption">{labels.checking}</LoadingCaption></Box>
           </Stack>
         </> : <>
-          <Box className="onboarding-surface-head">
+          <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size' }}>
             <OnboardingSpot icon="insights" />
             <Box sx={{ ...grid, minWidth: 0 }}>
-              <Box component="h2" id={titleId} sx={{ ...cell, m: 0, font: 'inherit', letterSpacing: 'inherit' }}>{title}</Box>
-              {!journeyState && <Box aria-hidden sx={{ ...cell, visibility: 'hidden' }}>{labels.first}</Box>}
+              <Box component="h2" id={titleId} aria-label={title} sx={{ ...cell, m: 0, font: 'inherit', letterSpacing: 'inherit',
+                '@container (max-width: 18rem)': { textTransform: 'none', letterSpacing: 'normal' }, ...(updating && visuallyHidden) }}>
+                {first ? <CardLabel text={title} short="First insights" /> : title}
+              </Box>
+              {updating && <Box role="status" sx={{ ...cell, textTransform: 'none' }}>
+                <LoadingCaption variant="caption"><CardLabel text={labels.checking} short="Checking…" /></LoadingCaption>
+              </Box>}
             </Box>
           </Box>
           {children}
@@ -242,7 +267,14 @@ function FindingsCard({ title, first = false, busy = false, 'data-journey-state'
   </Box>;
 }
 
-function FindingsSummary({ result, title, first, selected, choose }: Choices & { result: FindingsResponse; title: string; first: boolean }) {
+const loadingBlock = {
+  color: 'transparent', bgcolor: 'action.hover', borderColor: 'transparent', borderRadius: '12px',
+  '& *': { visibility: 'hidden' },
+};
+
+function FindingsSummary({ result, title, first, updating, changing, selected, choose }: Choices & {
+  result: FindingsResponse; title: string; first: boolean; updating: boolean; changing: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const actionRef = useRef<HTMLButtonElement>(null);
   const restore = useRef(false);
@@ -256,28 +288,38 @@ function FindingsSummary({ result, title, first, selected, choose }: Choices & {
   const words = taskWords[task.task];
   const rows = rankRows(task).slice(0, CARD_ROWS);
   const action = task.complete_messages > 0;
+  const answer = headline(result, task);
+  const titleLayout = rows.length > 0 && headline(result, task, false).length < 28 ? {
+    maxWidth: '8em',
+    '@container (max-width: 20rem)': { maxWidth: 'max(4em, 70%)' },
+  } : {};
   return <>
-    <FindingsCard title={title} first={first} rows={(rows.length > 0 || action) && <Stack spacing={2.5} sx={{ minWidth: 0 }}>
+    <FindingsCard title={title} first={first} updating={updating} rows={(rows.length > 0 || action) && <Stack spacing={2.5} aria-hidden={changing} inert={changing}
+      sx={{ minWidth: 0, ...(changing && { '&& button': loadingBlock }) }}>
       {rows.length > 0 && <Stack component="ul" sx={list} aria-label={words.list}>
         {rows.map((row, index) => <TopicRow key={row.category_id} {...{ result, task, row, index, first, selected, choose }} />)}
       </Stack>}
       {action && <Button ref={actionRef} data-all-topics variant={rows.length ? 'contained' : 'outlined'} sx={{ alignSelf: 'start', minHeight: 44, maxWidth: '100%' }}
         aria-haspopup="dialog" onClick={() => setOpen(true)}>{words.action}</Button>}
     </Stack>}>
-      <Box sx={{ ...grid, mb: 1.5 }}>
-        <Box component="h3" className="onboarding-surface-title" data-visual="findings-headline" sx={cell}>{headline(result, task)}</Box>
-        {rows.length > 0 && <Box className="onboarding-surface-title" data-findings-reserve aria-hidden sx={{ ...cell, visibility: 'hidden' }}>
-          {headline(result, task, true)}
-        </Box>}
+      <Box aria-hidden={changing} inert={changing} sx={changing ? { '&& h3, && [data-visual="counting-line"]': loadingBlock } : {}}>
+        <Box sx={{ ...grid, mb: 1.5 }}>
+          <Box component="h3" className="onboarding-surface-title" data-visual="findings-headline"
+            sx={{ ...cell, ...titleLayout }}>{answer}</Box>
+          {!!rows.length && task.availability !== 'pending' &&
+            <Box className="onboarding-surface-title" data-findings-reserve aria-hidden sx={{ ...cell, ...titleLayout, visibility: 'hidden' }}>
+              {headline(result, task, true)}
+            </Box>}
+        </Box>
+        {countingLine(result, task) && <CountingLine result={result} task={task} />}
       </Box>
-      {countingLine(result, task) && <CountingLine result={result} task={task} />}
     </FindingsCard>
     {open && <AllTopicsDialog {...{ result, task, selected }} close={() => { restore.current = true; setOpen(false); }} choose={value => { setOpen(false); choose(value); }} />}
   </>;
 }
 
-function TopicMessages({ category, heading, state, actions, close }: {
-  category: Selection; heading: Ref<HTMLHeadingElement>; state: FindingsState; actions: FindingsStore['actions']; close: () => void;
+function TopicMessages({ category, heading, state, changing, actions, close }: {
+  changing: boolean; category: Selection; heading: Ref<HTMLHeadingElement>; state: FindingsState; actions: FindingsStore['actions']; close: () => void;
 }) {
   const { filter } = category;
   const result = state.result ?? state.retained;
@@ -300,34 +342,36 @@ function TopicMessages({ category, heading, state, actions, close }: {
         </Typography>
         <Button sx={{ minHeight: 40 }} size="small" variant="outlined" aria-label={closeMessages(label)} onClick={close}>{labels.close}</Button>
       </Stack>
-      {task && row && <Typography>{messagesSentence(task, row)} {trend?.sentence}</Typography>}
-      {failed ? <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
-        <Typography role="status">{labels.failed}</Typography>
-        <Button variant="outlined" sx={{ minHeight: 44 }} onClick={() => void actions.retryPage()}>{labels.retry}</Button>
-      </Stack> : <>
-        {loading && <Box role="status" sx={visuallyHidden}>{labels.opening}</Box>}
-        {!loading && !items.length && <Typography>{labels.noMessages}</Typography>}
-        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 17rem), 1fr))', gap: 1 }}>
-          {loading ? Array.from({ length: MESSAGES_PER_PAGE }, (_, i) =>
-            <Skeleton key={i} data-testid="message-placeholder" variant="rounded" animation={false} sx={entry} />)
-            : items.map(({ reference, assessment }, i) => {
-              const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
-              const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
-              return <Button key={evidenceKey(reference)} variant="outlined" aria-disabled={state.replacing} aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
-                onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
-                {formatMessageTime(reference.sent_at)}
-                {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
-              </Button>;
-            })}
-        </Box>
-        {page && page.total > page.limit && <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-          <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={!page.offset || !state.result}
-            onClick={() => void actions.read(Math.max(0, page.offset - page.limit))}>{labels.previous}</Button>
-          <Typography variant="numericBody">{pageRange(page)}</Typography>
-          <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={!page.has_more || !state.result || page.offset + page.limit > 1_000_000}
-            onClick={() => void actions.read(page.offset + page.limit)}>{labels.next}</Button>
-        </Stack>}
-      </>}
+      <Stack spacing={2} inert={changing} aria-hidden={changing} sx={changing ? { '&& button, && .MuiTypography-root': loadingBlock } : {}}>
+        {task && row && <Typography>{messagesSentence(task, row)} {trend?.sentence}</Typography>}
+        {failed ? <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+          <Typography role="status">{labels.failed}</Typography>
+          <Button variant="outlined" sx={{ minHeight: 44 }} onClick={() => void actions.retryPage()}>{labels.retry}</Button>
+        </Stack> : <>
+          {loading && <Box role="status" sx={visuallyHidden}>{labels.opening}</Box>}
+          {!loading && !items.length && <Typography>{labels.noMessages}</Typography>}
+          <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 17rem), 1fr))', gap: 1 }}>
+            {loading ? Array.from({ length: MESSAGES_PER_PAGE }, (_, i) =>
+              <Skeleton key={i} data-testid="message-placeholder" variant="rounded" animation={false} sx={entry} />)
+              : items.map(({ reference, assessment }, i) => {
+                const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
+                const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
+                return <Button key={evidenceKey(reference)} variant="outlined" aria-disabled={state.replacing} aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
+                  onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
+                  {formatMessageTime(reference.sent_at)}
+                  {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
+                </Button>;
+              })}
+          </Box>
+          {page && page.total > page.limit && <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={!page.offset || !state.result}
+              onClick={() => void actions.read(Math.max(0, page.offset - page.limit))}>{labels.previous}</Button>
+            <Typography variant="numericBody">{pageRange(page)}</Typography>
+            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={!page.has_more || !state.result || page.offset + page.limit > 1_000_000}
+              onClick={() => void actions.read(page.offset + page.limit)}>{labels.next}</Button>
+          </Stack>}
+        </>}
+      </Stack>
     </Stack>
   </Panel>;
 }
@@ -401,6 +445,17 @@ function FindingsSession({ publicationPending, baseline, controller, literalsCon
   const failed = connection === 'failed';
   const startup = failed ? null : analytics ?? inbox;
   const results = useRef<HTMLDivElement>(null);
+  const directions = useRef<HTMLDivElement>(null);
+  const failedDirection = state.failedDirection;
+  const restored = failedDirection && state.result?.direction;
+  useLayoutEffect(() => {
+    if (!restored) return;
+    setDirection(restored);
+    setCategory(current => state.binding === findingsBinding(baseline, restored, current?.filter) ? current : null);
+    if (directions.current?.contains(document.activeElement)) {
+      directions.current.querySelector<HTMLButtonElement>(`[value="${restored}"]`)?.focus({ preventScroll: true });
+    }
+  }, [baseline, restored, state.binding]);
   useLayoutEffect(() => {
     const status = results.current?.previousElementSibling;
     if (startup && results.current?.contains(document.activeElement) && status instanceof HTMLElement) {
@@ -410,6 +465,9 @@ function FindingsSession({ publicationPending, baseline, controller, literalsCon
   const pending = !failed && (checking || connection === 'waiting' || publicationPending
     || (baseline && state.binding !== binding) || state.status === 'loading');
   const result = failed ? null : state.result ?? state.retained;
+  const changing = Boolean(result && result.direction !== direction);
+  const task = result && shownTask(result);
+  const waitingForTopics = task?.availability === 'pending' && !task.complete_messages && !rankRows(task).length;
   const firstInsight = result !== null && state.firstInsight;
   const insightTitle = firstInsight ? labels.first : labels.seen;
   const choose = (next: Selection) => {
@@ -420,7 +478,8 @@ function FindingsSession({ publicationPending, baseline, controller, literalsCon
     const card = results.current?.querySelector('[data-visual="findings-summary"]');
     const trigger = card?.querySelector<HTMLElement>('[aria-pressed="true"]') ?? card?.querySelector<HTMLElement>('[data-all-topics]');
     setCategory(null);
-    trigger?.focus();
+    if (changing) directions.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    else trigger?.focus();
   };
   useLayoutEffect(() => {
     if (category && state.result && state.binding === binding) {
@@ -489,18 +548,33 @@ function FindingsSession({ publicationPending, baseline, controller, literalsCon
   }
   return <Stack component="section" spacing={2} aria-label={labels.tab} data-journey-state="findings.controls"
     sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-    <Stack direction="row" data-reserved-region="findings-intro" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
-      <Typography variant="body2" color="text.secondary" data-region-content>{labels.direction}</Typography>
-      <Switch label={labels.direction} value={direction} change={setDirection}
-        options={(Object.keys(from) as FindingsDirection[]).map(id => ({ id, text: from[id] }))} />
+    <Stack ref={directions} data-reserved-region="findings-intro">
+      <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5,
+        '& [role="radio"]': { width: '3.5rem' } }}>
+        <Typography variant="body2" color="text.secondary" data-region-content>{labels.direction}</Typography>
+        <Switch label={labels.direction} value={direction} change={setDirection}
+          options={(Object.keys(from) as FindingsDirection[]).map(id => ({ id, text: from[id] }))} />
+      </Stack>
+      <Stack role="status" direction="row" sx={{ height: 36, gap: 1, alignItems: 'center' }}>
+        {failedDirection && result && <>
+          <Typography component="span" variant="body2">Couldn’t show {from[failedDirection]}.</Typography>
+          <Button onClick={() => {
+            directions.current?.querySelector<HTMLButtonElement>(`[value="${failedDirection}"]`)?.focus();
+            setDirection(failedDirection);
+          }}>{labels.retry}</Button>
+        </>}
+      </Stack>
     </Stack>
     <Box sx={grid}>
       <StartupStatus tabIndex={-1} message={startup} sx={{ ...cell, alignSelf: 'start', position: 'sticky', top: '5rem' }} />
       <Stack ref={results} spacing={2} sx={{ ...cell, ...(startup && { visibility: 'hidden', '& *': { visibility: 'hidden' } }) }}>
         <>
           {result ? <Stack spacing={2} data-journey-state="findings.results">
-            <FindingsSummary result={result} title={insightTitle} first={firstInsight} selected={category?.filter} choose={choose} />
-            {category && <TopicMessages category={category} heading={categoryHeading} state={state} actions={store.actions} close={close} />}
+            <FindingsSummary key={changing && result.publication.publication_id !== baseline?.publication_id ? 'stale' : 'current'}
+              result={result} title={insightTitle} first={firstInsight} updating={state.status === 'loading'} changing={changing}
+              selected={category?.filter} choose={choose} />
+            {category && <TopicMessages category={category} heading={categoryHeading} state={state} changing={changing}
+              actions={store.actions} close={close} />}
           </Stack>
             : pending || startup ? <FindingsCard title={insightTitle} busy />
               : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
@@ -510,9 +584,9 @@ function FindingsSession({ publicationPending, baseline, controller, literalsCon
                     sx={{ mt: 2, minHeight: 44 }} onClick={() => void refresh()}>{labels.retry}</Button>}
                 </>}
               </FindingsCard>}
-          {category && !result && pending && <TopicMessages category={category} heading={categoryHeading} state={state} actions={store.actions} close={close} />}
         </>
-        {baseline && <LiteralFindings baseline={baseline} direction={direction} conversation={null} category={category?.filter} controller={literalsController} transport={transport} />}
+        {baseline && result && !waitingForTopics && <LiteralFindings baseline={baseline} direction={direction}
+          conversation={null} category={category?.filter} controller={literalsController} transport={transport} />}
       </Stack>
     </Box>
     <MentionEvidenceDialog state={state.binding === binding ? state : { ...state, source: null, sourceLoading: false, sourceError: null }} actions={store.actions} />

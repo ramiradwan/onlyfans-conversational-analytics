@@ -19,7 +19,9 @@ function sample() {
 describe('Topics honesty', () => {
   it('01 distinguishes unfinished and incomplete reads from complete reads', () => {
     const { result, task } = sample();
-    expect(countingLine(result, task)).toEqual({ icon: 'clock', text: 'Based on 2 of 7 messages from fans.' });
+    expect(countingLine(result, task)).toEqual({
+      icon: 'clock', text: 'Based on 2 of 7 messages from fans.', status: 'To pause reading, go to Settings.',
+    });
     task.availability = 'partial';
     expect(countingLine(result, task)).toEqual({ icon: 'info', text: 'Based on 2 of 7 messages from fans.' });
     task.complete_messages = 0;
@@ -225,7 +227,8 @@ describe('Topics honesty', () => {
       for (const mode of ['paused', 'enabled'] as const) {
         task.availability = state;
         result.processing_mode = mode;
-        const line = countingLine(result, task)!.text;
+        const { text, status } = countingLine(result, task)!;
+        const line = [text, status].join(' ');
         expect(line.includes('Reading was paused.')).toBe(mode === 'paused' && state === 'pending');
         expect(line).not.toMatch(/is paused|reading now|Resume processing/i);
       }

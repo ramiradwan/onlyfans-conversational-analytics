@@ -312,6 +312,7 @@
     "tests/test_local_database_encryption.py": 5,
     "tests/test_lost_enrollment_evidence.py": 5,
     "tests/test_managed_recovery_publication.py": 2,
+    "tests/test_message_observations.py": 7,
     "tests/test_msix_nlp_preparation.py": 5,
     "tests/test_msix_packaging.py": 5,
     "tests/test_nlp_application_contracts.py": 2,
@@ -674,64 +675,45 @@
     "tests/test_tied_insertion_scheduler.py": 1
   },
   "maintenance": {
-    "method": "four-worker serial-aware measured allocation",
-    "inventory_sha256": "36fdc626829000dee73e7d51605c9b95780280872f6e1081380e27d24abfb1b1",
+    "method": "preserve existing owners; allocate new files by selected node count",
+    "inventory_sha256": "62def85dba4d29b6847034380265904242cff3e531f3024761ff34ec3f80b92b",
     "changes": {
       "full": {
-        "added": [],
+        "added": [
+          "tests/test_message_observations.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 286.0250395750012,
-          "2": 286.024841325001,
-          "3": 286.0250883749984,
-          "4": 286.0251614000005,
-          "5": 286.0248264000002,
-          "6": 286.0250176499992,
-          "7": 286.0250645,
-          "8": 286.02483952499944
+          "1": 2325,
+          "2": 3123,
+          "3": 3194,
+          "4": 1851,
+          "5": 1664,
+          "6": 1208,
+          "7": 1082,
+          "8": 1224
         }
       },
       "platform": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 476.241990974999,
-          "2": 476.21744432500043,
-          "3": 476.2170044249996,
-          "4": 476.2510461750006,
-          "5": 476.2169405749992
+          "1": 492,
+          "2": 581,
+          "3": 443,
+          "4": 910,
+          "5": 588
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 188.0668814749999,
-          "2": 188.127580975
+          "1": 327,
+          "2": 476
         }
       }
     },
-    "timing_source": {
-      "source_commit": "cf31ab13ddd5a23fc5466d0423989f8f04be1131",
-      "workflow_run_id": "50437145242",
-      "run_attempt": "1",
-      "report_sha256": {
-        "candidate-analytics-1": "c73aa8d288358b64b24a32a63130044c1312c43edbdc959a79a9e580da5426e5",
-        "candidate-analytics-2": "0bc78590963fa5f5d9b0445fa48e3d474175634dd8cebcddb36a63c3009dfc49",
-        "candidate-full-1": "cd2f603fb9c0c4701f6e3e3b6bb2a2e47f8fbcf3d35461f5a21362946cdcc83a",
-        "candidate-full-2": "5bee640eb115e101418678feda2758eeafaa11d82b61c4da439f38a26000a6a3",
-        "candidate-full-3": "fceb9d2b4353b4f258072708395a7e90f366938be32999edd8e233a36adc4117",
-        "candidate-full-4": "b450b01586199c6b05c466518df4f9f0c043eed82b0355cb94ed5e5a545c2f75",
-        "candidate-full-5": "971ac2ca780b3975818160114460d8b528961cf2aa700c011648276526e7b21f",
-        "candidate-full-6": "37ee95df311fc657dfd96575c8dddfc2e74a9e02a19659c847420f1e470d9368",
-        "candidate-full-7": "db73edbe255ff079cfb8cd327f26d1c90a49af2cdb03483d4178f150b6498140",
-        "candidate-full-8": "8d9466f072367db415c4532330dbf398bb550678d7492e3f7bcc26b280865e79",
-        "candidate-platform-1": "f63483efeae5de6cc23417213b0d242633c7bccc94e228557ddfb6564275d866",
-        "candidate-platform-2": "5e01a254034ed1c25d4e50e3b07dfd168d1d075fca8f7c85bd53b4996ce1f2ac",
-        "candidate-platform-3": "4f60afb60b31b267e3358d0e9914419bbdc100f24d9c04ca690ff1b30cfc265e",
-        "candidate-platform-4": "ef143717215fc1c13b11ef0ad963942b6b03b67e9ad9d6fed4fb80121296f884",
-        "candidate-platform-5": "be04c80fcf6ae6c7f9f75d8a9c772f12d464251a79691674dfbf1c77ba171992"
-      }
-    }
+    "timing_source": null
   }
 }

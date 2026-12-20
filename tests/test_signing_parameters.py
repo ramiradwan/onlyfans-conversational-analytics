@@ -20,12 +20,12 @@ from app.services.signing_parameters import SigningParameterService, Distributio
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = [pytest.mark.ci_tier("fast")]
-ARCHIVE = ROOT / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.4.tgz"
+ARCHIVE = ROOT / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.6.tgz"
 
 
 def vectors():
     raw = ARCHIVE.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "6a9fb0404a26a745341e0a7c1bf12a8ae4f9260ca536fab778ce8f1995b7f6b7"
+    assert hashlib.sha256(raw).hexdigest() == "8674c145e7af33422409a66b09faf7a7a773e8df3e69da5daa2025aa1b2774c8"
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         raw = archive.extractfile("package/publication/vectors.json").read()
     assert hashlib.sha256(raw).hexdigest() == "e539f44ce5765d7b0262aef08f362e9c87ed3b3ce6422a18bcaf287e357f109b"

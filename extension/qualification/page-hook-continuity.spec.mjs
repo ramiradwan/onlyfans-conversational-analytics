@@ -137,7 +137,7 @@ test('the built observer retains one original socket across reinjection and same
   assert.throws(await authorize(), { code: 'account_mismatch' });
   await page.unroute('**/api2/v2/users/me', changedIdentity);
 
-  await page.evaluate(() => window.postMessage({ type: 'ofca.capture.control', version: 1, action: 'stop' }, location.origin));
+  await page.evaluate(() => window.postMessage({ type: 'ofca.capture.control', version: 2, action: 'stop' }, location.origin));
   await expect.poll(() => page.evaluate(() => globalThis.__OFCA_PAGE_HOOK_CONTROLLER__ === undefined)).toBe(true);
   platform.sendInitialMessageOnlyPeer();
   await identify();

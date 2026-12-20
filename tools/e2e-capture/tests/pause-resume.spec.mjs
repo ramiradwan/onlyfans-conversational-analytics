@@ -112,7 +112,7 @@ async function captureDocumentReady(worker, documentToken) {
       if (document?.result !== token) continue;
       try {
         const status = await chrome.tabs.sendMessage(tab.id, {
-          type: 'ofca.capture.control', version: 1, action: 'status',
+          type: 'ofca.capture.control', version: 2, action: 'status',
         }, { frameId: 0 });
         // The isolated bridge combines its consent admission with MAIN status.
         // A configured MAIN hook alone can still be waiting for that response.

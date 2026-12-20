@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vectors from '../node_modules/local-authenticated-read-connector/publication/vectors.json' with { type: 'json' };
 import numericVector from './fixtures/signing-parameter-numeric-representation.json' with { type: 'json' };
-import { verifyPublisherKeyset, verifyParameterCatalog, verifyParameterObject, decodePublicationBase64url,
+import { verifyPublisherKeyset, verifyParameterCatalog, verifyParameterObject, decodePublicationBase64url, publicSigningError,
   createVerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
 import { createWorkerParameterOwner, createParameterPersistence, prepareSigningDependency,
   PARAMETER_STATE_KEY, PARAMETER_ALARM } from '../runtime/signing-parameters.mjs';
@@ -18,6 +18,7 @@ import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-du
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
+import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_TIME, TRAVERSAL_KEY, nativeTraversalBody, traversalConfiguration } from './signer-traversal-scenario.mjs';
 
 for (const fixture of vectors.fixtures) test(`packaged WebCrypto producer vector ${fixture.name}`, async () => {
@@ -130,6 +131,133 @@ test('concurrent ordinary refreshes coalesce only after admitted success', async
   const context = { assertCurrent() {} };
   await Promise.all(Array.from({ length: 3 }, () => owner.refresh(context, RULE.source_revision)));
   assert.equal(requests, 1);
+  await owner.close();
+});
+
+test('pause stops active and queued preparation before proof or dependency recovery', async () => {
+  const h = chromeStorage(), f = createSignerReleaseFixture({ observeExisting: true });
+  let release, entered, calls = 0;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const owner = createWorkerParameterOwner({ chromeApi: h.chromeApi, trust: syntheticTrust, now: () => TIMESTAMP,
+    resolver: async () => {
+      calls++;
+      entered();
+      await blocked;
+      return { schema: 'signing-parameter-resolution/v1', status: 'pending', keyset: null, catalog: null, retry_after_ms: 1000 };
+    } });
+  const controller = new AbortController();
+  const signer = createLazyAccountSigner({ storage: new InMemoryIngestionStorage(), creatorAccountId: TRAVERSAL_ACCOUNT,
+    chromeApi: f.chromeApi, signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
+    parameterContext: { signal: controller.signal, assertCurrent() {} },
+    factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
+      { observer: { helper: null }, observationWindowMs: 50 }) });
+  try {
+    const waits = [1, 2].map(() => assert.rejects(prepareSigningDependency({ signer, job: { job_id: 'paused' },
+      save: () => assert.fail('interrupted preparation must not schedule a dependency retry') }), { code: 'operator_paused' }));
+    await started;
+    signer.pause();
+    signer.resume();
+    release();
+    await Promise.all(waits);
+    assert.equal(calls, 1);
+    assert.equal(h.alarms.size, 0);
+    assert.equal(f.calls.reads.length, 0);
+  } finally { release(); controller.abort(); await owner.close(); }
+});
+
+test('two revisions have independent dependency status and refresh deadlines', async () => {
+  const h = chromeStorage(), context = { assertCurrent() {} }, requests = [];
+  const owner = createWorkerParameterOwner({ chromeApi: h.chromeApi, trust: syntheticTrust, now: () => TIMESTAMP,
+    resolver: async request => {
+      requests.push(request.source_revision);
+      return { schema: 'signing-parameter-resolution/v1', status: 'pending', keyset: null, catalog: null, retry_after_ms: 5000 };
+    } });
+  try {
+    for (const revision of ['first', 'second']) {
+      await assert.rejects(owner.refresh(context, revision), { code: 'parameters_pending', neededRevision: revision });
+    }
+    await owner.refresh(context, 'first');
+    await owner.refresh(context, 'second');
+    const source = await owner.source();
+    assert.equal(source.status({ revision: 'first' }).state, 'pending');
+    assert.equal(source.status({ revision: 'second' }).state, 'pending');
+    assert.equal(source.status({ revision: null }).state, 'empty');
+    assert.deepEqual(requests, ['first', 'second']);
+  } finally { await owner.close(); }
+});
+
+test('a provider with a pending dependency can recover after a document change and never before its deadline', async () => {
+  const h = chromeStorage(), f = createSignerReleaseFixture({ observeExisting: true });
+  let now = TIMESTAMP;
+  const requests = [];
+  let available = null;
+  let published = await publications(RULE, { now: now / 1000, empty: true });
+  const owner = createWorkerParameterOwner({ chromeApi: h.chromeApi, trust: syntheticTrust, now: () => now,
+    resolver: async request => {
+      requests.push(request.source_revision);
+      return { schema: 'signing-parameter-resolution/v1', keyset: published.keyset, catalog: published.catalog,
+        ...(request.source_revision === available
+          ? { status: 'available', object: published.object } : { status: 'not_published', retry_after_ms: 1000 }) };
+    } });
+  const controller = new AbortController();
+  const signer = createLazyAccountSigner({ storage: new InMemoryIngestionStorage(), creatorAccountId: TRAVERSAL_ACCOUNT,
+    chromeApi: f.chromeApi, signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
+    parameterContext: { signal: controller.signal, assertCurrent() {} },
+    factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
+      { observer: { helper: null }, observationWindowMs: 50 }) });
+  let job = { job_id: 'pending', cursor: 'unchanged' };
+  const prepare = () => prepareSigningDependency({ signer, job, signal: controller.signal,
+    clock: () => now, save: async next => { job = next; } });
+  try {
+    assert.equal(await prepare(), false);
+    assert.equal(job.parameter_wait.needed_revision, RULE.source_revision);
+    signer.pause();
+    await assert.rejects(prepare(), { code: 'operator_paused' });
+    await signer.refreshParameters({ force: true });
+    signer.resume();
+    assert.equal(await prepare(), false);
+    assert.deepEqual(requests, [RULE.source_revision]);
+    assert.equal(f.calls.reads.length, 0);
+    available = 'synthetic-new-document';
+    const next = { ...RULE, source_revision: available };
+    published = await publications(next, { now: TIMESTAMP / 1000, sequence: 2 });
+    now += 1000;
+    assert.equal(await prepare(), false, 'the same document cannot select an alternative');
+    assert.equal(f.calls.reads.length, 0);
+    f.rule = next;
+    f.navigate();
+    now += 1000;
+    assert.equal(await prepare(), true);
+    assert.equal(job.parameter_wait, null);
+    assert.equal(job.cursor, 'unchanged');
+    assert.deepEqual(requests, [RULE.source_revision, RULE.source_revision, RULE.source_revision, available]);
+    assert.equal(f.calls.reads.length, 2, 'only the newly observed revision was proved');
+    assert.equal(f.calls.reloads, 0);
+  } finally { controller.abort(); await owner.close(); }
+});
+
+test('the verified source keeps expiry and compatibility distinct across restart', async () => {
+  const h = chromeStorage(), context = { assertCurrent() {} };
+  let clock = TIMESTAMP;
+  let publication = await publications(RULE, { now: clock / 1000, expiresAt: clock / 1000 + 1 });
+  const make = () => createWorkerParameterOwner({ chromeApi: h.chromeApi, now: () => clock, trust: syntheticTrust,
+    resolver: () => ({ schema: 'signing-parameter-resolution/v1', status: 'available',
+      keyset: publication.keyset, catalog: publication.catalog, object: publication.object }) });
+  let owner = make();
+  await owner.refresh(context, RULE.source_revision);
+  clock += 1000;
+  const source = await owner.source();
+  const expired = error => publicSigningError(error).failure_code === 'parameter_publication_expired';
+  await assert.rejects(source.resolve(RULE.source_revision, { allowFetch: false }),
+    error => error.code === 'parameters_unavailable' && expired(error));
+  await assert.rejects(owner.refresh(context, RULE.source_revision, { force: true }),
+    error => error.neededRevision === RULE.source_revision && expired(error));
+  publication = await publications(RULE, { now: TIMESTAMP / 1000, sequence: 2, engine: 'synthetic-unsupported/v2' });
+  await assert.rejects(owner.refresh(context, RULE.source_revision, { force: true }), { code: 'parameter_engine_unsupported' });
+  await owner.close();
+  owner = make();
+  assert.equal((await owner.source()).status({ revision: RULE.source_revision }).state, 'unsupported_engine');
   await owner.close();
 });
 

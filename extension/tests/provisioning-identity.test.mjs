@@ -37,7 +37,7 @@ for (const order of ['reset-first', 'url-first']) {
     await h.identity.withCaptureContext(h.sender, async (_context, current) => { guard = current; });
     await h.navigate(order);
     assert.equal(h.refreshes.length, 1, 'the fence probes frame zero without complete');
-    assert.deepEqual(h.refreshes[0], [17, { type: 'ofca.capture.control', version: 1, action: 'refresh_identity' }, { frameId: 0 }]);
+    assert.deepEqual(h.refreshes[0], [17, { type: 'ofca.capture.control', version: 2, action: 'refresh_identity' }, { frameId: 0 }]);
     assert.equal(await h.identity.presentedAccountId(), 'synthetic-creator');
     assert.deepEqual(await h.identity.presentedProfile(), { creator_account_id: 'synthetic-creator',
       display_name: 'Synthetic Creator', username: 'synthetic_handle' });
@@ -319,7 +319,7 @@ test('hooked identity responses bind the observed account to the current documen
     bundledSource('../content.js').then((source) => vm.runInContext(source, contentContext)),
   ]);
 
-  dispatchPageMessage({ type: 'ofca.capture.control', version: 1, action: 'resume' });
+  dispatchPageMessage({ type: 'ofca.capture.control', version: 2, action: 'resume' });
   await pageWindow.fetch('/api2/v2/users/me');
   await new Promise((resolve) => setImmediate(resolve));
   const observedPosts = posts.filter(({ message }) => message.type === PROVISIONING_IDENTITY_MESSAGE_TYPE);
@@ -561,7 +561,7 @@ test('a completed loading cycle requests current-document identity without reviv
   h.tabUpdatedListeners[0](CONTENT_SENDER.tab.id, { status: 'complete' });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.tabMessages, Array.from({ length: 2 }, () => [CONTENT_SENDER.tab.id, {
-    type: 'ofca.capture.control', version: 1, action: 'refresh_identity',
+    type: 'ofca.capture.control', version: 2, action: 'refresh_identity',
   }, { frameId: 0 }]));
   assert.equal(await h.bridge.currentAccountId(), null);
   await dispatch(h.internalListeners[0], update('creator-a'), CONTENT_SENDER);

@@ -1,8 +1,9 @@
 import { CHAT_DISPLAY_NAME_ALIASES } from '../capture/normalization.mjs';
+import { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION } from '../capture/envelopes.mjs';
+import { isPassiveObservation } from '../protocol/message-observation.mjs';
 import { rawIngestChange } from '../protocol/read-only-validation.mjs';
 
-export const CAPTURE_MESSAGE_TYPE = 'ofca.capture.observation';
-export const CAPTURE_PROTOCOL_VERSION = '2';
+export { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION };
 
 const OBSERVATION_KEYS = Object.freeze([
   'event_type',
@@ -209,6 +210,7 @@ function mapMessage(observation) {
     || typeof rawText !== 'string'
     || sentAt === null
     || direction === null
+    || (Object.hasOwn(record, 'observation') && !isPassiveObservation(record.observation, messageId))
   ) return null;
   return {
     type: 'message.upsert',
@@ -219,6 +221,7 @@ function mapMessage(observation) {
       text: rawText,
       sent_at: sentAt,
       direction,
+      ...(record.observation ? { observation: structuredClone(record.observation) } : {}),
     },
   };
 }

@@ -34,6 +34,66 @@ function harness({ factory, storage = new InMemoryIngestionStorage(), expectedId
 const packagedRule = JSON.parse(await readFile(new URL('./fixtures/packaged-signing-rule.json', import.meta.url), 'utf8'));
 const request = (signal) => ({ operation: 'identity', parameters: {}, refreshMode: 'allow', signal });
 
+test('pause fences admitted work, aborts construction waiters and leaves unrelated accounts running', async () => {
+  const started = deferred(), released = deferred();
+  let created = 0, paused = 0, resumed = 0, reads = 0, identity = '42';
+  const { signer, lifetime } = harness({ expectedIdentity: () => identity, async factory() {
+    created++;
+    if (created === 1) { started.resolve(); await released.promise; }
+    return {
+      pause() { paused++; },
+      resume() { resumed++; },
+      async read() { return ++reads; },
+    };
+  } });
+  const other = harness({ factory: async () => ({ read: async () => 'independent' }) });
+  const stale = [outcome(signer.read(request())), outcome(signer.read(request()))];
+  await started.promise;
+  signer.pause();
+  assert.equal(await signer.blockedReason(), 'operator_paused');
+  await assert.rejects(signer.prepare(), { code: 'operator_paused' });
+  await assert.rejects(signer.read(request()), { code: 'operator_paused' });
+  assert.equal(await other.signer.read(request()), 'independent');
+  signer.resume();
+  const fresh = signer.read(request());
+  released.resolve();
+  for (const result of await Promise.all(stale)) assert.equal(result.error.code, 'operator_paused');
+  assert.equal(await fresh, 1);
+  assert.deepEqual({ created, paused, resumed }, { created: 2, paused: 1, resumed: 0 });
+  signer.pause(); signer.resume();
+  assert.equal(await signer.read(request()), 2);
+  signer.pause(); identity = '43'; signer.resume();
+  assert.equal(await signer.read(request()), 3);
+  assert.deepEqual({ created, paused, resumed }, { created: 3, paused: 3, resumed: 1 });
+  signer.pause(); lifetime.abort();
+  assert.throws(() => signer.resume(), { name: 'AbortError' });
+});
+
+test('blocked status is provider-local, bounded and never authorizes a read', async () => {
+  let status = { schema: 'browser-signing-status/v1', readiness: { operator_paused: true } };
+  const { signer } = harness({ factory: () => ({ read: async () => true, status: async () => status }) });
+  assert.equal(await signer.blockedReason(), null);
+  await signer.read(request());
+  assert.equal(await signer.blockedReason(), 'operator_paused');
+  status = { schema: 'browser-signing-status/v2', parameters: { state: 'unsupported_engine' },
+    readiness: { supported_rule: true } };
+  assert.equal(await signer.blockedReason(), 'software_update_required');
+  status.readiness.operator_paused = true;
+  assert.equal(await signer.blockedReason(), 'operator_paused');
+  status = { schema: 'browser-signing-status/v2', parameters: { state: 'unavailable' },
+    readiness: { supported_rule: false } };
+  assert.equal(await signer.blockedReason(), null);
+});
+
+test('the installed package distinguishes malformed static input from a future schema', async () => {
+  const fixture = createSignerReleaseFixture({ observeExisting: true });
+  await assert.rejects(fixture.createProvider({ packagedRule: {} }), { code: 'packaged_rule_invalid' });
+  await assert.rejects(fixture.createProvider({ packagedRule: { ...packagedRule, schema: 'local-packaged-signing-rule/v2' } }),
+    { code: 'parameter_engine_unsupported' });
+  assert.equal(fixture.calls.reads.length, 0);
+  assert.equal(fixture.calls.captures.length, 0);
+});
+
 test('runtime supplies the exact bounded decimal platform identity and never gates reads on status metadata', async () => {
   for (const expected of ['42', '9'.repeat(256)]) {
     let observed;

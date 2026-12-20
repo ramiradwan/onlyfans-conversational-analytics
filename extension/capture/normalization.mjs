@@ -1,3 +1,6 @@
+import { normalizeObservedHistory, normalizeObservedMessage } from 'local-authenticated-read-connector/observations';
+import { projectHistory } from './history-observation.mjs';
+
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -107,44 +110,20 @@ export function normalizeChatRecord(record, observedAt) {
   };
 }
 
-/** Reduce a platform message record to the exact canonical message inputs. */
-export function normalizeMessageRecord(
-  record,
-  { contextChatId = null, ownEchoCreatorId = null } = {},
-) {
-  if (!isRecord(record)) return null;
+// This narrow socket-only exception has no directly observed sender. Never
+// manufacture a connector record from the recipient or attach its metadata.
+function ownEcho(record, chatId, creatorId) {
+  if (!creatorId || ['sender_platform_user_id', 'senderPlatformUserId', 'sender_id', 'senderId',
+    'fromUser', 'from_user', 'sender', 'author'].some((key) => Object.hasOwn(record, key))) return null;
+  const recipientId = identifier(firstDefined(record, [
+    ['toUser', 'id'], ['to_user', 'id'], ['recipient', 'id'], ['recipient_id'], ['recipientId'],
+  ]));
+  if (!recipientId || recipientId === creatorId || chatId !== recipientId) return null;
   const messageId = identifier(firstDefined(record, [
     ['message_id'],
     ['messageId'],
     ['id'],
   ]));
-  const chatId = identifier(firstDefined(record, [
-    ['chat_id'],
-    ['chatId'],
-    ['chat', 'id'],
-  ])) ?? identifier(contextChatId);
-  let senderId = identifier(firstDefined(record, [
-    ['sender_platform_user_id'],
-    ['senderPlatformUserId'],
-    ['sender_id'],
-    ['senderId'],
-    ['fromUser', 'id'],
-    ['from_user', 'id'],
-    ['sender', 'id'],
-  ]));
-  let inferredOwnEcho = false;
-  if (senderId === null && identifier(ownEchoCreatorId) !== null
-    && !['sender_platform_user_id', 'senderPlatformUserId', 'sender_id', 'senderId',
-      'fromUser', 'from_user', 'sender', 'author'].some((key) => Object.hasOwn(record, key))) {
-    const recipientId = identifier(firstDefined(record, [
-      ['toUser', 'id'], ['to_user', 'id'], ['recipient', 'id'], ['recipient_id'], ['recipientId'],
-    ]));
-    if (recipientId !== null && recipientId !== identifier(ownEchoCreatorId)
-      && chatId === recipientId) {
-      senderId = identifier(ownEchoCreatorId);
-      inferredOwnEcho = true;
-    }
-  }
   const text = firstDefined(record, [['text'], ['body']]);
   const sentAt = normalizedTimestamp(firstDefined(record, [
     ['sent_at'],
@@ -153,23 +132,92 @@ export function normalizeMessageRecord(
     ['createdAt'],
     ['postedAt'],
   ]));
-  const direction = inferredOwnEcho ? 'outbound' : messageDirection(record, senderId);
-  if (
-    messageId === null
-    || chatId === null
-    || senderId === null
-    || typeof text !== 'string'
-    || sentAt === null
-    || direction === null
-  ) return null;
+  if (messageId === null || typeof text !== 'string' || sentAt === null) return null;
   return {
     message_id: messageId,
     chat_id: chatId,
-    sender_platform_user_id: senderId,
+    sender_platform_user_id: creatorId,
     text,
     sent_at: sentAt,
-    direction,
+    direction: 'outbound',
   };
+}
+
+function passiveRecord(item, row, accountId) {
+  const self = item.sender_platform_user_id === accountId;
+  const direction = row ? row.direction : item.direction ?? (self ? 'outbound' : null);
+  if (row?.conflict || row?.observation.basis === 'unknown' || direction !== (self ? 'outbound' : 'inbound')
+    || !identifier(item.id) || !identifier(item.sender_platform_user_id) || !identifier(item.chat_id)) return null;
+  return {
+    message_id: item.id,
+    chat_id: item.chat_id,
+    sender_platform_user_id: item.sender_platform_user_id,
+    text: item.text,
+    sent_at: item.sent_at,
+    direction,
+    ...(row ? { observation: row.observation } : {}),
+  };
+}
+
+export function normalizeMessageRecord(record, { contextChatId, creatorId, ownEchoCreatorId = null, alias } = {}) {
+  const accountId = identifier(creatorId);
+  const conversationId = identifier(contextChatId);
+  if (!isRecord(record) || !accountId || !conversationId) return null;
+  // An author label alone never established a socket sender in this transport.
+  if (Object.hasOwn(record, 'author') && !['sender_platform_user_id', 'senderPlatformUserId',
+    'sender_id', 'senderId', 'fromUser', 'from_user', 'sender'].some(key => Object.hasOwn(record, key))) return null;
+  if (ownEchoCreatorId === accountId) {
+    const echo = ownEcho(record, conversationId, accountId);
+    if (echo) return echo;
+  }
+  try {
+    const result = normalizeObservedMessage({ accountId, conversationId, record });
+    if (!result) return null;
+    const rows = projectHistory(result.history, [result.data], { source: 'passive-message', accountId, conversationId });
+    const primary = passiveRecord(result.data, rows?.[0], accountId);
+    if (!primary || alias === undefined) return primary;
+    const other = normalizeMessageRecord(alias, { contextChatId, creatorId });
+    if (!other || ['message_id', 'chat_id', 'sender_platform_user_id', 'direction', 'sent_at', 'text']
+      .some(key => primary[key] !== other[key])) return null;
+    const a = primary.observation;
+    const b = other.observation;
+    if (!a || !b) {
+      delete primary.observation;
+      return primary;
+    }
+    // Two representations of one observation must agree. Neither is a
+    // later read capable of enriching a missing value on the other.
+    for (const key of ['media_count', 'is_from_queue', 'changed_at']) {
+      if (a[key] !== b[key]) a[key] = 'conflict';
+    }
+    if (a.reply[0] !== b.reply[0] || a.reply[1] !== b.reply[1]) a.reply = ['conflict'];
+    if (a.basis !== b.basis) a.basis = 'unknown';
+    return primary;
+  } catch {
+    return null;
+  }
+}
+
+// Only qualify a page when its actual request scope is available. Partial
+// responses and opaque native continuations can still supply individual rows.
+export function normalizeMessagePage({ accountId, conversationId, method, url, status, contentType, body }) {
+  if (method !== 'GET' || !isRecord(body) || !conversationId
+    || !(Object.hasOwn(body, 'hasMore') || Object.hasOwn(body, 'next_cursor'))
+    || url.searchParams.has('id')) return null;
+  const query = {};
+  if (url.searchParams.has('limit')) query.limit = Number(url.searchParams.get('limit'));
+  if (url.searchParams.has('offset')) query.cursor = url.searchParams.get('offset');
+  try {
+    const page = normalizeObservedHistory({
+      accountId, parameters: { conversationId, query }, method, url: url.href, status, contentType, body,
+    });
+    // A matched but rejected page must not be reinterpreted one row at a time.
+    if (!page.success) return [];
+    const rows = projectHistory(page.history, page.data.items, { source: 'passive-history', accountId, conversationId });
+    return page.data.items.map((item, index) => passiveRecord(item, rows?.[index], accountId));
+  } catch {
+    return null;
+  }
 }
 
 /** Transient IDs are used only to derive local deduplication tokens; no text is emitted. */

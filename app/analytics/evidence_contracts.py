@@ -69,6 +69,7 @@ class EvidenceContextRequest(ReportRequest):
     reference: ReportEvidenceReference
     before: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
     after: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
+    include_reply: Annotated[bool, Field(strict=True)] = False
 
 
 class EvidenceContextItem(QuestionRecord):
@@ -86,19 +87,27 @@ class ResolvedEvidenceContext(QuestionRecord):
     items: Annotated[tuple[EvidenceContextItem, ...], Field(min_length=1, max_length=11)]
     has_earlier_stored_items: bool
     has_later_stored_items: bool
+    # Reuse an existing row whenever the original is already in the window.
+    reply_to: Annotated[int, Field(strict=True, ge=0, le=10)] | EvidenceContextItem | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def coherent_context(self):
         if self.anchor_index >= len(self.items) or self.items[self.anchor_index].reference != self.reference:
             raise ValueError("evidence_context_anchor_invalid")
+        if isinstance(self.reply_to, int) and (
+                self.reply_to >= len(self.items) or self.reply_to == self.anchor_index):
+            raise ValueError("evidence_context_reply_invalid")
         seen, previous = set(), None
-        for index, item in enumerate(self.items):
+        rows = self.items + ((self.reply_to,) if isinstance(self.reply_to, EvidenceContextItem) else ())
+        for index, item in enumerate(rows):
             ref = item.reference
             if (ref.report_publication != self.reference.report_publication
                     or ref.account_ref != self.reference.account_ref
                     or ref.conversation_ref != self.reference.conversation_ref
                     or ref.source_revision != self.reference.source_revision
-                    or ref.message_ref in seen or (previous is not None and ref.sent_at < previous)):
+                    or ref.message_ref in seen
+                    or (index < len(self.items) and previous is not None and ref.sent_at < previous)):
                 raise ValueError("evidence_context_source_invalid")
             seen.add(ref.message_ref)
             previous = ref.sent_at
