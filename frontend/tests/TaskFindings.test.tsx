@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
 import { AnalyticsClientError } from '../src/analytics';
-import { countLines } from '../src/analytics/findingsCopy';
+import { countingLine, countLines } from '../src/analytics/findingsCopy';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
 import { createFindingsClient, FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { FindingsContractError, parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
@@ -290,6 +290,20 @@ describe('TaskFindings', () => {
     expect(store.getState().result?.category_filter).toBeNull();
   });
 
+  it.each(['normal', 'reading', 'partly', 'paused'])('explains the %s count and reading status from the same control', async scenario => {
+    setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
+    const button = await screen.findByRole('button', { name: 'How this is counted' });
+    const result = store.getState().result!;
+    const basis = countingLine(result, result.tasks[0])!;
+    button.focus();
+    fireEvent.click(button);
+    const dialog = await screen.findByRole('dialog', { name: 'How this is counted' });
+    expect(dialog.textContent).toContain(basis.text);
+    if (basis.status) expect(dialog.textContent).toContain(basis.status);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(button));
+  });
+
   it('updates the reading status after the count and its control on pause and resume', async () => {
     const h = setup({ read: async request => parseGroupedFindings(
       await topicStory(request, request.baseline === replacement ? 'paused' : 'reading'), request,
@@ -453,12 +467,11 @@ describe('TaskFindings', () => {
     const copy = within(card);
     expect(copy.getByRole('heading', { name: 'So far, fans talk most about Example topic' })).toBeTruthy();
     expect(copy.getByRole('button', { name: 'Example topic 50% of messages.' })).toBeTruthy();
-    const visible = copy.getAllByText(/Based on /).filter(node => !node.closest('[aria-hidden="true"]'));
-    expect(visible).toHaveLength(1);
-    expect(visible[0].textContent?.match(/Based on /g)).toHaveLength(1);
-    expect(visible[0].textContent).toContain('Based on 2 of 7 messages from fans.');
-    expect(getComputedStyle(visible[0]).visibility).toBe('visible');
-    expect(copy.getAllByText(/Based on /)).toHaveLength(1);
+    const basis = card.querySelector('[data-visual="counting-line"]')!;
+    expect(basis.closest('[aria-hidden="true"]')).toBeNull();
+    expect(basis.textContent).toContain('Based on 2 of 7 messages from fans.');
+    expect(getComputedStyle(basis).visibility).toBe('visible');
+    expect(card.textContent?.match(/Based on /g)).toHaveLength(1);
     expect(card.querySelector('[title]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });

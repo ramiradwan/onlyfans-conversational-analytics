@@ -5,6 +5,7 @@ import ChevronRight from '@mui/icons-material/ChevronRight';
 import InfoOutlined from '@mui/icons-material/InfoOutlined';
 import PauseCircleOutline from '@mui/icons-material/PauseCircleOutlined';
 import PersonOutline from '@mui/icons-material/PersonOutlined';
+import PieChartOutline from '@mui/icons-material/PieChartOutlined';
 import Schedule from '@mui/icons-material/Schedule';
 import { Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Popover, Skeleton, Stack,
   ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
@@ -15,7 +16,7 @@ import { useStore } from 'zustand';
 import { LiteralFindings } from './LiteralFindings';
 import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import type { FindingsCategoryFilter, FindingsDirection, FindingsResponse, FindingsTask } from '../../analytics/findingsContract';
-import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countingLine, countLines, dateLine, from, groupSentence, headline,
+import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, countingLine, countLines, dateLine, from, groupSentence, headline,
   labels, messagesSentence, messageTitle, nameOf, notFound, notFoundTitle, openMessage, pageRange, percentLabel,
   rankRows, rowShare, rowTag, rowTrend, shownTask, spokenShare, taskWords, type Topic } from '../../analytics/findingsCopy';
 import type { FindingsScope } from '../../analytics/findingsPublication';
@@ -65,28 +66,48 @@ function CountingLine({ result, task, id, focus }: Scope & { id?: string; focus?
   const titleId = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const line = countingLine(result, task);
-  const Icon = line?.icon === 'pause' ? PauseCircleOutline : line?.icon === 'clock' ? Schedule : InfoOutlined;
+  const Icon = line?.icon === 'pause' ? PauseCircleOutline : line?.icon === 'clock' ? Schedule : PieChartOutline;
   const dates = dateLine(result);
   const comparison = compareNote(result, task);
-  const linkStyle = { display: 'inline-block', verticalAlign: 'baseline', maxWidth: '100%', font: 'inherit' };
-  return <Box sx={grid}>
+  const countId = useId();
+  const basis = !id && task.complete_messages ? countBasis(result.direction, task) : null;
+  const mode = line?.icon === 'pause' ? 'Paused' : line?.icon === 'clock' ? 'Enabled' : 'Partial';
+  const full = task.availability === 'current';
+  const abbreviateAt = (width: number) => ({
+    ['@container (max-width: ' + width + 'rem)']: { fontSize: 0, whiteSpace: 'pre' },
+  });
+  return <Box sx={{ ...grid, containerType: 'inline-size' }}>
     <Typography component="div" variant="body2" data-visual="counting-line" id={id}
-      sx={{ display: 'flex', alignItems: 'start', gap: 1, fontVariantNumeric: 'tabular-nums',
-        color: line?.icon ? 'text.primary' : 'text.secondary' }}>
-      {line?.icon && <Icon aria-hidden sx={{ fontSize: 20 }} />}
-      <Box sx={{ minWidth: 0 }}>
-        {line?.text}{' '}
-        <ButtonBase aria-haspopup="dialog" data-dialog-first={focus || undefined} onClick={event => setAnchor(event.currentTarget)}
-          sx={{ ...linkStyle, textAlign: 'start', textDecoration: 'underline', textUnderlineOffset: '3px',
-            '&::after': { content: '""', position: 'absolute', inset: '-11.5px 0' } }}>{labels.count}</ButtonBase>
-        {line?.status && <Box component="span" sx={{ display: 'block', textWrap: 'balance' }}>{line.status}</Box>}
-      </Box>
+      sx={{ display: 'flex', alignItems: 'center', gap: 1, fontVariantNumeric: 'tabular-nums',
+        color: line?.icon ? 'text.primary' : 'text.secondary',
+        '@container (max-width: 13rem)': { fontSize: '0.75rem', gap: 0.25 } }}>
+      <Box sx={{ flex: 1, minWidth: 0, '& span': { transitionProperty: 'none' } }}>
+        {basis ? <>
+          <Box component="span" sx={abbreviateAt(full ? 20 : 29)}>{basis.lead}</Box>
+          {basis.amount}
+          <Box component="span" sx={full ? undefined : abbreviateAt(19)}>{basis.unit}</Box>
+          <Box component="span" sx={abbreviateAt(full ? 20 : 24)}>{basis.scope}</Box>
+        </> : line?.text}
+      </Box>{' '}
+      <ButtonBase aria-haspopup="dialog" aria-labelledby={countId} data-dialog-first={focus || undefined}
+        onClick={event => setAnchor(event.currentTarget)}
+        sx={{ order: 1, width: 40, height: 40, flex: 'none', borderRadius: '50%', color: 'primary.main', '&:hover': { bgcolor: 'action.hover' } }}>
+        <InfoOutlined aria-hidden sx={{ fontSize: 20 }} />
+        <span hidden id={countId}>{labels.count}</span>
+      </ButtonBase>
+      {line?.icon && <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, width: '4.5rem', typography: 'caption',
+        '@container (max-width: 14rem)': { width: 20 } }}>
+        <Icon aria-hidden sx={{ fontSize: 20 }} />
+        <Box component="span" sx={{ '@container (max-width: 14rem)': visuallyHidden }}>{mode}</Box>
+        {line.status && <Box component="span" sx={visuallyHidden}>{line.status}</Box>}
+      </Box>}
     </Typography>
     <Popover anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
       anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
       slotProps={{ paper: { role: 'dialog', 'aria-labelledby': titleId, sx: { width: '24rem', p: 2.5, overflowWrap: 'anywhere' } } }}>
       <Stack spacing={1.5}>
         <Typography id={titleId} component="h2" variant="h6">{labels.count}</Typography>
+        {line && <Typography variant="body2">{line.text} {line.status}</Typography>}
         {dates && <Typography variant="body2">{dates}</Typography>}
         <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto', gap: 1, m: 0, typography: 'body2' }}>
           {countLines(task).map(item => <Box component="div" key={item.label} sx={{ display: 'contents' }}>
@@ -187,6 +208,13 @@ function AllTopicsDialog({ result, task: initial, selected, choose, close }: Sco
   </Dialog>;
 }
 
+function CardLabel({ text, short }: { text: string; short: string }) {
+  return <>
+    <Box component="span" sx={{ '@container (max-width: 18rem)': { display: 'none' } }}>{text}</Box>
+    <Box component="span" sx={{ display: 'none', '@container (max-width: 18rem)': { display: 'inline' } }}>{short}</Box>
+  </>;
+}
+
 function FindingsCard({ title, first = false, busy = false, updating, 'data-journey-state': journeyState, children, rows }: {
   title: string; first?: boolean; busy?: boolean; updating?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
 }) {
@@ -211,11 +239,16 @@ function FindingsCard({ title, first = false, busy = false, updating, 'data-jour
             <Box role="status" aria-live="polite"><LoadingCaption variant="caption">{labels.checking}</LoadingCaption></Box>
           </Stack>
         </> : <>
-          <Box className="onboarding-surface-head">
+          <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size' }}>
             <OnboardingSpot icon="insights" />
             <Box sx={{ ...grid, minWidth: 0 }}>
-              <Box component="h2" id={titleId} sx={{ ...cell, m: 0, font: 'inherit', letterSpacing: 'inherit', ...(updating && visuallyHidden) }}>{title}</Box>
-              {updating && <Box role="status" sx={{ ...cell, textTransform: 'none' }}><LoadingCaption variant="caption">{labels.checking}</LoadingCaption></Box>}
+              <Box component="h2" id={titleId} aria-label={title} sx={{ ...cell, m: 0, font: 'inherit', letterSpacing: 'inherit',
+                '@container (max-width: 18rem)': { textTransform: 'none', letterSpacing: 'normal' }, ...(updating && visuallyHidden) }}>
+                {first ? <CardLabel text={title} short="First insights" /> : title}
+              </Box>
+              {updating && <Box role="status" sx={{ ...cell, textTransform: 'none' }}>
+                <LoadingCaption variant="caption"><CardLabel text={labels.checking} short="Checking…" /></LoadingCaption>
+              </Box>}
             </Box>
           </Box>
           {children}
@@ -261,10 +294,14 @@ function FindingsSummary({ result, title, first, updating, changing, selected, c
         aria-haspopup="dialog" onClick={() => setOpen(true)}>{words.action}</Button>}
     </Stack>}>
       <Box aria-hidden={changing} inert={changing} sx={changing ? { '&& h3, && [data-visual="counting-line"]': loadingBlock } : {}}>
-        <Box component="h3" className="onboarding-surface-title" data-visual="findings-headline"
-          sx={{ '&&': { mb: 1.5 }, ...(rows.length > 0 && { '@container (max-width: 797px)': {
-            maxWidth: answer.length < 28 ? '8em' : undefined,
-          } }) }}>{answer}</Box>
+        <Box sx={{ ...grid, mb: 1.5 }}>
+          <Box component="h3" className="onboarding-surface-title" data-visual="findings-headline"
+            sx={{ ...cell, ...(rows.length > 0 && answer.length < 28 && { '@container (max-width: 797px)': { maxWidth: '8em' } }) }}>{answer}</Box>
+          {!!rows.length && task.availability !== 'pending' &&
+            <Box className="onboarding-surface-title" data-findings-reserve aria-hidden sx={{ ...cell, visibility: 'hidden' }}>
+              {headline(result, task, true)}
+            </Box>}
+        </Box>
         {countingLine(result, task) && <CountingLine result={result} task={task} />}
       </Box>
     </FindingsCard>

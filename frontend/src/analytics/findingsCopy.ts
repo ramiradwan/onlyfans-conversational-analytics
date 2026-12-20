@@ -67,19 +67,35 @@ export function headline(result: FindingsResponse, task: FindingsTask, pending =
   return (pending ? 'So far, ' + lead.toLowerCase() : lead) + name;
 }
 
-function noun(direction: FindingsDirection, count: number) {
-  return (count === 1 ? 'message' : 'messages') + (direction === 'inbound' ? ' from fans' : direction === 'outbound' ? ' you sent' : '');
+function source(direction: FindingsDirection) {
+  return direction === 'inbound' ? ' from fans' : direction === 'outbound' ? ' you sent' : '';
 }
+function noun(direction: FindingsDirection, count: number) {
+  return (count === 1 ? 'message' : 'messages') + source(direction);
+}
+export function countBasis(direction: FindingsDirection, task: FindingsTask) {
+  const full = task.availability === 'current';
+  const scanning = task.availability === 'pending' && !task.scan_complete;
+  const total = scanning ? task.complete_messages : task.eligible_messages;
+  const unit = total === 1 ? ' message' : ' messages';
+  return {
+    lead: scanning ? 'Based on the ' : 'Based on ',
+    amount: (full || scanning ? '' : n(task.complete_messages) + ' of ') + n(total),
+    unit, scope: source(direction) + (scanning ? ' read so far.' : '.'),
+  };
+}
+
 export function countingLine({ direction, processing_mode }: FindingsResponse, task: FindingsTask) {
   const { availability, complete_messages: c, eligible_messages: e, pending_messages: w } = task;
   const paused = availability === 'pending' && processing_mode === 'paused';
   if (!e && paused) return { text: 'Reading was paused. To continue, go to Settings.', icon: 'pause' };
   if (!e && task.scan_complete) return null;
   const total = n(e) + ' ' + noun(direction, e);
-  if (availability === 'current') return { text: 'Based on ' + total + '.', icon: null };
-  const counted = 'Based on ' + n(c) + ' of ' + total + '.';
+  const basis = countBasis(direction, task);
+  const counted = basis.lead + basis.amount + basis.unit + basis.scope;
+  if (availability === 'current') return { text: counted, icon: null };
   if (availability === 'partial') return { icon: 'info', text: c ? counted : 'None of the ' + total + ' could be read in full.' };
-  const text = c ? task.scan_complete ? counted : 'Based on the ' + n(c) + ' ' + noun(direction, c) + ' read so far.'
+  const text = c ? counted
     : w ? n(w) + ' ' + noun(direction, w) + (w === 1 ? ' is' : ' are') + ' waiting to be read.'
       : paused ? 'No messages have been read in full yet.' : 'Messages are still being found.';
   const status = paused
