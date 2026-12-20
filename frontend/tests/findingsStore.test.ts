@@ -163,7 +163,7 @@ describe('findings store', () => {
     expect(store.getState().result).toBeNull(); await ready();
     expect(store.getState().result?.evidence_page.total).toBe(2);
   });
-  it('aborts stale category reads and source dialogs before accepting a new category', async () => {
+  it('finishes the active page before changing category and aborts stale source dialogs', async () => {
     let resolveRead!: (value: FindingsResponse) => void;
     const read = vi.fn<FindingsClient['read']>().mockImplementationOnce(() => new Promise((done) => { resolveRead = done; }))
       .mockImplementation(async (request) => parseFindings(findingsFilteredResponse(request), request));
@@ -172,8 +172,10 @@ describe('findings store', () => {
     setup({ read, evidence }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     const firstSignal = read.mock.calls[0][1] as AbortSignal;
     store.actions.setContext(baseline, context(), 'all', { task: 'concept_mentions', category_id: 'synthetic-mention' });
-    await ready(); resolveRead(findingsResponse()); await Promise.resolve();
-    expect(firstSignal.aborted).toBe(true);
+    expect(read).toHaveBeenCalledOnce();
+    expect(firstSignal.aborted).toBe(false);
+    resolveRead(findingsResponse()); await ready();
+    expect(read).toHaveBeenCalledTimes(2);
     expect(store.getState().result?.evidence_page.total).toBe(2);
     const reference = store.getState().result!.evidence_page.items[0].reference;
     const pending = store.actions.openSource(reference);
@@ -202,13 +204,15 @@ describe('findings store', () => {
     resolve(findingsResponse()); await Promise.resolve();
     expect(signal.aborted).toBe(true); expect(store.getState().result).toBeNull(); expect(store.getState().source).toBeNull();
   });
-  it('rejects a late generation while retaining the new generation result', async () => {
+  it('finishes the active read before opening a new generation', async () => {
     let resolve!: (value: FindingsResponse) => void;
     const read = vi.fn<FindingsClient['read']>().mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
       .mockImplementation(async (request) => parseFindings(findingsResponse(request), request));
     setup({ read }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    store.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, context(), 'all'); await ready();
-    resolve(findingsResponse()); await Promise.resolve();
+    store.actions.setContext({ ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' }, context(), 'all');
+    expect(read.mock.calls[0][1]?.aborted).toBe(false);
+    resolve(findingsResponse()); await ready();
+    expect(read).toHaveBeenCalledTimes(2);
     expect(store.getState().result?.publication.publication_revision).toBe(3);
   });
   it('discards a late summary after the requested dates change', async () => {
@@ -223,9 +227,9 @@ describe('findings store', () => {
     setup({ read }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     const next = { ...baseline, requested_window: { ...baseline.requested_window, start: '2026-09-19T00:00:00.000Z' } };
     store.actions.setContext(next, context(), 'all');
+    expect(read.mock.calls[0][1]?.aborted).toBe(false);
+    resolve(findingsResponse());
     await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    resolve(findingsResponse()); await Promise.resolve();
-    expect(read.mock.calls[0][1]?.aborted).toBe(true);
     expect(store.getState().result).toBeNull();
     expect(store.getState().firstInsight).toBe(false);
     release(); await ready();

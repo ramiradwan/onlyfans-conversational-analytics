@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
 import { AnalyticsClientError } from '../src/analytics';
-import { countLines } from '../src/analytics/findingsCopy';
+import { countingLine, countLines } from '../src/analytics/findingsCopy';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
 import { createFindingsClient, FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { FindingsContractError, parseFindings, parseGroupedFindings, type FindingsRequest } from '../src/analytics/findingsContract';
@@ -67,6 +67,329 @@ function pricingFinding(request: FindingsRequest) {
 }
 
 describe('TaskFindings', () => {
+  it.each(['ready', 'error'])('uses only one findings slot when the opening read ends in %s', async outcome => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'inbound') {
+        await pending;
+        if (outcome === 'error') throw new FindingsClientError('error', 'Read failed');
+      }
+      return parseFindings(findingsResponse(request), request);
+    });
+    setup({ read });
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const both = screen.getByRole('radio', { name: 'Both' });
+    fireEvent.click(both);
+    expect(both.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+    expect(read.mock.calls[0][1]?.aborted).toBe(false);
+    expect(read).toHaveBeenCalledOnce();
+
+    await act(async () => { finish(); await pending; });
+    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
+    expect(read.mock.calls.map(([request]) => request.direction)).toEqual(['inbound', 'all']);
+    expect(store.getState().result?.processing_mode).toBe('paused');
+    expect(store.getState().firstInsight).toBe(true);
+  });
+
+  it('moves focus on every arrow and reads only the last choice', async () => {
+    let finish!: () => void;
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'inbound') await new Promise<void>(resolve => { finish = resolve; });
+      return parseFindings(findingsResponse(request), request);
+    });
+    setup({ read });
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    screen.getByRole('radio', { name: 'Fans' }).focus();
+    for (const [key, name] of [['ArrowDown', 'You'], ['ArrowUp', 'Fans'], ['ArrowLeft', 'Both'], ['ArrowRight', 'Fans'], ['ArrowDown', 'You']]) {
+      expect(fireEvent.keyDown(document.activeElement!, { key })).toBe(false);
+      expect(document.activeElement).toBe(screen.getByRole('radio', { name, checked: true }));
+      expect(screen.getAllByRole('radio').filter(button => button.tabIndex === 0)).toEqual([document.activeElement]);
+    }
+    expect(read.mock.calls[0][1]?.aborted).toBe(false);
+    finish();
+    await waitFor(() => expect(store.getState().result?.direction).toBe('outbound'));
+    expect(read.mock.calls.map(([request]) => request.direction)).toEqual(['inbound', 'outbound']);
+  });
+
+  it('shows a refresh and hides retained topics when the direction changes', async () => {
+    let finish!: () => void;
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.baseline === replacement && request.direction === 'inbound') {
+        await new Promise<void>(resolve => { finish = resolve; });
+      }
+      return parseFindings(findingsResponse(request), request);
+    });
+    const h = setup({ read });
+    const topics = await screen.findByRole('list', { name: 'Most common topics' });
+    h.rerender(replacement);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(topics.isConnected).toBe(true);
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    expect(topics.isConnected).toBe(false);
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(read.mock.calls[1][1]?.aborted).toBe(false);
+    finish();
+    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+  });
+
+  it('never shows topics from a different direction under the selected label', async () => {
+    setup();
+    await screen.findByRole('list', { name: 'Most common topics' });
+    const fans = store.getState().result;
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
+    act(() => store.setState({ status: 'loading', result: null, retained: fans }));
+    expect(screen.queryByRole('list', { name: 'Most common topics' })).toBeNull();
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+  });
+
+  it('drops the queued choice when the panel closes', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      await pending;
+      return parseFindings(findingsResponse(request), request);
+    });
+    const h = setup({ read });
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    expect(screen.getByRole('radio', { name: 'Both', checked: true })).toBeTruthy();
+    h.rendered.unmount();
+    expect(read.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => { finish(); await pending; });
+    expect(read).toHaveBeenCalledOnce();
+    expect(store.getState().result).toBeNull();
+  });
+
+  it.each(['building', 'error'] as const)('ends the panel at the first %s card until results arrive', async status => {
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'inbound') throw new FindingsClientError(status, '');
+      return parseFindings(findingsResponse(request), request);
+    });
+    setup({ read });
+    await waitFor(() => expect(store.getState().status).toBe(status));
+    expect(screen.queryByText('Phrases in messages')).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    expect(await screen.findByRole('button', { name: 'Show phrases' })).toBeTruthy();
+  });
+
+  it('restores the displayed direction after a failed choice and retries only on request', async () => {
+    let fail = true;
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'all' && fail) throw new FindingsClientError('error', '');
+      return parseFindings(findingsResponse(request), request);
+    });
+    setup({ read });
+    const topics = await screen.findByRole('list', { name: 'Most common topics' });
+    const phrases = screen.getByRole('button', { name: 'Show phrases' });
+    const fans = screen.getByRole('radio', { name: 'Fans' });
+    fans.focus();
+    fireEvent.keyDown(fans, { key: 'ArrowLeft' });
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    expect(screen.getByRole('radio', { checked: true })).toBe(fans);
+    expect(document.activeElement).toBe(fans);
+    expect(screen.getByRole('list', { name: 'Most common topics' })).toBe(topics);
+    expect(screen.getByRole('button', { name: 'Show phrases' })).toBe(phrases);
+    expect(retry.closest('[role="status"]')?.textContent).toContain('Both');
+    expect(read).toHaveBeenCalledTimes(2);
+    fail = false;
+    fireEvent.click(retry);
+    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'all', 'all']);
+  });
+
+  it('restores the summary if a direction fails while a topic is opening', async () => {
+    let finish!: () => void;
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'all') throw new FindingsClientError('error', '');
+      if (request.category_filter) await new Promise<void>(resolve => { finish = resolve; });
+      return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
+    });
+    setup({ read });
+    const topic = await screen.findByRole('button', { name: /^Example topic/ });
+    const summary = store.getState().result;
+    fireEvent.click(topic);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    expect(read).toHaveBeenCalledTimes(2);
+    finish();
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    await screen.findByRole('button', { name: 'Try again' });
+    expect(screen.getByRole('radio', { checked: true }).textContent).toBe('Fans');
+    expect(store.getState().result).toBe(summary);
+    expect(screen.getByRole('button', { name: /^Example topic/ })).toBe(topic);
+    expect(topic.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByRole('heading', { name: /^Messages about/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show phrases' })).toBeTruthy();
+    expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'inbound', 'all']);
+    fireEvent.click(topic);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(4));
+    finish();
+    expect(await screen.findByRole('button', { name: /^Open the message from/ })).toBeTruthy();
+  });
+
+  it('keeps retry next to the switch and out of the way of later controls', async () => {
+    setup({ read: async request => {
+      if (request.direction === 'all') throw new FindingsClientError('error', '');
+      return parseFindings(findingsResponse(request), request);
+    } });
+    const topics = await screen.findByRole('button', { name: 'See all topics' });
+    const group = screen.getByRole('radiogroup', { name: 'Messages from' });
+    const intro = group.closest('[data-reserved-region="findings-intro"]')!;
+    const slot = intro.querySelector('[role="status"]');
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    expect(retry.closest('[role="status"]')).toBe(slot);
+    expect(getComputedStyle(slot!).position).not.toBe('fixed');
+    expect(retry.compareDocumentPosition(topics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('opens phrases for the chosen direction during a findings read', async () => {
+    let finish!: () => void;
+    const { literalApi } = setup({ read: async request => {
+      if (request.direction === 'all') await new Promise<void>(resolve => { finish = resolve; });
+      return parseFindings(findingsResponse(request), request);
+    } });
+    const phrases = await screen.findByRole('button', { name: 'Show phrases' });
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    fireEvent.click(phrases);
+    await waitFor(() => expect(literalApi.read).toHaveBeenCalledOnce());
+    expect(vi.mocked(literalApi.read).mock.calls[0][0].direction).toBe('all');
+    expect(phrases.closest('[inert]')).toBeNull();
+    await screen.findByRole('table', { name: 'Phrases in messages' });
+    expect(store.getState().status).toBe('loading');
+    finish();
+    await waitFor(() => expect(store.getState().status).toBe('ready'));
+    expect(literalApi.read).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Close usable without showing the previous messages during a direction change', async () => {
+    let finish!: () => void;
+    const { api } = setup({ read: vi.fn(async request => {
+      if (request.direction === 'all') await new Promise<void>(resolve => { finish = resolve; });
+      return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
+    }) });
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    await screen.findByRole('button', { name: /^Open the message from/ });
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    await waitFor(() => expect(api.read).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole('button', { name: /^Open the message from/ })).toBeNull();
+    const close = screen.getByRole('button', { name: 'Close messages about Example topic' });
+    expect(close.closest('[inert]')).toBeNull();
+    fireEvent.click(close);
+    expect(screen.queryByRole('heading', { name: /^Messages about/ })).toBeNull();
+    finish();
+    await waitFor(() => expect(api.read).toHaveBeenCalledTimes(4));
+    finish();
+    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
+    expect(store.getState().result?.category_filter).toBeNull();
+  });
+
+  it.each([
+    ['reading', 412, 'Reading'], ['paused', 412, 'Paused'], ['partly', 1180, 'Partly read'],
+  ] as const)('keeps the %s status alongside the count at 320 px with double text', async (scenario, count, word) => {
+    setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
+    const card = await screen.findByRole('region', { name: 'Your first insights are ready' });
+    const line = card.querySelector<HTMLElement>('[data-visual="counting-line"]')!;
+    expect(line.textContent).toContain(formatCount(count) + ' of ' + formatCount(1284));
+    const label = within(line).getByText(word);
+    expect(label.closest('[hidden], [aria-hidden="true"]')).toBeNull();
+    expect(line.textContent).not.toMatch(/Enabled|Partial/i);
+    const rules = Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules));
+    const styles = (element: Element) => rules.filter(rule =>
+      Array.from(element.classList).some(name => rule.cssText.includes('.' + name + ' '))).map(rule => rule.cssText).join(' ');
+    expect(styles(label)).not.toMatch(/clip(-path)?:|display:\s*none|visibility:\s*hidden|font-size:\s*0[; ]/);
+    const icon = label.parentElement!.querySelector('svg')!;
+    expect(styles(icon)).toMatch(/font-size:\s*[\d.]+(?:r?em)\b/);
+    expect(styles(icon)).not.toMatch(/font-size:\s*\d+px/);
+  });
+
+  it.each(['normal', 'reading', 'partly', 'paused'])('explains the %s count and reading status from the same control', async scenario => {
+    setup({ read: async request => parseGroupedFindings(await topicStory(request, scenario), request) }, 'grouped');
+    const button = await screen.findByRole('button', { name: 'How this is counted' });
+    const result = store.getState().result!;
+    const basis = countingLine(result, result.tasks[0])!;
+    button.focus();
+    fireEvent.click(button);
+    const dialog = await screen.findByRole('dialog', { name: 'How this is counted' });
+    expect(dialog.textContent).toContain(basis.text);
+    if (basis.status) expect(dialog.textContent).toContain(basis.status);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(button));
+  });
+
+  it('updates the reading status after the count and its control on pause and resume', async () => {
+    const h = setup({ read: async request => parseGroupedFindings(
+      await topicStory(request, request.baseline === replacement ? 'paused' : 'reading'), request,
+    ) }, 'grouped');
+    const link = await screen.findByRole('button', { name: 'How this is counted' });
+    const row = screen.getByRole('button', { name: /^Custom requests/ });
+    const phrases = screen.getByRole('button', { name: 'Show phrases' });
+    for (const scope of [replacement, baseline]) {
+      h.rerender(scope);
+      await waitFor(() => expect(store.getState().result?.publication.publication_id).toBe(scope.publication_id));
+      const status = screen.getByText(scope === replacement ? /Reading was paused/ : /To pause reading/);
+      expect(link.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.getByRole('button', { name: /^Custom requests/ })).toBe(row);
+      expect(screen.getByRole('button', { name: 'Show phrases' })).toBe(phrases);
+    }
+  });
+
+  it('shows both complete topic names before either is opened', async () => {
+    const prefix = 'Questions about planning a photography session and arranging a booking for ';
+    setup({ read: async request => {
+      const result = await parseGroupedFindings(await topicStory(request, 'tie'), request);
+      result.tasks[0].rows[0].display_label = prefix + 'weekdays';
+      result.tasks[0].rows[1].display_label = prefix + 'weekends';
+      return result;
+    } }, 'grouped');
+    for (const ending of ['weekdays', 'weekends']) {
+      const label = await screen.findByText(prefix + ending);
+      expect(getComputedStyle(label).overflow).not.toBe('hidden');
+      expect(label.closest('button')).toBeTruthy();
+    }
+  });
+
+  it('keeps the accepted topic page when a different direction fails', async () => {
+    const read = vi.fn<FindingsClient['read']>(async request => {
+      if (request.direction === 'outbound' && request.category_filter) throw new FindingsClientError('error', '');
+      return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
+    });
+    setup({ read });
+    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+    const message = await screen.findByRole('button', { name: /^Open the message from/ });
+    const page = store.getState().result;
+    fireEvent.click(screen.getByRole('radio', { name: 'You' }));
+    await screen.findByRole('button', { name: 'Try again' });
+    expect(screen.getByRole('radio', { name: 'Fans', checked: true })).toBeTruthy();
+    expect(store.getState().result).toBe(page);
+    expect(message.isConnected).toBe(true);
+    fireEvent.click(message);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+  });
+
+  it('does not restore a choice from an invalidated publication', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const h = setup({ read: async request => {
+      if (request.direction === 'inbound') return findingsResponse(request);
+      await hold;
+      throw new FindingsClientError('error', '');
+    } });
+    await screen.findByRole('list', { name: 'Most common topics' });
+    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+    h.rerender(replacement);
+    release();
+    await screen.findByText('Insights aren’t available right now.');
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(screen.queryByText('Phrases in messages')).toBeNull();
+  });
+
   it('shows no first value before admitted saved evidence', async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
@@ -76,6 +399,7 @@ describe('TaskFindings', () => {
     } });
     await waitFor(() => expect(store.getState().status).toBe('loading'));
     const loading = screen.getByRole('region', { name: 'Insights', busy: true });
+    expect(screen.queryByText('Phrases in messages')).toBeNull();
     expect(loading.querySelectorAll('.MuiSkeleton-root')).toHaveLength(9);
     expect(within(loading).queryByText('Loading saved text analysis…')).toBeNull();
     expect(within(loading).queryByRole('progressbar')).toBeNull();
@@ -116,6 +440,7 @@ describe('TaskFindings', () => {
     }
     const action = within(card).queryByRole('button', { name: 'See all topics' });
     expect(Boolean(action)).toBe(!['waiting', 'none', 'unread'].includes(scenario));
+    if (scenario === 'waiting') expect(screen.queryByText('Phrases in messages')).toBeNull();
     if (scenario === 'normal') {
       const row = within(card).getByRole('button', { name: 'Custom requests 24% of messages, up from 18%.' });
       expect(getComputedStyle(row.querySelector('[data-visual="finding-bar"]')!).width).toMatch(/^24[.]14/);
@@ -155,18 +480,17 @@ describe('TaskFindings', () => {
   });
 
 
-  it('12 says the basis once and keeps the sizing text out of the accessible card', async () => {
+  it('12 says the basis once without duplicate sizing text', async () => {
     setup();
     const card = await screen.findByRole('region', { name: 'Your first insights are ready' });
     const copy = within(card);
     expect(copy.getByRole('heading', { name: 'So far, fans talk most about Example topic' })).toBeTruthy();
     expect(copy.getByRole('button', { name: 'Example topic 50% of messages.' })).toBeTruthy();
-    const visible = copy.getAllByText(/Based on /).filter(node => !node.closest('[aria-hidden="true"]'));
-    expect(visible).toHaveLength(1);
-    expect(visible[0].textContent?.match(/Based on /g)).toHaveLength(1);
-    expect(visible[0].textContent).toContain('Based on 2 of 7 messages from fans.');
-    expect(getComputedStyle(visible[0]).visibility).toBe('visible');
-    expect(card.querySelectorAll('[data-findings-reserve][aria-hidden="true"]')).toHaveLength(2);
+    const basis = card.querySelector('[data-visual="counting-line"]')!;
+    expect(basis.closest('[aria-hidden="true"]')).toBeNull();
+    expect(basis.textContent).toContain('Based on 2 of 7 messages from fans.');
+    expect(getComputedStyle(basis).visibility).toBe('visible');
+    expect(card.textContent?.match(/Based on /g)).toHaveLength(1);
     expect(card.querySelector('[title]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
@@ -709,7 +1033,7 @@ describe('TaskFindings', () => {
     });
   it('keeps the phrase filter focused across delayed evidence reads', async () => {
     setup();
-    fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
     const button = await screen.findByRole('button', { name: 'Show quotes for item · Row 1' });
     button.focus();
     fireEvent.click(button);
@@ -723,7 +1047,7 @@ describe('TaskFindings', () => {
   it('keeps activated literal reads live across direction and category changes', async () => {
     const { literalApi } = setup();
     expect(literalApi.read).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Show phrases' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item · Row 1' }));
     await screen.findByRole('button', { name: 'Show all quotes' });
     fireEvent.click(screen.getByRole('radio', { name: 'You' }));
