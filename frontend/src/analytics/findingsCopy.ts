@@ -70,10 +70,6 @@ export function headline(result: FindingsResponse, task: FindingsTask, pending =
 function noun(direction: FindingsDirection, count: number) {
   return (count === 1 ? 'message' : 'messages') + (direction === 'inbound' ? ' from fans' : direction === 'outbound' ? ' you sent' : '');
 }
-export function lineReserve(task: FindingsTask) {
-  const total = n(task.eligible_messages);
-  return 'Based on ' + total + ' of ' + total + ' messages from fans.';
-}
 export function countingLine({ direction, processing_mode }: FindingsResponse, task: FindingsTask) {
   const { availability, complete_messages: c, eligible_messages: e, pending_messages: w } = task;
   const paused = availability === 'pending' && processing_mode === 'paused';
@@ -86,8 +82,10 @@ export function countingLine({ direction, processing_mode }: FindingsResponse, t
   const text = c ? task.scan_complete ? counted : 'Based on the ' + n(c) + ' ' + noun(direction, c) + ' read so far.'
     : w ? n(w) + ' ' + noun(direction, w) + (w === 1 ? ' is' : ' are') + ' waiting to be read.'
       : paused ? 'No messages have been read in full yet.' : 'Messages are still being found.';
-  return paused ? { icon: 'pause', text: text + (c ? ' Reading was paused. To read the rest, go to Settings.'
-    : ' Reading was paused. To read them, go to Settings.') } : { icon: 'clock', text };
+  const status = paused
+    ? c ? 'Reading was paused. To read the rest, go to Settings.' : 'Reading was paused. To read them, go to Settings.'
+    : 'Reading was enabled. To pause it, go to Settings.';
+  return { icon: paused ? 'pause' : 'clock', text, status };
 }
 
 const percentage = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 0 });
