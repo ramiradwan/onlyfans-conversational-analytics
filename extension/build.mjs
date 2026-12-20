@@ -589,7 +589,7 @@ export function auditReadOnlyBackground(source) {
   assert.match(
     source,
     new RegExp(`READ_ONLY_CAPABILITIES\\s*=\\s*Object\\.freeze\\(\\[${capabilityList}\\]\\)`),
-    'background.js does not bind the exact read-only capability set',
+    'background.js does not bind the exact read-only configuration capability set',
   );
   assert.match(source, /capabilities:\s*READ_ONLY_CAPABILITIES/);
   assert.match(source, /capabilities:\s*this\.capabilities/);

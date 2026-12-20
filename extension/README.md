@@ -43,7 +43,7 @@ Use Node 22.18 or a newer supported version. From this directory, install with `
 
 - `npm test` runs strict type checking, lint and the test suite. Remove each converted module from `qualification/legacy-sources.json`.
 - `npm run check:architecture` checks import direction and cycles. Extension pages import message names from `contracts/browser.mts`. The worker decides which pages may send those messages.
-- `npm run build` and `npm run audit` check the six entry graphs and the development artifact. The package audit also checks the ZIP contents.
+- `npm run build` checks the six entry graphs and produces the development artifact. `npm run audit` checks that artifact. The package audit inspects the ZIP contents.
 - `npm run qualify:snapshot` checks reconstruction and bounded frame sizes with 100,000 synthetic messages. `node qualification/preview-writes.mjs` measures the storage traffic from five duplicate observations at the Preview limit.
 
 ## Security boundaries

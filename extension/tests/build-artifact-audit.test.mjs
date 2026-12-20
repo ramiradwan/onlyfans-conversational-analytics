@@ -7,6 +7,7 @@ import {
   auditExecutableSource,
   auditReadOnlyBackground,
   auditBrowserGraph,
+  BROWSER_ENTRIES,
   auditSigningRuleBinding,
   deriveExtensionId,
   signerWrapperSource,
@@ -18,9 +19,10 @@ import {
 
 test('only the reviewed pure connector graph may load on the page', () => {
   const root = 'node_modules/local-authenticated-read-connector/src/';
-  const inputs = ['page-hook.js', root + 'observations.js', root + 'signing/response.js'];
+  const entry = BROWSER_ENTRIES['page-hook.js'];
+  const inputs = [entry, root + 'observations.js', root + 'signing/response.js'];
   auditBrowserGraph('page-hook.js', inputs);
-  assert.throws(() => auditBrowserGraph('page-hook.js', ['page-hook.js']), /omitted the observations parser/);
+  assert.throws(() => auditBrowserGraph('page-hook.js', [entry]), /omitted the observations parser/);
   for (const forbidden of [root + 'signing/index.js', root + 'index.js',
     'packaged-signer-rule:packaged-signer-rule', (root + 'signing/host.js').replaceAll('/', '\\')]) {
     assert.throws(() => auditBrowserGraph('page-hook.js', [...inputs, forbidden]), /passive/);
@@ -144,7 +146,7 @@ test('packaged signing rule grammar rejects extra and missing fields', () => {
   }));
 });
 
-test('read-only background binds exactly four capabilities and rejects mutation channels', () => {
+test('read-only background binds four configuration capabilities and rejects mutation channels', () => {
   const source = `
     const READ_ONLY_CAPABILITIES = Object.freeze([
       'capture.chats',
@@ -152,7 +154,7 @@ test('read-only background binds exactly four capabilities and rejects mutation 
       'capture.presence',
       'history.sync'
     ]);
-    const runtime = { capabilities: READ_ONLY_CAPABILITIES };
+    const configuration = { capabilities: READ_ONLY_CAPABILITIES };
     const hello = { capabilities: this.capabilities };
   `;
   auditReadOnlyBackground(source);
