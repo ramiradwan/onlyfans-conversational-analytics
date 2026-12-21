@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/api/endpoints/companion_session.py app/transport/manager.py extension/runtime/browser-surface.mjs app/security/companion_session_authority.py app/security/analysis_authorization.py app/transport/companion_records.py app/transport/companion_channel.py extension/transport/companion-channel.mjs extension/transport/companion-fragments.mjs extension/runtime/companion-client.mjs -->
+<!-- CODE-VERIFY: app/api/endpoints/companion_session.py app/transport/manager.py extension/runtime/browser-surface.mts app/security/companion_session_authority.py app/security/analysis_authorization.py app/transport/companion_records.py app/transport/companion_channel.py extension/transport/companion-channel.mts extension/transport/companion-fragments.mts extension/runtime/companion-client.mts -->
 
 # Companion session transport
 

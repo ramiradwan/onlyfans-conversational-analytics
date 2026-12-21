@@ -1,5 +1,5 @@
 import type { CanonicalMessage, HistoryReadResult, ReadResult } from 'local-authenticated-read-connector/browser-signing';
-import { projectHistory } from '../capture/history-observation.mjs';
+import { projectHistory } from '../capture/history-observation.mts';
 
 export interface HistoryPageContext {
   observedAt: string;

@@ -5,8 +5,8 @@ import numericVector from './fixtures/signing-parameter-numeric-representation.j
 import { verifyPublisherKeyset, verifyParameterCatalog, verifyParameterObject, decodePublicationBase64url, publicSigningError,
   createVerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
 import { createWorkerParameterOwner, createParameterPersistence, prepareSigningDependency,
-  PARAMETER_STATE_KEY, PARAMETER_ALARM } from '../runtime/signing-parameters.mjs';
-import { createObserverSigningProvider } from '../runtime/observer-signer.mjs';
+  PARAMETER_STATE_KEY, PARAMETER_ALARM } from '../runtime/signing-parameters.mts';
+import { createObserverSigningProvider } from '../runtime/observer-signer.mts';
 import { createSignerReleaseFixture, RULE, TIMESTAMP } from './signer-release-fixture.mjs';
 import { syntheticTrust, publications } from './synthetic-publications.mjs';
 import { AcquisitionAllowance } from '../transport/acquisition-allowance.mts';

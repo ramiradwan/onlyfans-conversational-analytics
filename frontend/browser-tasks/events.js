@@ -1,4 +1,4 @@
-import { exact, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { exact, UUID } from '../../shared/browser-tasks/wire.mts';
 import { parseOnboardingJson } from '../../shared/onboarding/json.mjs';
 
 export const EVENTS_PATH = '/api/v1/browser-tasks/events';

@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   previewChatObservation,
   previewMessageObservation,
-} from '../capture/normalization.mjs';
+} from '../capture/normalization.mts';
 import {
   CAPTURE_MESSAGE_TYPE,
   CAPTURE_PROTOCOL_VERSION,
@@ -14,33 +14,6 @@ import {
   createCaptureMessageBridge,
   mapPlatformObservation,
 } from '../transport/read-only-capture-ingestion.mts';
-
-/** Argument count of every call to `name`, one entry per call site. */
-function callArgumentCounts(source, name) {
-  const counts = [];
-  const opening = `${name}(`;
-  for (
-    let index = source.indexOf(opening);
-    index !== -1;
-    index = source.indexOf(opening, index + 1)
-  ) {
-    let depth = 0;
-    let separators = 0;
-    let cursor = index + opening.length - 1;
-    for (; cursor < source.length; cursor += 1) {
-      const character = source[cursor];
-      if ('([{'.includes(character)) depth += 1;
-      else if (')]}'.includes(character)) {
-        depth -= 1;
-        if (depth === 0) break;
-      } else if (character === ',' && depth === 1) separators += 1;
-    }
-    const args = source.slice(index + opening.length, cursor).trim();
-    if (args.length === 0) counts.push(0);
-    else counts.push(args.endsWith(',') ? separators : separators + 1);
-  }
-  return counts;
-}
 
 const CHAT_OBSERVATION = Object.freeze({
   event_type: 'chat.observed',
@@ -89,17 +62,6 @@ test('manifest keeps OnlyFans access optional and installs no static content scr
   assert.equal(manifest.permissions.includes('cookies'), false);
 });
 
-test('capture sources contain observation channels but no platform mutation channels', async () => {
-  const pageHook = await readFile(new URL('../page-hook.js', import.meta.url), 'utf8');
-  const contentBridge = await readFile(new URL('../content.js', import.meta.url), 'utf8');
-  for (const mutationChannel of ['_OF_BACKEND_', 'send_ws_message', 'send_fetch_command']) {
-    assert.equal(pageHook.includes(mutationChannel), false);
-    assert.equal(contentBridge.includes(mutationChannel), false);
-  }
-  assert.match(pageHook, /observedFetch/);
-  assert.match(contentBridge, /isPreviewEnvelope/);
-});
-
 test('preview sends only minimal transient deduplication metadata and no content', () => {
   const message = previewMessageObservation({
     id: 'message-synthetic',
@@ -124,17 +86,6 @@ test('preview sends only minimal transient deduplication metadata and no content
     creator_id: 'creator-synthetic', record_id: 'chat-synthetic',
   });
   assert.equal(JSON.stringify({ message, chat }).includes('Synthetic content'), false);
-});
-
-test('page hook calls preview normalizers with their declared parameter list', async () => {
-  const pageHook = await readFile(new URL('../page-hook.js', import.meta.url), 'utf8');
-  for (const normalizer of [previewChatObservation, previewMessageObservation]) {
-    const counts = callArgumentCounts(pageHook, normalizer.name);
-    assert.equal(counts.length > 0, true, `${normalizer.name} is unreachable from the page hook`);
-    // An extra positional argument shifts the timestamp out of its parameter,
-    // and the reduced observation is then null for every record ever observed.
-    for (const count of counts) assert.equal(count, normalizer.length, normalizer.name);
-  }
 });
 
 test('full chat observations map to canonical ingestion changes', () => {

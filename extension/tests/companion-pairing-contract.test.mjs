@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GrantTrustError, loadGrantTrustSet } from "../transport/grant-verifier.mjs";
+import { GrantTrustError, loadGrantTrustSet } from "../transport/grant-verifier.mts";
 import {
   MAX_APPLICATION_FRAME,
   MAX_APPLICATION_RECORD_PLAINTEXT,
@@ -27,8 +27,8 @@ import {
   verifyOffer,
   verifyProof,
   verifySessionAuthorization,
-} from "../transport/pairing-contract.mjs";
-import { signPairingProof } from "../runtime/companion-agent-identity.mjs";
+} from "../transport/pairing-contract.mts";
+import { signPairingProof } from "../runtime/companion-agent-identity.mts";
 import {
   authorizationCases,
   confirmCases,

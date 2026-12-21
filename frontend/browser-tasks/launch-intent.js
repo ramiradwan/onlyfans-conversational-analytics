@@ -1,4 +1,4 @@
-import { UUID } from '../../shared/browser-tasks/wire.mjs';
+import { UUID } from '../../shared/browser-tasks/wire.mts';
 
 /** Spend native entry intent before startup; reloads and recovery need an explicit action. */
 export function consumeLaunchIntent(generation, storage = sessionStorage, navigation = performance.getEntriesByType('navigation')) {

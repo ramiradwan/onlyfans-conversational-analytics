@@ -1,5 +1,6 @@
-import { assertOnlyFansTabCanRun, guardMainWorldDispatch } from './read-only-frozen-tab-guard.mjs';
-import { reserveSignerRecovery } from './signer-refresh-budget.mjs';
+import { isRecord } from '../contracts/values.mts';
+import { assertOnlyFansTabCanRun, guardMainWorldDispatch } from './read-only-frozen-tab-guard.mts';
+import { reserveSignerRecovery } from './signer-refresh-budget.mts';
 import { executeTypedReadInPage, publicSigningError } from 'local-authenticated-read-connector/browser-signing';
 
 import type { BrowserSigningStatus, HistoryReadResult, ReadResult, VerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
@@ -11,7 +12,7 @@ import type { ReadOnlyAgentConfigClient } from './read-only-agent-config-client.
 import type { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import type { coordinateAcquisition } from './catchup-coordinator.mts';
 
-interface ParameterContext {
+export interface ParameterContext {
   creatorAccountId: string;
   installationId: string | undefined;
   agentInstallationId: string;
@@ -39,7 +40,7 @@ interface Provider {
   read(request: AcquisitionRead): Promise<ReadResult | HistoryReadResult>;
 }
 
-interface ProviderOptions {
+export interface ProviderOptions {
   creatorAccountId: string;
   chromeApi: typeof chrome;
   persistence: ReturnType<typeof createAccountSigningPersistence>;
@@ -92,10 +93,6 @@ function recovery(error: unknown) {
   if (typeof error === 'object' && error && 'code' in error && error.code === 'companion_recovery_backoff'
     && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number') return { retryAfterMs: error.retryAfterMs };
   return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 // The provider validates its own persisted state. The runtime reads only the

@@ -1,4 +1,4 @@
-import { CAPTURE_LIMITS } from '../capture/limits.mjs';
+import { CAPTURE_LIMITS } from '../capture/limits.mts';
 import type { DeliveryEnvelope, DeliveryInput, DeliveryResult, TransactionGuard } from './ingestion-types.mts';
 
 export const DELIVERY_RECEIPT_SCHEMA = 'ofca-delivery-receipt/v1';

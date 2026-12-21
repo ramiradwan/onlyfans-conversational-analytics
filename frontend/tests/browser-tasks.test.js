@@ -5,7 +5,7 @@ import { BrowserTaskClient } from '../browser-tasks/client.js';
 import { consumeLaunchIntent } from '../browser-tasks/launch-intent.js';
 import { openBrowserTask } from '../onboarding/browser-task.js';
 import { DesktopSetupClient } from '../onboarding/client.js';
-import { helperGeneration, isPayload, isPayloadProjection, isBrowserTaskControl } from '../../shared/browser-tasks/wire.mjs';
+import { helperGeneration, isPayload, isPayloadProjection, isBrowserTaskControl } from '../../shared/browser-tasks/wire.mts';
 import { renderBrowserTask } from '../browser-tasks/view.js';
 import { readFileSync } from 'node:fs';
 const event = () => { const listeners = []; return { listeners, addListener: fn => listeners.push(fn), emit: value => listeners.forEach(fn => fn(value)) }; };

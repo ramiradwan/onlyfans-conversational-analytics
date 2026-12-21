@@ -5,9 +5,11 @@ import test from 'node:test';
 
 import {
   ACTIVATION_EVIDENCE_DATABASE_NAME,
+  ACTIVATION_EVIDENCE_STORE,
   ActivationEvidenceStore,
   validateActivationEnvelopeV2,
-} from '../runtime/activation-evidence.mjs';
+} from '../runtime/activation-evidence.mts';
+import { LegalConsentAuthorization } from '../runtime/legal-consent-authorization.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { emitLegalScenarioEvidence } from './legal-evidence-output.mjs';
 
@@ -87,6 +89,34 @@ async function acceptedPreMode(store, transactionId = INITIAL_TX) {
   const risk = await store.recordRiskAcknowledgment({ transactionId, bindings });
   return { terms, risk };
 }
+
+test('reopened audit preserves unscoped v1 records alongside current records without authorizing them', async () => {
+  const { indexedDb, store } = harness();
+  const { terms, risk } = await acceptedPreMode(store);
+  const choice = {
+    transactionId: INITIAL_TX, eventType: 'initial_activation', selectedMode: 'preview',
+    termsEventId: terms.event_id, riskEventId: risk.event_id, bindings,
+  };
+  const legacy = await store.recordModeChoice(choice);
+  legacy.schema = 'ofca-mode-legal-evidence/v1';
+  delete legacy.authorization_scope;
+  await store.close();
+  const database = indexedDb.databases.get(ACTIVATION_EVIDENCE_DATABASE_NAME);
+  database.stores.get(ACTIVATION_EVIDENCE_STORE).records.set(legacy.record_key, structuredClone(legacy));
+
+  const current = await store.recordModeChoice({
+    ...choice, transactionId: UPGRADE_TX, eventType: 'mode_upgrade', selectedMode: 'full',
+  });
+  await store.close();
+  assert.deepEqual(await store.event(legacy.event_id), legacy);
+  assert.deepEqual(await store.latestModeRecord('preview'), legacy);
+  assert.deepEqual(await store.exportAuditTrail(), [terms, risk, legacy, current]);
+  const authorization = new LegalConsentAuthorization({ evidenceStore: store, bindings: () => bindings });
+  assert.equal(await authorization.recordAuthorizes(legacy.event_id, 'preview'), false);
+  assert.equal(await authorization.recordAuthorizes(current.event_id, 'full'), true);
+  await assert.rejects(store.recordModeChoice(choice), /authorization scope/);
+  assert.deepEqual(await store.event(legacy.event_id), legacy);
+});
 
 test('AE-01 Terms acceptance survives abandonment without fabricating selected_mode', async () => {
   const { store } = harness();

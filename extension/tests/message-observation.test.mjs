@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CAPTURE_PROTOCOL_VERSION, CAPTURE_MESSAGE_TYPE, isCaptureEnvelope } from '../capture/envelopes.mjs';
+import { CAPTURE_PROTOCOL_VERSION, CAPTURE_MESSAGE_TYPE, isCaptureEnvelope } from '../capture/envelopes.mts';
 import { rawMessage } from '../protocol/read-only-validation.mts';
 import { isAgentToBrainMessage } from '../protocol/read-only.mts';
 import { isAgentToBrainMessage as authoringValid } from '../protocol/index.mts';

@@ -5,8 +5,8 @@ import {
   PROVISIONING_IDENTITY_MESSAGE_TYPE,
   PROVISIONING_IDENTITY_STORAGE_KEY,
   createProvisioningIdentityBridge,
-} from '../transport/provisioning-identity.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
+} from '../transport/provisioning-identity.mts';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
 
 const EXTENSION_ID = 'synthetic-extension-id';
 const SENDER = Object.freeze({

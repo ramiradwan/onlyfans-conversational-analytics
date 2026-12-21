@@ -1,9 +1,9 @@
 import { WORKSPACE_MESSAGE_TYPE, BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contracts/browser.mts';
 import { createOnboardingWorkspace } from './onboarding-workspace.mjs';
-import { legalReleaseBindings } from './legal-release-bindings.mjs';
+import { legalReleaseBindings } from './legal-release-bindings.mts';
 import { FULL_REVIEW_INTENT_KEY, fullReviewIntent } from './onboarding-full-intent.mjs';
-import { attachInstalledHelpers } from './browser-task-owner.mjs';
-import { createBrowserTaskEntry, desktopAdopted } from './browser-task-entry.mjs';
+import { attachInstalledHelpers } from './browser-task-owner.mts';
+import { createBrowserTaskEntry, desktopAdopted } from './browser-task-entry.mts';
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 export function productionWorkspaceRoutes(chromeApi) {
@@ -117,6 +117,9 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
       await scope();
       return workspace.fullPresentationIntent(account);
     },
+    /** @param {string} journeyId
+     * @param {{adopt?: boolean, canAdopt?: () => boolean, authorize?: () => Promise<unknown> | void,
+     * reconcile?: boolean, expectedAccountId?: string | undefined}} options */
     async browserTaskContext(journeyId, { adopt = false, canAdopt = () => false, authorize = async () => {},
       reconcile = true, expectedAccountId } = {}) {
       // Without reconciliation this is a pure read. An identity change still reconciles through onAccountChange.

@@ -3,12 +3,12 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
-import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mjs';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
+import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
+import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mts';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
 
 const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
-  await build({ entryPoints: [fileURLToPath(new URL(`../${name}.js`, import.meta.url))],
+  await build({ entryPoints: [fileURLToPath(new URL(`../${name}.mts`, import.meta.url))],
     bundle: true, write: false, format: 'iife', platform: 'browser', target: ['chrome132'],
   })).outputFiles[0].text));
 const flush = async () => { for (let i = 0; i < 12; i += 1) await new Promise(setImmediate); };
@@ -152,7 +152,7 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
     adapter: { async loadBrainBinding() {}, async clearBrainBinding() {} },
     provisioningIdentityBridge: { register() {}, async clearContexts() {} },
     previewMetrics: { async record() {}, async summary() { return {}; }, async clear() {}, async prune() {} },
-    clearLocalData: async () => {}, fetchImpl: async () => ({ ok: true }),
+    clearLocalData: async () => {}, isConnected: () => true,
     activeModeAuthorization: { async authorizeTransition() { return true; }, async authorizeResume() { return true; },
       async reconcileActiveMode() { return authorized; } },
   };

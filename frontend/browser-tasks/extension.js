@@ -1,4 +1,4 @@
-import { PORT, exact, isObservation, isAuthentication, isPairingComparison, isSavedPairing, isPairingCompleted, sameTask } from '../../shared/browser-tasks/wire.mjs';
+import { PORT, exact, isObservation, isAuthentication, isPairingComparison, isSavedPairing, isPairingCompleted, sameTask } from '../../shared/browser-tasks/wire.mts';
 
 /** Only the real Chrome helper imports runtime.connect. Discovery is not absence. */
 export const FOCUS_TIMEOUT_MS = 2000;

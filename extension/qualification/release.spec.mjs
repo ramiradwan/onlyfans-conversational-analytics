@@ -1,7 +1,7 @@
 import { test, expect, chromium } from '@playwright/test';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { UUID } from '../../shared/browser-tasks/wire.mjs';
+import { UUID } from '../../shared/browser-tasks/wire.mts';
 
 async function expectSetup(page, extensionId) {
   const setupPage = `chrome-extension://${extensionId}/setup.html`;

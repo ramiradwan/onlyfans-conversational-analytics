@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { workerEntries, workerFixture } from './worker-fixture.mjs';
-import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
+import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 import { openCreatorAccount } from '../ui/actions.mjs';
 
@@ -27,8 +27,7 @@ test('the task owner routes a creator click without changing settings', async ()
       async get(key) { return { [key]: storage[key] }; }, async set(value) { Object.assign(storage, value); } } } },
       onboarding: { async browserTaskContext() { return { record: null, draft_scope: scope }; },
         async openBrowserTask() { calls.push(['surface', { section: 'access' }]); } },
-      consentController: { async status() { return { consent: { mode: 'full', consent_epoch: 'epoch' }, onlyfans_permission: true }; } },
-      legalActivationController: { async status() { return { configured: true, requires_reauthorization: false }; } },
+      async authorizationSnapshot() { return { consent: { consent: { mode: 'full', consent_epoch: 'epoch' }, onlyfans_permission: true }, legal: { configured: true, requires_reauthorization: false } }; },
       identityBridge: { async currentAccountId() { return null; } }, openCreatorAccount: () => openCreatorAccount(chromeApi) });
     const context = await owner.attach(payload());
     assert.deepEqual(calls, []);

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mjs';
-import { applyControl, browserSurface, createSurfaceReporter } from '../runtime/browser-surface.mjs';
+import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
+import { applyControl, browserSurface, createSurfaceReporter } from '../runtime/browser-surface.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -14,7 +14,8 @@ const SURFACE = { schema: 'ofca-browser-surface/v2', capture: 'paused', site_acc
 function event() { const listeners = []; return { listeners, addListener(fn) { listeners.push(fn); }, removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } }; }
 function area() { const values = {}; return { values, async get(keys) { return Object.fromEntries(keys.filter((k) => Object.hasOwn(values, k)).map((k) => [k, values[k]])); }, async set(update) { Object.assign(values, structuredClone(update)); }, async remove(keys) { for (const k of keys) delete values[k]; } }; }
 
-function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBrowserTaskEnd = null, onBrowserTaskWaiting = null, advertised = true } = {}) {
+function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBrowserTaskEnd = null,
+  onBrowserTaskWaiting = null, readCaptureControlStatus, advertised = true } = {}) {
   let consent = mode, paired = true, time = 1_800_000_000_000;
   const timers = new Set();
   const scheduler = {
@@ -34,7 +35,7 @@ function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBr
     allowsFull: () => consent === 'full',
     allowsControl: () => consent === 'paused',
     onControl: async (action) => { controls.push(action); },
-    onBrowserTask, onBrowserTaskEnd, onBrowserTaskWaiting,
+    onBrowserTask, onBrowserTaskEnd, onBrowserTaskWaiting, readCaptureControlStatus,
     detectedAccountId: async () => ACCOUNT,
     accountDatabaseName: async (id) => `encrypted-account-${id}`,
     storeFactory: async () => pairingStore,
@@ -57,7 +58,7 @@ function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBr
           if (method === 'agent.challenge') return { challenge_id: crypto.randomUUID(), challenge: Buffer.alloc(32, 9).toString('base64url'), session_id: crypto.randomUUID(), expires_at: '2026-09-12T12:00:00Z' };
           if (method === 'agent.authenticate') return { creator_account_id: ACCOUNT, auth_ticket: 'ticket', storage_bootstrap: 'sealed-bootstrap' };
           if (method === 'agent.storage.unseal') return { schema: 'ofca-extension-storage-unlock/v1', creator_account_id: ACCOUNT, credential_kind: 'pairing', auth_ticket: 'ticket', storage_key_base64: STORAGE_KEY };
-          if (['agent.surface.report', 'agent.browser-task.report'].includes(method)) return {};
+          if (['agent.surface.report', 'agent.browser-task.report', 'agent.capture-control.status'].includes(method)) return {};
           throw new Error('test_method_missing');
         },
       };
@@ -291,6 +292,33 @@ test('changed surface meaning fences stale acknowledgments and failed reports', 
   await h.client.ensureControl();
 });
 
+test('a late empty capture status cannot clear a newer acknowledgment on the same channel', async () => {
+  const first = deferred(), sent = deferred();
+  let status = null;
+  const h = harness({
+    readCaptureControlStatus: async () => status,
+    beforeRpc: async (method, params) => {
+      if (method === 'agent.capture-control.status' && params.status === null) {
+        sent.resolve();
+        await first.promise;
+      }
+    },
+  });
+  h.client.reportSurface(SURFACE);
+  const opening = h.client.ensureControl();
+  await sent.promise;
+  status = { capture: 'paused', consent_epoch: crypto.randomUUID(),
+    owner_scope: 'a'.repeat(64), policy_revision: '1', receipt: null };
+  h.client.reportSurface({ ...SURFACE, history_permission: 'granted' });
+  await tick();
+  assert.equal(h.client.controlReady(), true);
+  first.resolve();
+  await opening;
+  assert.equal(h.client.controlReady(), true);
+  h.setMode('off');
+  await h.client.ensureControl();
+});
+
 test('old channel replies cannot acknowledge or clear a replacement control channel', async () => {
   const h = delayedSurfaceHarness();
   h.client.reportSurface(SURFACE);
@@ -370,6 +398,41 @@ test('the reporter reacts to companion session changes and coalesces Full-family
   await tick();
   assert.equal(reads, 1);
   assert.equal(reported.length, 1);
+});
+
+test('the surface reporter discards stale Full reads across pause and exit', async () => {
+  let relevant = true, ensured = 0;
+  const reads = [], reported = [];
+  const reporter = createSurfaceReporter({
+    companion: {
+      reportSurface: surface => reported.push(surface.capture),
+      ensureControl: async () => { ensured++; },
+    },
+    relevant: () => relevant,
+    readState: () => {
+      const read = deferred();
+      reads.push(read);
+      return read.promise;
+    },
+  });
+  reporter.changed();
+  await tick();
+  reporter.changed();
+  reporter.changed();
+  reads[0].resolve({ consent: { consent: { mode: 'full' } } });
+  await tick();
+  assert.equal(reads.length, 2);
+  reads[1].resolve({ consent: { consent: { mode: 'paused', resume_mode: 'full' } } });
+  await tick();
+  assert.deepEqual(reported, ['paused']);
+  reporter.changed();
+  await tick();
+  relevant = false;
+  reporter.changed();
+  reads[2].resolve({ consent: { consent: { mode: 'full' } } });
+  await tick();
+  assert.deepEqual(reported, ['paused']);
+  assert.equal(ensured, 2, 'the current pause opens controls and leaving Full closes them');
 });
 
 test('waiting is advertised only after the end control and reaches its handler only while control is allowed', async () => {

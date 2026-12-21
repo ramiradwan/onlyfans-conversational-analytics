@@ -1,5 +1,5 @@
-import { openPairingStore } from "../runtime/companion-pairing-store.mjs";
-import { loadGrantTrustSet } from "../transport/grant-verifier.mjs";
+import { openPairingStore } from "../runtime/companion-pairing-store.mts";
+import { loadGrantTrustSet } from "../transport/grant-verifier.mts";
 import {
   PairingFailure,
   b64u,
@@ -10,7 +10,7 @@ import {
   proofMessage,
   transcriptOf,
   verifyProof,
-} from "../transport/pairing-contract.mjs";
+} from "../transport/pairing-contract.mts";
 import vector from "../../contracts/companion-pairing-v1/vector.json" with { type: "json" };
 import trustSet from "../../contracts/companion-pairing-v1/trust-set.json" with { type: "json" };
 

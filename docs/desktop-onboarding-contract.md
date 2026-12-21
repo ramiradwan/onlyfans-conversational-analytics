@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/onboarding/coordinator.py app/onboarding/activation.py app/onboarding/ceremonies.py app/onboarding/browser_tasks.py app/onboarding/surface.py app/provisioning/desktop_onboarding.py app/onboarding/runtime.py app/onboarding/readiness.py shared/desktop-onboarding/schema-v2.json shared/browser-tasks/schema.json extension/runtime/browser-surface.mjs frontend/onboarding/ frontend/scripts/setup-isolation.js desktop/src-tauri/src/admission.rs packaging/runtime-files.json -->
+<!-- CODE-VERIFY: app/onboarding/coordinator.py app/onboarding/activation.py app/onboarding/ceremonies.py app/onboarding/browser_tasks.py app/onboarding/surface.py app/provisioning/desktop_onboarding.py app/onboarding/runtime.py app/onboarding/readiness.py shared/desktop-onboarding/schema-v2.json shared/browser-tasks/schema.json extension/runtime/browser-surface.mts frontend/onboarding/ frontend/scripts/setup-isolation.js desktop/src-tauri/src/admission.rs packaging/runtime-files.json -->
 
 # Desktop setup coordination
 

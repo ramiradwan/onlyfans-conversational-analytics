@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import { SYNTHETIC, SyntheticPlatform } from '../../tools/e2e-capture/fixtures/synthetic-platform.mjs';
 import { confirmFullDocument } from '../../tools/visual-capture/page-hook-control-fixture.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
 
 test('the built observer retains one original socket across reinjection and same-account navigation', async ({ context, page }) => {
   const platform = new SyntheticPlatform();

@@ -1,36 +1,36 @@
 import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
-import { createWorkerParameterOwner } from './signing-parameters.mjs';
+import { createWorkerParameterOwner } from './signing-parameters.mts';
 import { openCreatorAccount } from '../ui/actions.mjs';
 import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mjs';
-import { registerDesktopPort } from './desktop-port.mjs';
-import { tabChangeSource } from './tab-change-source.mjs';
-import { createBrowserTaskOwner } from './browser-task-owner.mjs';
-import { createBrowserAuth } from './browser-auth.mjs';
-import { observePopupCreation, observePopupLifecycle, observePopupRemoval, observeSignInStage, stageBegin, stageFlush, stageMark } from './sign-in-timing.mjs';
-import { createPairedBrowserTasks } from './paired-browser-tasks.mjs';
+import { registerDesktopPort } from './desktop-port.mts';
+import { tabChangeSource } from './tab-change-source.mts';
+import { createBrowserTaskOwner } from './browser-task-owner.mts';
+import { createBrowserAuth } from './browser-auth.mts';
+import { observePopupCreation, observePopupLifecycle, observePopupRemoval, observeSignInStage, stageBegin, stageFlush, stageMark } from './sign-in-timing.mts';
+import { createPairedBrowserTasks } from './paired-browser-tasks.mts';
 import { onboardingHostedOrigin } from './onboarding-release-config.mjs';
 import { registerOnboardingWorkspace } from './onboarding-entry.mjs';
 import { retireSetupTransfer } from './setup-transfer-retirement.mjs';
-import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mjs';
-import { createObserverSigningProvider } from './observer-signer.mjs';
-import { createCompanionClient } from './companion-client.mjs';
+import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mts';
+import { createObserverSigningProvider } from './observer-signer.mts';
+import { createCompanionClient } from './companion-client.mts';
 import { CaptureDiagnostics } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
-import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
-import { ConsentController } from './consent-controller.mjs';
-import { PreviewMetricsStore } from './preview-metrics.mjs';
-import { clearExtensionLocalData } from './local-data.mjs';
-import { OperationScope, SerialExecutor } from './operation-scope.mjs';
-import { ActivationEvidenceStore } from './activation-evidence.mjs';
-import { LegalActivationController } from './legal-activation-controller.mjs';
-import { LegalConsentAuthorization } from './legal-consent-authorization.mjs';
-import { legalReleaseBindings } from './legal-release-bindings.mjs';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
+import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
+import { ConsentController } from './consent-controller.mts';
+import { PreviewMetricsStore } from './preview-metrics.mts';
+import { clearExtensionLocalData } from './local-data.mts';
+import { OperationScope, SerialExecutor } from './operation-scope.mts';
+import { ActivationEvidenceStore } from './activation-evidence.mts';
+import { LegalActivationController } from './legal-activation-controller.mts';
+import { LegalConsentAuthorization } from './legal-consent-authorization.mts';
+import { legalReleaseBindings } from './legal-release-bindings.mts';
 import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import type { RuntimeOptions } from '../transport/read-only-agent-runtime.mts';
 import type { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import type { accountDatabaseName } from '../transport/read-only-indexeddb-ingestion-storage.mts';
-import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mjs';
+import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mts';
 
 interface WorkerVariant {
   createRuntime(options: Omit<RuntimeOptions, 'ingestionStorageFactory' | 'outboxFactory'>): AgentRuntime;
@@ -170,7 +170,7 @@ export function startWorker(variant: WorkerVariant) {
     activationEvidenceStore,
     runtimeSummary,
     hasSavedPairing: () => companionClient.hasSavedPairing(),
-    fetchImpl: () => Promise.resolve({ ok: companionClient.connected }),
+    isConnected: () => companionClient.connected,
   });
 
   const legalActivationController = new LegalActivationController({
@@ -227,8 +227,7 @@ export function startWorker(variant: WorkerVariant) {
     relevant: () => consentController?.state.mode === 'full'
       || (consentController?.state.mode === 'paused' && consentController.state.resume_mode === 'full'),
     readState: async () => ({
-      consent: await consentController.status(),
-      legal: await Promise.resolve<unknown>(legalActivationController.status()),
+      ...await legalActivationController.authorizationSnapshot(),
       historyErrorCode: agentRuntime.history?.historyErrorCode?.() ?? null,
     }),
   });
@@ -249,8 +248,9 @@ export function startWorker(variant: WorkerVariant) {
   provisioningIdentityBridge.onAccountChange(signalSurfaces);
 
   const browserAuth = createBrowserAuth({ chromeApi: chrome, hostedOrigin: onboardingHostedOrigin, onRemoved: observePopupRemoval, onLifecycle: observePopupLifecycle, onCreated: observePopupCreation, onStage: observeSignInStage });
-  const browserTaskOwner = createBrowserTaskOwner({ chromeApi: chrome, onboarding, consentController,
-    legalActivationController, identityBridge: provisioningIdentityBridge, openCreatorAccount, authentication: browserAuth });
+  const browserTaskOwner = createBrowserTaskOwner({ chromeApi: chrome, onboarding,
+    authorizationSnapshot: () => legalActivationController.authorizationSnapshot(),
+    identityBridge: provisioningIdentityBridge, openCreatorAccount, authentication: browserAuth });
   const pairedBrowserTasks = createPairedBrowserTasks({ owner: browserTaskOwner, authentication: browserAuth });
   const desktopPort = registerDesktopPort({
     chromeApi: chrome,

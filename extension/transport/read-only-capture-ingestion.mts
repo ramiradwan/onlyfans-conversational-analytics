@@ -1,5 +1,6 @@
-import { CHAT_DISPLAY_NAME_ALIASES } from '../capture/normalization.mjs';
-import { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION } from '../capture/envelopes.mjs';
+import { isRecord, hasExactKeys } from '../contracts/values.mts';
+import { CHAT_DISPLAY_NAME_ALIASES } from '../capture/normalization.mts';
+import { CAPTURE_MESSAGE_TYPE, CAPTURE_PROTOCOL_VERSION } from '../capture/envelopes.mts';
 import { isPassiveObservation } from '../protocol/message-observation.mts';
 import { rawIngestChange, type CaptureRule, type RawIngestChange } from '../protocol/read-only-validation.mts';
 
@@ -65,15 +66,6 @@ type Mapping = {
   reason: string;
   eventType: string;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasExactKeys(value: object, expected: readonly string[]) {
-  const keys = Object.keys(value);
-  return keys.length === expected.length && keys.every((key) => expected.includes(key));
-}
 
 function firstDefined(record: Record<string, unknown>, paths: readonly (readonly string[])[]): unknown {
   for (const path of paths) {

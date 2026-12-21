@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mjs';
+import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mts';
 
 const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
 const parse = (value) => JSON.parse(new TextDecoder().decode(value));

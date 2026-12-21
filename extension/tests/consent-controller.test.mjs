@@ -1,10 +1,10 @@
 import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
-import { createConnectionRecovery, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mjs';
+import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
+import { createConnectionRecovery, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 
-import { CONSENT_STORAGE_KEY, CAPTURE_RECEIPT_KEY, ConsentController } from '../runtime/consent-controller.mjs';
+import { CONSENT_STORAGE_KEY, CAPTURE_RECEIPT_KEY, ConsentController } from '../runtime/consent-controller.mts';
 
 function event() {
   const listeners = [];
@@ -138,7 +138,7 @@ function harness({ unregisterFails = false, ...options } = {}) {
       await chromeApi.storage.session.clear();
     },
     activeModeAuthorization,
-    fetchImpl: async () => { throw new Error('not installed'); },
+    isConnected: () => false,
     now: () => new Date('2030-01-08T12:00:00Z'),
     ...options,
   });
@@ -593,12 +593,13 @@ test('binding alarm does not duplicate a startup timer or an in-flight probe', a
 test('periodic recovery requires saved pairing, site access and active Full consent', async () => {
   for (const blockedBy of ['pairing absent', 'pairing unreadable', 'site access', 'pause', 'revoke', 'delete']) {
     const scheduler = manualScheduler();
-    const h = harness({ scheduler, hasSavedPairing: async () => true });
+    let paired = async () => true;
+    const h = harness({ scheduler, hasSavedPairing: () => paired() });
     h.permissionState.onlyFans = true;
     await h.controller.setMode('full');
     for (let attempt = 0; attempt < 9; attempt++) await scheduler.fire();
-    if (blockedBy === 'pairing absent') h.controller.hasSavedPairing = async () => false;
-    if (blockedBy === 'pairing unreadable') h.controller.hasSavedPairing = async () => { throw new Error('unavailable'); };
+    if (blockedBy === 'pairing absent') paired = async () => false;
+    if (blockedBy === 'pairing unreadable') paired = async () => { throw new Error('unavailable'); };
     if (blockedBy === 'site access') h.permissionState.onlyFans = false;
     if (blockedBy === 'pause' || blockedBy === 'revoke') await h.controller.setMode(blockedBy === 'revoke' ? 'revoked' : 'pause');
     if (blockedBy === 'delete') await h.controller.deleteLocalData();
@@ -611,14 +612,15 @@ test('periodic recovery requires saved pairing, site access and active Full cons
 
 test('a consent transition fences an in-flight periodic pairing read', async () => {
   const scheduler = manualScheduler();
-  const h = harness({ scheduler, hasSavedPairing: async () => true });
+  let paired = async () => true;
+  const h = harness({ scheduler, hasSavedPairing: () => paired() });
   h.permissionState.onlyFans = true;
   await h.controller.setMode('full');
   for (let attempt = 0; attempt < 9; attempt++) await scheduler.fire();
   let release, entered;
   const pending = new Promise(resolve => { release = resolve; });
   const started = new Promise(resolve => { entered = resolve; });
-  h.controller.hasSavedPairing = async () => { entered(); await pending; return true; };
+  paired = async () => { entered(); await pending; return true; };
   h.controller.adapter.loadBrainBinding = async () => assert.fail('stale retry cannot connect');
   const retry = reconcileAlarm(h);
   await started;
@@ -681,9 +683,8 @@ for (const change of ['removed', 'created', 'updated', 'replaced']) {
   test(`tab ${change} reports observation changes without a runtime wake`, async () => {
     const h = harness();
     for (const name of ['onRemoved', 'onCreated', 'onUpdated', 'onReplaced']) h.chromeApi.tabs[name] = event();
-    h.controller.state = { mode: 'full' };
-    h.controller.phase = 'full';
-    h.controller.captureScope = { isOpen: true };
+    h.permissionState.onlyFans = true;
+    h.controller.adapter.loadBrainBinding = async () => {};
     h.chromeApi.tabs.sendMessage = async (_id, value) => value.action === 'status'
       ? { mode: 'full', active: true, forwarding: true, ws2_socket_open: true }
       : { document: 'fixture-document', expired: 0, rejected: 0 };
@@ -692,7 +693,8 @@ for (const change of ['removed', 'created', 'updated', 'replaced']) {
     h.controller.runtime.history = { async requestCaptureStateReport() {
       reports.push(await h.controller.captureState());
     } };
-    await h.controller.observer.configure('full');
+    await h.controller.setMode('full');
+    const starts = h.counters.starts;
     assert.equal((await h.controller.captureState()).observing, true);
     h.controller.register();
     if (change === 'removed') h.onlyFansTabs.length = 0;
@@ -707,7 +709,7 @@ for (const change of ['removed', 'created', 'updated', 'replaced']) {
     }
     for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
     assert.equal(reports.length, 1);
-    assert.equal(h.counters.starts, 0);
+    assert.equal(h.counters.starts, starts);
     if (change === 'created') assert.equal(reports[0].tabs.discarded, 1);
     else assert.equal(reports[0].observing, false);
     if (change === 'removed') assert.equal(reports[0].reason, 'no_onlyfans_tab');
@@ -833,4 +835,56 @@ test('delivery projects known history failures and rejects unrecognized diagnost
   assert.equal(delivery.history_error_code, null);
   assert.equal(delivery.startup_error_code, null);
   assert.equal(delivery.transport_state, 'disconnected');
+});
+
+test('status samples the current observer and live connection after pending Preview reads', async () => {
+  let connected = false;
+  let checks = 0;
+  const h = harness({ isConnected: () => { checks++; return connected; } });
+  h.permissionState.onlyFans = true;
+  h.controller.adapter.loadBrainBinding = async () => {};
+  await h.controller.setMode('full');
+  assert.equal((await h.controller.status()).brain_reachable, false);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const summary = h.controller.previewMetrics.summary;
+  h.controller.previewMetrics.summary = async () => {
+    started.resolve();
+    await finish.promise;
+    return summary();
+  };
+  checks = 0;
+  const reading = h.controller.status();
+  await started.promise;
+  assert.equal(checks, 0);
+  connected = true;
+  const accepted = h.controller.observer.observe({
+    type: OBSERVER_STATE_TYPE,
+    status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: true },
+  }, { id: h.chromeApi.runtime.id, tab: { id: 7 }, frameId: 0, url: 'https://onlyfans.com/', documentId: 'document-7' });
+  assert.equal(accepted, true);
+  finish.resolve();
+  const status = await reading;
+  assert.equal(status.brain_reachable, true);
+  assert.equal(status.observer.attachment, 'ready');
+  assert.equal(checks, 1);
+});
+
+test('a changed capture control guard stops the command before mutation or receipt', async () => {
+  const h = harness();
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  const identity = { creator_account_id: 'creator', pairing_id: 'pair' };
+  const initial = await h.controller.captureControlStatus(identity);
+  const command = {
+    operation_id: crypto.randomUUID(), action: 'pause', owner_scope: initial.owner_scope,
+    consent_epoch: initial.consent_epoch, policy_revision: initial.policy_revision,
+  };
+  let checks = 0;
+  await assert.rejects(h.controller.applyCaptureControl(command, identity, () => {
+    if (++checks > 1) throw Error('control changed');
+  }), /control changed/);
+  assert.equal(checks, 2);
+  assert.equal(CAPTURE_RECEIPT_KEY in h.local, false);
+  assert.deepEqual(await h.controller.captureControlStatus(identity), initial);
 });

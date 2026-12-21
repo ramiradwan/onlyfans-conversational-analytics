@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BrowserTaskClient } from '../../frontend/browser-tasks/client.js';
 import { connectExtension, openWaiting } from '../../frontend/browser-tasks/extension.js';
-import { createBrowserAuth } from '../runtime/browser-auth.mjs';
-import { DESKTOP_PORT_NAME, registerDesktopPort } from '../runtime/desktop-port.mjs';
-import { tabChangeSource } from '../runtime/tab-change-source.mjs';
+import { createBrowserAuth } from '../runtime/browser-auth.mts';
+import { DESKTOP_PORT_NAME, registerDesktopPort } from '../runtime/desktop-port.mts';
+import { tabChangeSource } from '../runtime/tab-change-source.mts';
 import { payload, observation } from '../test-fixtures/browser-task.mjs';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
+import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mts';
 import {
   PROVISIONING_IDENTITY_MESSAGE_TYPE,
   PROVISIONING_IDENTITY_VERSION,
-} from '../transport/provisioning-identity.mjs';
+} from '../transport/provisioning-identity.mts';
 
 const EXTENSION_ID = 'synthetic-extension-id';
 const EPOCH_A = '10000000-0000-4000-8000-000000000001';

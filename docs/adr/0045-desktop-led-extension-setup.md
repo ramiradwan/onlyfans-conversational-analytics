@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: extension/runtime/desktop-port.mjs extension/runtime/ui-surfaces.mjs extension/runtime/companion-client.mjs extension/background.mts extension/runtime/worker.mts extension/setup.js extension/ui/surface-client.mjs frontend/src/services/extensionPort.ts frontend/src/components/CompanionPairingControls.tsx app/security/companion_pairing.py app/api/endpoints/companion_pairing.py app/transport/manager.py app/persistence/auth_sql/0018_companion_confirmation_method.sql app/provisioning/provisioning.js app/api/endpoints/companion_session.py extension/transport/companion-channel.mjs extension/runtime/browser-surface.mjs extension/popup.js extension/options.js frontend/src/components/BrowserExtensionControls.tsx -->
+<!-- CODE-VERIFY: extension/runtime/desktop-port.mts extension/runtime/ui-surfaces.mjs extension/runtime/companion-client.mts extension/background.mts extension/runtime/worker.mts extension/setup.js extension/ui/surface-client.mjs frontend/src/services/extensionPort.ts frontend/src/components/CompanionPairingControls.tsx app/security/companion_pairing.py app/api/endpoints/companion_pairing.py app/transport/manager.py app/persistence/auth_sql/0018_companion_confirmation_method.sql app/provisioning/provisioning.js app/api/endpoints/companion_session.py extension/transport/companion-channel.mts extension/runtime/browser-surface.mts extension/popup.js extension/options.js frontend/src/components/BrowserExtensionControls.tsx -->
 
 # ADR 0045: Let the desktop app lead extension setup and controls with pushed state
 
@@ -81,7 +81,7 @@ Affected:
 
 - **protocol-compatibility**: protocol v2 gains the Brain-to-Bridge message `companion.state`, and `agent.state` gains the nullable `browser` field. Their golden fixtures are validated by the Python and Bridge suites; the Agent never receives either.
 - **consent-authorization**: the desktop port can request pages and pairing attempts but not consent, legal, or permission changes. Session controls reach only the consent controller's pause and resume, with its Legal checks. A paused control session carries no capture. Evidence: `extension/tests/desktop-port.test.mjs`, `extension/tests/companion-control.test.mjs`, `tests/test_companion_browser_controls.py`.
-- **release-integrity**: the packaged SQL catalog in `packaging/runtime-files.json` gains migration 0018; the extension package adds `runtime/desktop-port.mjs` with an unchanged manifest.
+- **release-integrity**: the packaged SQL catalog in `packaging/runtime-files.json` gains migration 0018; the extension package adds `runtime/desktop-port.mts` with an unchanged manifest.
 
 Not affected:
 

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
-import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
+import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { CaptureIngestionService } from '../transport/read-only-capture-ingestion.mts';
-import { OperationScope } from '../runtime/operation-scope.mjs';
+import { OperationScope } from '../runtime/operation-scope.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 const epoch = '10000000-0000-4000-8000-000000000001';

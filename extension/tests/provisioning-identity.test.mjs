@@ -4,18 +4,18 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { identityNavigation, tick } from '../test-fixtures/identity-navigation.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
 import { payload } from '../test-fixtures/browser-task.mjs';
 
 import { build } from 'esbuild';
 
-import { createCompanionClient } from '../runtime/companion-client.mjs';
+import { createCompanionClient } from '../runtime/companion-client.mts';
 import {
   PROVISIONING_IDENTITY_MESSAGE_TYPE,
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
   createProvisioningIdentityBridge,
-} from '../transport/provisioning-identity.mjs';
+} from '../transport/provisioning-identity.mts';
 
 test('worker composition can construct the identity bridge before the consent owner', () => {
   const chromeApi = {
@@ -327,8 +327,8 @@ test('hooked identity responses bind the observed account to the current documen
     window: pageWindow,
   });
   await Promise.all([
-    bundledSource('../page-hook.js').then((source) => vm.runInContext(source, pageContext)),
-    bundledSource('../content.js').then((source) => vm.runInContext(source, contentContext)),
+    bundledSource('../page-hook.mts').then((source) => vm.runInContext(source, pageContext)),
+    bundledSource('../content.mts').then((source) => vm.runInContext(source, contentContext)),
   ]);
 
   dispatchPageMessage({ type: 'ofca.capture.control', version: 2, action: 'resume' });

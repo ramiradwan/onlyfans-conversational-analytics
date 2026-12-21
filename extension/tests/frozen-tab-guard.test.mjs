@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   assertOnlyFansTabCanRun,
   guardMainWorldDispatch,
-} from '../transport/read-only-frozen-tab-guard.mjs';
+} from '../transport/read-only-frozen-tab-guard.mts';
 
 function chromeHarness(tab) {
   let dispatched = 0;

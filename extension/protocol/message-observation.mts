@@ -1,3 +1,4 @@
+import { isRecord } from '../contracts/values.mts';
 // The same bounded metadata travels on live changes and snapshot records.
 // Only the passive subset may cross the page boundary.
 const FIELDS = ['v', 'sources', 'basis', 'media_count', 'is_from_queue', 'changed_at', 'reply'];
@@ -20,10 +21,6 @@ export interface MessageObservation {
 
 function member<T extends string>(list: readonly T[], value: unknown): value is T {
   return list.some(item => item === value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isTimestamp(value: unknown) {

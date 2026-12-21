@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
 
-import { normalizeChatRecord } from '../capture/normalization.mjs';
+import { normalizeChatRecord } from '../capture/normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { mergeChat } from '../transport/entity-merge.mts';
 import { normalizeSignerConversation } from '../transport/read-only-signer-normalization.mts';

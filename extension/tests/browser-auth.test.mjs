@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { BROWSER_AUTH_KEY, BROWSER_AUTH_WAITING_KEY, WAITING_PAGE, createBrowserAuth, parseBrowserAuthReturn } from '../runtime/browser-auth.mjs';
+import { BROWSER_AUTH_KEY, BROWSER_AUTH_WAITING_KEY, WAITING_PAGE, createBrowserAuth, parseBrowserAuthReturn } from '../runtime/browser-auth.mts';
 import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
@@ -113,7 +113,7 @@ test('popup lifecycle timing admits only closed labels', async t => {
     close() { this.onclose(); }
   };
   t.after(() => { globalThis.WebSocket = prior; });
-  const { observePopupLifecycle } = await import('../runtime/sign-in-timing.mjs');
+  const { observePopupLifecycle } = await import('../runtime/sign-in-timing.mts');
   assert.equal(typeof observePopupLifecycle, 'function');
   observePopupLifecycle('untrusted-value');
   assert.equal(sockets.length, 0);

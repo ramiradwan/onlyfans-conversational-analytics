@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ConsentController } from '../runtime/consent-controller.mjs';
+import { ConsentController } from '../runtime/consent-controller.mts';
 
 function event() {
   const listeners = [];
@@ -32,12 +32,16 @@ function storageArea(values) {
   };
 }
 
-function harness() {
+function harness(t) {
   const local = {};
   const session = {};
   const registeredScripts = [];
   const permissionState = { onlyFans: true, localService: true, history: true };
   const vaultRequests = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/api/v1/settings/creator-vault')) vaultRequests.push(String(url));
+    return { ok: true };
+  });
   const counters = { starts: 0, suspends: 0 };
   const chromeApi = {
     runtime: {
@@ -116,10 +120,7 @@ function harness() {
       async authorizeResume() { return true; },
       async reconcileActiveMode() { return true; },
     },
-    async fetchImpl(url) {
-      if (String(url).includes('/api/v1/settings/creator-vault')) vaultRequests.push(String(url));
-      return { ok: true };
-    },
+    isConnected: () => true,
     now: () => new Date('2030-01-08T12:00:00Z'),
   });
   return { chromeApi, controller, counters, permissionState, vaultRequests };
@@ -132,8 +133,8 @@ async function enterFull(h) {
   assert.equal(status.consent.mode, 'full');
 }
 
-test('pause leaves Creator Vault lifecycle untouched', async () => {
-  const h = harness();
+test('pause leaves Creator Vault lifecycle untouched', async t => {
+  const h = harness(t);
   await enterFull(h);
 
   await h.controller.setMode('pause');
@@ -145,8 +146,8 @@ test('pause leaves Creator Vault lifecycle untouched', async () => {
   assert.deepEqual(h.vaultRequests, []);
 });
 
-test('Full to Preview leaves Creator Vault lifecycle untouched', async () => {
-  const h = harness();
+test('Full to Preview leaves Creator Vault lifecycle untouched', async t => {
+  const h = harness(t);
   await enterFull(h);
 
   await h.controller.setMode('preview', { evidenceEventId: '70000000-0000-4000-8000-000000000002' });
@@ -158,8 +159,8 @@ test('Full to Preview leaves Creator Vault lifecycle untouched', async () => {
   assert.deepEqual(h.vaultRequests, []);
 });
 
-test('history permission revocation leaves Creator Vault lifecycle untouched', async () => {
-  const h = harness();
+test('history permission revocation leaves Creator Vault lifecycle untouched', async t => {
+  const h = harness(t);
   await enterFull(h);
   assert.equal(h.chromeApi.permissions.onRemoved.listeners.length, 1);
 

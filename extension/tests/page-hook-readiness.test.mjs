@@ -4,22 +4,22 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
-import { CAPTURE_LIMITS } from '../capture/delivery-queue.mjs';
-import { readBoundedJson } from '../capture/bounded-json.mjs';
-import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
-import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
+import { CAPTURE_LIMITS } from '../capture/delivery-queue.mts';
+import { readBoundedJson } from '../capture/bounded-json.mts';
+import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
+import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mts';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
-import { DocumentObserverCoordinator } from '../runtime/document-observer.mjs';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
+import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
 import { statusPresentation } from '../ui/presentation.mjs';
-import { browserSurface } from '../runtime/browser-surface.mjs';
+import { browserSurface } from '../runtime/browser-surface.mts';
 
-const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../page-hook.js', import.meta.url))],
+const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../page-hook.mts', import.meta.url))],
   bundle: true, format: 'iife', platform: 'browser', target: ['chrome132'], write: false,
 })).outputFiles[0].text;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -450,7 +450,15 @@ test('unknown Full identity produces no content and Preview emits only deduplica
   const preview = harness('preview');
   await preview.respond('/api2/v2/users/me', { id: 'creator-a' });
   await preview.respond('/api2/v2/chats', { list: [chat] });
-  assert.equal(preview.posts.length, 1);
+  await preview.respond('/api2/v2/chats/chat-a/messages', { list: [message] });
+  assert.equal(preview.posts.length, 2);
+  assert.deepEqual(preview.posts.map(({ observation }) => [observation.kind, observation.record_id,
+    observation.activity_at, observation.creator_id]), [
+    ['chat', 'chat-a', '2030-01-01T00:00:00.000Z', 'creator-a'],
+    ['message', 'message-a', '2030-01-01T00:00:00.000Z', 'creator-a'],
+  ]);
+  assert.deepEqual(Object.keys(preview.posts[1].observation).sort(),
+    ['activity_at', 'chat_id', 'creator_id', 'direction', 'kind', 'observed_at', 'record_id']);
   assert.deepEqual(Object.keys(preview.posts[0].observation).sort(), ['activity_at', 'creator_id', 'kind', 'observed_at', 'record_id']);
 });
 

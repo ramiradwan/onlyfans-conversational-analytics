@@ -3,7 +3,7 @@
     "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": ["ES2023", "ES2024.String", "DOM", "DOM.Iterable"],
     "types": ["chrome"],
     "strict": true,
     "exactOptionalPropertyTypes": true,

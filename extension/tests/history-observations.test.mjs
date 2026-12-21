@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeMessagePage, normalizeMessageRecord } from '../capture/normalization.mjs';
+import { normalizeMessagePage, normalizeMessageRecord } from '../capture/normalization.mts';
 import { normalizeSignerMessagePage } from '../transport/read-only-signer-normalization.mts';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
 

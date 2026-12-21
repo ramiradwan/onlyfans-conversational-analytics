@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { clearExtensionLocalData } from '../runtime/local-data.mjs';
-import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mjs';
+import { clearExtensionLocalData } from '../runtime/local-data.mts';
+import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mts';
 
 function storageArea(values) {
   return {

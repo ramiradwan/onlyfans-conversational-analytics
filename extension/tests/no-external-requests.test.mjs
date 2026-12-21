@@ -16,8 +16,8 @@ const ORIGINS = new Set(['https://onlyfans.com', 'http://bridge.localhost', 'htt
 // Each network primitive is allowed only where it reaches the extension's own
 // package or Brain's loopback socket. The page hook wraps OnlyFans' own calls.
 const PRIMITIVES = [
-  [/\bfetch\s*\(/u, ['runtime/companion-client', 'ui/surface-client', 'page-hook']],
-  [/XMLHttpRequest/u, ['page-hook']],
+  [/\bfetch\s*\(/u, ['runtime/companion-client', 'ui/surface-client']],
+  [/XMLHttpRequest/u, ['capture/browser-attachment']],
   [/\bnew\s+WebSocket\s*\(/u, ['runtime/customer-journey', 'transport/companion-channel', 'runtime/sign-in-timing']],
   [/EventSource\s*\(/u, []],
   [/sendBeacon/u, []],
@@ -42,7 +42,8 @@ async function sources(directory = ROOT, prefix = '') {
 // Scan both worker variants and copied scripts, including every first-party
 // source actually used by the package, even those outside the extension folder.
 const files = new Map(await sources());
-for (const { sources: inputs } of (await compileBrowserBundles()).values()) {
+const bundles = await compileBrowserBundles();
+for (const { sources: inputs } of bundles.values()) {
   for (const file of inputs) {
     if (file.startsWith('../shared/') && !files.has(file)) {
       files.set(file, await readFile(path.join(ROOT, file), 'utf8'));
@@ -114,5 +115,13 @@ test('no setup-code receive handler or code entry remains', () => {
     assert.equal(text.includes('ofca.setup-transfer.v1'), false, file);
     assert.equal(text.includes('setup-transfer-form'), false, file);
     assert.equal(text.includes('registerSetupTransfer'), false, file);
+  }
+});
+
+test('neither page nor content bundle can route platform mutations', () => {
+  for (const entry of ['page-hook.js', 'content.js']) {
+    for (const file of bundles.get(entry).sources) {
+      assert.doesNotMatch(files.get(file), /_OF_BACKEND_|send_ws_message|send_fetch_command/u, file);
+    }
   }
 });

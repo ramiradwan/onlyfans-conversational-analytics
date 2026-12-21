@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPairedBrowserTasks } from '../runtime/paired-browser-tasks.mjs';
-import { createBrowserAuth } from '../runtime/browser-auth.mjs';
-import { createAuthenticationTaskSession } from '../runtime/authentication-task-session.mjs';
+import { createPairedBrowserTasks } from '../runtime/paired-browser-tasks.mts';
+import { createBrowserAuth } from '../runtime/browser-auth.mts';
+import { createAuthenticationTaskSession } from '../runtime/authentication-task-session.mts';
 import { payload, observation } from '../test-fixtures/browser-task.mjs';
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));

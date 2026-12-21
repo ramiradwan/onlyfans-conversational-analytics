@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
 import { createProvisioningIdentityBridge, PROVISIONING_IDENTITY_STORAGE_KEY,
-  PROVISIONING_IDENTITY_STORAGE_SCHEMA } from '../transport/provisioning-identity.mjs';
+  PROVISIONING_IDENTITY_STORAGE_SCHEMA } from '../transport/provisioning-identity.mts';
 
 const epoch = '10000000-0000-4000-8000-000000000008';
 const stateKey = 'onboarding_workspace_state_v3';

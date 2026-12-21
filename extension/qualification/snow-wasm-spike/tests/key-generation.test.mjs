@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { loadWasm } from './helpers.mjs';
-import { snowKeypairGenerator } from '../../../runtime/companion-agent-identity.mjs';
+import { snowKeypairGenerator } from '../../../runtime/companion-agent-identity.mts';
 
 test('Snow CSPRNG generates independent static keys with matching X25519 public keys', async () => {
   await loadWasm();

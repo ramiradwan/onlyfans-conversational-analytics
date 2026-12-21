@@ -6,20 +6,20 @@ import type { IngestionRows, IngestionStorage, TransactionGuard } from './ingest
 import {
   ENCRYPTION_KEY_CHECK_STORE,
   createEncryptedIndexedDbStorage,
-} from './encrypted-indexeddb-storage.mjs';
-import { scheduleIndexedDbRequests } from './indexeddb-transaction-scheduler.mjs';
+} from './encrypted-indexeddb-storage.mts';
+import { scheduleIndexedDbRequests } from './indexeddb-transaction-scheduler.mts';
 
 export const LEGACY_INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-account-v1';
 export const INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-encrypted-account-v1';
 export const INGESTION_DATABASE_VERSION = 5;
 
-type Protection = 'hmac' | 'clear' | 'history-job';
-interface StoreSpec {
+export type Protection = 'hmac' | 'clear' | 'history-job';
+export interface StoreSpec {
   primaryField: string | null;
   primaryProtection: Protection;
   indexes: Readonly<Record<string, Protection>>;
 }
-type Schema = Readonly<Record<string, StoreSpec>>;
+export type Schema = Readonly<Record<string, StoreSpec>>;
 type StoreLayout<Rows> = {
   [S in keyof Rows]: StoreSpec & {
     primaryField: S extends 'meta' ? null : keyof Rows[S] & string;
@@ -27,6 +27,8 @@ type StoreLayout<Rows> = {
 };
 type KeyRangeFactory = Pick<typeof IDBKeyRange, 'lowerBound'>;
 export type DatabaseFactory = Pick<IDBFactory, 'open'> & { keyRangeFactory?: KeyRangeFactory };
+export type RawTransaction = ReturnType<typeof transactionHandle>;
+export type RawStorage = ReturnType<typeof createRawStorage>;
 type NativeTransaction = IDBTransaction & { __ofca_hold_for_async_work?: () => () => void };
 type StorageMode = 'readonly' | 'readwrite';
 

@@ -34,7 +34,7 @@ def source_receipts(output):
         "app/packaged_entry.py", "app/security/signing-publication-trust.json",
         "app/core/signing-parameter-release.json", "app/security/signing_parameter_publications.py",
         "app/services/signing_parameters.py", "extension/build.mjs",
-        "extension/runtime/companion-client.mjs", "extension/runtime/signing-publication-trust.mjs",
+        "extension/runtime/companion-client.mts", "extension/runtime/signing-publication-trust.mts",
         "packaging/pyinstaller/brain.spec",
     ]
     result = {name: {"source_sha256": digest((ROOT / name).read_bytes()),
@@ -106,11 +106,11 @@ def create_overlay(output: Path, publication_trust: Path, runtime_python: Path):
     replace("extension/build.mjs", PRODUCTION_ORIGIN, FIXTURE_ORIGIN)
     replace("extension/build.mjs", "../contracts/production/grant-profile-v1/trust-set.json",
             "../contracts/grant-profile-v1/keys/trust-set.json")
-    replace("extension/runtime/companion-client.mjs",
+    replace("extension/runtime/companion-client.mts",
             "loadGrantTrustSet(await (await fetch(chromeApi.runtime.getURL('companion-grant-trust.json'))).json())",
             "loadGrantTrustSet(await (await fetch(chromeApi.runtime.getURL('companion-grant-trust.json'))).json(), { allowNonProduction: true })")
     replace("packaging/pyinstaller/brain.spec", "console=False", "console=True")
-    module = output / "extension/runtime/signing-publication-trust.mjs"
+    module = output / "extension/runtime/signing-publication-trust.mts"
     module.write_text('// QUALIFICATION ONLY: public synthetic trust compiled before build.\n'
                       f"export const SIGNING_PUBLICATION_TRUST_B64 = '{base64.b64encode(raw_trust).decode('ascii')}';\n"
                       f"export const SIGNING_PUBLICATION_TRUST_SHA256 = '{trust_hash}';\n"

@@ -4,7 +4,7 @@ import {
   UI_TRANSITION_MESSAGE_TYPE,
   LEGAL_CHOOSE_MODE_MESSAGE_TYPE,
 } from '../contracts/browser.mts';
-import { requiredOriginsForMode } from '../runtime/permission-recovery.mjs';
+import { requiredOriginsForMode } from '../runtime/permission-recovery.mts';
 import { NoticeError, send } from './surface-client.mjs';
 
 export async function requestAnalyticsAccess(mode) {

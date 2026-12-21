@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {
   PREVIEW_MAX_ENTRIES, PREVIEW_METRICS_STORAGE_KEY, PreviewMetricsStore,
-} from '../runtime/preview-metrics.mjs';
+} from '../runtime/preview-metrics.mts';
 
 const now = () => new Date('2030-01-08T12:00:00Z');
 const observation = {
@@ -34,4 +34,5 @@ writes = 0;
 bytes = 0;
 for (let i = 0; i < 5; i++) await store.record(observation);
 assert.deepEqual(await store.summary(), before);
+assert.equal(writes, 0);
 console.log(JSON.stringify({ entries: PREVIEW_MAX_ENTRIES, duplicates: 5, writes, bytes }));

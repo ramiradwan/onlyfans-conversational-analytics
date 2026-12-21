@@ -1,0 +1,534 @@
+import { exact } from '../../shared/browser-tasks/wire.mts';
+import { isReadiness } from './surface-readiness.mts';
+import { createControlDispatch, type ControlCallbacks } from './companion-controls.mts';
+import { createCompanionReports, type ReportSources } from './companion-reporting.mts';
+import {
+  createCompanionAdapters, channelErrorCode, secret, type Connection, type ConnectionOwner,
+} from './companion-adapters.mts';
+import {
+  popupRegistration, ReadinessSuperseded,
+  type PairingOwner, type PairingState, type PairOptions, type Subscriber,
+} from './companion-popup.mts';
+import type { CallControls, CompanionChannel, LoopbackSocket } from '../transport/companion-channel.mts';
+import type { accountDatabaseName } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import type { GrantTrust } from '../transport/grant-verifier.mts';
+import { openPairingStore, type PairingStore } from './companion-pairing-store.mts';
+import { loadPackagedSnow } from './packaged-snow.mts';
+import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-identity.mts';
+import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
+import { parseMessage } from '../transport/pairing-contract.mts';
+import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
+import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
+import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';
+import { PARAMETER_ALARM } from './signing-parameters.mts';
+
+export { PAIRING_PORT_NAME, type PairingOwner, type PairingState, type PairOptions } from './companion-popup.mts';
+
+export interface CompanionOptions extends ControlCallbacks, ReportSources {
+  chromeApi?: typeof chrome;
+  allowsFull: () => boolean;
+  allowsControl?: () => boolean;
+  readinessConsentEpoch?: () => string | null;
+  detectedAccountId: () => Promise<string | null>;
+  accountDatabaseName: typeof accountDatabaseName;
+  storeFactory?: typeof openPairingStore;
+  loadSnow?: typeof loadPackagedSnow;
+  channelFactory?: typeof openCompanionChannel;
+  wireFactory?: typeof openLoopbackSocket;
+  now?: () => number;
+  random?: () => number;
+  scheduler?: Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
+  loadTrust?: () => Promise<GrantTrust>;
+}
+export type CompanionClient = ReturnType<typeof createCompanionClient>;
+type EventRecord = { at: number; event: string };
+type ControlSession = { channel: CompanionChannel; controller: AbortController; openedAt: number };
+
+const INSTALLATION_KEY = 'agent_installation_id';
+const ACTIVE_PARTITION_KEY = 'active_account_partition_v5';
+const ANALYSIS_READINESS_SCHEMA = 'ofca-analysis-readiness/v1';
+const failure = () => new CompanionChannelError();
+function abortable<T>(operation: Promise<T>, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(failure());
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve(operation).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    if (signal.aborted) abort();
+  });
+}
+function validatedAnalysisReadiness(value: unknown) {
+  if (!exact(value, ['schema', 'commercial_authority', 'analysis_admission'])
+    || value.schema !== ANALYSIS_READINESS_SCHEMA
+    || !isReadiness(value)) throw failure();
+  return Object.freeze({
+    commercial_authority: value.commercial_authority,
+    analysis_admission: value.analysis_admission,
+  });
+}
+
+export function createCompanionClient({
+  chromeApi = globalThis.chrome, allowsFull, detectedAccountId,
+  // Paused Full keeps a control-only session so the desktop app can resume it.
+  allowsControl = () => false,
+  readinessConsentEpoch = () => null,
+  accountDatabaseName,
+  storeFactory = openPairingStore, loadSnow = loadPackagedSnow,
+  channelFactory = openCompanionChannel, wireFactory = openLoopbackSocket,
+  now = Date.now, random = Math.random, scheduler,
+  loadTrust = async () => loadGrantTrustSet(await (await fetch(chromeApi.runtime.getURL('companion-grant-trust.json'))).json()),
+  ...callbacks
+}: CompanionOptions) {
+  let storePromise: Promise<PairingStore> | null = null;
+  let trustPromise: Promise<GrantTrust> | undefined;
+  let installationPromise: Promise<string> | null = null;
+  let connecting: Promise<Connection> | null = null, connectingAccount: string | null = null;
+  let connectionAbort: AbortController | null = null, active: Connection | null = null;
+  let generation = 0, pairingAbort: AbortController | null = null;
+  let state: PairingState = { state: 'unpaired', comparison_code: null };
+  const recovery = createConnectionRecovery({ storage: chromeApi.storage.local, now, random });
+  const timers = scheduler ?? globalThis;
+  const subscribers = new Set<Subscriber>();
+  const diagnosticEvents: EventRecord[] = [];
+  const record = (event: string, detail: Record<string, unknown> = {}) => {
+    diagnosticEvents.push({ at: now(), event, ...detail });
+    if (diagnosticEvents.length > 24) diagnosticEvents.shift();
+  };
+  let pairingOwner: PairingOwner | null = null;
+  const store = () => {
+    if (!storePromise) {
+      const opening = Promise.resolve().then(() => storeFactory());
+      storePromise = opening;
+      void opening.catch(() => { if (storePromise === opening) storePromise = null; });
+    }
+    return storePromise;
+  };
+  const trust = () => trustPromise ??= loadTrust();
+  const installationId = () => installationPromise ??= (async () => {
+    const saved = await chromeApi.storage.local.get([INSTALLATION_KEY]);
+    const id = saved[INSTALLATION_KEY] ?? crypto.randomUUID();
+    if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/u.test(id)) throw failure();
+    await chromeApi.storage.local.set({ [INSTALLATION_KEY]: id });
+    return id;
+  })();
+  function announce(next: PairingState) { state = next; for (const notify of subscribers) notify({ ...state }); }
+  function invalidate() {
+    record('invalidate');
+    generation++;
+    closeControl();
+    pairingAbort?.abort();
+    connectionAbort?.abort();
+    if (active && active.stableTimer !== null) timers.clearTimeout(active.stableTimer);
+    active?.channel.close(); active = null;
+    connecting = null;
+  }
+  async function permitted(expected: string | null = null) {
+    if (!allowsFull?.()) throw failure();
+    const account = await detectedAccountId();
+    if (typeof account !== 'string' || !account || (expected !== null && account !== expected)) throw failure();
+    return account;
+  }
+  async function connect(controls: CallControls = {}, requestId?: string, onConnectionStart?: ConnectionOwner) {
+    const controller = new AbortController();
+    const signal = controls.signal ? AbortSignal.any([controller.signal, controls.signal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const connected = await abortable(connectCurrent({ ...controls, signal }, requestId, onConnectionStart), signal);
+      signal.throwIfAborted(); controls.assertCurrent?.();
+      return connected;
+    }
+    catch (error) {
+      record('connect-failed', { reason: safeCompanionCloseReason(channelErrorCode(error)) });
+      throw error;
+    }
+    finally { clearTimeout(timer); }
+  }
+  async function connectCurrent(
+    controls: CallControls & { signal: AbortSignal }, requestId?: string, onConnectionStart?: ConnectionOwner,
+  ): Promise<Connection> {
+    controls.signal?.throwIfAborted(); controls.assertCurrent?.();
+    const accountId = await permitted();
+    controls.signal.throwIfAborted(); controls.assertCurrent?.();
+    if (active && active.accountId !== accountId) invalidate();
+    if (active && !active.channel.closed && active.accountId === accountId) {
+      return active;
+    }
+    if (connecting) {
+      if (connectingAccount !== accountId) { invalidate(); throw failure(); }
+      const connected = await connecting;
+      controls.signal.throwIfAborted(); controls.assertCurrent?.();
+      await permitted(accountId);
+      return connected;
+    }
+    const version = generation;
+    const controller = new AbortController();
+    connectionAbort = controller;
+    onConnectionStart?.(controller);
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    connectingAccount = accountId;
+    const current = () => {
+      controller.signal.throwIfAborted();
+      if (generation !== version || !allowsFull?.()) throw failure();
+    };
+    const handshakeControls = { signal: controller.signal, assertCurrent: current };
+    const operation = (async () => {
+      record('connect-start');
+      // The persisted circuit limits automatic reconnects. A freshly confirmed
+      // pairing is already a single user-owned, deadline-bounded attempt and
+      // must not be rejected by a cooldown earned before a pin existed.
+      if (requestId === undefined) await recovery.reserve();
+      current();
+      const pairingStore = await store();
+      const snow = await loadSnow();
+      current(); await permitted(accountId);
+      const channel = await channelFactory({
+        url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
+        accountId, requestId, trust: await trust(), signal: controller.signal,
+      });
+      try {
+        current(); await permitted(accountId);
+        if (channel.identity.creator_account_id !== accountId) throw failure();
+        const agentInstallationId = await installationId();
+        const authorized = await authenticateChannel(channel, pairingStore, accountId, agentInstallationId, handshakeControls,
+          async () => { current(); await permitted(accountId); });
+        const unlocked = await channel.rpc('agent.storage.unseal', { storage_bootstrap: authorized.storage_bootstrap }, handshakeControls);
+        if (!exact(unlocked, ['schema', 'creator_account_id', 'credential_kind', 'auth_ticket', 'storage_key_base64'])
+          || unlocked.schema !== 'ofca-extension-storage-unlock/v1' || unlocked.creator_account_id !== accountId
+          || (unlocked.credential_kind !== 'pairing' && unlocked.credential_kind !== 'reconnect')
+          || unlocked.auth_ticket !== authorized.auth_ticket || typeof unlocked.storage_key_base64 !== 'string'
+          || !/^[A-Za-z0-9+/]{43}=$/u.test(unlocked.storage_key_base64)
+          || atob(unlocked.storage_key_base64).length !== 32
+          || btoa(atob(unlocked.storage_key_base64)) !== unlocked.storage_key_base64) throw failure();
+        current(); await permitted(accountId);
+        active = { channel, accountId, openedAt: now(), stableTimer: null,
+          authTicket: authorized.auth_ticket, storageKey: unlocked.storage_key_base64,
+          storageBootstrap: authorized.storage_bootstrap, agentInstallationId };
+        const admitted = active;
+        record('connect-admitted');
+        closeControl();
+        attachControls(channel);
+        notifySurfaces();
+        void sendSurface();
+        scheduleStable(admitted);
+        channel.onClose(() => {
+          if (active?.channel !== channel) return;
+          const wasStable = !active.rotationPending && now() - active.openedAt >= CONNECTION_STABLE_MS;
+          const resetOnClose = wasStable && active.stableTimer !== null;
+          record('channel-close', { code: channel.closeCode ?? null,
+            reason: safeCompanionCloseReason(channel.closeReason), wasStable,
+            channel: safeCompanionChannelDiagnostic(channel.closeDiagnostic) });
+          if (active.stableTimer !== null) timers.clearTimeout(active.stableTimer);
+          active = null;
+          notifySurfaces();
+          // Queue the reset before any subsequent reserve; a quiet healthy
+          // connection need not have been polled by an extension UI.
+          if (wasStable) {
+            if (resetOnClose) record('circuit-reset');
+            void recovery.stable().catch(() => undefined);
+          }
+        });
+        return active;
+      } catch { channel.close(); throw failure(); }
+    })();
+    const bounded = abortable(operation, controller.signal);
+    connecting = bounded;
+    try { return await bounded; } finally {
+      clearTimeout(timer);
+      if (connecting === bounded) { connecting = null; connectingAccount = null; connectionAbort = null; }
+    }
+  }
+  function scheduleStable(bound: Connection) {
+    bound.stableTimer = timers.setTimeout(() => {
+      bound.stableTimer = null;
+      if (active !== bound || bound.channel.closed || bound.rotationPending) return;
+      record('circuit-reset');
+      void recovery.stable().catch(() => undefined);
+    }, CONNECTION_STABLE_MS);
+  }
+  // Prove the pinned Agent identity to Brain on a newly opened channel.
+  async function authenticateChannel(
+    channel: CompanionChannel, pairingStore: PairingStore, accountId: string, agentInstallationId: string,
+    controls: CallControls, check: () => void | Promise<void>,
+  ) {
+    const challenge = await channel.rpc('agent.challenge', {}, controls);
+    if (!exact(challenge, ['challenge_id', 'challenge', 'session_id', 'expires_at'])
+      || typeof challenge.challenge_id !== 'string' || challenge.challenge_id.length > 128
+      || typeof challenge.expires_at !== 'string' || challenge.expires_at.length > 40
+      || !Number.isFinite(Date.parse(challenge.expires_at))) throw failure();
+    const signature = await signAgentSessionProof(await pairingStore.identity(), {
+      challenge: challenge.challenge, session_id: challenge.session_id,
+    }, channel.identity, agentInstallationId);
+    await check();
+    const authorized = await channel.rpc('agent.authenticate', { challenge_id: challenge.challenge_id, signature }, controls);
+    if (!exact(authorized, ['creator_account_id', 'auth_ticket', 'storage_bootstrap'])
+      || authorized.creator_account_id !== accountId || !secret(authorized.auth_ticket)
+      || !secret(authorized.storage_bootstrap)) throw failure();
+    return { auth_ticket: authorized.auth_ticket, storage_bootstrap: authorized.storage_bootstrap };
+  }
+
+  const { attachControls, advertise } = createControlDispatch({
+    ...callbacks, allowsFull, allowsControl, controlChannel, notifySurfaces, confirmRevocation,
+  });
+  const { controlReady, reportSurface, sendSurface } = createCompanionReports({
+    ...callbacks, controlChannel, notifySurfaces, advertise,
+  });
+
+  // Brain announces a revocation just before committing it. Forget the pin
+  // only if Brain then closes this session; a failed revocation keeps both sides paired.
+  async function confirmRevocation(channel: CompanionChannel) {
+    const closed = channel.closed || await new Promise((resolve) => {
+      const timer = timers.setTimeout(() => { stop(); resolve(false); }, 3_000);
+      const stop = channel.onClose(() => { timers.clearTimeout(timer); stop(); resolve(true); });
+    });
+    if (!closed) return;
+    await forget(); await revocationListener();
+  }
+  let revocationListener: () => Promise<unknown> = () => Promise.resolve();
+  function controlChannel() {
+    if (active && !active.channel.closed) return active.channel;
+    if (control && !control.channel.closed) return control.channel;
+    return null;
+  }
+  let control: ControlSession | null = null;
+  let controlOpening: Promise<void> | null = null, controlRetryTimer: number | null = null;
+  function closeControl() {
+    if (controlRetryTimer !== null) { timers.clearTimeout(controlRetryTimer); controlRetryTimer = null; }
+    const wasReady = controlReady();
+    const current = control; control = null;
+    current?.controller.abort(); current?.channel.close();
+    if (wasReady && !controlReady()) notifySurfaces();
+  }
+  function scheduleControl(delay: number) {
+    if (controlRetryTimer !== null) return;
+    controlRetryTimer = timers.setTimeout(() => { controlRetryTimer = null; void ensureControl(); }, Math.max(1_000, delay));
+  }
+  // While paused from Full, hold a control-only session: it authenticates the
+  // pinned identity, reports browser state, and accepts controls. It unlocks no
+  // storage, starts no runtime, and carries no activity.
+  function ensureControl() {
+    if (!allowsControl() || allowsFull?.()) { closeControl(); return Promise.resolve(); }
+    if (control || controlOpening || controlRetryTimer !== null) return controlOpening ?? Promise.resolve();
+    const version = generation;
+    const controller = new AbortController();
+    const opening = (async () => {
+      const pairingStore = await store();
+      const saved = await pairingStore.status();
+      const accountId = saved.identity?.creator_account_id;
+      if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
+      await recovery.reserve();
+      const current = () => { if (generation !== version || !allowsControl() || allowsFull?.()) throw failure(); };
+      current();
+      const snow = await loadSnow();
+      const channel = await channelFactory({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
+        accountId, trust: await trust(), signal: controller.signal });
+      try {
+        current();
+        if (channel.identity.creator_account_id !== accountId) throw failure();
+        await authenticateChannel(channel, pairingStore, accountId, await installationId(), { signal: controller.signal }, current);
+        current();
+      } catch { channel.close(); throw failure(); }
+      const opened = { channel, controller, openedAt: now() };
+      control = opened;
+      record('control-admitted');
+      attachControls(channel);
+      channel.onClose(() => {
+        if (control !== opened) return;
+        control = null;
+        record('control-close', { code: channel.closeCode ?? null, reason: channel.closeReason ?? null });
+        if (now() - opened.openedAt >= CONNECTION_STABLE_MS) void recovery.stable().catch(() => undefined);
+        notifySurfaces();
+        if (allowsControl() && !allowsFull?.()) void recovery.retryAfterMs().then(scheduleControl, () => scheduleControl(60_000));
+      });
+      notifySurfaces();
+      await sendSurface();
+    })().catch(async (error: unknown) => {
+      controller.abort();
+      if (!allowsControl() || allowsFull?.() || generation !== version) return;
+      const retry = error && typeof error === 'object' && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number'
+        ? error.retryAfterMs : await recovery.retryAfterMs().catch(() => 60_000);
+      scheduleControl(retry);
+    }).finally(() => { if (controlOpening === opening) controlOpening = null; });
+    controlOpening = opening;
+    return opening;
+  }
+  async function hasSavedPairing() {
+    if (!allowsFull?.()) return false;
+    return (await (await store()).status()).paired === true;
+  }
+  async function status(): Promise<PairingState> {
+    if (!allowsFull?.()) return { state: 'unavailable', comparison_code: null };
+    if (await hasSavedPairing()) return { state: 'paired', comparison_code: null };
+    if (['pairing', 'compare', 'pairing_failed', 'desktop_not_ready'].includes(state.state)) return { ...state };
+    let account = null;
+    try { account = await detectedAccountId(); } catch {}
+    if (typeof account !== 'string' || account.length === 0) {
+      return { state: 'setup_incomplete', comparison_code: null };
+    }
+    return { ...state };
+  }
+  async function analysisReadiness(controls: CallControls = {}) {
+    const epoch = readinessConsentEpoch();
+    const connected = await connect(controls);
+    const assertCurrent = () => {
+      controls.signal?.throwIfAborted(); controls.assertCurrent?.();
+      if (!allowsFull() || readinessConsentEpoch() !== epoch || active !== connected || connected.channel.closed) {
+        throw new ReadinessSuperseded();
+      }
+    };
+    assertCurrent();
+    const reply = await connected.channel.rpc('agent.analysis.readiness', {}, { ...controls, assertCurrent })
+      .then(value => ({ value }), (error: unknown) => ({ error }));
+    assertCurrent();
+    await permitted(connected.accountId).catch(() => { throw new ReadinessSuperseded(); });
+    assertCurrent();
+    if ('error' in reply) throw reply.error;
+    return validatedAnalysisReadiness(reply.value);
+  }
+  async function pair({ signal }: CallControls = {}) {
+    if (pairingAbort !== null) throw failure();
+    const controller = new AbortController();
+    pairingAbort = controller;
+    const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; controller.abort(); }, 300_000);
+    const wait = <T,>(operation: Promise<T>) => abortable(operation, combined);
+    const version = generation;
+    let wire: LoopbackSocket | undefined;
+    let pending: Awaited<ReturnType<PairingStore['begin']>> | undefined;
+    let committed = false, offered = false;
+    const check = async (account: string) => {
+      combined.throwIfAborted();
+      if (generation !== version) throw failure();
+      await permitted(account);
+    };
+    announce({ state: 'pairing', comparison_code: null });
+    try {
+      const account = await wait(permitted());
+      const pairingStore = await wait(store());
+      const snow = await wait(loadSnow());
+      await check(account);
+      pending = await wait(pairingStore.begin({ agentInstallationId: await wait(installationId()),
+        generateNoiseKeypair: snowKeypairGenerator(snow.generateStaticKeypair),
+        deadline: Math.floor(Date.now() / 1000) + 300, signal: combined }));
+      wire = await wait(wireFactory(LOCAL_PAIRING_WS, { text: true, signal: combined }));
+      await wire.send(JSON.stringify(pending.request));
+      const offer = await wire.receive();
+      offered = true;
+      const accepted = await wait(pairingStore.acceptOffer(pending.requestId, offer, {
+        trust: await wait(trust()), detectedAccountId: account, signal: combined,
+      }));
+      await check(account);
+      await wire.send(JSON.stringify(accepted.confirm));
+      announce({ state: 'compare', comparison_code: accepted.comparisonCode });
+      const remaining = Math.max(0, pending.deadline * 1000 - Date.now());
+      const result = parseMessage(await wire.receive(remaining), 'pair.result');
+      if (result.pairing_id !== accepted.confirm.pairing_id || result.outcome !== 'confirmed') throw failure();
+      await check(account);
+      await connect({ signal: combined }, pending.requestId);
+      committed = true;
+      announce({ state: 'paired', comparison_code: null });
+      return { ...state };
+    } catch {
+      // A state refusal before any offer means Brain has no open pairing window.
+      const notReady = !offered && !combined.aborted && wire?.closeReason === 'pairing_state_refused';
+      const cancelled = combined.aborted && !expired;
+      announce({ state: notReady ? 'desktop_not_ready' : cancelled ? 'unpaired' : 'pairing_failed', comparison_code: null });
+      throw failure();
+    } finally {
+      clearTimeout(timer);
+      wire?.close();
+      if (!committed && pending) await (await store()).cancel();
+      if (pairingAbort === controller) pairingAbort = null;
+    }
+  }
+  async function forget() {
+    invalidate();
+    await (await store()).forget();
+    announce({ state: 'unpaired', comparison_code: null });
+  }
+
+  const adapters = createCompanionAdapters({
+    active: () => active, connect, allowsFull, record, recovery, timers, scheduleStable, now,
+  });
+  const { webSocketFactory, configAdapter, saveReconnectAuthTicket } = adapters;
+  const adapter = Object.freeze({
+    invalidate,
+    loadAgentInstallationId: installationId,
+    async loadAgentIdentity() { return { agentInstallationId: await installationId() }; },
+    async loadBrainBinding(controls: CallControls = {}) {
+      const bound = await connect(controls);
+      controls.signal?.throwIfAborted(); controls.assertCurrent?.();
+      const installationId = bound.channel.identity.installation_id;
+      await chromeApi.storage.session.set({ [ACTIVE_PARTITION_KEY]: await accountDatabaseName(bound.accountId, installationId) });
+      controls.signal?.throwIfAborted(); controls.assertCurrent?.();
+      return { creatorAccountId: bound.accountId, installationId, authTicket: bound.authTicket, storageKey: bound.storageKey };
+    },
+    loadReconnectAuthTicket() { return Promise.resolve(null); },
+    saveReconnectAuthTicket,
+    async clearBrainBinding() {
+      await forget();
+      await chromeApi.storage.session.remove([ACTIVE_PARTITION_KEY]);
+      (await store()).close(); storePromise = null; installationPromise = null;
+    },
+    onWake(listener: () => void) {
+      const events = [chromeApi.runtime.onStartup, chromeApi.runtime.onInstalled, chromeApi.runtime.onMessage,
+        chromeApi.tabs?.onUpdated].filter(Boolean);
+      for (const event of events) event.addListener(listener);
+      const alarm = (value: chrome.alarms.Alarm) => { if ([CONNECTION_RECONCILE_ALARM, PARAMETER_ALARM].includes(value?.name)) listener(); };
+      chromeApi.alarms?.onAlarm?.addListener(alarm);
+      void chromeApi.alarms?.create(CONNECTION_RECONCILE_ALARM, { delayInMinutes: 1, periodInMinutes: 1 });
+      return () => { for (const event of events) event.removeListener?.(listener); chromeApi.alarms?.onAlarm?.removeListener?.(alarm); };
+    },
+  });
+
+  // One attempt at a time. Its owner is a setup page port or a desktop port;
+  // closing the owner cancels the attempt it started.
+  async function savedPairing() { return (await store()).savedPairing(); }
+  async function pairFor(owner: PairingOwner, { signal, onPaired = () => Promise.resolve(), replacement = null,
+    authorize = () => Promise.resolve(), assertCurrent = () => {} }: PairOptions = {}) {
+    if (pairingOwner !== null) return false;
+    pairingOwner = owner;
+    try {
+      const existing = await status();
+      if (replacement !== null) {
+        const account = await permitted();
+        const version = generation;
+        await authorize();
+        signal?.throwIfAborted();
+        await permitted(account);
+        if (version !== generation || pairingOwner !== owner) throw failure();
+        const pairingStore = await store();
+        await pairingStore.forget({ expectedToken: replacement, signal, assertCurrent() {
+          assertCurrent();
+          if (version !== generation || pairingOwner !== owner || !allowsFull?.()) throw failure();
+        } });
+        invalidate();
+        announce({ state: 'unpaired', comparison_code: null });
+        await authorize();
+        signal?.throwIfAborted();
+      } else if (existing.state === 'paired') {
+        if ('desktop' in owner && owner.desktop) throw failure();
+        return true;
+      }
+      await pair({ signal }); await onPaired();
+      return true;
+    } finally {
+      if (pairingOwner === owner) pairingOwner = null;
+    }
+  }
+  function cancelFor(owner: PairingOwner) { if (pairingOwner !== null && pairingOwner === owner) pairingAbort?.abort(); }
+  function owns(owner: PairingOwner) { return pairingOwner !== null && pairingOwner === owner; }
+  function subscribe(notify: Subscriber) { subscribers.add(notify); return () => { subscribers.delete(notify); }; }
+  // Tell every open surface to re-read its state. It carries no state itself.
+  function notifySurfaces() { for (const notify of subscribers) notify({ type: 'surface_changed' }); }
+
+  const registerPopup = popupRegistration({
+    chromeApi, owns, desktopAttempt: () => pairingOwner !== null && 'desktop' in pairingOwner && pairingOwner.desktop,
+    controlReady, readinessConsentEpoch, allowsFull, analysisReadiness, subscribe, pairFor, cancelFor, status, forget,
+  });
+  return Object.freeze({ adapter, configAdapter, webSocketFactory, invalidate, pair, forget, hasSavedPairing, status, analysisReadiness, registerPopup,
+    pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, controlReady,
+    onRevoked(listener: () => Promise<unknown>) { revocationListener = listener; },
+    get diagnosticEvents() { return diagnosticEvents.map((entry) => ({ ...entry })); },
+    get credentialRotation() { return adapters.credentialRotation; },
+    get connected() { return active !== null && !active.channel.closed; } });
+}

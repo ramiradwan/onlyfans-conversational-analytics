@@ -48,7 +48,7 @@ The arrows describe the observed invocation order, not a proof that every adjace
 
 ## Collection and first results
 
-Commercial authority, analysis admission and message collection are separate facts. See [desktop readiness](../../app/onboarding/readiness.py), [browser consent](../../extension/runtime/consent-controller.mjs), [history coordinator](../../extension/transport/read-only-history-coordinator.mts) and [canonical coverage](../../app/persistence/history.py).
+Commercial authority, analysis admission and message collection are separate facts. See [desktop readiness](../../app/onboarding/readiness.py), [browser consent](../../extension/runtime/consent-controller.mts), [history coordinator](../../extension/transport/read-only-history-coordinator.mts) and [canonical coverage](../../app/persistence/history.py).
 
 - Passive capture requires the existing effective collection gate and bound account/session. History requires its separate accepted settings, permission and applied configuration. Neither starts solely because a dialog is displayed.
 - The history owner discovers and freezes the inventory before committing conversation coverage evidence. Brain explicitly rejects premature conversation evidence. Retain this ordering and the existing allowance and lease; changing it would require a separately qualified owner/coverage design.

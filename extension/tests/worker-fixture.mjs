@@ -78,7 +78,7 @@ export async function workerFixture(entry, { local = {} } = {}) {
       async clearBrainBinding() {},
       async loadBrainBinding() { throw new Error('Unpaired'); },
     },
-    registerPopup() {}, onRevoked() {}, ensureControl() {}, reportSurface() {},
+    registerPopup() {}, onRevoked() {}, async ensureControl() {}, reportSurface() {},
     async hasSavedPairing() { return false; },
     invalidate() { observations.invalidations += 1; },
     notifySurfaces() { observations.notifications += 1; },

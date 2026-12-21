@@ -123,10 +123,10 @@ export interface IngestionRows {
     | { key: 'signer-refresh-budget'; creator_account_id: string; attempts: number[] };
 }
 
-type StoreName<Rows> = keyof Rows & string;
-type PrimaryKey<Store> = Store extends 'outbox' ? number : string;
-type IndexNames = { messages: 'chat_id'; coverage_evidence: 'last_source_seq'; delivery_receipts: 'expires_at' };
-type IndexKey<Store> = Store extends 'messages' ? string : number;
+export type StoreName<Rows> = keyof Rows & string;
+export type PrimaryKey<Store> = Store extends 'outbox' ? number : string;
+export type IndexNames = { messages: 'chat_id'; coverage_evidence: 'last_source_seq'; delivery_receipts: 'expires_at' };
+export type IndexKey<Store> = Store extends 'messages' ? string : number;
 type PageRow<Rows, S extends keyof Rows> = { key: PrimaryKey<S>; value: Rows[S] };
 
 export interface IngestionTransaction<Rows extends IngestionRows = IngestionRows> {

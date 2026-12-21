@@ -1,5 +1,5 @@
 import { agentHelloMessage } from '../contracts/hello.mts';
-import { LOCAL_SERVICE_WS } from './local-service-endpoints.mjs';
+import { LOCAL_SERVICE_WS } from './local-service-endpoints.mts';
 import {
   READ_ONLY_CAPABILITIES,
   parseAgentToBrainMessage,
