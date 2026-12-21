@@ -66,6 +66,31 @@ def test_late_topic_in_midpoint_minute_has_one_encoding(tmp_path):
         cleanup(f)
 
 
+def test_projection_recomputation_uses_only_its_verified_input_rows(ready, monkeypatch):
+    from app.analytics import query_canonical, summary_buckets
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    store = f.stores.projections
+    expected = store.get(ACCOUNT)
+    scans = []
+    for owner, name in ((summary_buckets, "read"), (query_canonical, "_published_chats")):
+        original = getattr(owner, name)
+
+        def watch(*args, original=original, name=name, **kwargs):
+            scans.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, watch)
+    assert store.published_read(ACCOUNT, lambda value: value) == expected
+    assert scans == []
+    with f.stores.database.transaction() as db:
+        db.execute("DROP TRIGGER analysis_results_once")
+        db.execute("UPDATE analysis_publications SET window_totals='[]' WHERE published=1")
+    with pytest.raises(ValueError, match="analysis_publication_results_invalid"):
+        store.published_read(ACCOUNT, lambda value: value)
+
+
 def test_summary_transfers_one_ordered_metric_array(ready):
     from app.analytics import summary_buckets
     from app.persistence import sqlite_api

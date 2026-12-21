@@ -137,7 +137,8 @@ def _message_inputs(db, generation, account, chat, *, routes_required=True):
             _require(next(routes, None) is None, "analysis_lookup_coverage_invalid")
 
 
-def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, graph, check, decode, header, legacy, inputs):
+def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, graph, check, decode, header, legacy,
+                 inputs, results):
     account, chat = metrics.account_ref, binary(metrics.conversation_ref)
     endpoints = {node.node_id for node in header_nodes}
     messages, delays, retained = [], [], []
@@ -161,7 +162,7 @@ def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, gra
         selection.update(leaf)
         if inputs is not None:
             inputs.extend(leaf)
-        if isinstance(graph, delta.VerifiedGraph):
+        if isinstance(graph, delta.VerifiedGraph) or results is not None:
             retained.append((item, key))
         message = item.enrichment
         _require(message.sent_at > cutoff, "analysis_source_time_invalid")
@@ -193,7 +194,9 @@ def _verify_rows(db, generation, metrics, cutoff, descriptors, header_nodes, gra
         delays.sort()
         _require(versions.middle(db, generation, account, chat, len(delays)) ==
                  (delays[(len(delays)-1)//2], delays[len(delays)//2]), "analysis_median_invalid")
-    if retained:
+    if results is not None:
+        results.add(metrics, retained, header["coverage"], check)
+    elif retained:
         graph.rows[chat] = tuple(retained)
     return messages, len(stored_ranks), versions.header_payload(header, selection)
 
@@ -214,6 +217,11 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         graph.descriptors = descriptors
     legacy = "graph.relationship.v2" not in projection.pipeline_revision
     current = bound is not None
+    results = None
+    if (materialize_projection and current and "window_totals" in bound.keys()
+            and bound["window_totals"] is not None):
+        from app.analytics.publication_results import FullResults
+        results = FullResults(projection.window)
     if current:
         from app.analytics.historical_derivation import published_cutoff
         # A zero basis hides every open interval until activation advances the basis.
@@ -277,7 +285,8 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                                                decode, _check_routes)]
             else:
                 messages, ranks, payload = _verify_rows(
-                    db, generation_id, metrics, cutoff, descriptors, nodes, graph, check, decode, header, legacy, inputs)
+                    db, generation_id, metrics, cutoff, descriptors, nodes, graph, check, decode, header, legacy,
+                    inputs, results)
                 batches = [messages]
                 rank_count += ranks
                 fingerprint.update(payload)
@@ -342,6 +351,9 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         for total, values in zip(confidence, local, strict=True):
             total.update(values)
     _require(block is None, "analysis_generation_coverage_invalid")
+    if results is not None:
+        _require(results.finish(bound) == (bound["window_totals"], bound["reply_index"]),
+                 "analysis_publication_results_invalid")
     creator = build_creator_metrics_from_bound_values(account, metrics_rows)
     _require(projection.creator_metrics == creator and projection.window == creator.window,
              "analysis_creator_metrics_invalid")
@@ -557,7 +569,7 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
             else:
                 _require(results == (owner["window_totals"], owner["reply_index"]),
                          "analysis_publication_results_invalid")
-        elif not building:
+        elif not building and not materialize_projection:
             publication_results.verify(db, owner, projection, check)
     if isinstance(graph, delta.VerifiedGraph):
         values["analysis_proof"] = graph

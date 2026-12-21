@@ -154,25 +154,36 @@ def compute(db, owner, graph, projection, check):
     generation = owner["generation_id"]
     coverage = dict(db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
                                   WHERE generation_id=?""", (generation,)))
-    latest = []
-    window = projection.window
-    totals = WindowTotals(first=window.start, last=window.end)
-    midpoint = window.start + (window.end - window.start) / 2 if window.start else None
-    scores, confidence = defaultdict(Counter), Counter()
+    results = FullResults(projection.window)
     for metric in projection.conversation_metrics:
+        chat = binary(metric.conversation_ref)
+        results.add(metric, graph.rows[chat], coverage[chat], check)
+    return results.finish(owner)
+
+
+class FullResults:
+    """Fold a complete selection one conversation at a time."""
+
+    def __init__(self, window):
+        self.latest = []
+        self.totals = WindowTotals(first=window.start, last=window.end)
+        self.midpoint = window.start + (window.end - window.start) / 2 if window.start else None
+        self.scores, self.confidence = defaultdict(Counter), Counter()
+
+    def add(self, metric, rows, coverage, check):
         check()
         chat = binary(metric.conversation_ref)
-        rows = graph.rows[chat]
-        latest.append(_latest(((item.enrichment.sent_at, key[4]) for item, key in reversed(rows)),
-                              chat, coverage[chat]) if coverage[chat] else None)
+        totals = self.totals
+        bindings = ((item.enrichment.sent_at, key[4]) for item, key in reversed(rows))
+        self.latest.append(_latest(bindings, chat, coverage) if coverage else None)
         previous = None
         for index, (item, _) in enumerate(rows):
             if index % 256 == 0:
                 check()
             message = item.enrichment
             at = message.sent_at
-            scores[at.date()][message.sentiment.score] += 1
-            confidence[message.sentiment.confidence] += 1
+            self.scores[at.date()][message.sentiment.score] += 1
+            self.confidence[message.sentiment.confidence] += 1
             inbound = message.direction.value == 'inbound'
             if previous is not None and previous[1] and not inbound:
                 totals.responses.ticks += (at - previous[0]) // _TICK
@@ -181,17 +192,20 @@ def compute(db, owner, graph, projection, check):
                 key = topic.taxonomy_id
                 totals.labels[key] = topic.label
                 totals.topics[key] += 1
-                if at <= midpoint:
+                if at <= self.midpoint:
                     totals.early[key] += 1
         totals.responses.chats += 1
         totals.responses.turns += metric.turn_count
         totals.responses.opportunities += metric.response_opportunity_count
         totals.responses.replied += metric.responded_count
         totals.count += metric.message_count
-    totals.days = {day: [sum(exact(s)*n for s, n in values.items()), values.total()]
-                   for day, values in scores.items()}
-    totals.confidence = sum(exact(s)*n for s, n in confidence.items())
-    return _encode_totals(totals), _encode_index(latest, legacy=_legacy(owner["reply_index"]))
+
+    def finish(self, owner):
+        totals = self.totals
+        totals.days = {day: [sum(exact(s)*n for s, n in values.items()), values.total()]
+                       for day, values in self.scores.items()}
+        totals.confidence = sum(exact(s)*n for s, n in self.confidence.items())
+        return _encode_totals(totals), _encode_index(self.latest, legacy=_legacy(owner["reply_index"]))
 
 
 def _shift_midpoint(db, account, totals, old, new, check):
