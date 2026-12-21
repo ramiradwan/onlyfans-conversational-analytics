@@ -24,6 +24,17 @@ def content_identity(source):
         return source._untracked_identity(db, ACCOUNT)
 
 
+def match_fixture_token(original, replica, account):
+    """Match random source tokens only for identical synthetic histories."""
+    with original.history.database.read_snapshot() as db:
+        expected = original._untracked_identity(db, account)
+        token = original._tokens.token(db, account)
+    with replica.history.database.transaction() as db:
+        assert replica._untracked_identity(db, account) == expected
+        assert db.execute("UPDATE analytics_source_tokens SET token=? WHERE creator_account_id=?",
+                          (token.value, account)).rowcount == 1
+
+
 class RecordingSource(HistoryAnalyticsSource):
     def __init__(self, history):
         super().__init__(history)

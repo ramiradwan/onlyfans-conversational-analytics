@@ -674,7 +674,7 @@ def test_fragment_composition_matches_base(expected):
 
 
 def incremental_signature(path, *, insertion):
-    from tests.continuous_analytics_fixture import ACCOUNT as owner, advance, cleanup, insert_message
+    from tests.continuous_analytics_fixture import ACCOUNT as owner, advance, cleanup, content_identity, insert_message
     from tests.test_dominant_append_reuse import dominant_fixture
     from tests.test_tied_insertion_reuse import insertion_fixture
 
@@ -694,9 +694,10 @@ def incremental_signature(path, *, insertion):
         observed = [analyzer.calls - previous for analyzer, previous in zip(fixture.analyzers, calls, strict=True)]
         limit = 2 if insertion else 1
         assert all(0 < count <= limit for count in observed), observed
-        # Recompute the historical signature without the new cut in the revision.
+        # Recompute the historical signature with its original content binding and revision.
         revision = fixture.pipeline._base_revision
         projection = artifact.projection.model_copy(update={
+            "canonical_content_digest": content_identity(fixture.source).content_digest,
             "pipeline_revision": revision,
             "pipeline_config_digest": FrozenGraphPipeline._configuration_digest(
                 revision, fixture.pipeline.enrichment.config_digest),

@@ -1304,9 +1304,13 @@ def test_analysis_candidate_hash_budget_preserves_digest(tmp_path, small_legacy,
             raise
 
     monkeypatch.setattr(facts.GraphHashes, "_add_hash", observe)
+    from tests.continuous_analytics_fixture import match_fixture_token
+
     with contextmanager(build_reference)(tmp_path / "bounded", rows=small_legacy.rows,
-                                         layout="analysis") as fixture:
-        assert fixture.artifacts[ACCOUNT] == small_legacy.artifacts[ACCOUNT]
+                                         layout="analysis", project=False) as fixture:
+        match_fixture_token(small_legacy.source, fixture.source, ACCOUNT)
+        fixture.pipeline.project_account(ACCOUNT)
+        assert fixture.stores.projections.get_artifact(ACCOUNT) == small_legacy.artifacts[ACCOUNT]
         assert overflows
 
 
