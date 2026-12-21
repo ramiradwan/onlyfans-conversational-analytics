@@ -1,6 +1,6 @@
 # Agent companion pairing
 
-<!-- CODE-VERIFY: Check background-read-only.mts, background.mts, runtime/companion-client.mjs, runtime/companion-pairing-store.mts, runtime/packaged-snow.mts, transport/companion-noise-session.mts, build.mjs, manifest.json, the companion browser drivers, and .github/workflows/native-snow-brain-feasibility.yml before changing shipping or qualification claims. -->
+<!-- CODE-VERIFY: Check background-read-only.mts, background.mts, runtime/companion-client.mts, runtime/companion-pairing-store.mts, runtime/packaged-snow.mts, transport/companion-noise-session.mts, build.mjs, manifest.json, the companion browser drivers, and .github/workflows/native-snow-brain-feasibility.yml before changing shipping or qualification claims. -->
 
 The shipping read-only background connects Full mode through `createCompanionClient`. Agent verifies Brain's installation proof and grants. The operator compares Agent's pairing code with Bridge before approving the peer key.
 

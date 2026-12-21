@@ -107,7 +107,7 @@ function consentHarness(activeModeAuthorization) {
     previewMetrics,
     async clearLocalData() {},
     activeModeAuthorization,
-    fetchImpl: async () => ({ ok: true }),
+    isConnected: () => true,
     now: () => new Date('2030-01-08T12:00:00.000Z'),
   });
   return { chromeApi, controller, removedPermissions };

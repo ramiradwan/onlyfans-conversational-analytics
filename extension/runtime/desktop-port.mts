@@ -1,39 +1,43 @@
 import { DESKTOP_LINK_STORAGE_KEY } from '../contracts/browser.mts';
 // The only pre-pairing browser port: one declared task in its exact helper tab.
 import { LOCAL_SERVICE_ORIGIN } from '../transport/local-service-endpoints.mts';
-import { PORT, exact, isPayload, isPayloadProjection, isObservation, isPreparingPayload, helperGeneration } from '../../shared/browser-tasks/wire.mts';
-import { createAuthenticationTaskSession } from './authentication-task-session.mjs';
+import { type Task, type Observation, type Payload, PORT, exact, isPayload, isPayloadProjection, isObservation, isPreparingPayload, helperGeneration } from '../../shared/browser-tasks/wire.mts';
+import { createAuthenticationTaskSession } from './authentication-task-session.mts';
+import { SerialExecutor } from './operation-scope.mts';
+import type { AuthenticationTaskSession } from './authentication-task-session.mts';
+import type { BrowserAuth } from './browser-auth.mts';
+import type { BrowserTaskOwner, Admission } from './browser-task-owner.mts';
+import type { CompanionClient } from './companion-client.mts';
+import type { stageBegin, stageMark, stageFlush } from './sign-in-timing.mts';
+
+type Sender = chrome.runtime.MessageSender & { documentId: string; url: string; tab: chrome.tabs.Tab & { id: number } };
+type Prepared = { payload: Payload; owner: Admission | null; observation: Observation | null; changes: number; at: number };
+type Entry = {
+  port: chrome.runtime.Port; sender: Sender; controller: AbortController;
+  closed: boolean; released: boolean; desktop: true; declared: Task | null; waiting: { operation_id: string } | null;
+  ending: Pick<Task, 'task_id' | 'admission_generation'> | null; prepared: Prepared | null;
+  replacement: Awaited<ReturnType<CompanionClient['savedPairing']>>;
+  pairingPending: boolean; pairingCompleted: boolean; payload: Payload | null; context: Admission | null;
+  last: string | null; lastOpen: number; authSession: AuthenticationTaskSession | null;
+  timer?: ReturnType<typeof setTimeout>; unsubscribe: (() => void) | null;
+};
+type Attached = Entry & { payload: Payload; context: Admission };
+function attached(entry: Entry): asserts entry is Attached {
+  if (!entry.payload || !entry.context) throw Error('task_changed');
+}
+
 export const DESKTOP_PORT_NAME = PORT;
 
-export function admitDesktopSender(sender, origin = LOCAL_SERVICE_ORIGIN) {
+export function admitDesktopSender(sender: chrome.runtime.MessageSender | undefined, origin = LOCAL_SERVICE_ORIGIN): sender is Sender {
   return sender?.origin === origin && sender.id === undefined && sender.frameId === 0
-    && Number.isInteger(sender.tab?.id) && sender.tab.id >= 0 && Number.isInteger(sender.tab.windowId)
+    && typeof sender.tab?.id === 'number' && Number.isInteger(sender.tab.id) && sender.tab.id >= 0 && Number.isInteger(sender.tab.windowId)
     && typeof sender.documentId === 'string' && sender.documentId.length > 0
     && helperGeneration(sender.url, origin) !== null;
 }
 
-export function desktopStage({ consent, legal, pairing }) {
-  if (!consent || !legal?.configured) return 'unavailable';
-  const mode = consent.consent?.mode;
-  const active = mode === 'preview' || mode === 'full';
-  const normalPaused = mode === 'paused' && !legal.requires_reauthorization;
-  const flow = legal.flow ?? {};
-  if (legal.requires_reauthorization
-    || (!active && !normalPaused && (!flow.terms_event_id || !flow.risk_event_id || flow.stage === 'pre_mode'))) {
-    return 'needs_terms';
-  }
-  if (mode === 'paused') return 'paused';
-  if (mode !== 'full') return 'needs_full';
-  if (consent.phase === 'permission_required') return 'needs_site_access';
-  if (pairing?.state === 'paired') return 'paired';
-  if (pairing?.state === 'pairing' || pairing?.state === 'compare') return 'pairing';
-  if (pairing?.state === 'setup_incomplete' || pairing?.state === 'unavailable') return 'needs_account';
-  return 'ready_to_pair';
-}
-
 // Serialized into the exact admitted document's isolated world. No tab-id-only
 // fallback can close a document that replaced the helper while this was queued.
-export function closeFinishedHelper(generation, expiresAt) {
+export function closeFinishedHelper(generation: string, expiresAt: number) {
   const expected = 'http://bridge.localhost:17871/browser-tasks#presentation=' + generation;
   if (typeof generation !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(generation)
     || window.top !== window || window.location.href !== expected
@@ -44,7 +48,7 @@ export function closeFinishedHelper(generation, expiresAt) {
 
 // The same exact-document binding without the expiry check: an ended or expired
 // task still closes its own helper once that helper reported why it ended.
-export function closeEndedHelper(generation) {
+export function closeEndedHelper(generation: string) {
   const expected = 'http://bridge.localhost:17871/browser-tasks#presentation=' + generation;
   if (typeof generation !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(generation)
     || window.top !== window || window.location.href !== expected) return false;
@@ -59,39 +63,35 @@ export const PREPARED_PORT_MS = 125000;
 // Reads made ahead are used at attach only while this recent and while no change source fired since.
 export const PREPARED_REUSE_MS = 15000;
 const PREPARED_TASK_KEYS = ['task_id', 'journey_id', 'operation_id', 'purpose', 'scope_digest', 'source_revision',
-  'expires_at', 'admission_generation'];
-function samePrepared(prepared, payload) {
+  'expires_at', 'admission_generation'] as const;
+function samePrepared(prepared: Payload, payload: Payload) {
   return PREPARED_TASK_KEYS.every(key => prepared.task[key] === payload.task[key])
-    && ['extension_id', 'entry_source', 'creator_account_id'].every(key => prepared[key] === payload[key])
+    && (['extension_id', 'entry_source', 'creator_account_id'] as const).every(key => prepared[key] === payload[key])
     && JSON.stringify(prepared.participant) === JSON.stringify(payload.participant);
 }
 
 const NO_STAGES = Object.freeze({ begin() {}, mark() {}, flush() {} });
 
-/** @param {{
- * chromeApi: typeof chrome,
- * owner: ReturnType<typeof import('./browser-task-owner.mjs').createBrowserTaskOwner>,
- * companion: ReturnType<typeof import('./companion-client.mjs').createCompanionClient>,
- * authentication: ReturnType<typeof import('./browser-auth.mjs').createBrowserAuth>,
- * onPaired: () => Promise<unknown>,
- * changeSources: Array<(notify: () => void) => () => unknown>,
- * stages: { begin: typeof import('./sign-in-timing.mjs').stageBegin,
- *   mark: typeof import('./sign-in-timing.mjs').stageMark, flush: typeof import('./sign-in-timing.mjs').stageFlush }
- * }} options */
 export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, companion, authentication,
-  onPaired = async () => {}, changeSources = [], now = Date.now, endedGraceMs = ENDED_HELPER_GRACE_MS, stages = NO_STAGES } = {}) {
+  onPaired = async () => {}, changeSources = [], now = Date.now, endedGraceMs = ENDED_HELPER_GRACE_MS, stages = NO_STAGES }: {
+    chromeApi?: typeof chrome; owner: BrowserTaskOwner; companion: CompanionClient; authentication: BrowserAuth;
+    onPaired?: () => Promise<unknown>; now?: () => number; endedGraceMs?: number;
+    changeSources?: Array<((notify: () => void) => () => unknown) & { label?: string }>;
+    stages?: { begin: typeof stageBegin; mark: typeof stageMark; flush: typeof stageFlush };
+  }) {
   if (!owner || !companion) throw TypeError('Browser task owners are required');
-  const ports = new Set(), tasks = new Map();
-  let queue = Promise.resolve(), scheduled = false, registered = false, changes = 0;
+  const ports = new Set<Entry>(), tasks = new Map<string, Attached>();
+  let scheduled = false, registered = false, changes = 0;
   // The source of each recent change, for the read-ahead stage mark only.
-  const changeLog = new Map();
-  const serial = work => { const result = queue.then(work); queue = result.catch(() => undefined); return result; };
+  const changeLog = new Map<number, string>();
+  const executor = new SerialExecutor();
+  const serial = executor.run.bind(executor);
   const writeLink = () => Promise.resolve(chromeApi.storage.session.set({ [DESKTOP_LINK_STORAGE_KEY]: tasks.size })).catch(() => undefined);
   // Releases the task and its owner state. The port may stay open briefly for the helper's close.
-  const release = entry => {
+  const release = (entry: Entry) => {
     if (entry.released) return;
     entry.released = true; clearTimeout(entry.timer);
-    if (tasks.get(entry.payload?.task.task_id) === entry) tasks.delete(entry.payload.task.task_id);
+    if (entry.payload && tasks.get(entry.payload.task.task_id) === entry) tasks.delete(entry.payload.task.task_id);
     entry.unsubscribe?.(); entry.controller.abort(); companion.cancelFor(entry);
     const session = entry.authSession; entry.authSession = null;
     if (session) session.close();
@@ -100,7 +100,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
     if (entry.payload) stages.flush(entry.payload.task.task_id);
     void writeLink();
   };
-  const close = entry => {
+  const close = (entry: Entry) => {
     if (entry.closed) return;
     entry.closed = true; clearTimeout(entry.timer); ports.delete(entry);
     // A window the ceremony already took over is not affected.
@@ -108,8 +108,8 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
     release(entry);
     try { entry.port.disconnect(); } catch { /* disconnected */ }
   };
-  function send(entry, value) { if (!entry.closed) { try { entry.port.postMessage(value); } catch { close(entry); } } }
-  function refuse(entry, reason) {
+  function send(entry: Entry, value: unknown) { if (!entry.closed) { try { entry.port.postMessage(value); } catch { close(entry); } } }
+  function refuse(entry: Entry, reason: string) {
     if (entry.closed || entry.ending) { close(entry); return; }
     send(entry, { type: 'refused', reason: ['profile_mismatch', 'account_mismatch', 'task_expired', 'task_changed'].includes(reason) ? reason : 'unavailable' });
     const task = entry.payload?.task ?? entry.declared;
@@ -120,42 +120,46 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
     release(entry);
     entry.timer = setTimeout(() => close(entry), endedGraceMs);
   }
-  async function sameDocument(entry) {
-    const tab = await chromeApi.tabs.get(entry.port.sender.tab.id);
-    if (entry.closed || tab.url !== entry.port.sender.url || tab.windowId !== entry.port.sender.tab.windowId || tab.pendingUrl) {
+  async function sameDocument(entry: Entry) {
+    const tab = await chromeApi.tabs.get(entry.sender.tab.id);
+    if (entry.closed || tab.url !== entry.sender.url || tab.windowId !== entry.sender.tab.windowId || tab.pendingUrl) {
       throw Error('task_changed');
     }
   }
-  async function closeHelper(entry) {
+  async function closeHelper(entry: Entry) {
     await sameDocument(entry);
+    if (!entry.ending) throw Error('task_changed');
     const documents = await chromeApi.scripting.executeScript({
-      target: { tabId: entry.port.sender.tab.id, documentIds: [entry.port.sender.documentId] },
+      target: { tabId: entry.sender.tab.id, documentIds: [entry.sender.documentId] },
       world: 'ISOLATED', func: closeEndedHelper, args: [entry.ending.admission_generation],
     });
-    if (documents.length !== 1 || documents[0].frameId !== 0 || documents[0].documentId !== entry.port.sender.documentId
+    if (documents.length !== 1 || documents[0]?.frameId !== 0 || documents[0].documentId !== entry.sender.documentId
       || documents[0].result !== true) throw Error('task_changed');
   }
-  function assertLive(entry) {
+  function assertLive(entry: Entry) {
     if (entry.closed || entry.controller.signal.aborted || !entry.payload) throw Error('task_changed');
     if (entry.payload.task.expires_at * 1000 <= now()) throw Error('task_expired');
   }
-  async function current(entry) {
+  async function current(entry: Entry) {
     assertLive(entry);
-    const tab = await chromeApi.tabs.get(entry.port.sender.tab.id);
+    const tab = await chromeApi.tabs.get(entry.sender.tab.id);
     assertLive(entry);
-    if (tab.url !== entry.port.sender.url || tab.windowId !== entry.port.sender.tab.windowId) throw Error('task_changed');
+    if (tab.url !== entry.sender.url || tab.windowId !== entry.sender.tab.windowId) throw Error('task_changed');
     return tab;
   }
-  function forgetPrepared(entry) {
+  function forgetPrepared(entry: Entry) {
     const prepared = entry.prepared; entry.prepared = null;
     if (prepared?.owner) void Promise.resolve(owner.forget?.(prepared.owner)).catch(() => undefined);
   }
-  async function push(entry, ahead = null, onRead = null) {
+  async function push(entry: Entry, ahead: Prepared | null = null, onRead: (() => void) | null = null) {
+    attached(entry);
+    const version = changes;
     await current(entry);
     // An observation read ahead is used only when no change source fired since it was read.
     const observation = ahead && ahead.changes === changes ? ahead.observation : await owner.read(entry.context);
     onRead?.();
     await current(entry);
+    if (version !== changes) return;
     if (!isObservation(observation)) throw Error('unavailable');
     const encoded = JSON.stringify(observation);
     if (encoded !== entry.last) {
@@ -164,7 +168,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
       send(entry, { type: 'state', observation });
     }
     if (entry.payload.task.purpose === 'browser.authentication' && ['ready', 'paused'].includes(observation.state)) {
-      if (!authentication) throw Error('unavailable');
+      if (!authentication || !entry.authSession) throw Error('unavailable');
       await entry.authSession.refresh();
     } else if (entry.payload.task.purpose === 'browser.authentication') {
       // This sign-in cannot open its popup now, so its stages are sent here.
@@ -175,27 +179,27 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
   function changed(source = 'other') {
     changes++;
     changeLog.set(changes, source);
-    if (changeLog.size > 32) changeLog.delete(changeLog.keys().next().value);
+    if (changeLog.size > 32) changeLog.delete(changes - 32);
     if (scheduled || tasks.size === 0) return;
     scheduled = true;
     void serial(async () => {
       scheduled = false;
       for (const entry of tasks.values()) {
-        try { await push(entry); } catch (error) { refuse(entry, error.message); }
+        try { await push(entry); } catch (error) { refuse(entry, error instanceof Error ? error.message : 'unavailable'); }
       }
     });
   }
-  function connect(port) {
+  function connect(port: chrome.runtime.Port) {
     if (port?.name !== PORT) return;
     if (!admitDesktopSender(port.sender)) { try { port.disconnect(); } catch { /* disconnected */ } return; }
-    const entry = { port, closed: false, released: false, ending: null, declared: null, waiting: null, prepared: null, desktop: true, replacement: null,
+    const entry: Entry = { port, sender: port.sender, closed: false, released: false, ending: null, declared: null, waiting: null, prepared: null, desktop: true, replacement: null,
       pairingPending: false, pairingCompleted: false,
       payload: null, context: null, last: null, authSession: null,
-      controller: new AbortController(), lastOpen: -Infinity, timer: null, unsubscribe: null };
+      controller: new AbortController(), lastOpen: -Infinity, unsubscribe: null };
     ports.add(entry);
     entry.timer = setTimeout(() => refuse(entry, 'unavailable'), 5000);
     port.onDisconnect.addListener(() => close(entry));
-    port.onMessage.addListener(message => {
+    port.onMessage.addListener((message: unknown) => {
       if (JSON.stringify(message)?.length > 8192) { refuse(entry, 'task_changed'); return; }
       const received = now();
       void serial(async () => {
@@ -213,7 +217,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           const payload = message.payload;
           if (entry.payload || entry.declared || entry.waiting || !(isPayloadProjection(payload) || isPreparingPayload(payload))
             || payload.extension_id !== chromeApi.runtime.id
-            || payload.task.admission_generation !== helperGeneration(port.sender.url)) { close(entry); return; }
+            || payload.task.admission_generation !== helperGeneration(entry.sender.url)) { close(entry); return; }
           entry.declared = payload.task;
           entry.ending = { task_id: payload.task.task_id, admission_generation: payload.task.admission_generation };
           clearTimeout(entry.timer);
@@ -225,7 +229,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           const payload = message.payload;
           if (entry.payload || entry.declared || entry.waiting || !authentication?.waiting || !isPreparingPayload(payload)
             || payload.extension_id !== chromeApi.runtime.id
-            || payload.task.admission_generation !== helperGeneration(port.sender.url)) throw Error('task_changed');
+            || payload.task.admission_generation !== helperGeneration(entry.sender.url)) throw Error('task_changed');
           const remaining = payload.task.expires_at * 1000 - now();
           if (remaining <= 0 || remaining > 1800000) throw Error('task_expired');
           await sameDocument(entry);
@@ -242,14 +246,15 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           const payload = message.payload;
           if (entry.payload || entry.declared || entry.waiting || entry.prepared || !isPreparingPayload(payload)
             || payload.extension_id !== chromeApi.runtime.id
-            || payload.task.admission_generation !== helperGeneration(port.sender.url)) throw Error('task_changed');
+            || payload.task.admission_generation !== helperGeneration(entry.sender.url)) throw Error('task_changed');
           const remaining = payload.task.expires_at * 1000 - now();
           if (remaining <= 0 || remaining > 1800000) throw Error('task_expired');
           await sameDocument(entry);
           clearTimeout(entry.timer);
           entry.timer = setTimeout(() => close(entry), Math.min(remaining, PREPARED_PORT_MS));
           if (!owner.prepare || !owner.forget || !owner.attachPrepared) return;
-          const prepared = entry.prepared = { payload, owner: null, observation: null, changes, at: now() };
+          const prepared: Prepared = { payload, owner: null, observation: null, changes, at: now() };
+          entry.prepared = prepared;
           try {
             prepared.owner = await owner.prepare(payload, { signal: entry.controller.signal });
             if (entry.prepared !== prepared) throw Error('task_changed');
@@ -267,7 +272,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
         if (exact(message, ['type', 'payload']) && message.type === 'attach') {
           const payload = message.payload;
           if (entry.payload || entry.declared || entry.waiting || !isPayload(payload) || payload.extension_id !== chromeApi.runtime.id
-            || payload.task.admission_generation !== helperGeneration(port.sender.url)) throw Error('task_changed');
+            || payload.task.admission_generation !== helperGeneration(entry.sender.url)) throw Error('task_changed');
           const prepared = entry.prepared; entry.prepared = null;
           if (prepared && !samePrepared(prepared.payload, payload)) {
             if (prepared.owner) void Promise.resolve(owner.forget(prepared.owner)).catch(() => undefined);
@@ -292,11 +297,11 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           if (remaining <= 0 || remaining > 1800000) throw Error('task_expired');
           const previous = tasks.get(payload.task.task_id);
           if (previous?.payload.task.admission_generation === payload.task.admission_generation) throw Error('task_changed');
-          if (previous && ['journey_id', 'operation_id', 'purpose', 'scope_digest', 'source_revision', 'expires_at']
+          if (previous && (['journey_id', 'operation_id', 'purpose', 'scope_digest', 'source_revision', 'expires_at'] as const)
             .some(key => previous.payload.task[key] !== payload.task[key])) throw Error('task_changed');
           entry.payload = payload;
           await current(entry);
-          entry.context = ahead
+          entry.context = ahead?.owner
             ? await owner.attachPrepared(ahead.owner, payload, { authorize: () => current(entry), signal: entry.controller.signal })
             : await owner.attach(payload, { authorize: () => current(entry), signal: entry.controller.signal });
           entry.prepared = null;
@@ -307,6 +312,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
             await owner.release?.(detached); throw error;
           }
           if (previous) refuse(previous, 'task_changed');
+          attached(entry);
           tasks.set(payload.task.task_id, entry);
           clearTimeout(entry.timer);
           if (payload.task.purpose === 'browser.authentication') {
@@ -333,6 +339,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
         }
         if (!exact(message, ['type', 'task_id', 'admission_generation']) || !entry.payload
           || message.task_id !== entry.payload.task.task_id || message.admission_generation !== entry.payload.task.admission_generation) throw Error('task_changed');
+        attached(entry);
         if (message.type === 'close') {
           // A helper that ended on its own side (Brain read task_changed or task_expired) closes the same way.
           entry.ending = { task_id: entry.payload.task.task_id, admission_generation: entry.payload.task.admission_generation };
@@ -347,14 +354,14 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           const tab = await current(entry);
           if (tab.pendingUrl) throw Error('task_changed');
           const documents = await chromeApi.scripting.executeScript({
-            target: { tabId: entry.port.sender.tab.id, documentIds: [entry.port.sender.documentId] },
+            target: { tabId: entry.sender.tab.id, documentIds: [entry.sender.documentId] },
             world: 'ISOLATED', func: closeFinishedHelper,
             args: [entry.payload.task.admission_generation, entry.payload.task.expires_at],
           });
           if (entry.closed) return;
           assertLive(entry);
-          if (documents.length !== 1 || documents[0].frameId !== 0
-            || documents[0].documentId !== entry.port.sender.documentId || documents[0].result !== true) throw Error('task_changed');
+          if (documents.length !== 1 || documents[0]?.frameId !== 0
+            || documents[0].documentId !== entry.sender.documentId || documents[0].result !== true) throw Error('task_changed');
           // A finished helper ends its sign-in. Its popup is removed without claiming closure.
           if (purpose === 'browser.authentication') await Promise.resolve(authentication?.retire?.(entry.payload, 'helper')).catch(() => undefined);
           send(entry, { type: 'finished', task_id: entry.payload.task.task_id,
@@ -362,8 +369,8 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           close(entry); return;
         }
         if (message.type === 'focus') {
-          await chromeApi.tabs.update(entry.port.sender.tab.id, { active: true });
-          await chromeApi.windows.update(entry.port.sender.tab.windowId, { focused: true });
+          await chromeApi.tabs.update(entry.sender.tab.id, { active: true });
+          await chromeApi.windows.update(entry.sender.tab.windowId, { focused: true });
           await current(entry);
           send(entry, { type: 'focused', task_id: entry.payload.task.task_id, admission_generation: entry.payload.task.admission_generation });
           return;
@@ -388,7 +395,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           entry.lastOpen = now(); await owner.open(entry.context, () => current(entry)); await push(entry); return;
         }
         if (purpose === 'browser.pairing-confirmation' && message.type === 'cancel') { companion.cancelFor(entry); return; }
-        if (purpose === 'browser.pairing-confirmation' && ['pair', 'replace-pairing'].includes(message.type)) {
+        if (purpose === 'browser.pairing-confirmation' && (message.type === 'pair' || message.type === 'replace-pairing')) {
           if (entry.pairingPending || entry.pairingCompleted) return;
           const taskId = entry.payload.task.task_id, admissionGeneration = entry.payload.task.admission_generation;
           const assertCurrent = () => {
@@ -433,10 +440,10 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
           return;
         }
         throw Error('task_changed');
-      }).catch(error => refuse(entry, error.message));
+      }).catch(error => refuse(entry, error instanceof Error ? error.message : 'unavailable'));
     });
   }
-  const unsubscribers = [];
+  const unsubscribers: Array<() => unknown> = [];
   return Object.freeze({
     register() {
       if (registered) return; registered = true;

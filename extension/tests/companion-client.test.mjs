@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
-import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mjs';
+import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
 

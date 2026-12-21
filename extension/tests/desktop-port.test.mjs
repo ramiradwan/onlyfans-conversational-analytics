@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { DESKTOP_PORT_NAME, admitDesktopSender, closeEndedHelper, closeFinishedHelper, desktopStage, registerDesktopPort } from '../runtime/desktop-port.mjs';
+import { DESKTOP_PORT_NAME, admitDesktopSender, closeEndedHelper, closeFinishedHelper, registerDesktopPort } from '../runtime/desktop-port.mts';
 import { payload, observation, id } from '../test-fixtures/browser-task.mjs';
 import { openPairingStore } from '../runtime/companion-pairing-store.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
@@ -9,25 +9,6 @@ const ORIGIN = 'http://bridge.localhost:17871';
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const event = () => { const listeners = new Set(); return { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn), emit: value => { for (const fn of listeners) fn(value); } }; };
 const sender = (change = {}) => ({ origin: ORIGIN, url: ORIGIN + '/browser-tasks#presentation=' + id(4), documentId: 'document-1', frameId: 0, tab: { id: 12, windowId: 4 }, ...change });
-const legal = (overrides = {}) => ({ configured: true, requires_reauthorization: false, flow: { terms_event_id: 'terms', risk_event_id: 'risk', stage: 'mode_selection' }, ...overrides });
-const consent = (mode, extra = {}) => ({ consent: { mode }, phase: mode === 'full' ? 'identity' : mode, reload_required: false, ...extra });
-test('the stage follows the extension-owned prerequisites in order', () => {
-  const stage = (value) => desktopStage(value);
-  assert.equal(stage({ consent: consent('off'), legal: { configured: false } }), 'unavailable');
-  assert.equal(stage({ consent: consent('off'), legal: legal({ flow: { stage: 'pre_mode' } }) }), 'needs_terms');
-  assert.equal(stage({ consent: consent('full'), legal: legal({ requires_reauthorization: true }) }), 'needs_terms');
-  assert.equal(stage({ consent: consent('off'), legal: legal() }), 'needs_full');
-  assert.equal(stage({ consent: consent('preview'), legal: legal() }), 'needs_full');
-  assert.equal(stage({ consent: consent('paused'), legal: legal() }), 'paused');
-  assert.equal(stage({ consent: consent('full', { phase: 'permission_required' }), legal: legal() }), 'needs_site_access');
-  assert.equal(stage({ consent: consent('full', { reload_required: true }), legal: legal() }), 'ready_to_pair');
-  assert.equal(stage({ consent: consent('full'), legal: legal(), pairing: { state: 'setup_incomplete' } }), 'needs_account');
-  assert.equal(stage({ consent: consent('full'), legal: legal(), pairing: { state: 'unpaired' } }), 'ready_to_pair');
-  assert.equal(stage({ consent: consent('full'), legal: legal(), pairing: { state: 'pairing_failed' } }), 'ready_to_pair');
-  assert.equal(stage({ consent: consent('full'), legal: legal(), pairing: { state: 'compare' } }), 'pairing');
-  assert.equal(stage({ consent: consent('full'), legal: legal(), pairing: { state: 'paired' } }), 'paired');
-});
-
 
 function harness(t, { endedGraceMs } = {}) {
   const onConnectExternal = event(), session = {}, subscribers = new Set();
@@ -523,4 +504,25 @@ test('the ended-helper closer keeps the exact document checks and drops only the
       generation: cause === 'invalid-generation' ? 'invalid' : generation, Date: { now: () => 1e15 } });
     assert.equal(result, cause === 'valid', cause); assert.equal(closed, cause === 'valid' ? 1 : 0, cause);
   }
+});
+
+test('a change during a desktop read suppresses the obsolete observation and publishes the refresh', async t => {
+  const h = harness(t);
+  const port = h.connect();
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  let reads = 0;
+  h.owner.read = async () => {
+    const revision = ++reads;
+    if (revision === 1) { started.resolve(); await resume.promise; }
+    return { ...h.next, revision };
+  };
+  const attached = h.attach(port);
+  await started.promise;
+  h.portOwner.changed();
+  h.portOwner.changed();
+  resume.resolve();
+  await attached;
+  await tick();
+  assert.deepEqual(port.sent.filter(message => message.type === 'state')
+    .map(message => message.observation.revision), [2]);
 });

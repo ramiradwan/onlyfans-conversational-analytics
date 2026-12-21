@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createCompanionClient } from '../runtime/companion-client.mjs';
+import { createCompanionClient } from '../runtime/companion-client.mts';
 
 function storageArea() {
   const values = {};

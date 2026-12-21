@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { readFile } from 'node:fs/promises';
-import { createBrowserTaskOwner, attachInstalledHelpers } from '../runtime/browser-task-owner.mjs';
+import { createBrowserTaskOwner, attachInstalledHelpers } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 import { NATIVE_LAUNCH_KEY } from '../runtime/onboarding-native-launch.mjs';
 import { isObservation } from '../../shared/browser-tasks/wire.mts';
@@ -16,8 +16,7 @@ for (const change of ['same creator', 'different creator', 'signed out', 'consen
     const access = payload();
     let discover = true;
     const owner = createBrowserTaskOwner({ chromeApi: h.chromeApi, onboarding: h.onboarding,
-      consentController: { async status() { return { consent: { ...h.consent }, onlyfans_permission: true }; } },
-      legalActivationController: { async status() { return { configured: true, requires_reauthorization: false }; } },
+      async authorizationSnapshot() { return { consent: { consent: { ...h.consent }, onlyfans_permission: true }, legal: { configured: true, requires_reauthorization: false } }; },
       identityBridge: { ...h.identity, async currentAccountId() {
         // The already signed-in tab first confirms its creator after Full activates its hook.
         if (discover) { discover = false; await h.confirm(); }
@@ -122,7 +121,7 @@ function harness() {
   const owner = createBrowserTaskOwner({ chromeApi, onboarding: {
     async browserTaskContext(journey, options) { contexts.push(options?.reconcile); if (record && record.journey_id !== journey) throw Error('task_changed'); return { record, draft_scope }; },
     async openBrowserTask(task) { calls.opened++; record = { journey_id: task.journey_id, draft_scope }; },
-  }, consentController: { async status() { return consent; } }, legalActivationController: { async status() { return legal; } },
+  }, async authorizationSnapshot() { return { consent, legal }; },
   identityBridge: { async currentAccountId() { calls.identity++; return account; }, async currentProfile() { return profile; } }, openCreatorAccount: () => { calls.creator++; } });
   return { owner, consent, legal, local, session, calls, contexts, writes, draft_scope, setRecord: value => { record = value; }, setAccount: value => { account = value; },
     setProfile: value => { profile = value; } };

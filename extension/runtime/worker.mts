@@ -2,18 +2,18 @@ import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
 import { createWorkerParameterOwner } from './signing-parameters.mts';
 import { openCreatorAccount } from '../ui/actions.mjs';
 import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mjs';
-import { registerDesktopPort } from './desktop-port.mjs';
-import { tabChangeSource } from './tab-change-source.mjs';
-import { createBrowserTaskOwner } from './browser-task-owner.mjs';
-import { createBrowserAuth } from './browser-auth.mjs';
-import { observePopupCreation, observePopupLifecycle, observePopupRemoval, observeSignInStage, stageBegin, stageFlush, stageMark } from './sign-in-timing.mjs';
-import { createPairedBrowserTasks } from './paired-browser-tasks.mjs';
+import { registerDesktopPort } from './desktop-port.mts';
+import { tabChangeSource } from './tab-change-source.mts';
+import { createBrowserTaskOwner } from './browser-task-owner.mts';
+import { createBrowserAuth } from './browser-auth.mts';
+import { observePopupCreation, observePopupLifecycle, observePopupRemoval, observeSignInStage, stageBegin, stageFlush, stageMark } from './sign-in-timing.mts';
+import { createPairedBrowserTasks } from './paired-browser-tasks.mts';
 import { onboardingHostedOrigin } from './onboarding-release-config.mjs';
 import { registerOnboardingWorkspace } from './onboarding-entry.mjs';
 import { retireSetupTransfer } from './setup-transfer-retirement.mjs';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mts';
 import { createObserverSigningProvider } from './observer-signer.mts';
-import { createCompanionClient } from './companion-client.mjs';
+import { createCompanionClient } from './companion-client.mts';
 import { CaptureDiagnostics } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
@@ -248,8 +248,9 @@ export function startWorker(variant: WorkerVariant) {
   provisioningIdentityBridge.onAccountChange(signalSurfaces);
 
   const browserAuth = createBrowserAuth({ chromeApi: chrome, hostedOrigin: onboardingHostedOrigin, onRemoved: observePopupRemoval, onLifecycle: observePopupLifecycle, onCreated: observePopupCreation, onStage: observeSignInStage });
-  const browserTaskOwner = createBrowserTaskOwner({ chromeApi: chrome, onboarding, consentController,
-    legalActivationController, identityBridge: provisioningIdentityBridge, openCreatorAccount, authentication: browserAuth });
+  const browserTaskOwner = createBrowserTaskOwner({ chromeApi: chrome, onboarding,
+    authorizationSnapshot: () => legalActivationController.authorizationSnapshot(),
+    identityBridge: provisioningIdentityBridge, openCreatorAccount, authentication: browserAuth });
   const pairedBrowserTasks = createPairedBrowserTasks({ owner: browserTaskOwner, authentication: browserAuth });
   const desktopPort = registerDesktopPort({
     chromeApi: chrome,

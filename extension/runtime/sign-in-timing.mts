@@ -1,6 +1,6 @@
 import { LOCAL_SIGN_IN_TIMING_WS } from '../transport/local-service-endpoints.mts';
 
-function observe(phase, elapsedMs) {
+function observe(phase: string, elapsedMs: number) {
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > 3600000) return;
   try {
     const socket = new WebSocket(LOCAL_SIGN_IN_TIMING_WS);
@@ -12,30 +12,34 @@ function observe(phase, elapsedMs) {
   } catch { /* Timing cannot delay a sign-in. */ }
 }
 
-export function observePopupRemoval(elapsedMs) { observe('popup-remove', elapsedMs); }
+export function observePopupRemoval(elapsedMs: number) { observe('popup-remove', elapsedMs); }
 
 const POPUP_LIFECYCLE = new Set(['popup-close-observed', 'popup-end-requested', 'popup-saved-end-requested',
   'popup-expiry-requested', 'popup-waiting-end-requested', 'popup-waiting-restart-requested', 'popup-navigation-failed',
   'popup-helper-end-received', 'popup-paired-end-received']);
 
-export function observePopupLifecycle(phase) { if (POPUP_LIFECYCLE.has(phase)) observe(phase, 0); }
+export function observePopupLifecycle(phase: string) { if (POPUP_LIFECYCLE.has(phase)) observe(phase, 0); }
 
 /** From the helper's open request to the popup holding the ceremony page. Navigation starts there. */
-export function observePopupCreation(elapsedMs) { observe('popup-create', elapsedMs); }
+export function observePopupCreation(elapsedMs: number) { observe('popup-create', elapsedMs); }
 
 // Stage marks of one sign-in attach, held in memory and sent together on one socket.
-const stages = new Map();
+type Mark = { operation: 'extension'; phase: string; status: 'ok'; elapsed_ms: number };
+const stages = new Map<string, { started: number; clock: () => number; marks: Mark[] }>();
 const STAGE_LIMIT = 16;
 
 /** Starts a task's stage timeline. `elapsedMs` is the time since its read ahead began, or 0. */
-export function stageBegin(taskId, elapsedMs = 0, clock = () => performance.now()) {
-  if (stages.size >= 8 && !stages.has(taskId)) stages.delete(stages.keys().next().value);
+export function stageBegin(taskId: string, elapsedMs = 0, clock = () => performance.now()) {
+  if (stages.size >= 8 && !stages.has(taskId)) {
+    const first = stages.keys().next();
+    if (!first.done) stages.delete(first.value);
+  }
   stages.set(taskId, { started: clock(), clock, marks: [] });
   stageMark(taskId, 'attach-received', elapsedMs);
 }
 
 /** Records one stage, timed from the attach unless an elapsed time is given. */
-export function stageMark(taskId, phase, elapsedMs) {
+export function stageMark(taskId: string, phase: string, elapsedMs?: number) {
   const stage = stages.get(taskId);
   if (!stage || stage.marks.length >= STAGE_LIMIT) return;
   const elapsed = elapsedMs ?? stage.clock() - stage.started;
@@ -44,7 +48,7 @@ export function stageMark(taskId, phase, elapsedMs) {
 }
 
 /** Sends a task's recorded stages and forgets them. */
-export function stageFlush(taskId, open = url => new WebSocket(url)) {
+export function stageFlush(taskId: string, open = (url: string) => new WebSocket(url)) {
   const stage = stages.get(taskId);
   stages.delete(taskId);
   if (!stage?.marks.length) return;
@@ -57,7 +61,7 @@ export function stageFlush(taskId, open = url => new WebSocket(url)) {
 }
 
 /** A popup owner's stage. The window navigation is the last one recorded, so the task's stages are sent there. */
-export function observeSignInStage(taskId, phase) {
+export function observeSignInStage(taskId: string, phase: string) {
   stageMark(taskId, phase);
   if (phase === 'navigate-sent') stageFlush(taskId);
 }

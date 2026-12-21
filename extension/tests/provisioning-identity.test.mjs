@@ -9,7 +9,7 @@ import { payload } from '../test-fixtures/browser-task.mjs';
 
 import { build } from 'esbuild';
 
-import { createCompanionClient } from '../runtime/companion-client.mjs';
+import { createCompanionClient } from '../runtime/companion-client.mts';
 import {
   PROVISIONING_IDENTITY_MESSAGE_TYPE,
   PROVISIONING_IDENTITY_STORAGE_KEY,

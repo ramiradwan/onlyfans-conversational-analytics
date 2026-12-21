@@ -18,7 +18,7 @@ try {
     entryPoints: [path.join(root, `${name}.js`)], bundle: true, format: 'iife', outfile: path.join(directory, `${name}.js`),
   });
   await build({ stdin: { resolveDir: root, contents: `
-    import { createCompanionClient } from './runtime/companion-client.mjs';
+    import { createCompanionClient } from './runtime/companion-client.mts';
     import { registerSurfaceNavigation } from './runtime/ui-surfaces.mjs';
     registerSurfaceNavigation();
     const state = { cancelled: 0, receivedPair: 0, senders: [] };

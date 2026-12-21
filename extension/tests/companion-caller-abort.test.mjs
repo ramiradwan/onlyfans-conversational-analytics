@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openCompanionChannel } from '../transport/companion-channel.mts';
-import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mjs';
+import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
 import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { fixturePrivateJwk, vector, trustSet } from '../test-fixtures/pairing/vendored-vector.mjs';

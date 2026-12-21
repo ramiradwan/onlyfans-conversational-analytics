@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createCompanionClient } from '../runtime/companion-client.mjs';
+import { createCompanionClient } from '../runtime/companion-client.mts';
 
 const ACCOUNT = 'creator-1';
 const STORAGE_KEY = Buffer.alloc(32, 7).toString('base64');

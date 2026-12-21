@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/api/endpoints/companion_session.py app/transport/companion_channel.py app/transport/companion_origin.py extension/transport/companion-channel.mts extension/runtime/companion-client.mjs extension/manifest.json native/companion-snow/src/lib.rs extension/crypto/snow/src/lib.rs -->
+<!-- CODE-VERIFY: app/api/endpoints/companion_session.py app/transport/companion_channel.py app/transport/companion_origin.py extension/transport/companion-channel.mts extension/runtime/companion-client.mts extension/manifest.json native/companion-snow/src/lib.rs extension/crypto/snow/src/lib.rs -->
 
 # ADR 0024: Protect Full-mode communication with locally paired sessions
 

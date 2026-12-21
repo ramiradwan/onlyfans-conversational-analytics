@@ -132,7 +132,7 @@ function loopbackPort(port) {
 }
 
 const workerSource = (port) => `
-  import { createCompanionClient } from './runtime/companion-client.mjs';
+  import { createCompanionClient } from './runtime/companion-client.mts';
   import { createSurfaceOpener, registerSurfaceNavigation } from './runtime/ui-surfaces.mjs';
   import { registerOnboardingWorkspace } from './runtime/onboarding-entry.mjs';
   // This peer's consent state is already in memory; satisfy the initialization

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import initialize, { SnowSession } from '../vendor/companion-snow/ofca_snow_wasm.js';
 import { openCompanionChannel, openLoopbackSocket, safeCompanionCloseReason } from '../transport/companion-channel.mts';
-import { createCompanionClient } from '../runtime/companion-client.mjs';
+import { createCompanionClient } from '../runtime/companion-client.mts';
 import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mts';

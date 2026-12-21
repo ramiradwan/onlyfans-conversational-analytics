@@ -2,7 +2,7 @@ import { BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contrac
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
-import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
+import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const stateKey = 'onboarding_workspace_state_v3';
@@ -68,8 +68,7 @@ test('repeat toolbar activation focuses the current journey without creating ano
 function browserOwner(f, authentication) {
   return createBrowserTaskOwner({ chromeApi: f.chromeApi, onboarding: f.entry,
     authentication,
-    consentController: { async status() { return { consent: { mode: 'full', consent_epoch: 'approved' }, onlyfans_permission: true }; } },
-    legalActivationController: { async status() { return { configured: true, requires_reauthorization: false }; } },
+    async authorizationSnapshot() { return { consent: { consent: { mode: 'full', consent_epoch: 'approved' }, onlyfans_permission: true }, legal: { configured: true, requires_reauthorization: false } }; },
     identityBridge: { async currentAccountId() { return f.state.account; } },
     openCreatorAccount: () => assert.fail('no account page is required') });
 }

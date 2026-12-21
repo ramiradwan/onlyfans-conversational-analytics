@@ -1,6 +1,6 @@
 import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
 import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
-import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
+import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 
 export const tick = () => new Promise(resolve => setImmediate(resolve));
 export const event = () => { const listeners = new Set(); return {
@@ -37,8 +37,9 @@ export function identityNavigation(chromeApi = {}) {
   const identity = createProvisioningIdentityBridge({ chromeApi, currentConsent: () => consent });
   identity.register();
   const onboarding = registerOnboardingWorkspace({ chromeApi, consentController, identityBridge: identity });
-  const owner = createBrowserTaskOwner({ chromeApi, onboarding, consentController, identityBridge: identity,
-    legalActivationController: { async status() { return { configured: true, requires_reauthorization: false }; } },
+  const owner = createBrowserTaskOwner({ chromeApi, onboarding, identityBridge: identity,
+    async authorizationSnapshot() { return { consent: await consentController.status(),
+      legal: { configured: true, requires_reauthorization: false } }; },
     openCreatorAccount: () => { throw Error('unexpected account action'); } });
   const sender = { id: chromeApi.runtime.id, frameId: 0, tab: { id: 17 }, documentId: 'platform-document',
     url: 'https://onlyfans.com/my/chats', documentLifecycle: 'active' };
