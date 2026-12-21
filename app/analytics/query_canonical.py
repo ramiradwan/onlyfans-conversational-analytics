@@ -239,6 +239,12 @@ def retained_membership(analytics, generation, account, budget=None):
 def _published_chats(db, generation, only, start, cutoff):
     """Fetch the newest row and its tie check in the same statement as coverage."""
     bounds = (generation, start, cutoff)
+    if isinstance(only, tuple):
+        restriction = " AND c.conversation_ref IN (" + ",".join("?" for _ in only) + ")"
+        keys = only
+    else:
+        restriction = " AND c.conversation_ref=?4" if only else ""
+        keys = (only,) if only else ()
     chats = db.execute("""
         SELECT c.row_id,c.conversation_ref,c.coverage,m.question,m.message_ref,m.sent_at
         FROM selected_analysis_metrics c
@@ -247,9 +253,9 @@ def _published_chats(db, generation, only, start, cutoff):
             WHERE generation_id=?1 AND conversation_ref=c.conversation_ref
                 AND sent_at>=?2 AND sent_at<=?3
             ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC LIMIT 2)
-        WHERE c.generation_id=?1""" + (" AND c.conversation_ref=?4" if only else "") + """
+        WHERE c.generation_id=?1""" + restriction + """
         ORDER BY c.conversation_ref,c.row_id,m.sent_at DESC,m.stream_epoch DESC,m.source_seq DESC,m.message_id DESC
-        """, (*bounds, only) if only else bounds)
+        """, (*bounds, *keys))
     # groupby can request another row after the lease closes its exhausted cursor.
     for _, group in groupby((row for row in chats), itemgetter(0)):
         first = next(group)
@@ -290,7 +296,8 @@ def published_conversations(scope, question, budget):
     removed = gaps - {None}
     pending = set(removed)
     with bounded_sql(db, budget):
-        chats = _published_chats(db, snapshot.generation_id, binary(only) if only else None,
+        keys = binary(only) if only else getattr(scope, 'reply_refs', None)
+        chats = _published_chats(db, snapshot.generation_id, keys,
                                  timestamp(start), timestamp(question.cutoff))
         for chat, data, rows in chats:
             budget.consume()

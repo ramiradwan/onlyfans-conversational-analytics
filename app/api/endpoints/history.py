@@ -88,6 +88,11 @@ def get_message_page(
     account_id = policy.identity.creator_account_id
     projection_repository = bridge_store.require(account_id).projection
 
+    with projection_repository.page_reads():
+        return _message_page(projection_repository, account_id, conversation_id, before, limit)
+
+
+def _message_page(projection_repository, account_id, conversation_id, before, limit):
     def decode_cursor():
         if before is None:
             return None, None, None

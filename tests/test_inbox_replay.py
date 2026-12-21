@@ -322,6 +322,35 @@ def replay_seed(tmp_path_factory):
     return root, key, _reference(repo, root, 2)
 
 
+def test_page_reuses_one_canonical_connection_with_fresh_authority(tmp_path, replay_seed, monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import history
+    from fastapi import Response
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(history.bridge_store, "require", lambda account: repo)
+    policy = SimpleNamespace(identity=SimpleNamespace(creator_account_id=ACCOUNT))
+    opens, checks = [], []
+    connect = repo.database.connect
+    authority = repo.projection._projection_authority
+
+    def counted(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        opens.append(connection)
+        return connection
+
+    def observe(*args, **kwargs):
+        checks.append(authority(*args, **kwargs))
+        return checks[-1]
+
+    monkeypatch.setattr(repo.database, "connect", counted)
+    monkeypatch.setattr(repo.projection, "_projection_authority", observe)
+    page = history.get_message_page("chat-1", Response(), before=None, limit=50, policy=policy)
+    assert page.items and len(checks) == 3
+    assert len(opens) == 1
+
+
 @pytest.mark.parametrize("operation", ["append", "message", "conversation"])
 @pytest.mark.parametrize("phase", [
     "before-1", "after-1", "material", "before-2", "after-2", "before-3", "after-3", "snapshot",

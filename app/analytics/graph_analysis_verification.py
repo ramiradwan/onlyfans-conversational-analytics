@@ -544,6 +544,18 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
                   projection_digest=projection_digest, graph_digest=graph_digest,
                   node_count=node_count, edge_count=edge_count, nodes=nodes, edges=edges)
     verify_generation_values(generation, values)
+    if owner is not None and "window_totals" in owner.keys():
+        from app.analytics import publication_results
+
+        if isinstance(graph, delta.VerifiedGraph) and (building or owner["window_totals"] is not None):
+            results = publication_results.compute(db, owner, graph, projection, check)
+            if building:
+                values["read_results"] = results
+            else:
+                _require(results == (owner["window_totals"], owner["reply_index"]),
+                         "analysis_publication_results_invalid")
+        elif not building:
+            publication_results.verify(db, owner, projection, check)
     if isinstance(graph, delta.VerifiedGraph):
         values["analysis_proof"] = graph
     return values

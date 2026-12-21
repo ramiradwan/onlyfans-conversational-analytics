@@ -15,6 +15,73 @@ from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
+def test_published_summary_does_not_decode_chat_buckets(ready, monkeypatch):
+    from app.analytics import summary_buckets
+    from app.services.insights_service import _analytics_update_from_projection
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    projection = f.stores.projections.get_artifact(ACCOUNT).projection
+    expected = _analytics_update_from_projection(projection, None, None)
+
+    def consume(header, totals):
+        return _analytics_update_from_projection(header, None, None, totals)
+
+    monkeypatch.setattr(summary_buckets, 'read', lambda *args: pytest.fail('walked chat buckets'))
+    assert f.stores.projections.published_read(ACCOUNT, consume, summary=True) == expected
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_reply_page_skips_unreturned_conversations(ready, monkeypatch, later):
+    import time_machine
+    from app.analytics import query_canonical
+    from app.analytics.query_runtime import QuestionResources
+    from tests.test_analytics_evidence import policy
+    from tests.test_history_kind_adoption import synthetic_kind
+    import json
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        if later:
+            insert_message(db, "chat-0", "after-cutoff", NOW-timedelta(hours=1), 16)
+        for i in range(3):
+            chat = f'chat-{i}'
+            kind = synthetic_kind(conversation=chat)
+            kind['context']['account_id'] = ACCOUNT
+            db.execute("UPDATE account_messages SET event_kind_json=? WHERE chat_id=?", (json.dumps(kind), chat))
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    end = NOW-timedelta(hours=2)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC", page_size=1,
+                start=NOW-timedelta(days=9), end=end, cutoff=end)
+    read = query_canonical._published_chats
+    visited = []
+
+    def counted(*args):
+        for row in read(*args):
+            visited.append(row[0])
+            yield row
+
+    monkeypatch.setattr(query_canonical, "_published_chats", counted)
+    try:
+        first = resources.execute(policy(ACCOUNT), plan)
+        assert first.page.total_matching_conversations == 3
+        assert first.page.evaluated_conversation_count == 3
+        assert len(first.page.rows) == 1 and first.page.has_more
+        assert len(visited) <= 1 + later
+        second = resources.execute(policy(ACCOUNT), dict(plan, cursor=first.next_cursor))
+        assert second.page.total_matching_conversations == 3
+        assert second.page.rows[0].conversation_ref != first.page.rows[0].conversation_ref
+        assert len(visited) <= 2 * (1 + later)
+        third = resources.execute(policy(ACCOUNT), dict(plan, cursor=second.next_cursor))
+        assert not third.page.has_more
+        assert [p.page.rows[0].latest_evidence_at for p in (first, second, third)] == [
+            NOW-timedelta(days=8)+timedelta(hours=i, minutes=2) for i in (2, 1, 0)]
+    finally:
+        resources.close()
+
+
 @pytest.mark.asyncio
 async def test_summary_reads_while_all_build_workers_are_busy(ready, monkeypatch):
     from app.services import insights_service

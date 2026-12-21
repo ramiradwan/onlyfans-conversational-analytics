@@ -1989,11 +1989,16 @@ class ProjectionRepository:
             connection.execute("DELETE FROM conversation_summaries")
             connection.execute("DELETE FROM projection_accounts")
 
+    def page_reads(self):
+        """Share a canonical handle only while delivering one synchronous page."""
+        return self.canonical.database.shared_reads()
+
     def _projection_authority(
         self, account_id: str, *, require_replay: bool = False
     ) -> tuple[int, dict[str, Any] | None]:
         """Read the canonical activation pointer that makes a projection generation visible."""
-        with self.canonical.database.read() as connection:
+        # End this snapshot before another authority check reuses the handle.
+        with self.canonical.database.read() as connection, connection:
             connection.execute("BEGIN")
             head = connection.execute(
                 """SELECT canonical_revision,view_revision FROM account_heads

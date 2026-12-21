@@ -261,10 +261,23 @@ def consume_summary(db, generation, consume):
     raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? AND creator_account_id=?",
                      (generation_id, account)).fetchone()
     projection = read_projection_model(raw[0])
-    summaries, metrics = [], []
-    for chat, metric, summary in db.execute("""SELECT conversation_ref,metrics,summary FROM selected_analysis_metrics
+    metrics = []
+    for metric, in db.execute("""SELECT metrics FROM selected_analysis_metrics
             WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account)):
         metrics.append(ConversationMetrics.model_validate_json(metric))
-        summaries.append((chat, summary))
     projection = projection.model_copy(update={"conversation_metrics": metrics})
-    return consume(projection, lambda window: read(db, generation_id, account, summaries, window))
+
+    def totals(window):
+        if (window.start == projection.window.start and window.end == projection.window.end
+                and db.execute("PRAGMA user_version").fetchone()[0] >= 49):
+            from app.analytics.publication_results import decode_totals
+
+            row = db.execute("""SELECT window_totals FROM analysis_publications
+                WHERE generation_id=? AND creator_account_id=? AND published=1""", (generation_id, account)).fetchone()
+            if row and row[0] is not None:
+                return decode_totals(row[0])
+        summaries = db.execute("""SELECT conversation_ref,summary FROM selected_analysis_metrics
+            WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account))
+        return read(db, generation_id, account, summaries, window)
+
+    return consume(projection, totals)

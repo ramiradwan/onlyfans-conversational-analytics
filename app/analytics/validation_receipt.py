@@ -46,6 +46,7 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
     43: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     44: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
     45: '768a04ccfaacafee8acfacebdd951853c8a7a691255ee7ab0c6851dbeea0b720',
+    49: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
     48: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
     47: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
     46: '7754a9106eaebdd4caa7030108e0f5c5c545a83f4fb7a17e1fc4c8d6de91c669',
@@ -70,6 +71,8 @@ def content_stamp(connection):
                      else '6a941fc194f32ab3cf8b0e1dda6a1ff4a686b2b596c0e6783f9283247dff18a8')
     if version in (47, 48):
         guards_digest = '630baba25b5d7bc66cba4ddf1e42ca0123d7b61884489fe6910accc198240445'
+    if version == 49:
+        guards_digest = '8c23d736045f574d1b18df0b3ff2d34966afd9f54028fd8c524838800376b3ed'
     if hashlib.sha256(encoded_guards).hexdigest() != guards_digest:
         return None
     table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_content_epoch'").fetchone()
@@ -151,7 +154,7 @@ def publication_receipt(db, stamp, binding):
     """Bind the verified selection to this file and catalog across a restart."""
     identity = db._secured_file_identity
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if not identity or not identity[1] or version not in (44, 45, 46, 47, 48):
+    if not identity or not identity[1] or version not in (44, 45, 46, 47, 48, 49):
         return None
     data = json.dumps([version, identity, stamp, binding], separators=(',', ':')).encode()
     return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()

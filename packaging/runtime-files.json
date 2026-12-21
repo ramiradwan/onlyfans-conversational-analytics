@@ -239,7 +239,8 @@
         "0045_published_questions.sql": "eee77890fe0880a9bce828a52f1ae59c27e22db8c5940126cb6babbeefc2b799",
         "0046_message_versions.sql": "dc235271a7057bda876d18aaa483c1ef204cb044f275e79ea58e741755ab9ca9",
         "0047_summary_buckets.sql": "d3d092030c7c83e158023904705ba947edf6e2e2955eacc7d529cac74f1075f2",
-        "0048_queue_storage.sql": "d8647e0cef1bff6a069e83256dfc59b6c361c3dda30092beaea14f9115212f64"
+        "0048_queue_storage.sql": "d8647e0cef1bff6a069e83256dfc59b6c361c3dda30092beaea14f9115212f64",
+        "0049_publication_results.sql": "d2369ff71c510a704b5a55a686977f338657e2542944e794918ce25200e3bc45"
       }
     }
   ],

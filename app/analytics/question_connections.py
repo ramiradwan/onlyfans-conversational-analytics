@@ -159,6 +159,26 @@ class QuestionReadLease:
         self._check()
         return _Cursor(self._native.execute(*args, **kwargs), self)
 
+    @contextmanager
+    def reply_index(self, sequence):
+        """Only lend bounded reads of the pinned publication's reply keys."""
+        self._check()
+        if self._name != "analytics":
+            raise ProjectionUnavailable()
+        blob = self._native.open_blob("analysis_publications", "reply_index", sequence, True)
+
+        def fetch(offset, size):
+            self._check()
+            if offset < 0 or not 0 < size <= 64 or offset + size > len(blob):
+                raise ProjectionUnavailable()
+            blob.seek(offset)
+            return blob.read(size)
+
+        try:
+            yield fetch
+        finally:
+            blob.close()
+
     def executemany(self, *args, **kwargs):
         self._check()
         return _Cursor(self._native.executemany(*args, **kwargs), self)
