@@ -18,6 +18,7 @@ from app.persistence.database import (
     CanonicalSQLite,
     LocalSQLite,
     ProjectionsSQLite,
+    SQLiteFileChangedError,
 )
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
@@ -3028,7 +3029,11 @@ class ProjectionRepository:
         return items, has_more, generation, coverage, state
 
     def confirm_page_authority(self, account_id: str, generation: dict[str, Any]) -> None:
-        _, current = self._projection_authority(account_id, require_replay=True)
+        database = self.canonical.database
+        with database.shared_reads(), database.read() as connection:
+            if database._observe_private_files() != connection._secured_file_identities:
+                raise SQLiteFileChangedError("page_authority_files_changed")
+            _, current = self._projection_authority(account_id, require_replay=True)
         if current is None or current["generation_id"] != generation["generation_id"]:
             raise ProjectionCursorStale("cursor_stale")
 

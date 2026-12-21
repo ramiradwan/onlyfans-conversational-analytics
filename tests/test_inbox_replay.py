@@ -381,6 +381,34 @@ def test_first_page_restarts_if_authority_rotates(tmp_path, replay_seed, monkeyp
     assert len(set(seen)) == 2 and page.projection_generation == seen[-1]
 
 
+@pytest.mark.parametrize("file", [0, 1, 2])
+def test_final_page_check_rejects_replaced_files(tmp_path, replay_seed, monkeypatch, file):
+    from types import SimpleNamespace
+    from fastapi import Response
+    from app.api.endpoints import history
+    from app.persistence.database import SQLiteFileChangedError
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(history.bridge_store, "require", lambda account: repo)
+    policy = SimpleNamespace(identity=SimpleNamespace(creator_account_id=ACCOUNT))
+    confirm = repo.projection.confirm_page_authority
+    observe = repo.database._observe_private_files
+
+    def replaced():
+        files = list(observe())
+        files[file] = (0, 0)
+        return tuple(files)
+
+    def change(account, generation):
+        monkeypatch.setattr(repo.database, "_observe_private_files", replaced)
+        confirm(account, generation)
+
+    monkeypatch.setattr(repo.projection, "confirm_page_authority", change)
+    with pytest.raises(SQLiteFileChangedError):
+        history.get_message_page("chat-1", Response(), before=None, limit=50, policy=policy)
+
+
 def test_page_reuses_one_canonical_connection_with_fresh_authority(tmp_path, replay_seed, monkeypatch):
     from types import SimpleNamespace
     from app.api.endpoints import history
