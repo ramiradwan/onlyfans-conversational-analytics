@@ -31,6 +31,48 @@ def observed_validation(fixture, monkeypatch):
     return observed
 
 
+def test_advance_rejects_another_generations_coverage_and_receipt(fixture):
+    from types import SimpleNamespace
+    from app.analytics import publication_results as results
+    from app.analytics.validation_receipt import matches_summary, reply_proof, RECEIPT_HEADER
+    from tests.analytics_coverage_fixture import seed_coverage
+
+    f = fixture
+    store = f.stores.projections
+    f.pipeline.project_account(ACCOUNT)
+    with store.database.read() as db:
+        prior = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        foreign = db.execute("SELECT reply_index FROM analysis_publications WHERE generation_id=?",
+                             (prior["generation_id"],)).fetchone()[0]
+    with f.repositories.database.transaction() as db:
+        seed_coverage(db, ACCOUNT, ("chat-0", "chat-1", "chat-2"), f.clock.now)
+        advance(db)
+    projection = f.pipeline.publish_candidate(
+        f.pipeline.build_candidate(ACCOUNT, force=True, full_rebuild=True)).artifact.projection
+    graph = store._active_analysis[3]
+    with store.database.transaction() as db:
+        current = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        owner = db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
+                           (current["generation_id"],)).fetchone()
+        expected = results.compute(db, owner, graph, projection, lambda: None)
+        assert expected[1] == owner["reply_index"] and expected[1] != foreign
+        assert len(foreign) == len(expected[1])
+        blob = db.open_blob("analysis_publications", "reply_index", owner["seq"], False)
+        try:
+            blob.write(foreign)
+        finally:
+            blob.close()
+        receipt = prior["startup_receipt"]
+        db.execute("UPDATE projection_generations SET startup_receipt=? WHERE status='active'", (receipt,))
+        assert receipt[RECEIPT_HEADER:] == reply_proof(foreign)
+        stamp = content_stamp(db)
+        assert matches_summary(db, prior, stamp)
+        assert not matches_summary(db, dict(current, startup_receipt=receipt), stamp)
+        # No changed conversation can hide reuse of the previous coverage.
+        transition = SimpleNamespace(touched=())
+        assert results.advance(db, owner, transition, graph, projection, lambda: None) == expected
+
+
 def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch):
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     assert candidate.staged_generation_id in fixture.stores.projections._validation_receipts.entries

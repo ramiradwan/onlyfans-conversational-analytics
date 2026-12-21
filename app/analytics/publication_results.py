@@ -246,13 +246,20 @@ def advance(db, owner, transition, graph, projection, check):
     """Apply the verifier's actual closures and inserts to the last sealed publication."""
     from app.analytics.graph_analysis_order import key
 
-    from app.analytics.validation_receipt import RECEIPT_HEADER, reply_proof
+    from app.analytics.validation_receipt import RECEIPT_HEADER, content_stamp, matches_summary, reply_proof
 
-    previous = db.execute("""SELECT generation_id,window_totals,reply_index,startup_receipt
-        FROM analysis_publications JOIN projection_generations USING(generation_id,creator_account_id)
+    previous = db.execute("""SELECT generation_id,window_totals,reply_index FROM analysis_publications
         WHERE seq=? AND creator_account_id=? AND published=1""", (owner["basis"], owner["creator_account_id"])).fetchone()
     if previous is None or not previous[1]:
         return None
+    parent = db.execute("""SELECT * FROM projection_generations
+        WHERE generation_id=? AND creator_account_id=? AND status='active'""",
+        (previous[0], owner["creator_account_id"])).fetchone()
+    # Private staging can advance the epoch. Check the complete receipt for
+    # this active parent and compare its proof with the exact bytes to edit.
+    if (parent is None or not matches_summary(db, parent, content_stamp(db))
+            or parent["startup_receipt"][RECEIPT_HEADER:] != reply_proof(previous[2])):
+        return compute(db, owner, graph, projection, check)
     totals = decode_totals(previous[1])
     old = totals.first + (totals.last - totals.first) / 2 if totals.first else None
     totals.first, totals.last = projection.window.start, projection.window.end
@@ -291,9 +298,8 @@ def advance(db, owner, transition, graph, projection, check):
     totals.early = +totals.early
     totals.topics = +totals.topics
     totals.labels = {key: totals.labels[key] for key in totals.topics}
-    if (previous[2] is None or not previous[3] or previous[3][RECEIPT_HEADER:] != reply_proof(previous[2])
-            or _legacy(previous[2])):
-        # Reconstruct unbound or legacy keys from the verified graph.
+    if previous[2] is None or _legacy(previous[2]):
+        # Reconstruct missing or legacy keys from the verified graph.
         latest = []
         for chat, coverage in db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
                 WHERE generation_id=?""", (owner["generation_id"],)):
