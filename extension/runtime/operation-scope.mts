@@ -1,7 +1,16 @@
+export interface OperationLease {
+  readonly signal: AbortSignal;
+  readonly assertCurrent: () => void;
+}
+
+function scopeError(code: string) {
+  return Object.assign(new Error(code), { code });
+}
+
 export class OperationScope {
   #controller = new AbortController();
   #open = false;
-  #pending = new Set();
+  #pending = new Set<Promise<unknown>>();
 
   get isOpen() {
     return this.#open;
@@ -18,18 +27,14 @@ export class OperationScope {
   close(code = 'operation_cancelled') {
     this.#open = false;
     if (!this.#controller.signal.aborted) {
-      const error = new Error(code);
-      error.code = code;
-      this.#controller.abort(error);
+      this.#controller.abort(scopeError(code));
     }
   }
 
-  run(work) {
+  run<T>(work: (lease: OperationLease) => T | Promise<T>): Promise<T> {
     if (typeof work !== 'function') throw new TypeError('Operation scope work is required');
     if (!this.#open) {
-      const error = new Error('scope_closed');
-      error.code = 'scope_closed';
-      return Promise.reject(error);
+      return Promise.reject(scopeError('scope_closed'));
     }
 
     const controller = this.#controller;
@@ -38,9 +43,7 @@ export class OperationScope {
       assertCurrent: () => {
         controller.signal.throwIfAborted();
         if (!this.#open || controller !== this.#controller) {
-          const error = new Error('stale_operation');
-          error.code = 'stale_operation';
-          throw error;
+          throw scopeError('stale_operation');
         }
       },
     });
@@ -63,13 +66,13 @@ export class OperationScope {
 }
 
 export class SerialExecutor {
-  #tail = Promise.resolve();
+  #tail: Promise<unknown> = Promise.resolve();
 
-  /** @template T
-   * @param {() => T | Promise<T>} work
-   * @returns {Promise<T>}
-   */
-  run(work) {
+  async drain() {
+    await this.#tail;
+  }
+
+  run<T>(work: () => T | Promise<T>): Promise<T> {
     if (typeof work !== 'function') throw new TypeError('Serial executor work is required');
     const operation = this.#tail.then(work);
     this.#tail = operation.catch(() => undefined);

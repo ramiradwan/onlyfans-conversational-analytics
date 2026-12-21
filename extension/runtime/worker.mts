@@ -21,7 +21,7 @@ import { createProvisioningIdentityBridge } from '../transport/provisioning-iden
 import { ConsentController } from './consent-controller.mjs';
 import { PreviewMetricsStore } from './preview-metrics.mjs';
 import { clearExtensionLocalData } from './local-data.mjs';
-import { OperationScope, SerialExecutor } from './operation-scope.mjs';
+import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { ActivationEvidenceStore } from './activation-evidence.mjs';
 import { LegalActivationController } from './legal-activation-controller.mjs';
 import { LegalConsentAuthorization } from './legal-consent-authorization.mjs';

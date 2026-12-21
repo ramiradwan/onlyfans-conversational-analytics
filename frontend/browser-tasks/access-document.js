@@ -1,4 +1,4 @@
-import { exact, isPayload } from '../../shared/browser-tasks/wire.mjs';
+import { exact, isPayload } from '../../shared/browser-tasks/wire.mts';
 import { connectExtension } from './extension.js';
 import { renderBrowserTask } from './view.js';
 

@@ -8,7 +8,7 @@ import {
 } from '../contracts/browser.mts';
 import { allowsUiMessage } from './ui-surfaces.mjs';
 import { validateLegalInstrumentBindings } from './legal-instruments.mjs';
-import { SerialExecutor } from './operation-scope.mjs';
+import { SerialExecutor } from './operation-scope.mts';
 import { isActionTimestamp } from './activation-evidence.mjs';
 import {
   authorizationScope,

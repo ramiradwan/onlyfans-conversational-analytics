@@ -1,4 +1,4 @@
-import { isParticipant, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { isParticipant, UUID } from '../../shared/browser-tasks/wire.mts';
 import { NATIVE_LAUNCH_KEY } from './onboarding-native-launch.mjs';
 import { BROWSER_TASK_INSTANCE_KEY as INSTANCE, BROWSER_TASK_ADOPTION_KEY as ADOPTION } from '../contracts/browser.mts';
 
@@ -180,7 +180,7 @@ export function createBrowserTaskOwner({ chromeApi, onboarding, consentControlle
 
 /** Install arrival refreshes only the exact still-open helper document. */
 export async function attachInstalledHelpers(chromeApi) {
-  const { helperGeneration } = await import('../../shared/browser-tasks/wire.mjs');
+  const { helperGeneration } = await import('../../shared/browser-tasks/wire.mts');
   const candidates = (await chromeApi.tabs.query({ url: 'http://bridge.localhost:17871/browser-tasks*' }))
     .filter(tab => helperGeneration(tab.url));
   for (const tab of candidates) {

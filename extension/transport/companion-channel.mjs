@@ -2,7 +2,7 @@ import { createCompanionSession } from './companion-noise-session.mjs';
 import { key32 } from './pairing-contract.mjs';
 import { createFragmentReceiver, fragmentMessage } from './companion-fragments.mjs';
 import { END_CONTROL, WAITING_CONTROL, WAITING_END_CONTROL, isBrowserTaskControl, isBrowserTaskEnd,
-  isBrowserTaskWaiting, isBrowserTaskWaitingEnd } from '../../shared/browser-tasks/wire.mjs';
+  isBrowserTaskWaiting, isBrowserTaskWaitingEnd } from '../../shared/browser-tasks/wire.mts';
 
 export class CompanionChannelError extends Error {
   constructor(code = 'companion_session_refused') { super(code); this.code = code; }

@@ -12,7 +12,7 @@ import {
 import { localHistoryError, startupError, transportState } from '../contracts/delivery.mts';
 import { DocumentObserverCoordinator } from './document-observer.mjs';
 import { allowsUiMessage } from './ui-surfaces.mjs';
-import { OperationScope, SerialExecutor } from './operation-scope.mjs';
+import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { DELETE_INTENT_KEY, deletionIntent } from './deletion-state.mjs';
 import { CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mjs';
 import { LOCAL_SERVICE_PATTERN, LOCAL_SERVICE_HEALTH } from '../transport/local-service-endpoints.mjs';

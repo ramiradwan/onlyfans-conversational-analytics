@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { createBrowserTaskOwner, attachInstalledHelpers } from '../runtime/browser-task-owner.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 import { NATIVE_LAUNCH_KEY } from '../runtime/onboarding-native-launch.mjs';
-import { isObservation } from '../../shared/browser-tasks/wire.mjs';
+import { isObservation } from '../../shared/browser-tasks/wire.mts';
 
 for (const change of ['same creator', 'different creator', 'signed out', 'consent withdrawn', 'changed while reporting access']) {
   test(`first sign-in after Full consent requires the reviewed creator and scope (${change})`, async t => {

@@ -1,4 +1,4 @@
-import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mts';
 
 const browserActions = { 'browser-access': 'browser.access', 'finish-setup': 'browser.pair' };
 const authenticationActions = ['account.connect', 'auth.select', 'auth.switch'];

@@ -1,4 +1,4 @@
-import { exact, isPayload, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { exact, isPayload, UUID } from '../../shared/browser-tasks/wire.mts';
 
 export const BROWSER_AUTH_KEY = 'browser_auth_attempts_v2';
 // The popup's window id lives only in session storage, apart from the journal, so a restarted

@@ -1,5 +1,5 @@
 import { BROWSER_TASK_ENTRY_KEY } from '../contracts/browser.mts';
-import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mts';
 
 const sameScope = (left, right) => left?.scope_id === right?.scope_id
   && left?.disclosure_bundle_id === right?.disclosure_bundle_id;

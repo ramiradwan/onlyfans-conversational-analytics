@@ -22,7 +22,7 @@ function observationWithoutPageEpoch(observation) {
  * currentConsent: () => { mode: string, consent_epoch: string },
  * ensureReady: () => Promise<unknown>,
  * diagnostics: import('./read-only-capture-ingestion.mts').CaptureDiagnostics,
- * operationScope: import('../runtime/operation-scope.mjs').OperationScope
+ * operationScope: import('../runtime/operation-scope.mts').OperationScope
  * }} options */
 export function createAccountBoundCaptureMessageBridge({
   ingestion,

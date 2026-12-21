@@ -1,4 +1,4 @@
-import { isPayload, isObservation } from '../../shared/browser-tasks/wire.mjs';
+import { isPayload, isObservation } from '../../shared/browser-tasks/wire.mts';
 import { createAuthenticationTaskSession } from './authentication-task-session.mjs';
 
 /** Explicit authenticated dispatch only; reconnect and reads never open a window. */

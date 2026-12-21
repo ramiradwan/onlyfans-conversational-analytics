@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createLifecycleStorage } from '../runtime/lifecycle-storage.mts';
-import { OperationScope, SerialExecutor } from '../runtime/operation-scope.mjs';
+import { OperationScope, SerialExecutor } from '../runtime/operation-scope.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 
 test('operation scope invalidates admitted work and drains before reopen', async () => {

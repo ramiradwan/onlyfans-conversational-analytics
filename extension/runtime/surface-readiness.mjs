@@ -1,4 +1,4 @@
-import { exact, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { exact, UUID } from '../../shared/browser-tasks/wire.mts';
 
 export const READINESS_REQUEST = 'readiness.v1';
 export const READINESS_RESPONSE = 'analysis_readiness.v1';

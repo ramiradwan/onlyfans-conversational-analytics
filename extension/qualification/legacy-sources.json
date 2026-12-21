@@ -42,7 +42,6 @@
   "runtime/onboarding-release-config.mjs",
   "runtime/onboarding-workspace-store.mjs",
   "runtime/onboarding-workspace.mjs",
-  "runtime/operation-scope.mjs",
   "runtime/packaged-snow.mjs",
   "runtime/paired-browser-tasks.mjs",
   "runtime/permission-recovery.mjs",

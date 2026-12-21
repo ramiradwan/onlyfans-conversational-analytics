@@ -1,6 +1,6 @@
 import '../shared-setup/shell.css';
 import { applyTheme } from '../shared-setup/presentation.js';
-import { helperGeneration } from '../../shared/browser-tasks/wire.mjs';
+import { helperGeneration } from '../../shared/browser-tasks/wire.mts';
 import { BrowserTaskClient } from './client.js';
 import { renderBrowserTask } from './view.js';
 import { consumeLaunchIntent } from './launch-intent.js';

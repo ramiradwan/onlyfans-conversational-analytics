@@ -1,4 +1,4 @@
-import { isPayloadProjection, isPreparingPayload, UUID } from '../../shared/browser-tasks/wire.mjs';
+import { isPayloadProjection, isPreparingPayload, UUID } from '../../shared/browser-tasks/wire.mts';
 import { parseOnboardingJson } from '../../shared/onboarding/json.mjs';
 import { connectExtension, openWaiting, reattachExtension } from './extension.js';
 import { readBrowserTaskEvents } from './events.js';

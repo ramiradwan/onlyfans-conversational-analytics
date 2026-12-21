@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 
 import { expect } from '@playwright/test';
 import { runNativePermissionInteraction } from './native-permission-diagnostics.mjs';
-import { isTask } from '../../../shared/browser-tasks/wire.mjs';
+import { isTask } from '../../../shared/browser-tasks/wire.mts';
 
 const execFileAsync = promisify(execFile);
 const syntheticLegalBindings = JSON.parse(await readFile(
