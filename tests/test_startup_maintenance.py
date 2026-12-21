@@ -540,6 +540,40 @@ def test_deferred_lineage_refuses_changed_target(tmp_path):
         deferred[path.name]()
 
 
+@pytest.mark.parametrize("change", ["catalog", "database"])
+def test_retained_handoff_refuses_change_after_worker(tmp_path, change):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.persistence.database import CanonicalSQLite
+    from app.persistence.migrations import MigrationRunner, startup_migration_supervision
+    from app.persistence.upgrade_lifecycle import UpgradeRecoveryRequired, UpgradeStore, maintain_existing_stores
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    store = UpgradeStore("canonical.sqlite3", "canonical", catalog)
+    path = tmp_path / store.filename
+    older = tmp_path / "older.sqlite3"
+    (catalog / "0001_initial.sql").write_bytes(b"CREATE TABLE initial(id INTEGER PRIMARY KEY);")
+    if change == "database":
+        MigrationRunner(CanonicalSQLite(older), migrations_dir=catalog).run()
+    (catalog / "0002_second.sql").write_bytes(b"CREATE TABLE second(id INTEGER PRIMARY KEY);")
+    MigrationRunner(CanonicalSQLite(path), migrations_dir=catalog).run()
+    checks = {}
+    assert not maintain_existing_stores(tmp_path, (store,), release_id="synthetic", deferred_checks=checks)
+    check = checks[store.filename]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        check.start(executor)
+        check.pending.result()
+
+    if change == "catalog":
+        (catalog / "0003_third.sql").write_bytes(b"CREATE TABLE third(id INTEGER PRIMARY KEY);")
+    else:
+        older.replace(path)
+    with startup_migration_supervision(lambda: False, retained_history=(path,)):
+        with pytest.raises(UpgradeRecoveryRequired, match="upgrade_retained_state_changed"):
+            check()
+
+
 def _crash_with_wal(path, store, *, broken):
     script = """
 import os, sys, tests.conftest

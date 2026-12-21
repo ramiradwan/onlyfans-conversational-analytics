@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 import base64
 import ctypes
@@ -116,18 +117,27 @@ class RetainedHistoryCheck:
     def __call__(self):
         # A transient failure must retry the inspection, not the failed future.
         pending, self.pending = self.pending, None
-        admit_history(self.path, pending.result() if pending is not None else self.inspect())
+        if pending is None:
+            files = self.inspect()
+        else:
+            files = pending.result()
+            # Application import separates physical validation from admission.
+            if self.inspect(lineage_only=True) != files:
+                raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+        admit_history(self.path, files)
 
 
 def _defer_history_checks(root, stores, inspections, should_cancel, checks):
-    def validate(store):
+    def validate(store, *, lineage_only=False):
         path = root / store.filename
         before = retained_files(path)
         authentication = store.filename == "auth.sqlite3" and os.name == "nt"
         if authentication:
             from app.persistence.auth import remember_auth_validation, auth_snapshot_identity
             auth = auth_snapshot_identity(path, store.catalog)
-        observed = inspect_existing_stores(root, (store,), should_cancel=should_cancel, retained_start=True)
+        observed = inspect_existing_stores(
+            root, (store,), should_cancel=should_cancel, retained_start=True, lineage_only=lineage_only,
+        )
         if observed.get(store.filename) != inspections[store.filename] or before != retained_files(path):
             raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
         if authentication:
@@ -142,7 +152,7 @@ def _defer_history_checks(root, stores, inspections, should_cancel, checks):
         if store.filename == "auth.sqlite3":
             validate(store)
         else:
-            checks[store.filename] = RetainedHistoryCheck(root / store.filename, lambda store=store: validate(store))
+            checks[store.filename] = RetainedHistoryCheck(root / store.filename, partial(validate, store))
 
 
 def _check_cancel(should_cancel: Callable[[], bool]) -> None:
