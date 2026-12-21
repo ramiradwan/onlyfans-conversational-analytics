@@ -1,4 +1,3 @@
-import { DurableIngestOutbox } from './durable-outbox.mts';
 import { AUTHORING_CAPABILITIES } from '../protocol/authoring-capabilities.mts';
 import { parseAgentToBrainMessage, parseBrainToAgentMessage } from '../protocol/index.mts';
 import type { AgentSessionPayload, CommandResultAckPayload, CommandExecuteMessage } from '../protocol/types.mts';
@@ -20,7 +19,7 @@ export class AgentWebSocketClient extends ReadOnlyAgentWebSocketClient {
 
   constructor(options: LocalOptions) {
     super({ ...options, capabilities: options.capabilities ?? AUTHORING_CAPABILITIES });
-    const executor = options.executor ?? (options.onCommand ? { execute: options.onCommand } : undefined);
+    const executor = options.executor ?? (options.onCommand ? { execute: options.onCommand.bind(options) } : undefined);
     const appliedConfig: CommandOptions['appliedConfig'] = options.appliedConfig ?? (() => {
       if (this.configClient?.activeDocument) return this.configClient.activeDocument;
       if (options.onCommand) {
@@ -34,9 +33,8 @@ export class AgentWebSocketClient extends ReadOnlyAgentWebSocketClient {
       }
       return null;
     });
-    const persistence = options.persistence ?? (options.outbox instanceof DurableIngestOutbox ? options.outbox : undefined);
     this.commandService = options.commandService ?? new AgentCommandService({
-      ...(persistence && { persistence }),
+      ...(options.persistence && { persistence: options.persistence }),
       ...(executor && { executor }),
       appliedConfig,
       ...(options.now && { now: options.now }),

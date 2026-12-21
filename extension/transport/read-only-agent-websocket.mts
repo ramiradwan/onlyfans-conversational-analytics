@@ -54,7 +54,7 @@ export interface SocketOptions {
   scheduler?: ConfigOptions['scheduler'];
   idFactory?: () => string;
   monotonicNow?: () => number;
-  persistence?: Persistence;
+  persistence?: Persistence | DurableIngestOutbox;
   outbox?: DurableIngestOutbox;
   configClient?: ReadOnlyAgentConfigClient;
   onSession?: (payload: AgentSessionPayload) => void;
@@ -686,7 +686,9 @@ export class ReadOnlyAgentWebSocketClient {
       );
       this.identity.lastAcknowledgedSourceSeq = committed;
       controls.assertCurrent();
-      await (this.persistence.saveAcknowledgedSourceSeq?.(committed, controls) ?? asyncNoOp());
+      if ('saveAcknowledgedSourceSeq' in this.persistence) {
+        await this.persistence.saveAcknowledgedSourceSeq?.(committed, controls);
+      }
       controls.assertCurrent();
       this.sentSourceSeqs = new Set(
         [...this.sentSourceSeqs].filter((sourceSeq) => sourceSeq > committed),

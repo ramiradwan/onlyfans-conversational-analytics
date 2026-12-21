@@ -110,6 +110,7 @@ export class AtomicConfigActivator {
 
   activate(document: ConfigDocument) {
     this.document = structuredClone(document);
+    return Promise.resolve();
   }
 
   current() {

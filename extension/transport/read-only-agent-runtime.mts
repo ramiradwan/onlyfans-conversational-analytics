@@ -10,6 +10,7 @@ import { createReadOnlyIndexedDbIngestionStorage } from './read-only-indexeddb-i
 import { createLifecycleStorage } from '../runtime/lifecycle-storage.mts';
 import { AgentRuntime, createLazyAccountSigner } from './agent-runtime-core.mts';
 
+import type { IngestAckPayload } from '../protocol/types.mts';
 import type { ConfigOptions } from './read-only-agent-config-client.mts';
 import type { SocketOptions, ReadOnlyAgentWebSocketClient } from './read-only-agent-websocket.mts';
 import type { IngestionRows, IngestionStorage } from './ingestion-types.mts';
@@ -44,7 +45,9 @@ interface Variant<Rows extends IngestionRows> {
   helloCapabilities: NonNullable<SocketOptions['capabilities']>;
 }
 
-type History = HistoryAcquisitionCoordinator | ReturnType<typeof coordinateAcquisition>;
+type History = (HistoryAcquisitionCoordinator | ReturnType<typeof coordinateAcquisition>) & {
+  onIngestAcknowledged?(payload: IngestAckPayload): void | Promise<void>;
+};
 type FactoryOptions = Omit<SocketOptions, 'webSocketFactory'>;
 export interface RuntimeOptions<Rows extends IngestionRows = IngestionRows> extends Partial<Binding> {
   chromeApi?: typeof chrome;
@@ -219,6 +222,7 @@ export function composeAgentRuntime<Rows extends IngestionRows>(options: Runtime
               creatorAccountId, authTicket: ticket, configAuthTicket, agentInstallationId,
             }, { ...controls, signal: controls.signal ? AbortSignal.any([signal, controls.signal]) : signal }),
         }),
+        persistence: durableOutbox,
         outbox: durableOutbox,
         configClient: configuration,
         health: () => configuration.healthSummary(),
@@ -230,10 +234,9 @@ export function composeAgentRuntime<Rows extends IngestionRows>(options: Runtime
         },
         ...(options.onConfigurationChanged && { onConfigAvailable: options.onConfigurationChanged }),
         onSessionLost: () => { void history?.cancelCurrent?.('Agent session ended'); },
-        onIngestAcknowledged: () => {
-          if (!signal.aborted && history && 'onIngestAcknowledged' in history) {
-            void history.onIngestAcknowledged().catch(() => undefined);
-          }
+        onIngestAcknowledged: (payload) => {
+          if (signal.aborted) return;
+          void Promise.resolve(history?.onIngestAcknowledged?.(payload)).catch(() => undefined);
         },
       });
       signal.throwIfAborted();
