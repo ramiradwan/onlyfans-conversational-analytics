@@ -162,3 +162,30 @@ def test_uncached_analyzer_checks_inputs(tmp_path, interrupted, cut, monkeypatch
     finally:
         cleanup(f)
     _check_restart(tmp_path)
+
+
+def _check_backup_pair(f, tmp_path):
+    from app.persistence.backup import backup_canonical_database, backup_projections_database
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+    from tests.continuous_analytics_fixture import NOW
+
+    canonical, projections = tmp_path / "source.backup", tmp_path / "projection.backup"
+    backup_canonical_database(f.repositories.database, canonical)
+    backup_projections_database(f.stores.database, projections)
+    _, manifest = restore_backup_pair_with_deletion_barriers(
+        canonical, tmp_path / "restored.sqlite3", projections_backup=projections,
+        projections_destination=tmp_path / "restored-projections.sqlite3", now=NOW)
+    assert manifest is None
+
+
+@pytest.mark.parametrize("path", ["restart", "recovery", "restore"])
+def test_sender_change_invalidates_legacy_binding(tmp_path, path):
+    f = make_fixture(tmp_path, conversations=1, owned=True)
+    try:
+        _publish(f, path == "recovery")
+        _untracked_change(f, "UPDATE account_messages SET sender_platform_user_id='other' WHERE message_id='m-0-0'")
+        if path == "restore":
+            return _check_backup_pair(f, tmp_path)
+    finally:
+        cleanup(f)
+    _check_restart(tmp_path)

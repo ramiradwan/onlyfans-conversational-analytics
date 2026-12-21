@@ -43,6 +43,7 @@ def _encoded_message(message, source_ordinal: int) -> str:
         + (',"event_kind":' + encoded(json.loads(message["event_kind_json"]))
            if message["event_kind_json"] is not None else '')
         + ',"message_id":' + encode_basestring(str(message["message_id"]))
+        + ',"sender_platform_user_id":' + encoded(message["sender_platform_user_id"])
         + ',"sent_at":' + encode_basestring(instant(str(message["sent_at"])))
         + ',"sentiment":null,"source_ordinal":' + str(source_ordinal)
         + ',"text":' + encode_basestring(str(message["text"])) + '}'
@@ -114,7 +115,7 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
                                          instant(latest[0]) if latest else None), part)
         text_column = 'text' if max_text is None else 'substr(text,1,?) AS text'
         parameters = (account_id, chat_id) if max_text is None else (max_text + 1, account_id, chat_id)
-        messages = db.execute(f"""SELECT message_id,{text_column},sent_at,direction,{kind_column}
+        messages = db.execute(f"""SELECT message_id,{text_column},sent_at,direction,sender_platform_user_id,{kind_column}
             FROM account_messages WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
             ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""", parameters)
         for index, message in enumerate(messages):
@@ -141,7 +142,7 @@ def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda
         return None
     messages = []
     kind_column = message_kind_column(db)
-    for index, item in enumerate(() if header_only else db.execute(f"""SELECT message_id,text,sent_at,direction,{kind_column}
+    for index, item in enumerate(() if header_only else db.execute(f"""SELECT message_id,text,sent_at,direction,sender_platform_user_id,{kind_column}
         FROM account_messages WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
         ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""",
         (account_id, conversation_id))):
@@ -159,6 +160,7 @@ def _message_value(row, index):
     return {"message_id": str(row["message_id"]), "source_ordinal": index,
             "text": str(row["text"]), "sent_at": instant(str(row["sent_at"])),
             "direction": str(row["direction"]), "sentiment": None,
+            "sender_platform_user_id": row["sender_platform_user_id"],
             **({"event_kind": json.loads(row["event_kind_json"])} if row["event_kind_json"] is not None else {})}
 
 

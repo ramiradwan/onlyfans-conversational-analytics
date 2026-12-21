@@ -95,7 +95,7 @@ def _analyze(stage, account, conversation, inputs, previous, cancellation, db, c
         _, _, source, _, _, message = inputs[index]
         if message is not None:
             return message
-        row = db.execute("""SELECT message_id,text,sent_at,direction,event_kind_json FROM account_messages
+        row = db.execute("""SELECT message_id,text,sent_at,direction,event_kind_json,sender_platform_user_id FROM account_messages
             WHERE rowid=? AND creator_account_id=? AND chat_id=? AND is_deleted=0""",
             (source[3][2], account, chat)).fetchone()
         return CanonicalMessage.model_validate(_message_value(row, 0))

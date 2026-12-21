@@ -568,6 +568,7 @@ class CanonicalMessage(AnalyticsModel):
     sentiment: str | None = None
     # The source identity includes this metadata. Only the question reader interprets it.
     event_kind: dict[str, object] | None = Field(default=None, exclude=True)
+    sender_platform_user_id: str | None = Field(default=None, exclude=True)
 
 
 class CanonicalAcquisitionCoverage(AnalyticsModel):

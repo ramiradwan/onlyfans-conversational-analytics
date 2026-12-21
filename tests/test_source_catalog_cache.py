@@ -20,8 +20,11 @@ pytestmark = [pytest.mark.ci_tier('integration')]
     {"message_id": "supported-kind", "text": "hello", "sent_at": "2026-09-18T12:00:00+00:00",
      "direction": "inbound", "event_kind_json": json.dumps(synthetic_kind())},
 ])
-def test_fast_message_encoding_matches_existing_canonical_json(message):
+@pytest.mark.parametrize("sender", [None, "other"])
+def test_fast_message_encoding_matches_existing_canonical_json(message, sender):
+    message = dict(message, sender_platform_user_id=sender)
     expected = encoded({
+        "sender_platform_user_id": sender,
         "message_id": str(message["message_id"]),
         "source_ordinal": 17,
         "text": str(message["text"]),

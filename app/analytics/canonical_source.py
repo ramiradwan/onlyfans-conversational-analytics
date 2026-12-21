@@ -669,7 +669,7 @@ class HistoryAnalyticsSource:
             kind_column = message_kind_column(connection)
             messages = connection.execute(
                 f"""SELECT chat_id,message_id,text,sent_at,direction,
-                          winning_stream_epoch,winning_source_seq,{kind_column}
+                          winning_stream_epoch,winning_source_seq,{kind_column},sender_platform_user_id
                      FROM account_messages
                     WHERE creator_account_id=? AND is_deleted=0
                     ORDER BY chat_id,sent_at,winning_stream_epoch,
@@ -690,6 +690,7 @@ class HistoryAnalyticsSource:
                     "text": str(row[2]),
                     "sent_at": self._iso(str(row[3])),
                     "direction": str(row[4]),
+                    "sender_platform_user_id": row[8],
                     "sentiment": None,
                     **({"event_kind": json.loads(row[7])} if row[7] is not None else {}),
                 }

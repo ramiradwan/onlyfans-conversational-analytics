@@ -362,6 +362,24 @@ def exchange_bytes(artifact, reference):
     return raw
 
 
+def frozen_content(source, account):
+    from app.analytics.identity import model_content_identity
+
+    model = source.account_read_model(account)
+    for chat in model.conversations.values():
+        for message in chat["messages"]:
+            message.pop("sender_platform_user_id")
+    return model_content_identity(model).content_digest
+
+
+def frozen_projection(projection, reference, account):
+    # The byte fixture predates sender identity. Verify today's digest before translating it.
+    assert projection.projection_digest == projection_digest(projection)
+    projection = projection.model_copy(update={"canonical_content_digest": frozen_content(reference.source, account)})
+    projection.projection_digest = projection_digest(projection)
+    return projection
+
+
 def reference_signatures(reference):
     reader = reference.stores.graph
     artifact = reference.artifacts[ACCOUNT]
@@ -369,13 +387,14 @@ def reference_signatures(reference):
         "base": BASE,
         "accounts": [dict(graph=graph_signatures(reader.nodes(item.projection.account_ref),
                                                  reader.edges(item.projection.account_ref)),
-                          projection=projection_signatures(item.projection))
-                     for item in reference.artifacts.values()],
+                          projection=projection_signatures(frozen_projection(item.projection, reference, account)))
+                     for account, item in reference.artifacts.items()],
         "sections": section_signatures(artifact.nodes, artifact.edges, artifact.projection.message_enrichments),
         "bounded": answers_signature(bounded_answers(reader)),
         "algorithms": answers_signature(algorithm_answers(reader)),
         "pricing": pricing_signature(reference),
-        "exchange": sha256(exchange_bytes(artifact, reference)).hexdigest(),
+        "exchange": sha256(exchange_bytes(artifact.model_copy(update={
+            "projection": frozen_projection(artifact.projection, reference, ACCOUNT)}), reference)).hexdigest(),
     }
 
 
@@ -460,6 +479,7 @@ def test_complete_artifact_matches_base(reference, expected):
             assert reader.get_edge(partition, edges[0].edge_id) == edges[0]
         assert reader.get_node(partition, node_id(account, LONG, "absent")) is None
         projection = reconstructed_projection(artifact.projection, account, snapshot, metrics, nodes, edges)
+        projection = frozen_projection(projection, reference, account)
         assert projection_signatures(projection) == expected["accounts"][index]["projection"]
         if account == ACCOUNT:
             assert fact_pricing_digest(nodes, edges, reference) == expected["pricing"]["sha256"]
@@ -674,7 +694,7 @@ def test_fragment_composition_matches_base(expected):
 
 
 def incremental_signature(path, *, insertion):
-    from tests.continuous_analytics_fixture import ACCOUNT as owner, advance, cleanup, content_identity, insert_message
+    from tests.continuous_analytics_fixture import ACCOUNT as owner, advance, cleanup, insert_message
     from tests.test_dominant_append_reuse import dominant_fixture
     from tests.test_tied_insertion_reuse import insertion_fixture
 
@@ -697,7 +717,7 @@ def incremental_signature(path, *, insertion):
         # Recompute the historical signature with its original content binding and revision.
         revision = fixture.pipeline._base_revision
         projection = artifact.projection.model_copy(update={
-            "canonical_content_digest": content_identity(fixture.source).content_digest,
+            "canonical_content_digest": frozen_content(fixture.source, owner),
             "pipeline_revision": revision,
             "pipeline_config_digest": FrozenGraphPipeline._configuration_digest(
                 revision, fixture.pipeline.enrichment.config_digest),
@@ -726,4 +746,4 @@ def test_projection_digests_are_recomputed(reference, expected):
     })
     projection = reconstructed_projection(header, ACCOUNT, snapshot, metrics,
                                           reader.nodes(partition), reader.edges(partition))
-    assert projection_signatures(projection) == expected["accounts"][0]["projection"]
+    assert projection_signatures(frozen_projection(projection, reference, ACCOUNT)) == expected["accounts"][0]["projection"]
