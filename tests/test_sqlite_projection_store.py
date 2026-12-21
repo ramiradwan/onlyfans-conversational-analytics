@@ -881,7 +881,7 @@ def test_50000_node_stage_renews_short_writer_lease_through_validation(
         update={"projection_digest": projection_content_digest(projection)}
     )
     artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=[])
-    artifact._source_digest = canonical.source_digest
+    artifact._build_evidence = canonical.source_digest, projection.projection_digest
     identity = canonical_identity(canonical)
 
     started = time.monotonic()

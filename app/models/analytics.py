@@ -549,7 +549,7 @@ class RebuildArtifact(AnalyticsModel):
     nodes: list[GraphNode]
     edges: list[GraphEdge]
     # Build evidence is local to the handoff and outside the serialized graph.
-    _source_digest: str | None = PrivateAttr(default=None)
+    _build_evidence: tuple[str, str] | None = PrivateAttr(default=None)
 
     def __eq__(self, other):
         if not isinstance(other, RebuildArtifact):

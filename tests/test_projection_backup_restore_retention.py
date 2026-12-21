@@ -198,8 +198,10 @@ def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
         activation=repositories.projection_activation, canonical_identity_reader=source.read_identity, reconcile=False)
     canonical_backup, projection_backup = tmp_path / 'canonical.backup', tmp_path / 'analytics.backup'
     try:
-        store.replace_artifact(artifact.model_copy(update={'projection': projection}), creator_account_id=ACCOUNT,
-                               canonical_identity=source.read_identity(ACCOUNT))
+        # Seed an internally consistent generation to exercise the restore check.
+        foreign = artifact.model_copy(update={'projection': projection})
+        foreign._build_evidence = artifact._build_evidence[0], projection.projection_digest
+        store.replace_artifact(foreign, creator_account_id=ACCOUNT, canonical_identity=source.read_identity(ACCOUNT))
         backup_canonical_database(repositories.database, canonical_backup)
         manifest = backup_projections_database(legacy, projection_backup)
         assert verify_backup(projection_backup, expected_store='projections') == manifest

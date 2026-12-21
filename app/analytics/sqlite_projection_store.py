@@ -58,6 +58,7 @@ from app.analytics.projection_store import (
     ProjectionRevisionConflict,
     empty_projection,
     projection_content_digest,
+    verified_build_source,
 )
 from app.analytics.sqlite_graph_store import (
     SQLiteGraphGenerationWriter,
@@ -714,7 +715,7 @@ class SQLiteAnalyticsProjectionStore:
             return None
         values = self._validate_persisted_generation(generation_id, materialize_graph=True)
         artifact = RebuildArtifact(projection=values["projection"], nodes=values["nodes"], edges=values["edges"])
-        artifact._source_digest = values.get("graph_source_digest")
+        artifact._build_evidence = values.get("graph_build_evidence")
         return artifact
 
     def replace(
@@ -874,8 +875,8 @@ class SQLiteAnalyticsProjectionStore:
             else:
                 same_content = False
         else:
+            content = verified_build_source(artifact) or canonical_identity.content_digest
             if projection.pipeline_revision != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
-                content = artifact._source_digest or canonical_identity.content_digest
                 if self.activation.graph_source_digest(creator_account_id) != content:
                     raise ProjectionActivationConflict("graph source content differs")
             safe_nodes, safe_edges = (safe_graph_records(artifact.nodes, artifact.edges)
@@ -1844,7 +1845,9 @@ class SQLiteAnalyticsProjectionStore:
                     values["publication"] = publication
                 verify_generation_values(generation, values)
                 if materialize_graph and generation["graph_layout"] == "graph":
-                    values["graph_source_digest"] = json.loads(generation["canonical_high_water_json"]).get("content_digest")
+                    source = json.loads(generation["canonical_high_water_json"]).get("content_digest")
+                    if source:
+                        values["graph_build_evidence"] = source, values["projection_digest"]
                 check()
                 if capture_startup is not None:
                     try:
@@ -2162,8 +2165,9 @@ class SQLiteAnalyticsProjectionStore:
         )
         if current is None:
             return False
-        if (current._source_digest and hasattr(self.activation, "graph_source_digest")
-                and self.activation.graph_source_digest(creator_account_id) != current._source_digest):
+        source = verified_build_source(current)
+        if (source and hasattr(self.activation, "graph_source_digest")
+                and self.activation.graph_source_digest(creator_account_id) != source):
             return False
         safe_nodes, safe_edges = safe_graph_records(artifact.nodes, artifact.edges)
         return (

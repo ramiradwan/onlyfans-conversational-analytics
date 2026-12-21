@@ -159,6 +159,37 @@ def test_legacy_backup_pair_restores_and_reseeds(tmp_path, monkeypatch):
         cleanup(restored)
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "memory"])
+def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend):
+    from app.analytics.projection_encoding import projection_digest
+    from app.persistence.projection_activation import ProjectionActivationConflict
+
+    f = make_fixture(tmp_path, backend, owned=True, conversations=1)
+
+    def build():
+        return f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
+
+    try:
+        old = build()
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET text=text||'x'")
+        current = build()
+        projection = old.projection.model_copy(update={
+            "canonical_content_digest": current.projection.canonical_content_digest,
+            "source_revision": current.projection.source_revision,
+            "graph": old.projection.graph.model_copy(update={"source_revision": current.projection.source_revision}),
+        })
+        projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
+        swapped = current.model_copy(update={"projection": projection, "nodes": old.nodes, "edges": old.edges})
+        assert swapped != current
+        with pytest.raises(ProjectionActivationConflict):
+            f.stores.projections.replace_artifact(swapped, creator_account_id=ACCOUNT, force=True)
+        assert f.stores.projections.get(ACCOUNT) is None
+        assert f.stores.projections.replace_artifact(current, creator_account_id=ACCOUNT, force=True)
+    finally:
+        cleanup(f)
+
+
 def _untracked_change(f, sql):
     with f.repositories.database.transaction() as db:
         def token():

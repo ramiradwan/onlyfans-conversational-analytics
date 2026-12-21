@@ -126,7 +126,7 @@ class ProjectionCandidate:
 
     reference: GenerationReference | None = None
     source_identity_proof: object | None = field(default=None, repr=False, compare=False)
-    source_digest: str | None = field(default=None, repr=False, compare=False)
+    build_evidence: tuple[str, str] | None = field(default=None, repr=False, compare=False)
     publication_cancelled: CancellationCheck | None = field(default=None, repr=False, compare=False)
     _artifact_reader: Callable[[], RebuildArtifact] | None = field(default=None, repr=False, compare=False)
 
@@ -136,7 +136,7 @@ class ProjectionCandidate:
                 raise CanonicalRevisionChanged()
             return self._artifact_reader()
         artifact = RebuildArtifact.model_validate_json(self.artifact_json)
-        artifact._source_digest = self.source_digest
+        artifact._build_evidence = self.build_evidence
         return artifact
 
 
@@ -359,7 +359,7 @@ class AnalyticsPipeline:
             staged_generation_id=staged_generation_id,
             artifact_json=b"" if reference is not None else artifact.model_dump_json().encode("utf-8"),
             reference=reference, source_identity_proof=source_identity_proof,
-            source_digest=artifact._source_digest if isinstance(artifact, RebuildArtifact) else None,
+            build_evidence=artifact._build_evidence if isinstance(artifact, RebuildArtifact) else None,
             _artifact_reader=reader,
             reset_derived=reset_derived,
             requires_publication=requires_publication,
@@ -939,7 +939,8 @@ class AnalyticsPipeline:
         })
         check()
         artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
-        artifact._source_digest = account.source_digest
+        artifact._build_evidence = (account.source_digest or projection.canonical_content_digest,
+                                    projection.projection_digest)
         return artifact
 
     def _artifact(

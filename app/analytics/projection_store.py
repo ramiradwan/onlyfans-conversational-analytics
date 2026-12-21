@@ -40,6 +40,16 @@ CLEAR_PIPELINE_CONFIG_DIGEST = "sha256:" + hashlib.sha256(
 ).hexdigest()
 
 
+def verified_build_source(artifact: RebuildArtifact) -> str | None:
+    """The projection digest also binds the independently checked graph digest."""
+    if artifact._build_evidence is None:
+        return None
+    source, built = artifact._build_evidence
+    if artifact.projection.projection_digest != built:
+        raise ProjectionActivationConflict("graph content differs from build")
+    return source
+
+
 class ProjectionRevisionConflict(RuntimeError):
     """Raised when projection revision monotonicity or determinism is violated."""
 
@@ -666,6 +676,7 @@ class InMemoryAnalyticsProjectionStore:
             or projection.canonical_content_digest != canonical_identity.content_digest
         ):
             raise ProjectionRevisionConflict("projection_canonical_identity_invalid")
+        verified_build_source(artifact)
         nodes, edges = safe_graph_records(artifact.nodes, artifact.edges)
         node_counts = Counter(item.kind.value for item in nodes)
         edge_counts = Counter(item.relation.value for item in edges)
@@ -689,11 +700,9 @@ class InMemoryAnalyticsProjectionStore:
             )
         ):
             raise ProjectionRevisionConflict("projection_artifact_invalid")
-        return RebuildArtifact(
-            projection=deepcopy(projection),
-            nodes=nodes,
-            edges=edges,
-        )
+        validated = RebuildArtifact(projection=deepcopy(projection), nodes=nodes, edges=edges)
+        validated._build_evidence = artifact._build_evidence
+        return validated
 
     def _collect_locked(self, creator_account_id: str) -> None:
         retired = sorted(

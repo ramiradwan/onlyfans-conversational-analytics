@@ -442,8 +442,11 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
         creator = projection.creator_metrics.model_copy(update={"active_from": first + timedelta(days=1)})
         projection = projection.model_copy(update={"creator_metrics": creator})
         projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
-        store.replace_artifact(original.model_copy(update={"projection": projection}),
-            creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
+        # Simulate a build with incorrect metrics so startup must check the inline rows.
+        incorrect = original.model_copy(update={"projection": projection})
+        incorrect._build_evidence = original._build_evidence[0], projection.projection_digest
+        store.replace_artifact(incorrect, creator_account_id=ACCOUNT,
+            canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
         with store.database.read() as db:
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == 'graph'
         store.close()
