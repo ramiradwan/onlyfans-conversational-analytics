@@ -171,6 +171,7 @@ export function startWorker(variant: WorkerVariant) {
     runtimeSummary,
     hasSavedPairing: () => companionClient.hasSavedPairing(),
     isConnected: () => companionClient.connected,
+    captureControlOwner: () => companionClient.captureControlOwner(),
   });
 
   const legalActivationController = new LegalActivationController({

@@ -1,5 +1,6 @@
 import { isRecord } from '../contracts/values.mts';
 import {
+  type CaptureControlOwner,
   UI_STATUS_MESSAGE_TYPE,
   UI_HISTORY_CHOICE_MESSAGE_TYPE,
   UI_TRANSITION_MESSAGE_TYPE,
@@ -25,7 +26,7 @@ import { ConsentRuntime, type BindingAdapter, type Runtime } from './consent-run
 import { CaptureControl } from './capture-control.mts';
 import { finishDeletion } from './consent-deletion.mts';
 import {
-  type ConsentState, type ConsentMode, type ActiveMode, isActiveMode,
+  type ConsentState, type ConsentMode, type ActiveMode, isActiveMode, fullCaptureMode,
   CONSENT_STORAGE_KEY, CONSENT_POLICY_REVISION, defaultConsentState, validatedState,
 } from './consent-state.mts';
 import {
@@ -58,6 +59,7 @@ export interface ConsentControllerOptions {
   hasSavedPairing?: () => Promise<boolean>;
   scheduler?: Scheduler;
   isConnected: () => boolean;
+  captureControlOwner: () => CaptureControlOwner;
   now?: () => Date;
 }
 
@@ -90,6 +92,7 @@ export class ConsentController {
   private readonly clearLocalData: () => Promise<unknown>;
   private readonly activeModeAuthorization: ConsentControllerOptions['activeModeAuthorization'];
   private readonly runtimeSummary: () => RuntimeSummary;
+  private readonly captureControlOwner: () => CaptureControlOwner;
   private readonly isConnected: () => boolean;
   private readonly now: () => Date;
   readonly captureScope: OperationScope;
@@ -130,6 +133,7 @@ export class ConsentController {
     hasSavedPairing = () => Promise.resolve(false),
     scheduler = globalThis,
     isConnected = () => false,
+    captureControlOwner = () => 'unknown',
     now = () => new Date(),
   }: ConsentControllerOptions) {
     if (!chromeApi?.storage?.local || !chromeApi?.scripting || !chromeApi?.permissions) {
@@ -169,6 +173,7 @@ export class ConsentController {
     this.activeModeAuthorization = activeModeAuthorization;
     this.runtimeSummary = runtimeSummary;
     this.isConnected = isConnected;
+    this.captureControlOwner = captureControlOwner;
     this.now = now;
     this.captureScope = captureScope;
     this.legalScope = legalScope;
@@ -235,7 +240,7 @@ export class ConsentController {
     }
   }
 
-  #invalidate(code: string) {
+  #invalidate(code: string, suspended = false) {
     this.controlGeneration += 1;
     this.lifecycle.cancelRetry();
     this.adapter.invalidate?.();
@@ -244,8 +249,7 @@ export class ConsentController {
     this.captureScope.close(code);
     this.observer.invalidate();
     // Stop published senders and cancel startup at the call boundary, before queue admission.
-    const stopping = this.lifecycle.suspend();
-    void stopping.catch(() => undefined);
+    if (!suspended) void this.lifecycle.suspend().catch(() => undefined);
     return this.controlGeneration;
   }
 
@@ -380,10 +384,29 @@ export class ConsentController {
     });
   }
 
+  // A page cannot take ownership by closing the very channel it must check.
+  // Leave the companion intact through queue admission and asynchronous checks.
+  #uiTransition(mode: string) {
+    if (mode === 'revoked') return this.setMode(mode);
+    const generation = this.controlGeneration;
+    return this.controlQueue.run(async () => {
+      await this.#loadStateLocked();
+      this.#assertGeneration(generation);
+      if (isActiveMode(mode) && this.state.mode !== mode) throw new Error('Mode changed');
+      return this.#setModeLocked(mode, {}, generation, undefined, true);
+    });
+  }
+
+  #assertPageControl(mode: string) {
+    if ((mode === 'pause' || mode === 'resume') && fullCaptureMode(this.state)
+      && this.captureControlOwner() !== 'offline') throw new Error('Desktop control unavailable');
+  }
+
   async #setModeLocked(
-    mode: string, { evidenceEventId = null }: ModeOptions, generation: number, captureCommand?: CaptureCommand,
+    mode: string, { evidenceEventId = null }: ModeOptions, generation: number, captureCommand?: CaptureCommand, fromPage = false,
   ): Promise<ConsentStatus> {
     this.#assertGeneration(generation);
+    if (fromPage) this.#assertPageControl(mode);
     const currentState = structuredClone(this.state);
     let nextMode: ConsentMode;
     let resumeMode: ActiveMode | null = null;
@@ -424,10 +447,19 @@ export class ConsentController {
         captureCommand ? { code: 'capture_control_refused' } : {});
     }
     this.#assertGeneration(generation);
+    if (fromPage) this.#assertPageControl(mode);
     this.captureScope.close('consent_transition');
     await this.lifecycle.suspend();
     await this.captureScope.drain();
     this.#assertGeneration(generation);
+    if (fromPage) {
+      try { this.#assertPageControl(mode); }
+      catch (error) {
+        await this.#reconcileLocked(generation);
+        throw error;
+      }
+      generation = this.#invalidate(`consent_${mode}`, true);
+    }
     const authorizationEventId = nextMode === 'revoked' ? null
       : evidenceEventId ?? this.state.authorization_event_id;
     const epochChanged = this.state.mode !== nextMode
@@ -517,7 +549,7 @@ export class ConsentController {
 
   async #statusLocked(): Promise<ConsentStatus> {
     const [preview, permissions] = await Promise.all([this.previewMetrics.summary(), this.#permissions()]);
-    return { ...this.#projectStatus(permissions), preview };
+    return { ...this.#projectStatus(permissions), preview, capture_control_owner: this.captureControlOwner() };
   }
 
   #onStorageChanged(changes: Record<string, chrome.storage.StorageChange>, areaName: string) {
@@ -602,7 +634,7 @@ export class ConsentController {
       && Object.keys(message).length === 2
       && typeof message.mode === 'string'
     ) {
-      void this.setMode(message.mode).then(
+      void this.#uiTransition(message.mode).then(
         (status) => sendResponse({ ok: true, status }),
         () => sendResponse({ ok: false, code: 'transition_rejected' }),
       );

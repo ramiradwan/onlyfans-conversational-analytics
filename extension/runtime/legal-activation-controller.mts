@@ -1,5 +1,6 @@
 import { isRecord } from '../contracts/values.mts';
 import {
+  UI_SNAPSHOT_MESSAGE_TYPE,
   LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
   LEGAL_ACCEPT_TERMS_MESSAGE_TYPE,
   LEGAL_ACKNOWLEDGE_RISK_MESSAGE_TYPE,
@@ -223,14 +224,23 @@ export class LegalActivationController {
 
   // Reading evidence can pause consent. Read both projections in the same
   // queue slot, with permissions and delivery state sampled after reconciliation.
-  authorizationSnapshot() {
+  #snapshot<T>(read: (context: LegalOperation) => Promise<T>) {
     return this.#run(async context => {
       const legal = await this.#statusLocked(context);
       context.assertCurrent();
-      const consent = await context.authorizationStatus();
+      const status = await read(context);
       context.assertCurrent();
-      return { consent, legal };
+      return { status, legal };
     });
+  }
+
+  async authorizationSnapshot() {
+    const { status, legal } = await this.#snapshot(context => context.authorizationStatus());
+    return { consent: status, legal };
+  }
+
+  surfaceSnapshot() {
+    return this.#snapshot(context => context.status());
   }
 
   status() { return this.#run((context) => this.#statusLocked(context)); }
@@ -454,6 +464,7 @@ export class LegalActivationController {
       return true;
     };
     if (keys.length === 1) {
+      if (message.type === UI_SNAPSHOT_MESSAGE_TYPE) return reply(this.surfaceSnapshot());
       if (message.type === LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE) return reply(this.status());
       if (message.type === LEGAL_AUDIT_EXPORT_MESSAGE_TYPE) return reply(this.exportAuditTrail());
     }

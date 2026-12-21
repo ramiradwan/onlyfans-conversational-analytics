@@ -1,4 +1,15 @@
 // Names shared by the worker and extension pages. Admission belongs to the worker.
+export const PAIRING_PORT_NAME = 'ofca.companion.pairing';
+export const PAIRING_STATES = [
+  'unpaired', 'paired', 'pairing', 'compare', 'pairing_failed', 'desktop_not_ready', 'unavailable', 'setup_incomplete',
+] as const;
+export interface PairingState {
+  state: typeof PAIRING_STATES[number];
+  comparison_code: string | null;
+}
+
+export type CaptureControlOwner = 'desktop' | 'offline' | 'unknown';
+export const UI_SNAPSHOT_MESSAGE_TYPE = 'ofca.ui.snapshot';
 export const UI_STATUS_MESSAGE_TYPE = 'ofca.ui.status';
 export const UI_HISTORY_CHOICE_MESSAGE_TYPE = 'ofca.ui.history-choice';
 export const UI_TRANSITION_MESSAGE_TYPE = 'ofca.ui.transition';

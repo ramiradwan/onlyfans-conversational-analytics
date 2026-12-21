@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
+import { CompanionOfflineError, openLoopbackSocket } from '../transport/companion-channel.mts';
 import { applyControl, browserSurface, createSurfaceReporter } from '../runtime/browser-surface.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 
@@ -14,7 +15,7 @@ const SURFACE = { schema: 'ofca-browser-surface/v2', capture: 'paused', site_acc
 function event() { const listeners = []; return { listeners, addListener(fn) { listeners.push(fn); }, removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } }; }
 function area() { const values = {}; return { values, async get(keys) { return Object.fromEntries(keys.filter((k) => Object.hasOwn(values, k)).map((k) => [k, values[k]])); }, async set(update) { Object.assign(values, structuredClone(update)); }, async remove(keys) { for (const k of keys) delete values[k]; } }; }
 
-function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBrowserTaskEnd = null,
+function harness({ mode = 'paused', openChannel = null, onBrowserTask = null, beforeRpc = null, onBrowserTaskEnd = null,
   onBrowserTaskWaiting = null, readCaptureControlStatus, advertised = true } = {}) {
   let consent = mode, paired = true, time = 1_800_000_000_000;
   const timers = new Set();
@@ -42,6 +43,7 @@ function harness({ mode = 'paused', onBrowserTask = null, beforeRpc = null, onBr
     loadSnow: async () => ({ SnowSession: class {} }),
     loadTrust: async () => ({}),
     channelFactory: async (options) => {
+      if (openChannel) await openChannel();
       const closeListeners = [], controlListeners = [], rpcCalls = [];
       const channel = {
         identity: { ...vector.expected.identity, pairing_id: vector.offer.pairing_id }, closed: false, rpcCalls, options,
@@ -111,12 +113,14 @@ test('a paused Full extension holds one authenticated control-only session', asy
   assert.ok(!h.channels[0].rpcCalls.some((call) => call.method === 'agent.storage.unseal'), 'no storage key is unlocked');
   assert.deepEqual(h.channels[0].rpcCalls[2].params, SURFACE);
   assert.equal(h.client.controlReady(), true);
+  assert.equal(h.client.captureControlOwner(), 'desktop');
   await h.client.ensureControl();
   assert.equal(h.channels.length, 1, 'repeated signals reuse the session');
   h.setMode('off');
   await h.client.ensureControl();
   assert.equal(h.channels[0].closed, true);
   assert.equal(h.client.controlReady(), false);
+  assert.equal(h.client.captureControlOwner(), 'unknown');
 });
 
 test('paused tasks stay on the pinned control channel and reconnect never repeats them', async () => {
@@ -201,7 +205,7 @@ test('surface pages learn when the desktop app can control this browser', async 
   h.client.reportSurface(SURFACE);
   const states = [];
   h.client.registerPopup();
-  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('popup.html'), frameId: 0 },
+  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('setup.html'), frameId: 0 },
     onMessage: event(), onDisconnect: event(), postMessage(value) { states.push(value); } };
   h.chrome.runtime.onConnect.listeners[0](port);
   await tick();
@@ -217,7 +221,7 @@ test('surface pages learn when the desktop app can control this browser', async 
 test('desktop control waits for current authentication and surface acknowledgment', async () => {
   const h = delayedSurfaceHarness({ delayAuthentication: true }), states = [], readiness = [];
   h.client.registerPopup();
-  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('popup.html'), frameId: 0 },
+  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('setup.html'), frameId: 0 },
     onMessage: event(), onDisconnect: event(), postMessage(value) { states.push(value); } };
   h.chrome.runtime.onConnect.listeners[0](port);
   h.client.subscribe(() => readiness.push(h.client.controlReady()));
@@ -454,3 +458,37 @@ test('waiting is advertised only after the end control and reaches its handler o
     assert.equal(waits.length, 2);
   }
 });
+
+test('only an endpoint error before opening confirms that the desktop is offline', async () => {
+  const socket = { close() {} };
+  const open = () => openLoopbackSocket('fixture', { webSocketFactory: () => socket });
+  const first = open();
+  socket.onerror();
+  await assert.rejects(first, CompanionOfflineError);
+  const retry = open();
+  socket.onclose({ code: 4008 });
+  await assert.rejects(retry, error => !(error instanceof CompanionOfflineError));
+  const pending = open();
+  socket.onopen();
+  const channel = await pending;
+  socket.onerror();
+  await assert.rejects(channel.receive(), error => !(error instanceof CompanionOfflineError));
+});
+
+for (const mode of ['paused', 'full']) {
+  for (const [failure, expected] of [[new CompanionOfflineError(), 'offline'], [new Error(), 'unknown']]) {
+    test(mode + ' control owner is ' + expected + ' after ' + failure.constructor.name, async () => {
+      const gate = deferred();
+      const h = harness({ mode, openChannel: () => gate.promise });
+      assert.equal(h.client.captureControlOwner(), 'unknown');
+      const pending = mode === 'paused' ? h.client.ensureControl() : h.client.adapter.loadBrainBinding().catch(() => undefined);
+      await tick();
+      assert.equal(h.client.captureControlOwner(), 'unknown');
+      gate.reject(failure);
+      await pending;
+      assert.equal(h.client.captureControlOwner(), expected);
+      h.client.invalidate();
+      assert.equal(h.client.captureControlOwner(), 'unknown');
+    });
+  }
+}
