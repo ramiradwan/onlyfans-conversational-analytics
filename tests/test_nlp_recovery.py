@@ -18,7 +18,7 @@ from app.models.knowledge_contributions import record_digest
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.nlp_dependencies import DependencyPersistence
 from app.persistence.retention import CreatorVaultRetention
-from tests.continuous_analytics_fixture import ACCOUNT, insert_message, advance
+from tests.continuous_analytics_fixture import ACCOUNT, content_identity, insert_message, advance
 from tests.test_knowledge_contributions import data, durable_frame, seal, seal_legacy, _positive
 from tests.test_nlp_canonical_execution import execution as licensed_execution, authority_basis
 
@@ -351,7 +351,7 @@ def test_whole_pinned_selection_conflicts_or_keeps_every_exact_origin(data, iden
     c, refs = prepare(data)
     f, repo, spec, members, profile, frames, policy = data
     intent = str(uuid4())
-    identity = f.source.read_identity(ACCOUNT)
+    identity = content_identity(f.source)
     members = [m.model_copy(update={'source_revision': identity.revision}) for m in members]
     other = spec.model_copy(update={'request_id': intent, 'job_id': intent, 'contribution_id': str(uuid4()),
         'input': spec.input.model_copy(update={'canonical_revision': identity.revision,

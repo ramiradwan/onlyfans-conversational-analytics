@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -547,6 +548,13 @@ class RebuildArtifact(AnalyticsModel):
     projection: AnalyticsProjection
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+    # Build evidence is local to the handoff and outside the serialized graph.
+    _build_evidence: tuple[str, str] | None = PrivateAttr(default=None)
+
+    def __eq__(self, other):
+        if not isinstance(other, RebuildArtifact):
+            return NotImplemented
+        return (self.projection, self.nodes, self.edges) == (other.projection, other.nodes, other.edges)
 
 
 class CanonicalMessage(AnalyticsModel):
@@ -560,6 +568,7 @@ class CanonicalMessage(AnalyticsModel):
     sentiment: str | None = None
     # The source identity includes this metadata. Only the question reader interprets it.
     event_kind: dict[str, object] | None = Field(default=None, exclude=True)
+    sender_platform_user_id: str | None = Field(default=None, exclude=True)
 
 
 class CanonicalAcquisitionCoverage(AnalyticsModel):
@@ -579,6 +588,7 @@ class CanonicalConversation(AnalyticsModel):
 
     conversation_id: str
     platform_user_id: str
+    participant_missing: bool = Field(default=False, exclude=True)
     display_name: str | None = None
     unread_count: int = Field(default=0, ge=0)
     last_message_at: AwareDatetime | None = None

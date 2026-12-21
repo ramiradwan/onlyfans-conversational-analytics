@@ -13,6 +13,156 @@ from tests.test_dominant_append_reuse import dominant_fixture
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
+def test_update_detaches_metrics_without_recursive_copy(tmp_path, analytics_schema, monkeypatch):
+    from app.models.analytics import ConversationMetrics
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW)
+        copy = ConversationMetrics.model_copy
+        def shallow_only(self, **kwargs):
+            assert not kwargs.get("deep")
+            return copy(self, **kwargs)
+
+        monkeypatch.setattr(ConversationMetrics, "model_copy", shallow_only)
+        stage = f.stores.projections.stage_built_artifact
+        def verify(artifact, **kwargs):
+            parent = f.stores.projections._active_analysis[3]
+            for metric in artifact.projection.conversation_metrics:
+                old = parent.by_ref[metric.conversation_ref]
+                assert old is not metric
+                for field, value in vars(old).items():
+                    if isinstance(value, dict) or hasattr(value, "model_copy"):
+                        assert getattr(metric, field) is not value
+            return stage(artifact, **kwargs)
+
+        monkeypatch.setattr(f.stores.projections, "stage_built_artifact", verify)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    finally:
+        cleanup(f)
+
+
+def test_failed_stats_roll_back_message_versions(tmp_path, analytics_schema, monkeypatch):
+    from app.persistence.database import _TrackedConnection
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        execute = _TrackedConnection.execute
+        def fail_stats(self, sql, *args):
+            if "INSERT INTO graph_partition_stats" in sql:
+                raise RuntimeError("stats_failure")
+            return execute(self, sql, *args)
+        monkeypatch.setattr(_TrackedConnection, "execute", fail_stats)
+        with pytest.raises(RuntimeError, match="stats_failure"):
+            f.pipeline.build_candidate(ACCOUNT)
+        with f.stores.database.read() as db:
+            assert db.execute("SELECT count(*) FROM analysis_messages").fetchone()[0] == 0
+    finally:
+        cleanup(f)
+
+
+def test_update_reuses_connections_between_checks(tmp_path, analytics_schema, monkeypatch):
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW)
+        counts = Counter()
+        for store in (f.repositories.database, f.stores.database):
+            def counted(*args, original=store.connect, **kwargs):
+                counts[original.__self__] += 1
+                return original(*args, **kwargs)
+            monkeypatch.setattr(store, "connect", counted)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        # Build and publication can run independently. The pinned source read,
+        # graph writer and concurrent heartbeat each need a separate handle.
+        assert counts[f.repositories.database] == 3
+        assert counts[f.stores.database] == 4
+    finally:
+        cleanup(f)
+
+
+@pytest.mark.parametrize("change", ["edit", "leave", "enter", "insert", "header", "outside", "owned"])
+def test_restart_checks_selected_inputs_without_change_triggers(tmp_path, analytics_schema, change):
+    from datetime import timedelta
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema, owned=change == "owned")
+    try:
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "outside", NOW - timedelta(days=120))
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            def position():
+                return tuple(db.execute("SELECT token,canonical_revision FROM analytics_source_tokens "
+                                        "JOIN account_heads USING(creator_account_id)").fetchone())
+            before = position()
+            triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                                  "AND tbl_name IN ('account_messages','account_chats') ORDER BY rowid").fetchall()
+            for name, _ in triggers:
+                db.execute(f'DROP TRIGGER "{name}"')
+            if change == "insert":
+                insert_message(db, "chat-0", "extra", NOW)
+            elif change == "header":
+                db.execute("UPDATE account_chats SET display_name='other'")
+            elif change == "leave":
+                db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='m-0-0'")
+            elif change == "enter":
+                db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='outside'", (NOW.isoformat(),))
+            else:
+                key = "outside" if change == "outside" else "m-0-0"
+                db.execute("UPDATE account_messages SET text=text||'x' WHERE message_id=?", (key,))
+            for _, ddl in triggers:
+                db.execute(ddl)
+            assert position() == before
+    finally:
+        cleanup(f)
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        assert (reopened.stores.database.active_generation(ACCOUNT) is not None) == (change == "outside")
+    finally:
+        cleanup(reopened)
+
+
+def test_tracked_updates_bind_token_without_scanning(tmp_path, analytics_schema, monkeypatch):
+    from app.analytics import source_snapshot
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        def unexpected(*args, **kwargs):
+            pytest.fail("tracked updates must not scan the account")
+        monkeypatch.setattr(source_snapshot, "scan_identity", unexpected)
+        original = f.source.analytics_snapshot
+        def bounded(*args, **kwargs):
+            from dataclasses import replace
+            return replace(original(*args, **kwargs), chat_ids=unexpected)
+        monkeypatch.setattr(f.source, "analytics_snapshot", bounded)
+        for change in ("append", "edit", "delete"):
+            if change == "delete":
+                from app.persistence.retention import CreatorVaultRetention
+                CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, "extra")
+            else:
+                with f.repositories.database.transaction() as db:
+                    if change == "append":
+                        insert_message(db, "chat-0", "extra", NOW)
+                    else:
+                        db.execute("UPDATE account_messages SET text=text||'x' WHERE message_id='extra'")
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+            assert candidate.source_identity_proof.identity == f.source.read_identity(ACCOUNT)
+            f.pipeline.publish_candidate(candidate)
+            assert f.pipeline.prepare_questions(ACCOUNT, candidate.source_revision)
+    finally:
+        cleanup(f)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (
@@ -556,9 +706,6 @@ def publication_seed(tmp_path_factory, analytics_schema):
             db.execute("UPDATE account_messages SET winning_stream_epoch=3 WHERE message_id='m-0-0'")
             advance(db)
         old = f.pipeline.project_account(ACCOUNT).artifact
-        with f.repositories.database.transaction() as db:
-            insert_message(db, 'chat-0', 'new', NOW, 20)
-            advance(db)
     finally:
         cleanup(f)
     paths = (f.repositories.database.path, f.repositories.projection_database.path, f.stores.database.path)
@@ -577,7 +724,7 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
         copyfile(path, tmp_path / path.name)
     worker = Path(__file__).with_name('projection_crash_worker.py')
     result = subprocess.run([sys.executable, str(worker), point, str(tmp_path/'canonical.sqlite3'),
-        str(tmp_path/'analytics.sqlite3'), '--retained-analysis'], cwd=worker.parent.parent,
+        str(tmp_path/'analytics.sqlite3'), '--retained-analysis', '--append-after-open'], cwd=worker.parent.parent,
         timeout=30, check=False)
     assert result.returncode == 91
     for attempt in range(2):
@@ -600,6 +747,12 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
             if attempt:
                 assert visible is not None
             else:
+                if point in ("verification_receipt", "verification_retry"):
+                    # These interruptions precede the worker's first write.
+                    assert visible == old
+                    with f.repositories.database.transaction() as db:
+                        insert_message(db, 'chat-0', 'new', NOW, 20)
+                        advance(db)
                 f.pipeline.project_account(ACCOUNT)
             recovered = f.stores.projections.get_artifact(ACCOUNT)
             if visible is not None and visible != old:

@@ -7,7 +7,7 @@ from collections.abc import Collection
 from app.persistence import sqlite_api as sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -1949,13 +1949,14 @@ class SQLiteGraphGenerationWriter:
         operation_error: BaseException | None = None
         started = False
         try:
-            self.refresh()
+            self._check_heartbeat()
+            self._write_connection = self.database.connect()
+            self._renew_on_connection(self._write_connection)
             with self._state_lock:
                 self._terminal_transition = False
             self._start_heartbeat()
             started = True
             self._check_heartbeat()
-            self._write_connection = self.database.connect()
             from app.analytics.database import GENERATION_WRITE_CACHE_KIB
             self._write_connection.execute(f"PRAGMA cache_size=-{GENERATION_WRITE_CACHE_KIB}")
             yield
@@ -2091,8 +2092,12 @@ class SQLiteGraphGenerationWriter:
         node_count: int,
         edge_count: int,
         graph_digest: str,
+        transaction=None,
     ) -> None:
-        with self._owned_transaction() as connection:
+        if transaction is not None:
+            self._check_heartbeat()
+            self._renew_owned(transaction)
+        with nullcontext(transaction) if transaction is not None else self._owned_transaction() as connection:
             connection.execute(
                 """
                 INSERT INTO graph_partition_stats (

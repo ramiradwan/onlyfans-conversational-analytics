@@ -691,7 +691,6 @@
         "app/analytics/opaque_refs.py",
         "app/analytics/query_*.py",
         "app/analytics/question_connections.py",
-        "app/analytics/question_work.py",
         "app/analytics/evidence*.py",
         "app/analytics/__init__.py",
         "app/analytics/README.md",
@@ -706,7 +705,6 @@
         "app/analytics/validation_receipt.py",
         "app/analytics/currentness.py",
         "app/analytics/sql/0012_generation_content_epoch.sql",
-        "app/analytics/catalog_cache.py",
         "app/analytics/source_coverage.py",
         "app/analytics/exchange_*.py",
         "app/analytics/nlp_literals.py",
@@ -1491,8 +1489,7 @@
           "app/persistence/sql/0010_analytics_source_tokens.sql",
           "app/persistence/sql/legacy_analytics_v9/0009_analytics_source_tokens.sql",
           "app/analytics/source_tokens.py",
-          "app/persistence/json_header.py",
-          "app/analytics/catalog_cache.py"
+          "app/persistence/json_header.py"
         ]
       },
       {
@@ -1504,8 +1501,7 @@
           "app/transport/manager.py",
           "app/persistence/sql/0010_analytics_source_tokens.sql",
           "app/persistence/sql/legacy_analytics_v9/0009_analytics_source_tokens.sql",
-          "app/analytics/source_tokens.py",
-          "app/analytics/catalog_cache.py"
+          "app/analytics/source_tokens.py"
         ]
       },
       {
@@ -1560,8 +1556,7 @@
           "app/analytics/projection_verification.py",
           "app/analytics/validation_receipt.py",
           "app/analytics/currentness.py",
-          "app/analytics/sql/0012_generation_content_epoch.sql",
-          "app/analytics/catalog_cache.py"
+          "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
       {
@@ -1625,7 +1620,6 @@
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_queue_changes.py",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/question_work.py",
           "app/analytics/pipeline.py",
           "app/analytics/runtime.py",
           "app/analytics/nlp_runtime.py",
@@ -1665,7 +1659,6 @@
         "path_patterns": [
           "app/analytics/nlp_report_*.py",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/question_work.py",
           "app/analytics/pipeline.py",
           "app/analytics/*projection_store.py",
           "app/analytics/rebuild.*",
@@ -1711,8 +1704,7 @@
           "app/analytics/projection_verification.py",
           "app/analytics/validation_receipt.py",
           "app/analytics/currentness.py",
-          "app/analytics/sql/0012_generation_content_epoch.sql",
-          "app/analytics/catalog_cache.py"
+          "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
       {
@@ -1770,8 +1762,7 @@
           "app/analytics/projection_verification.py",
           "app/analytics/validation_receipt.py",
           "app/analytics/currentness.py",
-          "app/analytics/sql/0012_generation_content_epoch.sql",
-          "app/analytics/catalog_cache.py"
+          "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
       {

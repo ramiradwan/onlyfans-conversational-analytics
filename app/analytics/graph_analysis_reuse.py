@@ -197,9 +197,6 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
     graph = parent.fork()
     changed = set(scopes)
     changed.update(parent.headers[chat][0] for chat in previous.expiring(plan.cutoff))
-    # Account-wide coverage can change a conversation without a message edit.
-    changed.update(name for name, digest in parent.headers.values()
-                   if snapshot.digests.get(name) != "sha256:" + digest.hex())
     confidence = Confidence(parent)
     by_ref = parent.by_ref.copy()
     removed, facts = [], []
@@ -209,7 +206,9 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         ref = conversation_ref(account, key)
         chat = binary(ref)
         prior = by_ref.pop(ref, None)
-        if prior and key in snapshot.digests and parent.headers[chat][0] == key:
+        visible = snapshot.question_db.execute("SELECT 1 FROM account_chats WHERE creator_account_id=? "
+                                               "AND chat_id=? AND is_deleted=0", (account, key)).fetchone()
+        if prior and visible and parent.headers[chat][0] == key:
             update = local(key, prior)
             if update is not None:
                 new, replacements[chat] = _apply_edit(parent, plan, confidence, graph, prior, *update)
@@ -220,7 +219,7 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         old = previous(ref) if prior else None
         if old is not None and old.chat != key:
             raise ValueError("analysis_metrics_binding_invalid")
-        new = derive(key, old) if key in snapshot.digests else None
+        new = derive(key, old) if visible else None
         if not old and not new:
             continue
         if old:
@@ -244,7 +243,7 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         check()
         chat = binary(ref)
         # A candidate exposes mutable models. Never lend it the verifier's headers.
-        metrics.append(by_ref[ref] if chat in replacements else by_ref[ref].model_copy(deep=True))
+        metrics.append(by_ref[ref] if chat in replacements else versions.detached_metrics(by_ref[ref]))
         if chat in replacements:
             plan.components.append(replacements[chat])
             plan.fingerprint.update(plan.payloads[chat])

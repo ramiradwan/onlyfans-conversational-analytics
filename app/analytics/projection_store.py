@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 from collections import Counter
@@ -38,6 +39,25 @@ CLEAR_PIPELINE_REVISION = "analytics.clear.v1"
 CLEAR_PIPELINE_CONFIG_DIGEST = "sha256:" + hashlib.sha256(
     b"ofca:analytics-clear:v1"
 ).hexdigest()
+
+
+def verified_build_source(artifact: RebuildArtifact) -> str | None:
+    """The projection digest also binds the independently checked graph digest."""
+    if artifact._build_evidence is None:
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
+        return None
+    from app.analytics.source_tokens import _graph_build_evidence
+
+    evidence = artifact._build_evidence
+    if (type(evidence) is not tuple or len(evidence) != 2 or type(evidence[0]) is not str
+            or type(evidence[1]) is not str or not evidence[1].isascii()):
+        raise ProjectionActivationConflict("graph build required")
+    source, signature = evidence
+    _, expected = _graph_build_evidence(source, artifact.projection.projection_digest)
+    if not hmac.compare_digest(signature, expected):
+        raise ProjectionActivationConflict("graph content differs from build")
+    return source
 
 
 class ProjectionRevisionConflict(RuntimeError):
@@ -254,6 +274,8 @@ class InMemoryAnalyticsProjectionStore:
         cancellation_check=None,
     ) -> bool:
         del cancellation_check
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
         if artifact.projection.account_ref != account_ref(creator_account_id):
             raise ProjectionActivationConflict("projection_account_ref_invalid")
         identity = canonical_identity or self._observed_identity(creator_account_id)
@@ -666,6 +688,7 @@ class InMemoryAnalyticsProjectionStore:
             or projection.canonical_content_digest != canonical_identity.content_digest
         ):
             raise ProjectionRevisionConflict("projection_canonical_identity_invalid")
+        verified_build_source(artifact)
         nodes, edges = safe_graph_records(artifact.nodes, artifact.edges)
         node_counts = Counter(item.kind.value for item in nodes)
         edge_counts = Counter(item.relation.value for item in edges)
@@ -689,11 +712,9 @@ class InMemoryAnalyticsProjectionStore:
             )
         ):
             raise ProjectionRevisionConflict("projection_artifact_invalid")
-        return RebuildArtifact(
-            projection=deepcopy(projection),
-            nodes=nodes,
-            edges=edges,
-        )
+        validated = RebuildArtifact(projection=deepcopy(projection), nodes=nodes, edges=edges)
+        validated._build_evidence = artifact._build_evidence
+        return validated
 
     def _collect_locked(self, creator_account_id: str) -> None:
         retired = sorted(

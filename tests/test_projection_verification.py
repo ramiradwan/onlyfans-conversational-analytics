@@ -428,23 +428,30 @@ def test_retained_generation_strictly_verifies_projection_document(tmp_path):
                 storage.recompute_generation(db, row["generation_id"], materialize_projection=False)
 
 
-def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
+def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path, monkeypatch):
     from datetime import timedelta
 
     from app.analytics.factory import create_analytics_stores
-    from app.models.analytics import RebuildArtifact
 
     fixture = make_fixture(tmp_path, owned=True)
     store = fixture.stores.projections
     try:
-        original = fixture.pipeline._build(ACCOUNT, fixture.source.account_read_model(ACCOUNT), projection_generation=1)
-        projection = original.projection
+        from app.analytics import pipeline
+        metrics = pipeline.build_creator_metrics
+
+        def late_start(*args):
+            creator = metrics(*args)
+            return creator.model_copy(update={"active_from": creator.active_from + timedelta(days=1)})
+
+        monkeypatch.setattr(pipeline, "build_creator_metrics", late_start)
+        # Seed the older, inconsistent metadata before exercising startup.
+        artifact = fixture.pipeline._build(ACCOUNT, fixture.source.account_read_model(ACCOUNT), projection_generation=1)
+        options = dict(creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT))
+        generation = store.stage_artifact(artifact, **options)
+        assert store.publish_generation(generation, **options)
+        projection = artifact.projection
         first = min(item.sent_at for item in projection.message_enrichments)
-        creator = projection.creator_metrics.model_copy(update={"active_from": first + timedelta(days=1)})
-        projection = projection.model_copy(update={"creator_metrics": creator})
-        projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
-        store.replace_artifact(RebuildArtifact(projection=projection, nodes=original.nodes, edges=original.edges),
-            creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
+        assert projection.creator_metrics.active_from == first + timedelta(days=1)
         with store.database.read() as db:
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == 'graph'
         store.close()

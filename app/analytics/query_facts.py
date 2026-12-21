@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable, Literal, Protocol
@@ -42,22 +43,86 @@ class QuestionFactsSession(QuestionReadSession, Protocol):
 
 
 
-def capture_questions(db, account, chat, fact, check):
-    """Persist only classification, coverage and opaque evidence bindings."""
-    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES
-    from app.analytics.opaque_refs import message_ref
-    from app.analytics.source_coverage import AcquisitionCoverage
+# Use the same typed bytes for the version writer and independent source scan.
+MESSAGE_INPUT = """CAST(json_array(m.chat_id,m.message_id,m.rowid,m.sent_at,m.winning_stream_epoch,
+    m.winning_source_seq,m.direction,m.text,m.event_kind_json,m.sender_platform_user_id,
+    m.upstream_updated_at,m.content_hash) AS BLOB) AS source_bytes"""
 
-    coverage = AcquisitionCoverage(db, account).conversation(chat)
-    if coverage:
-        coverage.pop("generation_id")
-    sources = {}
+
+def input_header(raw):
+    participant = None if raw.get("participant_missing") else raw["platform_user_id"]
+    return header_digest(raw["conversation_id"], participant, raw.get("display_name"), raw.get("acquisition_coverage"))
+
+
+def header_digest(chat, participant, display, coverage):
+    return sha256(json.dumps([chat, participant is None, participant, display, coverage],
+                             sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+def capture_questions(db, account, chat, check):
+    from app.analytics.canonical_source import _EVIDENCE_COLUMNS, _EVIDENCE_TABLES
+
+    result = {}
     for row in db.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.message_id,m.rowid,
-            m.event_kind_json,c.platform_user_id FROM {_EVIDENCE_TABLES}
+            m.event_kind_json,c.platform_user_id,{MESSAGE_INPUT} FROM {_EVIDENCE_TABLES}
             WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0""", (account, chat)):
         check()
-        sources[message_ref(account, chat, row[9])] = source_binding(account, chat, row)
-    return coverage, tuple(sources[item.enrichment.message_ref] for item, _ in fact.rows)
+        result[row[9]] = source_binding(account, chat, row), sha256(row["source_bytes"]).digest()
+    return result
+
+
+def selection_matches(db, analytics, account, generation):
+    """Compare the complete current selection with the exact publication window."""
+    from app.analytics.query_canonical import removals_match
+    from app.analytics.source_coverage import AcquisitionCoverage
+
+    if not removals_match(db, account, json.loads(generation["canonical_high_water_json"])):
+        return False
+    owner = generation["generation_id"]
+    published = analytics.execute("""SELECT retention_cutoff,published,creator_account_id,basis
+        FROM analysis_publications WHERE generation_id=?""", (owner,)).fetchone()
+    if not published:
+        return False
+    cutoff = datetime.fromisoformat(published[0])
+    headers, messages = {}, {}
+    for chat, ref, digest in analytics.execute("""SELECT chat_key,conversation_ref,input_digest
+            FROM selected_analysis_metrics WHERE generation_id=?""", (owner,)):
+        if chat in headers:
+            return False
+        headers[chat] = ref, digest
+    if published[1]:
+        # A published selection has no staged rows or pending closures.
+        rows = analytics.execute("""SELECT message_id,conversation_ref,input_digest FROM analysis_messages
+            WHERE creator_account_id=? AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)""",
+            (published[2], published[3], published[3]))
+    else:
+        rows = analytics.execute("""SELECT message_id,conversation_ref,input_digest
+            FROM selected_analysis_messages WHERE generation_id=?""", (owner,))
+    for key, ref, digest in rows:
+        if key in messages:
+            return False
+        messages[key] = ref, digest
+
+    coverage = AcquisitionCoverage(db, account)
+    visible = {chat: (participant, display) for chat, participant, display in db.execute(
+        "SELECT chat_id,platform_user_id,display_name FROM account_chats WHERE creator_account_id=? AND is_deleted=0",
+        (account,))}
+    selected = {}
+    for chat, key, sent_at, kind, payload in db.execute(f"""SELECT m.chat_id,m.message_id,m.sent_at,
+            m.event_kind_json,{MESSAGE_INPUT} FROM account_messages m
+            WHERE m.creator_account_id=? AND m.is_deleted=0""", (account,)):
+        if chat not in visible or datetime.fromisoformat(sent_at) <= cutoff:
+            continue
+        if kind is not None and imported_history_kind(kind, chat) == "system":
+            continue
+        if chat not in selected:
+            header = headers.pop(chat, None)
+            if not header or header[1] != header_digest(chat, *visible[chat], coverage.conversation(chat)):
+                return False
+            selected[chat] = header[0]
+        if messages.pop(key, None) != (selected[chat], sha256(payload).digest()):
+            return False
+    return not headers and not messages
 
 
 def source_binding(account, chat, row):

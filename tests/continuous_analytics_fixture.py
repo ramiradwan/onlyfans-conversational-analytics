@@ -18,6 +18,34 @@ NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 ACCOUNT = 'synthetic-continuous-owner'
 
 
+def content_identity(source):
+    """Version-one job documents require the digest of the full canonical input."""
+    with source.history.database.read_snapshot() as db:
+        return source._untracked_identity(db, ACCOUNT)
+
+
+def legacy_model(source):
+    """The original canonical JSON omitted senders and the missing-participant flag."""
+    model = source.account_read_model(ACCOUNT)
+    model.source_token = model.source_digest = None
+    for chat in model.conversations.values():
+        chat.pop("participant_missing", None)
+        for message in chat["messages"]:
+            del message["sender_platform_user_id"]
+    return model
+
+
+def match_fixture_token(original, replica, account):
+    """Match random source tokens only for identical synthetic histories."""
+    with original.history.database.read_snapshot() as db:
+        expected = original._untracked_identity(db, account)
+        token = original._tokens.token(db, account)
+    with replica.history.database.transaction() as db:
+        assert replica._untracked_identity(db, account) == expected
+        assert db.execute("UPDATE analytics_source_tokens SET token=? WHERE creator_account_id=?",
+                          (token.value, account)).rowcount == 1
+
+
 class RecordingSource(HistoryAnalyticsSource):
     def __init__(self, history):
         super().__init__(history)
@@ -27,12 +55,6 @@ class RecordingSource(HistoryAnalyticsSource):
     def conversation_read_model(self, account_id, conversation_id, **kwargs):
         self.loaded.append(conversation_id)
         return super().conversation_read_model(account_id, conversation_id, **kwargs)
-
-    def conversation_append(self, account_id, conversation_id, *args, **kwargs):
-        tail = super().conversation_append(account_id, conversation_id, *args, **kwargs)
-        if tail is not None:
-            self.loaded.append(conversation_id)
-        return tail
 
     def account_read_model(self, account_id):
         self.full_reads += 1

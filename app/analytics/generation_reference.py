@@ -95,4 +95,6 @@ def read_referenced_artifact(store, account_id: str, reference: GenerationRefere
     check_reference(store, account_id, reference)
     if store.canonical_identity_reader(account_id) != reference.canonical_identity:
         raise CanonicalRevisionChanged()
-    return RebuildArtifact(projection=values["projection"], nodes=values["nodes"], edges=values["edges"])
+    artifact = RebuildArtifact(projection=values["projection"], nodes=values["nodes"], edges=values["edges"])
+    artifact._build_evidence = values.get("graph_build_evidence")
+    return artifact

@@ -118,8 +118,8 @@ def test_indexed_message_barrier_insert_and_update_are_bounded(tmp_path):
 def test_upgrade_preserves_historical_ledger_content_identity_and_backup(tmp_path, lineage):
     database, _ = _historical_database(tmp_path, lineage)
     source = HistoryAnalyticsSource(SimpleNamespace(database=database))
-    identity = source.read_identity(ACCOUNT)
     with database.read() as connection:
+        identity = source._untracked_identity(connection, ACCOUNT)
         old_ledger, old_content = _ledger(connection), _content(connection)
         token = (connection.execute("SELECT token FROM analytics_source_tokens").fetchone()[0]
                  if lineage == "analytics" else None)
@@ -154,7 +154,9 @@ def test_upgrade_preserves_historical_ledger_content_identity_and_backup(tmp_pat
             assert current_catchup == catchup
         else:
             assert len(current_catchup) == 1 and current_catchup[0][0] == ACCOUNT
-    assert source.read_identity(ACCOUNT) == identity
+        assert source._untracked_identity(connection, ACCOUNT) == identity
+        current_identity = source._tokens.token(connection, ACCOUNT).identity
+    assert source.read_identity(ACCOUNT) == current_identity
     reopened = MigrationRunner(CanonicalSQLite(database.path))
     assert reopened.run() == [] and reopened.last_backup_path is None
     with ReadOnlyCanonicalDatabase(database.path) as readonly:

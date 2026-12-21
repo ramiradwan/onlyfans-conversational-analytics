@@ -236,9 +236,8 @@ async def test_canonical_only_restore_discards_projection_and_rebuilds(
         runtime.repositories.database, backup_path
     )
     assert verify_backup(backup_path, expected_store="canonical") == manifest
-    identity = identity_reader(runtime.repositories)(
-        runtime.creator_account_id
-    )
+    with runtime.repositories.database.read_snapshot() as db:
+        identity = history_source_for(runtime.repositories)._untracked_identity(db, runtime.creator_account_id)
     assert identity is not None
     assert manifest.high_water["account_identities"] == {
         runtime.creator_account_id: {

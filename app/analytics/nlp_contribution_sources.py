@@ -11,7 +11,7 @@ from app.analytics.nlp_preview import (
 )
 from app.analytics.opaque_refs import account_ref, message_ref, participant_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
-from app.analytics.source_snapshot import scan_identity
+from app.analytics.source_snapshot import stored_content_digests
 from app.nlp.contracts import SourceBinding
 from app.nlp.preview_parameters import RECURRENCE_SOURCE_DIGEST
 
@@ -54,8 +54,9 @@ class ContributionSourceGuard:
                           (spec.creator_account_id,)).fetchone()
         if head is None or head[0] != spec.input.canonical_revision:
             raise ValueError('knowledge_input_changed')
-        identity, _, _ = scan_identity(db, spec.creator_account_id, head[0], check=budget.check, consume=budget.consume)
-        if identity.content_digest.removeprefix('sha256:') != spec.input.canonical_content_sha256:
+        digests = stored_content_digests(db, spec.creator_account_id, head[0],
+                                         check=budget.check, consume=budget.consume)
+        if "sha256:" + spec.input.canonical_content_sha256 not in digests:
             raise ValueError('knowledge_input_changed')
 
     @staticmethod

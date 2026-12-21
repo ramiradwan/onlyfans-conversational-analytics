@@ -22,7 +22,7 @@ from app.analytics.graph_schema import validate_edge_properties, validate_node_p
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
-from app.analytics.source_snapshot import SourceCatalog, conversation_digest, encoded
+from app.analytics.source_snapshot import SourceCatalog, encoded
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
     AnalyticsProjection, ConversationMetrics, EngagementState, EntityType, GraphNodeKind, GraphProjectionSummary,
@@ -33,7 +33,6 @@ from app.models.analytics import (
 BLOCK_MESSAGES = 256
 BLOCK_BYTES = 1 << 20
 ANALYSIS_HASH_RECORD_LIMIT = 2_097_152
-MIN_APPEND_PREFIX = 1024
 LABELS = tuple(item.value for item in SentimentLabel)
 STATES = tuple(item.value for item in EngagementState)
 DIRECTIONS = (MessageDirection.INBOUND, MessageDirection.OUTBOUND)
@@ -233,31 +232,25 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                                               cutoff, cancellation, check)
                 if updated is not NotImplemented:
                     return updated
-            if (catalog and previous is not None and all(reuse_outputs)
-                    and previous.input_digest == binary(snapshot.digests[chat])
-                    and previous.metrics.started_at > cutoff >= instant(previous.cutoff)):
-                fact = replace(previous, cutoff=timestamp(cutoff))
-            else:
-                fact = (_append_analysis(pipeline, account_id, snapshot, chat, cutoff, cancellation, previous,
-                                         reuse_outputs) if catalog else None)
-                if fact is None:
-                    raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
-                    conversations = pipeline._canonical_conversations(
-                        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
-                        cancellation_check=cancellation,
-                    )
-                    if not conversations:
-                        return None
-                    conversation = conversations[0]
-                    content = (snapshot.digests[chat] if catalog
-                               else conversation_digest(conversation.model_dump(mode="json")))
-                    fact = analyze_conversation(pipeline, account_id, conversation, content, cutoff, cancellation,
-                                                previous, reuse_outputs)
-            if catalog and snapshot.question_db is not None:
-                from app.analytics.query_facts import capture_questions
-                fact = replace(fact, questions=capture_questions(
-                    snapshot.question_db, account_id, chat, fact, check))
-            return replace(fact, chat=chat)
+            raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
+            conversations = pipeline._canonical_conversations(
+                AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
+                cancellation_check=cancellation,
+            )
+            if not conversations:
+                return None
+            from app.analytics.query_facts import capture_questions, input_header
+            coverage = raw.get("acquisition_coverage")
+            content = input_header(raw)
+            captured = (capture_questions(snapshot.question_db, account_id, chat, check)
+                        if catalog and snapshot.question_db is not None else None)
+            fact = analyze_conversation(pipeline, account_id, conversations[0], content, cutoff, cancellation,
+                                        previous, reuse_outputs, captured)
+            if captured is not None:
+                if coverage:
+                    coverage = {k: v for k, v in coverage.items() if k != "generation_id"}
+                fact = replace(fact, questions=(coverage, tuple(captured[key][0] for _, _, key, _ in fact.sources)))
+            return fact
 
         if load_previous:
             plan.parent = load_previous.generation
@@ -266,7 +259,7 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                 from app.analytics.graph_analysis_delta import changed_scopes
                 from app.analytics.graph_analysis_reuse import build_from_parent
 
-                scopes = changed_scopes(account_id, snapshot, load_previous.publication)
+                scopes = changed_scopes(account_id, snapshot, load_previous)
                 if scopes is not None:
                     from app.analytics.graph_analysis_inputs import point_changes
                     points = point_changes(snapshot, account_id, load_previous.publication, check)
@@ -284,7 +277,7 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                         points = None
                         plan = Changes(timestamp(cutoff), parent=load_previous.generation)
         missing = dict(load_previous.metrics) if load_previous else {}
-        for chat in sorted(snapshot.digests if catalog else snapshot.conversations):
+        for chat in snapshot.chat_ids() if catalog else sorted(snapshot.conversations):
             check()
             previous = load_previous(conversation_ref(account_id, chat)) if load_previous is not None else None
             if previous:
@@ -304,33 +297,6 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
             plan.visit(previous, None)
         plan.participants(partition, load_previous.metrics.values() if load_previous else (), metrics)
     return tuple(facts), findings, metrics, _bounded_candidate_graph(partition, facts, metrics, check), plan
-
-
-def _append_analysis(pipeline, account, snapshot, chat, cutoff, cancellation, previous, reuse_outputs):
-    if (previous is None or len(previous.rows) < MIN_APPEND_PREFIX or not all(reuse_outputs)
-            or not previous.metrics.started_at > cutoff >= instant(previous.cutoff)
-            or any(policy.preceding_messages or policy.following_messages for policy in pipeline.enrichment._input_policies)):
-        return None
-    count = len(previous.rows)
-    raw = snapshot.appended_tail(chat, count, opaque('sha256', previous.input_digest))
-    if raw is None:
-        return None
-    conversations = pipeline._canonical_conversations(
-        AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
-        cancellation_check=cancellation, first_ordinal=count,
-    )
-    if not conversations:
-        return None
-    conversation = conversations[0]
-    if (conversation.messages[0].sent_at < previous.metrics.ended_at
-            or participant_ref(account, conversation.platform_user_id) != previous.metrics.participant_ref):
-        return None
-    content = snapshot.digests[chat]
-    tail = analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, None, ())
-    item, digest = tail.rows[0]
-    rows = previous.rows + ((replace(item, position=count), digest),)
-    metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    return replace(tail, metrics=metrics, rows=rows, sources=previous.sources + tail.sources)
 
 
 def _bounded_candidate_graph(partition, facts, metrics, check):
@@ -359,7 +325,7 @@ def _bounded_candidate_graph(partition, facts, metrics, check):
     return AnalysisGraph(partition, counts, tuple(segments))
 
 
-def analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, previous, reuse_outputs):
+def analyze_conversation(pipeline, account, conversation, content, cutoff, cancellation, previous, reuse_outputs, captured):
     chat = conversation.conversation_id
     participant = participant_ref(account, conversation.platform_user_id)
     account_key, chat_key = account_ref(account), conversation_ref(account, chat)
@@ -370,9 +336,11 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
     for message in ordered:
         check_cancelled(cancellation)
         reference = message_ref(account, chat, message.message_id)
-        document = message.model_dump(mode='json')
-        document.pop('source_ordinal')
-        digest = sha256(encoded(document).encode()).digest()
+        if captured is not None:
+            digest = captured[message.message_id][1]
+        else:
+            document = message.model_dump(mode="json", exclude={"source_ordinal"})
+            digest = sha256(encoded(document).encode()).digest()
         inputs.append((reference, digest, len(message.text)))
         position = prior.get(reference)
         if position is not None:
@@ -395,23 +363,14 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
         (stage.sentiment, stage.topics_entities, stage.engagement), stage._descriptors, cancellation,
         reuse=reuse_at if previous_rows else None)
     rows = []
-    verified_prefix = 0
     for position, ((message, outputs), (reference, digest, length)) in enumerate(zip(analyzed, inputs, strict=True)):
         sentiment, topics, engagement = outputs
-        if position == verified_prefix and matched[position] == position:
-            old_item, old_digest = previous_rows[position]
-            old = old_item.enrichment
-            if (digest == old_digest and length == old_item.character_count
-                    and sentiment is old.sentiment and topics is old.topic_entities and engagement is old.engagement):
-                rows.append(previous_rows[position])
-                verified_prefix += 1
-                continue
         result = FactEnrichment(account_ref=account_key, conversation_ref=chat_key, participant_ref=participant,
             message_ref=reference, sent_at=message.sent_at,
             direction=message.direction, sentiment=sentiment, topic_entities=topics, engagement=engagement)
         rows.append((_OrderedAnalysisInput(result, length, position), digest))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
-    return AnalysisConversation(metrics, binary(content), timestamp(cutoff), tuple(rows), chat=chat,
+    return AnalysisConversation(metrics, content, timestamp(cutoff), tuple(rows), chat=chat,
         sources=tuple((0, 0, m.message_id, None) for m in ordered))
 
 
@@ -510,9 +469,9 @@ def lookup_entries(nodes, edges):
                 yield family, selector, prefix(reference)
 
 
-def write_analysis(writer, conversations, config, check, changes):
+def write_analysis(writer, conversations, config, check, changes, *, stats):
     from app.analytics.graph_analysis_versions import write_versions
-    write_versions(writer, conversations, changes, check)
+    write_versions(writer, conversations, changes, check, stats)
 
 
 def descriptor_values(analyzers):

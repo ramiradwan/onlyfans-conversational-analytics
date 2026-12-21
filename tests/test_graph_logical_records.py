@@ -123,7 +123,7 @@ def reference(tmp_path_factory):
     yield from build_reference(tmp_path_factory.mktemp("graph-reference"), layout="owned")
 
 
-def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", **pipeline_options):
+def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", match_source=None, **pipeline_options):
     owned = layout == "owned"
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
     pipeline_type = FrozenGraphPipeline if rows is None else AnalyticsPipeline
@@ -148,6 +148,10 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
                         (account, key, chat, account if outbound else participant, text, at.isoformat(),
                          "outbound" if outbound else "inbound", ordinal, now, json.dumps(kind)))
     source = HistoryAnalyticsSource(repositories.history)
+    if match_source is not None:
+        from tests.continuous_analytics_fixture import match_fixture_token
+        for account in rows:
+            match_fixture_token(match_source, source, account)
     options = dict(activation=repositories.projection_activation, canonical_identity_reader=source.read_identity)
     path = directory / "analytics.sqlite3"
     if legacy_version is not None:
@@ -176,21 +180,19 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
         projections = RetentionBoundSQLiteAnalyticsProjectionStore(database, clock=lambda: NOW, **options)
         stores = AnalyticsStores(projections, projections.graph, database)
     try:
+        if owned:
+            from tests.continuous_analytics_fixture import OwnedGraphProjector
+            pipeline_options["graph_projector"] = OwnedGraphProjector()
         pipeline = pipeline_type(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
-        caller = pipeline_type(source, clock=lambda: NOW) if owned else None
         artifacts = {}
         for account in rows if project else ():
-            if caller is None and migrations_dir is not None and not (migrations_dir / "0046_message_versions.sql").exists():
+            if not owned and migrations_dir is not None and not (migrations_dir / "0046_message_versions.sql").exists():
                 from unittest.mock import patch
                 from tests.retired_graph_fixture import seed_analysis_blocks
                 with patch("app.analytics.sqlite_projection_store.write_analysis", seed_analysis_blocks):
                     pipeline.project_account(account)
-            elif caller is None:
-                pipeline.project_account(account)
             else:
-                artifact = caller.project_account(account).artifact
-                stores.projections.replace_artifact(artifact, creator_account_id=account,
-                                                    canonical_identity=source.read_identity(account))
+                pipeline.project_account(account)
             artifacts[account] = stores.projections.get_artifact(account)
             assert artifacts[account].projection.projection_generation == SEQUENCE
         yield SimpleNamespace(directory=directory, source=source, stores=stores, artifacts=artifacts,
@@ -358,6 +360,24 @@ def exchange_bytes(artifact, reference):
     return raw
 
 
+def frozen_content(source, account):
+    from app.analytics.identity import model_content_identity
+
+    model = source.account_read_model(account)
+    for chat in model.conversations.values():
+        for message in chat["messages"]:
+            message.pop("sender_platform_user_id")
+    return model_content_identity(model).content_digest
+
+
+def frozen_projection(projection, reference, account):
+    # The byte fixture predates sender identity. Verify today's digest before translating it.
+    assert projection.projection_digest == projection_digest(projection)
+    projection = projection.model_copy(update={"canonical_content_digest": frozen_content(reference.source, account)})
+    projection.projection_digest = projection_digest(projection)
+    return projection
+
+
 def reference_signatures(reference):
     reader = reference.stores.graph
     artifact = reference.artifacts[ACCOUNT]
@@ -365,13 +385,14 @@ def reference_signatures(reference):
         "base": BASE,
         "accounts": [dict(graph=graph_signatures(reader.nodes(item.projection.account_ref),
                                                  reader.edges(item.projection.account_ref)),
-                          projection=projection_signatures(item.projection))
-                     for item in reference.artifacts.values()],
+                          projection=projection_signatures(frozen_projection(item.projection, reference, account)))
+                     for account, item in reference.artifacts.items()],
         "sections": section_signatures(artifact.nodes, artifact.edges, artifact.projection.message_enrichments),
         "bounded": answers_signature(bounded_answers(reader)),
         "algorithms": answers_signature(algorithm_answers(reader)),
         "pricing": pricing_signature(reference),
-        "exchange": sha256(exchange_bytes(artifact, reference)).hexdigest(),
+        "exchange": sha256(exchange_bytes(artifact.model_copy(update={
+            "projection": frozen_projection(artifact.projection, reference, ACCOUNT)}), reference)).hexdigest(),
     }
 
 
@@ -456,6 +477,7 @@ def test_complete_artifact_matches_base(reference, expected):
             assert reader.get_edge(partition, edges[0].edge_id) == edges[0]
         assert reader.get_node(partition, node_id(account, LONG, "absent")) is None
         projection = reconstructed_projection(artifact.projection, account, snapshot, metrics, nodes, edges)
+        projection = frozen_projection(projection, reference, account)
         assert projection_signatures(projection) == expected["accounts"][index]["projection"]
         if account == ACCOUNT:
             assert fact_pricing_digest(nodes, edges, reference) == expected["pricing"]["sha256"]
@@ -690,9 +712,10 @@ def incremental_signature(path, *, insertion):
         observed = [analyzer.calls - previous for analyzer, previous in zip(fixture.analyzers, calls, strict=True)]
         limit = 2 if insertion else 1
         assert all(0 < count <= limit for count in observed), observed
-        # Recompute the historical signature without the new cut in the revision.
+        # Recompute the historical signature with its original content binding and revision.
         revision = fixture.pipeline._base_revision
         projection = artifact.projection.model_copy(update={
+            "canonical_content_digest": frozen_content(fixture.source, owner),
             "pipeline_revision": revision,
             "pipeline_config_digest": FrozenGraphPipeline._configuration_digest(
                 revision, fixture.pipeline.enrichment.config_digest),
@@ -721,4 +744,4 @@ def test_projection_digests_are_recomputed(reference, expected):
     })
     projection = reconstructed_projection(header, ACCOUNT, snapshot, metrics,
                                           reader.nodes(partition), reader.edges(partition))
-    assert projection_signatures(projection) == expected["accounts"][0]["projection"]
+    assert projection_signatures(frozen_projection(projection, reference, ACCOUNT)) == expected["accounts"][0]["projection"]

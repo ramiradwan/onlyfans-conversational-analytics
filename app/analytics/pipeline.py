@@ -7,7 +7,8 @@ from app.core.lifecycle_receipts import startup_timed, startup_span, startup_cou
 import hashlib
 import json
 import secrets
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import wraps
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -125,6 +126,7 @@ class ProjectionCandidate:
 
     reference: GenerationReference | None = None
     source_identity_proof: object | None = field(default=None, repr=False, compare=False)
+    build_evidence: tuple[str, str] | None = field(default=None, repr=False, compare=False)
     publication_cancelled: CancellationCheck | None = field(default=None, repr=False, compare=False)
     _artifact_reader: Callable[[], RebuildArtifact] | None = field(default=None, repr=False, compare=False)
 
@@ -133,11 +135,26 @@ class ProjectionCandidate:
             if self._artifact_reader is None:
                 raise CanonicalRevisionChanged()
             return self._artifact_reader()
-        return RebuildArtifact.model_validate_json(self.artifact_json)
+        artifact = RebuildArtifact.model_validate_json(self.artifact_json)
+        artifact._build_evidence = self.build_evidence
+        return artifact
 
 
 class ProjectionCutChanged(CanonicalRevisionChanged):
     """The staged publication crossed the daily selection boundary."""
+
+
+def _update_connections(operation):
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        with ExitStack() as stack:
+            if self._uses_analysis_facts:
+                for owner in (getattr(self.source, "history", None), self.projections):
+                    scope = getattr(getattr(owner, "database", None), "update_connections", None)
+                    if scope is not None:
+                        stack.enter_context(scope())
+            return operation(self, *args, **kwargs)
+    return run
 
 
 class AnalyticsPipeline:
@@ -293,8 +310,7 @@ class AnalyticsPipeline:
 
     def _capture_source(self, account_id, cancellation_check):
         capture = getattr(self.source, "analytics_snapshot", None)
-        if (callable(capture) and self._uses_analysis_facts
-                and all(self.enrichment._input_policies)):
+        if callable(capture) and self._uses_analysis_facts:
             self.enrichment.validate_configuration()
             return capture(account_id, cancellation_check=cancellation_check)
         return self.source.account_read_model(account_id)
@@ -343,6 +359,7 @@ class AnalyticsPipeline:
             staged_generation_id=staged_generation_id,
             artifact_json=b"" if reference is not None else artifact.model_dump_json().encode("utf-8"),
             reference=reference, source_identity_proof=source_identity_proof,
+            build_evidence=artifact._build_evidence if isinstance(artifact, RebuildArtifact) else None,
             _artifact_reader=reader,
             reset_derived=reset_derived,
             requires_publication=requires_publication,
@@ -350,18 +367,19 @@ class AnalyticsPipeline:
         )
 
     def _source_identity_matches(
-        self, account_id: str, identity: CanonicalIdentity, proof: object | None, *, renew=False
+        self, account_id: str, identity: CanonicalIdentity, proof: object | None
     ) -> bool:
         if getattr(proof, "cut", None) is not None:
             if self.source.build_still_valid(account_id, identity, proof):
                 return True
         verify = getattr(self.source, "verify_identity_proof", None)
         if proof is not None and callable(verify):
-            matched = verify(account_id, identity, proof, **({"renew": True} if renew else {}))
+            matched = verify(account_id, identity, proof)
             if matched is not None:
                 return bool(matched)
         return source_identity(self.source, account_id) == identity
 
+    @_update_connections
     def build_candidate(
         self,
         creator_account_id: str,
@@ -457,10 +475,12 @@ class AnalyticsPipeline:
                     except CanonicalRevisionChanged:
                         continue
                     publication = {}
-                    if getattr(source_proof, "cut", None):
+                    if getattr(account, "question_db", None) is not None:
                         from app.analytics.query_canonical import capture_removals
-                        publication = dict(source_identity_proof=source_proof,
-                            removals=capture_removals(account.question_db, creator_account_id))
+
+                        publication = dict(removals=capture_removals(account.question_db, creator_account_id))
+                        if getattr(source_proof, "cut", None):
+                            publication["source_identity_proof"] = source_proof
                 check_cancelled(cancellation_check)
                 if not self._source_identity_matches(
                     creator_account_id, account_identity, source_proof
@@ -510,6 +530,7 @@ class AnalyticsPipeline:
             raise CanonicalRevisionChanged()
         return artifact
 
+    @_update_connections
     def publish_candidate(self, candidate: ProjectionCandidate) -> PipelineRun:
         """Perform the scheduler-approved canonical witness/CAS publication."""
 
@@ -542,7 +563,6 @@ class AnalyticsPipeline:
             candidate.creator_account_id,
             expected_identity,
             candidate.source_identity_proof,
-            renew=candidate.staged_generation_id is not None,
         ):
             raise CanonicalRevisionChanged()
 
@@ -563,17 +583,6 @@ class AnalyticsPipeline:
                     source_identity_proof=candidate.source_identity_proof,
                     cancellation_check=cancelled,
                 )
-                try:
-                    verify = getattr(self.source, "verify_identity_proof", None)
-                    refreshed = (verify(candidate.creator_account_id, expected_identity,
-                                        candidate.source_identity_proof, renew=True)
-                                 if callable(verify) and candidate.source_identity_proof is not None else None)
-                    refresh = getattr(self.source, "refresh_identity_cache", None)
-                    if refreshed is None and callable(refresh):
-                        refresh(candidate.creator_account_id)
-                except Exception:
-                    # Optional cache warming cannot undo a completed publication.
-                    pass
                 return PipelineRun(
                     _artifact=artifact,
                     _artifact_reader=candidate.artifact if artifact is None else None,
@@ -767,7 +776,7 @@ class AnalyticsPipeline:
                 and (not through_boundary or not self._needs_roll(projection))
                 and projection.pipeline_config_digest == self.pipeline_config_digest
             )
-        # Stored-state verification can outlive the source identity cache.
+        # Recheck the live token after stored-state verification.
         return bool(current) and read() == identity
 
     def project_account(
@@ -929,7 +938,13 @@ class AnalyticsPipeline:
             "projection_digest": projection_digest(projection, check=check)
         })
         check()
-        return RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
+        from app.analytics.source_tokens import _graph_build_evidence
+
+        artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
+        artifact._build_evidence = _graph_build_evidence(
+            account.source_digest or projection.canonical_content_digest, projection.projection_digest
+        )
+        return artifact
 
     def _artifact(
         self, projection: AnalyticsProjection, creator_account_id: str
@@ -946,12 +961,10 @@ class AnalyticsPipeline:
         account: AccountReadModel,
         *,
         cancellation_check: CancellationCheck | None = None,
-        first_ordinal: int = 0,
     ) -> list[CanonicalConversation]:
         conversations = cls._canonical_conversations_inner(
             account,
             cancellation_check=cancellation_check,
-            first_ordinal=first_ordinal,
         )
         cutoff = _RETENTION_CUTOFF.get()
         if cutoff is None:
@@ -981,7 +994,6 @@ class AnalyticsPipeline:
         account: AccountReadModel,
         *,
         cancellation_check: CancellationCheck | None = None,
-        first_ordinal: int = 0,
     ) -> list[CanonicalConversation]:
         conversations: list[CanonicalConversation] = []
         for key in sorted(account.conversations):
@@ -1001,7 +1013,7 @@ class AnalyticsPipeline:
             source_ordinals = [
                 message.source_ordinal for message in normalized_messages
             ]
-            if sorted(source_ordinals) != list(range(first_ordinal, first_ordinal + len(normalized_messages))):
+            if sorted(source_ordinals) != list(range(len(normalized_messages))):
                 raise CanonicalStateInvalid()
             participant_messages = sorted(
                 (message for message in normalized_messages

@@ -12,8 +12,8 @@ from app.analytics.graph_constructors import _OrderedAnalysisInput
 from app.analytics.enrichment_inputs import analyze_messages
 from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import message_ref, participant_ref
-from app.analytics.query_facts import imported_history_kind, source_binding
-from app.analytics.source_snapshot import _message_value, encoded
+from app.analytics.query_facts import MESSAGE_INPUT, imported_history_kind, input_header, source_binding
+from app.analytics.source_snapshot import _message_value
 from app.models.analytics import CanonicalConversation, CanonicalMessage
 
 
@@ -22,7 +22,7 @@ def point_changes(snapshot, account, publication, check):
 
     db = snapshot.question_db
     watermark = json.loads(publication["canonical_high_water_json"])
-    if (not snapshot.load_header or watermark.get("source_schema") != snapshot.identity_proof.token.schema
+    if (watermark.get("source_rows") != 1 or watermark.get("source_schema") != snapshot.identity_proof.token.schema
             or db.execute("PRAGMA user_version").fetchone()[0] < 35):
         return None
     # A newer witness can consume addresses before local activation or be withdrawn.
@@ -39,7 +39,7 @@ def point_changes(snapshot, account, publication, check):
         check()
         changes[chat][locator] = not inserted
         row = db.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.message_id,m.rowid,
-            m.event_kind_json,c.platform_user_id,m.chat_id FROM {_EVIDENCE_TABLES}
+            m.event_kind_json,c.platform_user_id,m.chat_id,{MESSAGE_INPUT} FROM {_EVIDENCE_TABLES}
             WHERE m.rowid=? AND m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
             (locator, account)).fetchone()
         if row and row["chat_id"] == chat:
@@ -60,6 +60,9 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
     raw = snapshot.load_header(chat)
     conversation = CanonicalConversation.model_validate(raw)
     coverage = raw["acquisition_coverage"]
+    header = input_header(raw)
+    if header != previous.input_digest and conversation.platform_user_id == "placeholder:" + chat:
+        return NotImplemented
     if coverage:
         coverage.pop("generation_id")
     prior = {item.enrichment.message_ref: i for i, (item, _) in enumerate(previous.rows)}
@@ -77,7 +80,7 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
     rows = list(_analyze(pipeline.enrichment, account, conversation, inputs, previous, cancellation, db, check))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
     sources = tuple(entry[2] for entry in inputs)
-    return AnalysisConversation(metrics, binary(snapshot.digests[chat]), timestamp(cutoff),
+    return AnalysisConversation(metrics, header, timestamp(cutoff),
                                 tuple(rows), (coverage, sources), chat, sources)
 
 
@@ -94,7 +97,7 @@ def _analyze(stage, account, conversation, inputs, previous, cancellation, db, c
         _, _, source, _, _, message = inputs[index]
         if message is not None:
             return message
-        row = db.execute("""SELECT message_id,text,sent_at,direction,event_kind_json FROM account_messages
+        row = db.execute("""SELECT message_id,text,sent_at,direction,event_kind_json,sender_platform_user_id FROM account_messages
             WHERE rowid=? AND creator_account_id=? AND chat_id=? AND is_deleted=0""",
             (source[3][2], account, chat)).fetchone()
         return CanonicalMessage.model_validate(_message_value(row, 0))
@@ -132,8 +135,7 @@ def _changed(pipeline, account, chat, current, cutoff, check, prior=None, previo
         message = message.model_copy(update={"sent_at": pipeline._utc(message.sent_at)})
         if message.sent_at <= cutoff or imported_history_kind(message.event_kind, chat) == "system":
             continue
-        document = message.model_dump(mode="json", exclude={"source_ordinal"})
-        digest = sha256(encoded(document).encode()).digest()
+        digest = sha256(row["source_bytes"]).digest()
         i = prior.get(message_ref(account, chat, message.message_id)) if prior else None
         match = i if i is not None and digest == previous.rows[i][1] else None
         binding = source_binding(account, chat, row)
@@ -145,7 +147,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     """Locate old inputs by their canonical evidence locator, new ones by source order."""
     from bisect import bisect_left, bisect_right
     from app.analytics.graph_analysis_order import key, splice
-    from app.analytics.graph_analysis_versions import message_keys
+    from app.analytics.graph_analysis_versions import detached_metrics, message_keys
 
     ref = binary(old.conversation_ref)
     order = parent.order.get(ref)
@@ -158,6 +160,11 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     if participant_ref(account, conversation.platform_user_id) != old.participant_ref:
         return None
     coverage = raw["acquisition_coverage"]
+    header = input_header(raw)
+    # A missing participant and a literal placeholder share the graph reference.
+    # A changed header must reclassify the retained senders in that case.
+    if header != parent.headers[ref][1] and conversation.platform_user_id == "placeholder:" + chat:
+        return None
     if coverage:
         coverage.pop("generation_id")
     locations, current = points
@@ -172,8 +179,8 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     if len(removed) == len(rows) and not inputs:
         return None
     sources = tuple(entry[2] for entry in inputs)
-    fact = AnalysisConversation(old.model_copy(deep=True, update={"unread_count": conversation.unread_count}),
-        binary(snapshot.digests[chat]), timestamp(cutoff), (), (coverage, sources), chat, sources)
+    fact = AnalysisConversation(detached_metrics(old, unread_count=conversation.unread_count),
+        header, timestamp(cutoff), (), (coverage, sources), chat, sources)
     additions = tuple(_analyze(pipeline.enrichment, account, conversation, inputs, fact,
                                cancellation, snapshot.question_db, check))
     fact = replace(fact, rows=additions)

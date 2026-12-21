@@ -30,7 +30,7 @@ from app.persistence.text_analysis_preview import TextAnalysisPreviewStore
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, IdentityAccountAuthority, RuntimePolicy
-from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
+from tests.continuous_analytics_fixture import ACCOUNT, content_identity, NOW, make_fixture, cleanup
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PROFILE = Path(__file__).resolve().parents[1] / 'shared/nlp/v2/fixtures/joint-profile.json'
@@ -46,7 +46,7 @@ def make_data(tmp_path, now=NOW, *, fixture=None, schema=()):
     with f.repositories.database.read() as db:
         sources = [read_transaction_evidence(db, ACCOUNT, {'conversation_id': 'chat-0', 'message_id': f'm-0-{i}'}, budget)
                    for i in range(2)]
-    identity = f.source.read_identity(ACCOUNT)
+    identity = content_identity(f.source)
     members = [SourceMemberSpec(ordinal=i, location=s.location.model_dump(), source=source_binding(s), source_revision=s.source_revision,
                                text_sha256=hashlib.sha256(s.text.encode()).hexdigest()) for i, s in enumerate(sources)]
     job_id = str(uuid4())
@@ -108,6 +108,19 @@ def create(data):
 def seal(data):
     (_, repo, _, _, _, _, policy), token = stage_compact(data)
     return token, repo.commit(token, policy=policy)
+
+
+def test_saved_legacy_job_validates_and_commits(data):
+    from app.analytics.identity import canonical_identity
+    from tests.continuous_analytics_fixture import legacy_model
+
+    f, repo, spec, members, profile, frames, policy = data
+    legacy = canonical_identity(legacy_model(f.source)).content_digest.removeprefix("sha256:")
+    assert legacy != spec.input.canonical_content_sha256
+    saved = spec.model_copy(update={"input": spec.input.model_copy(update={"canonical_content_sha256": legacy})})
+    restored = JobSpec.model_validate_json(saved.model_dump_json())
+    seal((f, repo, restored, members, profile, frames, policy))
+    assert repo.get_committed(spec.contribution_id, policy=policy)
 
 
 def durable_frame(raw):
@@ -2053,7 +2066,7 @@ def test_admission_ignores_retained_failures(current_data):
 
 def _seal_messages(data, start, stop):
     f, repo, template, _, profile, frames, policy = data
-    identity = f.source.read_identity(ACCOUNT)
+    identity = content_identity(f.source)
     example = v2.read_record(frames[0])
     budget = repo.source_guard.budget()
     with repo.database.transaction() as db:

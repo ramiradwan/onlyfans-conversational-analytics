@@ -67,6 +67,9 @@ def test_selected_reads_keep_time_kind_and_result_limits(fixture, tmp_path, monk
     root = next(node.node_id for node in artifact.nodes if node.kind.value == 'message')
     owned = make_fixture(tmp_path / 'owned', conversations=3, messages=30, owned=True)
     try:
+        from tests.continuous_analytics_fixture import match_fixture_token
+
+        match_fixture_token(fixture.source, owned.source, ACCOUNT)
         assert owned.pipeline.project_account(ACCOUNT).artifact == artifact
         reference, _, _ = active_reader(owned)
         traversal_clock(monkeypatch)

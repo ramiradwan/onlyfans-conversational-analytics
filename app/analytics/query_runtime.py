@@ -41,9 +41,7 @@ class QuestionResources:
         self._maintenance = None
         self._report_time = None
         from app.analytics.question_connections import QuestionConnectionPool
-        from app.analytics.question_work import QuestionWork
         self._connections = QuestionConnectionPool()
-        self._work = getattr(source, '_question_work', None) or QuestionWork()
         self.closed = False
 
     def report_clock(self):
@@ -86,7 +84,7 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground(), self.evidence.registrations():
+            with self.evidence.registrations():
                 return self._execute(policy, request, cancellation_check=cancellation_check)
         finally:
             self._slots.release()
@@ -124,14 +122,13 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground():
-                account = self._remember(policy)
-                def cancelled():
-                    return self._cancelled(account, cancellation_check)
-                if isinstance(reference, ReportEvidenceReference) or (isinstance(reference, dict) and 'report_publication' in reference):
-                    from app.analytics.nlp_report_read import resolve_report
-                    return resolve_report(self, policy, reference, cancellation_check=cancelled)
-                return self.evidence.resolve(policy, reference, cancellation_check=cancelled)
+            account = self._remember(policy)
+            def cancelled():
+                return self._cancelled(account, cancellation_check)
+            if isinstance(reference, ReportEvidenceReference) or (isinstance(reference, dict) and 'report_publication' in reference):
+                from app.analytics.nlp_report_read import resolve_report
+                return resolve_report(self, policy, reference, cancellation_check=cancelled)
+            return self.evidence.resolve(policy, reference, cancellation_check=cancelled)
         finally:
             self._slots.release()
 
@@ -151,7 +148,7 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground(), self.evidence.registrations():
+            with self.evidence.registrations():
                 account = self._remember(policy)
                 def cancelled():
                     return self._cancelled(account, cancellation_check)
@@ -176,8 +173,7 @@ class QuestionResources:
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
-            with self._work.foreground():
-                return read_context(self, policy, request, cancellation_check=cancellation_check)
+            return read_context(self, policy, request, cancellation_check=cancellation_check)
         finally:
             self._slots.release()
 

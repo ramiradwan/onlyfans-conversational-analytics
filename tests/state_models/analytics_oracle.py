@@ -82,6 +82,9 @@ def context_for(
 def _canonical_content_digest(account: AccountReadModel) -> str:
     """Independent serialization of the documented canonical witness format."""
 
+    if account.source_token is not None:
+        payload = json.dumps([account.view_revision, account.source_token], separators=(",", ":")).encode()
+        return "sha256:" + hashlib.sha256(b"ofca:analytics-source:v1\0" + payload).hexdigest()
     encoded = json.dumps(
         {"view_revision": account.view_revision, "conversations": account.conversations},
         ensure_ascii=False,

@@ -383,7 +383,6 @@ class InProcessProjectionScheduler:
             raise ValueError("reconciliation_interval_invalid")
         self.reconciliation_interval = reconciliation_interval
         self._reconciliation_task = None
-        self._identity_preparation_task = None
         self.pipeline = pipeline
         self.worker_count = worker_count
         self.queue_capacity = queue_capacity
@@ -733,11 +732,6 @@ class InProcessProjectionScheduler:
                     self._discovery_pending = True
             self._reconciliation_task = asyncio.create_task(self._reconcile_periodically(immediate=defer_rebuild),
                 name="analytics-canonical-reconciliation")
-        if (self.reconciliation_interval
-                and callable(getattr(self.pipeline.source, "prepare_question_identity", None))
-                and (self._identity_preparation_task is None or self._identity_preparation_task.done())):
-            self._identity_preparation_task = asyncio.create_task(self._prepare_identities_periodically(),
-                name="analytics-question-identity-preparation")
         if not defer_rebuild:
             await self._ensure_projection_storage()
         self._reports.start(asyncio.get_running_loop(), self.reconciliation_interval)
@@ -760,33 +754,6 @@ class InProcessProjectionScheduler:
             delay = self.reconciliation_interval
             if not delay:
                 return
-
-    async def _prepare_identities_periodically(self) -> None:
-        """Keep canonical preparation independent of slow projection verification."""
-        from app.analytics.source_tokens import IDENTITY_LIFETIME_SECONDS
-
-        interval = min(self.reconciliation_interval, IDENTITY_LIFETIME_SECONDS / 2)
-        while not self.closed:
-            await asyncio.sleep(interval)
-            try:
-                revisions = await self._run_owned(self.pipeline.source.account_revisions)
-            except ProjectionCoordinatorClosed:
-                return
-            except Exception:
-                continue
-            for account_id, _ in revisions:
-                if self.closed:
-                    return
-                try:
-                    await self._run_owned(functools.partial(
-                        self.pipeline.source.prepare_question_identity, account_id,
-                        cancellation_check=self._publication_closed.is_set,
-                    ))
-                except ProjectionCoordinatorClosed:
-                    return
-                except Exception:
-                    # This task prepares identity only; it cannot report a publication ready.
-                    continue
 
     async def reconcile_once(self) -> None:
         """Recover missed notifications and expired projections through normal admission."""
@@ -1247,7 +1214,6 @@ class InProcessProjectionScheduler:
             )
             self._closing_tasks = tuple(t for t in (
                 *self._workers, self._recovery_task, self._reconciliation_task,
-                self._identity_preparation_task,
             ) if t is not None)
         for task in self._closing_tasks:
             self._cancel_task(task)

@@ -17,7 +17,6 @@ from app.analytics.ownership import BuildOwner
 from app.analytics.opaque_refs import account_ref as analytics_account_ref
 from app.canonical.read_models import AccountReadModel
 from app.persistence.database import CanonicalSQLite
-from app.persistence.history import HistoryRepository
 
 
 ActivationState = Literal["reserved", "completed", "cancelled"]
@@ -418,8 +417,8 @@ class SQLiteProjectionActivationRepository:
 
     def __init__(self, database: CanonicalSQLite) -> None:
         self.database = database
-        from app.analytics.source_tokens import SourceIdentityCache
-        self._verified_sources = SourceIdentityCache()
+        from app.analytics.source_tokens import SourceTokens
+        self._verified_sources = SourceTokens()
         self._publication_fences: dict[str, _SQLitePublicationFence] = {}
         self._publication_fences_lock = RLock()
 
@@ -605,6 +604,12 @@ class SQLiteProjectionActivationRepository:
                 connection, publication_epoch, capability_digest
             )
 
+    def graph_source_digest(self, account):
+        """Caller-supplied graphs have no versioned analysis inputs."""
+        with self.database.read_snapshot() as db:
+            identity = _sqlite_identity(db, account)
+            return identity.content_digest if identity else None
+
     def accepts_cut(self, account, identity, proof):
         from app.analytics.source_tokens import allows_publication
         with self.database.read_snapshot() as db:
@@ -670,7 +675,7 @@ class SQLiteProjectionActivationRepository:
                 raise ProjectionActivationConflict("publication epoch revoked")
             if not _sqlite_identity_matches(
                 connection, creator_account_id, canonical_identity,
-                cache=self._verified_sources, proof=source_identity_proof,
+                tokens=self._verified_sources, proof=source_identity_proof,
             ):
                 raise ProjectionActivationConflict("canonical identity changed")
             pending = connection.execute(
@@ -869,7 +874,7 @@ class SQLiteProjectionActivationRepository:
             now = _now()
             identity_changed = not _sqlite_identity_matches(
                 connection, current.creator_account_id, expected,
-                cache=self._verified_sources, proof=source_identity_proof,
+                tokens=self._verified_sources, proof=source_identity_proof,
             )
             epoch_revoked = not _sqlite_publication_epoch_open(
                 connection,
@@ -1002,13 +1007,13 @@ def _sqlite_identity_matches(
     creator_account_id: str,
     expected: CanonicalIdentity,
     *,
-    cache,
+    tokens,
     proof: object | None,
 ) -> bool:
     if proof is not None:
         from app.analytics.source_tokens import allows_publication, publication_cut, verify_source_identity_proof
 
-        token = cache.token(connection, creator_account_id)
+        token = tokens.token(connection, creator_account_id)
         if allows_publication(connection, creator_account_id, expected, proof, token):
             return True
         if getattr(proof, "cut", None) is not None and publication_cut(connection, creator_account_id) != proof.cut:
@@ -1017,35 +1022,21 @@ def _sqlite_identity_matches(
             creator_account_id, expected, proof, token
         )
         if matched is not None:
-            if matched:
-                cache.put(creator_account_id, token, expected)
-            return bool(matched)
-    return _sqlite_identity(
-        connection, creator_account_id, cache=cache
-    ) == expected
+            return matched
+        return False
+    return _sqlite_identity(connection, creator_account_id, tokens=tokens) == expected
 
 
 def _sqlite_identity(
-    connection: sqlite3.Connection, creator_account_id: str, *, cache=None
+    connection: sqlite3.Connection, creator_account_id: str, *, tokens=None
 ) -> CanonicalIdentity | None:
-    row = connection.execute(
-        "SELECT canonical_revision FROM account_heads WHERE creator_account_id = ?",
-        (creator_account_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    token = cache.token(connection, creator_account_id) if cache is not None else None
-    cached = cache.get(creator_account_id, token) if cache is not None else None
-    if cached is not None:
-        return cached
-    source = HistoryAnalyticsSource(
-        HistoryRepository.__new__(HistoryRepository),
-        connection=connection,
-    )
-    identity = source.read_identity(creator_account_id)
-    if cache is not None and identity is not None:
-        cache.put(creator_account_id, token, identity)
-    return identity
+    if tokens is not None:
+        token = tokens.token(connection, creator_account_id)
+        return token.identity if token is not None else None
+    # Backup manifests and graph verification independently bind the full content.
+    return HistoryAnalyticsSource._untracked_identity(connection, creator_account_id)
+
+
 
 
 def _sqlite_publication_epoch_open(

@@ -42,11 +42,11 @@ def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch):
     assert len(result.artifact.projection.message_enrichments) == 9
 
 
-def test_publication_refresh_reuses_verified_source_after_cache_expiry(fixture, monkeypatch):
+def test_publication_keeps_verified_source_after_trigger_recheck(fixture, monkeypatch):
     from app.analytics import source_snapshot
 
     now = [0]
-    monkeypatch.setattr(fixture.source._identity_cache, '_clock', lambda: now[0])
+    monkeypatch.setattr(fixture.source._tokens, '_clock', lambda: now[0])
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     scan = Mock(wraps=source_snapshot.scan_identity)
     monkeypatch.setattr(source_snapshot, 'scan_identity', scan)
@@ -563,7 +563,7 @@ def test_publication_keeps_algorithm_reads_off_the_writer(fixture, monkeypatch):
 
 @pytest.mark.parametrize("fault", ["input_digest", "evidence_count", "locator"])
 def test_full_and_transition_reject_damaged_retained_inputs(fixture, monkeypatch, fault):
-    from app.analytics import graph_analysis_facts as facts, graph_analysis_versions as rows
+    from app.analytics import graph_analysis_versions as rows
     from app.analytics import sqlite_projection_store as storage
     from tests.continuous_analytics_fixture import insert_message
 
@@ -571,13 +571,8 @@ def test_full_and_transition_reject_damaged_retained_inputs(fixture, monkeypatch
     f.pipeline.project_account(ACCOUNT)
     active = f.stores.database.active_generation(ACCOUNT).generation_id
     with f.repositories.database.transaction() as db:
-        if fault == "locator":
-            db.execute("UPDATE account_messages SET rowid=rowid+100 WHERE message_id='m-0-0'")
         insert_message(db, "chat-0", "new-tail", f.clock.now, 8)
         advance(db)
-    if fault == "input_digest":
-        # Exercise the unchanged-prefix path on the small required fixture.
-        monkeypatch.setattr(facts, "MIN_APPEND_PREFIX", 3)
     read, verify = rows.read_conversation, storage.recompute_generation
     checked = []
 
@@ -942,7 +937,9 @@ def test_summary_rejects_reused_sequence(fixture, monkeypatch, stage):
     store.close()
     reopened, _ = _restart(f, monkeypatch)
     try:
-        assert _summary_counts(reopened) == (12, 12)
+        # The previous summary was readable during the build. Its selection
+        # is missing the fourth conversation on this independent start.
+        assert reopened.get(ACCOUNT) is None
     finally:
         reopened.close()
 

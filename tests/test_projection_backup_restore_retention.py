@@ -134,7 +134,8 @@ def test_projection_restore_rejects_source_time_expired_generation(tmp_path: Pat
     assert projection_manifest is None and restored_canonical.exists() and not restored_projections.exists()
 
 
-def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("changed", [False, True])
+def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path, changed) -> None:
     source_dir = tmp_path / "source"
     repositories = _seed_account(source_dir / "canonical.sqlite3")
     stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
@@ -143,6 +144,15 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         assert repositories.database is not None and stores.database is not None
         canonical_backup = tmp_path / "canonical.backup"
         projections_backup = tmp_path / "analytics.backup"
+        if changed:
+            with repositories.database.transaction() as db:
+                triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                                      "AND tbl_name='account_messages' ORDER BY rowid").fetchall()
+                for name, _ in triggers:
+                    db.execute(f'DROP TRIGGER "{name}"')
+                db.execute("UPDATE account_messages SET text=text||'x'")
+                for _, trigger in triggers:
+                    db.execute(trigger)
         backup_canonical_database(repositories.database, canonical_backup)
         expected_projection_manifest = backup_projections_database(stores.database, projections_backup)
     finally:
@@ -150,6 +160,9 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
     restored_canonical = tmp_path / "restored" / "canonical.sqlite3"
     restored_projections = tmp_path / "restored" / "analytics.sqlite3"
     _, projection_manifest = restore_backup_pair_with_deletion_barriers(canonical_backup, restored_canonical, projections_backup=projections_backup, projections_destination=restored_projections, now=NOW)
+    if changed:
+        assert projection_manifest is None and not restored_projections.exists()
+        return
     assert projection_manifest == expected_projection_manifest
     restored_repositories = create_canonical_repositories("sqlite", canonical_path=restored_canonical)
     restored_stores, _ = _analytics(restored_repositories, restored_projections)
@@ -161,7 +174,7 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
 
 
 def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
-    from app.analytics.projection_encoding import projection_digest
+    from app.analytics.graph_projection import RelationshipGraphProjector
     from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
 
     other = 'other-restore-account'
@@ -171,22 +184,24 @@ def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
     source = _history_source(repositories)
     pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
     obsolete = pipeline.project_account(other).artifact
-    artifact = pipeline.project_account(ACCOUNT).artifact
     foreign_ref = message_ref(other, TARGET_CHAT, TARGET_MESSAGE)
     assert foreign_ref in {item.message_ref for item in obsolete.projection.message_enrichments}
-    first, *rest = artifact.projection.message_enrichments
-    projection = artifact.projection.model_copy(update={
-        'message_enrichments': [first.model_copy(update={'message_ref': foreign_ref}), *rest],
-    })
-    projection = projection.model_copy(update={'projection_digest': projection_digest(projection)})
+
+    class ForeignReferenceProjector(RelationshipGraphProjector):
+        def project(self, account, revision, conversations, enrichments, metrics, **kwargs):
+            graph = super().project(account, revision, conversations, enrichments, metrics, **kwargs)
+            enrichments[0] = enrichments[0].model_copy(update={"message_ref": foreign_ref})
+            return graph
+
     legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=other,
         identity=source.read_identity(other), activation=repositories.projection_activation, now=NOW, artifact=obsolete)
     store = RetentionBoundSQLiteAnalyticsProjectionStore(legacy, clock=lambda: NOW,
         activation=repositories.projection_activation, canonical_identity_reader=source.read_identity, reconcile=False)
     canonical_backup, projection_backup = tmp_path / 'canonical.backup', tmp_path / 'analytics.backup'
     try:
-        store.replace_artifact(artifact.model_copy(update={'projection': projection}), creator_account_id=ACCOUNT,
-                               canonical_identity=source.read_identity(ACCOUNT))
+        writer = AnalyticsPipeline(source, projections=store, clock=lambda: NOW,
+                                   graph_projector=ForeignReferenceProjector())
+        assert writer.project_account(ACCOUNT).artifact.projection.message_enrichments[0].message_ref == foreign_ref
         backup_canonical_database(repositories.database, canonical_backup)
         manifest = backup_projections_database(legacy, projection_backup)
         assert verify_backup(projection_backup, expected_store='projections') == manifest

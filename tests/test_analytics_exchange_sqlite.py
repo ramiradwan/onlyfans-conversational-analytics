@@ -56,6 +56,8 @@ def test_interrupted_import_has_no_published_sidecar(tmp_path, checkpoint, reope
             second.close()
             second = SQLiteExchangeTarget(tmp_path / "second", SyntheticSource(case))
         receipt = second.import_bytes(raw)
+        restored = second.stores.projections.get(second.source.account)
+        assert restored.projection_generation == decode_exchange(raw).snapshot.projection_generation
         assert second.export(receipt) == raw
     finally:
         first.close()

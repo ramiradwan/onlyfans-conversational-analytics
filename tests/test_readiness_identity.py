@@ -2,7 +2,6 @@
 
 import pytest
 
-from app.analytics.errors import AnalyticsError
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from tests.continuous_analytics_fixture import ACCOUNT, cleanup, make_fixture
 
@@ -13,7 +12,7 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 def ready(tmp_path):
     fixture = make_fixture(tmp_path)
     now = [0.0]
-    fixture.source._identity_cache._clock = lambda: now[0]
+    fixture.source._tokens._clock = lambda: now[0]
     fixture.pipeline.project_account(ACCOUNT)
     fixture.identity_time = now
     yield fixture
@@ -50,15 +49,12 @@ def test_source_change_during_currentness_cannot_report_ready(ready, monkeypatch
     assert not ready.pipeline.projection_is_current(ACCOUNT, 1)
 
 
-def test_fast_currentness_does_not_extend_the_identity_lifetime(ready):
+def test_currentness_does_not_require_identity_warming(ready):
     ready.identity_time[0] = 59
     assert ready.pipeline.projection_is_current(ACCOUNT, 1)
     ready.identity_time[0] = 60
-    with pytest.raises(AnalyticsError) as error:
-        with ready.source.open_question_scope(ACCOUNT, QuestionBudget(QuestionLimits(max_records=2))):
-            pass
-    assert error.value.code == 'analytics_projection_building'
-    assert error.value.reason_code == 'analytics_question_identity_preparing'
+    with ready.source.open_question_scope(ACCOUNT, QuestionBudget(QuestionLimits(max_records=2))) as scope:
+        assert scope.identity == ready.source.read_identity(ACCOUNT)
 
 
 def test_legacy_currentness_path_rechecks_identity(ready, monkeypatch):

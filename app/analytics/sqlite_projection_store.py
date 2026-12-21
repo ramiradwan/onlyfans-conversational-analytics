@@ -58,6 +58,7 @@ from app.analytics.projection_store import (
     ProjectionRevisionConflict,
     empty_projection,
     projection_content_digest,
+    verified_build_source,
 )
 from app.analytics.sqlite_graph_store import (
     SQLiteGraphGenerationWriter,
@@ -713,8 +714,9 @@ class SQLiteAnalyticsProjectionStore:
         if generation_id is None:
             return None
         values = self._validate_persisted_generation(generation_id, materialize_graph=True)
-        return RebuildArtifact(projection=values["projection"],
-                               nodes=values["nodes"], edges=values["edges"])
+        artifact = RebuildArtifact(projection=values["projection"], nodes=values["nodes"], edges=values["edges"])
+        artifact._build_evidence = values.get("graph_build_evidence")
+        return artifact
 
     def replace(
         self,
@@ -768,6 +770,8 @@ class SQLiteAnalyticsProjectionStore:
         force: bool = False,
         cancellation_check: CancellationCheck | None = None,
     ) -> bool:
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
         if artifact.projection.account_ref != account_ref(creator_account_id):
             raise ProjectionActivationConflict("canonical account is unavailable")
         identity = canonical_identity or self.canonical_identity_reader(
@@ -775,9 +779,7 @@ class SQLiteAnalyticsProjectionStore:
         )
         if identity is None:
             raise ProjectionActivationConflict("canonical account is unavailable")
-        if not force and self._artifact_matches_active(
-            creator_account_id, artifact, identity
-        ):
+        if not force and self.get_artifact(creator_account_id, canonical_identity=identity) == artifact:
             return False
         generation_id = self.stage_artifact(
             artifact,
@@ -814,12 +816,13 @@ class SQLiteAnalyticsProjectionStore:
         cancellation_check: CancellationCheck | None = None,
         _copy_graph: bool = True,
         source_identity_proof=None,
-        removals=(),
+        removals=None,
     ) -> str:
         """Persist and validate an inactive generation from one canonical snapshot."""
 
         check = lambda: check_cancelled(cancellation_check)
         analysis = isinstance(artifact, AnalysisArtifact)
+        content = canonical_identity.content_digest
         if analysis and _copy_graph:
             raise ProjectionValidationError("analysis_requires_deterministic_build")
         check_cancelled(cancellation_check)
@@ -872,6 +875,12 @@ class SQLiteAnalyticsProjectionStore:
             else:
                 same_content = False
         else:
+            source = verified_build_source(artifact)
+            if source is not None:
+                content = source
+            if projection.pipeline_revision != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
+                if self.activation.graph_source_digest(creator_account_id) != content:
+                    raise ProjectionActivationConflict("graph source content differs")
             safe_nodes, safe_edges = (safe_graph_records(artifact.nodes, artifact.edges)
                                       if _copy_graph else (artifact.nodes, artifact.edges))
             safe_artifact = RebuildArtifact(projection=projection, nodes=safe_nodes, edges=safe_edges)
@@ -962,8 +971,10 @@ class SQLiteAnalyticsProjectionStore:
                     _json(
                         {
                             "view_revision": canonical_identity.revision,
-                            "content_digest": canonical_identity.content_digest,
-                            **({"cut": source_identity_proof.cut, "removals": removals,
+                            **({"source_rows": 1} if row_layout and removals is not None
+                               else {"content_digest": content}),
+                            **({"removals": removals} if removals is not None else {}),
+                            **({"cut": source_identity_proof.cut,
                                 "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),
                         }
@@ -1013,16 +1024,19 @@ class SQLiteAnalyticsProjectionStore:
             lease_seconds=self.lease_seconds,
         )
         with writer.lease_session():
-            if analysis:
-                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check, artifact.changes)
-            else:
-                writer._replace_validated_records(safe_nodes, safe_edges)
-            writer.write_stats(
+            stats = dict(
                 source_revision=projection.source_revision,
                 node_count=projection.graph.node_count if analysis else len(safe_nodes),
                 edge_count=projection.graph.edge_count if analysis else len(safe_edges),
                 graph_digest=graph_digest,
             )
+            if analysis:
+                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check,
+                               artifact.changes, **({"stats": stats} if row_layout else {}))
+            else:
+                writer._replace_validated_records(safe_nodes, safe_edges)
+            if not row_layout:
+                writer.write_stats(**stats)
             self._checkpoint("built", generation_id)
             check_cancelled(cancellation_check)
             if analysis:
@@ -1388,17 +1402,42 @@ class SQLiteAnalyticsProjectionStore:
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.source_tokens import check_published_cut
 
-        cut = json.loads(row["canonical_high_water_json"]).get("cut")
-        if cut:
+        watermark = json.loads(row["canonical_high_water_json"])
+        cut = watermark.get("cut")
+        if not cut and self.canonical_identity_reader(account) != identity:
+            return False
+        if cut or watermark.get("source_rows") == 1:
             try:
-                from app.analytics.query_canonical import retained_membership
+                from app.analytics.query_canonical import removals_match, retained_membership
                 with self.activation.database.read_snapshot() as db, self.database.read() as analytics:
-                    check_published_cut(db, account, identity.revision, cut,
-                        membership=retained_membership(analytics, row["generation_id"], account))
-            except ProjectionUnavailable:
+                    analytics.execute("BEGIN")
+                    if cut:
+                        check_published_cut(db, account, identity.revision, cut,
+                            membership=retained_membership(analytics, row["generation_id"], account))
+                    current = True
+                    if row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION:
+                        from app.analytics.canonical_source import HistoryAnalyticsSource
+
+                        actual = HistoryAnalyticsSource._untracked_identity(db, account)
+                        current = (actual is not None and actual.content_digest == watermark.get("content_digest")
+                                   and removals_match(db, account, watermark))
+                    elif row["graph_layout"] == "analysis":
+                        from app.analytics.query_facts import selection_matches
+
+                        current = watermark.get("source_rows") == 1 and selection_matches(db, analytics, account, row)
+                if not current:
+                    # An invalid source selection cannot substitute for checking
+                    # the persisted active generation on this start.
+                    if row["status"] == "active":
+                        self._validate_persisted_generation(row["generation_id"], materialize_projection=False)
+                    return False
+            except (ProjectionUnavailable, ProjectionValidationError, GraphReferentialIntegrityError,
+                    ValueError, TypeError):
                 return False
             return True
-        return self.canonical_identity_reader(account) == identity
+        if row["pipeline_revision"] != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
+            return self.activation.graph_source_digest(account) == watermark.get("content_digest")
+        return True
 
     def _reuse_publication(self, generation, intent):
         from app.analytics.historical_derivation import same_pipeline
@@ -1552,7 +1591,8 @@ class SQLiteAnalyticsProjectionStore:
                 self._retire(generation["generation_id"])
                 counts["retired"] += 1
                 continue
-            if self.canonical_identity_reader(intent.creator_account_id) != identity:
+            if (self.canonical_identity_reader(intent.creator_account_id) != identity
+                    or not self._recoverable_cut(generation, intent.creator_account_id, identity)):
                 if intent.state == "reserved":
                     try:
                         self.activation.cancel(intent.intent_id)
@@ -1806,6 +1846,12 @@ class SQLiteAnalyticsProjectionStore:
                 if capture_publication:
                     values["publication"] = publication
                 verify_generation_values(generation, values)
+                if materialize_graph and generation["graph_layout"] == "graph":
+                    source = json.loads(generation["canonical_high_water_json"]).get("content_digest")
+                    if source:
+                        from app.analytics.source_tokens import _graph_build_evidence
+
+                        values["graph_build_evidence"] = _graph_build_evidence(source, values["projection_digest"])
                 check()
                 if capture_startup is not None:
                     try:
@@ -2110,25 +2156,6 @@ class SQLiteAnalyticsProjectionStore:
                 cancellation_check=cancellation_check,
             )
         return generation_id
-
-    def _artifact_matches_active(
-        self,
-        creator_account_id: str,
-        artifact: RebuildArtifact,
-        identity: CanonicalIdentity,
-    ) -> bool:
-        current = self.get_artifact(
-            creator_account_id,
-            canonical_identity=identity,
-        )
-        if current is None:
-            return False
-        safe_nodes, safe_edges = safe_graph_records(artifact.nodes, artifact.edges)
-        return (
-            current.projection == artifact.projection
-            and current.nodes == safe_nodes
-            and current.edges == safe_edges
-        )
 
     def _require_generation_identity(
         self, generation: sqlite3.Row, identity: CanonicalIdentity

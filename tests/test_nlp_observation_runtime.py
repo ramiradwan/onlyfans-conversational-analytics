@@ -29,25 +29,31 @@ def observation():
         focus={'kind':'category','selection':{'task':'message_topics','category_id':'same'}})
 
 
-def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(
+def test_observation_owner_shares_slots_and_releases_on_refusal(
         observation_policy, observation, monkeypatch):
     owner = QuestionResources(SimpleNamespace(), SimpleNamespace())
     policy, request, result = observation_policy, observation, object()
     cancelled = Mock(return_value=False)
     calls = []
 
+    def check_reserved_slot():
+        assert owner._slots.acquire(blocking=False)
+        try:
+            assert not owner._slots.acquire(blocking=False)
+        finally:
+            owner._slots.release()
+
     def read(resources, actual_policy, actual_request, budget):
         assert resources is owner and actual_policy is policy and actual_request is request
         budget.check()
         cancelled.assert_called_once_with()
-        assert owner._work._active_foreground == 1
+        check_reserved_slot()
         calls.append(True)
         return result
 
     monkeypatch.setattr(nlp_read_projection, 'read', read)
     try:
         assert owner.findings(policy, request, cancellation_check=cancelled) is result
-        assert owner._work._active_foreground == 0
         assert owner._slots.acquire(blocking=False) and owner._slots.acquire(blocking=False)
         try:
             with pytest.raises(ProjectionBackpressure):
@@ -58,13 +64,12 @@ def test_observation_owner_shares_slots_foreground_and_releases_on_refusal(
         assert len(calls) == 1
 
         def refuse(*args, **kwargs):
-            assert owner._work._active_foreground == 1
+            check_reserved_slot()
             raise ProjectionUnavailable()
 
         monkeypatch.setattr(nlp_read_projection, 'read', refuse)
         with pytest.raises(ProjectionUnavailable):
             owner.findings(policy, request)
-        assert owner._work._active_foreground == 0
         assert owner._slots.acquire(blocking=False) and owner._slots.acquire(blocking=False)
         owner._slots.release()
         owner._slots.release()

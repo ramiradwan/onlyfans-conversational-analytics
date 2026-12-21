@@ -18,6 +18,7 @@ from app.analytics.query_facts import imported_history_kind
 class CanonicalQuestionScope:
     def __init__(self, connection, account, budget, *, published=False):
         self.published = published
+        self.cut = None
         self.connection, self.account, self.budget = connection, account, budget
         self.token = connection.execute("PRAGMA data_version").fetchone()[0]
         row = connection.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
@@ -191,6 +192,16 @@ def capture_removals(db, account):
             for chat, sent, removed in rows]
 
 
+def removals_match(db, account, watermark):
+    """Compare activity evidence including duplicate rows, independent of SQL order."""
+    from collections import Counter
+
+    recorded = watermark.get("removals", [])
+    return (isinstance(recorded, list)
+            and all(isinstance(row, list) and len(row) == 3 for row in recorded)
+            and Counter(map(tuple, recorded)) == Counter(capture_removals(db, account)))
+
+
 def retained_membership(analytics, generation, account, budget=None):
     """Check only the pinned conversation's source locators after a safety change."""
     from app.analytics.graph_analysis_facts import binary
@@ -199,7 +210,10 @@ def retained_membership(analytics, generation, account, budget=None):
     def present(db, key, ref):
         rows = analytics.execute("""SELECT question,message_ref FROM selected_analysis_messages
             WHERE generation_id=? AND conversation_ref=?""", (generation, binary(ref)))
+        # A graph without analysis rows cannot prove that its messages survived.
+        found = False
         while group := rows.fetchmany(128):
+            found = True
             if budget:
                 budget.check()
                 budget.consume(len(group))
@@ -217,7 +231,7 @@ def retained_membership(analytics, generation, account, budget=None):
                     return False
             if slots:
                 return False
-        return True
+        return found
     return present
 
 

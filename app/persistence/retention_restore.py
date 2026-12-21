@@ -272,6 +272,7 @@ def _projection_retention_is_current(
     canonical: sqlite3.Connection,
     projection: sqlite3.Connection,
     *,
+    identities,
     now: datetime,
 ) -> bool:
     if any(expired for _, expired, _ in generation_retention(projection, now, detached_restore=True)):
@@ -297,7 +298,7 @@ def _projection_retention_is_current(
     }
     for row in projection.execute(
         """
-        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision
+        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision,g.canonical_high_water_json
         FROM projection_generations g
         JOIN analytics_projections p
           ON p.generation_id=g.generation_id
@@ -326,6 +327,18 @@ def _projection_retention_is_current(
             continue
         if not document.pipeline_revision.startswith(BOUNDED_PIPELINE_PREFIX):
             return False
+        from app.analytics.query_facts import selection_matches
+        watermark = json.loads(row["canonical_high_water_json"])
+        if watermark.get("source_rows") == 1:
+            if not selection_matches(canonical, projection, account, row):
+                return False
+        elif watermark.get("content_digest") != identities[account]["content_digest"]:
+            return False
+        elif watermark.get("cut"):
+            from app.analytics.query_canonical import removals_match
+
+            if not removals_match(canonical, account, watermark):
+                return False
         for item in document.message_enrichments:
             if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
                 return False
@@ -524,7 +537,7 @@ def restore_backup_pair_with_deletion_barriers(
                     and projection_source is not None
                     and projection_target is not None
                     and projection_temporary is not None
-                    and _paired_witnesses_match(reconciled_manifest, projection_manifest)
+                    and _paired_witnesses_match(reconciled_manifest, projection_manifest, staged_canonical)
                 )
                 if compatible:
                     try:
@@ -541,6 +554,7 @@ def restore_backup_pair_with_deletion_barriers(
                             compatible = _projection_retention_is_current(
                                 staged_canonical,
                                 staged_projection,
+                                identities=reconciled_manifest.high_water["account_identities"],
                                 now=current_time,
                             ) and _restore_publication_cuts(
                                 staged_canonical, staged_projection, original_cuts,

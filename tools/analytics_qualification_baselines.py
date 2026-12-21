@@ -209,6 +209,7 @@ def build_input(config: dict, directory: Path, progress) -> tuple[dict, dict]:
             candidate = work.f.pipeline.build_candidate(work.account, force=True)
             work.f.pipeline.publish_candidate(candidate)
         verification, counts = work.verify(), work.counts()
+        verification["source_content_digest"] = work.source_content_digest()
         with progress.phase("baseline.close_and_checkpoint"):
             work.close_for_snapshot()
         # The repository factory also maintains the inbox database.
@@ -396,6 +397,9 @@ def adopt_verified_input(config, producer, donor_directory, donor_source_root, p
             work.qualification_progress = progress
             work.f.pipeline.ensure_projection_storage()
             verified, counts = work.verify(), work.counts()
+            verified["source_content_digest"] = work.source_content_digest()
+            require(verified["source_content_digest"] == donor["verification"]["source_content_digest"],
+                    "adoption_canonical_content_differs")
             require(verified.get('reference_mode') == 'independent_rebuild'
                     and verified['expected'] == verified['actual'] == donor['verification']['expected'],
                     'adoption_independent_results_differ')

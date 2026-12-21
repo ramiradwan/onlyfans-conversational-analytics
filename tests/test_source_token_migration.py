@@ -34,9 +34,10 @@ def test_populated_canonical_upgrade_preserves_exact_source_identity(tmp_path):
             VALUES (?,'chat','full','fan','hash',1,1,0,?)''', (ACCOUNT,NOW.isoformat()))
         insert_message(db, 'chat', 'message', NOW)
     source = HistoryAnalyticsSource(SimpleNamespace(database=database))
-    expected = source.read_identity(ACCOUNT)
+    assert source.read_identity(ACCOUNT) is None
     with database.read() as db:
-        assert source._identity_cache.token(db, ACCOUNT) is None
+        expected = source._untracked_identity(db, ACCOUNT)
+        assert source._tokens.token(db, ACCOUNT) is None
     runner = MigrationRunner(database, migrations_dir=Path(__file__).parents[1]/'app/persistence/sql')
     runner.run()
     assert runner.last_backup_path is not None
@@ -47,7 +48,9 @@ def test_populated_canonical_upgrade_preserves_exact_source_identity(tmp_path):
         assert db.execute('PRAGMA user_version').fetchone()[0] == CURRENT_SCHEMA_VERSION
         assert db.execute('SELECT event_kind_json FROM account_messages').fetchone()[0] is None
         assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-        assert source._identity_cache.token(db, ACCOUNT) is not None
-    assert source.read_identity(ACCOUNT) == expected
+        assert source._tokens.token(db, ACCOUNT) is not None
+        assert source._untracked_identity(db, ACCOUNT) == expected
+        tracked = source._tokens.token(db, ACCOUNT).identity
+    assert source.read_identity(ACCOUNT) == tracked
     reopened = HistoryAnalyticsSource(SimpleNamespace(database=CanonicalSQLite(database.path)))
-    assert reopened.read_identity(ACCOUNT) == expected
+    assert reopened.read_identity(ACCOUNT) == tracked
