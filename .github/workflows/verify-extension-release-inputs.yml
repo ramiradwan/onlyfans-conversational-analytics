@@ -44,7 +44,7 @@ jobs:
       - name: Build and audit verified inputs
         shell: pwsh
         run: |
-          node extension/build.mjs --package --outdir="$env:QUALIFICATION_OUTPUT" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="app/core/customer-release.json"
+          node extension/build.mjs --package --qualification --outdir="$env:QUALIFICATION_OUTPUT" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="app/core/customer-release.json"
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
           $manifest = Get-Content -LiteralPath extension/manifest.json -Raw | ConvertFrom-Json
           $artifact = Join-Path $env:QUALIFICATION_OUTPUT ("conversation-analytics-{0}.zip" -f $manifest.version)

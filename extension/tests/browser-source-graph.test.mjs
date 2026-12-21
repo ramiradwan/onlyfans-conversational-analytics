@@ -27,6 +27,7 @@ for (const [output, entry] of Object.entries(BROWSER_ENTRIES)) {
     const inputs = [...mandatory, ...common];
     if (output === 'background.js') {
       assert.throws(() => auditBrowserGraph(output, [...inputs, 'ui/surface-client.mts']), /forbidden module/);
+      assert.throws(() => auditBrowserGraph(output, [...inputs, 'desktop-download.json']), /belongs to the UI/);
     }
     const sources = auditBrowserGraph(output, inputs.map(name => name.replaceAll('/', '\\')));
     for (const name of [entry, ...common]) assert.ok(sources.includes(name), name);

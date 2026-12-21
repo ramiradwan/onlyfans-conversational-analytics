@@ -1,7 +1,4 @@
-const SOURCE = Object.freeze({
-  schema: 'ofca-customer-release/v1',
-  desktop_app_download_url: '',
-});
+import source from '../desktop-download.json' with { type: 'json' };
 
 export type CustomerReleaseConfig = Readonly<{ schema: 'ofca-customer-release/v1'; desktop_app_download_url: string }>;
 
@@ -31,7 +28,7 @@ export function validateCustomerReleaseConfig(value: unknown, { requireDesktopDo
   return Object.freeze({ schema: value.schema, desktop_app_download_url: url.href });
 }
 
-export const customerReleaseConfig = validateCustomerReleaseConfig(SOURCE);
+export const customerReleaseConfig = validateCustomerReleaseConfig(source);
 
 export function requireCustomerRelease() {
   return validateCustomerReleaseConfig(customerReleaseConfig, { requireDesktopDownload: true });
