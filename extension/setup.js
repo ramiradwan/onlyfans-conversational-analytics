@@ -11,13 +11,13 @@ import {
 } from './contracts/browser.mts';
 // Extension-owned setup presentation. Existing runtime controllers retain authority.
 import { FULL_REVIEW_INTENT_KEY, createFullReviewIntentConsumer, createFullReviewPersistence } from './runtime/onboarding-full-intent.mts';
-import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mjs';
-import { customerJourney, hasModeAccess, manualPairingAction, modeChoiceAvailable, needsAgreement } from './ui/presentation.mjs';
-import { element, show, text, renderLoading, renderJourney, renderLegalLinks, createPageActions } from './ui/dom.mjs';
-import { requestAnalyticsAccess, transition, restoreAccess, openCreatorAccount } from './ui/actions.mjs';
+import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mts';
+import { customerJourney, hasModeAccess, manualPairingAction, modeChoiceAvailable, needsAgreement } from './ui/presentation.mts';
+import { element, show, text, renderLoading, renderJourney, renderLegalLinks, createPageActions } from './ui/dom.mts';
+import { requestAnalyticsAccess, transition, restoreAccess, openCreatorAccount } from './ui/actions.mts';
 import { createDesktopLaunch } from './ui/desktop-launch.mjs';
 import { createSetupChoice } from './ui/setup-choice.mjs';
-import { previewCounts } from './ui/preview-counts.mjs';
+import { previewCounts } from './ui/preview-counts.mts';
 import { setupRequirement } from './ui/setup-requirement.mjs';
 
 let failed = false;

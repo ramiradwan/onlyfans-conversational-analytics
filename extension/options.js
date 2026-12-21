@@ -3,11 +3,11 @@ import {
   UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
   DESKTOP_HANDOFF_WINDOW_KEY,
 } from './contracts/browser.mts';
-import { createSurfaceClient, openSurface, send } from './ui/surface-client.mjs';
-import { manualPairingAction, phaseLabel } from './ui/presentation.mjs';
-import { element, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mjs';
-import { transition, restoreAccess, allowHistory } from './ui/actions.mjs';
-import { createHandoffFinisher } from './ui/handoff.mjs';
+import { createSurfaceClient, openSurface, send } from './ui/surface-client.mts';
+import { manualPairingAction, phaseLabel } from './ui/presentation.mts';
+import { element, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
+import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
+import { createHandoffFinisher } from './ui/handoff.mts';
 
 // Opened by the desktop app for the history permission: return once it is granted.
 const finishHandoff = createHandoffFinisher();

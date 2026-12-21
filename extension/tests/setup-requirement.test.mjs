@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveCustomerJourney } from '../runtime/customer-journey.mjs';
+import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
 import { setupRequirement } from '../ui/setup-requirement.mjs';
 
 function requirement(overrides = {}, view = 'journey') {

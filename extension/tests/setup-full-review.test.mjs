@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { hasModeAccess, manualPairingAction } from '../ui/presentation.mjs';
+import { hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
 import { createFullReviewPersistence, fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
 const record = { journey_id: '11111111-1111-4111-8111-111111111111',

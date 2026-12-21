@@ -71,7 +71,7 @@ describe('task-focused static copy', () => {
     }
     expect(doc.body.textContent).not.toContain(';');
   });
-  it.each(['extension/popup.js', 'extension/runtime/customer-journey.mjs', 'frontend/onboarding/view.js', 'frontend/browser-tasks/view.js'])('has no semicolons in operational messages in %s', (file) => {
+  it.each(['extension/popup.js', 'extension/runtime/customer-journey.mts', 'frontend/onboarding/view.js', 'frontend/browser-tasks/view.js'])('has no semicolons in operational messages in %s', (file) => {
     const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     const visit = (node: ts.Node) => {
       if (ts.isStringLiteralLike(node)) expect(node.text, file).not.toMatch(/[A-Za-z];\s/);

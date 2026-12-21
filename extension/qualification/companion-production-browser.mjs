@@ -34,7 +34,7 @@ try {
   if (process.argv.includes('--readiness-epoch')) {
     await build({ stdin: {
       resolveDir: here,
-      contents: `import { createSurfaceClient } from '../ui/surface-client.mjs';
+      contents: `import { createSurfaceClient } from '../ui/surface-client.mts';
         const client = createSurfaceClient(() => {}, () => {});
         globalThis.readinessObservation = () => client.model.analysisReadiness.commercial_authority;
         void client.start();`,

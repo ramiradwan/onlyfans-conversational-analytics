@@ -14,7 +14,7 @@ import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mjs';
+import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const bindings = JSON.parse(await readFile(new URL('./fixtures/legal-instrument-bindings.synthetic.json', import.meta.url)));

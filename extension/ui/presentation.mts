@@ -1,11 +1,13 @@
-import { deriveCustomerJourney } from '../runtime/customer-journey.mjs';
-import { secureExternalUrl } from './surface-client.mjs';
+import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
+import { isFullFamilyStatus, secureExternalUrl, type SurfaceModel } from './surface-client.mts';
+import type { ConsentStatus } from '../runtime/consent-status.mts';
+export type { Journey } from '../runtime/customer-journey.mts';
 
-export function hasModeAccess(status, mode) {
+export function hasModeAccess(status: ConsentStatus, mode: string) {
   return status.onlyfans_permission === true && (mode === 'preview' || status.local_service_permission === true);
 }
 
-export function manualPairingAction({ status, legal, pairing }) {
+export function manualPairingAction({ status, legal, pairing }: SurfaceModel) {
   if (!legal?.configured || legal.requires_reauthorization
     || status?.consent.mode !== 'full' || !hasModeAccess(status, 'full')
     || pairing.desktop_attempt || pairing.desktop_control) return null;
@@ -13,27 +15,27 @@ export function manualPairingAction({ status, legal, pairing }) {
   return ['unpaired', 'desktop_not_ready', 'pairing_failed'].includes(pairing.state) ? 'pair' : null;
 }
 
-export function phaseLabel(status) {
-  return ({ off: 'Analytics off', preview: 'Preview on', identity: 'Full setup in progress',
+export function phaseLabel(status: ConsentStatus) {
+  return ({ booting: 'Analytics inactive', off: 'Analytics off', preview: 'Preview on', identity: 'Full setup in progress',
     full: status.delivery?.transport_state === 'authenticated' ? 'Desktop connected' : 'Full setup in progress',
     paused: 'Analytics paused', revoked: 'Site access revoked', permission_required: 'Site access needs approval',
     transitioning: 'Applying your choice…', unavailable: 'Analytics unavailable' })[status.phase] ?? 'Analytics inactive';
 }
-export function modeChoiceAvailable(model) {
+export function modeChoiceAvailable(model: SurfaceModel) {
   const { legal, status } = model;
   if (!legal?.configured || legal.flow.stage !== 'mode_selection') return false;
   const mode = status?.consent.mode ?? legal.consent_mode;
   return !['preview', 'full'].includes(mode) && !(mode === 'paused' && !legal.requires_reauthorization);
 }
-export function needsAgreement(model) {
+export function needsAgreement(model: SurfaceModel) {
   const { legal, status } = model;
   if (!legal?.configured) return false;
-  const active = ['preview', 'full'].includes(status?.consent.mode);
+  const active = status?.consent.mode === 'preview' || status?.consent.mode === 'full';
   const normalPaused = status?.consent.mode === 'paused' && !legal.requires_reauthorization;
   return ((!active && !normalPaused) || legal.requires_reauthorization)
     && (!legal.flow.terms_event_id || !legal.flow.risk_event_id || legal.flow.stage === 'pre_mode');
 }
-export function customerJourney(model, options) {
+export function customerJourney(model: SurfaceModel, options: { setup?: boolean } = {}) {
   return deriveCustomerJourney({ status: model.status, pairing: model.pairing,
     desktopRuntimeReachable: model.desktopRuntimeReachable,
     connectionRecovery: model.connectionRecovery,
@@ -43,17 +45,20 @@ export function customerJourney(model, options) {
     agreementReviewAvailable: options?.setup === true && needsAgreement(model),
     modeChoiceAvailable: modeChoiceAvailable(model) }, options);
 }
-export function isPreview(status) {
+export function isPreview(status: SurfaceModel['status']) {
   return status?.consent.mode === 'preview' || (status?.consent.mode === 'paused' && status.consent.resume_mode === 'preview');
 }
-export function desktopOwnsCapture(model) {
-  const mode = model.status?.consent.mode;
-  return (mode === 'full' || (mode === 'paused' && model.status?.consent.resume_mode === 'full'))
-    && model.pairing?.desktop_control === true;
+export function desktopOwnsCapture(model: SurfaceModel) {
+  return isFullFamilyStatus(model.status) && model.status?.capture_control_owner === 'desktop';
 }
-export function statusPresentation(model) {
+
+export function canControlCapture(model: SurfaceModel) {
+  return isPreview(model.status) || (isFullFamilyStatus(model.status)
+    && model.connectionRecovery === 'idle' && model.status?.capture_control_owner === 'offline');
+}
+export function statusPresentation(model: SurfaceModel) {
   const status = model.status;
-  const choice = (label, body) => ({ label, body });
+  const choice = (label: string, body: string) => ({ label, body });
   if (!status) return choice('Checking…', 'Checking the extension.');
   if (['preview', 'full'].includes(status.consent.mode) && status.observer?.helper === 'closed'
     && status.observer.attachment !== 'ready')
@@ -91,7 +96,7 @@ export function statusPresentation(model) {
   if (status.consent.mode !== 'full' || model.pairing?.state !== 'paired') return choice('Not connected', 'Choose Connect extension in the desktop app to finish.');
   return choice('Ready', 'Keep your creator tab open so new messages can arrive.');
 }
-export function readinessLabels(model) {
+export function readinessLabels(model: SurfaceModel) {
   if (model.status?.consent.mode !== 'full') return { connection: 'Not in use', activation: 'Not in use', analysis: 'Not in use' };
   const connected = model.desktopRuntimeReachable && model.pairing.state === 'paired'
     && model.status.delivery?.transport_state === 'authenticated';

@@ -939,7 +939,7 @@ for (const width of [320, 390, 600]) {
         await page.evaluate((factor) => {
           document.documentElement.style.fontSize = `${parseFloat(getComputedStyle(document.documentElement).fontSize) * factor}px`;
         }, scale);
-        const sources = ['../ui/actions.mjs', '../ui/surface-client.mjs', '../setup.js']
+        const sources = ['../ui/actions.mts', '../ui/surface-client.mts', '../setup.js']
           .map((name) => readFileSync(new URL(name, import.meta.url), 'utf8')).join('\n');
         const messages = [...sources.matchAll(/new NoticeError\('([^']+)'\)/gu)].map((match) => match[1]);
         messages.push('That did not complete. Try again.', 'The desktop connection has been removed.', 'Check both boxes to continue.');

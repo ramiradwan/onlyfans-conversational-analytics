@@ -1,19 +1,10 @@
 [
   "options.js",
   "popup.js",
-  "runtime/customer-journey.mjs",
-  "runtime/customer-release-config.mjs",
   "runtime/popup-context.mjs",
   "runtime/ui-surfaces.mjs",
   "setup.js",
-  "ui/actions.mjs",
   "ui/desktop-launch.mjs",
-  "ui/dom.mjs",
-  "ui/handoff.mjs",
-  "ui/presentation.mjs",
-  "ui/preview-counts.mjs",
   "ui/setup-choice.mjs",
-  "ui/setup-requirement.mjs",
-  "ui/support-channels.mjs",
-  "ui/surface-client.mjs"
+  "ui/setup-requirement.mjs"
 ]

@@ -16,7 +16,7 @@ import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
 import { assertCaptureContext } from '../runtime/capture-context.mts';
 import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
-import { statusPresentation } from '../ui/presentation.mjs';
+import { statusPresentation } from '../ui/presentation.mts';
 import { browserSurface } from '../runtime/browser-surface.mts';
 
 const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../page-hook.mts', import.meta.url))],

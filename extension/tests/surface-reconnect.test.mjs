@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createSurfaceClient } from '../ui/surface-client.mjs';
+import { createSurfaceClient } from '../ui/surface-client.mts';
 import { productionWorkspaceRoutes } from '../runtime/onboarding-entry.mts';
 
 test('production workspace has only the extension destination', () => {
@@ -17,7 +17,7 @@ test('repeated worker disconnects exhaust finite recovery; only a visible wake r
   globalThis.window = { addEventListener: (name, fn) => wake.set(name, fn), removeEventListener() {} };
   globalThis.fetch = async () => ({ json: async () => ({}) });
   globalThis.chrome = {
-    runtime: { getURL: () => 'fixture', async sendMessage() { return { ok: true, status: { consent: { mode: 'preview' } } }; },
+    runtime: { getURL: () => 'fixture', async sendMessage() { return { ok: true, result: { status: { consent: { mode: 'preview' } }, legal: { configured: true } } }; },
       connect() {
         let disconnected;
         const port = { onMessage: { addListener() {} }, onDisconnect: { addListener(fn) { disconnected = fn; } },

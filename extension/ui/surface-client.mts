@@ -1,61 +1,98 @@
 import {
-  UI_STATUS_MESSAGE_TYPE,
-  LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
+  UI_SNAPSHOT_MESSAGE_TYPE,
+  PAIRING_PORT_NAME,
+  PAIRING_STATES,
   UI_OPEN_SURFACE_MESSAGE_TYPE,
-  DESKTOP_LINK_STORAGE_KEY,
 } from '../contracts/browser.mts';
-import { customerReleaseConfig } from '../runtime/customer-release-config.mjs';
-import { probeDesktopRuntime } from '../runtime/customer-journey.mjs';
+import { customerReleaseConfig } from '../runtime/customer-release-config.mts';
+import { createLatestRefresh } from '../runtime/latest-refresh.mts';
+import { isRecord } from '../contracts/values.mts';
+import type { LegalActivationController } from '../runtime/legal-activation-controller.mts';
+import type { AnalysisReadiness, ConnectionRecovery, PairingView } from '../runtime/customer-journey.mts';
+export type { PairingView } from '../runtime/customer-journey.mts';
 import { LOCAL_SERVICE_ORIGIN, assertLocalServiceUrl } from '../transport/local-service-endpoints.mts';
 import { isReadinessResponse, READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
-import { projectSupportChannels } from './support-channels.mjs';
 
-const unknownReadiness = () => ({ commercial_authority: 'unknown', analysis_admission: 'blocked' });
-export function isFullFamilyStatus(status) {
+type Snapshot = Awaited<ReturnType<LegalActivationController['surfaceSnapshot']>>;
+export interface SurfaceModel {
+  status: Snapshot['status'] | null;
+  legal: Snapshot['legal'] | null;
+  pairing: PairingView;
+  desktopRuntimeReachable: boolean;
+  connectionRecovery: ConnectionRecovery;
+  analysisReadiness: AnalysisReadiness;
+  config: { dashboard_url: string; history_settings_url: string; desktop_app_download_url: string };
+}
+export type SurfaceClient = ReturnType<typeof createSurfaceClient>;
+
+interface PendingRequest {
+  port: chrome.runtime.Port;
+  timer: number;
+}
+interface ReadinessRequest extends PendingRequest {
+  epoch: string;
+  id: string;
+}
+interface PendingCommand extends PendingRequest {
+  command: 'forget';
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
+const unknownReadiness = (): AnalysisReadiness => ({ commercial_authority: 'unknown', analysis_admission: 'blocked' });
+export function isFullFamilyStatus(status: SurfaceModel['status']) {
   return status?.consent?.mode === 'full'
     || (status?.consent?.mode === 'paused' && status.consent.resume_mode === 'full');
 }
 export class NoticeError extends Error {}
-export const noticeText = (error, fallback) => error instanceof NoticeError ? error.message : fallback;
+export const noticeText = (error: unknown, fallback: string) => error instanceof NoticeError ? error.message : fallback;
 
-export function secureExternalUrl(value) {
+export function secureExternalUrl(value: unknown) {
+  if (typeof value !== 'string') return null;
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password && !url.hostname.endsWith('.invalid') ? url.href : null;
   } catch { return null; }
 }
 
-export async function send(message) {
-  let timer;
+type Reply<T> = { ok: true; result: T } | { ok: false; code?: string };
+async function request<T>(message: unknown): Promise<T> {
+  let timer: number | undefined;
   try {
     const response = await Promise.race([
-      chrome.runtime.sendMessage(message),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('runtime_timeout')), 12000); }),
+      chrome.runtime.sendMessage<unknown, Reply<T>>(message),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('runtime_timeout')), 12000); }),
     ]);
-    if (response?.ok !== true) throw new Error('request_failed');
-    return response.result ?? response.status;
+    if (response?.ok !== true) throw new Error(typeof response?.code === 'string' ? response.code : 'request_failed');
+    return response.result;
   } finally { clearTimeout(timer); }
 }
 
-export function openSurface(surface, section = '', requestedFull = false) {
-  return send({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface, section, ...(requestedFull ? { requestedFull: true } : {}) });
+export function send(message: unknown) {
+  return request<unknown>(message);
+}
+
+export function openSurface(surface: 'setup' | 'options', section = '') {
+  return send({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface, section });
 }
 
 // Only presentation lives here. Credentials, evidence and capture stay in the worker.
-export function createSurfaceClient(onChange, onError) {
-  const model = {
+export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onError: (error: unknown) => void) {
+  const model: SurfaceModel = {
     status: null, legal: null, pairing: { state: 'unpaired', comparison_code: null, owns_attempt: false, desktop_attempt: false, desktop_control: false },
-    desktopRuntimeReachable: false, desktopLinked: false, connectionRecovery: 'idle',
+    desktopRuntimeReachable: false, connectionRecovery: 'idle',
     analysisReadiness: unknownReadiness(),
     config: { dashboard_url: `${LOCAL_SERVICE_ORIGIN}/`, history_settings_url: `${LOCAL_SERVICE_ORIGIN}/settings`,
       desktop_app_download_url: customerReleaseConfig.desktop_app_download_url },
   };
-  let port = null, connectionEpoch = 0, stopped = false;
-  let refreshPromise = null, refreshRequested = false, reconnectTimer = null, readiness = null;
+  let port: chrome.runtime.Port | null = null;
+  let stopped = false;
+  let reconnectTimer: number | undefined;
+  let readiness: ReadinessRequest | null = null;
   let reconnectAttempts = 0, wakeAt = 0;
   const reconnectDelays = [200, 500, 1000];
   function reconnect() {
-    if (stopped || reconnectTimer !== null) return;
+    if (stopped || reconnectTimer !== undefined) return;
     if (reconnectAttempts >= reconnectDelays.length) {
       model.connectionRecovery = 'exhausted';
       emit(); return;
@@ -63,10 +100,10 @@ export function createSurfaceClient(onChange, onError) {
     model.connectionRecovery = 'retrying';
     emit();
     reconnectTimer = setTimeout(() => {
-      reconnectTimer = null; connectPort(); void refresh();
+      reconnectTimer = undefined; connectPort(); void refresh();
     }, reconnectDelays[reconnectAttempts++]);
   }
-  let pendingCommand = null;
+  let pendingCommand: PendingCommand | null = null;
   const emit = () => { if (!stopped) onChange(model); };
   function resetReadiness() {
     if (readiness) clearTimeout(readiness.timer);
@@ -78,8 +115,8 @@ export function createSurfaceClient(onChange, onError) {
       && model.desktopRuntimeReachable && model.pairing.state === 'paired';
   }
   function requestReadiness() {
-    if (!readinessEligible() || readiness) return;
-    const waiting = { port, epoch: model.status.consent.consent_epoch, id: crypto.randomUUID(), timer: null };
+    if (!port || !model.status || !readinessEligible() || readiness) return;
+    const waiting = { port, epoch: model.status.consent.consent_epoch, id: crypto.randomUUID(), timer: 0 };
     waiting.timer = setTimeout(() => {
       if (readiness !== waiting || port !== waiting.port) return;
       losePort(waiting.port, true);
@@ -92,23 +129,26 @@ export function createSurfaceClient(onChange, onError) {
       waiting.port.disconnect();
     }
   }
-  function losePort(connected, readinessUnavailable = false) {
+  function losePort(connected: chrome.runtime.Port, readinessUnavailable = false) {
     if (port !== connected || stopped) return;
-    port = null; connectionEpoch++;
+    port = null; latest.invalidate();
     resetReadiness(); cancelPendingCommand();
     if (readinessUnavailable) model.analysisReadiness = { commercial_authority: 'unavailable', analysis_admission: 'blocked' };
     model.pairing = { state: 'unavailable', comparison_code: null, owns_attempt: false, desktop_attempt: false, desktop_control: false };
     model.desktopRuntimeReachable = false;
+    // The replacement port can publish pairing before its first status read.
+    // It must not restore the previous worker's control decision.
+    if (model.status) model.status = { ...model.status, capture_control_owner: 'unknown' };
     reconnect();
   }
   function connectPort() {
     if (stopped || port) return;
-    let connected;
-    try { connected = chrome.runtime.connect({ name: 'ofca.companion.pairing' }); }
+    let connected: chrome.runtime.Port;
+    try { connected = chrome.runtime.connect({ name: PAIRING_PORT_NAME }); }
     catch { reconnect(); return; }
-    port = connected; connectionEpoch++;
-    connected.onMessage.addListener((value) => {
-      if (stopped || port !== connected) return;
+    port = connected;
+    connected.onMessage.addListener((value: unknown) => {
+      if (stopped || port !== connected || !isRecord(value)) return;
       if (value?.type === 'pairing_command_result') {
         if (pendingCommand?.port === connected && value.command === pendingCommand.command) {
           const waiting = pendingCommand; pendingCommand = null; clearTimeout(waiting.timer);
@@ -124,13 +164,15 @@ export function createSurfaceClient(onChange, onError) {
         model.analysisReadiness = isReadinessResponse(value)
           ? { commercial_authority: value.commercial_authority, analysis_admission: value.analysis_admission }
           : { commercial_authority: 'unavailable', analysis_admission: 'blocked' };
-      } else if (typeof value?.state === 'string') {
+      } else {
+        const state = PAIRING_STATES.find(candidate => candidate === value.state);
+        if (!state) return;
         reconnectAttempts = 0; model.connectionRecovery = 'idle';
-        model.pairing = { state: value.state, owns_attempt: value.owns_attempt === true,
+        model.pairing = { state, owns_attempt: value.owns_attempt === true,
           desktop_attempt: value.desktop_attempt === true,
           // True while the desktop app can control this browser over an open session.
           desktop_control: value.desktop_control === true,
-          comparison_code: /^\d{6}$/u.test(value.comparison_code ?? '') ? value.comparison_code : null };
+          comparison_code: typeof value.comparison_code === 'string' && /^\d{6}$/u.test(value.comparison_code) ? value.comparison_code : null };
         if (value.state !== 'paired') resetReadiness();
         else requestReadiness();
       }
@@ -139,66 +181,57 @@ export function createSurfaceClient(onChange, onError) {
     connected.onDisconnect.addListener(() => losePort(connected));
   }
 
-  function post(type) {
+  function post(type: 'pair' | 'cancel' | 'status' | 'forget') {
     if (!port) throw new NoticeError('The extension is not connected.');
     port.postMessage({ type });
   }
-  function command(type) {
+  function command(type: 'forget') {
     if (type !== 'forget' || !port || pendingCommand) return Promise.reject(new Error('command_unavailable'));
-    return new Promise((resolve, reject) => {
-      const waiting = { command: type, port, resolve, reject, timer: null };
+    const connected = port;
+    return new Promise<void>((resolve, reject) => {
+      const waiting = { command: type, port: connected, resolve, reject, timer: 0 };
       waiting.timer = setTimeout(() => {
         if (pendingCommand === waiting) pendingCommand = null;
         waiting.port.disconnect();
         reject(new NoticeError('The connection change could not be confirmed.'));
       }, 12000);
       pendingCommand = waiting;
-      try { post(type); } catch (error) { clearTimeout(waiting.timer); pendingCommand = null; reject(error); }
+      try { post(type); } catch (error) { clearTimeout(waiting.timer); pendingCommand = null; reject(error instanceof Error ? error : new Error('command_failed')); }
     });
   }
   function cancelPendingCommand() {
     if (!pendingCommand) return;
     clearTimeout(pendingCommand.timer); pendingCommand.reject(new Error('connection_lost')); pendingCommand = null;
   }
-  async function readCurrent() {
-    const connection = connectionEpoch;
-    const current = () => !stopped && connection === connectionEpoch;
-    try {
-      const [status, legal, linked] = await Promise.all([
-        send({ type: UI_STATUS_MESSAGE_TYPE }), send({ type: LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE }), desktopLinked(),
-      ]);
-      if (!current()) return;
-      if (status?.consent?.mode !== 'full' || status.consent.consent_epoch !== model.status?.consent?.consent_epoch
-        || status.delivery?.transport_state !== 'authenticated') resetReadiness();
-      model.status = status; model.legal = legal; model.desktopLinked = linked;
-      // Reachability is a fresh authenticated runtime fact. Pairing state
-      // comes from the port and can change while a status read is in flight.
+  const latest = createLatestRefresh({
+    async read() {
+      const result = await request<Snapshot>({ type: UI_SNAPSHOT_MESSAGE_TYPE });
+      if (!result?.status?.consent || !result.legal) throw new Error('status_unavailable');
+      return result;
+    },
+    publish({ status, legal }) {
+      if (status.consent.mode !== 'full' || status.consent.consent_epoch !== model.status?.consent.consent_epoch
+        || status.delivery.transport_state !== 'authenticated') resetReadiness();
+      model.status = status;
+      model.legal = legal;
       model.desktopRuntimeReachable = isFullFamilyStatus(status)
-        && status.brain_reachable === true && status.delivery?.transport_state === 'authenticated';
+        && status.brain_reachable && status.delivery.transport_state === 'authenticated';
       if (!model.desktopRuntimeReachable) resetReadiness();
-      if (port && isFullFamilyStatus(status)) post('status');
+      if (port && isFullFamilyStatus(status)) {
+        try { post('status'); }
+        catch { losePort(port); return; }
+      }
       requestReadiness(); emit();
-    } catch (error) {
-      if (!current()) return;
+    },
+    onError(error) {
       model.status = null; model.legal = null; model.desktopRuntimeReachable = false;
       resetReadiness(); emit(); onError(error);
-    }
-  }
+    },
+  });
   function refresh() {
-    if (stopped) return Promise.resolve();
-    refreshRequested = true;
-    if (!refreshPromise) refreshPromise = (async () => {
-      try {
-        do {
-          refreshRequested = false;
-          await readCurrent();
-        } while (!stopped && refreshRequested);
-      } finally { refreshPromise = null; }
-    })();
-    return refreshPromise;
+    return stopped ? Promise.resolve() : latest.refresh();
   }
-  async function sync() {
-    await refreshPromise;
+  function sync() {
     if (model.connectionRecovery === 'exhausted' && !port) {
       reconnectAttempts = 0;
       model.connectionRecovery = 'retrying';
@@ -211,28 +244,22 @@ export function createSurfaceClient(onChange, onError) {
   const wake = () => {
     if (document.visibilityState !== 'visible' || Date.now() - wakeAt < 1000) return;
     wakeAt = Date.now();
-    if (!port && reconnectTimer === null) {
+    if (!port && reconnectTimer === undefined) {
       reconnectAttempts = 0; model.connectionRecovery = 'retrying'; emit(); connectPort();
     }
     visible();
   };
-  const changed = (changes, area) => {
-    if (area === 'local' || (area === 'session' && Object.hasOwn(changes, DESKTOP_LINK_STORAGE_KEY))) visible();
+  const changed = (_changes: unknown, area: string) => {
+    if (area === 'local') visible();
   };
-  async function desktopLinked() {
-    try {
-      const stored = await chrome.storage.session.get([DESKTOP_LINK_STORAGE_KEY]);
-      return Number.isSafeInteger(stored?.[DESKTOP_LINK_STORAGE_KEY]) && stored[DESKTOP_LINK_STORAGE_KEY] > 0;
-    } catch { return false; }
-  }
   async function start() {
     try {
-      const value = await (await fetch(chrome.runtime.getURL('extension-config.json'))).json();
-      if (value.schema === 'ofca-extension-config/v1') {
+      const value: unknown = await (await fetch(chrome.runtime.getURL('extension-config.json'))).json();
+      if (isRecord(value) && value.schema === 'ofca-extension-config/v1'
+        && typeof value.dashboard_url === 'string' && typeof value.history_settings_url === 'string') {
         model.config = { ...model.config,
           dashboard_url: assertLocalServiceUrl(value.dashboard_url).href,
-          history_settings_url: assertLocalServiceUrl(value.history_settings_url).href,
-          support_channels: projectSupportChannels(value.support_channels) };
+          history_settings_url: assertLocalServiceUrl(value.history_settings_url).href };
       }
     } catch { /* Keep the pinned same-computer destinations. */ }
     connectPort(); await refresh();
@@ -243,7 +270,7 @@ export function createSurfaceClient(onChange, onError) {
     window.addEventListener('pagehide', stop, { once: true });
   }
   function stop() {
-    stopped = true; clearTimeout(reconnectTimer); resetReadiness();
+    stopped = true; latest.invalidate(); clearTimeout(reconnectTimer); resetReadiness();
     port?.disconnect(); port = null; cancelPendingCommand();
     document.removeEventListener('visibilitychange', wake); window.removeEventListener('focus', wake);
     chrome.storage.onChanged.removeListener(changed);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-const popup = await readFile(new URL('../ui/surface-client.mjs', import.meta.url), 'utf8');
+const popup = await readFile(new URL('../ui/surface-client.mts', import.meta.url), 'utf8');
 const packageDocument = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('extension desktop installer action is sourced from release-owned customer config', () => {

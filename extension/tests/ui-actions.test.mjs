@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { openCreatorAccount, allowHistory } from '../ui/actions.mjs';
+import { openCreatorAccount, allowHistory } from '../ui/actions.mts';
 
 test('openCreatorAccount focuses an existing OnlyFans tab', async () => {
   const calls = [];

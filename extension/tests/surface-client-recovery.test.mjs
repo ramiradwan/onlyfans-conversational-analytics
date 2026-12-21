@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { fullStatus, offStatus, surfaceHarness } from './surface-client-fixture.mjs';
 import { READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
-import { createSurfaceClient } from '../ui/surface-client.mjs';
+import { createSurfaceClient } from '../ui/surface-client.mts';
 
 const status = { consent: { mode: 'full', resume_mode: null, consent_epoch: 1 },
   delivery: { transport_state: 'disconnected' }, phase: 'identity', brain_reachable: false };
@@ -23,9 +23,8 @@ test('connection recovery exhausts safely and resumes from explicit retry or pag
   };
   globalThis.chrome = {
     runtime: {
-      async sendMessage(message) {
-        return { ok: true, result: message.type?.includes('legal')
-          ? { configured: false } : status };
+      async sendMessage() {
+        return { ok: true, result: { status, legal: { configured: false } } };
       },
       getURL() { return 'chrome-extension://test/config.json'; },
       connect() {
@@ -92,7 +91,9 @@ function checkLostInvalidation(channel, notify) {
     const initialRequestCount = fixture.readCount();
     const oldRead = Promise.withResolvers();
     fixture.holdStatus(oldRead.promise);
+    const published = fixture.published.length;
     const refresh = fixture.client.refresh();
+    await new Promise(setImmediate);
     assert.equal(fixture.readCount(), initialRequestCount + 1);
     fixture.setStatus(offStatus);
     notify(fixture);
@@ -100,6 +101,7 @@ function checkLostInvalidation(channel, notify) {
     oldRead.resolve(fullStatus);
     await refresh;
     await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(fixture.published.slice(published), [offStatus], 'superseded results must never be shown');
     assert.deepEqual({ mode: fixture.client.model.status?.consent.mode, requests: fixture.readCount() },
       { mode: 'revoked', requests: initialRequestCount + 2 });
   });
@@ -116,6 +118,7 @@ for (const onlineOutcome of ['reply', 'failure']) {
     const oldRead = Promise.withResolvers();
     fixture.holdStatus(oldRead.promise);
     const pending = fixture.client.refresh();
+    await new Promise(setImmediate);
     fixture.closePort();
     if (onlineOutcome === 'reply') oldRead.resolve(fullStatus);
     else oldRead.reject(new Error('obsolete status failure'));
@@ -181,4 +184,23 @@ test('F09 cannot settle a replacement port from an old paired channel', async t 
   assert.equal(fixture.client.model.analysisReadiness.commercial_authority, 'unknown');
   deliverReadiness(fixture.fromWorker, current, 'required');
   assert.equal(fixture.client.model.analysisReadiness.commercial_authority, 'required');
+});
+
+test('a replacement port cannot restore stale offline ownership before the new snapshot', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fixture = surfaceHarness(t);
+  fixture.setStatus({ ...fullStatus, capture_control_owner: 'offline' });
+  await fixture.client.start();
+  assert.equal(fixture.client.model.status.capture_control_owner, 'offline');
+  fixture.closePort();
+  const next = Promise.withResolvers();
+  fixture.holdStatus(next.promise);
+  t.mock.timers.tick(200);
+  await new Promise(setImmediate);
+  fixture.fromWorker.deliver({ state: 'paired' });
+  assert.equal(fixture.client.model.connectionRecovery, 'idle');
+  assert.equal(fixture.client.model.status.capture_control_owner, 'unknown');
+  next.resolve(fullStatus);
+  await new Promise(setImmediate);
+  assert.equal(fixture.client.model.status.capture_control_owner, 'desktop');
 });

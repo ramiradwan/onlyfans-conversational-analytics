@@ -1,4 +1,27 @@
-import { LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
+import type { ConsentStatus } from './consent-status.mts';
+import type { PairingState } from '../contracts/browser.mts';
+import type { Readiness } from './surface-readiness.mts';
+
+export interface PairingView extends PairingState {
+  owns_attempt: boolean;
+  desktop_attempt: boolean;
+  desktop_control: boolean;
+}
+export type ConnectionRecovery = 'idle' | 'retrying' | 'exhausted';
+export type AnalysisReadiness = Readiness | { commercial_authority: 'unknown'; analysis_admission: 'blocked' };
+interface JourneyFacts {
+  status: ConsentStatus | null;
+  pairing: PairingView;
+  desktopRuntimeReachable: boolean;
+  desktopDownloadAvailable?: boolean;
+  connectionRecovery?: ConnectionRecovery;
+  analysisReadiness?: AnalysisReadiness;
+  resumeAvailable?: boolean;
+  modeChoiceAvailable?: boolean;
+  agreementReviewAvailable?: boolean;
+}
+
+export type Journey = ReturnType<typeof deriveCustomerJourney>;
 
 export const CUSTOMER_STATES = Object.freeze({
   ANALYTICS_OFF: 'analytics_off',
@@ -19,14 +42,6 @@ export const CUSTOMER_STATES = Object.freeze({
   FULL_UNAVAILABLE: 'full_unavailable',
 });
 
-function fullConsent(status) {
-  return status?.consent?.mode === 'full';
-}
-
-function paired(pairing) {
-  return pairing?.state === 'paired';
-}
-
 export function deriveCustomerJourney({
   status,
   pairing,
@@ -37,7 +52,7 @@ export function deriveCustomerJourney({
   resumeAvailable = false,
   modeChoiceAvailable = false,
   agreementReviewAvailable = false,
-} = {}, { setup = false } = {}) {
+}: JourneyFacts, { setup = false } = {}) {
   const canReview = modeChoiceAvailable || agreementReviewAvailable;
   if (status?.consent?.mode === 'paused') {
     const reviewAvailable = !resumeAvailable && canReview;
@@ -94,7 +109,7 @@ export function deriveCustomerJourney({
     });
   }
 
-  if (!fullConsent(status)) {
+  if (status?.consent.mode !== 'full') {
     return Object.freeze({
       id: CUSTOMER_STATES.ANALYTICS_OFF,
       tone: 'info',
@@ -137,7 +152,7 @@ export function deriveCustomerJourney({
     });
   }
 
-  if (paired(pairing) && !desktopRuntimeReachable) {
+  if (pairing.state === 'paired' && !desktopRuntimeReachable) {
     const trying = ['authenticating', 'connecting'].includes(status?.delivery?.transport_state) || connectionRecovery === 'retrying';
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE,
@@ -204,7 +219,7 @@ export function deriveCustomerJourney({
     });
   }
 
-  if (!paired(pairing)) {
+  if (pairing.state !== 'paired') {
     return Object.freeze({
       id: CUSTOMER_STATES.PAIRING_REQUIRED,
       tone: 'info',
@@ -327,32 +342,5 @@ export function deriveCustomerJourney({
     primaryLabel: 'Open desktop app',
     secondaryAction: null,
     secondaryLabel: null,
-  });
-}
-
-export async function probeDesktopRuntime({
-  url = LOCAL_PAIRING_WS,
-  webSocketFactory = (value) => new WebSocket(value),
-  timeoutMs = 900,
-} = {}) {
-  let socket;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket?.close(1000, 'readiness_probe_complete'); } catch {}
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      socket = webSocketFactory(url);
-      socket.onopen = () => finish(true);
-      socket.onerror = () => finish(false);
-      socket.onclose = () => finish(false);
-    } catch {
-      finish(false);
-    }
   });
 }

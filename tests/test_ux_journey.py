@@ -55,7 +55,7 @@ def test_every_extension_customer_state_is_mapped(manifest: dict) -> None:
     anchored = {
         state["anchor"]["text"].split(":", 1)[0]
         for state in manifest["states"]
-        if state["anchor"]["file"] == "extension/runtime/customer-journey.mjs"
+        if state["anchor"]["file"] == "extension/runtime/customer-journey.mts"
     }
     assert constants
     assert constants == anchored

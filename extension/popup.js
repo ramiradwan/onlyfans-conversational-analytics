@@ -1,7 +1,7 @@
-import { createSurfaceClient, openSurface, send } from './ui/surface-client.mjs';
-import { customerJourney, desktopOwnsCapture, isPreview, phaseLabel, statusPresentation } from './ui/presentation.mjs';
-import { element, show, text, renderLoading, renderJourney, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mjs';
-import { transition, openCreatorAccount } from './ui/actions.mjs';
+import { createSurfaceClient, openSurface, send } from './ui/surface-client.mts';
+import { customerJourney, desktopOwnsCapture, isPreview, phaseLabel, statusPresentation } from './ui/presentation.mts';
+import { element, show, text, renderLoading, renderJourney, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
+import { transition, openCreatorAccount } from './ui/actions.mts';
 
 let failed = false;
 let primaryAction = 'setup';

@@ -46,10 +46,10 @@
       "implementation": [
         "extension/setup.html",
         "extension/setup.js",
-        "extension/runtime/customer-journey.mjs",
-        "extension/ui/presentation.mjs",
-        "extension/ui/surface-client.mjs",
-        "extension/ui/dom.mjs",
+        "extension/runtime/customer-journey.mts",
+        "extension/ui/presentation.mts",
+        "extension/ui/surface-client.mts",
+        "extension/ui/dom.mts",
         "extension/runtime/ui-surfaces.mjs",
         "extension/runtime/onboarding-workspace.mts"
       ]
@@ -58,12 +58,12 @@
       "implementation": [
         "extension/options.html",
         "extension/options.js",
-        "extension/runtime/customer-journey.mjs",
-        "extension/ui/presentation.mjs",
-        "extension/ui/surface-client.mjs",
-        "extension/ui/dom.mjs",
+        "extension/runtime/customer-journey.mts",
+        "extension/ui/presentation.mts",
+        "extension/ui/surface-client.mts",
+        "extension/ui/dom.mts",
         "extension/runtime/ui-surfaces.mjs",
-        "extension/ui/handoff.mjs"
+        "extension/ui/handoff.mts"
       ]
     },
     "browser.task": {
@@ -77,8 +77,8 @@
     "extension.popup": {
       "implementation": [
         "extension/popup.js",
-        "extension/ui/presentation.mjs",
-        "extension/runtime/customer-journey.mjs"
+        "extension/ui/presentation.mts",
+        "extension/runtime/customer-journey.mts"
       ]
     },
     "desktop.installation": {
@@ -1023,7 +1023,7 @@
       "id": "extension.analytics_off",
       "surface": "extension.setup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "ANALYTICS_OFF: 'analytics_off'"
       },
       "transitions": [
@@ -1050,7 +1050,7 @@
       "id": "extension.preview_available",
       "surface": "extension.setup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PREVIEW_AVAILABLE: 'preview_available'"
       },
       "transitions": [
@@ -1087,7 +1087,7 @@
       "id": "extension.paused",
       "surface": "extension.setup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PAUSED: 'paused'"
       },
       "transitions": [
@@ -1129,7 +1129,7 @@
       "id": "extension.desktop_app_needed",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "DESKTOP_APP_NEEDED: 'desktop_app_needed'"
       },
       "transitions": [
@@ -1155,7 +1155,7 @@
       "id": "extension.setup_incomplete",
       "surface": "extension.setup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "SETUP_INCOMPLETE: 'setup_incomplete'"
       },
       "transitions": [
@@ -1199,7 +1199,7 @@
       "id": "extension.pairing_required",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_REQUIRED: 'pairing_required'"
       },
       "transitions": [
@@ -1225,7 +1225,7 @@
       "id": "extension.pairing_in_progress",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_IN_PROGRESS: 'pairing_in_progress'"
       },
       "transitions": [
@@ -1269,7 +1269,7 @@
       "id": "extension.pairing_not_ready",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_NOT_READY: 'pairing_not_ready'"
       },
       "transitions": [
@@ -1300,7 +1300,7 @@
       "id": "extension.pairing_failed",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_FAILED: 'pairing_failed'"
       },
       "transitions": [
@@ -1331,7 +1331,7 @@
       "id": "extension.full_unavailable",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "FULL_UNAVAILABLE: 'full_unavailable'"
       },
       "transitions": [
@@ -1357,7 +1357,7 @@
       "id": "extension.desktop_app_unavailable",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "DESKTOP_APP_UNAVAILABLE: 'desktop_app_unavailable'"
       },
       "transitions": [
@@ -1383,7 +1383,7 @@
       "id": "extension.activation_checking",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_CHECKING: 'activation_checking'"
       },
       "transitions": [
@@ -1421,7 +1421,7 @@
       "id": "extension.activation_required",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_REQUIRED: 'activation_required'"
       },
       "transitions": [
@@ -1447,7 +1447,7 @@
       "id": "extension.activation_unavailable",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_UNAVAILABLE: 'activation_unavailable'"
       },
       "transitions": [
@@ -1473,7 +1473,7 @@
       "id": "extension.analysis_blocked",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_ACTIVE: 'activation_active'"
       },
       "transitions": [
@@ -1499,7 +1499,7 @@
       "id": "extension.full_ready",
       "surface": "extension.popup",
       "anchor": {
-        "file": "extension/runtime/customer-journey.mjs",
+        "file": "extension/runtime/customer-journey.mts",
         "text": "FULL_READY: 'full_ready'"
       },
       "transitions": [
