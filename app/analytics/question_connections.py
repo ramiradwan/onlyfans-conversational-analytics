@@ -162,19 +162,40 @@ class QuestionReadLease:
     @contextmanager
     def reply_index(self, sequence):
         """Only lend bounded reads of the pinned publication's reply keys."""
+        from hashlib import sha256
+        from app.analytics.validation_receipt import RECEIPT_HEADER, REPLY_BLOCK, content_stamp, matches_summary
+
         self._check()
         if self._name != "analytics":
             raise ProjectionUnavailable()
+        generation = self.execute("""SELECT g.* FROM projection_generations g
+            JOIN analysis_publications p USING(generation_id,creator_account_id)
+            WHERE p.seq=? AND p.published=1 AND g.status='active'""", (sequence,)).fetchone()
+        if not generation or not matches_summary(self, generation, content_stamp(self)):
+            raise ProjectionUnavailable()
+        proof = generation["startup_receipt"][RECEIPT_HEADER:]
         blob = self._native.open_blob("analysis_publications", "reply_index", sequence, True)
 
         def fetch(offset, size):
             self._check()
             if offset < 0 or not 0 < size <= 64 or offset + size > len(blob):
                 raise ProjectionUnavailable()
-            blob.seek(offset)
-            return blob.read(size)
+            first, start = divmod(offset, REPLY_BLOCK)
+            data = bytearray()
+            for block in range(first, (offset + size - 1) // REPLY_BLOCK + 1):
+                position = block * REPLY_BLOCK
+                blob.seek(position)
+                chunk = blob.read(min(REPLY_BLOCK, len(blob) - position))
+                digest = 8 + block * 32
+                if sha256(chunk).digest() != proof[digest:digest + 32]:
+                    raise ProjectionUnavailable()
+                data.extend(chunk)
+            return bytes(data[start:start + size])
 
         try:
+            if (proof[:8] != len(blob).to_bytes(8, "big")
+                    or len(proof) != 8 + 32 * ((len(blob) + REPLY_BLOCK - 1) // REPLY_BLOCK)):
+                raise ProjectionUnavailable()
             yield fetch
         finally:
             blob.close()

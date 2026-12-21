@@ -269,6 +269,51 @@ def test_published_summary_does_not_decode_chat_buckets(ready, monkeypatch):
     assert f.stores.projections.published_read(ACCOUNT, consume, summary=True) == expected
 
 
+@pytest.mark.parametrize("damage", ["receipt", "guard", "coverage", "count", "omission"])
+def test_index_refuses_unbound_reply_results(ready, damage):
+    import json
+    import time_machine
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.query_runtime import QuestionResources
+    from tests.test_analytics_evidence import policy
+    from tests.test_history_kind_adoption import synthetic_kind
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        for i in range(3):
+            chat = f"chat-{i}"
+            kind = synthetic_kind(conversation=chat)
+            kind["context"]["account_id"] = ACCOUNT
+            db.execute("UPDATE account_messages SET event_kind_json=? WHERE chat_id=?", (json.dumps(kind), chat))
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC", page_size=1,
+                start=NOW-timedelta(days=9), end=NOW, cutoff=NOW)
+    try:
+        page = resources.execute(policy(ACCOUNT), plan).page
+        assert page.total_matching_conversations == 3 and page.has_more
+        with f.stores.database.transaction() as db:
+            if damage == "receipt":
+                db.execute("UPDATE projection_generations SET startup_receipt=zeroblob(40) WHERE status='active'")
+            elif damage == "guard":
+                db.execute("DROP TRIGGER analysis_results_once")
+            else:
+                # Exercise a damaged payload with the same schema and epoch.
+                seq, = db.execute("SELECT seq FROM analysis_publications WHERE published=1").fetchone()
+                blob = db.open_blob("analysis_publications", "reply_index", seq, False)
+                try:
+                    offset = 4 + 2 * 24
+                    blob.seek(offset + {"coverage": 8, "count": 16, "omission": 20}[damage])
+                    blob.write((1).to_bytes(8 if damage == "coverage" else 4, "big"))
+                finally:
+                    blob.close()
+        with pytest.raises(ProjectionUnavailable):
+            resources.execute(policy(ACCOUNT), plan)
+    finally:
+        resources.close()
+
+
 @pytest.mark.parametrize("later", [False, True])
 def test_reply_page_skips_unreturned_conversations(ready, monkeypatch, later):
     import time_machine

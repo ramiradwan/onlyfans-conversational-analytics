@@ -571,6 +571,9 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
                          "analysis_publication_results_invalid")
         elif not building and not materialize_projection:
             publication_results.verify(db, owner, projection, check)
+        if capture:
+            from app.analytics.validation_receipt import reply_proof
+            values["reply_proof"] = reply_proof(owner["reply_index"])
     if isinstance(graph, delta.VerifiedGraph):
         values["analysis_proof"] = graph
     return values

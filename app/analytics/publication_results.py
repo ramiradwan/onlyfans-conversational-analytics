@@ -246,7 +246,10 @@ def advance(db, owner, transition, graph, projection, check):
     """Apply the verifier's actual closures and inserts to the last sealed publication."""
     from app.analytics.graph_analysis_order import key
 
-    previous = db.execute("""SELECT generation_id,window_totals,reply_index FROM analysis_publications
+    from app.analytics.validation_receipt import RECEIPT_HEADER, reply_proof
+
+    previous = db.execute("""SELECT generation_id,window_totals,reply_index,startup_receipt
+        FROM analysis_publications JOIN projection_generations USING(generation_id,creator_account_id)
         WHERE seq=? AND creator_account_id=? AND published=1""", (owner["basis"], owner["creator_account_id"])).fetchone()
     if previous is None or not previous[1]:
         return None
@@ -288,9 +291,9 @@ def advance(db, owner, transition, graph, projection, check):
     totals.early = +totals.early
     totals.topics = +totals.topics
     totals.labels = {key: totals.labels[key] for key in totals.topics}
-    if previous[2] is None or _legacy(previous[2]):
-        # A legacy prefix lost its individual coverage values. Upgrade the
-        # reply keys once without replaying the Summary's message history.
+    if (previous[2] is None or not previous[3] or previous[3][RECEIPT_HEADER:] != reply_proof(previous[2])
+            or _legacy(previous[2])):
+        # Reconstruct unbound or legacy keys from the verified graph.
         latest = []
         for chat, coverage in db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
                 WHERE generation_id=?""", (owner["generation_id"],)):

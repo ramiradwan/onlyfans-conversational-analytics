@@ -53,6 +53,8 @@ TRIGGER_DIGESTS = {12: TRIGGER_DIGEST,
 }
 MAX_RECEIPTS = 8
 RECEIPT_SECONDS = 60.0
+RECEIPT_HEADER = 40
+REPLY_BLOCK = 4096
 _VOLATILE = frozenset({'status', 'activation_intent_id', 'witness_sequence',
     'lease_expires_at', 'activated_at', 'retired_at'})
 
@@ -94,6 +96,21 @@ def generation_binding(row):
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':'), default=bytes.hex).encode()).hexdigest()
 
 
+def reply_proof(raw):
+    """Bind the length and each seekable block, including counts and omissions."""
+    if raw is None:
+        return b""
+    return len(raw).to_bytes(8, "big") + b"".join(
+        hashlib.sha256(raw[i:i + REPLY_BLOCK]).digest() for i in range(0, len(raw), REPLY_BLOCK))
+
+
+def stored_reply_proof(db, generation):
+    if db.execute("PRAGMA user_version").fetchone()[0] < 49:
+        return b""
+    row = db.execute("SELECT reply_index FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()
+    return reply_proof(row[0]) if row else b""
+
+
 @dataclass(frozen=True, slots=True)
 class ValidationReceipt:
     generation_id: str
@@ -101,6 +118,7 @@ class ValidationReceipt:
     binding: str
     expires_at: float
     proof: object | None = None
+    replies: bytes = b""
 
 
 def capture_receipt(connection, generation_id, *, verified_stamp, monotonic=time.monotonic):
@@ -114,7 +132,7 @@ def capture_receipt(connection, generation_id, *, verified_stamp, monotonic=time
     if row is None or row['status'] != 'validated':
         return None
     return ValidationReceipt(generation_id, stamp, generation_binding(row),
-                             monotonic() + RECEIPT_SECONDS)
+                             monotonic() + RECEIPT_SECONDS, replies=stored_reply_proof(connection, generation_id))
 
 
 class ValidationReceipts:
@@ -145,19 +163,20 @@ class ValidationReceipts:
             receipt = self.entries.pop(generation['generation_id'], None)
         if (receipt is not None and self.clock() < receipt.expires_at
             and receipt.binding == generation_binding(generation)
-            and receipt.stamp == content_stamp(connection)):
+            and receipt.stamp == content_stamp(connection)
+            and receipt.replies == stored_reply_proof(connection, receipt.generation_id)):
             return receipt
         return None
 
 
-def publication_receipt(db, stamp, binding):
+def publication_receipt(db, stamp, binding, replies=b""):
     """Bind the verified selection to this file and catalog across a restart."""
     identity = db._secured_file_identity
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if not identity or not identity[1] or version not in (44, 45, 46, 47, 48, 49):
         return None
     data = json.dumps([version, identity, stamp, binding], separators=(',', ':')).encode()
-    return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data).digest()
+    return stamp[-1].to_bytes(8, 'big') + hashlib.sha256(data + replies).digest() + replies
 
 
 def matches_summary(db, generation, stamp):
@@ -168,20 +187,20 @@ def matches_summary(db, generation, stamp):
     Startup uses the stronger selection replay in matches_publication.
     """
     saved = generation["startup_receipt"]
-    if not stamp or not isinstance(saved, bytes) or len(saved) != 40:
+    if not stamp or not isinstance(saved, bytes) or len(saved) < RECEIPT_HEADER:
         return False
     epoch = int.from_bytes(saved[:8], "big")
     binding = generation_binding(dict(generation, startup_receipt=None))
-    return epoch <= stamp[-1] and saved == publication_receipt(db, (*stamp[:3], epoch), binding)
+    return epoch <= stamp[-1] and saved == publication_receipt(db, (*stamp[:3], epoch), binding,
+                                                               saved[RECEIPT_HEADER:])
 
 
 def matches_publication(db, generation, stamp):
     saved = generation["startup_receipt"]
-    if not isinstance(saved, bytes) or len(saved) != 40 or stamp is None:
+    if not matches_summary(db, generation, stamp):
         return False
     epoch = int.from_bytes(saved[:8], 'big')
-    binding = generation_binding(dict(generation, startup_receipt=None))
-    if epoch > stamp[-1] or saved != publication_receipt(db, (*stamp[:3], epoch), binding):
+    if saved[RECEIPT_HEADER:] != stored_reply_proof(db, generation["generation_id"]):
         return False
     if epoch == stamp[-1]:
         return True
