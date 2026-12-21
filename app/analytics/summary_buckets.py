@@ -128,16 +128,22 @@ def prepare(messages, count):
 
 
 def edited_minutes(edit):
-    from bisect import bisect_left, bisect_right
-    from app.analytics.graph_analysis_order import minute, message
+    from app.analytics.graph_analysis_order import minute
 
     keys = {minute(edit.before[i]) for i in edit.removed}
     keys.update(minute(edit.after[i]) for i in edit.inserted)
+    return minute_replacements(edit.after, keys)
+
+
+def minute_replacements(rows, keys):
+    from bisect import bisect_left, bisect_right
+    from app.analytics.graph_analysis_order import minute, message
+
     changes = {}
     for when in keys:
-        start = bisect_left(edit.after, when, key=minute)
-        end = bisect_right(edit.after, when, lo=start, key=minute)
-        changes[timestamp(when)[:16]] = (encode(message(edit.after, i) for i in range(start, end))[1:-1]
+        start = bisect_left(rows, when, key=minute)
+        end = bisect_right(rows, when, lo=start, key=minute)
+        changes[timestamp(when)[:16]] = (encode(message(rows, i) for i in range(start, end))[1:-1]
                                         if start < end else None)
     return changes
 

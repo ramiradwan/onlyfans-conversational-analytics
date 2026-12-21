@@ -103,6 +103,7 @@ class AnalysisConversation:
     chat: str = ""
     sources: tuple = ()
     response_ticks: int = 0
+    split_minutes: bool = False
 
 
 @dataclass(frozen=True, slots=True)

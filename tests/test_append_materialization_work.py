@@ -1109,6 +1109,58 @@ def test_order_change_leaves_the_suffix_alone(tmp_path, analytics_schema, monkey
         cleanup(f)
 
 
+@pytest.mark.parametrize("size", [4, 64])
+def test_minute_move_with_unchanged_metrics(tmp_path, analytics_schema, monkeypatch, size):
+    from datetime import timedelta
+    from app.analytics import graph_analysis_inputs, sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=0, schema=analytics_schema)
+    start = NOW - timedelta(hours=1)
+    try:
+        with f.repositories.database.transaction() as db:
+            for i, minute in enumerate([0] * (size - 3) + [5, 7, 9]):
+                insert_message(db, "chat-0", f"m-{i}", start + timedelta(minutes=minute), 2*i)
+            advance(db)
+        before = f.pipeline.project_account(ACCOUNT).artifact.projection.conversation_metrics
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET sent_at=? WHERE message_id=?",
+                       ((start + timedelta(minutes=8)).isoformat(), f"m-{size-2}"))
+            advance(db)
+        paths = []
+        verify = storage.recompute_generation
+
+        def recompute(*args, **kwargs):
+            paths.append(bool(kwargs.get("analysis_parent")))
+            return verify(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            # Exercise the complete-conversation planner even with a long parent.
+            mp.setattr(graph_analysis_inputs, "point_edit", lambda *args: None)
+            mp.setattr(storage, "recompute_generation", recompute)
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+            if size == 64:
+                with f.stores.database.read() as db:
+                    changes = [tuple(row) for row in db.execute("""SELECT minute,bucket IS NOT NULL
+                        FROM analysis_minutes WHERE valid_from=valid_to ORDER BY minute""")]
+                assert changes == [((start + timedelta(minutes=m)).isoformat()[:16], m == 8) for m in (7, 8)]
+            f.pipeline.publish_candidate(candidate)
+        assert paths == [True]
+        actual = candidate.artifact()
+        assert actual.projection.conversation_metrics == before
+        cold_equal(f, actual)
+
+        def counts(projection, totals):
+            def at(minute):
+                instant = start + timedelta(minutes=minute)
+                return totals(projection.window.model_copy(update={"start": instant, "end": instant})).count
+            return at(7), at(8)
+
+        assert f.stores.projections.published_read(ACCOUNT, counts, summary=True) == (0, 1)
+    finally:
+        cleanup(f)
+
+
 def test_long_summary_is_compact_and_partial_windows_match(tmp_path, analytics_schema):
     from datetime import timedelta
     from app.analytics import summary_buckets
