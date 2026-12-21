@@ -102,6 +102,23 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
     return result
 
 
+class RetainedHistoryCheck:
+    """Join one early inspection in the constructor's migration context."""
+
+    def __init__(self, path, inspect):
+        self.path = path
+        self.inspect = inspect
+        self.pending = None
+
+    def start(self, executor):
+        self.pending = executor.submit(self.inspect)
+
+    def __call__(self):
+        # A transient failure must retry the inspection, not the failed future.
+        pending, self.pending = self.pending, None
+        admit_history(self.path, pending.result() if pending is not None else self.inspect())
+
+
 def _defer_history_checks(root, stores, inspections, should_cancel, checks):
     def validate(store):
         path = root / store.filename
@@ -117,8 +134,7 @@ def _defer_history_checks(root, stores, inspections, should_cancel, checks):
             if auth is None or auth != auth_snapshot_identity(path, store.catalog):
                 raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
             remember_auth_validation(auth)
-        else:
-            admit_history(path, before)
+        return before
 
     for store in stores:
         if store.filename not in inspections:
@@ -126,7 +142,7 @@ def _defer_history_checks(root, stores, inspections, should_cancel, checks):
         if store.filename == "auth.sqlite3":
             validate(store)
         else:
-            checks[store.filename] = lambda store=store: validate(store)
+            checks[store.filename] = RetainedHistoryCheck(root / store.filename, lambda store=store: validate(store))
 
 
 def _check_cancel(should_cancel: Callable[[], bool]) -> None:
@@ -494,7 +510,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
                             release_coordinate: dict | None = None,
                             should_cancel: Callable[[], bool] = lambda: False,
                             on_phase: Callable[[str], None] = lambda _: None,
-                            deferred_checks: dict[str, Callable[[], None]] | None = None) -> bool:
+                            deferred_checks: dict[str, RetainedHistoryCheck] | None = None) -> bool:
     """Checkpoint, migrate forward and complete before the application graph.
 
     Caller owns the process-lifetime root lease. No restore path is provided.
