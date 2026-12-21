@@ -16,7 +16,6 @@ from app.onboarding.admission_routes import HEADERS, _browser
 from app.security.runtime_policy import RuntimePolicy
 from app.security.installation_key import InstallationKeyError
 from app.security.text_analysis_contract import parse_json
-from app.services.text_analysis_reissue import reissue_service
 from app.services.text_analysis_reissue_navigation import ReissueNavigationEntries
 
 router = APIRouter(dependencies=[Depends(require_activated_runtime)])
@@ -38,6 +37,8 @@ def _flow(value):
 
 
 def _service(request: Request, policy: RuntimePolicy):
+    from app.services.text_analysis_reissue import reissue_service
+
     require_creator(policy)
     if request.url.query:
         _refuse(422, 'text_analysis_reissue_invalid')

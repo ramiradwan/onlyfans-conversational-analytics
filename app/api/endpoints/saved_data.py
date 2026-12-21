@@ -30,7 +30,6 @@ from app.security.signed_objects import SignedObjectRejected
 from app.security.installation_key import InstallationKeyAuthority, InstallationKeyError, WindowsCNGInstallationKeyProvider
 from app.security.saved_data import SavedDataSessions
 from app.security.webauthn import WebAuthnService, WebAuthnVerificationError
-from app.services.saved_results import saved_result_document, saved_result_page
 
 
 PREFIX = "/api/v1/saved-data"
@@ -244,6 +243,8 @@ async def delete(request: Request, store: SQLiteAuthenticationStore = Depends(au
 
 @router.post("/results")
 def results(request: Request, after: UUID | None = None, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
+    from app.services.saved_results import saved_result_page
+
     with _opened(request, store) as (owner, _):
         _enforce_retention(owner.creator_account_id)
         require_analytics_account(owner.creator_account_id, runtime=False)
@@ -272,6 +273,8 @@ def metrics(request: Request, store: SQLiteAuthenticationStore = Depends(authent
 @router.post("/results/{kind}/{identifier}")
 def result(request: Request, kind: Literal["Full", "Preview"], identifier: UUID,
            store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
+    from app.services.saved_results import saved_result_document
+
     with _opened(request, store) as (owner, connection):
         _enforce_retention(owner.creator_account_id)
         require_analytics_account(owner.creator_account_id, runtime=False)

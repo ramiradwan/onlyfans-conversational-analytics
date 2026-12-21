@@ -15,7 +15,6 @@ from app.models.text_analysis_client import (
     ClientIntentCursor,
     ClientIntentKind,
 )
-from app.services.text_analysis_client import client_service
 
 router = APIRouter(
     prefix='/api/v1/nlp/client-intents',
@@ -24,6 +23,8 @@ router = APIRouter(
 
 
 def _service(policy):
+    from app.services.text_analysis_client import client_service
+
     require_analytics_account(account_bound_to_session(policy, None))
     service = client_service()
     if service is None:
