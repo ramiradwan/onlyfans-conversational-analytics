@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-import { ActivationEvidenceStore } from '../runtime/activation-evidence.mjs';
-import { ConsentController } from '../runtime/consent-controller.mjs';
-import { LegalConsentAuthorization } from '../runtime/legal-consent-authorization.mjs';
+import { ActivationEvidenceStore } from '../runtime/activation-evidence.mts';
+import { ConsentController } from '../runtime/consent-controller.mts';
+import { LegalConsentAuthorization } from '../runtime/legal-consent-authorization.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { emitLegalScenarioEvidence } from './legal-evidence-output.mjs';
 

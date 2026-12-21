@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-import { ActivationEvidenceStore } from '../runtime/activation-evidence.mjs';
-import { LegalActivationController } from '../runtime/legal-activation-controller.mjs';
-import { authorizationScope, LegalConsentAuthorization } from '../runtime/legal-consent-authorization.mjs';
+import { ActivationEvidenceStore } from '../runtime/activation-evidence.mts';
+import { LegalActivationController } from '../runtime/legal-activation-controller.mts';
+import { authorizationScope, LegalConsentAuthorization } from '../runtime/legal-consent-authorization.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const bindings = JSON.parse(await readFile(

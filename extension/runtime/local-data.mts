@@ -1,7 +1,7 @@
-import { DELETE_INTENT_KEY } from './deletion-state.mjs';
+import { DELETE_INTENT_KEY } from './deletion-state.mts';
 
-function deleteDatabase(indexedDb, databaseName) {
-  return new Promise((resolve, reject) => {
+function deleteDatabase(indexedDb: IDBFactory, databaseName: string) {
+  return new Promise<void>((resolve, reject) => {
     const request = indexedDb.deleteDatabase(databaseName);
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error ?? new Error('IndexedDB deletion failed'));
@@ -16,10 +16,10 @@ export async function extensionDatabaseNames(indexedDb = globalThis.indexedDB) {
   const databases = await indexedDb.databases();
   return databases
     .map((entry) => entry?.name)
-    .filter((name) => typeof name === 'string' && name.length > 0);
+    .filter((name): name is string => typeof name === 'string' && name.length > 0);
 }
 
-async function clearLocalStoragePreservingIntent(storage) {
+async function clearLocalStoragePreservingIntent(storage: chrome.storage.StorageArea) {
   const stored = await storage.get(null);
   const keys = Object.keys(stored ?? {}).filter((key) => key !== DELETE_INTENT_KEY);
   if (keys.length > 0) await storage.remove(keys);
@@ -37,42 +37,38 @@ export async function clearExtensionLocalData({
     throw new Error('Chrome storage clearing is unavailable');
   }
 
-  const failures = [];
-  let databaseNames = [];
+  const failures: { stage: string; database_name?: string }[] = [];
+  let databaseNames: string[] = [];
   try {
     databaseNames = await extensionDatabaseNames(indexedDb);
-  } catch (error) {
-    failures.push({ stage: 'database_enumeration', error });
+  } catch {
+    failures.push({ stage: 'database_enumeration' });
   }
 
   for (const databaseName of databaseNames) {
     try {
       await deleteDatabase(indexedDb, databaseName);
-    } catch (error) {
-      failures.push({ stage: 'database_delete', database_name: databaseName, error });
+    } catch {
+      failures.push({ stage: 'database_delete', database_name: databaseName });
     }
   }
 
   try {
     await clearLocalStoragePreservingIntent(chromeApi.storage.local);
-  } catch (error) {
-    failures.push({ stage: 'local_storage_clear', error });
+  } catch {
+    failures.push({ stage: 'local_storage_clear' });
   }
 
   try {
     await chromeApi.storage.session.clear();
-  } catch (error) {
-    failures.push({ stage: 'session_storage_clear', error });
+  } catch {
+    failures.push({ stage: 'session_storage_clear' });
   }
 
   if (failures.length > 0) {
-    const error = new Error('Extension local-data deletion is incomplete');
-    error.code = 'delete_incomplete';
-    error.failures = failures.map((failure) => ({
-      stage: failure.stage,
-      ...(failure.database_name === undefined ? {} : { database_name: failure.database_name }),
-    }));
-    throw error;
+    throw Object.assign(new Error('Extension local-data deletion is incomplete'), {
+      code: 'delete_incomplete', failures,
+    });
   }
 
   return Object.freeze({ deleted_databases: databaseNames.length });

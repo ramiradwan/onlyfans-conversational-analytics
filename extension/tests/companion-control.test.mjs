@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mjs';
-import { applyControl, browserSurface, createSurfaceReporter } from '../runtime/browser-surface.mjs';
+import { applyControl, browserSurface, createSurfaceReporter } from '../runtime/browser-surface.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));

@@ -5,12 +5,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
-import { ACTIVATION_EVIDENCE_DATABASE_NAME, ACTIVATION_EVIDENCE_STORE, ActivationEvidenceStore } from '../runtime/activation-evidence.mjs';
-import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mjs';
-import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mjs';
-import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mjs';
-import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mjs';
-import { clearExtensionLocalData } from '../runtime/local-data.mjs';
+import { ACTIVATION_EVIDENCE_DATABASE_NAME, ACTIVATION_EVIDENCE_STORE, ActivationEvidenceStore } from '../runtime/activation-evidence.mts';
+import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mts';
+import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mts';
+import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mts';
+import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mts';
+import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
@@ -198,7 +198,7 @@ function harness({ local = {}, indexedDb = evidenceDatabase(), bindingRef = { cu
     activationEvidenceStore: evidenceStore, provisioningIdentityBridge: bridge,
     adapter: { async loadBrainBinding() { return {}; }, async clearBrainBinding() {} },
     clearLocalData: () => clearExtensionLocalData({ chromeApi, indexedDb }),
-    fetchImpl: async () => ({ ok: true }), now,
+    isConnected: () => true, now,
   });
   const legal = new LegalActivationController({ chromeApi, consentController: consent, evidenceStore, bindings: () => bindingRef.current });
   const activate = async (mode = 'preview') => {
@@ -959,4 +959,31 @@ test('a stalled identity reply is bounded and cannot revive Full after Pause', a
   assert.equal(h.restarted.captureScope.isOpen, false);
   assert.equal(h.timers.size, 0);
   assert.equal(h.flags.reloads, 0);
+});
+
+test('authorization snapshots reconcile missing evidence before projecting consent without reading Preview', async () => {
+  const h = harness({ indexedDb: new FakeIndexedDb() });
+  await h.activate('full');
+  const get = h.chromeApi.storage.local.get.bind(h.chromeApi.storage.local);
+  let previewReads = 0;
+  h.chromeApi.storage.local.get = async keys => {
+    if (keys?.includes(PREVIEW_METRICS_STORAGE_KEY)) previewReads++;
+    return get(keys);
+  };
+
+  const [status, legal] = await Promise.all([h.consent.status(), h.legal.status()]);
+  assert.equal(legal.consent_mode, 'full');
+  assert.equal(status.consent.mode, 'full');
+  assert.equal(previewReads, 1, 'a normal UI poll reads Preview once');
+
+  await losePrerequisites(h, 'terms');
+  const snapshot = await h.legal.authorizationSnapshot();
+  assert.equal(snapshot.legal.requires_reauthorization, true);
+  assert.equal(snapshot.legal.consent_mode, 'paused');
+  assert.equal(snapshot.consent.consent.mode, 'paused');
+  assert.equal(snapshot.consent.phase, 'paused');
+  assert.equal(snapshot.consent.brain_bound, false);
+  assert.equal('preview' in snapshot.consent, false);
+  assert.deepEqual(await h.consent.authorizationStatus(), snapshot.consent);
+  assert.equal(previewReads, 1, 'desktop status and evidence recovery skip Preview');
 });

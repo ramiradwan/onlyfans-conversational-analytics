@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   ACTIVE_ACCOUNT_PARTITION_KEY,
   ConsentController,
-} from '../runtime/consent-controller.mjs';
+} from '../runtime/consent-controller.mts';
 
 function controllerHarness() {
   const controller = new ConsentController({

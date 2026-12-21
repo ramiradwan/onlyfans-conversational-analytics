@@ -1,4 +1,4 @@
-import { LOCAL_SIGN_IN_TIMING_WS } from '../transport/local-service-endpoints.mjs';
+import { LOCAL_SIGN_IN_TIMING_WS } from '../transport/local-service-endpoints.mts';
 
 function observe(phase, elapsedMs) {
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > 3600000) return;

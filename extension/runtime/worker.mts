@@ -11,21 +11,21 @@ import { createPairedBrowserTasks } from './paired-browser-tasks.mjs';
 import { onboardingHostedOrigin } from './onboarding-release-config.mjs';
 import { registerOnboardingWorkspace } from './onboarding-entry.mjs';
 import { retireSetupTransfer } from './setup-transfer-retirement.mjs';
-import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mjs';
+import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mts';
 import { createObserverSigningProvider } from './observer-signer.mts';
 import { createCompanionClient } from './companion-client.mjs';
 import { CaptureDiagnostics } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
 import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
-import { ConsentController } from './consent-controller.mjs';
+import { ConsentController } from './consent-controller.mts';
 import { PreviewMetricsStore } from './preview-metrics.mts';
-import { clearExtensionLocalData } from './local-data.mjs';
+import { clearExtensionLocalData } from './local-data.mts';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
-import { ActivationEvidenceStore } from './activation-evidence.mjs';
-import { LegalActivationController } from './legal-activation-controller.mjs';
-import { LegalConsentAuthorization } from './legal-consent-authorization.mjs';
-import { legalReleaseBindings } from './legal-release-bindings.mjs';
+import { ActivationEvidenceStore } from './activation-evidence.mts';
+import { LegalActivationController } from './legal-activation-controller.mts';
+import { LegalConsentAuthorization } from './legal-consent-authorization.mts';
+import { legalReleaseBindings } from './legal-release-bindings.mts';
 import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import type { RuntimeOptions } from '../transport/read-only-agent-runtime.mts';
 import type { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
@@ -170,7 +170,7 @@ export function startWorker(variant: WorkerVariant) {
     activationEvidenceStore,
     runtimeSummary,
     hasSavedPairing: () => companionClient.hasSavedPairing(),
-    fetchImpl: () => Promise.resolve({ ok: companionClient.connected }),
+    isConnected: () => companionClient.connected,
   });
 
   const legalActivationController = new LegalActivationController({
@@ -227,8 +227,7 @@ export function startWorker(variant: WorkerVariant) {
     relevant: () => consentController?.state.mode === 'full'
       || (consentController?.state.mode === 'paused' && consentController.state.resume_mode === 'full'),
     readState: async () => ({
-      consent: await consentController.status(),
-      legal: await Promise.resolve<unknown>(legalActivationController.status()),
+      ...await legalActivationController.authorizationSnapshot(),
       historyErrorCode: agentRuntime.history?.historyErrorCode?.() ?? null,
     }),
   });

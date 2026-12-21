@@ -27,7 +27,7 @@ import {
   LEGAL_INSTRUMENT_BINDINGS_SCHEMA,
   LEGAL_INSTRUMENT_NAMES,
   validateLegalInstrumentBindings,
-} from './runtime/legal-instruments.mjs';
+} from './runtime/legal-instruments.mts';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.resolve(argumentValue('--outdir') ?? path.join(ROOT, 'dist'));

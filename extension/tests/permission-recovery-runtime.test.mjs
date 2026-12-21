@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import {
   requiredOriginsForMode,
-} from '../runtime/permission-recovery.mjs';
+} from '../runtime/permission-recovery.mts';
 
 test('permission recovery requests only the origins required by the active mode', () => {
   assert.deepEqual(requiredOriginsForMode('preview'), ['https://onlyfans.com/*']);

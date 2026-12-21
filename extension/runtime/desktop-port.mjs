@@ -1,6 +1,6 @@
 import { DESKTOP_LINK_STORAGE_KEY } from '../contracts/browser.mts';
 // The only pre-pairing browser port: one declared task in its exact helper tab.
-import { LOCAL_SERVICE_ORIGIN } from '../transport/local-service-endpoints.mjs';
+import { LOCAL_SERVICE_ORIGIN } from '../transport/local-service-endpoints.mts';
 import { PORT, exact, isPayload, isPayloadProjection, isObservation, isPreparingPayload, helperGeneration } from '../../shared/browser-tasks/wire.mts';
 import { createAuthenticationTaskSession } from './authentication-task-session.mjs';
 export const DESKTOP_PORT_NAME = PORT;

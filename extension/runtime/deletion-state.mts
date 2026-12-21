@@ -8,8 +8,10 @@ export function deletionIntent(now = new Date()) {
   });
 }
 
-export function isDeletionIntent(value) {
-  return value?.schema === DELETE_INTENT_SCHEMA
+export function isDeletionIntent(value: unknown): value is ReturnType<typeof deletionIntent> {
+  return typeof value === 'object' && value !== null
+    && 'schema' in value && value.schema === DELETE_INTENT_SCHEMA
+    && 'requested_at' in value
     && typeof value.requested_at === 'string'
     && Number.isFinite(Date.parse(value.requested_at));
 }

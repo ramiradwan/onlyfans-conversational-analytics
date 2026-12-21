@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-import { authorizationScope } from '../runtime/legal-instruments.mjs';
-import { ActivationEvidenceStore } from '../runtime/activation-evidence.mjs';
+import { authorizationScope } from '../runtime/legal-instruments.mts';
+import { ActivationEvidenceStore } from '../runtime/activation-evidence.mts';
 import {
   LEGAL_ACTIVATION_FLOW_STORAGE_KEY,
   LegalActivationController,
-} from '../runtime/legal-activation-controller.mjs';
+} from '../runtime/legal-activation-controller.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { emitLegalScenarioEvidence } from './legal-evidence-output.mjs';
 

@@ -6,7 +6,7 @@ import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-i
 import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
 import { parseMessage } from '../transport/pairing-contract.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
-import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mjs';
+import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
 import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';
 import { SIGNING_PARAMETER_METHOD, validateParameterRequest } from '../protocol/signing-parameters.mts';
 import { PARAMETER_ALARM } from './signing-parameters.mts';

@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/onboarding/composition.py app/onboarding/task_reports.py app/onboarding/browser_routes.py app/onboarding/companion.py app/onboarding/readiness.py app/provisioning/setup_sources.py app/provisioning/desktop_onboarding.py shared/desktop-onboarding/schema-v2.json extension/runtime/authentication-task-session.mjs extension/runtime/browser-surface.mjs frontend/src/services/desktopOnboarding.ts; qualify both boot roots and transport adapters before release. -->
+<!-- CODE-VERIFY: app/onboarding/composition.py app/onboarding/task_reports.py app/onboarding/browser_routes.py app/onboarding/companion.py app/onboarding/readiness.py app/provisioning/setup_sources.py app/provisioning/desktop_onboarding.py shared/desktop-onboarding/schema-v2.json extension/runtime/authentication-task-session.mjs extension/runtime/browser-surface.mts frontend/src/services/desktopOnboarding.ts; qualify both boot roots and transport adapters before release. -->
 
 # ADR 0054: Consolidate onboarding coordination
 

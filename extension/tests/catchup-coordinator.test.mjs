@@ -9,7 +9,7 @@ import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-webso
 import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
-import { ConsentController } from '../runtime/consent-controller.mjs';
+import { ConsentController } from '../runtime/consent-controller.mts';
 
 const START = Date.parse('2026-09-29T12:00:00Z');
 const stamp = (offset = 0) => new Date(START + offset).toISOString();

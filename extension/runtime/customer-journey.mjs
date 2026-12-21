@@ -1,4 +1,4 @@
-import { LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mjs';
+import { LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
 
 export const CUSTOMER_STATES = Object.freeze({
   ANALYTICS_OFF: 'analytics_off',

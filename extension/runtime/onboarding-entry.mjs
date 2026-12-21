@@ -1,6 +1,6 @@
 import { WORKSPACE_MESSAGE_TYPE, BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contracts/browser.mts';
 import { createOnboardingWorkspace } from './onboarding-workspace.mjs';
-import { legalReleaseBindings } from './legal-release-bindings.mjs';
+import { legalReleaseBindings } from './legal-release-bindings.mts';
 import { FULL_REVIEW_INTENT_KEY, fullReviewIntent } from './onboarding-full-intent.mjs';
 import { attachInstalledHelpers } from './browser-task-owner.mjs';
 import { createBrowserTaskEntry, desktopAdopted } from './browser-task-entry.mjs';

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { CatchupCoordinator, coordinateAcquisition } from '../transport/catchup-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
-import { browserSurface } from '../runtime/browser-surface.mjs';
+import { browserSurface } from '../runtime/browser-surface.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
 
