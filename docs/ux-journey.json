@@ -51,7 +51,7 @@
         "extension/ui/surface-client.mjs",
         "extension/ui/dom.mjs",
         "extension/runtime/ui-surfaces.mjs",
-        "extension/runtime/onboarding-workspace.mjs"
+        "extension/runtime/onboarding-workspace.mts"
       ]
     },
     "extension.options": {

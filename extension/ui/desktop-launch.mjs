@@ -1,4 +1,4 @@
-import { workspaceAppLink } from '../runtime/onboarding-native-launch.mjs';
+import { workspaceAppLink } from '../runtime/onboarding-native-launch.mts';
 
 const identity = (record) => record && JSON.stringify([record.journey_id,
   record.draft_scope?.scope_id, record.draft_scope?.disclosure_bundle_id]);

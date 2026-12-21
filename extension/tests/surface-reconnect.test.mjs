@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSurfaceClient } from '../ui/surface-client.mjs';
-import { productionWorkspaceRoutes } from '../runtime/onboarding-entry.mjs';
+import { productionWorkspaceRoutes } from '../runtime/onboarding-entry.mts';
 
 test('production workspace has only the extension destination', () => {
   const routes = productionWorkspaceRoutes({ runtime: { getURL: () => 'chrome-extension://fixture/setup.html' } });

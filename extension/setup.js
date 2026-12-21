@@ -10,7 +10,7 @@ import {
   BROWSER_TASK_ADOPTION_KEY,
 } from './contracts/browser.mts';
 // Extension-owned setup presentation. Existing runtime controllers retain authority.
-import { FULL_REVIEW_INTENT_KEY, createFullReviewIntentConsumer, createFullReviewPersistence } from './runtime/onboarding-full-intent.mjs';
+import { FULL_REVIEW_INTENT_KEY, createFullReviewIntentConsumer, createFullReviewPersistence } from './runtime/onboarding-full-intent.mts';
 import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mjs';
 import { customerJourney, hasModeAccess, manualPairingAction, modeChoiceAvailable, needsAgreement } from './ui/presentation.mjs';
 import { element, show, text, renderLoading, renderJourney, renderLegalLinks, createPageActions } from './ui/dom.mjs';

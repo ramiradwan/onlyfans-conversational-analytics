@@ -5,14 +5,13 @@ import { identityNavigation, tick } from '../test-fixtures/identity-navigation.m
 import {
   createOnboardingWorkspace,
   WORKSPACE_RECORD_KEY,
-  WORKSPACE_ACTIVITY_KEY,
   WORKSPACE_IDENTITY_KEY,
-} from '../runtime/onboarding-workspace.mjs';
+} from '../runtime/onboarding-workspace.mts';
 
 const journey = 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fed';
 const scope = { scope_id: 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fea', disclosure_bundle_id: 'a'.repeat(64) };
 const nextScope = { ...scope, scope_id: 'b88c2d88-dbbf-4fdb-8743-9f92cbe46feb' };
-const checked = { terms_checked: true, risk_checked: true, full_checked: true };
+const checked = { terms_checked: true, risk_checked: true, choice: { mode: 'full', stage: 'review' } };
 const routes = { extension: 'chrome-extension://synthetic/setup.html' };
 function fixture(initialTabs = [], routeOverrides = {}) {
   const values = {}, session = {}, calls = [], tabs = initialTabs.map((tab) => ({ ...tab }));
@@ -52,7 +51,7 @@ test('concurrent explicit opens adopt the trusted existing journey and never nav
 });
 test('draft survives worker restart and tab close; has no authority fields or effects', async () => {
   const f = fixture(); await f.open();
-  await f.workspace.saveDraft(f.sender(), { scope_id: scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
   const previousCalls = f.calls.length;
   const restored = createOnboardingWorkspace({ chromeApi: f.chromeApi, routes });
   assert.deepEqual((await restored.read()).draft, checked);
@@ -67,7 +66,7 @@ test('navigation uses registered route IDs and rejects extra URL/token fields an
   const f = fixture(); await f.open(); const sender = f.sender();
   for (const request of [{ route: 'https://evil.test/' }, { route: 'hosted' }, { route: 'extension', url: 'https://evil.test/' },
     { route: 'extension', token: 'secret' }]) await assert.rejects(f.workspace.navigate(sender, request));
-  await assert.rejects(f.workspace.saveDraft(sender, { scope_id: scope.scope_id, draft: { ...checked, consent_granted: true } }));
+  await assert.rejects(f.workspace.saveDraft(sender, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: { ...checked, consent_granted: true } }));
   await assert.rejects(f.workspace.navigate({ ...sender, frameId: 1 }, { route: 'extension' }));
   f.tabs[0].url = 'https://onlyfans.com/my/chats';
   await assert.rejects(f.workspace.navigate(sender, { route: 'extension' }), /workspace_sender_stale/);
@@ -76,14 +75,14 @@ test('navigation uses registered route IDs and rejects extra URL/token fields an
 });
 test('draft scope fences stale writes and clears Full choice on creator change, all choices on disclosure change', async () => {
   const f = fixture(); await f.open(); const sender = f.sender();
-  await f.workspace.saveDraft(sender, { scope_id: scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(sender, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
   await f.workspace.resetDraftScope(sender, { expected_scope_id: scope.scope_id, draft_scope: nextScope });
-  assert.deepEqual((await f.workspace.read()).draft, { ...checked, full_checked: false });
-  await assert.rejects(f.workspace.saveDraft(sender, { scope_id: scope.scope_id, draft: checked }), /workspace_draft_stale/);
+  assert.deepEqual((await f.workspace.read()).draft, { ...checked, choice: null });
+  await assert.rejects(f.workspace.saveDraft(sender, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked }), /workspace_draft_stale/);
   await assert.rejects(f.workspace.resetDraftScope(sender, { expected_scope_id: scope.scope_id, draft_scope: nextScope }), /workspace_draft_stale/);
   await f.workspace.resetDraftScope(sender, { expected_scope_id: nextScope.scope_id,
     draft_scope: { ...scope, disclosure_bundle_id: 'b'.repeat(64) } });
-  assert.deepEqual((await f.workspace.read()).draft, { terms_checked: false, risk_checked: false, full_checked: false });
+  assert.deepEqual((await f.workspace.read()).draft, { terms_checked: false, risk_checked: false, choice: null });
 });
 test('only the exact registered path and canonical opaque reference can be adopted', async () => {
   const badUrls = [
@@ -113,9 +112,9 @@ test('packaged document contexts restore ownership when Chrome withholds tabs.ge
   f.chromeApi.tabs.get = async (id) => { const tab = await actualGet(id); delete tab.url; return tab; };
   f.chromeApi.runtime.getContexts = async () => [{ tabId: sender.tab.id, windowId: 1, frameId: 0,
     documentId: 'current-document', documentUrl: sender.url }];
-  await f.workspace.saveDraft(sender, { scope_id: scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(sender, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
   await assert.rejects(f.workspace.saveDraft({ ...sender, documentId: 'old-document' },
-    { scope_id: scope.scope_id, draft: checked }), /workspace_sender_stale/);
+    { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked }), /workspace_sender_stale/);
   const beforeRepeat = f.calls.length;
   assert.deepEqual(await f.open(), { journey_id: journey, tab_id: sender.tab.id, route: 'extension' });
   assert.equal(f.tabs.length, 1);
@@ -125,11 +124,11 @@ test('packaged document contexts restore ownership when Chrome withholds tabs.ge
 
 test('idle expiry retires unfinished drafts without recreating tabs', async () => {
   const f = fixture(); await f.open();
-  await f.workspace.saveDraft(f.sender(), { scope_id: scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
   f.values[WORKSPACE_STATE_KEY].touched_at = Date.now() - 31 * 86400000;
   assert.equal(await f.workspace.read(), null);
   assert.equal(f.tabs.length, 1);
-  await assert.rejects(f.workspace.saveDraft(f.sender(), { scope_id: scope.scope_id, draft: checked }), /workspace_not_registered/);
+  await assert.rejects(f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked }), /workspace_not_registered/);
 });
 
 test('retired hosted and local wizard aliases are never adopted', async () => {
@@ -148,7 +147,7 @@ const identityA = { account_digest: 'a'.repeat(64) }, identityB = { account_dige
 async function boundFixture() {
   const f = fixture(); await f.open();
   const record = await f.workspace.reconcileIdentity(identityA);
-  await f.workspace.saveDraft(f.sender(), { scope_id: record.draft_scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: record.draft_scope.scope_id, draft: checked });
   return f;
 }
 test('known creator marker preserves the draft after worker loss, while a newly persisted creator clears Full', async () => {
@@ -157,7 +156,7 @@ test('known creator marker preserves the draft after worker loss, while a newly 
   assert.deepEqual(await restored.reconcileIdentity(identityA), previous);
   const changed = await restored.reconcileIdentity(identityB);
   assert.notEqual(changed.draft_scope.scope_id, previous.draft_scope.scope_id);
-  assert.deepEqual(changed.draft, { ...checked, full_checked: false });
+  assert.deepEqual(changed.draft, { ...checked, choice: null });
   assert.equal(f.values[WORKSPACE_STATE_KEY].identity.account_digest, identityB.account_digest);
   assert.equal(f.values[WORKSPACE_STATE_KEY].identity.scope_id, changed.draft_scope.scope_id);
 });
@@ -178,7 +177,7 @@ test('confirmed sign-out rotates and clears Full', async () => {
   const f = await boundFixture(), original = await f.workspace.read();
   const recovered = await f.workspace.reconcileIdentity({ account_digest: null });
   assert.notEqual(recovered.draft_scope.scope_id, original.draft_scope.scope_id);
-  assert.deepEqual(recovered.draft, { ...checked, full_checked: false });
+  assert.deepEqual(recovered.draft, { ...checked, choice: null });
 });
 
 for (const order of ['reset-first', 'url-first']) {
@@ -186,8 +185,9 @@ for (const order of ['reset-first', 'url-first']) {
     test(`pending keeps scope and Full then reconciles ${next ?? 'sign-out'} (${order})`, async () => {
       const h = identityNavigation(); await h.confirm(); await h.onboarding.open();
       const before = await h.onboarding.workspace.read(), tab = h.tabs[0];
-      await h.onboarding.workspace.saveDraft({ id: h.chromeApi.runtime.id, frameId: 0,
-        tab, url: tab.url, documentId: tab.documentId }, { scope_id: before.draft_scope.scope_id, draft: checked });
+      const sender = { id: h.chromeApi.runtime.id, frameId: 0, tab, url: tab.url, documentId: tab.documentId };
+      const { generation } = await h.onboarding.workspace.admit(sender);
+      await h.onboarding.workspace.saveDraft(sender, { generation, scope_id: before.draft_scope.scope_id, draft: checked });
       const expected = await h.onboarding.workspace.read();
       await h.navigate(order);
       await h.onboarding.browserTaskContext(expected.journey_id);
@@ -198,7 +198,7 @@ for (const order of ['reset-first', 'url-first']) {
       if (next === 'synthetic-creator') assert.deepEqual(after, expected);
       else {
         assert.notEqual(after.draft_scope.scope_id, expected.draft_scope.scope_id);
-        assert.deepEqual(after.draft, { ...checked, full_checked: false });
+        assert.deepEqual(after.draft, { ...checked, choice: null });
       }
       h.identity.unregister();
     });
@@ -208,11 +208,11 @@ for (const order of ['reset-first', 'url-first']) {
 test('creator reconciliation serializes with draft saves and disclosure refresh', async () => {
   const f = await boundFixture(); const previous = await f.workspace.read();
   const changed = f.workspace.reconcileIdentity(identityB);
-  await assert.rejects(f.workspace.saveDraft(f.sender(), { scope_id: previous.draft_scope.scope_id, draft: checked }), /workspace_draft_stale/);
+  await assert.rejects(f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: previous.draft_scope.scope_id, draft: checked }), /workspace_draft_stale/);
   await changed;
   await f.workspace.refreshScope({ scope_id: crypto.randomUUID(), disclosure_bundle_id: 'd'.repeat(64) });
   const refreshed = await f.workspace.reconcileIdentity(identityB);
-  assert.deepEqual(refreshed.draft, { terms_checked: false, risk_checked: false, full_checked: false });
+  assert.deepEqual(refreshed.draft, { terms_checked: false, risk_checked: false, choice: null });
   assert.equal(f.values[WORKSPACE_STATE_KEY].identity.disclosure_bundle_id, 'd'.repeat(64));
   assert.equal(f.values[WORKSPACE_STATE_KEY].identity.scope_id, refreshed.draft_scope.scope_id);
 });
@@ -228,8 +228,8 @@ test('same-URL reload retires the older document even while the tab URL remains 
   const f = fixture(); await f.open(); const sender = { ...f.sender(), documentId: 'retired-document' };
   f.chromeApi.runtime.getContexts = async () => [{ tabId: sender.tab.id, windowId: 1, frameId: 0,
     documentId: 'current-document', documentUrl: sender.url }];
-  await assert.rejects(f.workspace.saveDraft(sender, { scope_id: scope.scope_id, draft: checked }), /workspace_sender_stale/);
-  await f.workspace.saveDraft({ ...sender, documentId: 'current-document' }, { scope_id: scope.scope_id, draft: checked });
+  await assert.rejects(f.workspace.saveDraft(sender, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked }), /workspace_sender_stale/);
+  await f.workspace.saveDraft({ ...sender, documentId: 'current-document' }, { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
 });
 
 test('only the current extension document can prepare an exact app link', async () => {
@@ -256,16 +256,22 @@ test('absent current envelope never imports legacy draft keys', async () => {
 
 test('explicit Full presentation intent is not a draft or a grant and binds once to the paired account', async () => {
   const f = fixture(); await f.open();
-  await f.workspace.saveDraft(f.sender(), { scope_id: scope.scope_id, draft: checked });
+  await f.workspace.saveDraft(f.sender(), { generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked });
   assert.equal(await f.workspace.fullPresentationIntent('creator-a'), null);
-  const request_id = await f.workspace.setFullPresentationIntent(f.sender(), { scope_id: scope.scope_id, requested: true });
+  await f.workspace.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked, requested: true,
+  });
   const report = await f.workspace.fullPresentationIntent('creator-a');
-  assert.deepEqual(report, { request_id, journey_id: journey, disclosure_bundle_id: scope.disclosure_bundle_id });
+  assert.match(report.request_id, /^[0-9a-f-]{36}$/u);
+  assert.deepEqual(report, { request_id: report.request_id, journey_id: journey, disclosure_bundle_id: scope.disclosure_bundle_id });
   assert.equal(await f.workspace.fullPresentationIntent('creator-b'), null);
   assert.deepEqual((await f.workspace.read()).draft, checked);
   const restored = createOnboardingWorkspace({ chromeApi: f.chromeApi, routes });
   assert.deepEqual(await restored.fullPresentationIntent('creator-a'), report);
-  await restored.setFullPresentationIntent(f.sender(), { scope_id: scope.scope_id, requested: false });
+  await restored.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id,
+    draft: { ...checked, choice: null }, requested: false,
+  });
   assert.equal(await restored.fullPresentationIntent('creator-a'), null);
   assert.equal(f.calls.filter(call => call[0] === 'create').length, 1);
 });
@@ -275,7 +281,9 @@ test('Full presentation intent survives absent page identity but not replacement
   const digest = async account => [...new Uint8Array(await crypto.subtle.digest('SHA-256',
     new TextEncoder().encode(JSON.stringify(['onboarding-draft-account.v1', account]))))]
     .map(value => value.toString(16).padStart(2, '0')).join('');
-  await f.workspace.setFullPresentationIntent(f.sender(), { scope_id: scope.scope_id, requested: true });
+  await f.workspace.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked, requested: true,
+  });
   const original = await f.workspace.fullPresentationIntent('creator-a');
   await f.workspace.reconcileIdentity({ account_digest: await digest('creator-a') });
   await f.workspace.reconcileIdentity({ account_digest: null });
@@ -284,8 +292,14 @@ test('Full presentation intent survives absent page identity but not replacement
   assert.equal(await f.workspace.fullPresentationIntent('creator-a'), null);
   assert.equal(await f.workspace.fullPresentationIntent('creator-b'), null);
   const current = await f.workspace.read();
-  await f.workspace.setFullPresentationIntent(f.sender(), { scope_id: current.draft_scope.scope_id, requested: true });
+  await f.workspace.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: current.draft_scope.scope_id,
+    draft: checked, requested: true,
+  });
   await f.workspace.refreshScope({ ...scope, disclosure_bundle_id: 'b'.repeat(64) });
   assert.equal(await f.workspace.fullPresentationIntent('creator-b'), null);
-  await assert.rejects(f.workspace.setFullPresentationIntent(f.sender(), { scope_id: current.draft_scope.scope_id, requested: true }));
+  await assert.rejects(f.workspace.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: current.draft_scope.scope_id,
+    draft: checked, requested: true,
+  }));
 });

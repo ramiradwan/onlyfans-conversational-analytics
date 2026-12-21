@@ -101,7 +101,7 @@ test('the hosted origin reaches only the sign-in popup owner', () => {
 });
 
 test('hosted origin ownership is independent of formatting and source language', () => {
-  const prelude = "import { onboardingHostedOrigin } from './runtime/onboarding-release-config.mjs';";
+  const prelude = "import { onboardingHostedOrigin } from './runtime/onboarding-release-config.mts';";
   for (const file of ['background.mjs', 'background.mts']) {
     const source = `${prelude}\ncreateBrowserAuth({\n  hostedOrigin: onboardingHostedOrigin,\n  chromeApi: chrome,\n});`;
     assertHostedOriginOwner(file, source);

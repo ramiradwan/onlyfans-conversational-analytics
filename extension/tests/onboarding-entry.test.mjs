@@ -1,13 +1,14 @@
-import { BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY } from '../contracts/browser.mts';
+import { isWorkspaceSnapshot } from '../contracts/workspace.mts';
+import { BROWSER_TASK_ADOPTION_KEY, BROWSER_TASK_INSTANCE_KEY, BROWSER_TASK_ENTRY_KEY } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
+import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mts';
 import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const stateKey = 'onboarding_workspace_state_v3';
 const launchKey = 'onboarding_native_launch_v1';
-const checked = { terms_checked: true, risk_checked: true, full_checked: true };
+const checked = { terms_checked: true, risk_checked: true, choice: { mode: 'full', stage: 'review' } };
 const event = () => { const listeners = []; return { listeners, addListener: (fn) => listeners.push(fn),
   emit: (...args) => { for (const fn of listeners) fn(...args); } }; };
 function fixture({ saved, account = 'creator-a', initialize = async () => {}, read } = {}) {
@@ -41,7 +42,7 @@ function fixture({ saved, account = 'creator-a', initialize = async () => {}, re
 }
 async function savedFixture() {
   const f = fixture(); await f.entry.open();
-  assert.equal((await f.command('draft', { scope_id: f.local[stateKey].record.draft_scope.scope_id, draft: checked })).ok, true);
+  assert.equal((await f.command('save_draft', { generation: f.local[stateKey].generation, scope_id: f.local[stateKey].record.draft_scope.scope_id, draft: checked })).ok, true);
   return f;
 }
 
@@ -110,7 +111,7 @@ test('explicit desktop access replaces stale presentation while preserving conse
   assert.equal((await owner.read(context)).state, 'ready');
   assert.equal(current.record.journey_id, task.task.journey_id);
   assert.notEqual(current.record.draft_scope.scope_id, prior.record.draft_scope.scope_id);
-  assert.deepEqual(current.record.draft, { terms_checked: false, risk_checked: false, full_checked: false });
+  assert.deepEqual(current.record.draft, { terms_checked: false, risk_checked: false, choice: null });
   assert.equal(current.identity.account_digest, prior.identity.account_digest);
   assert.equal(f.local[BROWSER_TASK_INSTANCE_KEY], id(71));
   assert.deepEqual(f.local.consent, { mode: 'full', consent_epoch: 'existing-approval' });
@@ -355,7 +356,7 @@ for (const next of ['creator-b', null]) test(`launch reconciles current ${next} 
   assert.equal((await f.command('prepare_launch')).ok, true);
   const current = structuredClone(f.local[stateKey].record);
   assert.notEqual(current.draft_scope.scope_id, previous.draft_scope.scope_id);
-  assert.deepEqual(current.draft, { ...checked, full_checked: false });
+  assert.deepEqual(current.draft, { ...checked, choice: null });
   assert.deepEqual(f.session[launchKey].draft_scope, current.draft_scope);
   f.changed.emit(); await f.command('read');
   assert.deepEqual(f.local[stateKey].record, current, 'late notification cannot rotate an already reconciled identity');
@@ -367,7 +368,7 @@ test('a cold unknown identity remains unknown; its first independent observation
   f.state.account = 'creator-a'; f.changed.emit();
   const after = await f.command('read'); assert.equal(after.ok, true);
   assert.notEqual(after.result.draft_scope.scope_id, before.result.draft_scope.scope_id);
-  assert.equal(after.result.draft.full_checked, false);
+  assert.equal(after.result.draft.choice, null);
 });
 
 test('restored consent gates baseline reads and queued changes cannot overtake launch', async () => {
@@ -385,7 +386,7 @@ test('restored consent gates baseline reads and queued changes cannot overtake l
   assert.equal((await pending).ok, true);
   assert.notEqual(f.local[stateKey].record.draft_scope.scope_id, saved.local[stateKey].record.draft_scope.scope_id);
   assert.deepEqual(f.session[launchKey].draft_scope, f.local[stateKey].record.draft_scope);
-  assert.equal(f.local[stateKey].record.draft.full_checked, false);
+  assert.equal(f.local[stateKey].record.draft.choice, null);
 });
 
 test('failed scope persistence does not advance the tracked identity or poison reconciliation', async () => {
@@ -402,7 +403,7 @@ test('failed scope persistence does not advance the tracked identity or poison r
   assert.equal(f.session[launchKey], undefined);
   assert.equal((await f.command('prepare_launch')).ok, true);
   assert.notEqual(f.local[stateKey].record.draft_scope.scope_id, previous.draft_scope.scope_id);
-  assert.equal(f.local[stateKey].record.draft.full_checked, false);
+  assert.equal(f.local[stateKey].record.draft.choice, null);
 });
 
 test('temporary consent restoration failure is retried by the next explicit workspace action', async () => {
@@ -418,7 +419,7 @@ test('a persisted identity changed while the worker was absent cannot inherit th
   const saved = await savedFixture(); const f = fixture({ saved, account: 'creator-b' });
   assert.equal((await f.command('prepare_launch')).ok, true);
   assert.notEqual(f.local[stateKey].record.draft_scope.scope_id, saved.local[stateKey].record.draft_scope.scope_id);
-  assert.deepEqual(f.local[stateKey].record.draft, { ...checked, full_checked: false });
+  assert.deepEqual(f.local[stateKey].record.draft, { ...checked, choice: null });
 });
 
 for (const type of ['ofca.workspace.recovery-prepare.v1','ofca.workspace.saved-continuation-prepare.v1',
@@ -430,3 +431,104 @@ for (const type of ['ofca.workspace.recovery-prepare.v1','ofca.workspace.saved-c
     assert.deepEqual(f.local,before);
   });
 }
+
+test('legacy v3 choices migrate within their original scope and never request an offer', async () => {
+  for (const full_checked of [false, true]) {
+    const saved = await savedFixture();
+    const previous = saved.local[stateKey];
+    previous.record.draft = { terms_checked: true, risk_checked: false, full_checked };
+    const f = fixture({ saved });
+    const { result } = await f.command('snapshot');
+    assert.equal(isWorkspaceSnapshot(result), true);
+    assert.deepEqual(result.record.draft_scope, previous.record.draft_scope);
+    assert.deepEqual(result.record.draft, { terms_checked: true, risk_checked: false,
+      choice: full_checked ? { mode: 'full', stage: 'review' } : null });
+    assert.equal(await f.entry.fullPresentationIntent('creator-a'), null);
+    assert.deepEqual(f.local[stateKey], previous, 'reading a valid stored draft does not rewrite it');
+    const savedAgain = await f.command('save_draft', {
+      generation: result.generation, scope_id: result.record.draft_scope.scope_id, draft: result.record.draft,
+    });
+    assert.equal(savedAgain.ok, true);
+    assert.deepEqual(f.local[stateKey].record.draft, result.record.draft);
+    assert.equal(await f.entry.fullPresentationIntent('creator-a'), null);
+  }
+});
+
+test('one draft generation can commit only one choice and only explicit Full requests an offer', async () => {
+  const f = fixture();
+  await f.entry.open({ section: 'full' });
+  const { result: first } = await f.command('snapshot');
+  assert.equal(isWorkspaceSnapshot(first), true);
+  assert.equal(first.full_review_intent.journey_id, first.record.journey_id);
+  assert.equal(await f.entry.fullPresentationIntent('creator-a'), null);
+  const scope_id = first.record.draft_scope.scope_id;
+  const change = { generation: first.generation, scope_id, draft: checked, requested: true };
+  for (const invalid of [{ ...change, extra: true }, { ...change, requested: 1 },
+    { ...change, draft: { ...checked, choice: null } }, { ...change, draft: { ...checked, consent: true } }]) {
+    assert.equal((await f.command('save_draft', invalid)).ok, false);
+  }
+  assert.equal(await f.entry.fullPresentationIntent('creator-a'), null);
+  const { result: next } = await f.command('save_draft', change);
+  assert.equal(isWorkspaceSnapshot(next), true);
+  assert.equal(next.generation, first.generation + 1);
+  const marker = await f.entry.fullPresentationIntent('creator-a');
+  assert.equal(marker.journey_id, first.record.journey_id);
+  assert.deepEqual(await f.command('save_draft', { ...change, requested: false }), { ok: false, code: 'workspace_draft_stale' });
+  assert.deepEqual(await f.entry.fullPresentationIntent('creator-a'), marker);
+  assert.deepEqual((await f.command('snapshot')).result, next);
+  assert.equal((await f.command('draft', { scope_id, draft: checked })).ok, false);
+  assert.equal((await f.command('full_presentation_intent', { scope_id, requested: false })).ok, false);
+});
+
+test('a failed or unconfirmed draft write leaves no independent marker and can be retried', async () => {
+  const f = fixture();
+  await f.entry.open();
+  const { result } = await f.command('snapshot');
+  const change = { generation: result.generation, scope_id: result.record.draft_scope.scope_id, draft: checked, requested: true };
+  const set = f.chromeApi.storage.local.set;
+  for (const failed of [true, false]) {
+    f.chromeApi.storage.local.set = async update => {
+      if (stateKey in update) {
+        if (failed) throw Error('interrupted');
+        return;
+      }
+      await set(update);
+    };
+    assert.deepEqual(await f.command('save_draft', change), {
+      ok: false, code: failed ? 'workspace_unavailable' : 'workspace_write_unconfirmed',
+    });
+    assert.equal(await f.entry.fullPresentationIntent('creator-a'), null);
+    assert.deepEqual((await f.command('snapshot')).result, result);
+  }
+  f.chromeApi.storage.local.set = set;
+  assert.equal((await f.command('save_draft', change)).ok, true);
+  assert.equal((await f.entry.fullPresentationIntent('creator-a')).journey_id, result.record.journey_id);
+});
+
+test('a snapshot retries an identity change without mixing the former task, draft, or desktop adoption', async () => {
+  const f = await savedFixture();
+  const { journey_id, draft_scope } = f.local[stateKey].record;
+  const task = { ...payload().task, journey_id };
+  f.session[BROWSER_TASK_ENTRY_KEY] = { task, draft_scope };
+  f.local[BROWSER_TASK_INSTANCE_KEY] = id(71);
+  f.local[BROWSER_TASK_ADOPTION_KEY] = { journey_id, draft_scope, instance_id: id(71) };
+  const { result: first } = await f.command('snapshot');
+  assert.equal(first.desktop_adopted, true);
+  assert.deepEqual(first.browser_task.task, task);
+  const get = f.chromeApi.storage.local.get;
+  f.chromeApi.storage.local.get = async keys => {
+    if (Array.isArray(keys) && keys.includes(BROWSER_TASK_ADOPTION_KEY)) {
+      f.chromeApi.storage.local.get = get;
+      f.state.account = 'creator-b';
+      f.changed.emit();
+    }
+    return get(keys);
+  };
+  const { result: latest } = await f.command('snapshot');
+  assert.equal(isWorkspaceSnapshot(latest), true);
+  assert.notEqual(latest.record.draft_scope.scope_id, draft_scope.scope_id);
+  assert.equal(latest.record.draft.choice, null);
+  assert.equal(latest.browser_task, null);
+  assert.equal(latest.desktop_adopted, false);
+  assert.equal(isWorkspaceSnapshot({ ...latest, browser_task: first.browser_task }), false);
+});

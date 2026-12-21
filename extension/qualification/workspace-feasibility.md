@@ -1,6 +1,6 @@
 # Packaged workspace feasibility
 
-`workspace-feasibility.mjs` bundles the real `runtime/onboarding-workspace.mjs`
+`workspace-feasibility.mjs` bundles the real `runtime/onboarding-workspace.mts`
 coordinator with an explicit fixture adapter into a Manifest V3 extension. It
 loads that package into real Chromium **after** a browser setup page is already
 open. The production entry points and release manifest are intentionally not

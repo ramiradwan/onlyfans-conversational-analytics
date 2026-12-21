@@ -5,7 +5,7 @@ import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { readFile } from 'node:fs/promises';
 import { createBrowserTaskOwner, attachInstalledHelpers } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
-import { NATIVE_LAUNCH_KEY } from '../runtime/onboarding-native-launch.mjs';
+import { NATIVE_LAUNCH_KEY } from '../runtime/onboarding-native-launch.mts';
 import { isObservation } from '../../shared/browser-tasks/wire.mts';
 
 for (const change of ['same creator', 'different creator', 'signed out', 'consent withdrawn', 'changed while reporting access']) {

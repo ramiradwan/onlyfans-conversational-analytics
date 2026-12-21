@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
 import { hasModeAccess, manualPairingAction } from '../ui/presentation.mjs';
-import { createFullReviewPersistence, fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mjs';
+import { createFullReviewPersistence, fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
 const record = { journey_id: '11111111-1111-4111-8111-111111111111',
   draft_scope: { scope_id: '22222222-2222-4222-8222-222222222222', disclosure_bundle_id: 'a'.repeat(64) },

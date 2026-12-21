@@ -5,19 +5,19 @@ module.exports = {
       name: 'extension-contracts-are-independent',
       severity: 'error',
       from: { path: '^(?:extension/)?contracts/' },
-      to: { pathNot: '^(?:extension/)?contracts/' },
+      to: { pathNot: '^(?:(?:extension/)?contracts/|(?:\\.\\./)?shared/browser-tasks/wire\\.mts$)' },
     },
     {
       name: 'extension-pages-use-message-contracts',
       severity: 'error',
-      from: { path: '^(?:extension/)?(?:ui/|popup\\.m?[jt]s|setup\\.m?[jt]s|options\\.m?[jt]s)' },
+      from: { path: '^(?:extension/)?(?:ui/|setup\\.m?[jt]s|options\\.m?[jt]s)' },
       to: { path: '^(?:extension/)?runtime/(?:consent-controller|legal-activation-controller|document-observer|onboarding-entry)\\.m?[jt]s$' },
     },
     {
       name: 'extension-ui-does-not-import-bridge',
       comment: 'Extension pages consume generated visual assets, not Bridge runtime code.',
       severity: 'error',
-      from: { path: '^(?:extension/)?(?:ui/|popup\\.m?[jt]s|setup\\.m?[jt]s|options\\.m?[jt]s)' },
+      from: { path: '^(?:extension/)?(?:ui/|setup\\.m?[jt]s|options\\.m?[jt]s)' },
       to: { path: '(?:^|/)frontend/' },
     },
     {

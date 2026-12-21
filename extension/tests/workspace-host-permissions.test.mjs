@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { retireSetupTransfer, RETIRED_SETUP_TRANSFER_ALARM, RETIRED_SETUP_TRANSFER_DATABASE } from '../runtime/setup-transfer-retirement.mjs';
+import { retireSetupTransfer, RETIRED_SETUP_TRANSFER_ALARM, RETIRED_SETUP_TRANSFER_DATABASE } from '../runtime/setup-transfer-retirement.mts';
 
 const run = promisify(execFile);
 const EXTENSION_ROOT = fileURLToPath(new URL('..', import.meta.url));

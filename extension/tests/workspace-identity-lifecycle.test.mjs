@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
+import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mts';
 import { createProvisioningIdentityBridge, PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA } from '../transport/provisioning-identity.mts';
 
 const epoch = '10000000-0000-4000-8000-000000000008';
 const stateKey = 'onboarding_workspace_state_v3';
-const checked = { terms_checked: true, risk_checked: true, full_checked: true };
+const checked = { terms_checked: true, risk_checked: true, choice: { mode: 'full', stage: 'review' } };
 function event() {
   const listeners = new Set();
   return { listeners, addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn),
@@ -62,7 +62,7 @@ for (const changedTab of ['setup', 'platform']) test(`real identity bridge ${cha
   const owner = tabs[0];
   const internalSender = { id: 'synthetic', frameId: 0, tab: { id: owner.id },
     documentId: owner.documentId, url: owner.url };
-  assert.equal((await dispatch(chromeApi.runtime.onMessage, { type: 'ofca.workspace.v1', action: 'draft',
+  assert.equal((await dispatch(chromeApi.runtime.onMessage, { type: 'ofca.workspace.v1', action: 'save_draft', generation: local[stateKey].generation,
     scope_id: local[stateKey].record.draft_scope.scope_id, draft: checked }, internalSender)).ok, true);
   const previous = structuredClone(local[stateKey].record);
   updated.emit(changedTab === 'setup' ? owner.id : 17, { status: 'loading' });
@@ -79,7 +79,7 @@ for (const changedTab of ['setup', 'platform']) test(`real identity bridge ${cha
     assert.equal(await identity.currentAccountId(), 'creator-a');
   } else {
     assert.notEqual(current.draft_scope.scope_id, previous.draft_scope.scope_id);
-    assert.equal(current.draft.full_checked, false);
+    assert.equal(current.draft.choice, null);
     assert.equal(await identity.currentAccountId(), null);
   }
   assert.deepEqual(updates, [], 'identity lifecycle never dispatches browser navigation');
