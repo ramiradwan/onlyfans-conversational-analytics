@@ -11,7 +11,7 @@ import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mjs';
 import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mjs';
 import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mjs';
 import { clearExtensionLocalData } from '../runtime/local-data.mjs';
-import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mjs';
+import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mjs';

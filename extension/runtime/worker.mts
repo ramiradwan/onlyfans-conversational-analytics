@@ -19,7 +19,7 @@ import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
 import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
 import { ConsentController } from './consent-controller.mjs';
-import { PreviewMetricsStore } from './preview-metrics.mjs';
+import { PreviewMetricsStore } from './preview-metrics.mts';
 import { clearExtensionLocalData } from './local-data.mjs';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { ActivationEvidenceStore } from './activation-evidence.mjs';

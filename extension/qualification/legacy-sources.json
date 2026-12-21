@@ -34,7 +34,6 @@
   "runtime/paired-browser-tasks.mjs",
   "runtime/permission-recovery.mjs",
   "runtime/popup-context.mjs",
-  "runtime/preview-metrics.mjs",
   "runtime/provisioning-companion-guard.mjs",
   "runtime/recovery-backoff.mjs",
   "runtime/setup-transfer-retirement.mjs",

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STORAGE_KEY,
-  PreviewMetricsStore, PREVIEW_MAX_ENTRIES } from '../runtime/preview-metrics.mjs';
+  PreviewMetricsStore, PREVIEW_MAX_ENTRIES } from '../runtime/preview-metrics.mts';
 
 const NOW = '2030-01-08T12:00:00.000Z';
 function observation(id = 'message-synthetic', overrides = {}) {
@@ -109,4 +109,63 @@ test('bounded storage never evicts tokens and silently recounts; saturation is d
   await store.record(observation('new-after-limit'));
   assert.equal((await store.summary()).limited, true);
   assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts[state.active_account].entries).length, PREVIEW_MAX_ENTRIES);
+});
+
+test('a burst commits once before acknowledgement and a repeat or clean prune does not write', async () => {
+  const h = harness(), store = h.reopen(), original = h.storage.set;
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0, acknowledged = false;
+  h.storage.set = async update => {
+    writes++;
+    started.resolve();
+    await release.promise;
+    await original(update);
+  };
+  const observations = [observation(), observation('second'), observation('third', { creator_id: 'other' })];
+  const pending = Promise.all(observations.map(value => store.record(value))).then(results => {
+    acknowledged = true;
+    return results;
+  });
+  await started.promise;
+  assert.equal(acknowledged, false);
+  release.resolve();
+  const results = await pending;
+  assert.deepEqual(results.map(value => value.message_observations), [2, 2, 1]);
+  await store.record(observations[2]);
+  await store.prune();
+  assert.equal(writes, 1);
+  assert.equal((await h.reopen().summary()).message_observations, 1);
+});
+
+test('one withdrawn admission cannot add data to another record or block its commit', async () => {
+  const h = harness(), store = h.reopen();
+  let checks = 0;
+  const stale = store.record(observation(), { assertCurrent() { if (++checks > 1) throw Error('stale'); } });
+  await Promise.all([assert.rejects(stale, /stale/), store.record(observation('second'))]);
+  assert.equal((await h.reopen().summary()).message_observations, 1);
+});
+
+test('batch failures reject every acknowledgement and a clear separates queued batches', async () => {
+  const h = harness(), store = h.reopen(), original = h.storage.set;
+  h.storage.set = async () => { throw Error('offline'); };
+  await Promise.all(['one', 'two'].map(id => assert.rejects(store.record(observation(id)), /offline/)));
+  assert.deepEqual(h.storage.values, {});
+  h.storage.set = original;
+  const before = store.record(observation('one'));
+  const clear = store.clear();
+  const after = store.record(observation('two'));
+  await Promise.all([before, clear, after, store.drain()]);
+  assert.equal((await h.reopen().summary()).message_observations, 1);
+});
+
+test('a repeated observation still persists expiry cleanup and direction corrections', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation('old', { activity_at: '2030-01-02T00:00:00Z' }));
+  await store.record(observation('new', { direction: 'unknown' }));
+  await store.record(observation('new'));
+  h.setNow('2030-01-09T00:00:00Z');
+  await store.record(observation('new', { direction: 'unknown' }));
+  const state = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  assert.equal(Object.keys(state.accounts[state.active_account].entries).length, 2);
+  assert.equal((await h.reopen().summary()).inbound_observations, 1);
 });
