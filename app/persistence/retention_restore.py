@@ -272,6 +272,7 @@ def _projection_retention_is_current(
     canonical: sqlite3.Connection,
     projection: sqlite3.Connection,
     *,
+    identities,
     now: datetime,
 ) -> bool:
     if any(expired for _, expired, _ in generation_retention(projection, now, detached_restore=True)):
@@ -327,8 +328,11 @@ def _projection_retention_is_current(
         if not document.pipeline_revision.startswith(BOUNDED_PIPELINE_PREFIX):
             return False
         from app.analytics.query_facts import selection_matches
-        if (json.loads(row["canonical_high_water_json"]).get("source_rows") != 1
-                or not selection_matches(canonical, projection, account, row)):
+        watermark = json.loads(row["canonical_high_water_json"])
+        if watermark.get("source_rows") == 1:
+            if not selection_matches(canonical, projection, account, row):
+                return False
+        elif watermark.get("content_digest") != identities[account]["content_digest"]:
             return False
         for item in document.message_enrichments:
             if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
@@ -545,6 +549,7 @@ def restore_backup_pair_with_deletion_barriers(
                             compatible = _projection_retention_is_current(
                                 staged_canonical,
                                 staged_projection,
+                                identities=reconciled_manifest.high_water["account_identities"],
                                 now=current_time,
                             ) and _restore_publication_cuts(
                                 staged_canonical, staged_projection, original_cuts,

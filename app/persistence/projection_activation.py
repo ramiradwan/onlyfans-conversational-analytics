@@ -604,6 +604,12 @@ class SQLiteProjectionActivationRepository:
                 connection, publication_epoch, capability_digest
             )
 
+    def graph_source_digest(self, account):
+        """Caller-supplied graphs have no versioned analysis inputs."""
+        with self.database.read_snapshot() as db:
+            identity = _sqlite_identity(db, account)
+            return identity.content_digest if identity else None
+
     def accepts_cut(self, account, identity, proof):
         from app.analytics.source_tokens import allows_publication
         with self.database.read_snapshot() as db:

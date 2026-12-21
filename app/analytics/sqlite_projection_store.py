@@ -820,6 +820,7 @@ class SQLiteAnalyticsProjectionStore:
 
         check = lambda: check_cancelled(cancellation_check)
         analysis = isinstance(artifact, AnalysisArtifact)
+        content = canonical_identity.content_digest
         if analysis and _copy_graph:
             raise ProjectionValidationError("analysis_requires_deterministic_build")
         check_cancelled(cancellation_check)
@@ -872,6 +873,8 @@ class SQLiteAnalyticsProjectionStore:
             else:
                 same_content = False
         else:
+            if projection.pipeline_revision != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
+                content = self.activation.graph_source_digest(creator_account_id)
             safe_nodes, safe_edges = (safe_graph_records(artifact.nodes, artifact.edges)
                                       if _copy_graph else (artifact.nodes, artifact.edges))
             safe_artifact = RebuildArtifact(projection=projection, nodes=safe_nodes, edges=safe_edges)
@@ -963,7 +966,7 @@ class SQLiteAnalyticsProjectionStore:
                         {
                             "view_revision": canonical_identity.revision,
                             **({"source_rows": 1} if row_layout and getattr(source_identity_proof, "cut", None)
-                               else {"content_digest": canonical_identity.content_digest}),
+                               else {"content_digest": content}),
                             **({"cut": source_identity_proof.cut, "removals": removals,
                                 "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),
@@ -1410,6 +1413,10 @@ class SQLiteAnalyticsProjectionStore:
             except (ProjectionUnavailable, ValueError, TypeError):
                 return False
             return True
+        if (row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION
+                and hasattr(self.activation, "graph_source_digest")
+                and self.activation.graph_source_digest(account) != watermark.get("content_digest")):
+            return False
         return self.canonical_identity_reader(account) == identity
 
     def _reuse_publication(self, generation, intent):

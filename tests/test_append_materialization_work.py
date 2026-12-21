@@ -88,12 +88,12 @@ def test_update_reuses_connections_between_checks(tmp_path, analytics_schema, mo
         cleanup(f)
 
 
-@pytest.mark.parametrize("change", ["edit", "leave", "enter", "insert", "header", "outside"])
+@pytest.mark.parametrize("change", ["edit", "leave", "enter", "insert", "header", "outside", "owned"])
 def test_restart_checks_selected_inputs_without_change_triggers(tmp_path, analytics_schema, change):
     from datetime import timedelta
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema)
+    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema, owned=change == "owned")
     try:
         with f.repositories.database.transaction() as db:
             insert_message(db, "chat-0", "outside", NOW - timedelta(days=120))
