@@ -17,15 +17,25 @@ export const ONLYFANS_ORIGIN_PATTERN = 'https://onlyfans.com/*';
 export const LOCAL_SERVICE_ORIGIN = 'http://bridge.localhost:17871';
 export const LOCAL_SERVICE_ORIGIN_PATTERN = `${LOCAL_SERVICE_ORIGIN}/*`;
 
+// A click can focus an existing tab or create one. Match the destination
+// in both cases so an unrelated page event cannot satisfy this wait.
+async function openExtensionTab(source, button, destination) {
+  const base = new URL(destination, source.url()).href;
+  const context = source.context();
+  await source.bringToFront();
+  await source.locator(button).click();
+  let tab;
+  await expect.poll(() => {
+    tab = context.pages().find(page => page.url() === base || page.url().startsWith(base + '#'));
+    return Boolean(tab);
+  }, { message: 'Waiting for ' + destination + ' after clicking ' + button }).toBe(true);
+  await tab.bringToFront();
+  return tab;
+}
+
 export async function openSetupFromOptions(options) {
-  const context = options.context();
-  const base = new URL('setup.html', options.url()).href;
-  const existing = context.pages().find(page => page.url().startsWith(base + '#journey='));
-  const opened = existing ? Promise.resolve(existing) : context.waitForEvent('page');
-  await options.locator('#open-setup').click();
-  const setup = await opened;
+  const setup = await openExtensionTab(options, '#open-setup', 'setup.html');
   await expect(setup).toHaveURL(/\/setup\.html#journey=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-  await setup.bringToFront();
   await expect(setup.locator('main')).toHaveAttribute('data-ready', 'true');
   return setup;
 }
@@ -49,12 +59,7 @@ export async function openSetup(context, extensionId, pageErrors) {
 }
 
 export async function openManageExtension(setup) {
-  const context = setup.context();
-  const base = new URL('options.html', setup.url()).href;
-  const existing = context.pages().find((page) => page.url() === base || page.url().startsWith(base + '#'));
-  const opened = existing ? Promise.resolve(existing) : context.waitForEvent('page');
-  await setup.locator('#open-options').click();
-  const options = await opened;
+  const options = await openExtensionTab(setup, '#open-options', 'options.html');
   await expect(options.locator('#data')).toBeVisible();
   return options;
 }

@@ -279,6 +279,8 @@ test('standalone preview survives pause, deletion, and restart without a local s
       localServiceTraffic.stop();
       expect(localServiceTraffic.requests).toEqual([]);
       expect(await productReloads()).toEqual([]);
+      // Disconnect the workspace port before shutting down the persistent profile.
+      await setup.close();
       await context.close();
       context = await launchExtensionBrowser(browserProfile);
       localServiceTraffic = observeLocalServiceRequests(context);
@@ -301,6 +303,7 @@ test('standalone preview survives pause, deletion, and restart without a local s
     let pausedMetrics = null;
     await test.step('pause stops forwarding in the same document and subsequent reads do not increase metrics', async () => {
       const documentToken = await platformPage.evaluate(() => globalThis.fixtureDocumentToken);
+      await setup.bringToFront();
       await setup.getByRole('button', { name: 'Pause', exact: true }).click();
       await expect(setup.locator('#mode-label')).toHaveText('Analytics paused');
       await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('paused');
@@ -367,6 +370,8 @@ test('standalone preview survives pause, deletion, and restart without a local s
       expect(deleted.session).toEqual({});
       expect(deleted.databaseNames).toEqual([]);
       expectNoOptionalAccess(deleted);
+      await options.close();
+      await setup.close();
     });
 
     await test.step('a browser restart remains cleared and off', async () => {
@@ -395,6 +400,7 @@ test('standalone preview survives pause, deletion, and restart without a local s
       expectEmptyProvisioningIdentitySession(restarted);
       expect(restarted.databaseNames).toEqual([]);
       expectNoOptionalAccess(restarted);
+      await options.close();
     });
 
     expect(await localServiceAcceptsConnections()).toBe(false);
