@@ -46,8 +46,13 @@ def canonical_identity(account: AccountReadModel) -> CanonicalIdentity:
 
     if account.view_revision < 0:
         raise ValueError("canonical revision must be non-negative")
-    if account.source_token is not None:
+    content = model_content_identity(account)
+    if account.source_token is not None and content.content_digest == account.source_digest:
         return token_identity(account.view_revision, account.source_token)
+    return content
+
+
+def model_content_identity(account: AccountReadModel) -> CanonicalIdentity:
     return CanonicalIdentity(
         revision=account.view_revision,
         content_digest=_digest(

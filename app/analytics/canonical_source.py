@@ -695,6 +695,10 @@ class HistoryAnalyticsSource:
                 }
                 conversation["messages"].append(message)
                 conversation["last_message_at"] = message["sent_at"]
+            if token:
+                from app.analytics.identity import model_content_identity
+
+                account.source_digest = model_content_identity(account).content_digest
             return account
 
     def canonical_content_digest(self, creator_account_id: str) -> str | None:

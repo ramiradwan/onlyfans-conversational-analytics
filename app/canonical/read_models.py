@@ -11,3 +11,4 @@ class AccountReadModel:
     view_revision: int = 0
     conversations: dict[str, dict[str, Any]] = field(default_factory=dict)
     source_token: str | None = field(default=None, repr=False, compare=False)
+    source_digest: str | None = field(default=None, repr=False, compare=False)

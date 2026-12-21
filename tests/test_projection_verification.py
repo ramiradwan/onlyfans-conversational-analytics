@@ -432,7 +432,6 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
     from datetime import timedelta
 
     from app.analytics.factory import create_analytics_stores
-    from app.models.analytics import RebuildArtifact
 
     fixture = make_fixture(tmp_path, owned=True)
     store = fixture.stores.projections
@@ -443,7 +442,7 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path):
         creator = projection.creator_metrics.model_copy(update={"active_from": first + timedelta(days=1)})
         projection = projection.model_copy(update={"creator_metrics": creator})
         projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
-        store.replace_artifact(RebuildArtifact(projection=projection, nodes=original.nodes, edges=original.edges),
+        store.replace_artifact(original.model_copy(update={"projection": projection}),
             creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT), force=True)
         with store.database.read() as db:
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == 'graph'

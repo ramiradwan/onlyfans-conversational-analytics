@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -547,6 +548,13 @@ class RebuildArtifact(AnalyticsModel):
     projection: AnalyticsProjection
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+    # Build evidence is local to the handoff and outside the serialized graph.
+    _source_digest: str | None = PrivateAttr(default=None)
+
+    def __eq__(self, other):
+        if not isinstance(other, RebuildArtifact):
+            return NotImplemented
+        return (self.projection, self.nodes, self.edges) == (other.projection, other.nodes, other.edges)
 
 
 class CanonicalMessage(AnalyticsModel):

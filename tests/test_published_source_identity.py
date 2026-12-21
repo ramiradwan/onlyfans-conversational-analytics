@@ -56,3 +56,51 @@ def test_post_publication_edit_cannot_keep_the_old_identity(tmp_path, monkeypatc
         assert f.stores.projections.get(ACCOUNT) is None
     finally:
         cleanup(f)
+
+
+def _untracked_change(f, sql):
+    with f.repositories.database.transaction() as db:
+        def token():
+            return db.execute("SELECT token FROM analytics_source_tokens WHERE creator_account_id=?",
+                              (ACCOUNT,)).fetchone()[0]
+
+        before = token()
+        triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                              "AND tbl_name='account_messages' ORDER BY rowid").fetchall()
+        for name, _ in triggers:
+            db.execute(f'DROP TRIGGER "{name}"')
+        assert db.execute(sql).rowcount == 1
+        for _, ddl in triggers:
+            db.execute(ddl)
+        assert token() == before
+
+
+def _check_restart(tmp_path):
+    from tests.continuous_analytics_fixture import NOW
+    from tests.test_append_materialization_work import _reopen
+
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        assert reopened.stores.database.active_generation(ACCOUNT) is None
+    finally:
+        cleanup(reopened)
+
+
+@pytest.mark.parametrize("change", ["model", "database"])
+def test_caller_graph_rejects_altered_snapshot(tmp_path, change):
+    from app.analytics.sqlite_projection_store import ProjectionValidationError
+    from app.persistence.projection_activation import ProjectionActivationConflict
+
+    f = make_fixture(tmp_path, owned=True, conversations=1)
+    try:
+        model = f.source.account_read_model(ACCOUNT)
+        if change == "model":
+            model.conversations["chat-0"]["messages"][0]["text"] += "x"
+        with pytest.raises((ProjectionValidationError, ProjectionActivationConflict)):
+            artifact = f.pipeline._build(ACCOUNT, model, projection_generation=1)
+            if change == "database":
+                _untracked_change(f, "UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
+            f.stores.projections.replace_artifact(artifact, creator_account_id=ACCOUNT)
+        assert f.stores.database.active_generation(ACCOUNT) is None
+    finally:
+        cleanup(f)

@@ -713,8 +713,9 @@ class SQLiteAnalyticsProjectionStore:
         if generation_id is None:
             return None
         values = self._validate_persisted_generation(generation_id, materialize_graph=True)
-        return RebuildArtifact(projection=values["projection"],
-                               nodes=values["nodes"], edges=values["edges"])
+        artifact = RebuildArtifact(projection=values["projection"], nodes=values["nodes"], edges=values["edges"])
+        artifact._source_digest = values.get("graph_source_digest")
+        return artifact
 
     def replace(
         self,
@@ -874,7 +875,9 @@ class SQLiteAnalyticsProjectionStore:
                 same_content = False
         else:
             if projection.pipeline_revision != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
-                content = self.activation.graph_source_digest(creator_account_id)
+                content = artifact._source_digest or canonical_identity.content_digest
+                if self.activation.graph_source_digest(creator_account_id) != content:
+                    raise ProjectionActivationConflict("graph source content differs")
             safe_nodes, safe_edges = (safe_graph_records(artifact.nodes, artifact.edges)
                                       if _copy_graph else (artifact.nodes, artifact.edges))
             safe_artifact = RebuildArtifact(projection=projection, nodes=safe_nodes, edges=safe_edges)
@@ -1832,6 +1835,8 @@ class SQLiteAnalyticsProjectionStore:
                 if capture_publication:
                     values["publication"] = publication
                 verify_generation_values(generation, values)
+                if materialize_graph and generation["graph_layout"] == "graph":
+                    values["graph_source_digest"] = json.loads(generation["canonical_high_water_json"]).get("content_digest")
                 check()
                 if capture_startup is not None:
                     try:
@@ -2148,6 +2153,9 @@ class SQLiteAnalyticsProjectionStore:
             canonical_identity=identity,
         )
         if current is None:
+            return False
+        if (current._source_digest and hasattr(self.activation, "graph_source_digest")
+                and self.activation.graph_source_digest(creator_account_id) != current._source_digest):
             return False
         safe_nodes, safe_edges = safe_graph_records(artifact.nodes, artifact.edges)
         return (
