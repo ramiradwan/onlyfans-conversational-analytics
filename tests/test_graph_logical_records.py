@@ -147,6 +147,10 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
                         'fictional-message',1,?,0,?,?)""",
                         (account, key, chat, account if outbound else participant, text, at.isoformat(),
                          "outbound" if outbound else "inbound", ordinal, now, json.dumps(kind)))
+        if pipeline_type is FrozenGraphPipeline:
+            # The frozen byte signatures predate source tokens. Exercise the
+            # original content binding for both copies of this fixture.
+            db.execute("DELETE FROM analytics_source_tokens")
     source = HistoryAnalyticsSource(repositories.history)
     options = dict(activation=repositories.projection_activation, canonical_identity_reader=source.read_identity)
     path = directory / "analytics.sqlite3"
