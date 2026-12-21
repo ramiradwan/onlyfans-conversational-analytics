@@ -159,9 +159,7 @@ class AnalysisArtifact:
 
         if self.changes.components is not None:
             metrics = self.projection.conversation_metrics
-            if isinstance(metrics, CandidateMetrics):
-                return metrics.digest(self.projection, self.changes.components, check)
-            return projection_digest_from_components(self.projection, self.changes.components, check=check)
+            return metrics.digest(self.projection, self.changes.components, check)
         enrichments = (item.enrichment for fact in self.facts for item, _ in fact.rows)
         components = enrichment_digest_components(enrichments, check=check)
         return projection_digest_from_components(self.projection, components, check=check)
