@@ -164,6 +164,31 @@ test('only paired extensions in paused Full open a control session', async () =>
   assert.equal(unpaired.channels.filter((channel) => !channel.closed).length, 0);
 });
 
+test('paused Full reconnects after invalidation while an old control handshake is still pending', async () => {
+  const started = deferred(), release = deferred();
+  const h = harness({ beforeRpc: async (method, _params, channel) => {
+    if (method === 'agent.authenticate' && channel === h.channels[0]) {
+      started.resolve();
+      await release.promise;
+    }
+  } });
+  h.client.reportSurface(SURFACE);
+  const stale = h.client.ensureControl();
+  await started.promise;
+  h.client.invalidate();
+  assert.equal(h.channels[0].closed, true);
+  await h.client.ensureControl();
+  assert.equal(h.channels.length, 1, 'the replacement still observes the recovery budget');
+  h.advance(1_000);
+  await h.client.ensureControl();
+  assert.equal(h.channels.length, 2);
+  assert.equal(h.client.captureControlOwner(), 'desktop');
+  release.resolve();
+  await stale;
+  assert.equal(h.channels[1].closed, false);
+  assert.equal(h.client.captureControlOwner(), 'desktop');
+});
+
 test('a closed control session reconnects through the shared recovery budget', async () => {
   const h = harness();
   await h.client.ensureControl();

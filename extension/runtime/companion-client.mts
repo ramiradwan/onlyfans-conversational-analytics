@@ -325,11 +325,14 @@ export function createCompanionClient({
     return null;
   }
   let control: ControlSession | null = null;
-  let controlOpening: Promise<void> | null = null, controlRetryTimer: number | null = null;
+  let controlOpening: { promise: Promise<void>; controller: AbortController } | null = null;
+  let controlRetryTimer: number | null = null;
   function closeControl() {
     if (controlRetryTimer !== null) { timers.clearTimeout(controlRetryTimer); controlRetryTimer = null; }
     const wasReady = controlReady();
+    const opening = controlOpening; controlOpening = null;
     const current = control; control = null;
+    opening?.controller.abort();
     current?.controller.abort(); current?.channel.close();
     if (wasReady && !controlReady()) notifySurfaces();
   }
@@ -342,18 +345,18 @@ export function createCompanionClient({
   // storage, starts no runtime, and carries no activity.
   function ensureControl() {
     if (!allowsControl() || allowsFull?.()) { closeControl(); return Promise.resolve(); }
-    if (control || controlOpening || controlRetryTimer !== null) return controlOpening ?? Promise.resolve();
+    if (control || controlOpening || controlRetryTimer !== null) return controlOpening?.promise ?? Promise.resolve();
     const version = generation;
     const controller = new AbortController();
     const opening = (async () => {
       const pairingStore = await store();
       const saved = await pairingStore.status();
-      if (generation !== version || !allowsControl() || allowsFull()) return;
+      if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) return;
       pairingKnown(saved.paired);
       const accountId = saved.identity?.creator_account_id;
       if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
       await recovery.reserve();
-      const current = () => { if (generation !== version || !allowsControl() || allowsFull?.()) throw failure(); };
+      const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
       current();
       const snow = await loadSnow();
       const channel = await openChannel({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
@@ -380,16 +383,16 @@ export function createCompanionClient({
       await sendSurface();
     })().catch(async (error: unknown) => {
       controller.abort();
-      if (!allowsControl() || allowsFull?.() || generation !== version) return;
+      if (controlOpening?.controller !== controller || !allowsControl() || allowsFull() || generation !== version) return;
       const retry = error && typeof error === 'object' && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number'
         ? error.retryAfterMs : await recovery.retryAfterMs().catch(() => 60_000);
-      scheduleControl(retry);
+      if (controlOpening?.controller === controller) scheduleControl(retry);
     }).finally(() => {
-      if (controlOpening !== opening) return;
+      if (controlOpening?.controller !== controller) return;
       controlOpening = null;
       if (generation === version && offline === 'unreachable') notifySurfaces();
     });
-    controlOpening = opening;
+    controlOpening = { promise: opening, controller };
     return opening;
   }
   async function hasSavedPairing() {
