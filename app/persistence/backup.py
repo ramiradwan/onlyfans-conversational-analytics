@@ -886,7 +886,7 @@ def _witnesses(connection: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def _paired_witnesses_match(
-    canonical: BackupManifest, projections: BackupManifest
+    canonical: BackupManifest, projections: BackupManifest, connection: sqlite3.Connection
 ) -> bool:
     # The publication-epoch scheduler/capability identity is only readable
     # from the canonical connection (see _projections_high_water); a paired
@@ -923,12 +923,17 @@ def _paired_witnesses_match(
         for item in canonical.canonical_witnesses
     }
     for item in projections.high_water.get("active_generations", []):
-        identity = accounts.get(account_by_ref.get(item["account_ref"], ""))
-        if identity != {
-            "revision": item["canonical_revision"],
-            "content_digest": item["canonical_content_digest"],
-        }:
+        account = account_by_ref.get(item["account_ref"], "")
+        identity = accounts.get(account)
+        if not identity or identity["revision"] != item["canonical_revision"]:
             return False
+        if identity["content_digest"] != item["canonical_content_digest"]:
+            # The manifest covers all content. Token-bound generations additionally
+            # require a comparison with their selected rows on the detached copy.
+            from app.analytics.source_tokens import SourceTokens
+            token = SourceTokens().token(connection, account)
+            if token is None or token.identity.content_digest != item["canonical_content_digest"]:
+                return False
         key = (
             item["account_ref"],
             item["generation_id"],

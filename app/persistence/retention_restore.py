@@ -297,7 +297,7 @@ def _projection_retention_is_current(
     }
     for row in projection.execute(
         """
-        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision
+        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision,g.canonical_high_water_json
         FROM projection_generations g
         JOIN analytics_projections p
           ON p.generation_id=g.generation_id
@@ -325,6 +325,10 @@ def _projection_retention_is_current(
                 return False
             continue
         if not document.pipeline_revision.startswith(BOUNDED_PIPELINE_PREFIX):
+            return False
+        from app.analytics.query_facts import selection_matches
+        if (json.loads(row["canonical_high_water_json"]).get("source_rows") != 1
+                or not selection_matches(canonical, projection, account, row)):
             return False
         for item in document.message_enrichments:
             if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
@@ -524,7 +528,7 @@ def restore_backup_pair_with_deletion_barriers(
                     and projection_source is not None
                     and projection_target is not None
                     and projection_temporary is not None
-                    and _paired_witnesses_match(reconciled_manifest, projection_manifest)
+                    and _paired_witnesses_match(reconciled_manifest, projection_manifest, staged_canonical)
                 )
                 if compatible:
                     try:

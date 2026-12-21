@@ -134,7 +134,8 @@ def test_projection_restore_rejects_source_time_expired_generation(tmp_path: Pat
     assert projection_manifest is None and restored_canonical.exists() and not restored_projections.exists()
 
 
-def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("changed", [False, True])
+def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path, changed) -> None:
     source_dir = tmp_path / "source"
     repositories = _seed_account(source_dir / "canonical.sqlite3")
     stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
@@ -143,6 +144,15 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
         assert repositories.database is not None and stores.database is not None
         canonical_backup = tmp_path / "canonical.backup"
         projections_backup = tmp_path / "analytics.backup"
+        if changed:
+            with repositories.database.transaction() as db:
+                triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                                      "AND tbl_name='account_messages' ORDER BY rowid").fetchall()
+                for name, _ in triggers:
+                    db.execute(f'DROP TRIGGER "{name}"')
+                db.execute("UPDATE account_messages SET text=text||'x'")
+                for _, trigger in triggers:
+                    db.execute(trigger)
         backup_canonical_database(repositories.database, canonical_backup)
         expected_projection_manifest = backup_projections_database(stores.database, projections_backup)
     finally:
@@ -150,6 +160,9 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path) 
     restored_canonical = tmp_path / "restored" / "canonical.sqlite3"
     restored_projections = tmp_path / "restored" / "analytics.sqlite3"
     _, projection_manifest = restore_backup_pair_with_deletion_barriers(canonical_backup, restored_canonical, projections_backup=projections_backup, projections_destination=restored_projections, now=NOW)
+    if changed:
+        assert projection_manifest is None and not restored_projections.exists()
+        return
     assert projection_manifest == expected_projection_manifest
     restored_repositories = create_canonical_repositories("sqlite", canonical_path=restored_canonical)
     restored_stores, _ = _analytics(restored_repositories, restored_projections)
