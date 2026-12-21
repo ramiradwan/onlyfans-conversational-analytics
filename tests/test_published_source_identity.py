@@ -218,3 +218,18 @@ def test_missing_participant_is_distinct_from_placeholder(tmp_path):
             assert role == "participant"
     finally:
         cleanup(reopened)
+
+
+@pytest.mark.parametrize("path", ["restart", "recovery", "restore"])
+def test_removal_time_is_part_of_the_publication(tmp_path, path):
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='m-0-0'")
+        _publish(f, path == "recovery")
+        _untracked_change(f, "UPDATE account_messages SET sent_at='2026-09-11T00:00:00+00:00' WHERE is_deleted=1")
+        if path == "restore":
+            return _check_backup_pair(f, tmp_path)
+    finally:
+        cleanup(f)
+    _check_restart(tmp_path)

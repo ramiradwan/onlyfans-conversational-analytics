@@ -73,8 +73,11 @@ def capture_questions(db, account, chat, check):
 
 def selection_matches(db, analytics, account, generation):
     """Compare the complete current selection with the exact publication window."""
+    from app.analytics.query_canonical import removals_match
     from app.analytics.source_coverage import AcquisitionCoverage
 
+    if not removals_match(db, account, json.loads(generation["canonical_high_water_json"])):
+        return False
     owner = generation["generation_id"]
     published = analytics.execute("""SELECT retention_cutoff,published,creator_account_id,basis
         FROM analysis_publications WHERE generation_id=?""", (owner,)).fetchone()

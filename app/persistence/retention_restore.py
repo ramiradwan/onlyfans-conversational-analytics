@@ -334,6 +334,11 @@ def _projection_retention_is_current(
                 return False
         elif watermark.get("content_digest") != identities[account]["content_digest"]:
             return False
+        elif watermark.get("cut"):
+            from app.analytics.query_canonical import removals_match
+
+            if not removals_match(canonical, account, watermark):
+                return False
         for item in document.message_enrichments:
             if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
                 return False

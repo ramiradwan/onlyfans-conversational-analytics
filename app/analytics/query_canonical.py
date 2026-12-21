@@ -191,6 +191,16 @@ def capture_removals(db, account):
             for chat, sent, removed in rows]
 
 
+def removals_match(db, account, watermark):
+    """Compare activity evidence including duplicate rows, independent of SQL order."""
+    from collections import Counter
+
+    recorded = watermark.get("removals", [])
+    return (isinstance(recorded, list)
+            and all(isinstance(row, list) and len(row) == 3 for row in recorded)
+            and Counter(map(tuple, recorded)) == Counter(capture_removals(db, account)))
+
+
 def retained_membership(analytics, generation, account, budget=None):
     """Check only the pinned conversation's source locators after a safety change."""
     from app.analytics.graph_analysis_facts import binary

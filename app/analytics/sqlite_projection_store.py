@@ -1405,7 +1405,7 @@ class SQLiteAnalyticsProjectionStore:
             return False
         if cut or watermark.get("source_rows") == 1:
             try:
-                from app.analytics.query_canonical import retained_membership
+                from app.analytics.query_canonical import removals_match, retained_membership
                 with self.activation.database.read_snapshot() as db, self.database.read() as analytics:
                     analytics.execute("BEGIN")
                     if cut:
@@ -1416,7 +1416,8 @@ class SQLiteAnalyticsProjectionStore:
                         from app.analytics.canonical_source import HistoryAnalyticsSource
 
                         actual = HistoryAnalyticsSource._untracked_identity(db, account)
-                        current = actual is not None and actual.content_digest == watermark.get("content_digest")
+                        current = (actual is not None and actual.content_digest == watermark.get("content_digest")
+                                   and removals_match(db, account, watermark))
                     elif row["graph_layout"] == "analysis":
                         from app.analytics.query_facts import selection_matches
 
