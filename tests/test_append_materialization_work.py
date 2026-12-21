@@ -13,6 +13,38 @@ from tests.test_dominant_append_reuse import dominant_fixture
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
+def test_update_detaches_metrics_without_recursive_copy(tmp_path, analytics_schema, monkeypatch):
+    from app.models.analytics import ConversationMetrics
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW)
+        copy = ConversationMetrics.model_copy
+        def shallow_only(self, **kwargs):
+            assert not kwargs.get("deep")
+            return copy(self, **kwargs)
+
+        monkeypatch.setattr(ConversationMetrics, "model_copy", shallow_only)
+        stage = f.stores.projections.stage_built_artifact
+        def verify(artifact, **kwargs):
+            parent = f.stores.projections._active_analysis[3]
+            for metric in artifact.projection.conversation_metrics:
+                old = parent.by_ref[metric.conversation_ref]
+                assert old is not metric
+                for field, value in vars(old).items():
+                    if isinstance(value, dict) or hasattr(value, "model_copy"):
+                        assert getattr(metric, field) is not value
+            return stage(artifact, **kwargs)
+
+        monkeypatch.setattr(f.stores.projections, "stage_built_artifact", verify)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+    finally:
+        cleanup(f)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (

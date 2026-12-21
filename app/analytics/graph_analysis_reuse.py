@@ -244,7 +244,7 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         check()
         chat = binary(ref)
         # A candidate exposes mutable models. Never lend it the verifier's headers.
-        metrics.append(by_ref[ref] if chat in replacements else by_ref[ref].model_copy(deep=True))
+        metrics.append(by_ref[ref] if chat in replacements else versions.detached_metrics(by_ref[ref]))
         if chat in replacements:
             plan.components.append(replacements[chat])
             plan.fingerprint.update(plan.payloads[chat])

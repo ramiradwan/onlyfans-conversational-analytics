@@ -307,6 +307,14 @@ def message_rows(db, generation, account, chat):
         (generation, account, chat))
 
 
+def detached_metrics(metric, **updates):
+    """Keep the verifier's mutable fields private, sharing only scalar values."""
+    return metric.model_copy(update={
+        **{key: value.copy() for key, value in vars(metric).items() if isinstance(value, dict)},
+        "provenance": metric.provenance.model_copy(), "window": metric.window.model_copy(), **updates,
+    })
+
+
 def _detached(item):
     # The builder must not be able to mutate the verifier's retained evidence.
     from types import SimpleNamespace
@@ -349,7 +357,7 @@ def read_conversation(db, generation, metric, descriptors, check, *, materialize
     if len(rows) != metric.message_count:
         raise ValueError("analysis_conversation_coverage_invalid")
     coverage = header["coverage"]
-    return AnalysisConversation(metric.model_copy(deep=True) if proof else metric, header["input_digest"], header["retention_cutoff"],
+    return AnalysisConversation(detached_metrics(metric) if proof else metric, header["input_digest"], header["retention_cutoff"],
         tuple(rows), questions=(json.loads(coverage), tuple(sources)) if coverage else None,
         chat=header["chat_key"], sources=tuple(sources), response_ticks=int(header["response_ticks"]))
 

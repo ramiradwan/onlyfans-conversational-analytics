@@ -145,7 +145,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     """Locate old inputs by their canonical evidence locator, new ones by source order."""
     from bisect import bisect_left, bisect_right
     from app.analytics.graph_analysis_order import key, splice
-    from app.analytics.graph_analysis_versions import message_keys
+    from app.analytics.graph_analysis_versions import detached_metrics, message_keys
 
     ref = binary(old.conversation_ref)
     order = parent.order.get(ref)
@@ -172,7 +172,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     if len(removed) == len(rows) and not inputs:
         return None
     sources = tuple(entry[2] for entry in inputs)
-    fact = AnalysisConversation(old.model_copy(deep=True, update={"unread_count": conversation.unread_count}),
+    fact = AnalysisConversation(detached_metrics(old, unread_count=conversation.unread_count),
         binary(snapshot.digests[chat]), timestamp(cutoff), (), (coverage, sources), chat, sources)
     additions = tuple(_analyze(pipeline.enrichment, account, conversation, inputs, fact,
                                cancellation, snapshot.question_db, check))
