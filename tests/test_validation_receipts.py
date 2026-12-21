@@ -298,7 +298,7 @@ def test_every_tracking_trigger_is_required(fixture):
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
             f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 50
+        assert len(names) == 53
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)
@@ -817,6 +817,14 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             if family != "metrics":
                 orphan = ",".join("zeroblob(32)" if name == "conversation_ref" else name for name in columns)
                 faults.append((None, f"INSERT INTO {table} ({fields}) SELECT {orphan} FROM {table}" + private + " LIMIT 1"))
+        if extra:
+            faults.extend([
+                ("analysis_minutes_immutable", "UPDATE analysis_minutes SET bucket=bucket||' '" + private),
+                ("analysis_minutes_immutable", "UPDATE analysis_minutes SET minute='2001-01-01T10:00'" + private),
+                ("analysis_minutes_delete_guard", "DELETE FROM analysis_minutes" + private),
+                (None, "INSERT INTO analysis_minutes SELECT creator_account_id,zeroblob(32),minute,"
+                 "valid_from,valid_to,bucket FROM analysis_minutes" + private),
+            ])
         for trigger, sql in faults:
             db.execute("SAVEPOINT damage")
             try:
@@ -843,7 +851,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
 
     monkeypatch.setattr(storage, "recompute_generation", investigate)
     result = f.pipeline.project_account(ACCOUNT)
-    assert checked == [34]
+    assert checked == [38 if extra else 34]
     cold_equal(f, result.artifact)
 
 

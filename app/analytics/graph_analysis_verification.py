@@ -208,7 +208,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
              and all(item.account_ref == account for item in metrics_rows), "analysis_metrics_binding_invalid")
     proof = isinstance(graph, delta.VerifiedGraph)
     if transition:
-        transition.prepare(graph, metrics_rows)
+        transition.prepare(db, graph, metrics_rows)
     else:
         graph.add([creator_node(account)], [], set())
     descriptors = descriptor_values(item.model_dump(mode="json") for item in projection.analyzers)
@@ -217,6 +217,8 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         graph.descriptors = descriptors
     legacy = "graph.relationship.v2" not in projection.pipeline_revision
     current = bound is not None
+    split = current and db.execute("PRAGMA user_version").fetchone()[0] >= 50
+    minute_count = 0
     results = None
     if (materialize_projection and current and "window_totals" in bound.keys()
             and bound["window_totals"] is not None):
@@ -231,6 +233,14 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                     WHERE r.creator_account_id=? AND r.valid_to IS NULL AND NOT EXISTS (
                         SELECT 1 FROM analysis_closures WHERE seq=? AND family=? AND row_id=r.row_id
                     ) LIMIT 1""", (account, bound["seq"], family)).fetchone()
+                _require(not uncovered, "analysis_incomplete_replacement")
+            if split:
+                uncovered = db.execute("""SELECT 1 FROM analysis_minutes m
+                    WHERE m.creator_account_id=? AND m.valid_to IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM analysis_minutes x WHERE x.creator_account_id=m.creator_account_id
+                        AND x.conversation_ref=m.conversation_ref AND x.minute=m.minute
+                        AND x.valid_from=? AND x.valid_to=x.valid_from
+                    ) LIMIT 1""", (account, bound["seq"])).fetchone()
                 _require(not uncovered, "analysis_incomplete_replacement")
         cutoff = instant(bound["retention_cutoff"])
         _require(published_cutoff(projection.pipeline_revision) in (None, cutoff), "analysis_cutoff_invalid")
@@ -339,8 +349,11 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                      account, metrics.conversation_ref, metrics.participant_ref, metrics.unread_count, metric_inputs,
                  ), "analysis_conversation_metrics_invalid")
         if current and "summary" in header.keys():
-            from app.analytics.summary_buckets import verify
-            verify(header["summary"], batches[0])
+            from app.analytics import summary_buckets
+            if split and (transition or header["summary"] == summary_buckets.MINUTES):
+                minute_count += summary_buckets.verify_minutes(db, header, batches[0])
+            else:
+                summary_buckets.verify(header["summary"], batches[0])
         components.append((metrics.conversation_ref, positions, digest.hexdigest()))
         if proof:
             graph.parts[chat] = components[-1], local
@@ -351,6 +364,10 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         for total, values in zip(confidence, local, strict=True):
             total.update(values)
     _require(block is None, "analysis_generation_coverage_invalid")
+    if split and not transition:
+        _require(db.execute("""SELECT count(*) FROM selected_analysis_minutes
+            WHERE generation_id=? AND creator_account_id=?""", (generation_id, account)).fetchone()[0]
+            == minute_count, "analysis_summary_invalid")
     if results is not None:
         _require(results.finish(bound) == (bound["window_totals"], bound["reply_index"]),
                  "analysis_publication_results_invalid")

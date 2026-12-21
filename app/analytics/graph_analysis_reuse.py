@@ -144,10 +144,10 @@ def _replace_graph(graph, parent, chat, old, new, check):
 
 def _apply_edit(parent, plan, confidence, graph, old, fact, edit):
     from app.analytics.graph_analysis_order import adjacent, message
-    from app.analytics.summary_buckets import encode
+    from app.analytics.summary_buckets import edited_minutes, prepare
 
     chat = binary(old.conversation_ref)
-    order = parent.order[chat].update(edit, encode)
+    order = parent.order[chat].update(edit)
     totals = versions._Totals(fact)
     pairs = [{}, {}]
     graph.remove(*header_records(old))
@@ -187,7 +187,12 @@ def _apply_edit(parent, plan, confidence, graph, old, fact, edit):
     header = (*versions.metadata(fact), str(order.ticks))
     plan.partial = True
     plan.closes.append(("metrics", (chat,)))
-    plan.metrics.append((*header, order.summary()))
+    if order.split:
+        plan.minute_edits.add(chat)
+        summary = edited_minutes(edit)
+    else:
+        summary = prepare((item.enrichment for item, _ in edit.after), len(edit.after))
+    plan.metrics.append((*header, summary))
     plan.payloads[chat] = versions.fact_payload(header, (sha256(order.inputs).digest(),))
     return fact, (old.conversation_ref, len(edit.after), sha256(order.outputs).hexdigest())
 

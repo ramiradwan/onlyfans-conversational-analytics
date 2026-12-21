@@ -153,6 +153,7 @@ class Changes:
     closes: list = field(default_factory=list)
     messages: list = field(default_factory=list)
     metrics: list = field(default_factory=list)
+    minute_edits: set = field(default_factory=set)
     edges: list = field(default_factory=list)
     ranks: Counter = field(default_factory=Counter)
     fingerprint: object = field(default_factory=sha256)
@@ -217,8 +218,9 @@ class Changes:
             if old:
                 self.closes.append(("metrics", (chat,)))
             if new:
-                from app.analytics.summary_buckets import encode
-                self.metrics.append((*header, encode(item.enrichment for item, _ in new.rows)))
+                from app.analytics.summary_buckets import prepare
+                summary = prepare((item.enrichment for item, _ in new.rows), len(new.rows))
+                self.metrics.append((*header, summary))
 
     def change_pair(self, account, chat, ref, old_left, old, left, item):
         delta = 0
@@ -481,10 +483,17 @@ def write_versions(writer, conversations, plan, check, stats):
                 diff += old[1]
             if diff:
                 db.execute("INSERT INTO analysis_ranks VALUES (NULL,?,?,?,?,?,?,?)", (account, seq, seq, *key, diff))
-        summaries = db.execute("PRAGMA user_version").fetchone()[0] >= 47
+        from app.analytics.summary_buckets import MINUTES, stage_minutes
+
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= 50:
+            stage_minutes(db, account, seq, plan, replace_all, check)
         for header in _maintained_metrics(db, account, generation, seq, plan):
             check()
-            if summaries:
+            if version >= 47:
+                if isinstance(header[-1], dict):
+                    summary = MINUTES if version >= 50 else "[" + ",".join(header[-1].values()) + "]"
+                    header = (*header[:-1], summary)
                 db.execute("INSERT INTO analysis_metrics VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (account, seq, seq, *header))
             else:

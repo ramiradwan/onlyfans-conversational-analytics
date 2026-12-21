@@ -1,12 +1,12 @@
 """Ordered inputs retained by the verifier for edits within a long conversation."""
 
-from bisect import bisect_left, bisect_right, insort
+from bisect import bisect_left, insort
 from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 import json
 
-from app.analytics.graph_analysis_facts import binary, fact_payload, timestamp
+from app.analytics.graph_analysis_facts import binary, fact_payload
 from app.analytics.graph_digest import _json
 from app.analytics.metrics import conversation_totals
 
@@ -141,29 +141,17 @@ class Order:
     silences: tuple
     delays: tuple
     ticks: int
-    minutes: dict
+    split: bool
 
-    def update(self, edit, encode, *, leaves=None):
+    def update(self, edit, *, leaves=None):
         old, new = edit.before, edit.after
         locations = self.locations.copy()
-        changed = set()
         for i in edit.removed:
             locations.pop(locator(old[i]))
-            changed.add(minute(old[i]))
         for i in edit.inserted:
             if locator(new[i]) in locations:
                 raise ValueError("analysis_duplicate_locator")
             locations[locator(new[i])] = key(new[i])
-            changed.add(minute(new[i]))
-        minutes = self.minutes.copy()
-        for when in changed:
-            start = bisect_left(new, when, key=minute)
-            end = bisect_right(new, when, key=minute)
-            label = timestamp(when)[:16]
-            if start == end:
-                minutes.pop(label)
-            else:
-                minutes[label] = encode(message(new, i) for i in range(start, end))[1:-1]
 
         replies = list(edit.patch(self.replies, lambda _: 0.0))
         silences, delays = list(self.silences), list(self.delays)
@@ -189,10 +177,7 @@ class Order:
                       edit.patch(self.outputs, lambda i: output_leaf(new[i]), 32))
         return Order(locations, *leaves,
                      edit.patch(self.scores, lambda i: message(new, i).sentiment.score),
-                     tuple(replies), tuple(silences), tuple(delays), ticks, minutes)
-
-    def summary(self):
-        return "[" + ",".join(self.minutes[k] for k in sorted(self.minutes)) + "]"
+                     tuple(replies), tuple(silences), tuple(delays), ticks, self.split)
 
     def middle(self):
         n = len(self.delays)
@@ -225,8 +210,7 @@ def remember(graph, chat, header, inputs, outputs):
         replies.append(delay(left, right))
         if left.direction.value == "inbound" and right.direction.value == "outbound":
             delays.append(elapsed)
-    minutes = {b[0][:16]: json.dumps(b, sort_keys=True, separators=(",", ":"))
-               for b in json.loads(header["summary"])}
+    from app.analytics.summary_buckets import MINUTES
     graph.order[chat] = Order(locations, bytes(inputs), bytes(outputs),
         tuple(item.enrichment.sentiment.score for item, _ in rows), tuple(replies),
-        tuple(sorted(silences)), tuple(sorted(delays)), sum(delays), minutes)
+        tuple(sorted(silences)), tuple(sorted(delays)), sum(delays), header["summary"] == MINUTES)

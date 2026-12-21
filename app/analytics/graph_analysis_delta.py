@@ -242,6 +242,7 @@ class Transition:
         self.closed = set()
         self.deleted = defaultdict(list)
         self.added = defaultdict(dict)
+        self.generation = owner["generation_id"]
         self.account = account = owner["creator_account_id"]
         seq = owner["seq"]
         for sign, rows in enumerate((closures(db, owner), (
@@ -276,6 +277,13 @@ class Transition:
                         self.closed.add(row["row_id"])
                         self.deleted[chat].append(row)
                         self.removed.add(key[0])
+        self.minutes = defaultdict(dict)
+        self.split = db.execute("PRAGMA user_version").fetchone()[0] >= 50
+        if self.split:
+            for chat, minute, value in db.execute("""SELECT conversation_ref,minute,bucket
+                    FROM analysis_minutes WHERE valid_from=? AND valid_to=?""", (seq, seq)):
+                require(chat in self.metric_rows, "analysis_summary_invalid")
+                self.minutes[chat][minute] = value
         self.expected_links = [set(), set()]
         self.expected_ranks = [Counter(), Counter()]
         self.pairs = [set(), set()]
@@ -302,7 +310,7 @@ class Transition:
         metrics = [selected[key] for key in sorted(selected)]
         return header.model_copy(update={"conversation_metrics": metrics})
 
-    def prepare(self, graph, metrics):
+    def prepare(self, db, graph, metrics):
         self.new = {binary(m.conversation_ref): m for m in metrics}
         require(self.touched <= self.old.keys() | self.new.keys(), "analysis_generation_coverage_invalid")
         self.participants = set()
@@ -328,6 +336,10 @@ class Transition:
                 require(not self.added[chat] and all(binary(m.message_ref) in self.removed for m in messages),
                         "analysis_generation_coverage_invalid")
                 self._remove_messages(graph, old, previous, set())
+                if self.split:
+                    require(not db.execute("""SELECT 1 FROM selected_analysis_minutes WHERE generation_id=?
+                        AND creator_account_id=? AND conversation_ref=? LIMIT 1""",
+                        (self.generation, self.account, chat)).fetchone(), "analysis_summary_invalid")
         # A participant bridge can end in an otherwise untouched conversation.
         timelines = []
         for rows in (self.parent.metrics, metrics):
@@ -360,7 +372,7 @@ class Transition:
     def check_edit(self, db, metric, header, graph, cutoff, descriptors, check, decode, routes):
         """Reconstruct cuts from live SQL closures and private inserts, never from a candidate."""
         from app.analytics.graph_analysis_order import MIN_ROWS, adjacent, key, message
-        from app.analytics.summary_buckets import verified_summary
+        from app.analytics import summary_buckets
 
         chat = binary(metric.conversation_ref)
         parent = self.parent.order[chat]
@@ -383,8 +395,17 @@ class Transition:
         edit, leaves = _replay(previous, removed, incoming, parent, check)
         require(len(edit.after) == metric.message_count and message(edit.after, 0).sent_at > cutoff,
                 "analysis_generation_coverage_invalid")
-        order = parent.update(edit, verified_summary, leaves=leaves)
-        require(header["summary"] == order.summary(), "analysis_summary_invalid")
+        order = parent.update(edit, leaves=leaves)
+        if parent.split:
+            summary_buckets.verify_edit(header, edit.after, self.deleted[chat], self.added[chat].values(),
+                                        self.minutes[chat])
+        else:
+            messages = [item.enrichment for item, _ in edit.after]
+            if self.split:
+                summary_buckets.verify_minutes(db, header, messages)
+                order = replace(order, split=header["summary"] == summary_buckets.MINUTES)
+            else:
+                summary_buckets.verify(header["summary"], messages)
         old = self.old[chat]
         local = tuple(c.copy() for c in self.parent.parts[chat][1])
         counts = Counter({name: getattr(old, name) for name in (

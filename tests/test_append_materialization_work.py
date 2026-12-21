@@ -972,13 +972,14 @@ def test_fractional_utc_order_matches_rebuild(ingestion_store, append):
         _assert_bindings(f)
 
 
-@pytest.mark.parametrize("family", ["messages", "relationships", "metrics", "ranks"])
+@pytest.mark.parametrize("family", ["messages", "relationships", "metrics", "ranks", "minutes"])
 def test_empty_basis_cannot_publish_unclosed_rows(tmp_path, analytics_schema, monkeypatch, family):
     from datetime import timedelta
     from app.persistence.database import _TrackedConnection
     from tests.continuous_analytics_fixture import make_fixture
 
-    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema)
+    size = 68 if family == "minutes" else 2
+    f = make_fixture(tmp_path, conversations=1, messages=size, schema=analytics_schema)
     try:
         f.pipeline.project_account(ACCOUNT)
         pinned = f.pipeline.build_candidate(ACCOUNT, force=True)
@@ -986,11 +987,14 @@ def test_empty_basis_cannot_publish_unclosed_rows(tmp_path, analytics_schema, mo
             f.clock.now += timedelta(days=91)
             assert f.stores.projections.enforce_retention(ACCOUNT)
             with f.stores.database.read() as db:
-                assert db.execute("SELECT count(*) FROM analysis_messages WHERE valid_to IS NULL").fetchone()[0] == 2
+                assert db.execute("SELECT count(*) FROM analysis_messages WHERE valid_to IS NULL").fetchone()[0] == size
             execute = _TrackedConnection.execute
             omitted = []
 
             def omit_closure(db, sql, *args, **kwargs):
+                if family == "minutes" and not omitted and "INSERT INTO analysis_minutes VALUES (?,?,?,?,?,NULL)" in sql:
+                    omitted.append(True)
+                    return None
                 if f"INSERT INTO analysis_closures SELECT ?,?,row_id FROM analysis_{family}" in sql:
                     omitted.append(True)
                     sql += " AND 0"
@@ -1101,5 +1105,85 @@ def test_order_change_leaves_the_suffix_alone(tmp_path, analytics_schema, monkey
         assert all("source_ordinal" not in m.model_dump() for m in actual.projection.message_enrichments)
         _assert_canonical(f, actual)
         _assert_bindings(f)
+    finally:
+        cleanup(f)
+
+
+def test_long_summary_is_compact_and_partial_windows_match(tmp_path, analytics_schema):
+    from datetime import timedelta
+    from app.analytics import summary_buckets
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=96, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        for i in range(2):
+            with f.stores.database.read() as db:
+                raw, = db.execute("SELECT summary FROM analysis_metrics WHERE valid_to IS NULL").fetchone()
+                assert len(raw) < 100
+            def compare(projection, totals):
+                from app.analytics.graph_analysis_facts import binary
+                parent = f.stores.projections._active_analysis[3]
+                chat = binary(projection.conversation_metrics[0].conversation_ref)
+                expected = summary_buckets.verified_summary(item.enrichment for item, _ in parent.rows[chat])
+                for offset in (0, 15, 51):
+                    start = projection.window.start + timedelta(minutes=offset, microseconds=1)
+                    window = projection.window.model_copy(update={
+                        "start": start, "end": start + timedelta(minutes=30, seconds=17)})
+                    with f.stores.database.read() as db:
+                        generation, = db.execute("SELECT generation_id FROM analysis_publications "
+                                                 "WHERE published=1 ORDER BY seq DESC LIMIT 1").fetchone()
+                        assert totals(window) == summary_buckets.read(
+                            db, generation, ACCOUNT, [(chat, expected)], window)
+                return True
+            assert f.stores.projections.published_read(ACCOUNT, compare, summary=True)
+            with f.repositories.database.transaction() as db:
+                insert_message(db, "chat-0", f"extra-{i}", NOW - timedelta(days=8, minutes=-16, seconds=-19), 110+i)
+                advance(db)
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+            f.pipeline.publish_candidate(candidate)
+            cold_equal(f, candidate.artifact())
+    finally:
+        cleanup(f)
+
+
+def test_minute_versions_follow_publication_pins_and_erasure(tmp_path, analytics_schema):
+    from datetime import timedelta
+    from app.persistence import sqlite_api as sqlite3
+    from tests.continuous_analytics_fixture import make_fixture
+    from tests.test_analysis_facts import temporary_changes
+
+    f = make_fixture(tmp_path, conversations=1, messages=68, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.stores.database.read() as db:
+            first, = db.execute("SELECT generation_id FROM analysis_publications").fetchone()
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='m-0-0'")
+            insert_message(db, "chat-0", "extra", NOW - timedelta(days=8) + timedelta(seconds=75), 71)
+            advance(db)
+        candidate = f.pipeline.build_candidate(ACCOUNT)
+
+        def rows(db, generation):
+            return dict(db.execute("SELECT minute,bucket FROM selected_analysis_minutes WHERE generation_id=?",
+                                   (generation,)))
+
+        with f.stores.database.read() as db:
+            second, = db.execute("SELECT generation_id FROM analysis_publications WHERE published=0").fetchone()
+            before, after = rows(db, first), rows(db, second)
+            assert len(before) == 68 and len(after) == 67 and before != after
+            assert db.execute("SELECT count(*) FROM analysis_minutes WHERE valid_to=valid_from").fetchone()[0] == 2
+        f.pipeline.publish_candidate(candidate)
+        cold_equal(f, candidate.artifact())
+        with temporary_changes(f) as db:
+            assert rows(db, first) == before and rows(db, second) == after
+            with pytest.raises(sqlite3.IntegrityError, match="analysis_content_referenced"):
+                db.execute("DELETE FROM analysis_minutes")
+            db.execute("DELETE FROM projection_generations WHERE generation_id=?", (first,))
+            assert rows(db, second) == after
+            assert db.execute("SELECT count(*) FROM analysis_minutes").fetchone()[0] == 67
+            db.execute("UPDATE projection_generations SET status='retired' WHERE generation_id=?", (second,))
+            db.execute("DELETE FROM projection_generations WHERE generation_id=?", (second,))
+            assert not db.execute("SELECT 1 FROM analysis_minutes").fetchone()
     finally:
         cleanup(f)
