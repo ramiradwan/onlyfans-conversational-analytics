@@ -369,8 +369,8 @@ def build_creator_metrics(
     return build_creator_metrics_from_bound_values(account_ref(creator_account_id), conversations)
 
 
-def build_creator_metrics_from_bound_values(account, conversations):
-    ordered = sorted(conversations, key=lambda item: item.conversation_ref)
+def build_creator_metrics_from_bound_values(account, conversations, *, ordered_by_ref=False):
+    ordered = conversations if ordered_by_ref else sorted(conversations, key=lambda item: item.conversation_ref)
     message_count = sum(item.message_count for item in ordered)
     inbound = sum(item.inbound_message_count for item in ordered)
     outbound = sum(item.outbound_message_count for item in ordered)
@@ -426,7 +426,7 @@ def update_creator(parent, changed, replacements, by_ref):
         if ref not in removed:
             ends.append(when)
             break
-    return _creator(previous.account_ref, [by_ref[ref] for ref in sorted(by_ref)], len(participants),
+    return _creator(previous.account_ref, by_ref.values(), len(participants),
                     min(starts, default=None), max(ends, default=None), *counts, *(+v for v in distributions))
 
 

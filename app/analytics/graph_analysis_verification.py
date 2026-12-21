@@ -371,7 +371,8 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     if results is not None:
         _require(results.finish(bound) == (bound["window_totals"], bound["reply_index"]),
                  "analysis_publication_results_invalid")
-    creator = build_creator_metrics_from_bound_values(account, metrics_rows)
+    creator = build_creator_metrics_from_bound_values(
+        account, graph.by_ref.values() if transition else metrics_rows, ordered_by_ref=bool(transition))
     _require(projection.creator_metrics == creator and projection.window == creator.window,
              "analysis_creator_metrics_invalid")
     count = creator.message_count
@@ -384,7 +385,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
                  "analysis_provenance_invalid")
 
     if proof:
-        _index_parent(graph, creator, confidence, metrics_rows)
+        _index_parent(graph, creator, confidence, metrics_rows, transition)
     if transition:
         return (projection, projection_digest_from_components(projection, components, check=check),
                 transition.finish(graph, bound))
@@ -419,12 +420,14 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     return projection, projection_digest, selection.digest()
 
 
-def _index_parent(graph, creator, confidence, metrics_rows):
+def _index_parent(graph, creator, confidence, metrics_rows, transition=None):
     graph.creator = creator
     graph.confidence = confidence
-    graph.by_ref = {m.conversation_ref: m for m in metrics_rows}
-    graph.timeline = sorted((m.participant_ref, m.started_at, m.conversation_ref) for m in metrics_rows)
     graph.participants = Counter(m.participant_ref for m in metrics_rows)
+    if transition:
+        return
+    graph.by_ref = dict(sorted((m.conversation_ref, m) for m in metrics_rows))
+    graph.timeline = sorted((m.participant_ref, m.started_at, m.conversation_ref) for m in metrics_rows)
     graph.ends = sorted((m.ended_at, m.conversation_ref) for m in metrics_rows)
     graph.starts = sorted((m.started_at, m.conversation_ref) for m in metrics_rows)
 

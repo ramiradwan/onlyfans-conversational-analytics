@@ -1187,3 +1187,40 @@ def test_minute_versions_follow_publication_pins_and_erasure(tmp_path, analytics
             assert not db.execute("SELECT 1 FROM analysis_minutes").fetchone()
     finally:
         cleanup(f)
+
+
+def test_update_defers_carried_metric_copies_and_reuses_order(tmp_path, analytics_schema, monkeypatch):
+    from app.analytics import graph_analysis_delta, graph_analysis_reuse, graph_analysis_versions
+    from app.analytics import graph_analysis_verification, metrics
+    from app.analytics.opaque_refs import conversation_ref
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=12, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW)
+            advance(db)
+        copies, sorts = [], []
+        detach = graph_analysis_versions.detached_metrics
+
+        def record(value):
+            copies.append(value.conversation_ref)
+            return detach(value)
+
+        def ordered(values, **kwargs):
+            result = sorted(values, **kwargs)
+            if len(result) == 12:
+                sorts.append(result)
+            return result
+
+        monkeypatch.setattr(graph_analysis_versions, "detached_metrics", record)
+        for module in (graph_analysis_reuse, graph_analysis_delta, graph_analysis_verification, metrics):
+            monkeypatch.setattr(module, "sorted", ordered, raising=False)
+        candidate = f.pipeline.build_candidate(ACCOUNT)
+        assert copies == [conversation_ref(ACCOUNT, 'chat-0')]
+        assert not sorts
+        f.pipeline.publish_candidate(candidate)
+        cold_equal(f, candidate.artifact())
+    finally:
+        cleanup(f)
