@@ -480,6 +480,27 @@ test('one draft generation can commit only one choice and only explicit Full req
   assert.equal((await f.command('full_presentation_intent', { scope_id, requested: false })).ok, false);
 });
 
+test('a toolbar request cannot reuse a workspace scope across deletion', async () => {
+  const saved = await savedFixture();
+  const previous = saved.local[stateKey].record.draft_scope;
+  const reading = Promise.withResolvers(), release = Promise.withResolvers();
+  const f = fixture({ saved, read: async state => {
+    reading.resolve();
+    await release.promise;
+    return state.account;
+  } });
+  const opening = f.entry.open({ section: 'full' });
+  await reading.promise;
+  await f.entry.clearLocalData(() => f.chromeApi.storage.local.remove(Object.keys(f.local)));
+  release.resolve();
+  await assert.rejects(opening, /workspace_unavailable/);
+  assert.deepEqual(f.local, {});
+  assert.deepEqual(f.session, {});
+  await f.entry.open();
+  assert.notEqual(f.local[stateKey].record.draft_scope.scope_id, previous.scope_id);
+  assert.equal(f.local[stateKey].record.draft.choice, null);
+});
+
 test('a failed or unconfirmed draft write leaves no independent marker and can be retried', async () => {
   const f = fixture();
   await f.entry.open();

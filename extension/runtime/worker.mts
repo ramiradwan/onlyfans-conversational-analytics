@@ -163,7 +163,7 @@ export function startWorker(variant: WorkerVariant) {
     adapter: chromeAdapter,
     provisioningIdentityBridge,
     previewMetrics,
-    clearLocalData: () => clearExtensionLocalData(),
+    clearLocalData: () => onboarding.clearLocalData(clearExtensionLocalData),
     activeModeAuthorization: legalConsentAuthorization,
     captureScope,
     controlQueue,
@@ -213,9 +213,9 @@ export function startWorker(variant: WorkerVariant) {
     onForget: () => consentController.reconcile(),
   });
   companionClient.onRevoked(() => consentController.reconcile());
+  const onboarding = registerOnboardingWorkspace({ chromeApi: chrome, consentController, identityBridge: provisioningIdentityBridge });
   void consentController.initialize().catch(() => undefined);
 
-  const onboarding = registerOnboardingWorkspace({ chromeApi: chrome, consentController, identityBridge: provisioningIdentityBridge });
   retireSetupTransfer({ chromeApi: chrome });
   const openLegacySurface = createSurfaceOpener(chrome);
   const openSurface = (request: { surface: string; section?: string; presentation?: string }) => request.surface === 'setup' ? onboarding.open(request) : openLegacySurface(request);

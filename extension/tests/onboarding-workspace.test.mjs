@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { identityNavigation, tick } from '../test-fixtures/identity-navigation.mjs';
 import {
   createOnboardingWorkspace,
+  FULL_PRESENTATION_INTENT_KEY,
   WORKSPACE_RECORD_KEY,
   WORKSPACE_IDENTITY_KEY,
 } from '../runtime/onboarding-workspace.mts';
@@ -274,6 +275,56 @@ test('explicit Full presentation intent is not a draft or a grant and binds once
   });
   assert.equal(await restored.fullPresentationIntent('creator-a'), null);
   assert.equal(f.calls.filter(call => call[0] === 'create').length, 1);
+});
+
+test('identity reconciliation cannot restore an envelope removed after its initial read', async () => {
+  const f = fixture();
+  await f.open();
+  await f.workspace.saveDraft(f.sender(), {
+    generation: f.values[WORKSPACE_STATE_KEY].generation, scope_id: scope.scope_id, draft: checked, requested: true,
+  });
+  const { local } = f.chromeApi.storage;
+  const get = local.get;
+  local.get = async key => {
+    const result = await get(key);
+    if (key === FULL_PRESENTATION_INTENT_KEY) {
+      local.get = get;
+      await local.remove([WORKSPACE_STATE_KEY, FULL_PRESENTATION_INTENT_KEY]);
+    }
+    return result;
+  };
+  await assert.rejects(f.workspace.reconcileIdentity(identityA), /workspace_draft_stale/);
+  assert.deepEqual(f.values, {});
+});
+
+test('deletion waits for a pending storage write and rejects the next stale draft', async () => {
+  const f = fixture();
+  await f.open();
+  const { local } = f.chromeApi.storage;
+  const set = local.set;
+  const writing = Promise.withResolvers(), release = Promise.withResolvers();
+  const order = [];
+  local.set = async update => {
+    writing.resolve();
+    await release.promise;
+    await set(update);
+    order.push('save');
+  };
+  const change = { generation: f.values[WORKSPACE_STATE_KEY].generation,
+    scope_id: scope.scope_id, draft: checked, requested: true };
+  const saving = f.workspace.saveDraft(f.sender(), change);
+  await writing.promise;
+  const deleting = f.workspace.clearLocalData(async (...args) => {
+    assert.deepEqual(args, [], 'storage cleanup receives no previous workspace result');
+    order.push('delete');
+    await local.remove(Object.keys(f.values));
+  });
+  const rejected = assert.rejects(f.workspace.saveDraft(f.sender(), change), /workspace_not_registered/);
+  release.resolve();
+  await Promise.all([saving, deleting, rejected]);
+  assert.deepEqual(order, ['save', 'delete']);
+  assert.deepEqual(f.values, {});
+  assert.equal(await f.workspace.fullPresentationIntent('creator-a'), null);
 });
 
 test('Full presentation intent survives absent page identity but not replacement or disclosure change', async () => {

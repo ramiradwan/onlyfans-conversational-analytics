@@ -68,7 +68,7 @@ function stableJson(value: unknown) {
 
 interface SaveOptions {
   accountDigest?: string | null;
-  expectedGeneration?: number;
+  expectedGeneration: number;
   intent?: PresentationIntent | null;
 }
 
@@ -105,9 +105,9 @@ export function createWorkspaceStore(storage: chrome.storage.StorageArea, now: (
     return state;
   }
 
-  async function save(record: WorkspaceRecord, { expectedGeneration, accountDigest, intent }: SaveOptions = {}) {
+  async function save(record: WorkspaceRecord, { expectedGeneration, accountDigest, intent }: SaveOptions) {
     const previous = await read();
-    if (expectedGeneration !== undefined && expectedGeneration !== previous.generation) throw Error('workspace_draft_stale');
+    if (expectedGeneration !== previous.generation) throw Error('workspace_draft_stale');
     const identity: Identity = {
       version: 1, journey_id: record.journey_id, ...record.draft_scope,
       account_digest: accountDigest === undefined ? previous.identity?.account_digest ?? null : accountDigest,

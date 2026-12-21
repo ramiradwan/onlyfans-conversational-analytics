@@ -65,6 +65,9 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
   }
 
   return Object.freeze({
+    // Never enter the consent queue here. Startup recovery may already own it.
+    // Include the cleaner's storage enumeration and removal in one queue slot.
+    clearLocalData: (clear: () => Promise<unknown>) => serialize(() => clear()),
     read: () => serialize(readRecord),
     // A snapshot acquires the same queue slot as draft, scope and identity changes.
     snapshot: <T,>(sender: Sender, project: (record: WorkspaceRecord, generation: number) => Promise<T>) =>
@@ -78,7 +81,7 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
     adoptBrowserTask: (request: unknown, canAdopt: () => boolean = () => false, authorize: Authorize = () => {}) => serialize(async () => {
       if (!exact(request, ['journey_id', 'draft_scope']) || !isId(request.journey_id)
         || !isDraftScope(request.draft_scope)) fail('workspace_reference_invalid');
-      const existing = await readRecord();
+      const { record: existing, generation } = await store.read();
       const rebind = existing?.journey_id !== request.journey_id;
       const launch = await tabs.pendingLaunch();
       const tab: unknown = (await chromeApi.storage.session.get(WORKSPACE_TAB_KEY))[WORKSPACE_TAB_KEY];
@@ -93,7 +96,7 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
         ...request.draft_scope, ...(existing ? { scope_id: crypto.randomUUID() } : {}),
       }) : existing;
       // The record commits first. Exact retries finish only stale marker cleanup.
-      if (rebind) await store.save(record, { intent: null });
+      if (rebind) await store.save(record, { expectedGeneration: generation, intent: null });
       await authorize();
       if (canAdopt() !== true) fail('task_changed');
       const retire = [...(retireLaunch ? [NATIVE_LAUNCH_KEY] : []), ...(retireTab ? [WORKSPACE_TAB_KEY] : [])];
@@ -117,10 +120,10 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
     }),
     refreshScope: (scope: DraftScope) => serialize(async () => {
       if (!isDraftScope(scope)) fail('workspace_scope_invalid');
-      const record = await readRecord();
+      const { record, generation } = await store.read();
       if (!record) return null;
       rotateScope(record, scope);
-      await store.save(record, { intent: null });
+      await store.save(record, { expectedGeneration: generation, intent: null });
       return record;
     }),
 
@@ -128,7 +131,7 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
       if (!exact(request, ['account_digest']) || (request.account_digest !== null && !isDigest(request.account_digest))) {
         fail('workspace_identity_invalid');
       }
-      const { record, identity: previous } = await store.read();
+      const { record, generation, identity: previous } = await store.read();
       if (!record) return null;
       if (previous?.account_digest === request.account_digest) return record;
       const intent = await readIntent(record);
@@ -139,7 +142,7 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
           && (previous?.account_digest == null || previous.account_digest === request.account_digest));
       rotateScope(record, { ...record.draft_scope, scope_id: crypto.randomUUID() });
       await store.save(record, {
-        accountDigest: request.account_digest,
+        expectedGeneration: generation, accountDigest: request.account_digest,
         intent: retainIntent ? {
           ...intent, draft_scope: { ...record.draft_scope },
           account_digest: intent.account_digest ?? request.account_digest,
@@ -152,13 +155,13 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
     resumeExisting: (request: unknown) => serialize(async () => {
       if (!exact(request, ['draft_scope', 'route']) || !isDraftScope(request.draft_scope)
         || request.route !== 'extension') fail('workspace_resume_invalid');
-      const existing = await readRecord();
+      const { record: existing, generation } = await store.read();
       const candidates = await tabs.registeredTabs();
       if (!existing && new Set(candidates.map(tab => tab.journeyId)).size > 1) fail('workspace_journey_conflict');
       const tab = existing ? candidates.find(item => item.journeyId === existing.journey_id) : candidates[0];
       if (!tab) return null;
       const record = existing ?? createRecord(tab.journeyId, request.draft_scope);
-      await store.save(record);
+      await store.save(record, { expectedGeneration: generation });
       await tabs.storeTab(tab, record.journey_id);
       await chromeApi.tabs.update(tab.id, { url: tabs.reference(record.journey_id) });
       return { journey_id: record.journey_id, tab_id: tab.id, route: record.route };
@@ -168,20 +171,20 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
       if (!exact(request, ['journey_id', 'route', 'explicit', 'draft_scope']) || request.explicit !== true
         || !isDraftScope(request.draft_scope)) fail('workspace_explicit_open_required');
       if (request.route !== 'extension' || !isId(request.journey_id)) fail('workspace_reference_invalid');
-      const existing = await readRecord();
+      const { record: existing, generation } = await store.read();
       if (existing && existing.journey_id !== request.journey_id) fail('workspace_journey_conflict');
       const tab = await tabs.liveTab(request.journey_id);
       const record = existing ?? createRecord(request.journey_id, request.draft_scope);
-      await store.save(record);
+      await store.save(record, { expectedGeneration: generation });
       const tab_id = await tabs.focus(tab, record.journey_id);
       return { journey_id: record.journey_id, tab_id, route: record.route };
     }),
 
     navigate: (sender: Sender, request: unknown) => serialize(async () => {
       if (!exact(request, ['route']) || request.route !== 'extension') fail('workspace_route_invalid');
-      const { record, tab } = await admitted(sender);
+      const { record, generation, tab } = await admitted(sender);
       await chromeApi.tabs.update(tab.id, { url: tabs.reference(record.journey_id) });
-      await store.save(record);
+      await store.save(record, { expectedGeneration: generation });
       return { journey_id: record.journey_id, tab_id: tab.id, route: record.route };
     }),
 
@@ -224,11 +227,11 @@ export function createOnboardingWorkspace({ chromeApi = globalThis.chrome, route
 
     resetDraftScope: (sender: Sender, request: unknown) => serialize(async () => {
       if (!exact(request, ['expected_scope_id', 'draft_scope']) || !isDraftScope(request.draft_scope)) fail('workspace_scope_invalid');
-      const { record } = await admitted(sender);
+      const { record, generation } = await admitted(sender);
       if (request.expected_scope_id !== record.draft_scope.scope_id
         || request.draft_scope.scope_id === record.draft_scope.scope_id) fail('workspace_draft_stale');
       rotateScope(record, request.draft_scope);
-      await store.save(record, { intent: null });
+      await store.save(record, { expectedGeneration: generation, intent: null });
       return { draft_scope: { ...record.draft_scope }, draft: { ...record.draft } };
     }),
   });

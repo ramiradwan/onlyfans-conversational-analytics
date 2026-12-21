@@ -18,7 +18,7 @@ type Sender = chrome.runtime.MessageSender;
 type Authorize = () => Promise<unknown> | void;
 interface EntryOptions {
   chromeApi: typeof chrome;
-  consentController: { initialize(): Promise<unknown> };
+  consentController: { initialize(): Promise<unknown>; readonly deletionPending?: boolean };
   identityBridge: Pick<ProvisioningIdentityBridge, 'onAccountChange' | 'presentedAccountId' | 'currentAccountId'>;
   routes?: WorkspaceOptions['routes'];
 }
@@ -38,27 +38,38 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
   const workspace = createOnboardingWorkspace({ chromeApi, routes });
   const browserTaskEntry = createBrowserTaskEntry({ storage: chromeApi.storage.session });
   let scopePromise: Promise<DraftScope> | null = null;
+  let deletionRevision = 0;
   let identityRevision = 0;
   let presentationRevision = 0;
   const identities = new SerialExecutor();
   const opens = new SerialExecutor();
+  // A toolbar click or desktop request may span several workspace operations.
+  // Never reuse a pre-deletion journey or scope to create the next workspace.
+  function requireCurrent(revision: number) {
+    if (revision !== deletionRevision || consentController.deletionPending) throw Error('workspace_unavailable');
+  }
+
   async function scope() {
     if (scopePromise) return scopePromise;
+    const revision = deletionRevision;
     scopePromise = (async () => {
       const record = await workspace.read();
       const bindings = legalReleaseBindings();
       const disclosure_bundle_id = await digest(JSON.stringify(isRecord(bindings) ? bindings.instruments ?? null : null));
       const current = { scope_id: record?.draft_scope.disclosure_bundle_id === disclosure_bundle_id
         ? record.draft_scope.scope_id : crypto.randomUUID(), disclosure_bundle_id };
+      requireCurrent(revision);
       if (record && record.draft_scope.disclosure_bundle_id !== disclosure_bundle_id) await workspace.refreshScope(current);
       return current;
-    })().finally(() => { scopePromise = null; });
+    })().finally(() => { if (revision === deletionRevision) scopePromise = null; });
     return scopePromise;
   }
 
   function reconcileAccount(expectedAccountId?: string) {
+    const beforeDeletion = deletionRevision;
     return identities.run(async () => {
       await consentController.initialize();
+      requireCurrent(beforeDeletion);
       for (;;) {
         const revision = identityRevision;
         const observed = await (identityBridge.presentedAccountId?.() ?? identityBridge.currentAccountId());
@@ -68,7 +79,9 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
         const account_digest = observed === null ? null : await accountDigest(observed);
         if (revision !== identityRevision) continue;
         await scope();
+        requireCurrent(beforeDeletion);
         const record = await workspace.reconcileIdentity({ account_digest });
+        requireCurrent(beforeDeletion);
         if (revision !== identityRevision) continue;
         if (expectedAccountId !== undefined) {
           if (observed !== expectedAccountId || await identityBridge.currentAccountId() !== expectedAccountId) throw Error('task_changed');
@@ -81,17 +94,21 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
   identityBridge.onAccountChange?.(() => { identityRevision++; void reconcileAccount().catch(() => undefined); });
 
   function open({ section = '' }: { section?: string } = {}) {
+    const revision = deletionRevision;
     return opens.run(async () => {
       let record = await reconcileAccount();
       const draft_scope = record?.draft_scope ?? await scope();
+      requireCurrent(revision);
       if (!record) {
         await workspace.resumeExisting({ draft_scope, route: 'extension' });
         record = await workspace.read();
       }
+      requireCurrent(revision);
       const result = await workspace.open({ journey_id: record?.journey_id ?? crypto.randomUUID(),
         route: 'extension', explicit: true, draft_scope });
       const current = await reconcileAccount();
       if (!current || current.journey_id !== result.journey_id) throw Error('task_changed');
+      requireCurrent(revision);
       if (['full', 'desktop'].includes(section)) await chromeApi.storage.session.set({
         [FULL_REVIEW_INTENT_KEY]: fullReviewIntent(current.journey_id, current.draft_scope),
       });
@@ -174,10 +191,21 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
   chromeApi.action?.onClicked?.addListener(() => { void open().catch(() => undefined); });
   chromeApi.runtime.onInstalled?.addListener(({ reason }) => {
     if (reason !== 'install') return;
-    void attachInstalledHelpers(chromeApi).then(attached => attached ? null
-      : reconcileAccount().then(scope).then(draft_scope => workspace.resumeExisting({ draft_scope, route: 'extension' }))).catch(() => undefined);
+    const revision = deletionRevision;
+    void attachInstalledHelpers(chromeApi).then(async attached => {
+      if (attached) return;
+      await reconcileAccount();
+      const draft_scope = await scope();
+      requireCurrent(revision);
+      await workspace.resumeExisting({ draft_scope, route: 'extension' });
+    }).catch(() => undefined);
   });
   return Object.freeze({ workspace, open,
+    clearLocalData(clear: () => Promise<unknown>) {
+      deletionRevision++;
+      scopePromise = null;
+      return workspace.clearLocalData(clear);
+    },
     async fullPresentationIntent(account: string) {
       // Refresh release scope without inspecting the OnlyFans page.
       await scope();
@@ -187,24 +215,33 @@ export function registerOnboardingWorkspace({ chromeApi, consentController, iden
       reconcile = true, expectedAccountId }: TaskOptions = {}) {
       // Without reconciliation this is a pure read. An identity change still reconciles through onAccountChange.
       if (!reconcile && (adopt || expectedAccountId !== undefined)) throw Error('task_changed');
+      const revision = deletionRevision;
       let record = reconcile ? await reconcileAccount(expectedAccountId) : await workspace.read();
       if (adopt) {
-        await workspace.adoptBrowserTask({ journey_id: journeyId, draft_scope: await scope() }, canAdopt, authorize);
+        const draft_scope = await scope();
+        requireCurrent(revision);
+        await workspace.adoptBrowserTask({ journey_id: journeyId, draft_scope }, canAdopt, authorize);
         record = await reconcileAccount(expectedAccountId);
       }
       if (record && record.journey_id !== journeyId) throw Error('task_changed');
-      return { record, draft_scope: record?.draft_scope ?? await scope() };
+      const draft_scope = record?.draft_scope ?? await scope();
+      requireCurrent(revision);
+      return { record, draft_scope };
     },
     closeBrowserTask(task: Task) { return browserTaskEntry.close(task); },
     async openBrowserTask(task: Task, draftScope: DraftScope, authorize: Authorize) {
+      const revision = deletionRevision;
       await authorize();
       const journeyId = task.journey_id;
       const record = await workspace.read();
       if (record && record.journey_id !== journeyId) throw Error('task_changed');
+      requireCurrent(revision);
       await workspace.open({ journey_id: journeyId, route: 'extension', explicit: true, draft_scope: record?.draft_scope ?? draftScope });
       const current = await reconcileAccount();
       if (!current || current.journey_id !== journeyId || !isSameDraftScope(current.draft_scope, draftScope)) throw Error('task_changed');
-      await browserTaskEntry.open(task, current.draft_scope, () => Promise.resolve(authorize()));
+      requireCurrent(revision);
+      await browserTaskEntry.open(task, current.draft_scope, async () => { await authorize(); requireCurrent(revision); });
+      requireCurrent(revision);
       await chromeApi.storage.session.set({ [FULL_REVIEW_INTENT_KEY]: fullReviewIntent(journeyId, current.draft_scope) });
     },
   });

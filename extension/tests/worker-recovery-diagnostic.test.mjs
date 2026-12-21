@@ -3,6 +3,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { workerEntries, workerFixture } from './worker-fixture.mjs';
+import { WORKSPACE_STATE_KEY } from '../contracts/browser.mts';
+import { FULL_PRESENTATION_INTENT_KEY, WORKSPACE_TAB_KEY } from '../runtime/onboarding-workspace.mts';
+import { DELETE_INTENT_KEY, deletionIntent } from '../runtime/deletion-state.mts';
 import { readCatchupMessageIds } from '../../tools/e2e-capture/lib/catchup-diagnostics.mjs';
 import { createExtensionStateWait } from '../../tools/e2e-capture/lib/wait-for-extension-state.mjs';
 import { readAgentDiagnosticSnapshot } from '../runtime/agent-diagnostic-snapshot.mts';
@@ -266,16 +269,48 @@ test('both worker entries ship the shared diagnostic reader and export the snaps
   }
 });
 
+async function fullReview({ worker, chrome }) {
+  const { tab_id } = await worker.onboarding.open();
+  const tab = await chrome.tabs.get(tab_id);
+  const sender = { id: chrome.runtime.id, tab, frameId: 0, url: tab.url };
+  const { record, generation } = await worker.onboarding.workspace.admit(sender);
+  const request = { generation, scope_id: record.draft_scope.scope_id, requested: true,
+    draft: { terms_checked: true, risk_checked: true, choice: { mode: 'full', stage: 'review' } } };
+  await worker.onboarding.workspace.saveDraft(sender, request);
+  return { sender, record, request };
+}
+
 for (const entry of workerEntries) {
+  test(`${entry} startup finishes pending deletion before admitting draft writes`, { timeout: 5000 }, async () => {
+    const local = {}, session = {};
+    const initial = await workerFixture(entry, { local, session });
+    const stale = await fullReview(initial);
+    assert.ok(local[FULL_PRESENTATION_INTENT_KEY]);
+    assert.ok(session[WORKSPACE_TAB_KEY]);
+
+    local[DELETE_INTENT_KEY] = deletionIntent();
+    const restarted = await workerFixture(entry, { local, session });
+    const { workspace } = restarted.worker.onboarding;
+    assert.equal(local[DELETE_INTENT_KEY], undefined);
+    assert.equal(local[WORKSPACE_STATE_KEY], undefined);
+    assert.equal(local[FULL_PRESENTATION_INTENT_KEY], undefined);
+    assert.equal(session[WORKSPACE_TAB_KEY], undefined);
+    await assert.rejects(workspace.saveDraft(stale.sender, stale.request), /workspace_not_registered/);
+    const fresh = await fullReview(restarted);
+    assert.notEqual(fresh.record.draft_scope.scope_id, stale.record.draft_scope.scope_id);
+    assert.ok(local[FULL_PRESENTATION_INTENT_KEY]);
+  });
+
   test(`${entry} reads Full intent for the requested account without changing capture`, async () => {
-    const { worker, observations } = await workerFixture(entry);
-    const intent = { journey_id: crypto.randomUUID(), request_id: crypto.randomUUID(), disclosure_bundle_id: 'a'.repeat(64) };
-    observations.intent = intent;
+    const fixture = await workerFixture(entry);
+    const { worker, observations } = fixture;
+    const { record } = await fullReview(fixture);
     const { readFullPresentationIntent, readCaptureControlStatus } = observations.companion;
-    assert.deepEqual(await readFullPresentationIntent('synthetic-creator'), intent);
-    observations.intent = null;
-    assert.equal(await readFullPresentationIntent('synthetic-creator'), null);
-    assert.deepEqual(observations.intentAccounts, ['synthetic-creator', 'synthetic-creator']);
+    const intent = await readFullPresentationIntent('synthetic-creator');
+    assert.equal(intent.journey_id, record.journey_id);
+    assert.equal(intent.disclosure_bundle_id, record.draft_scope.disclosure_bundle_id);
+    assert.equal(await readFullPresentationIntent('different-creator'), null);
+    assert.equal((await readFullPresentationIntent('synthetic-creator')).request_id, intent.request_id);
     assert.equal(await readCaptureControlStatus({ creator_account_id: 'synthetic-creator', pairing_id: 'pin' }), null);
     const snapshot = await worker.agentDiagnosticSnapshot();
     assert.equal(snapshot.consentMode, 'off');
