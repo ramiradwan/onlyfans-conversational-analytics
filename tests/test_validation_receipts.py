@@ -73,6 +73,82 @@ def test_advance_rejects_another_generations_coverage_and_receipt(fixture):
         assert results.advance(db, owner, transition, graph, projection, lambda: None) == expected
 
 
+def _remove_totals(db, generation, *, sealed):
+    from app.analytics.validation_receipt import generation_binding, publication_receipt, reply_proof
+
+    guard = db.execute("SELECT sql FROM sqlite_master WHERE name='analysis_results_once'").fetchone()[0]
+    db.execute("DROP TRIGGER analysis_results_once")
+    assert db.execute("""UPDATE analysis_publications SET window_totals=NULL
+        WHERE generation_id=? AND window_totals IS NOT NULL AND reply_index IS NOT NULL""", (generation,)).rowcount == 1
+    db.execute(guard)
+    if sealed:
+        # Simulate a receipt issued before validation required the result pair.
+        row = db.execute("SELECT * FROM projection_generations WHERE generation_id=?", (generation,)).fetchone()
+        raw = db.execute("SELECT reply_index FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()[0]
+        binding = generation_binding(dict(row, startup_receipt=None))
+        saved = publication_receipt(db, content_stamp(db), binding, reply_proof(raw))
+        assert saved
+        db.execute("UPDATE projection_generations SET startup_receipt=? WHERE generation_id=?", (saved, generation))
+
+
+@pytest.mark.parametrize("path", [
+    "activation", "startup", "sealed_startup", "projection", "question", "receipt", "replay",
+])
+def test_reply_index_without_totals_is_never_accepted(fixture, monkeypatch, path):
+    import time_machine
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.query_runtime import QuestionResources
+    from app.analytics.sqlite_projection_store import recompute_generation
+    from tests.test_analytics_evidence import policy
+
+    f = fixture
+    store = f.stores.projections
+    with time_machine.travel(f.clock.now, tick=False):
+        candidate = f.pipeline.build_candidate(ACCOUNT)
+        generation = candidate.staged_generation_id
+        if path not in ("activation", "receipt"):
+            published = f.pipeline.publish_candidate(candidate)
+            if path == "replay":
+                projection = published.artifact.projection
+    with store.database.transaction() as db:
+        _remove_totals(db, generation, sealed=path in ("sealed_startup", "question"))
+    if path == "activation":
+        with pytest.raises(ProjectionValidationError):
+            f.pipeline.publish_candidate(candidate)
+    elif path == "receipt":
+        from app.analytics.validation_receipt import capture_receipt
+
+        with store.database.read() as db, pytest.raises(ValueError, match="analysis_publication_results_invalid"):
+            capture_receipt(db, generation, verified_stamp=content_stamp(db))
+    elif path == "replay":
+        from app.analytics import publication_results
+
+        with store.database.read() as db:
+            owner = db.execute("SELECT * FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()
+            with pytest.raises(ValueError, match="analysis_publication_results_invalid"):
+                publication_results.verify(db, owner, projection, lambda: None)
+    elif path in ("startup", "sealed_startup"):
+        store.close()
+        reopened, _ = _restart(f, monkeypatch)
+        try:
+            with reopened.database.read() as db:
+                assert not db.execute("SELECT 1 FROM projection_generations WHERE status='active'").fetchone()
+        finally:
+            reopened.close()
+    elif path == "projection":
+        with store.database.read() as db, pytest.raises(ValueError, match="analysis_publication_results_invalid"):
+            recompute_generation(db, generation)
+    else:
+        resources = QuestionResources(f.source, f.pipeline, clock=lambda: f.clock.now)
+        plan = dict(question="no_later_creator_reply.v1", timezone="UTC", page_size=1,
+                    start=f.clock.now-timedelta(days=9), end=f.clock.now, cutoff=f.clock.now)
+        try:
+            with pytest.raises(ProjectionUnavailable):
+                resources.execute(policy(ACCOUNT), plan)
+        finally:
+            resources.close()
+
+
 def test_unchanged_candidate_uses_full_staging_check_once(fixture, monkeypatch):
     candidate = fixture.pipeline.build_candidate(ACCOUNT)
     assert candidate.staged_generation_id in fixture.stores.projections._validation_receipts.entries

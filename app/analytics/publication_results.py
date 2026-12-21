@@ -312,12 +312,21 @@ def advance(db, owner, transition, graph, projection, check):
     return _encode_totals(totals), index
 
 
+def has_results(owner):
+    """A missing pair permits legacy reads. A lone index violates the write contract."""
+    if owner["window_totals"] is not None:
+        return True
+    if owner["reply_index"] is not None:
+        raise ValueError("analysis_publication_results_invalid")
+    return False
+
+
 def verify(db, owner, projection, check):
     """Replay stored results from the independently checked intervals on full verification."""
     from app.analytics import summary_buckets
     from app.analytics.query_canonical import _published_chats
 
-    if owner["window_totals"] is None:
+    if not has_results(owner):
         return
     generation, account = owner["generation_id"], owner["creator_account_id"]
     summaries = db.execute("""SELECT conversation_ref,summary FROM selected_analysis_metrics

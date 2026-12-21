@@ -170,7 +170,8 @@ class QuestionReadLease:
             raise ProjectionUnavailable()
         generation = self.execute("""SELECT g.* FROM projection_generations g
             JOIN analysis_publications p USING(generation_id,creator_account_id)
-            WHERE p.seq=? AND p.published=1 AND g.status='active'""", (sequence,)).fetchone()
+            WHERE p.seq=? AND p.published=1 AND p.window_totals IS NOT NULL AND g.status='active'""",
+            (sequence,)).fetchone()
         if not generation or not matches_summary(self, generation, content_stamp(self)):
             raise ProjectionUnavailable()
         proof = generation["startup_receipt"][RECEIPT_HEADER:]

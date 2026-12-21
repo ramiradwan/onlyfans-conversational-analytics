@@ -107,7 +107,10 @@ def reply_proof(raw):
 def stored_reply_proof(db, generation):
     if db.execute("PRAGMA user_version").fetchone()[0] < 49:
         return b""
-    row = db.execute("SELECT reply_index FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()
+    row = db.execute("""SELECT reply_index,window_totals IS NULL FROM analysis_publications
+                        WHERE generation_id=?""", (generation,)).fetchone()
+    if row and row[0] is not None and row[1]:
+        raise ValueError("analysis_publication_results_invalid")
     return reply_proof(row[0]) if row else b""
 
 
