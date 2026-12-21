@@ -102,6 +102,13 @@ def main() -> None:
 
     from tests.continuous_analytics_fixture import ACCOUNT, NOW, OwnedGraphProjector
 
+    if '--append-after-open' in sys.argv:
+        from tests.continuous_analytics_fixture import advance, insert_message
+
+        with repositories.database.transaction() as db:
+            insert_message(db, 'chat-0', 'new', NOW, 20)
+            advance(db)
+
     if incremental and stage == 'collected':
         collect = store.collect_garbage
 

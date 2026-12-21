@@ -706,9 +706,6 @@ def publication_seed(tmp_path_factory, analytics_schema):
             db.execute("UPDATE account_messages SET winning_stream_epoch=3 WHERE message_id='m-0-0'")
             advance(db)
         old = f.pipeline.project_account(ACCOUNT).artifact
-        with f.repositories.database.transaction() as db:
-            insert_message(db, 'chat-0', 'new', NOW, 20)
-            advance(db)
     finally:
         cleanup(f)
     paths = (f.repositories.database.path, f.repositories.projection_database.path, f.stores.database.path)
@@ -727,7 +724,7 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
         copyfile(path, tmp_path / path.name)
     worker = Path(__file__).with_name('projection_crash_worker.py')
     result = subprocess.run([sys.executable, str(worker), point, str(tmp_path/'canonical.sqlite3'),
-        str(tmp_path/'analytics.sqlite3'), '--retained-analysis'], cwd=worker.parent.parent,
+        str(tmp_path/'analytics.sqlite3'), '--retained-analysis', '--append-after-open'], cwd=worker.parent.parent,
         timeout=30, check=False)
     assert result.returncode == 91
     for attempt in range(2):
@@ -750,6 +747,12 @@ def test_stop_and_reopen_row_selection_twice(tmp_path, point, publication_seed):
             if attempt:
                 assert visible is not None
             else:
+                if point in ("verification_receipt", "verification_retry"):
+                    # These interruptions precede the worker's first write.
+                    assert visible == old
+                    with f.repositories.database.transaction() as db:
+                        insert_message(db, 'chat-0', 'new', NOW, 20)
+                        advance(db)
                 f.pipeline.project_account(ACCOUNT)
             recovered = f.stores.projections.get_artifact(ACCOUNT)
             if visible is not None and visible != old:

@@ -1404,13 +1404,19 @@ class SQLiteAnalyticsProjectionStore:
                     analytics.execute("BEGIN")
                     check_published_cut(db, account, identity.revision, cut,
                         membership=retained_membership(analytics, row["generation_id"], account))
+                    current = True
                     if row["graph_layout"] == "analysis":
                         from app.analytics.query_facts import selection_matches
-                        if watermark.get("source_rows") != 1:
-                            return False
-                        if not selection_matches(db, analytics, account, row):
-                            return False
-            except (ProjectionUnavailable, ValueError, TypeError):
+
+                        current = watermark.get("source_rows") == 1 and selection_matches(db, analytics, account, row)
+                if not current:
+                    # An invalid source selection cannot substitute for checking
+                    # the persisted active generation on this start.
+                    if row["status"] == "active":
+                        self._validate_persisted_generation(row["generation_id"], materialize_projection=False)
+                    return False
+            except (ProjectionUnavailable, ProjectionValidationError, GraphReferentialIntegrityError,
+                    ValueError, TypeError):
                 return False
             return True
         if (row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION
