@@ -234,7 +234,7 @@
     {
       "id": "agent-runtime",
       "path_patterns": [
-        "extension/popup.*",
+        "extension/popup.css",
         "extension/setup.*",
         "extension/options.*",
         "extension/signing-helper.html",
@@ -258,6 +258,7 @@
         "extension/vendor/**",
         "extension/icons/**",
         "extension/extension-config.json",
+        "extension/desktop-download.json",
         "extension/package*.json",
         "extension/tests/**",
         "extension/qa/**",

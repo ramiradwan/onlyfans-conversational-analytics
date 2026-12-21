@@ -9,7 +9,7 @@ Conversation Analytics is a Chromium MV3 extension for creator-visible OnlyFans 
 - Collection is off until the user enables it and grants access to OnlyFans.
 - Preview mode records aggregate activity observations without storing message text or platform identifiers.
 - The persistent setup tab shows rolling seven-day metrics labelled “Observed in this browser.”
-- Preview can be paused and resumed in the extension. Connected Full analytics is paused and resumed in the desktop dashboard. Extension data and optional permissions can be deleted in extension settings.
+- Preview can be paused and resumed in the extension. The desktop dashboard controls Full analytics while connected. The workspace offers Full pause and resume only after the worker confirms the desktop is offline. Extension data and optional permissions can be deleted in extension settings.
 - The preview remains functional when the optional local analytics service is not installed.
 
 ## Optional local integration
@@ -41,10 +41,33 @@ The read-only worker advertises four configurable capture and history capabiliti
 
 Use Node 22.18 or a newer supported version. From this directory, install with `npm ci`. The tests import TypeScript modules directly. Use explicit `.mts` imports for new browser modules. The TypeScript compiler checks types and esbuild emits readable JavaScript with stable entry names.
 
-- `npm test` runs strict type checking, lint and the test suite. Remove each converted module from `qualification/legacy-sources.json`.
+- `npm test` runs strict type checking, lint and the test suite. It rejects untyped first-party browser code and checks that every production module belongs to the strict project.
 - `npm run check:architecture` checks import direction and cycles. Extension pages import message names from `contracts/browser.mts`. The worker decides which pages may send those messages.
-- `npm run build` checks the six entry graphs and produces the development artifact. `npm run audit` checks that artifact. The package audit inspects the ZIP contents.
+- `npm run build` checks all eight entry graphs and produces the development artifact. `npm run audit` checks that artifact. The package audit inspects the ZIP contents.
 - `npm run qualify:snapshot` checks reconstruction and bounded frame sizes with 100,000 synthetic messages. `node qualification/preview-writes.mjs` measures the storage traffic from five duplicate observations at the Preview limit.
+
+## Distribution and review
+
+Chrome and Edge use one archive. The toolbar opens the persistent setup workspace. Options opens settings and can return to setup. Both pages receive a single status and legal snapshot. Only the worker saves scoped draft changes and authorizes capture transitions.
+
+Use `npm run package:chrome --` with `--customer-release-config`, `--legal-release-bindings` and `--privacy-policy-url`. Public packaging also requires the desktop download URL in `desktop-download.json`. The build writes the ZIP and a separate `technical-review.json` to the output directory. The report lists each script's inputs, its execution environment, permission owners, data destinations, storage, dependencies and audit results. Its SHA-256 identifies the exact ZIP.
+
+For internal checks, `node build.mjs --package --qualification --review-report` accepts the same release inputs without requiring the desktop download URL. This creates a qualification candidate only. Archive audits never repack a ZIP. Output uses a fixed local ZIP timestamp and sorted file names.
+
+Use `npm run verify:release --` with the public inputs and `--chromium-min` and `--chromium-current` executable paths. Include `--edge` to run the same extracted package in a fresh headless Edge profile, including worker restart. Current Chromium exercises the toolbar. Chromium 132 and Edge check listener registration and the Options route. The verifier adds browser results to the report after checking the extension ID and archive digest. Promotion requires separate production acceptance evidence for the same archive and source revision.
+
+To reproduce the browser checks with synthetic data, start from a clean checkout after `npm ci`. Supply the executable paths for the three browsers. Choose a new report file outside the extension folder.
+
+```sh
+npm run verify:release -- \
+  --customer-release-config=tests/fixtures/customer-release.synthetic.json \
+  --legal-release-bindings=tests/fixtures/legal-instrument-bindings.synthetic.json \
+  --privacy-policy-url=https://legal-evidence.example.com/legal/privacy \
+  --chromium-min="$CHROME_132" --chromium-current="$CHROME_CURRENT" --edge="$EDGE" \
+  --qualification-report="$REPORT"
+```
+
+This mode runs headless, writes the report and discards the temporary package on success. It refuses acceptance evidence and cannot promote an archive.
 
 ## Security boundaries
 

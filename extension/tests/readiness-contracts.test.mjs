@@ -37,7 +37,7 @@ test('release extraction rejects traversal, Windows drive and stream paths, and 
     assert.throws(() => readArchiveEntries(zipSync({ [name]: bytes })), name);
   }
   assert.throws(() => readArchiveEntries(zipSync({ 'unexpected.js': bytes }), ['manifest.json']));
-  assert.throws(() => readArchiveEntries(zipSync({ 'manifest.json': bytes }), ['manifest.json', 'popup.js']));
+  assert.throws(() => readArchiveEntries(zipSync({ 'manifest.json': bytes }), ['manifest.json', 'setup.js']));
   // fflate's plain-object return must not hide entries through __proto__ assignment.
   const hidden = Buffer.from(zipSync({ '__prot0__': bytes, 'manifest.json': bytes }, { level: 0 }));
   let offset = 0;
@@ -48,7 +48,7 @@ test('release extraction rejects traversal, Windows drive and stream paths, and 
   assert.throws(() => readArchiveEntries(hidden), /decoder omitted an entry/);
 });
 
-test('popup smoke evidence cannot promote a release without exact-ZIP production acceptance', () => {
+test('workspace smoke evidence cannot promote a release without exact-ZIP production acceptance', () => {
   const expected = { artifactDigest: 'a'.repeat(64), sourceRevision: 'b'.repeat(40), currentMajor: 145 };
   const valid = {
     schema: 'ofca-extension-release-acceptance/v2', artifact_sha256: expected.artifactDigest,
