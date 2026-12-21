@@ -101,6 +101,41 @@ def test_unprepared_questions_check_live_identity_without_scanning(source_fixtur
     f.scan.assert_not_called()
 
 
+def test_saved_question_identity_uses_a_bounded_token_read(source_fixture):
+    from app.analytics.errors import CanonicalRevisionChanged
+    from app.analytics.query_identity import canonical_question_identity
+
+    budget = QuestionBudget(QuestionLimits(max_records=2))
+    expected = source_fixture.source.read_identity(ACCOUNT)
+    with source_fixture.repositories.database.read_snapshot() as db:
+        assert canonical_question_identity(db, ACCOUNT, expected.revision, budget) == expected
+        with pytest.raises(CanonicalRevisionChanged):
+            canonical_question_identity(db, ACCOUNT, expected.revision + 1, QuestionBudget(QuestionLimits()))
+    assert budget.records_examined == 2
+
+
+def test_question_trigger_checks_have_a_fixed_deadline(source_fixture):
+    source = source_fixture.source
+    with source_fixture.repositories.database.read() as db:
+        checks = []
+        db.set_trace_callback(lambda sql: checks.append(1) if "SELECT name,sql FROM sqlite_master" in sql else None)
+        first = source._tokens.token(db, ACCOUNT)
+        assert first and len(checks) == 1
+        source_fixture.now[0] = 59
+        assert source._tokens.token(db, ACCOUNT) == first
+        assert len(checks) == 1
+        source_fixture.now[0] = 60
+        assert source._tokens.token(db, ACCOUNT) == first
+        assert len(checks) == 2
+        db.execute("BEGIN")
+        db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
+        assert source._tokens.token(db, ACCOUNT) is None
+        assert len(checks) == 3
+        db.rollback()
+        assert source._tokens.token(db, ACCOUNT) == first
+        assert len(checks) == 4
+
+
 def test_preparation_is_account_scoped(source_fixture):
     f = source_fixture
     f.source.prepare_question_identity(ACCOUNT)
