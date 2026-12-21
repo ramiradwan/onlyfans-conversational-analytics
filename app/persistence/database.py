@@ -555,6 +555,7 @@ class LocalSQLite:
         self._connection_owner_token = object()
         self._private_observation_local = local()
         self._shared_read: ContextVar[list | None] = ContextVar("shared_read", default=None)
+        self._update_slot = ContextVar("update_slot", default=None)
         self.key_scope = key_scope or self.store_name
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -690,6 +691,36 @@ class LocalSQLite:
         _configure_connection_cipher(connection, self._encryption_key)
 
     @contextmanager
+    def update_connections(self):
+        """Share a handle between sequential operations of one synchronous update."""
+        slot = _ProcessingSlot(self)
+        slot.owner = current_thread()
+        token = self._update_slot.set(slot)
+        try:
+            yield
+        finally:
+            self._update_slot.reset(token)
+            slot.owner = None
+            slot.drain()
+
+    @contextmanager
+    def _operation_connection(self):
+        slot = self._update_slot.get()
+        db = slot.take() if slot is not None and slot.owner is current_thread() else None
+        if db is None:
+            with closing(self.connect()) as fresh:
+                yield fresh
+            return
+        failed = True
+        try:
+            yield db
+            if db.in_transaction:
+                db.rollback()
+            failed = False
+        finally:
+            slot.release(failed)
+
+    @contextmanager
     def shared_reads(self) -> Iterator[None]:
         """Within this block, reads on this thread and context reuse one connection.
 
@@ -718,19 +749,21 @@ class LocalSQLite:
         if holder is not None and holder[0] is not None and holder[1] == get_ident():
             yield holder[0]
             return
-        with closing(self.connect()) as connection:
+        with self._operation_connection() as connection:
             yield connection
 
     @contextmanager
     def read_snapshot(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
-        connection = self.connect(existing_only=True) if existing_only else self.connect()
-        with closing(connection):
+        with closing(self.connect(existing_only=True)) if existing_only else self._operation_connection() as connection:
             connection.execute("PRAGMA query_only=ON")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
                 raise SQLiteConfigurationError("SQLite query-only mode was refused")
             connection.execute("BEGIN")
             yield connection
+            if not existing_only and self._update_slot.get() is not None:
+                connection.rollback()
+                connection.execute("PRAGMA query_only=OFF")
 
     @contextmanager
     def transaction(self, *, immediate: bool = True, connections=None) -> Iterator[sqlite3.Connection]:
@@ -738,7 +771,7 @@ class LocalSQLite:
             with connections.operation(self, write=True, immediate=immediate) as operation:
                 yield operation
             return
-        with closing(self.connect()) as connection:
+        with self._operation_connection() as connection:
             with self._transaction(connection, immediate=immediate):
                 yield connection
 

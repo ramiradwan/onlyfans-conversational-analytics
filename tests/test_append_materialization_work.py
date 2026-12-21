@@ -65,6 +65,29 @@ def test_failed_stats_roll_back_message_versions(tmp_path, analytics_schema, mon
         cleanup(f)
 
 
+def test_update_reuses_connections_between_checks(tmp_path, analytics_schema, monkeypatch):
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW)
+        counts = Counter()
+        for store in (f.repositories.database, f.stores.database):
+            def counted(*args, original=store.connect, **kwargs):
+                counts[original.__self__] += 1
+                return original(*args, **kwargs)
+            monkeypatch.setattr(store, "connect", counted)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        # Build and publication can run independently. The pinned source read,
+        # graph writer and concurrent heartbeat each need a separate handle.
+        assert counts[f.repositories.database] == 3
+        assert counts[f.stores.database] == 4
+    finally:
+        cleanup(f)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (

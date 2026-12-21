@@ -115,7 +115,8 @@ class HistoryAnalyticsSource:
         if self.connection is not None:
             yield
             return
-        with self.history.database.read_snapshot() as db:
+        # Witness checks need the live head even while the build snapshot stays pinned.
+        with self.history.database.read_snapshot(existing_only=True) as db:
             self._question_scope_local.build = db
             try:
                 yield

@@ -1949,13 +1949,14 @@ class SQLiteGraphGenerationWriter:
         operation_error: BaseException | None = None
         started = False
         try:
-            self.refresh()
+            self._check_heartbeat()
+            self._write_connection = self.database.connect()
+            self._renew_on_connection(self._write_connection)
             with self._state_lock:
                 self._terminal_transition = False
             self._start_heartbeat()
             started = True
             self._check_heartbeat()
-            self._write_connection = self.database.connect()
             from app.analytics.database import GENERATION_WRITE_CACHE_KIB
             self._write_connection.execute(f"PRAGMA cache_size=-{GENERATION_WRITE_CACHE_KIB}")
             yield
