@@ -135,16 +135,26 @@ class AnalyticsQuestionService:
         now = utc_instant(self._clock())
         from app.analytics.query_publication import PublicationAdvanced
 
+        last = now
+
+        def checked_time():
+            nonlocal last
+            current = utc_instant(self._clock())
+            if current < last:
+                raise QuestionResultInvalid()
+            last = current
+            return current
+
         try:
-            return self._answer(account, plan, budget, now)
+            return self._answer(account, plan, budget, now, checked_time)
         except PublicationAdvanced:
             if not retry_advanced or plan.cursor:
                 raise
         # A first page may start again. Keep its deadline, cost and cutoff.
         budget.check()
-        return self._answer(account, plan, budget, now)
+        return self._answer(account, plan, budget, now, checked_time, retry=True)
 
-    def _answer(self, account, plan, budget, now):
+    def _answer(self, account, plan, budget, now, checked_time, *, retry=False):
         cursor = self._cursors.decode(plan.cursor) if plan.cursor else None
         cutoff = plan.cutoff or (cursor.cutoff if cursor else now)
         if plan.end > cutoff or cutoff > now:
@@ -167,10 +177,9 @@ class AnalyticsQuestionService:
             with self._reader.open(account, budget) as session:
                 budget.check()
                 snapshot = QuestionSnapshot.model_validate(session.snapshot)
-                # Activation can occur after the request cutoff, including on
-                # a retry. The acquired snapshot must already exist now.
-                acquired = utc_instant(self._clock())
-                if acquired < now:
+                # Only a replacement selected on retry may postdate the request.
+                acquired = checked_time()
+                if not retry and snapshot.derived_at > now:
                     raise QuestionResultInvalid()
                 self._check_snapshot(snapshot, account, acquired)
                 snapshot_digest = digest(snapshot.model_dump(mode="json"))
@@ -199,10 +208,8 @@ class AnalyticsQuestionService:
                 )
                 budget.check()
                 last = self._check_page(page, resolved, after, budget)
-                checked_at = utc_instant(self._clock())
+                checked_at = checked_time()
                 self._check_snapshot(snapshot, account, checked_at)
-                if checked_at < acquired:
-                    raise QuestionResultInvalid()
                 budget.check()
                 next_cursor = None
                 if page.has_more:
@@ -230,7 +237,7 @@ class AnalyticsQuestionService:
                     next_cursor=next_cursor,
                 )
             budget.check()
-            self._check_snapshot(snapshot, account, utc_instant(self._clock()))
+            self._check_snapshot(snapshot, account, checked_time())
             return result
         except AnalyticsError:
             raise
