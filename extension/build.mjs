@@ -433,7 +433,7 @@ export function auditBrowserGraph(output, inputNames) {
     const module = name.replace(/\.mts$/u, '');
     const allowed = name === entry || module === '../shared/browser-tasks/wire'
       || /^(?:capture|contracts|protocol|runtime|transport|ui)\/(?:[\w-]+\/)*[\w-]+$/u.test(module);
-    const excluded = EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
+    const excluded = worker && module.startsWith('ui/') || EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
       || /(?:^|\/)(?:qa|qualification|test-fixtures|tests|tools|vendor|node_modules)\//u.test(module);
     assert.ok(allowed && module !== name && !excluded, `${output} includes forbidden module: ${name}`);
     assert.ok(!modules.has(module), `${output} includes two sources for ${module}`);

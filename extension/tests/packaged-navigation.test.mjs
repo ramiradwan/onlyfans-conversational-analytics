@@ -3,7 +3,7 @@ import test from 'node:test';
 import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
-import { openCreatorAccount } from '../ui/actions.mts';
+import { openCreatorAccount } from '../runtime/creator-navigation.mts';
 
 for (const entry of workerEntries) {
   test(`${entry} shares one authentication instance with the browser task owner`, async () => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as presentation from '../ui/presentation.mts';
-import { openCreatorAccount } from '../ui/actions.mts';
+import { openCreatorAccount } from '../runtime/creator-navigation.mts';
 
 const model = () => ({ status: { consent: { mode: 'full' }, phase: 'full', reload_required: false,
   delivery: { transport_state: 'authenticated' } }, pairing: { state: 'paired' }, desktopRuntimeReachable: true,

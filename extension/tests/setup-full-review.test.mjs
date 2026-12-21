@@ -37,7 +37,8 @@ const stubs = {
   'dom.mts': `export const element=fixture.element, input=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
     export const renderLoading=()=>{},renderJourney=()=>{},renderReadiness=()=>{},renderLegalLinks=()=>{};
     export const createPageActions=()=>({busy:false,lock(){},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
-  'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{},openCreatorAccount=()=>{};',
+  'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{};',
+  'creator-navigation.mts': 'export const openCreatorAccount=()=>{};',
   'handoff.mts': 'export const createHandoffFinisher=()=>()=>{},returnToDesktop=()=>{};',
 };
 const bundle = await build({ entryPoints: [fileURLToPath(new URL('../setup.mts', import.meta.url))],

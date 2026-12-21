@@ -14,7 +14,8 @@ import type { ActiveMode } from './runtime/consent-state.mts';
 import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mts';
 import { hasModeAccess, manualPairingAction, canControlCapture } from './ui/presentation.mts';
 import { element, input, createPageActions } from './ui/dom.mts';
-import { requestAnalyticsAccess, transition, restoreAccess, openCreatorAccount } from './ui/actions.mts';
+import { requestAnalyticsAccess, transition, restoreAccess } from './ui/actions.mts';
+import { openCreatorAccount } from './runtime/creator-navigation.mts';
 import { createDesktopLaunch } from './ui/desktop-launch.mts';
 import { createSetupWorkspace, readSnapshot, sameAdmission } from './ui/setup-choice.mts';
 import {

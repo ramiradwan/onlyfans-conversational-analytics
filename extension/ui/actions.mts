@@ -35,29 +35,3 @@ export async function allowHistory(displayedRevision: string | null | undefined)
   const granted = await chrome.permissions.request({ permissions: ['webRequest'], origins: [ONLYFANS_ORIGIN_PATTERN] });
   if (!granted) throw new NoticeError('Message history access was not allowed.');
 }
-
-const creatorOpens = new WeakMap<typeof chrome, Promise<void>>();
-export function openCreatorAccount(chromeApi = globalThis.chrome) {
-  // All callers in one worker share a single query/create operation.
-  const current = creatorOpens.get(chromeApi);
-  if (current) return current;
-  const opening = focusOrOpenCreatorAccount(chromeApi).finally(() => {
-    if (creatorOpens.get(chromeApi) === opening) creatorOpens.delete(chromeApi);
-  });
-  creatorOpens.set(chromeApi, opening);
-  return opening;
-}
-
-async function focusOrOpenCreatorAccount(chromeApi: typeof chrome) {
-  let tabs;
-  try { tabs = await chromeApi.tabs.query({ url: [ONLYFANS_ORIGIN_PATTERN] }); } catch { return; }
-  const tab = tabs.find((candidate) => candidate.active === true) ?? tabs[0];
-  if (tab?.id !== undefined && Number.isInteger(tab.id)) {
-    try {
-      await chromeApi.tabs.update(tab.id, { active: true });
-      if (Number.isInteger(tab.windowId)) await chromeApi.windows?.update?.(tab.windowId, { focused: true });
-    } catch {}
-    return;
-  }
-  await chromeApi.tabs.create({ url: 'https://onlyfans.com/' });
-}

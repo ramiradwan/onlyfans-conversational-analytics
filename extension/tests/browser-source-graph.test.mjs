@@ -25,6 +25,9 @@ for (const [output, entry] of Object.entries(BROWSER_ENTRIES)) {
       'transport/agent-runtime-core.mts', 'transport/read-only-agent-runtime.mts', '../shared/browser-tasks/wire.mts'];
     const mandatory = [entry, ...(required[output] ?? [])];
     const inputs = [...mandatory, ...common];
+    if (output === 'background.js') {
+      assert.throws(() => auditBrowserGraph(output, [...inputs, 'ui/surface-client.mts']), /forbidden module/);
+    }
     const sources = auditBrowserGraph(output, inputs.map(name => name.replaceAll('/', '\\')));
     for (const name of [entry, ...common]) assert.ok(sources.includes(name), name);
 
