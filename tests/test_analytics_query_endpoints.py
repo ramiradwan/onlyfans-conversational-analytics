@@ -1088,7 +1088,9 @@ def test_budget_stopped_read_outside_an_sql_scope_raises_the_budget_error(lazy_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-async def test_question_reselects_after_append_with_one_budget(ready, monkeypatch):
+@pytest.mark.parametrize("advance_clock", [False, True])
+async def test_question_reselects_after_append_with_one_budget(ready, monkeypatch, advance_clock):
+    from app.analytics import sqlite_projection_store
     from app.analytics.query_reader import _QuestionSession
 
     with ready.stored.database.transaction() as db:
@@ -1096,16 +1098,22 @@ async def test_question_reselects_after_append_with_one_budget(ready, monkeypatc
     replacement = ready.pipeline.build_candidate(ACCOUNT)
     original = _QuestionSession.assert_current
     budgets = []
+    now = [NOW]
+    monkeypatch.setattr(ready.resources, "clock", lambda: now[0])
 
     def publish(session, snapshot, budget):
         budgets.append(budget)
         if len(budgets) == 1:
+            if advance_clock:
+                now[0] += timedelta(seconds=1)
+                monkeypatch.setattr(sqlite_projection_store, "_now", lambda: now[0])
             ready.pipeline.publish_candidate(replacement)
         original(session, snapshot, budget)
 
     monkeypatch.setattr(_QuestionSession, "assert_current", publish)
     _question_clock(monkeypatch)
-    newest = await insights_service.answer_question(policy(), plan())
+    newest = await insights_service.answer_question(policy(), plan(cutoff=None))
+    assert newest.question.cutoff == NOW
     assert newest.question.snapshot.source_revision == replacement.source_revision
     assert len(budgets) == 2 and budgets[0] is budgets[1]
 

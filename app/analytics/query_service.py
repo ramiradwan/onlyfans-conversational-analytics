@@ -140,7 +140,7 @@ class AnalyticsQuestionService:
         except PublicationAdvanced:
             if not retry_advanced or plan.cursor:
                 raise
-        # A first page may start again. Its time, cost and cutoff stay fixed.
+        # A first page may start again. Keep its deadline, cost and cutoff.
         budget.check()
         return self._answer(account, plan, budget, now)
 
@@ -167,7 +167,12 @@ class AnalyticsQuestionService:
             with self._reader.open(account, budget) as session:
                 budget.check()
                 snapshot = QuestionSnapshot.model_validate(session.snapshot)
-                self._check_snapshot(snapshot, account, now)
+                # Activation can occur after the request cutoff, including on
+                # a retry. The acquired snapshot must already exist now.
+                acquired = utc_instant(self._clock())
+                if acquired < now:
+                    raise QuestionResultInvalid()
+                self._check_snapshot(snapshot, account, acquired)
                 snapshot_digest = digest(snapshot.model_dump(mode="json"))
                 if cursor and (
                     cursor.snapshot_digest != snapshot_digest
@@ -175,7 +180,7 @@ class AnalyticsQuestionService:
                 ):
                     raise StaleQuestionCursor()
                 clean_plan = plan.model_copy(update={"cursor": None, "cutoff": cutoff})
-                retention_cutoff = historical_retention_cutoff(now)
+                retention_cutoff = historical_retention_cutoff(acquired)
                 projection_cutoff = getattr(session, "projection_cutoff", None)
                 if projection_cutoff is not None:
                     retention_cutoff = max(retention_cutoff, projection_cutoff)
@@ -196,7 +201,7 @@ class AnalyticsQuestionService:
                 last = self._check_page(page, resolved, after, budget)
                 checked_at = utc_instant(self._clock())
                 self._check_snapshot(snapshot, account, checked_at)
-                if checked_at < now:
+                if checked_at < acquired:
                     raise QuestionResultInvalid()
                 budget.check()
                 next_cursor = None
