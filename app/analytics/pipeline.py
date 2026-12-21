@@ -950,12 +950,10 @@ class AnalyticsPipeline:
         account: AccountReadModel,
         *,
         cancellation_check: CancellationCheck | None = None,
-        first_ordinal: int = 0,
     ) -> list[CanonicalConversation]:
         conversations = cls._canonical_conversations_inner(
             account,
             cancellation_check=cancellation_check,
-            first_ordinal=first_ordinal,
         )
         cutoff = _RETENTION_CUTOFF.get()
         if cutoff is None:
@@ -985,7 +983,6 @@ class AnalyticsPipeline:
         account: AccountReadModel,
         *,
         cancellation_check: CancellationCheck | None = None,
-        first_ordinal: int = 0,
     ) -> list[CanonicalConversation]:
         conversations: list[CanonicalConversation] = []
         for key in sorted(account.conversations):
@@ -1005,7 +1002,7 @@ class AnalyticsPipeline:
             source_ordinals = [
                 message.source_ordinal for message in normalized_messages
             ]
-            if sorted(source_ordinals) != list(range(first_ordinal, first_ordinal + len(normalized_messages))):
+            if sorted(source_ordinals) != list(range(len(normalized_messages))):
                 raise CanonicalStateInvalid()
             participant_messages = sorted(
                 (message for message in normalized_messages
