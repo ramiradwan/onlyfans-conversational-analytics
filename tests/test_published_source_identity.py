@@ -104,3 +104,21 @@ def test_caller_graph_rejects_altered_snapshot(tmp_path, change):
         assert f.stores.database.active_generation(ACCOUNT) is None
     finally:
         cleanup(f)
+
+
+def test_graph_with_cut_checks_content_on_restart(tmp_path):
+    f = make_fixture(tmp_path, owned=True, conversations=1)
+    try:
+        with f.source.build_snapshot():
+            snapshot = f.source.analytics_snapshot(ACCOUNT)
+            assert snapshot.identity_proof.cut
+            artifact = f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
+        options = dict(creator_account_id=ACCOUNT, canonical_identity=snapshot.identity,
+                       source_identity_proof=snapshot.identity_proof)
+        store = f.stores.projections
+        generation = store.stage_artifact(artifact, **options)
+        assert store.publish_generation(generation, **options)
+        _untracked_change(f, "UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
+    finally:
+        cleanup(f)
+    _check_restart(tmp_path)

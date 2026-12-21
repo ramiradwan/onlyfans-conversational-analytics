@@ -1408,7 +1408,12 @@ class SQLiteAnalyticsProjectionStore:
                     check_published_cut(db, account, identity.revision, cut,
                         membership=retained_membership(analytics, row["generation_id"], account))
                     current = True
-                    if row["graph_layout"] == "analysis":
+                    if row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION:
+                        from app.analytics.canonical_source import HistoryAnalyticsSource
+
+                        actual = HistoryAnalyticsSource._untracked_identity(db, account)
+                        current = actual is not None and actual.content_digest == watermark.get("content_digest")
+                    elif row["graph_layout"] == "analysis":
                         from app.analytics.query_facts import selection_matches
 
                         current = watermark.get("source_rows") == 1 and selection_matches(db, analytics, account, row)
