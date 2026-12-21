@@ -222,6 +222,12 @@ class Workload:
                         raise ValueError("fixture_snapshot_uncheckpointed_data")
                     sidecar.unlink()
 
+    def source_content_digest(self):
+        """Keep the sealed fixture's independent content check separate from its publication token."""
+        from app.analytics.canonical_source import HistoryAnalyticsSource
+        with self.f.repositories.database.read_snapshot() as db:
+            return HistoryAnalyticsSource._untracked_identity(db, self.account).content_digest
+
     def verify_prepared_reference(self, baseline):
         """Rescan unchanged source and stored content; do not rebuild the same oracle."""
         from tools.analytics_qualification_progress import VerificationTimer
@@ -240,8 +246,10 @@ class Workload:
                 revision = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
                                       (self.account,)).fetchone()[0]
                 identity, _, count = scan_identity(db, self.account, revision)
+                token = self.f.source.observed_token_in(db, self.account)
             if (revision != baseline["source_counts"]["revision"] or count != self.size
-                    or identity.content_digest != expected["canonical_content_digest"]):
+                    or identity.content_digest != baseline["verification"]["source_content_digest"]
+                    or token is None or token.identity.content_digest != expected["canonical_content_digest"]):
                 raise ValueError("prepared_reference_source_changed")
         with timer.phase("persisted_generation"):
             actual = store._validate_persisted_generation(row["generation_id"], materialize_projection=False)
