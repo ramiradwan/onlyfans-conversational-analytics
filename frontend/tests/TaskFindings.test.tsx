@@ -825,7 +825,9 @@ describe('TaskFindings', () => {
         expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
       } else {
         expect(analytics.getState().publication).toEqual(identity);
-        expect(screen.getByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
+        // The retry timer doesn't drive the account digest or the findings read.
+        vi.useRealTimers();
+        expect(await screen.findByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
       }
       await act(async () => { await analytics.getState().actions.refresh(); });
       expect(readPublication).toHaveBeenCalledTimes(2);
