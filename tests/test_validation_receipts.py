@@ -754,6 +754,25 @@ def test_transition_rederives_relationship_routes(fixture, monkeypatch, kind):
         fixture.pipeline.build_candidate(ACCOUNT)
 
 
+def test_summary_collects_conversation_fields_in_two_passes(fixture):
+    from app.services.insights_service import _analytics_update_from_projection
+
+    class CountedMetrics(list):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    projection = fixture.pipeline.project_account(ACCOUNT).artifact.projection
+    expected = _analytics_update_from_projection(projection, None, None)
+    metrics = CountedMetrics(projection.conversation_metrics)
+    assert metrics
+    counted = projection.model_copy(update={"conversation_metrics": metrics})
+    assert _analytics_update_from_projection(counted, None, None) == expected
+    assert metrics.passes <= 2
+
+
 def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixture, monkeypatch):
     from app.analytics import sqlite_projection_store as storage
     from app.analytics import graph_analysis_facts as facts
