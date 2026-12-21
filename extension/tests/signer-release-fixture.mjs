@@ -1,6 +1,6 @@
 import fixtureRule from './fixtures/packaged-signing-rule.json' with { type: 'json' };
 import { createChromeBrowserSigningProvider } from 'local-authenticated-read-connector/browser-signing';
-import { guardMainWorldDispatch } from '../transport/read-only-frozen-tab-guard.mjs';
+import { guardMainWorldDispatch } from '../transport/read-only-frozen-tab-guard.mts';
 
 export const EXPECTED_ID = '9001';
 export const TIMESTAMP = Date.parse('2026-09-11T12:00:00.000Z');

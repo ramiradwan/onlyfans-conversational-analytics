@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { scheduleIndexedDbRequests } from '../transport/indexeddb-transaction-scheduler.mjs';
+import { scheduleIndexedDbRequests } from '../transport/indexeddb-transaction-scheduler.mts';
 
 // Models the native transaction's active request-task window, not its data store.
 class NativeTransactionWindow extends EventTarget {

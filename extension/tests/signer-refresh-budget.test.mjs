@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { reserveSignerRecovery, SIGNER_REFRESH_BUDGET_KEY } from '../transport/signer-refresh-budget.mjs';
+import { reserveSignerRecovery, SIGNER_REFRESH_BUDGET_KEY } from '../transport/signer-refresh-budget.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 function harness(storage = new InMemoryIngestionStorage()) {

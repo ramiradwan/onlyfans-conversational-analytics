@@ -6,7 +6,7 @@ import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mts';
-import { reserveSignerRecovery } from '../transport/signer-refresh-budget.mjs';
+import { reserveSignerRecovery } from '../transport/signer-refresh-budget.mts';
 
 const realStorage = createReadOnlyIndexedDbIngestionStorage(indexedDB, {
   databaseName: 'synthetic-signer-worker-recovery', encryptionKey: TRAVERSAL_KEY,

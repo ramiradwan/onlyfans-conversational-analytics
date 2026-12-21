@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createObserverSigningProvider } from '../runtime/observer-signer.mjs';
 import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
 import { createLazyAccountSigner } from '../transport/agent-runtime-core.mts';
-import { SIGNER_REFRESH_BUDGET_KEY } from '../transport/signer-refresh-budget.mjs';
+import { SIGNER_REFRESH_BUDGET_KEY } from '../transport/signer-refresh-budget.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
 
