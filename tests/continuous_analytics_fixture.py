@@ -18,6 +18,12 @@ NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 ACCOUNT = 'synthetic-continuous-owner'
 
 
+def content_identity(source):
+    """Version-one job documents require the digest of the full canonical input."""
+    with source.history.database.read_snapshot() as db:
+        return source._untracked_identity(db, ACCOUNT)
+
+
 class RecordingSource(HistoryAnalyticsSource):
     def __init__(self, history):
         super().__init__(history)

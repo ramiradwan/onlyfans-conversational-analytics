@@ -35,7 +35,7 @@ from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.runtime_policy import AuthContext
 from app.security.text_analysis_policy import encode_run_context
 from tests import report_oracle
-from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
+from tests.continuous_analytics_fixture import ACCOUNT, content_identity, advance, cleanup, make_fixture
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_knowledge_contributions import data as contribution_data
 from tests.test_knowledge_contributions import historical_insert, write_legacy_fixture
@@ -2839,7 +2839,7 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
     component = profile.components[0]
     profile_bytes = canonical_bytes(profile)
     profile_digest, component_digest = profile.identity_digest(), component.identity_digest()
-    identity = source.read_identity(ACCOUNT)
+    identity = content_identity(source)
     for chunk in range(0, len(sources), 2_000):
         with repository.database.transaction() as db:
             messages = []

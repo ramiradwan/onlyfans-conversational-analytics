@@ -18,7 +18,7 @@ from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.runtime_policy import AuthContext
 from app.security.text_analysis_contract import canonical
 from app.security.text_analysis_policy import encode_run_context
-from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, insert_message, make_fixture
+from tests.continuous_analytics_fixture import ACCOUNT, content_identity, advance, cleanup, insert_message, make_fixture
 from tests.test_knowledge_contributions import data as contribution_data
 from tests.test_text_analysis_execution_authority import basis as authority_basis, CASES
 
@@ -507,7 +507,7 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
     with x.repo.database.transaction() as db:
         db.execute("""UPDATE account_messages SET lifecycle_origin='creator_import',lifecycle_started_at=?
                        WHERE creator_account_id=? AND message_id='m-0-0'""", (started.isoformat(), ACCOUNT))
-    identity = x.f.source.read_identity(ACCOUNT)
+    identity = content_identity(x.f.source)
     x.members = [member.model_copy(update={'source_revision': identity.revision}) for member in x.members]
     x.plan = x.plan.model_copy(update={'input': x.plan.input.model_copy(update={
         'canonical_revision': identity.revision,
