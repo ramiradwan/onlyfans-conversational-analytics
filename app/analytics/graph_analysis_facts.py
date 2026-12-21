@@ -510,9 +510,9 @@ def lookup_entries(nodes, edges):
                 yield family, selector, prefix(reference)
 
 
-def write_analysis(writer, conversations, config, check, changes):
+def write_analysis(writer, conversations, config, check, changes, *, stats):
     from app.analytics.graph_analysis_versions import write_versions
-    write_versions(writer, conversations, changes, check)
+    write_versions(writer, conversations, changes, check, stats)
 
 
 def descriptor_values(analyzers):

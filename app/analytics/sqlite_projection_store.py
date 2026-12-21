@@ -1013,16 +1013,19 @@ class SQLiteAnalyticsProjectionStore:
             lease_seconds=self.lease_seconds,
         )
         with writer.lease_session():
-            if analysis:
-                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check, artifact.changes)
-            else:
-                writer._replace_validated_records(safe_nodes, safe_edges)
-            writer.write_stats(
+            stats = dict(
                 source_revision=projection.source_revision,
                 node_count=projection.graph.node_count if analysis else len(safe_nodes),
                 edge_count=projection.graph.edge_count if analysis else len(safe_edges),
                 graph_digest=graph_digest,
             )
+            if analysis:
+                write_analysis(writer, artifact.facts, projection.pipeline_config_digest, check,
+                               artifact.changes, **({"stats": stats} if row_layout else {}))
+            else:
+                writer._replace_validated_records(safe_nodes, safe_edges)
+            if not row_layout:
+                writer.write_stats(**stats)
             self._checkpoint("built", generation_id)
             check_cancelled(cancellation_check)
             if analysis:

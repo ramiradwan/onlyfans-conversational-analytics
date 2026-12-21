@@ -7,7 +7,7 @@ from collections.abc import Collection
 from app.persistence import sqlite_api as sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -2091,8 +2091,12 @@ class SQLiteGraphGenerationWriter:
         node_count: int,
         edge_count: int,
         graph_digest: str,
+        transaction=None,
     ) -> None:
-        with self._owned_transaction() as connection:
+        if transaction is not None:
+            self._check_heartbeat()
+            self._renew_owned(transaction)
+        with nullcontext(transaction) if transaction is not None else self._owned_transaction() as connection:
             connection.execute(
                 """
                 INSERT INTO graph_partition_stats (

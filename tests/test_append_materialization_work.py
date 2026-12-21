@@ -45,6 +45,26 @@ def test_update_detaches_metrics_without_recursive_copy(tmp_path, analytics_sche
         cleanup(f)
 
 
+def test_failed_stats_roll_back_message_versions(tmp_path, analytics_schema, monkeypatch):
+    from app.persistence.database import _TrackedConnection
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        execute = _TrackedConnection.execute
+        def fail_stats(self, sql, *args):
+            if "INSERT INTO graph_partition_stats" in sql:
+                raise RuntimeError("stats_failure")
+            return execute(self, sql, *args)
+        monkeypatch.setattr(_TrackedConnection, "execute", fail_stats)
+        with pytest.raises(RuntimeError, match="stats_failure"):
+            f.pipeline.build_candidate(ACCOUNT)
+        with f.stores.database.read() as db:
+            assert db.execute("SELECT count(*) FROM analysis_messages").fetchone()[0] == 0
+    finally:
+        cleanup(f)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (

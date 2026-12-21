@@ -429,7 +429,7 @@ def _maintained_metrics(db, account, generation, seq, plan):
         yield header
 
 
-def write_versions(writer, conversations, plan, check):
+def write_versions(writer, conversations, plan, check, stats):
     account, generation = writer.partition_key, writer.generation_id
     with writer._owned_transaction() as db:
         parent = db.execute("""SELECT expected_active_generation_id FROM projection_generations
@@ -492,3 +492,4 @@ def write_versions(writer, conversations, plan, check):
                            (account, seq, seq, *header[:-1]))
         db.execute("UPDATE projection_generations SET analysis_selection_digest=? WHERE generation_id=?",
                    (plan.digest(generation, account), generation))
+        writer.write_stats(transaction=db, **stats)
