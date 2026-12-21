@@ -19,7 +19,7 @@ try {
   });
   await build({ stdin: { resolveDir: root, contents: `
     import { createCompanionClient } from './runtime/companion-client.mts';
-    import { registerSurfaceNavigation } from './runtime/ui-surfaces.mjs';
+    import { registerSurfaceNavigation } from './runtime/ui-surfaces.mts';
     registerSurfaceNavigation();
     const state = { cancelled: 0, receivedPair: 0, senders: [] };
     globalThis.popupQualificationState = () => structuredClone(state);

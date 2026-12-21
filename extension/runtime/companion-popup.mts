@@ -1,4 +1,4 @@
-import { uiSurface } from './ui-surfaces.mjs';
+import { uiSurface } from './ui-surfaces.mts';
 import { isReadinessRequest, READINESS_RESPONSE, type Readiness, type ReadinessResponse } from './surface-readiness.mts';
 
 import { PAIRING_PORT_NAME, type PairingState } from '../contracts/browser.mts';

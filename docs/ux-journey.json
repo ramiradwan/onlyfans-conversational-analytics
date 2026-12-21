@@ -50,7 +50,7 @@
         "extension/ui/presentation.mts",
         "extension/ui/surface-client.mts",
         "extension/ui/dom.mts",
-        "extension/runtime/ui-surfaces.mjs",
+        "extension/runtime/ui-surfaces.mts",
         "extension/runtime/onboarding-workspace.mts"
       ]
     },
@@ -62,7 +62,7 @@
         "extension/ui/presentation.mts",
         "extension/ui/surface-client.mts",
         "extension/ui/dom.mts",
-        "extension/runtime/ui-surfaces.mjs",
+        "extension/runtime/ui-surfaces.mts",
         "extension/ui/handoff.mts"
       ]
     },

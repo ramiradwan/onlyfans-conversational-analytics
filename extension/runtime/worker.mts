@@ -1,7 +1,7 @@
 import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
 import { createWorkerParameterOwner } from './signing-parameters.mts';
 import { openCreatorAccount } from '../ui/actions.mts';
-import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mjs';
+import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mts';
 import { registerDesktopPort } from './desktop-port.mts';
 import { tabChangeSource } from './tab-change-source.mts';
 import { createBrowserTaskOwner } from './browser-task-owner.mts';

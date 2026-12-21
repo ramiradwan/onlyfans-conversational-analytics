@@ -1,14 +1,34 @@
 import { workspaceAppLink } from '../runtime/onboarding-native-launch.mts';
 
-const identity = (record) => record && JSON.stringify([record.journey_id,
+import { isRecord } from '../contracts/values.mts';
+import type { WorkspaceScope } from '../contracts/workspace.mts';
+import type { Journey } from './presentation.mts';
+
+export type LaunchState = 'idle' | 'opening' | 'adopted' | 'unconfirmed';
+
+interface LaunchOptions {
+  workspace: () => WorkspaceScope | null;
+  prepare: () => Promise<unknown>;
+  dispatch: (url: string) => void;
+  changed: () => void;
+  setTimer?: typeof setTimeout;
+  clearTimer?: typeof clearTimeout;
+  fallbackMs?: number;
+}
+
+const identity = (record: WorkspaceScope | null) => record && JSON.stringify([record.journey_id,
   record.draft_scope?.scope_id, record.draft_scope?.disclosure_bundle_id]);
 /** Dispatch is an intent. Only the scoped browser-task acknowledgement confirms adoption. */
 export function createDesktopLaunch({ workspace, prepare, dispatch, changed,
-  setTimer = setTimeout, clearTimer = clearTimeout, fallbackMs = 12_000 }) {
-  let state = 'idle', scope = null, generation = 0, timer = null, adopted = false;
-  const publish = (next) => { state = next; changed(); };
+  setTimer = setTimeout, clearTimer = clearTimeout, fallbackMs = 12_000 }: LaunchOptions) {
+  let state: LaunchState = 'idle';
+  let scope: string | null = null;
+  let generation = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let adopted = false;
+  const publish = (next: LaunchState) => { state = next; changed(); };
   const cancelTimer = () => { if (timer !== null) clearTimer(timer); timer = null; };
-  const current = (value) => value === generation && scope === identity(workspace());
+  const current = (value: number) => value === generation && scope === identity(workspace());
   return Object.freeze({
     get state() { return state; },
     async launch() {
@@ -21,7 +41,7 @@ export function createDesktopLaunch({ workspace, prepare, dispatch, changed,
       try {
         const prepared = await prepare();
         if (!current(value)) return;
-        if (!prepared || Object.keys(prepared).length !== 2 || prepared.journey_id !== record.journey_id
+        if (!isRecord(prepared) || typeof prepared.app_link !== 'string' || Object.keys(prepared).length !== 2 || prepared.journey_id !== record.journey_id
           || prepared.app_link !== workspaceAppLink(record.journey_id)) throw Error('Invalid app link');
         // Called only by the button handler. No visibility event, retry timer,
         // status change or page restoration is allowed to dispatch an app link.
@@ -30,7 +50,7 @@ export function createDesktopLaunch({ workspace, prepare, dispatch, changed,
         timer = setTimer(() => { timer = null; if (current(value) && state === 'opening') publish('unconfirmed'); }, fallbackMs);
       } catch { if (current(value)) publish('unconfirmed'); }
     },
-    observe(acknowledged) {
+    observe(acknowledged: boolean) {
       if (scope !== null && scope !== identity(workspace())) {
         generation++; cancelTimer(); scope = null; state = 'idle';
       }
@@ -42,7 +62,7 @@ export function createDesktopLaunch({ workspace, prepare, dispatch, changed,
   });
 }
 
-export function desktopLaunchPresentation(state, journey = null) {
+export function desktopLaunchPresentation(state: LaunchState, journey: Pick<Journey, 'id' | 'title' | 'body'> | null = null) {
   // A settled Full workspace reports the current owner state, not the
   // outcome of a previous launch. The handoff remains explicit.
   if (journey && state !== 'opening' && state !== 'unconfirmed') {

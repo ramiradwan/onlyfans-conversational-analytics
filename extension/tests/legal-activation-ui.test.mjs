@@ -5,7 +5,7 @@ import test from 'node:test';
 import { auditActivationDisclosures } from '../qualification/legal-binding-literals.mjs';
 
 const html = await readFile(new URL('../setup.html', import.meta.url), 'utf8');
-const script = (await Promise.all(['../setup.js', '../ui/actions.mts'].map((file) => readFile(new URL(file, import.meta.url), 'utf8')))).join('\n');
+const script = (await Promise.all(['../setup.mts', '../ui/setup-render.mts', '../ui/actions.mts'].map((file) => readFile(new URL(file, import.meta.url), 'utf8')))).join('\n');
 
 function requireFragment(pattern, label) {
   const match = html.match(pattern);

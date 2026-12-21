@@ -91,14 +91,13 @@ export const BROWSER_ENTRIES = Object.freeze({
   'page-hook-mode-identity.js': 'page-hook-mode-identity.mts',
   'page-hook-mode-preview.js': 'page-hook-mode-preview.mts',
   'page-hook-mode-full.js': 'page-hook-mode-full.mts',
-  'popup.js': 'popup.js',
-  'setup.js': 'setup.js',
-  'options.js': 'options.js',
+  'setup.js': 'setup.mts',
+  'options.js': 'options.mts',
 });
 const SCRIPT_FILES = Object.freeze(Object.keys(BROWSER_ENTRIES));
 const NOTICE_FILE = 'THIRD_PARTY_NOTICES.txt';
 const ICON_FILES = Object.freeze(['icons/icon48.png', 'icons/icon128.png']);
-const STATIC_UI_FILES = Object.freeze(['popup.html', 'popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
+const STATIC_UI_FILES = Object.freeze(['popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
 const UI_FILES = Object.freeze([...STATIC_UI_FILES, 'extension-config.json']);
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -410,8 +409,7 @@ const PASSIVE_CONNECTOR_FILES = new Set([
     'history-observations', 'history-normalization'].map((name) => `src/signing/${name}.js`),
 ]);
 
-// esbuild reports these paths relative to ROOT. Only first-party sources use
-// interchangeable suffixes. The virtual signer and reviewed files keep exact names.
+// esbuild reports paths relative to ROOT. Only pinned third-party inputs may supply JavaScript.
 export function auditBrowserGraph(output, inputNames) {
   assert.ok(Object.hasOwn(BROWSER_ENTRIES, output), `unknown browser bundle: ${output}`);
   const entry = BROWSER_ENTRIES[output];
@@ -432,7 +430,7 @@ export function auditBrowserGraph(output, inputNames) {
       assert.ok(worker || PASSIVE_CONNECTOR_FILES.has(file), `unreviewed passive connector module: ${file}`);
       continue;
     }
-    const module = name.replace(/\.m?[jt]s$/u, '');
+    const module = name.replace(/\.mts$/u, '');
     const allowed = name === entry || module === '../shared/browser-tasks/wire'
       || /^(?:capture|contracts|protocol|runtime|transport|ui)\/(?:[\w-]+\/)*[\w-]+$/u.test(module);
     const excluded = EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
@@ -815,13 +813,12 @@ async function auditArtifactView(view, {
     }
   }
 
-  const popup = TEXT_DECODER.decode(await view.read('popup.html'));
-  assert.match(popup, /Observed in this browser/);
-  auditActivationDisclosures(TEXT_DECODER.decode(await view.read('setup.html')));
-  assert.doesNotMatch(popup, /id="(?:pre-mode|mode-choice|companion-pairing|delete-local-data)"/);
-  assert.match(popup, /not affiliated with or endorsed by OnlyFans/);
-  assert.equal(popup.match(/<footer>[\s\S]*?<\/footer>/u)?.[0].replace(/>\s+</gu, '><'), [
-    '<footer>',
+  const workspace = TEXT_DECODER.decode(await view.read('setup.html'));
+  auditActivationDisclosures(workspace);
+  assert.match(workspace, /Observed in this browser/);
+  assert.doesNotMatch(workspace, /id="delete-local-data"/);
+  assert.equal(workspace.match(/<footer class="onboarding-footer">[\s\S]*?<\/footer>/u)?.[0].replace(/>\s+</gu, '><'), [
+    '<footer class="onboarding-footer">',
     '<span>Use only with a creator account you are authorized to analyze.</span>',
     '<span>Independent software. It is not affiliated with or endorsed by OnlyFans.</span>',
     '<a id="privacy-link" href="#" aria-disabled="true">Privacy information unavailable</a>',

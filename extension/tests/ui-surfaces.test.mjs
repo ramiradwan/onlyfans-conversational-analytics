@@ -1,22 +1,22 @@
 import { DESKTOP_HANDOFF_WINDOW_KEY, UI_OPEN_SURFACE_MESSAGE_TYPE } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { uiSurface, allowsUiMessage, registerSurfaceNavigation, openSurfacePage, DESKTOP_HANDOFF_STORAGE_KEY } from '../runtime/ui-surfaces.mjs';
+import { uiSurface, allowsUiMessage, registerSurfaceNavigation, openSurfacePage, DESKTOP_HANDOFF_STORAGE_KEY } from '../runtime/ui-surfaces.mts';
 
 const runtime = { id: 'synthetic', getURL: (path) => `chrome-extension://synthetic/${path}` };
 const sender = (page, extra = {}) => ({ id: runtime.id, url: runtime.getURL(page), frameId: 0, ...extra });
 test('only explicit packaged top-level UI documents are admitted', () => {
-  for (const page of ['popup', 'setup', 'options']) {
+  for (const page of ['setup', 'options']) {
     assert.equal(uiSurface(sender(`${page}.html`), { runtime }), page);
     assert.equal(uiSurface(sender(`${page}.html#connection`), { runtime }), page);
   }
-  for (const value of [sender('content.js'), sender('setup.html?proxy=yes'), sender('setup.html.evil'),
+  for (const value of [sender('popup.html'), sender('content.js'), sender('setup.html?proxy=yes'), sender('setup.html.evil'),
     sender('setup.html', { id: 'foreign' }), sender('setup.html', { frameId: 2 }),
     sender('', { url: 'https://onlyfans.com/' }), {}, null]) assert.equal(uiSurface(value, { runtime }), null);
 });
 test('page command ownership leaves legal review in setup and data management in Options', () => {
   const permitted = (page, type, mode) => allowsUiMessage(sender(`${page}.html`), { type, mode }, { runtime });
-  for (const page of ['popup', 'setup', 'options']) {
+  for (const page of ['setup', 'options']) {
     assert.equal(permitted(page, 'ofca.ui.status'), true);
     assert.equal(permitted(page, 'ofca.legal-activation.status'), true);
     assert.equal(permitted(page, 'ofca.legal-activation.accept-terms'), page === 'setup');
@@ -25,9 +25,13 @@ test('page command ownership leaves legal review in setup and data management in
     assert.equal(permitted(page, 'ofca.ui.transition', 'revoked'), page === 'options');
   }
   assert.equal(permitted('popup', 'ofca.ui.transition', 'full'), false);
-  assert.equal(permitted('popup', 'ofca.ui.transition', 'pause'), true);
+  assert.equal(permitted('popup', 'ofca.ui.transition', 'pause'), false);
   assert.equal(permitted('popup', 'ofca.ui.transition', 'paused'), false);
-  assert.equal(permitted('popup', 'ofca.ui.transition', 'resume'), true);
+  assert.equal(permitted('popup', 'ofca.ui.transition', 'resume'), false);
+  for (const mode of ['pause', 'resume']) {
+    assert.equal(permitted('setup', 'ofca.ui.transition', mode), true);
+    assert.equal(permitted('options', 'ofca.ui.transition', mode), false);
+  }
   assert.doesNotThrow(() => permitted('setup', {}));
 });
 test('concurrent opens reuse the setup tab and explicit section navigation stays same-document', async () => {
@@ -38,14 +42,14 @@ test('concurrent opens reuse the setup tab and explicit section navigation stays
     windows: { async update(id, options) { focused.push({ id, ...options }); } } };
   registerSurfaceNavigation(api);
   const open = (surface, section = '') => new Promise((resolve) => {
-    assert.equal(listener({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface, section }, sender('popup.html'), resolve), true);
+    assert.equal(listener({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface, section }, sender('options.html'), resolve), true);
   });
   assert.deepEqual(await Promise.all([open('setup'), open('setup')]), [{ ok: true }, { ok: true }]);
   assert.equal(contexts.length, 1); assert.deepEqual(updates, [{ id: 8, active: true }]);
   assert.deepEqual(focused, [{ id: 3, focused: true }]);
   await open('setup', 'full');
   assert.equal(updates.at(-1).url, runtime.getURL('setup.html#full'));
-  assert.equal(listener({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface: 'setup', section: 'https://other.test' }, sender('popup.html'), () => {}), false);
+  assert.equal(listener({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface: 'setup', section: 'https://other.test' }, sender('options.html'), () => {}), false);
   assert.equal(listener({ type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface: 'setup', section: '' }, sender('content.js'), () => {}), false);
 });
 
@@ -90,7 +94,7 @@ test('history handoff updates its owned popup scope without claiming a customer 
   }
 });
 
-test('only the explicit popup Full review carries a commercial presentation choice', async () => {
+test('navigation cannot create a Full presentation choice, including from the retired popup', async () => {
   let listener;
   const calls = [];
   const api = { runtime: { ...runtime, onMessage: { addListener(fn) { listener = fn; } } } };
@@ -98,8 +102,10 @@ test('only the explicit popup Full review carries a commercial presentation choi
   const message = { type: UI_OPEN_SURFACE_MESSAGE_TYPE, surface: 'setup', section: 'full', requestedFull: true };
   assert.equal(listener(message, sender('setup.html'), () => {}), false);
   assert.equal(listener(message, sender('options.html'), () => {}), false);
-  await new Promise(resolve => assert.equal(listener(message, sender('popup.html'), resolve), true));
-  assert.deepEqual(calls, [{ surface: 'setup', section: 'full', requestedFull: true }]);
-  await new Promise(resolve => assert.equal(listener({ type: message.type, surface: 'setup', section: 'full' }, sender('popup.html'), resolve), true));
-  assert.deepEqual(calls[1], { surface: 'setup', section: 'full' });
+  assert.equal(listener(message, sender('popup.html'), () => {}), false);
+  assert.deepEqual(calls, []);
+  const open = { type: message.type, surface: 'setup', section: 'full' };
+  assert.equal(listener(open, sender('popup.html'), () => {}), false);
+  await new Promise(resolve => assert.equal(listener(open, sender('options.html'), resolve), true));
+  assert.deepEqual(calls, [{ surface: 'setup', section: 'full' }]);
 });

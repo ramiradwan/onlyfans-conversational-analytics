@@ -17,7 +17,7 @@ import type { ActivationEvidenceStore } from './activation-evidence.mts';
 import type { LegalConsentAuthorization } from './legal-consent-authorization.mts';
 import type { PreviewMetricsStore } from './preview-metrics.mts';
 import { DocumentObserverCoordinator } from './document-observer.mts';
-import { allowsUiMessage } from './ui-surfaces.mjs';
+import { allowsUiMessage } from './ui-surfaces.mts';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { DELETE_INTENT_KEY } from './deletion-state.mts';
 import { CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';

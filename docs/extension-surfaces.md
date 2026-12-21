@@ -21,7 +21,7 @@ origins, or network policy are added to make the full pages work.
 
 ## State and commands
 
-`extension/runtime/ui-surfaces.mjs` admits only named top-level extension documents.
+`extension/runtime/ui-surfaces.mts` admits only named top-level extension documents.
 Setup owns legal acceptance and pairing requests. Options owns deletion, revocation,
 and forgetting a connection. The popup may pause or resume but cannot accept terms,
 choose Full, delete data, or start a pairing attempt. While the worker reports that

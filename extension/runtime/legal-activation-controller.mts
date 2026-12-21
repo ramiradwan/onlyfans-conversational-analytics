@@ -8,7 +8,7 @@ import {
   LEGAL_CHOOSE_MODE_MESSAGE_TYPE,
   LEGAL_AUDIT_EXPORT_MESSAGE_TYPE,
 } from '../contracts/browser.mts';
-import { allowsUiMessage } from './ui-surfaces.mjs';
+import { allowsUiMessage } from './ui-surfaces.mts';
 import type { ConsentController, LegalOperation } from './consent-controller.mts';
 import { isActiveMode, type ActiveMode } from './consent-state.mts';
 import { type LegalBindings, type LegalInstrument, sameInstrument, validateLegalInstrumentBindings } from './legal-instruments.mts';
