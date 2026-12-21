@@ -18,15 +18,15 @@ const nativeState = (next_task, extra = {}) => ({ connected: true, pending: null
   snapshot: { next_task, facts: {}, pending_operations: [], allowed_actions: [], ...extra } });
 
 test('static capture covers extension surfaces, desktop onboarding, and every browser task view state', async () => {
-  const extensionFixtures = fixtures.filter((item) => ['popup', 'setup', 'options'].includes(item.surface));
+  const extensionFixtures = fixtures.filter((item) => ['setup', 'options'].includes(item.surface));
   const onboardingFixtures = fixtures.filter((item) => item.surface === 'desktop-onboarding');
   const browserTaskFixtures = fixtures.filter((item) => item.surface === 'browser-task');
 
   assert.deepEqual(extensionFixtures.map((item) => item.name).sort(), Object.keys(SURFACE_STATES).sort());
-  assert.equal(fixtures.filter((item) => item.surface === 'popup').length, 8);
-  assert.equal(fixtures.filter((item) => item.surface === 'setup').length, 31);
+  assert.equal(fixtures.filter((item) => item.surface === 'setup').length, 39);
   assert.equal(fixtures.filter((item) => item.surface === 'options').length, 4);
-  for (const name of ['start_choice', 'software_activation', 'software_activation_ready', 'mode_choice', 'mode_choice_full', 'full_review', 'desktop_app_needed', 'desktop_app_unavailable', 'pairing_compare']) {
+  for (const name of ['off', 'preview', 'paused', 'connect', 'comparing', 'full_ready', 'desktop_controlled', 'desktop_controlled_paused',
+    'start_choice', 'software_activation', 'software_activation_ready', 'mode_choice', 'mode_choice_full', 'full_review', 'desktop_app_needed', 'desktop_app_unavailable', 'pairing_compare']) {
     assert.equal(extensionFixtures.find((item) => item.name === name).surface, 'setup');
   }
   for (const name of ['software_activation', 'software_activation_ready']) assert.equal(extensionFixtures.find(item => item.name === name).state.fullIntent, true);
@@ -39,8 +39,9 @@ test('static capture covers extension surfaces, desktop onboarding, and every br
     const doc = dom.window.document;
     assert.equal(doc.querySelectorAll('script').length, 1);
     assert.equal(doc.querySelector('script').getAttribute('src'), `${fixture.surface}.js`);
-    if (fixture.surface === 'popup') {
-      assert.equal(doc.querySelector('#pre-mode, #mode-choice, #companion-pairing, #delete-local-data'), null);
+    if (fixture.surface === 'setup') {
+      assert(doc.querySelector('#mode-choice'));
+      assert.equal(doc.querySelector('#companion-pairing, #delete-local-data'), null);
     }
     dom.window.close();
   }

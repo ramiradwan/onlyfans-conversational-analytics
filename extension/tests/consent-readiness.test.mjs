@@ -14,34 +14,34 @@ import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mjs';
+import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const bindings = JSON.parse(await readFile(new URL('./fixtures/legal-instrument-bindings.synthetic.json', import.meta.url)));
 const now = () => new Date('2030-01-08T12:00:00.000Z');
-const surfaceBundles = Object.fromEntries(await Promise.all(['setup', 'popup'].map(async (surface) => {
-  const result = await build({ entryPoints: [fileURLToPath(new URL(`../${surface}.js`, import.meta.url))],
-    bundle: true, write: false, format: 'iife' });
-  return [surface, result.outputFiles[0].text];
-})));
+const setupBundle = await build({ entryPoints: [fileURLToPath(new URL('../setup.mts', import.meta.url))],
+  bundle: true, write: false, format: 'iife' });
 
 // Execute the real page, surface client, presentation and action locking without a browser.
-async function renderSurface(surface, model) {
+async function renderSetup(model) {
   // Full legal recovery runs inside the desktop's admitted access task.
   // The separate handoff tests cover ordinary, unadmitted setup entry.
-  const browserTask = surface === 'setup' && (model.status.consent.mode === 'full' || model.status.consent.resume_mode === 'full');
+  const browserTask = model.status.consent.mode === 'full' || model.status.consent.resume_mode === 'full';
   const task = payload().task;
-  const record = { journey_id: task.journey_id, draft_scope: { scope_id: id(7), disclosure_bundle_id: 'a'.repeat(64) },
-    draft: { terms_checked: false, risk_checked: false, full_checked: false } };
+  const record = { version: 1, route: 'extension', journey_id: task.journey_id, draft_scope: { scope_id: id(7), disclosure_bundle_id: 'a'.repeat(64) },
+    draft: { terms_checked: false, risk_checked: false, choice: null } };
+  class HTMLInputElement {}
+  class HTMLButtonElement {}
   const nodes = new Map();
   const node = (id) => {
     if (!nodes.has(id)) {
       const classes = new Set();
-      nodes.set(id, { dataset: {}, disabled: false, checked: false, textContent: '',
+      const control = ['terms-accepted', 'risk-acknowledged'].includes(id) ? new HTMLInputElement() : new HTMLButtonElement();
+      nodes.set(id, Object.assign(control, { dataset: {}, disabled: false, checked: false, textContent: '',
         classList: { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
           contains: (name) => classes.has(name) },
         attributes: {}, setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute() {}, addEventListener() {},
-        querySelector: () => null, cloneNode() { return this; }, replaceChildren() {}, append() {}, insertBefore() {} });
+        querySelector: () => null, cloneNode() { return this; }, replaceChildren() {}, append() {}, insertBefore() {} }));
     }
     return nodes.get(id);
   };
@@ -51,17 +51,17 @@ async function renderSurface(surface, model) {
     connect: () => ({ onMessage: event(), onDisconnect: event(), postMessage() {}, disconnect() {} }),
     async sendMessage(message) {
       messages.push(message.type);
-      if (message.type === 'ofca.ui.status') return { ok: true, status: model.status };
-      if (message.type === 'ofca.legal-activation.status') return { ok: true, result: model.legal };
+      if (message.type === 'ofca.ui.snapshot') return { ok: true, result: model };
       if (message.type === 'ofca.legal-activation.activate-software') return { ok: false };
-      if (message.type === 'ofca.workspace.v1' && message.action === 'read') return { ok: true, result: record };
-      if (message.type === 'ofca.workspace.v1' && message.action === 'browser_task') return { ok: true, result: { task, draft_scope: record.draft_scope } };
-      if (message.type === 'ofca.workspace.v1' && message.action === 'desktop_adoption') return { ok: true, result: { adopted: true } };
-      if (message.type === 'ofca.setup-transfer.v1' && message.action === 'context') return { ok: true, result: null };
+      if (message.type === 'ofca.workspace.v1' && message.action === 'snapshot') return { ok: true, result: {
+        generation: 1, record, browser_task: { task, draft_scope: record.draft_scope },
+        desktop_adopted: true, full_review_intent: null,
+      } };
       throw new Error(`Unexpected surface message: ${message.type}`);
     },
   }, storage: { onChanged: event(), session: { async get() { return {}; }, async remove() {} } } };
-  runInNewContext(surfaceBundles[surface], {
+  runInNewContext(setupBundle.outputFiles[0].text, {
+    HTMLButtonElement, HTMLInputElement,
     chrome, URL, TextEncoder, AbortController, setTimeout: (callback, ms) => { const timer = setTimeout(callback, ms); timer.unref(); return timer; },
     clearTimeout, setInterval: () => 0, clearInterval() {},
     location: { hash: browserTask ? '#journey=' + record.journey_id : '' }, sessionStorage: { getItem: () => null },
@@ -73,9 +73,9 @@ async function renderSurface(surface, model) {
   for (let attempt = 0; attempt < 30 && node('main').dataset.ready !== 'true'; attempt += 1) {
     await new Promise(setImmediate);
   }
-  assert.equal(node('main').dataset.ready, 'true', `${surface} renders the status response`);
-  assert.deepEqual(messages.filter(type => type === 'ofca.ui.status' || type === 'ofca.legal-activation.status').slice(0, 2),
-    ['ofca.ui.status', 'ofca.legal-activation.status']);
+  assert.equal(node('main').dataset.ready, 'true', 'setup renders the status response');
+  assert.ok(messages.includes('ofca.ui.snapshot'));
+  assert.ok(!messages.includes('ofca.ui.status') && !messages.includes('ofca.legal-activation.status'));
   return node;
 }
 
@@ -223,14 +223,13 @@ for (const mode of ['preview', 'full']) for (const paused of [false, true]) for 
     assert.equal(legal.flow.stage, 'pre_mode');
     assert.equal(legal.requires_reauthorization, true, 'surviving mode evidence cannot authorize missing prerequisites');
     assert.equal(needsAgreement(model), true);
-    const setup = await renderSurface('setup', model);
+    const setup = await renderSetup(model);
     assert.equal(setup('main').dataset.step, 'consent');
     assert.equal(setup('terms-accepted').attributes['aria-disabled'], String(lost === 'risk'));
     assert.equal(setup('risk-acknowledged').attributes['aria-disabled'], String(lost === 'terms'));
     assert.equal(setup(`enable-${mode}`).disabled, true);
     assert.equal(setup(`enable-${mode}`).classList.contains('hidden'), false);
-    const popup = await renderSurface('popup', model);
-    assert.equal(popup('journey-primary').textContent, mode === 'full' ? 'Continue in the desktop app' : 'Review changes');
+    assert.equal(setup('journey-card').classList.contains('hidden'), true, 'review blocks resume');
     assert.equal(legal.flow.terms_event_id, lost === 'risk' ? before.terms_event_id : null);
     assert.equal(legal.flow.risk_event_id, lost === 'terms' ? before.risk_event_id : null);
     await h.consent.reconcile();
@@ -252,15 +251,15 @@ for (const mode of ['preview', 'full']) for (const lost of ['terms', 'risk', 'bo
     const original = await h.evidenceStore.event(first.evidence.event_id);
     await losePrerequisites(h, lost);
     const surviving = await h.evidenceStore.exportAuditTrail();
-    const model = { legal: await h.legal.status(), status: await h.consent.status() };
+    const model = await h.legal.surfaceSnapshot();
     assert.equal(model.legal.consent_mode, 'paused', 'status must reconcile the unsupported active mode');
     assert.equal(model.status.consent.mode, 'paused');
     assert.equal(h.consent.captureScope.isOpen, false);
     assert.equal(h.consent.allowsFullCapture(), false);
     assert.equal(h.scripts.length, 2);
     assert.deepEqual(await h.evidenceStore.exportAuditTrail(), surviving);
-    assert.equal((await renderSurface('popup', model))('journey-primary').textContent, mode === 'full' ? 'Continue in the desktop app' : 'Review changes');
-    const setup = await renderSurface('setup', model);
+    const setup = await renderSetup(model);
+    assert.equal(setup('journey-card').classList.contains('hidden'), true, 'review blocks resume');
     assert.equal(setup('main').dataset.step, 'consent');
     assert.equal(setup(`enable-${mode}`).disabled, true);
     h.evidenceStore.now = () => new Date('2030-01-09T12:00:00.000Z');
@@ -272,11 +271,11 @@ for (const mode of ['preview', 'full']) for (const lost of ['terms', 'risk', 'bo
       if (needed) await h.legal[action]();
     }
     const agreed = { legal: await h.legal.status(), status: await h.consent.status() };
-    assert.equal((await renderSurface('setup', agreed))(`enable-${mode}`).disabled, true);
+    assert.equal((await renderSetup(agreed))(`enable-${mode}`).disabled, true);
     await h.legal.activateSoftware();
     const selection = { legal: await h.legal.status(), status: await h.consent.status() };
     assert.equal(modeChoiceAvailable(selection), true);
-    const choice = await renderSurface('setup', selection);
+    const choice = await renderSetup(selection);
     assert.equal(choice('main').dataset.step, 'consent');
     assert.equal(choice('mode-choice').classList.contains('hidden'), false);
     assert.equal(choice(`enable-${mode}`).classList.contains('hidden'), false);
@@ -412,12 +411,12 @@ test('F1 later Full choice uses replacement prerequisites while the prior mode r
   await h.legal.acknowledgeRisk();
   const legal = await h.legal.status();
   assert.equal(legal.requires_reauthorization, true, 'replacement actions do not authorize the old mode record');
-  const setup = await renderSurface('setup', { legal, status: await h.consent.status() });
+  const setup = await renderSetup({ legal, status: await h.consent.status() });
   assert.equal(setup('enable-full').disabled, true);
   await h.legal.activateSoftware();
   const selection = { legal: await h.legal.status(), status: await h.consent.status() };
   assert.equal(modeChoiceAvailable(selection), true);
-  assert.equal((await renderSurface('setup', selection))('main').dataset.step, 'consent');
+  assert.equal((await renderSetup(selection))('main').dataset.step, 'consent');
   const recovered = await h.legal.chooseMode('full');
   const record = await h.evidenceStore.event(recovered.evidence.event_id);
   assert.notEqual(record.event_id, original.event_id);
@@ -438,13 +437,13 @@ test('F1 all-present active modes keep agreement and its actions unchanged', asy
   for (const mode of ['preview', 'full']) {
     const h = harness();
     await h.activate(mode);
-    const model = { legal: await h.legal.status(), status: await h.consent.status() };
+    const model = await h.legal.surfaceSnapshot();
     assert.equal(model.legal.requires_reauthorization, false);
     assert.equal(needsAgreement(model), false);
-    const setup = await renderSurface('setup', model);
+    const setup = await renderSetup(model);
     assert.notEqual(setup('main').dataset.step, 'consent');
     assert.equal(setup('mode-choice').classList.contains('hidden'), true);
-    assert.notEqual((await renderSurface('popup', model))('journey-primary').textContent, 'Review changes');
+    assert.notEqual(setup('journey-primary').textContent, 'Review changes');
     assert.equal(h.consent.captureScope.isOpen, true);
   }
 });
@@ -761,7 +760,7 @@ test('failed evidence open resets its cache and versionchange permits a fresh co
 test('idempotent Full mode retry retains its epoch and rejects legacy reload requests', { timeout: 2000 }, async () => {
   const h = harness(); const first = await h.activate('full');
   const response = deferred();
-  const sender = { id: 'synthetic', url: 'chrome-extension://synthetic/popup.html' };
+  const sender = { id: 'synthetic', url: 'chrome-extension://synthetic/setup.html' };
   const handled = h.chromeApi.runtime.onMessage.listeners.some((listener) => listener(
     { type: UI_RELOAD_TABS_MESSAGE_TYPE }, sender, response.resolve,
   ));
@@ -782,7 +781,7 @@ test('paused Full rejects legacy reload requests', async () => {
   await h.activate('full');
   await h.consent.setMode('pause');
   const response = deferred();
-  const sender = { id: 'synthetic', url: 'chrome-extension://synthetic/popup.html' };
+  const sender = { id: 'synthetic', url: 'chrome-extension://synthetic/setup.html' };
   h.chromeApi.runtime.onMessage.listeners.some((listener) => listener(
     { type: UI_RELOAD_TABS_MESSAGE_TYPE }, sender, response.resolve,
   ));
@@ -795,10 +794,11 @@ test('Preview pause and resume require no document reload', async () => {
   const h = harness();
   await h.activate('preview');
   await h.consent.setMode('pause');
-  const model = { legal: await h.legal.status(), status: await h.consent.status() };
+  const model = await h.legal.surfaceSnapshot();
   assert.equal(model.status.reload_required, false);
-  const popup = await renderSurface('popup', model);
-  assert.equal(popup('journey-primary').textContent, 'Resume analytics');
+  const setup = await renderSetup(model);
+  assert.equal(setup('journey-primary').dataset.action, 'resume');
+  assert.equal(setup('journey-primary').classList.contains('hidden'), false);
   assert.equal((await h.consent.setMode('resume')).reload_required, false);
 });
 

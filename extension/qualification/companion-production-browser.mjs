@@ -34,12 +34,12 @@ try {
   if (process.argv.includes('--readiness-epoch')) {
     await build({ stdin: {
       resolveDir: here,
-      contents: `import { createSurfaceClient } from '../ui/surface-client.mjs';
+      contents: `import { createSurfaceClient } from '../ui/surface-client.mts';
         const client = createSurfaceClient(() => {}, () => {});
         globalThis.readinessObservation = () => client.model.analysisReadiness.commercial_authority;
         void client.start();`,
     }, bundle: true, format: 'esm', outfile: path.join(extension, 'qualification-surface.mjs') });
-    await writeFile(path.join(extension, 'popup.html'), '<!doctype html><script type="module" src="qualification-surface.mjs"></script>');
+    await writeFile(path.join(extension, 'options.html'), '<!doctype html><script type="module" src="qualification-surface.mjs"></script>');
   }
   child = spawn(process.env.PYTHON ?? 'python', ['tools/companion-session-qualification/serve.py'], {
     cwd: repository, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
@@ -123,7 +123,7 @@ try {
     stage = 'readiness_consent_epoch';
     await worker.evaluate(() => globalThis.productionScenario('startReadiness'));
     const page = await context.newPage();
-    await page.goto(`chrome-extension://${new URL(worker.url()).host}/popup.html`);
+    await page.goto(`chrome-extension://${new URL(worker.url()).host}/options.html`);
     const count = () => worker.evaluate(() => globalThis.productionScenario('readinessCount'));
     const waitForReads = number => within(stage, async () => {
       while (await count() < number) await new Promise(resolve => setTimeout(resolve, 10));

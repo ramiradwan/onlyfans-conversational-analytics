@@ -1,14 +1,14 @@
 // Pure synthetic state matrix shared by capture and independent CI inventory.
 const make = (surface, mode = 'full', extras = {}) => ({ surface, mode, paired: false, reachable: true, ...extras });
 export const SURFACE_STATES = Object.freeze({
-  off: Object.freeze(make('popup', 'off')),
-  preview: Object.freeze(make('popup', 'preview')),
-  paused: Object.freeze(make('popup', 'paused', { resume: 'preview' })),
-  popup_connect: Object.freeze(make('popup')),
-  popup_comparing: Object.freeze(make('popup', 'full', { pairing: 'compare' })),
-  full_ready: Object.freeze(make('popup', 'full', { paired: true, ready: true })),
-  desktop_controlled: Object.freeze(make('popup', 'full', { paired: true, ready: true, desktopControl: true })),
-  desktop_controlled_paused: Object.freeze(make('popup', 'paused', { paired: true, resume: 'full', desktopControl: true })),
+  off: Object.freeze(make('setup', 'off')),
+  preview: Object.freeze(make('setup', 'preview')),
+  paused: Object.freeze(make('setup', 'paused', { resume: 'preview' })),
+  connect: Object.freeze(make('setup')),
+  comparing: Object.freeze(make('setup', 'full', { pairing: 'compare' })),
+  full_ready: Object.freeze(make('setup', 'full', { paired: true, ready: true })),
+  desktop_controlled: Object.freeze(make('setup', 'full', { paired: true, ready: true, desktopControl: true })),
+  desktop_controlled_paused: Object.freeze(make('setup', 'paused', { paired: true, resume: 'full', desktopControl: true })),
   start_choice: Object.freeze(make('setup', 'off', { agreement: true })),
   software_activation: Object.freeze(make('setup', 'off', { agreement: true })),
   software_activation_ready: Object.freeze(make('setup', 'off', { agreement: true, accepted: true })),

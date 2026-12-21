@@ -89,7 +89,7 @@ function harness(t, { gate = null, paired = true } = {}) {
     },
   });
   t.after(() => client.invalidate());
-  function port(surface = 'popup') {
+  function port(surface = 'setup') {
     const values = [], onMessage = event(), onDisconnect = event();
     const value = { name: PAIRING_PORT_NAME, sender: { id: chromeApi.runtime.id, url: chromeApi.runtime.getURL(`${surface}.html`) },
       onMessage, onDisconnect, postMessage: (message) => values.push(message) };
@@ -169,7 +169,7 @@ test('abandoned id retention is bounded by count', async (t) => {
   await until(() => p.requests.length === 65); p.reply(p.requests.at(-1)); await next;
 });
 
-for (const surface of ['popup', 'setup', 'options']) test(`${surface} disconnect aborts readiness with nothing posted afterwards`, async (t) => {
+for (const surface of ['setup', 'options']) test(`${surface} disconnect aborts readiness with nothing posted afterwards`, async (t) => {
   const h = harness(t); await h.client.adapter.loadBrainBinding();
   const facade = h.client.webSocketFactory(); await until(() => facade.readyState === 1);
   h.client.registerPopup(); const port = h.port(surface); await tick(); port.send('readiness.v1', { request_id: crypto.randomUUID() });

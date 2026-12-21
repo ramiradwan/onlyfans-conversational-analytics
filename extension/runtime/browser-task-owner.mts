@@ -4,7 +4,7 @@ import type { DraftScope } from './browser-task-entry.mts';
 import type { BrowserAuth } from './browser-auth.mts';
 import type { LegalActivationController } from './legal-activation-controller.mts';
 import { isParticipant, UUID, type Observation, type Task, type Payload } from '../../shared/browser-tasks/wire.mts';
-import { NATIVE_LAUNCH_KEY } from './onboarding-native-launch.mjs';
+import { NATIVE_LAUNCH_KEY } from './onboarding-native-launch.mts';
 import { BROWSER_TASK_INSTANCE_KEY as INSTANCE, BROWSER_TASK_ADOPTION_KEY as ADOPTION } from '../contracts/browser.mts';
 
 type Authorize = () => Promise<unknown> | void;

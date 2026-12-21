@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveCustomerJourney } from '../runtime/customer-journey.mjs';
-import { setupRequirement } from '../ui/setup-requirement.mjs';
+import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
+import { setupRequirement } from '../ui/setup-requirement.mts';
 
 function requirement(overrides = {}, view = 'journey') {
   const model = { status: { consent: { mode: 'full' }, phase: 'full',

@@ -1,5 +1,5 @@
 import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
-import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
+import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mts';
 import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mts';
 
 export const tick = () => new Promise(resolve => setImmediate(resolve));

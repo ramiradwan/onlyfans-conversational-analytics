@@ -7,24 +7,28 @@ const wrapper = 'packaged-signer-rule:packaged-signer-rule';
 const snow = 'vendor/companion-snow/ofca_snow_wasm.js';
 const workerOnly = [snow, wrapper, connector + 'signing/index.js'];
 const required = {
-  'background.js': [...workerOnly, 'runtime/desktop-port.mts', 'runtime/browser-surface.ts', 'runtime/packaged-snow.mts'],
+  'background.js': [...workerOnly, 'runtime/desktop-port.mts', 'runtime/browser-surface.mts', 'runtime/packaged-snow.mts'],
   'page-hook.js': [connector + 'observations.js'],
 };
 
 test('the browser keeps stable script names and a read-only service worker', () => {
   assert.deepEqual(Object.keys(BROWSER_ENTRIES).sort(), [
     'background.js', 'content.js', 'options.js', 'page-hook-mode-full.js', 'page-hook-mode-identity.js', 'page-hook-mode-preview.js',
-    'page-hook.js', 'popup.js', 'setup.js',
+    'page-hook.js', 'setup.js',
   ]);
-  assert.match(BROWSER_ENTRIES['background.js'], /^background-read-only\.m?[jt]s$/u);
+  assert.match(BROWSER_ENTRIES['background.js'], /^background-read-only\.mts$/u);
 });
 
 for (const [output, entry] of Object.entries(BROWSER_ENTRIES)) {
-  test(`${output} applies the same module boundaries to mixed JS and TS sources`, () => {
-    const common = ['capture/limits.js', 'contracts/capabilities.mts', 'protocol/read-only.ts',
+  test(`${output} applies the same module boundaries to all first-party sources`, () => {
+    const common = ['capture/limits.mts', 'contracts/capabilities.mts', 'protocol/read-only.mts',
       'transport/agent-runtime-core.mts', 'transport/read-only-agent-runtime.mts', '../shared/browser-tasks/wire.mts'];
     const mandatory = [entry, ...(required[output] ?? [])];
     const inputs = [...mandatory, ...common];
+    if (output === 'background.js') {
+      assert.throws(() => auditBrowserGraph(output, [...inputs, 'ui/surface-client.mts']), /forbidden module/);
+      assert.throws(() => auditBrowserGraph(output, [...inputs, 'desktop-download.json']), /belongs to the UI/);
+    }
     const sources = auditBrowserGraph(output, inputs.map(name => name.replaceAll('/', '\\')));
     for (const name of [entry, ...common]) assert.ok(sources.includes(name), name);
 
@@ -46,7 +50,7 @@ for (const [output, entry] of Object.entries(BROWSER_ENTRIES)) {
       }
     }
     for (const input of [
-      'capture/limits.mts', 'runtime/../tools/helper.ts', 'runtime/tools/helper.ts',
+      'capture/limits.js', 'runtime/obsolete.mjs', 'runtime/../tools/helper.ts', 'runtime/tools/helper.ts',
       'unknown:script.ts', '../shared/unreviewed.ts', 'node_modules/unreviewed/index.js',
       'vendor/companion-snow/ofca_snow_wasm.mts', connector + 'observations.ts',
       ...(output === 'background.js' ? [] : workerOnly),

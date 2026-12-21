@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { unzipSync, zipSync } from 'fflate';
+import { recordBrowserResults } from '../qualification/technical-review.mjs';
 import { auditLegalBindingLiterals } from '../qualification/legal-binding-literals.mjs';
 
 import {
@@ -98,6 +99,56 @@ async function withScratchDirectory(body) {
   }
 }
 
+test('one audited Chrome and Edge ZIP and review report reproduce across directories and time zones', async () => {
+  await withScratchDirectory(async ({ directory }) => {
+    const build = async (cwd, TZ, name) => {
+      const out = path.join(directory, name);
+      await run(process.execPath, [BUILD_SCRIPT, '--package', '--qualification', '--review-report',
+        `--outdir=${out}`, `--customer-release-config=${customerRelease}`, `--legal-release-bindings=${SYNTHETIC_BINDINGS}`,
+        `--privacy-policy-url=${PRIVACY_POLICY_URL}`], { cwd, env: { ...process.env, TZ } });
+      const archive = path.join(out, (await readdir(out)).find(name => name.endsWith('.zip')));
+      const review = path.join(out, 'technical-review.json');
+      const bytes = await readFile(archive);
+      return { archive, bytes, review, report: JSON.parse(await readFile(review, 'utf8')) };
+    };
+    const first = await build(EXTENSION_ROOT, 'Pacific/Honolulu', 'negative');
+    const second = await build(directory, 'Asia/Tokyo', 'positive');
+    assert.ok(first.bytes.equals(second.bytes), 'the complete archive must be byte-identical');
+    assert.deepEqual(first.report, second.report);
+    const files = unzipSync(first.bytes);
+    const { report } = first;
+    assert.equal(report.qualification_only, true);
+    assert.equal(report.artifact_sha256, createHash('sha256').update(first.bytes).digest('hex'));
+    assert.equal(files['technical-review.json'], undefined);
+    assert.equal(files['popup.html'], undefined);
+    assert.equal(files['popup.js'], undefined);
+    assert.deepEqual(Object.keys(report.bundles).sort(), Object.keys(files).filter(name => name.endsWith('.js')).sort());
+    assert.equal(report.bundles['background.js'].entry, 'background-read-only.mts');
+    assert.ok(report.bundles['setup.js'].inputs.includes('ui/setup-render.mts'));
+    assert.ok(!report.bundles['background.js'].inputs.some(name => name.startsWith('ui/')));
+    assert.ok(report.permissions.every(p => p.owners.length));
+    assert.ok(report.audit.excluded_local_modules.includes('transport/agent-command-service'));
+    assert.doesNotMatch(JSON.stringify(report), /"[A-Za-z]:[\\/]|file:\/\//u);
+    const result = { label: 'edge', extension_id: report.extension_id, artifact_sha256: report.artifact_sha256, result: 'passed' };
+    const record = edge => recordBrowserResults({ path: first.review, artifact: first.archive, browsers: { edge } });
+    await assert.rejects(record({ ...result, artifact_sha256: '0'.repeat(64) }));
+    await assert.rejects(record({ ...result, result: 'failed' }));
+    await assert.rejects(record({ ...result, label: 'current' }));
+    await record(result);
+    assert.deepEqual(JSON.parse(await readFile(first.review, 'utf8')).browser_results, { edge: result });
+    assert.ok(first.bytes.equals(await readFile(first.archive)));
+  });
+});
+
+test('public packaging rejects a missing desktop download with otherwise valid candidate inputs', async () => {
+  await withScratchDirectory(async ({ directory }) => {
+    const result = await runBuild(['--package', `--outdir=${directory}/public`,
+      `--legal-release-bindings=${SYNTHETIC_BINDINGS}`, `--privacy-policy-url=${PRIVACY_POLICY_URL}`]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.output, /desktop_app_download_url_required/);
+  });
+});
+
 test('support archive audit binds independently supplied channels including an empty input', async () => {
   await withScratchDirectory(async ({ directory }) => {
     const release = { schema: 'ofca-customer-release/v2', setup_transfer_receiver_url: '',
@@ -114,7 +165,7 @@ test('support archive audit binds independently supplied channels including an e
     const invoke = (input, ...args) => run(process.execPath, [BUILD_SCRIPT, `--outdir=${out}`,
       `--customer-release-config=${input}`, `--legal-release-bindings=${SYNTHETIC_BINDINGS}`, ...args],
     { cwd: EXTENSION_ROOT });
-    await invoke(selected, '--package', `--privacy-policy-url=${PRIVACY_POLICY_URL}`);
+    await invoke(selected, '--package', '--qualification', `--privacy-policy-url=${PRIVACY_POLICY_URL}`);
     const archive = path.join(out, (await readdir(out)).find(name => name.endsWith('.zip')));
     const audit = (input, file = archive) => invoke(input, '--audit-package', `--artifact=${file}`);
     assert.match((await audit(selected)).stdout, /Chrome archive audit passed/);
@@ -166,7 +217,7 @@ test('release bindings reuse the runtime instrument validator', async () => {
 test('a production package is refused without Legal release bindings', async () => {
   await withScratchDirectory(async ({ signingRule }) => {
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
     ]);
     assert.notEqual(result.code, 0, result.output);
@@ -192,7 +243,7 @@ test('a production package is refused when Legal release bindings are invalid', 
     await writeFile(bindingsPath, JSON.stringify(bindings), 'utf8');
 
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${bindingsPath}`,
     ]);
@@ -206,7 +257,7 @@ test('a production package is refused when Legal release bindings are invalid', 
 test('a production package is created with valid Legal release bindings', async () => {
   await withScratchDirectory(async ({ signingRule }) => {
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${SYNTHETIC_BINDINGS}`,
     ]);
@@ -222,7 +273,7 @@ async function readBuiltBackground() {
 test('a packaged build binds the runtime to the verified instruments', async () => {
   await withScratchDirectory(async ({ signingRule }) => {
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${SYNTHETIC_BINDINGS}`,
     ]);
@@ -261,7 +312,7 @@ test('a development build leaves the runtime unbound', async () => {
 test('the recorded digest is the digest of the bindings file as fetched', async () => {
   await withScratchDirectory(async ({ signingRule }) => {
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${SYNTHETIC_BINDINGS}`,
     ]);
@@ -340,7 +391,7 @@ test('a production package is refused when the bindings members are reordered', 
     await writeFile(reorderedPath, reordered, 'utf8');
 
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${reorderedPath}`,
     ]);
@@ -355,7 +406,7 @@ test('a production package is refused when the bindings file is pretty-printed',
     await writeFile(bindingsPath, authoredOrderJson(await readSyntheticBindings()), 'utf8');
 
     const result = await runBuild([
-      '--package',
+      '--package', '--qualification',
       `--privacy-policy-url=${PRIVACY_POLICY_URL}`,
       `--legal-release-bindings=${bindingsPath}`,
     ]);

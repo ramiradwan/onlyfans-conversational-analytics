@@ -17,46 +17,49 @@ export const ONLYFANS_ORIGIN_PATTERN = 'https://onlyfans.com/*';
 export const LOCAL_SERVICE_ORIGIN = 'http://bridge.localhost:17871';
 export const LOCAL_SERVICE_ORIGIN_PATTERN = `${LOCAL_SERVICE_ORIGIN}/*`;
 
-export async function openPopup(context, targetExtensionId, pageErrors) {
-  const previousErrorCount = pageErrors.length;
-  const popup = await context.newPage();
-  popup.on('pageerror', (error) => pageErrors.push(error.message));
-  await popup.goto(`chrome-extension://${targetExtensionId}/popup.html`, {
-    waitUntil: 'domcontentloaded',
-  });
-  try {
-    await expect(popup.locator('#mode-label')).not.toHaveText('Checking status…');
-  } catch (error) {
-    if (pageErrors.length > previousErrorCount) {
-      throw new Error(`Extension page failed to start: ${pageErrors.slice(previousErrorCount).join('; ')}`, { cause: error });
-    }
-    throw error;
-  }
-  return popup;
+// A click can focus an existing tab or create one. Match the destination
+// in both cases so an unrelated page event cannot satisfy this wait.
+async function openExtensionTab(source, button, destination) {
+  const base = new URL(destination, source.url()).href;
+  const context = source.context();
+  await source.bringToFront();
+  await source.locator(button).click();
+  let tab;
+  await expect.poll(() => {
+    tab = context.pages().find(page => page.url() === base || page.url().startsWith(base + '#'));
+    return Boolean(tab);
+  }, { message: 'Waiting for ' + destination + ' after clicking ' + button }).toBe(true);
+  await tab.bringToFront();
+  return tab;
 }
 
-export async function openSetup(popup) {
-  const context = popup.context();
-  const base = new URL('setup.html', popup.url()).href;
-  let setup = context.pages().find((page) => page.url() === base || page.url().startsWith(base + '#'));
-  if (!setup) {
-    const opened = context.waitForEvent('page');
-    await popup.locator('#journey-primary').click();
-    setup = await opened;
-    await expect(setup).toHaveURL(/\/setup\.html#journey=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-  }
-  await setup.bringToFront();
+export async function openSetupFromOptions(options) {
+  const setup = await openExtensionTab(options, '#open-setup', 'setup.html');
+  await expect(setup).toHaveURL(/\/setup\.html#journey=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
   await expect(setup.locator('main')).toHaveAttribute('data-ready', 'true');
   return setup;
 }
 
-export async function openManageExtension(popup) {
-  const context = popup.context();
-  const base = new URL('options.html', popup.url()).href;
-  const existing = context.pages().find((page) => page.url() === base || page.url().startsWith(base + '#'));
-  const opened = existing ? Promise.resolve(existing) : context.waitForEvent('page');
-  await popup.locator('#open-manage').click();
-  const options = await opened;
+export async function openOptions(context, extensionId, pageErrors) {
+  const page = await context.newPage();
+  page.on('pageerror', error => pageErrors.push(error.message));
+  await page.goto(`chrome-extension://${extensionId}/options.html`, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('main')).toHaveAttribute('data-ready', 'true');
+  return page;
+}
+
+// Use the packaged Options action so the worker registers the workspace.
+export async function openSetup(context, extensionId, pageErrors) {
+  const options = await openOptions(context, extensionId, pageErrors);
+  try {
+    const setup = await openSetupFromOptions(options);
+    setup.on('pageerror', error => pageErrors.push(error.message));
+    return setup;
+  } finally { await options.close(); }
+}
+
+export async function openManageExtension(setup) {
+  const options = await openExtensionTab(setup, '#open-options', 'options.html');
   await expect(options.locator('#data')).toBeVisible();
   return options;
 }
@@ -167,38 +170,37 @@ throw 'Chrome optional host permission prompt was not found'
   });
 }
 
-export async function configureSyntheticLegalBindings(worker, popup) {
+export async function configureSyntheticLegalBindings(worker, setup) {
   await worker.evaluate((bindings) => {
     globalThis.__OFCA_TEST_LEGAL_RELEASE_BINDINGS__ = bindings;
   }, syntheticLegalBindings);
-  await popup.reload({ waitUntil: 'domcontentloaded' });
-  await expect(popup.locator('#legal-unavailable')).toBeHidden();
+  await setup.reload({ waitUntil: 'domcontentloaded' });
+  await expect(setup.locator('#legal-unavailable')).toBeHidden();
 }
 
-export async function completePreModeLegalActions(popup, mode = 'preview') {
-  popup = await openSetup(popup);
-  await expect(popup.locator('#start-choice')).toBeVisible();
-  await popup.locator(mode === 'full' ? '#start-full' : '#start-preview').click();
+export async function completePreModeLegalActions(setup, mode = 'preview') {
+  await expect(setup.locator('#start-choice')).toBeVisible();
+  await setup.locator(mode === 'full' ? '#start-full' : '#start-preview').click();
   if (mode === 'full') {
-    await expect(popup.locator('#desktop-entry')).toBeVisible();
-    await admitSyntheticBrowserAccess(popup);
+    await expect(setup.locator('#desktop-entry')).toBeVisible();
+    await admitSyntheticBrowserAccess(setup);
   }
-  await expect(popup.locator('#pre-mode')).toBeVisible();
-  if (mode === 'full') await assertFullProminentDisclosure(popup, { initial: true });
+  await expect(setup.locator('#pre-mode')).toBeVisible();
+  if (mode === 'full') await assertFullProminentDisclosure(setup, { initial: true });
   else {
-    const preview = popup.locator('#preview-disclosure');
+    const preview = setup.locator('#preview-disclosure');
     await expect(preview).toContainText('It keeps local tokens');
     await expect(preview).toContainText('the key used to create them');
     await expect(preview).toContainText('today and the previous six days');
     await expect(preview).toContainText('observation code already attached to a page can still temporarily process');
   }
-  await popup.locator('#terms-accepted').check();
-  await expect(popup.locator('#risk-acknowledged')).toBeEnabled();
-  await popup.locator('#risk-acknowledged').check();
-  await expect(popup.locator(`#enable-${mode}`)).toBeEnabled();
-  await expect(popup.locator('#terms-recorded')).toHaveText('Recorded');
-  await expect(popup.locator('#risk-recorded')).toHaveText('Recorded');
-  return popup;
+  await setup.locator('#terms-accepted').check();
+  await expect(setup.locator('#risk-acknowledged')).toBeEnabled();
+  await setup.locator('#risk-acknowledged').check();
+  await expect(setup.locator(`#enable-${mode}`)).toBeEnabled();
+  await expect(setup.locator('#terms-recorded')).toHaveText('Recorded');
+  await expect(setup.locator('#risk-recorded')).toHaveText('Recorded');
+  return setup;
 }
 
 /** Extension-consent precondition only, not proof of native/task admission.
@@ -207,9 +209,9 @@ export async function completePreModeLegalActions(popup, mode = 'preview') {
  */
 export async function admitSyntheticBrowserAccess(setup) {
   const record = await setup.evaluate(async () => {
-    const result = await chrome.runtime.sendMessage({ type: 'ofca.workspace.v1', action: 'read' });
+    const result = await chrome.runtime.sendMessage({ type: 'ofca.workspace.v1', action: 'snapshot' });
     if (result?.ok !== true) throw Error('fixture_workspace_unavailable');
-    return result.result;
+    return result.result.record;
   });
   const task = { task_id: randomUUID(), journey_id: record.journey_id, operation_id: randomUUID(),
     purpose: 'browser.access', scope_digest: randomBytes(32).toString('hex'), source_revision: 0,
@@ -236,9 +238,9 @@ async function hasOrigins(worker, origins) {
   }, origins);
 }
 
-async function acceptPermissionFor(context, popup, worker, buttonName, origins, requestKind = 'full') {
+async function acceptPermissionFor(context, setup, worker, buttonName, origins, requestKind = 'full') {
   const alreadyGranted = await hasOrigins(worker, origins);
-  await popup.getByRole('button', { name: buttonName }).click();
+  await setup.getByRole('button', { name: buttonName }).click();
   if (!alreadyGranted) await acceptNativeHostPermissionPrompt(context, {
     requestKind,
     readPermission: () => hasOrigins(worker, origins),
@@ -249,13 +251,12 @@ async function acceptPermissionFor(context, popup, worker, buttonName, origins, 
         (pattern) => chrome.permissions.contains({ origins: [pattern] }),
         origin,
       ),
-      { message: `The popup transition did not grant ${origin}.` },
+      { message: `The Setup transition did not grant ${origin}.` },
     ).toBe(true);
   }
 }
 
-export async function enablePreviewAnalytics(context, popup, worker) {
-  const setup = await openSetup(popup);
+export async function enablePreviewAnalytics(context, setup, worker) {
   await expect(setup.locator('#enable-preview')).toBeEnabled();
   await acceptPermissionFor(
     context,
@@ -266,13 +267,13 @@ export async function enablePreviewAnalytics(context, popup, worker) {
     'preview',
   );
   await expect(setup.locator('#preview-metrics')).toBeVisible();
-  await popup.bringToFront();
+  await setup.bringToFront();
 }
 
-export async function assertFullProminentDisclosure(popup, { initial = false } = {}) {
-  const full = popup.locator('#full-disclosure');
+export async function assertFullProminentDisclosure(setup, { initial = false } = {}) {
+  const full = setup.locator('#full-disclosure');
   await expect(full).toBeVisible();
-  if (initial) await expect(popup.locator('#activation-title')).toHaveText('Turn on Full analytics');
+  if (initial) await expect(setup.locator('#activation-title')).toHaveText('Turn on Full analytics');
   await expect(full).toContainText('Full handles and keeps message text, identifiers, participant details');
   await expect(full).toContainText('companion analytics app on the same computer');
   await expect(full).toContainText('no general automatic expiry');
@@ -284,36 +285,35 @@ export async function assertFullProminentDisclosure(popup, { initial = false } =
   await expect(risk).toBeVisible();
   await expect(notice).toHaveAttribute('href', /^https:\/\//);
   await expect(risk).toHaveAttribute('href', /^https:\/\//);
-  const choices = popup.locator('#separate-choices-disclosure');
+  const choices = setup.locator('#separate-choices-disclosure');
   await expect(choices).toBeVisible();
   await expect(choices).toContainText('Enabling Full does not enable history access');
   await expect.poll(async () => {
     const [copy, action] = await Promise.all([choices.boundingBox(),
-      popup.locator('#enable-full').boundingBox()]);
+      setup.locator('#enable-full').boundingBox()]);
     return copy !== null && action !== null && copy.y + copy.height <= action.y;
   }, { message: 'Separate choices must appear before the action' }).toBe(true);
-  await expect(popup.getByRole('button', { name: 'Enable Full analytics' })).toBeVisible();
+  await expect(setup.getByRole('button', { name: 'Enable Full analytics' })).toBeVisible();
 }
 
-export async function upgradePreviewToFull(context, popup, worker) {
-  const review = popup.locator('#journey-primary');
+export async function upgradePreviewToFull(context, setup, worker) {
+  const review = setup.locator('#journey-primary');
   await expect(review).toHaveText('Review Full analytics');
   await review.click();
-  const setup = await openSetup(popup);
   await expect(setup.locator('#desktop-entry')).toBeVisible();
   await admitSyntheticBrowserAccess(setup);
   await assertFullProminentDisclosure(setup);
   await acceptPermissionFor(context, setup, worker, 'Enable Full analytics', [ONLYFANS_ORIGIN_PATTERN]);
   await expect(setup.locator('#journey-title')).toHaveText('Browser access is ready');
   await finishSyntheticBrowserAccess(setup);
-  await popup.bringToFront();
+  await setup.bringToFront();
 }
 
-export async function connectFullAnalytics(context, popup, worker) {
-  await configureSyntheticLegalBindings(worker, popup);
-  const setup = await completePreModeLegalActions(popup, 'full');
+export async function connectFullAnalytics(context, setup, worker) {
+  await configureSyntheticLegalBindings(worker, setup);
+  await completePreModeLegalActions(setup, 'full');
   await acceptPermissionFor(context, setup, worker, 'Enable Full analytics', [ONLYFANS_ORIGIN_PATTERN]);
   await expect(setup.locator('#journey-title')).toHaveText('Browser access is ready');
   await finishSyntheticBrowserAccess(setup);
-  await popup.bringToFront();
+  await setup.bringToFront();
 }

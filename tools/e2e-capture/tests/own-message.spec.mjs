@@ -5,7 +5,7 @@ import { expect, test } from '@playwright/test';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
 import { BrainProcess } from '../lib/brain.mjs';
 import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture } from '../lib/brain-probe.mjs';
-import { connectFullAnalytics, openPopup } from '../lib/consent-ui.mjs';
+import { connectFullAnalytics, openSetup } from '../lib/consent-ui.mjs';
 import { extensionId, extensionState, extensionWorker,
   launchExtensionBrowser } from '../lib/extension-browser.mjs';
 import { assertBuiltExtension, assertBuiltSpa } from '../lib/paths.mjs';
@@ -25,8 +25,8 @@ test('an own message pushed by the platform socket reaches the Brain as outbound
       projectionDatabasePath: path.join(root, 'projections.sqlite3'), extensionId: id });
     await brain.start();
     const errors = [];
-    const popup = await openPopup(context, id, errors);
-    await connectFullAnalytics(context, popup, worker);
+    const setup = await openSetup(context, id, errors);
+    await connectFullAnalytics(context, setup, worker);
     for (const page of context.pages()) {
       if (page.url().startsWith('chrome-extension://')) await page.close();
     }

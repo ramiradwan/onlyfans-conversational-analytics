@@ -104,9 +104,8 @@ def _clear_extension_archives() -> None:
 def _build_environment() -> dict[str, str]:
     """The packaging environment CI provides.
 
-    ZIP entries carry a naive local time, so the archive the release path
-    produces is only the fixed 1980-01-01T00:00:00 the attestation requires
-    when the packaging host runs in UTC, as the hosted runners do.
+    Match the hosted runners. Extension tests also verify identical ZIP bytes
+    on either side of UTC, including the fixed DOS timestamp.
     """
 
     return os.environ | {"TZ": "UTC"}
@@ -202,6 +201,7 @@ def packaged_release(
     packaged = _run_extension_build(
         [
             "--package",
+            "--qualification",
             f"--legal-release-bindings={LEGAL_FIXTURE}",
             f"--privacy-policy-url={PRIVACY_POLICY_URL}",
             f"--customer-release-config={customer_release_config}",
@@ -509,13 +509,13 @@ def test_a_self_consistent_package_still_has_to_pass_the_audit(
     """
 
     entries = _store_entries(packaged_release["bytes"])
-    popup = entries["popup.html"].replace(
+    workspace = entries["setup.html"].replace(
         b"Observed in this browser", b"Observed in this browsel", 1
     )
-    assert popup != entries["popup.html"]
-    entries["popup.html"] = popup
+    assert workspace != entries["setup.html"]
+    entries["setup.html"] = workspace
     metadata = json.loads(entries["build-meta.json"].decode("utf-8"))
-    metadata["outputs"]["popup.html"] = f"sha256:{hashlib.sha256(popup).hexdigest()}"
+    metadata["outputs"]["setup.html"] = f"sha256:{hashlib.sha256(workspace).hexdigest()}"
     entries["build-meta.json"] = json.dumps(metadata, indent=2).encode("utf-8") + b"\n"
 
     chrome_zip = _qualified_zip(

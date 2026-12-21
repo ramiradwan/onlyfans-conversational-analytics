@@ -49,13 +49,13 @@ def test_cli_reports_valid_manifest(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_every_extension_customer_state_is_mapped(manifest: dict) -> None:
-    source = (ROOT / "extension" / "runtime" / "customer-journey.mjs").read_text(encoding="utf-8")
+    source = (ROOT / "extension" / "runtime" / "customer-journey.mts").read_text(encoding="utf-8")
     declared = source.split("CUSTOMER_STATES = Object.freeze({", 1)[1].split("});", 1)[0]
     constants = {line.split(":", 1)[0].strip() for line in declared.splitlines() if ":" in line}
     anchored = {
         state["anchor"]["text"].split(":", 1)[0]
         for state in manifest["states"]
-        if state["anchor"]["file"] == "extension/runtime/customer-journey.mjs"
+        if state["anchor"]["file"] == "extension/runtime/customer-journey.mts"
     }
     assert constants
     assert constants == anchored

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { validateCustomerReleaseConfig } from '../runtime/customer-release-config.mjs';
+import { validateCustomerReleaseConfig } from '../runtime/customer-release-config.mts';
 
 const base = {
   schema: 'ofca-customer-release/v1',

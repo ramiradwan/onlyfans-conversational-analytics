@@ -48,9 +48,9 @@ try {
   }, bindings);
   const user = await context.newPage(); await user.goto('https://onlyfans.com/my/chats');
   const token = await user.evaluate(() => fixtureDocumentToken);
-  const launcher = await context.newPage(); await launcher.goto(`chrome-extension://${id}/popup.html`);
-  await launcher.waitForSelector('#journey-primary:not(.hidden)');
-  const newSetup = context.waitForEvent('page'); await launcher.locator('#journey-primary').click();
+  const launcher = await context.newPage(); await launcher.goto(`chrome-extension://${id}/options.html`);
+  await launcher.waitForSelector('#open-setup:not(.hidden)');
+  const newSetup = context.waitForEvent('page'); await launcher.locator('#open-setup').click();
   const setup = await newSetup;
   await setup.evaluate(() => {
     globalThis.renderedModes = [];
@@ -74,7 +74,7 @@ try {
   assert.equal(summary.consent.mode, 'preview'); assert.equal(summary.phase, 'preview');
   assert.equal(summary.brain_bound, false); assert.equal(summary.reload_required, false);
   report.checks.push('extension-only Preview without Brain or hosted identity');
-  await launcher.locator('#journey-primary').click();
+  await launcher.locator('#open-setup').click();
   assert.equal(context.pages().filter((page) => page.url().startsWith(`chrome-extension://${id}/setup.html`)).length, 1);
   report.checks.push('repeat workspace open reuses one tab');
   const before = await user.evaluate(() => ({ fetch: window.fetch, hook: globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.version }));

@@ -289,7 +289,7 @@ function declarationBlock(selector: string, declarations: Array<[string, string]
 
 /**
  * Emits the CSS custom properties consumed by surfaces that cannot import the React
- * theme (extension popup, desktop provisioning page).
+ * theme (extension pages, desktop provisioning page).
  */
 export function generateStaticTokensCss(tokensJsonSource: string, explicitScheme = false): string {
   const resolved = resolveTokens(tokensJsonSource);
@@ -485,7 +485,7 @@ function main(): void {
       );
       if (writeIfChanged(consumerPath, updated)) console.log('Updated design tokens in ' + consumer);
     }
-    for (const [consumer, count] of [['extension/popup.html', 2], ['extension/setup.html', 2], ['extension/options.html', 2]] as const) {
+    for (const [consumer, count] of [['extension/setup.html', 2], ['extension/options.html', 2]] as const) {
       const consumerPath = path.join(repositoryRoot, consumer);
       writeIfChanged(consumerPath, replaceStaticFontPreloads(fs.readFileSync(consumerPath, 'utf8'), fonts, count));
     }

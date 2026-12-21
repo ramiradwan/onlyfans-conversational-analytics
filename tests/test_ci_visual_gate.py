@@ -45,11 +45,11 @@ def inventory():
         {"id": "review-light-rail", "kind": "review", "group": "remaining",
          "configuration": {"mode": "light", "name": "light: rail"}, "observations": ["light: rail"],
          "report": "review/acceptance.json", "files": ["review/acceptance.json", "review/rail-light.png"]},
-        {"id": "static-popup-ready-light-390", "kind": "static", "group": "remaining",
-         "configuration": {"surface": "popup", "state": "ready", "mode": "light", "viewport": {"width": 390, "height": 600}},
-         "observations": ["check:popup-ready-light-390", "fold", "full"], "report": "static-surfaces/acceptance.json",
-         "files": ["static-surfaces/acceptance.json", "static-surfaces/popup-ready-light-390-geometry.json",
-                   "static-surfaces/popup-ready-light-390-fold.png", "static-surfaces/popup-ready-light-390-full.png"]},
+        {"id": "static-setup-full_ready-light-390", "kind": "static", "group": "remaining",
+         "configuration": {"surface": "setup", "state": "full_ready", "mode": "light", "viewport": {"width": 390, "height": 600}},
+         "observations": ["check:setup-full_ready-light-390", "fold", "full"], "report": "static-surfaces/acceptance.json",
+         "files": ["static-surfaces/acceptance.json", "static-surfaces/setup-full_ready-light-390-geometry.json",
+                   "static-surfaces/setup-full_ready-light-390-fold.png", "static-surfaces/setup-full_ready-light-390-full.png"]},
     ]
     value = {"schema": "visual-ci-inventory/v1", "workers": 4, "fixed_now": NOW, "cases": cases,
         "shared_files": {"dynamic-a": ["manifest.json", "transitions/manifest.json"],
@@ -240,7 +240,7 @@ def test_claimed_coverage_cannot_replace_source_expected_inventory(tmp_path, inv
     ("review/acceptance.json", lambda report: report["checks"][0].update(result="failed")),
     ("review/acceptance.json", lambda report: report["checks"].clear()),
     ("static-surfaces/acceptance.json", lambda report: report["entries"].pop()),
-    ("static-surfaces/popup-ready-light-390-geometry.json", lambda report: report.update(revision="b" * 40)),
+    ("static-surfaces/setup-full_ready-light-390-geometry.json", lambda report: report.update(revision="b" * 40)),
     ("manifest.json", lambda report: report["freshness"].clear()),
     ("manifest.json", lambda report: report["dynamic"][0].update(states=[])),
     ("manifest.json", lambda report: report["entries"].append(copy.deepcopy(report["entries"][0]))),
@@ -415,7 +415,7 @@ def test_malformed_observer_diagnostics_cannot_enter_restricted_artifacts(tmp_pa
     if mutation == 'unknown-code': value[0]['code'] = canary
     if mutation == 'wrong-phase': value[0]['phase'] = 'observer_read'
     if mutation == 'private-region': value[0]['region'] = canary
-    if mutation == 'cross-view': value[0]['region'] = 'popup-status'
+    if mutation == 'cross-view': value[0]['region'] = 'extension-stage'
     if mutation == 'missing-region': del value[0]['region']
     if mutation == 'non-null-region': value[0] = {'code':'observer_read_failed','phase':'observer_read','region':canary}
     if mutation == 'duplicate': value *= 2
@@ -427,7 +427,7 @@ def test_malformed_observer_diagnostics_cannot_enter_restricted_artifacts(tmp_pa
         receipt.update(complete=False, exit_code=1)
         receipt['cases'][0].update(outcome='passed' if mutation == 'passed' else 'failed', observer_diagnostics=value)
         # A producer's substituted view cannot expand the independent case allowlist.
-        if mutation == 'cross-view': receipt['cases'][0]['configuration'] = {'view':'popup'}
+        if mutation == 'cross-view': receipt['cases'][0]['configuration'] = {'view':'setup'}
     _edit(raw, 'capture-ci.json', fail)
     summary = tmp_path/'summary.md'
     monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))

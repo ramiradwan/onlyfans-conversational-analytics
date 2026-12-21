@@ -119,16 +119,9 @@ for (const width of [320, 390, 1440]) for (const fontScale of [1, 2]) for (const
       if (document.documentElement && !document.documentElement.style.fontSize) document.documentElement.style.fontSize = `${16 * fontScale}px`;
     }).observe(document, { childList: true, subtree: true }); }, fontScale);
     await renderSurfaceState(page, SURFACE_STATES[group.states[0]]); await settle(page);
-    if (group.requirement === 'desktop-connection') await page.evaluate(() => {
-      const send = window.chrome.runtime.sendMessage;
-      window.chrome.runtime.sendMessage = async message => {
-        const response = await send(message);
-        if (message.type === 'ofca.ui.status' && window.__surfaceFixture.state.transport === 'disconnected') response.status.delivery.transport_state = 'disconnected';
-        return response;
-      };
-    });
-    await page.locator('#journey-title').focus();
+    await page.locator('#desktop-entry-title').focus();
     const focus = await page.evaluate(() => document.activeElement.id);
+    assert.equal(focus, 'desktop-entry-title');
     for (const name of group.states.slice(1)) {
       await page.evaluate(state => window.__surfaceFixture.change(state, true), name === 'full_disconnected'
         ? { ...SURFACE_STATES.full_unavailable, transport: 'disconnected' } : SURFACE_STATES[name]);
@@ -166,13 +159,14 @@ for (const width of [320, 1280]) for (const [state, review] of [
   } finally { await page.close(); }
 });
 
-const popupBoxes = (page, selectors) => page.evaluate((selectors) => selectors.map((selector) => {
+const workspaceBoxes = (page, selectors) => page.evaluate((selectors) => selectors.map((selector) => {
   const { top, bottom } = document.querySelector(selector).getBoundingClientRect();
   return `${selector} ${top + scrollY}-${bottom + scrollY}`;
 }), selectors);
 
-for (const width of [320, 390]) for (const fontScale of [1, 2]) test(`popup sections stack in one page scroll at ${width} and ${fontScale}x text`, async () => {
-  for (const [name, state] of Object.entries(SURFACE_STATES).filter(([, state]) => state.surface === 'popup')) {
+for (const width of [320, 390]) for (const fontScale of [1, 2]) test(`workspace sections stack in one page scroll at ${width} and ${fontScale}x text`, async () => {
+  for (const name of ['off', 'preview', 'paused', 'connect', 'comparing', 'full_ready', 'desktop_controlled', 'desktop_controlled_paused']) {
+    const state = SURFACE_STATES[name];
     const page = await browser.newPage({ viewport: { width, height: 600 }, reducedMotion: 'reduce' });
     try {
       await page.addInitScript((scale) => { new MutationObserver(() => { if (document.documentElement && !document.documentElement.style.fontSize) document.documentElement.style.fontSize = (16 * scale) + 'px'; }).observe(document, { childList: true, subtree: true }); }, fontScale);
@@ -187,53 +181,55 @@ for (const width of [320, 390]) for (const fontScale of [1, 2]) test(`popup sect
           node.scrollTop = start;
           return moved;
         }).map((node) => node.id || node.getAttribute('class') || node.localName);
-        const sections = [...document.querySelectorAll('.popup-content > [data-region-content] > *, nav.menu, footer')]
+        const sections = [...document.querySelectorAll('header, .extension-stage > [data-region-content] > *, footer')]
           .filter((node) => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' && !['absolute', 'fixed'].includes(getComputedStyle(node).position))
           .map((node) => ({ name: node.id || node.dataset.reservedRegion || node.localName, top: node.getBoundingClientRect().top, bottom: node.getBoundingClientRect().bottom }));
         const overlaps = sections.slice(1).flatMap((section, index) => section.top < sections[index].bottom - 0.5 ? [`${sections[index].name} and ${section.name}`] : []);
-        const action = document.querySelector('#journey-primary');
-        return { nested, overlaps, spill: action.getBoundingClientRect().bottom - action.parentElement.getBoundingClientRect().bottom };
+        const actions = [...document.querySelectorAll('main button')].filter(node => node.getClientRects().length);
+        const spill = Math.max(0, ...actions.map(node => node.getBoundingClientRect().bottom - node.parentElement.getBoundingClientRect().bottom));
+        return { nested, overlaps, spill };
       });
-      assert.deepEqual(layout.nested, [], `The ${name} popup scrolls inside the page`);
-      assert.deepEqual(layout.overlaps, [], `The ${name} popup overlaps its sections`);
-      assert(layout.spill <= 0.5, `The ${name} popup's status action extends ${layout.spill}px past its slot`);
+      assert.deepEqual(layout.nested, [], `The ${name} workspace scrolls inside the page`);
+      assert.deepEqual(layout.overlaps, [], `The ${name} workspace overlaps its sections`);
+      assert(layout.spill <= 0.5, `The ${name} workspace's status action extends ${layout.spill}px past its slot`);
     } finally { await page.close(); }
   }
 });
 
-const popupLayout = (page, selectors) => page.evaluate((selectors) => {
-  const edges = (node) => { const { top, bottom } = node.getBoundingClientRect(); return [top + scrollY, bottom + scrollY]; };
-  const action = document.querySelector('#journey-primary');
-  return { action: action.getBoundingClientRect().height, below: edges(action)[1], boxes: selectors.map((selector) => edges(document.querySelector(selector))) };
-}, selectors);
-// A status label that wraps differently moves what follows it by its own change in height, and nothing else moves.
-const assertPopupHeld = (current, initial, message) => {
-  const round = (value) => Math.round(value * 100) / 100;
-  const change = current.action - initial.action;
-  assert.deepEqual(current.boxes.map((box) => box.map(round)),
-    initial.boxes.map((box) => box.map((edge) => round(edge >= initial.below - 0.5 ? edge + change : edge))), message);
-};
+// Pausing changes the status copy and removes Pause. The workspace origin
+// and the spacing within the two Preview summaries must stay in place.
+const previewLayout = page => page.evaluate(() => {
+  const box = selector => document.querySelector(selector).getBoundingClientRect();
+  const metrics = box('#preview-metrics');
+  const summary = box('#preview-summary');
+  return {
+    card: box('#journey-card').top + scrollY,
+    heading: box('#journey-title').top + scrollY,
+    metrics: metrics.height, summary: summary.height, gap: summary.top - metrics.bottom,
+  };
+});
 
-for (const width of [320, 390]) for (const fontScale of [1, 2]) test(`pausing and resuming Preview keep the popup in place at ${width} and ${fontScale}x text`, async () => {
+for (const width of [320, 390]) for (const fontScale of [1, 2]) test(`pausing and resuming Preview preserve workspace layout at ${width} and ${fontScale}x text`, async () => {
   const page = await browser.newPage({ viewport: { width, height: 600 }, reducedMotion: 'reduce' });
   try {
     await page.addInitScript((scale) => { new MutationObserver(() => { if (document.documentElement && !document.documentElement.style.fontSize) document.documentElement.style.fontSize = (16 * scale) + 'px'; }).observe(document, { childList: true, subtree: true }); }, fontScale);
     await renderSurfaceState(page, SURFACE_STATES.preview);
     await settle(page);
-    const selectors = ['#journey-card', '#preview-metrics', '[data-reserved-region="surface-feedback"]', 'nav.menu', 'footer'];
-    const initial = await popupLayout(page, selectors);
+    const selectors = ['#journey-card', '#preview-metrics', '#preview-summary', '[data-reserved-region="surface-feedback"]', 'footer'];
+    const initial = await workspaceBoxes(page, selectors);
+    const preview = await previewLayout(page);
     await page.locator('#pause').focus();
     await page.keyboard.press('Enter');
     await page.locator('main[aria-busy="false"]').waitFor({ state: 'attached' });
     await page.locator('#pause').waitFor({ state: 'hidden' });
     await settle(page);
-    assertPopupHeld(await popupLayout(page, selectors), initial, 'Pausing moves the popup');
+    assert.deepEqual(await previewLayout(page), preview, 'Pausing moves the workspace or resizes Preview summaries');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'journey-title', 'Pausing must move focus to the status heading');
     await page.locator('#journey-primary').click();
     await page.locator('main[aria-busy="false"]').waitFor({ state: 'attached' });
     await page.locator('#pause').waitFor();
     await settle(page);
-    assertPopupHeld(await popupLayout(page, selectors), initial, 'Resuming moves the popup');
+    assert.deepEqual(await workspaceBoxes(page, selectors), initial, 'Resuming must restore the Preview layout');
   } finally { await page.close(); }
 });
 
@@ -242,16 +238,19 @@ for (const width of [320, 390]) test(`the desktop control note takes the Pause s
   try {
     await renderSurfaceState(page, SURFACE_STATES.full_ready);
     await settle(page);
-    const selectors = ['#journey-card', '#ready-details', '[data-reserved-region="surface-feedback"]', 'nav.menu', 'footer'];
-    const initial = await popupBoxes(page, selectors);
+    const selectors = ['#desktop-entry', '#full-status', '#ready-details', '[data-reserved-region="surface-feedback"]', 'footer'];
+    await page.locator('#pause-full').waitFor();
+    const initial = await workspaceBoxes(page, selectors);
     await page.evaluate((state) => window.__surfaceFixture.change(state, true), SURFACE_STATES.desktop_controlled);
     await page.locator('#desktop-control-note').waitFor();
     await settle(page);
-    assert.deepEqual(await popupBoxes(page, selectors), initial, 'Desktop control moves the popup');
+    assert.equal(await page.locator('#pause-full').isVisible(), false);
+    assert.deepEqual(await workspaceBoxes(page, selectors), initial, 'Desktop control moves the workspace');
     await page.evaluate((state) => window.__surfaceFixture.change(state, true), SURFACE_STATES.full_ready);
-    await page.locator('#pause').waitFor();
+    await page.locator('#pause-full').waitFor();
     await settle(page);
-    assert.deepEqual(await popupBoxes(page, selectors), initial, 'Releasing desktop control moves the popup');
+    assert.equal(await page.locator('#desktop-control-note').isVisible(), false);
+    assert.deepEqual(await workspaceBoxes(page, selectors), initial, 'Releasing desktop control moves the workspace');
   } finally { await page.close(); }
 });
 

@@ -3,18 +3,20 @@ import {
   UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
   DESKTOP_HANDOFF_WINDOW_KEY,
 } from './contracts/browser.mts';
-import { createSurfaceClient, openSurface, send } from './ui/surface-client.mjs';
-import { manualPairingAction, phaseLabel } from './ui/presentation.mjs';
-import { element, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mjs';
-import { transition, restoreAccess, allowHistory } from './ui/actions.mjs';
-import { createHandoffFinisher } from './ui/handoff.mjs';
+import { createSurfaceClient, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
+import { manualPairingAction, phaseLabel } from './ui/presentation.mts';
+import { element, main, dialog, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
+import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
+import { createHandoffFinisher } from './ui/handoff.mts';
 
 // Opened by the desktop app for the history permission: return once it is granted.
 const finishHandoff = createHandoffFinisher();
 function setPresentation() {
   const historyHandoff = location.hash === '#history';
-  document.querySelector('main').dataset.permissionHandoff = String(historyHandoff);
-  document.querySelector('h1').textContent = historyHandoff ? 'Allow message history' : 'Extension settings';
+  main().dataset.permissionHandoff = String(historyHandoff);
+  const heading = document.querySelector('h1');
+  if (!heading) throw new Error('Missing heading');
+  heading.textContent = historyHandoff ? 'Allow message history' : 'Extension settings';
 }
 setPresentation();
 
@@ -23,17 +25,18 @@ const client = createSurfaceClient((model) => { if (model.status) failed = false
 const page = createPageActions(client, render);
 // Pause lives in the setup page, or in the desktop app while it can control this browser.
 const mutations = ['revoke', 'forget-companion', 'history', 'clear-preview', 'delete-local-data', 'restore-access'];
-function canOpenCodeComparison(model) {
+function canOpenCodeComparison(model: SurfaceModel) {
   return location.hash !== '#history' && manualPairingAction(model) === 'pair';
 }
-function render(model) {
+function render(model: SurfaceModel) {
   const { status, legal } = model;
-  renderLoading(status, failed);
+  renderLoading(status, failed, model.connectionRecovery);
   text('runtime-title', model.connectionRecovery === 'retrying'
     ? 'The extension is reconnecting' : 'Extension status is unavailable');
-  const historyHandoff = document.querySelector('main').dataset.permissionHandoff === 'true';
+  const historyHandoff = main().dataset.permissionHandoff === 'true';
   const historyStatus = element('history-status');
   const historyStatusRegion = historyStatus.closest('.options-state');
+  if (!historyStatusRegion) throw new Error('Missing history status region');
   const historyChecking = historyHandoff && !status && !failed;
   if (historyChecking) {
     show('loading', false);
@@ -43,7 +46,7 @@ function render(model) {
   for (const id of mutations) page.lock(id, !status);
   show('open-code-comparison', canOpenCodeComparison(model));
   renderLegalLinks(legal);
-  const historyChosen = Boolean(status?.history_choice_revision) && model.pairing.state === 'paired';
+  const historyChosen = status !== null && Boolean(status.history_choice_revision) && model.pairing.state === 'paired';
   const canAllowHistory = historyChosen && !status.history_permission;
   show('history', canAllowHistory);
   page.lock('history', !canAllowHistory);
@@ -53,7 +56,7 @@ function render(model) {
     : status && historyHandoff ? 'Check your message history setting in the desktop app.' : '');
   if (historyHandoff && historyChosen && status.history_permission) void finishHandoff();
   if (!status) return;
-  document.querySelector('main').dataset.ready = 'true';
+  main().dataset.ready = 'true';
   text('mode-label', phaseLabel(status));
   text('site-access', status.onlyfans_permission ? 'Allowed for onlyfans.com' : 'Not allowed for onlyfans.com');
   show('revoke', status.onlyfans_permission || !['off', 'revoked'].includes(status.consent.mode));
@@ -62,9 +65,9 @@ function render(model) {
     : 'Open the desktop app to manage your analysis and stored messages.');
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.
-  const forgettable = model.pairing.state === 'paired' && model.pairing.desktop_control !== true;
+  const forgettable = model.pairing.state === 'paired' && model.connectionRecovery === 'idle' && status.capture_control_owner === 'offline';
   show('forget-companion', forgettable);
-  element('forget-companion').closest('.settings-row').classList.toggle('reserved-empty', !forgettable);
+  element('forget-companion').closest('.settings-row')?.classList.toggle('reserved-empty', !forgettable);
   text('pending-count', new Intl.NumberFormat().format(status.delivery?.pending_entries ?? 0));
   const drops = Object.values(status.delivery?.capture_drop_counts ?? {}).reduce((sum, count) => sum + (Number.isSafeInteger(count) ? count : 0), 0);
   text('capture-health', status.delivery?.startup_error_code ? 'Full analytics could not start. Open the desktop app.'
@@ -74,17 +77,17 @@ function render(model) {
     ? 'Your browser paused the creator site. Open the tab to continue.'
     : status.delivery?.history_error_code ? 'Message history needs attention in the desktop app.' : '');
 }
-function confirmAction(title, body, label) {
-  const dialog = element('confirm-dialog');
-  if (dialog.open) return Promise.resolve(false);
+function confirmAction(title: string, body: string, label: string) {
+  const confirmation = dialog('confirm-dialog');
+  if (confirmation.open) return Promise.resolve(false);
   text('confirm-title', title); text('confirm-body', body); text('confirm-action', label);
-  dialog.returnValue = '';
-  return new Promise((resolve) => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
-    dialog.showModal();
+  confirmation.returnValue = '';
+  return new Promise<boolean>((resolve) => {
+    confirmation.addEventListener('close', () => resolve(confirmation.returnValue === 'confirm'), { once: true });
+    confirmation.showModal();
   });
 }
-function destructive(id, title, body, label, operation, success) {
+function destructive(id: string, title: string, body: string, label: string, operation: () => Promise<unknown>, success: string) {
   element(id).addEventListener('click', () => {
     if (page.busy) return;
     void confirmAction(title, body, label).then((confirmed) => { if (confirmed) void page.run(operation, success); });
@@ -105,10 +108,11 @@ page.bind('history', () => allowHistory(client.model.status?.history_choice_revi
 page.bind('open-setup', () => openSurface('setup'));
 page.bind('open-code-comparison', () => {
   if (canOpenCodeComparison(client.model)) return chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') });
+  return undefined;
 });
 page.bind('open-dashboard', () => chrome.tabs.create({ url: client.model.config.dashboard_url }));
 page.bind('manage-desktop-data', () => chrome.tabs.create({ url: client.model.config.history_settings_url }));
-element('open-connection-details').addEventListener('click', () => element('connection-details-dialog').showModal());
+element('open-connection-details').addEventListener('click', () => dialog('connection-details-dialog').showModal());
 text('version-label', `Conversation Analytics · version ${chrome.runtime.getManifest().version}`);
 for (const id of mutations) page.lock(id, true);
 function focusSection() {

@@ -1,4 +1,5 @@
 import { exact } from '../../shared/browser-tasks/wire.mts';
+import type { CaptureControlOwner } from '../contracts/browser.mts';
 import { isReadiness } from './surface-readiness.mts';
 import { createControlDispatch, type ControlCallbacks } from './companion-controls.mts';
 import { createCompanionReports, type ReportSources } from './companion-reporting.mts';
@@ -15,7 +16,7 @@ import type { GrantTrust } from '../transport/grant-verifier.mts';
 import { openPairingStore, type PairingStore } from './companion-pairing-store.mts';
 import { loadPackagedSnow } from './packaged-snow.mts';
 import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-identity.mts';
-import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
+import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, CompanionOfflineError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
 import { parseMessage } from '../transport/pairing-contract.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
@@ -94,6 +95,37 @@ export function createCompanionClient({
     if (diagnosticEvents.length > 24) diagnosticEvents.shift();
   };
   let pairingOwner: PairingOwner | null = null;
+  let offline: 'unpaired' | 'unreachable' | null = null;
+
+  function captureControlOwner(): CaptureControlOwner {
+    if (controlReady()) return 'desktop';
+    if (controlChannel() || pairingOwner || pairingAbort || connecting || controlOpening) return 'unknown';
+    return offline ? 'offline' : 'unknown';
+  }
+
+  function pairingKnown(paired: boolean) {
+    if (paired && offline !== 'unpaired') return;
+    const previous = offline;
+    offline = paired ? null : 'unpaired';
+    if (previous !== offline) notifySurfaces();
+  }
+
+  // Both Full and paused Full use their existing connection attempts. No
+  // extra probes, and no inferred ownership from a desktop tab or delivery.
+  async function openChannel(options: Parameters<typeof channelFactory>[0], version: number) {
+    if (generation !== version) throw failure();
+    if (offline) {
+      offline = null;
+      notifySurfaces();
+    }
+    try { return await channelFactory(options); }
+    catch (error) {
+      if (error instanceof CompanionOfflineError && generation === version && !options.signal?.aborted) {
+        offline = 'unreachable';
+      }
+      throw error;
+    }
+  }
   const store = () => {
     if (!storePromise) {
       const opening = Promise.resolve().then(() => storeFactory());
@@ -114,6 +146,7 @@ export function createCompanionClient({
   function invalidate() {
     record('invalidate');
     generation++;
+    offline = null;
     closeControl();
     pairingAbort?.abort();
     connectionAbort?.abort();
@@ -180,10 +213,10 @@ export function createCompanionClient({
       const pairingStore = await store();
       const snow = await loadSnow();
       current(); await permitted(accountId);
-      const channel = await channelFactory({
+      const channel = await openChannel({
         url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
         accountId, requestId, trust: await trust(), signal: controller.signal,
-      });
+      }, version);
       try {
         current(); await permitted(accountId);
         if (channel.identity.creator_account_id !== accountId) throw failure();
@@ -233,7 +266,10 @@ export function createCompanionClient({
     connecting = bounded;
     try { return await bounded; } finally {
       clearTimeout(timer);
-      if (connecting === bounded) { connecting = null; connectingAccount = null; connectionAbort = null; }
+      if (connecting === bounded) {
+        connecting = null; connectingAccount = null; connectionAbort = null;
+        if (offline) notifySurfaces();
+      }
     }
   }
   function scheduleStable(bound: Connection) {
@@ -289,11 +325,14 @@ export function createCompanionClient({
     return null;
   }
   let control: ControlSession | null = null;
-  let controlOpening: Promise<void> | null = null, controlRetryTimer: number | null = null;
+  let controlOpening: { promise: Promise<void>; controller: AbortController } | null = null;
+  let controlRetryTimer: number | null = null;
   function closeControl() {
     if (controlRetryTimer !== null) { timers.clearTimeout(controlRetryTimer); controlRetryTimer = null; }
     const wasReady = controlReady();
+    const opening = controlOpening; controlOpening = null;
     const current = control; control = null;
+    opening?.controller.abort();
     current?.controller.abort(); current?.channel.close();
     if (wasReady && !controlReady()) notifySurfaces();
   }
@@ -306,20 +345,22 @@ export function createCompanionClient({
   // storage, starts no runtime, and carries no activity.
   function ensureControl() {
     if (!allowsControl() || allowsFull?.()) { closeControl(); return Promise.resolve(); }
-    if (control || controlOpening || controlRetryTimer !== null) return controlOpening ?? Promise.resolve();
+    if (control || controlOpening || controlRetryTimer !== null) return controlOpening?.promise ?? Promise.resolve();
     const version = generation;
     const controller = new AbortController();
     const opening = (async () => {
       const pairingStore = await store();
       const saved = await pairingStore.status();
+      if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) return;
+      pairingKnown(saved.paired);
       const accountId = saved.identity?.creator_account_id;
       if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
       await recovery.reserve();
-      const current = () => { if (generation !== version || !allowsControl() || allowsFull?.()) throw failure(); };
+      const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
       current();
       const snow = await loadSnow();
-      const channel = await channelFactory({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
-        accountId, trust: await trust(), signal: controller.signal });
+      const channel = await openChannel({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
+        accountId, trust: await trust(), signal: controller.signal }, version);
       try {
         current();
         if (channel.identity.creator_account_id !== accountId) throw failure();
@@ -342,20 +383,30 @@ export function createCompanionClient({
       await sendSurface();
     })().catch(async (error: unknown) => {
       controller.abort();
-      if (!allowsControl() || allowsFull?.() || generation !== version) return;
+      if (controlOpening?.controller !== controller || !allowsControl() || allowsFull() || generation !== version) return;
       const retry = error && typeof error === 'object' && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number'
         ? error.retryAfterMs : await recovery.retryAfterMs().catch(() => 60_000);
-      scheduleControl(retry);
-    }).finally(() => { if (controlOpening === opening) controlOpening = null; });
-    controlOpening = opening;
+      if (controlOpening?.controller === controller) scheduleControl(retry);
+    }).finally(() => {
+      if (controlOpening?.controller !== controller) return;
+      controlOpening = null;
+      if (generation === version && offline === 'unreachable') notifySurfaces();
+    });
+    controlOpening = { promise: opening, controller };
     return opening;
   }
   async function hasSavedPairing() {
     if (!allowsFull?.()) return false;
-    return (await (await store()).status()).paired === true;
+    const version = generation;
+    const { paired } = await (await store()).status();
+    if (version === generation && allowsFull()) pairingKnown(paired);
+    return paired === true;
   }
   async function status(): Promise<PairingState> {
-    if (!allowsFull?.()) return { state: 'unavailable', comparison_code: null };
+    if (!allowsFull()) {
+      if (allowsControl() && (await (await store()).status()).paired) return { state: 'paired', comparison_code: null };
+      return { state: 'unavailable', comparison_code: null };
+    }
     if (await hasSavedPairing()) return { state: 'paired', comparison_code: null };
     if (['pairing', 'compare', 'pairing_failed', 'desktop_not_ready'].includes(state.state)) return { ...state };
     let account = null;
@@ -443,6 +494,7 @@ export function createCompanionClient({
   async function forget() {
     invalidate();
     await (await store()).forget();
+    pairingKnown(false);
     announce({ state: 'unpaired', comparison_code: null });
   }
 
@@ -512,7 +564,10 @@ export function createCompanionClient({
       await pair({ signal }); await onPaired();
       return true;
     } finally {
-      if (pairingOwner === owner) pairingOwner = null;
+      if (pairingOwner === owner) {
+        pairingOwner = null;
+        if (offline) notifySurfaces();
+      }
     }
   }
   function cancelFor(owner: PairingOwner) { if (pairingOwner !== null && pairingOwner === owner) pairingAbort?.abort(); }
@@ -523,10 +578,14 @@ export function createCompanionClient({
 
   const registerPopup = popupRegistration({
     chromeApi, owns, desktopAttempt: () => pairingOwner !== null && 'desktop' in pairingOwner && pairingOwner.desktop,
-    controlReady, readinessConsentEpoch, allowsFull, analysisReadiness, subscribe, pairFor, cancelFor, status, forget,
+    controlReady, readinessConsentEpoch, allowsFull, analysisReadiness, subscribe, pairFor, cancelFor, status,
+    forget: async () => {
+      if (captureControlOwner() !== 'offline') throw failure();
+      await forget();
+    },
   });
   return Object.freeze({ adapter, configAdapter, webSocketFactory, invalidate, pair, forget, hasSavedPairing, status, analysisReadiness, registerPopup,
-    pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, controlReady,
+    pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, controlReady, captureControlOwner,
     onRevoked(listener: () => Promise<unknown>) { revocationListener = listener; },
     get diagnosticEvents() { return diagnosticEvents.map((entry) => ({ ...entry })); },
     get credentialRotation() { return adapters.credentialRotation; },

@@ -4,8 +4,7 @@ import test from 'node:test';
 import {
   CUSTOMER_STATES,
   deriveCustomerJourney,
-  probeDesktopRuntime,
-} from '../runtime/customer-journey.mjs';
+} from '../runtime/customer-journey.mts';
 
 function status({ mode = 'full', phase = 'identity', transport = 'disconnected', sleeping = false } = {}) {
   return {
@@ -339,23 +338,6 @@ test('Full is ready only after secure delivery, commercial authority, and analys
   assert.equal(ready.title, 'Your analysis is ready');
 });
 
-test('desktop runtime probe reports an opened loopback socket and closes it', async () => {
-  let closed = false;
-  const reachable = await probeDesktopRuntime({
-    timeoutMs: 50,
-    webSocketFactory() {
-      const socket = {
-        close() { closed = true; },
-        set onopen(handler) { queueMicrotask(handler); },
-        set onerror(_handler) {},
-        set onclose(_handler) {},
-      };
-      return socket;
-    },
-  });
-  assert.equal(reachable, true);
-  assert.equal(closed, true);
-});
 
 test('D1 setup shows Full analytics is on with admission alone', () => {
   const input = {
@@ -393,19 +375,4 @@ test('setup unavailable readiness reports a terminal state and keeps the desktop
   assert.equal(result.primaryAction, 'open_dashboard');
   assert.equal(result.primaryLabel, 'Open desktop app');
   assert.equal(result.secondaryAction, null);
-});
-
-test('desktop runtime probe fails closed when no socket opens', async () => {
-  const reachable = await probeDesktopRuntime({
-    timeoutMs: 5,
-    webSocketFactory() {
-      return {
-        close() {},
-        set onopen(_handler) {},
-        set onerror(_handler) {},
-        set onclose(_handler) {},
-      };
-    },
-  });
-  assert.equal(reachable, false);
 });

@@ -1,4 +1,4 @@
-import { WORKSPACE_MESSAGE_TYPE } from '../contracts/browser.mts';
+import { WORKSPACE_MESSAGE_TYPE, WORKSPACE_STATE_KEY } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -6,12 +6,12 @@ import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { hasModeAccess, manualPairingAction } from '../ui/presentation.mjs';
-import { createFullReviewPersistence, fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mjs';
+import { hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
+import { fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
-const record = { journey_id: '11111111-1111-4111-8111-111111111111',
+const record = { version: 1, route: 'extension', journey_id: '11111111-1111-4111-8111-111111111111',
   draft_scope: { scope_id: '22222222-2222-4222-8222-222222222222', disclosure_bundle_id: 'a'.repeat(64) },
-  draft: { terms_checked: true, risk_checked: true, full_checked: false } };
+  draft: { terms_checked: true, risk_checked: true, choice: null } };
 const model = { status: { consent: { mode: 'preview' }, phase: 'preview' },
   legal: { configured: true, flow: { stage: 'mode_selection', terms_event_id: 'terms', risk_event_id: 'risk' } },
   pairing: { state: 'unpaired' }, config: {}, desktopLinked: false };
@@ -23,24 +23,27 @@ const initiallyHidden = new Set([...readFileSync(new URL('../setup.html', import
 // workspace read, storage notifications and rendering. Only platform/UI ports
 // are replaced; Full-review state and intent code stay in the production bundle.
 const stubs = {
-  'surface-client.mjs': `export function createSurfaceClient(render) { return { model: fixture.model, async start() { render(this.model); } }; }
-    export const send=fixture.send, openSurface=()=>{}, secureExternalUrl=()=>null;
+  'surface-client.mts': `export function createSurfaceClient(render) { return { model: fixture.model, async start() { render(this.model); } }; }
+    export const send=fixture.send, openSurface=fixture.openSurface, secureExternalUrl=()=>null;
     export class NoticeError extends Error {}`,
-  'presentation.mjs': `export const customerJourney=()=>fixture.journey,
+  'presentation.mts': `export const customerJourney=()=>fixture.journey,
     desktopOwnsCapture=(model)=>(model.status?.consent.mode==='full'
       || (model.status?.consent.mode==='paused' && model.status?.consent.resume_mode==='full'))
       && model.pairing?.desktop_control===true,
     hasModeAccess=fixture.hasModeAccess, manualPairingAction=fixture.manualPairingAction,
+    phaseLabel=()=>'',statusPresentation=()=>({label:'',body:''}),canControlCapture=()=>true,
+    isPreview=model=>model?.consent.mode==='preview',
     needsAgreement=()=>false, modeChoiceAvailable=()=>false;`,
-  'dom.mjs': `export const element=fixture.element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
+  'dom.mts': `export const element=fixture.element, input=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
     export const renderLoading=()=>{},renderJourney=()=>{},renderReadiness=()=>{},renderLegalLinks=()=>{};
-    export const createPageActions=()=>({busy:false,lock(){},bind(id,fn){fixture.actions[id]=fn}});`,
-  'actions.mjs': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{},openCreatorAccount=()=>{};',
-  'handoff.mjs': 'export const createHandoffFinisher=()=>()=>{},returnToDesktop=()=>{};',
+    export const createPageActions=()=>({busy:false,lock(){},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
+  'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{};',
+  'creator-navigation.mts': 'export const openCreatorAccount=()=>{};',
+  'handoff.mts': 'export const createHandoffFinisher=()=>()=>{},returnToDesktop=()=>{};',
 };
-const bundle = await build({ entryPoints: [fileURLToPath(new URL('../setup.js', import.meta.url))],
+const bundle = await build({ entryPoints: [fileURLToPath(new URL('../setup.mts', import.meta.url))],
   bundle: true, write: false, format: 'iife', plugins: [{ name: 'setup-platform-ports', setup(bundler) {
-    bundler.onResolve({ filter: /\.mjs$/ }, ({ path }) => {
+    bundler.onResolve({ filter: /\.mts$/ }, ({ path }) => {
       const name = path.split('/').at(-1);
       return stubs[name] ? { path: name, namespace: 'fixture' } : undefined;
     });
@@ -63,16 +66,29 @@ async function initialize(saved, admitted = record, intent = null, options = {})
   let admit;
   const admittedRead = new Promise((resolve) => { admit = resolve; });
   const listeners = [];
-  const state = { intent };
+  const state = { intent, generation: 1, record: structuredClone(admitted), task: options.task ?? null };
+  function snapshot() {
+    return structuredClone({ generation: state.generation, record: state.record, browser_task: state.task,
+      desktop_adopted: options.adopted === true, full_review_intent: state.intent });
+  }
   const fixture = { model: structuredClone(options.model ?? model), element, actions, hasModeAccess, manualPairingAction,
     journey: options.journey ?? { id: 'preview_available', title: 'Preview is ready' },
     show(id, visible) { element(id).hidden = !visible; visibility.push([id, visible]); },
+    openSurface(surface) { calls.push({ action: 'open', surface }); },
     async send(message) {
       calls.push(message);
-      if (message.action === 'browser_task') return options.task ?? null;
-      if (message.action === 'desktop_adoption') return { adopted: options.adopted === true };
-      if (message.action === 'draft' || message.action === 'dismiss_browser_task') return {};
-      return message.type === WORKSPACE_MESSAGE_TYPE ? admittedRead : null;
+      if (message.type !== WORKSPACE_MESSAGE_TYPE) return null;
+      await admittedRead;
+      if (message.action === 'snapshot') return snapshot();
+      if (message.action === 'dismiss_browser_task') { state.task = null; return {}; }
+      if (message.action === 'save_draft') {
+        assert.equal(message.generation, state.generation);
+        assert.equal(message.scope_id, state.record.draft_scope.scope_id);
+        state.record.draft = structuredClone(message.draft);
+        state.generation++;
+        return snapshot();
+      }
+      throw Error('unexpected command');
     } };
   runInNewContext(bundle.outputFiles[0].text, { fixture, sessionStorage: saved,
     location: { hash: `#journey=${admitted.journey_id}` },
@@ -85,7 +101,11 @@ async function initialize(saved, admitted = record, intent = null, options = {})
   assert.equal(element('full-disclosure').hidden, true, 'nothing is restored before worker admission');
   admit(structuredClone(admitted));
   await settle(); await settle();
-  return { fixture, calls, element, visibility, async review(value) {
+  return { fixture, calls, element, visibility, state, async removeWorkspace() {
+    state.record = null;
+    for (const listener of listeners) listener({ [WORKSPACE_STATE_KEY]: { oldValue: admitted } }, 'local');
+    await settle();
+  }, async review(value) {
     state.intent = value;
     for (const listener of listeners) listener({ [FULL_REVIEW_INTENT_KEY]: { newValue: value } }, 'session');
     await settle(); await settle();
@@ -102,26 +122,36 @@ for (const id of ['pairing_required', 'activation_required', 'full_ready', 'desk
     assert.equal(run.element('desktop-entry').dataset.tone, id === 'full_ready' ? 'success' : 'warning');
     if (id === 'full_ready') assert.equal(run.element('desktop-setup-code').hidden, true);
     for (const section of ['mode-choice', 'access-card', 'journey-card']) assert.equal(run.element(section).hidden, true);
-    assert.ok(run.calls.every(call => ['read', 'browser_task', 'desktop_adoption', 'context'].includes(call.action)));
+    assert.ok(run.calls.every(call => ['snapshot'].includes(call.action)));
   });
 }
 
+test('a deleted setup is registered again only on an explicit retry', async () => {
+  const run = await initialize(storage());
+  await run.removeWorkspace();
+  assert.equal(run.element('runtime-retry').hidden, false);
+  assert.deepEqual(run.calls.map(call => call.action), ['snapshot', 'snapshot']);
+  await run.fixture.actions['runtime-retry']();
+  assert.deepEqual(run.calls.at(-1), { action: 'open', surface: 'setup' });
+});
+
 test('Preview-to-Full intent survives reload and keeps Preview running until an admitted task requests consent', async () => {
-  const saved = storage(); createFullReviewPersistence(saved).write(record, true);
-  const first = await initialize(saved);
+  const saved = storage();
+  const intent = fullReviewIntent(record.journey_id, record.draft_scope);
+  const first = await initialize(saved, record, intent);
   assert.equal(first.element('desktop-entry').hidden, false);
   assert.equal(first.element('full-disclosure').hidden, true);
   assert.equal(first.fixture.model.status.consent.mode, 'preview');
-  const second = await initialize(saved);
+  const second = await initialize(saved, first.state.record, intent);
   assert.equal(second.element('desktop-entry').hidden, false);
   await second.fixture.actions['desktop-back']();
-  const third = await initialize(saved);
+  const third = await initialize(saved, second.state.record, intent);
   assert.equal(third.element('desktop-entry').hidden, true);
   assert.equal(third.element('preview-metrics').hidden, false);
 });
 
 test('a saved workspace Full choice survives loss of tab storage after browser restart', async () => {
-  const resumed = structuredClone(record); resumed.draft.full_checked = true;
+  const resumed = structuredClone(record); resumed.draft.choice = { mode: 'full', stage: 'review' };
   const run = await initialize(storage(), resumed);
   assert.equal(run.element('desktop-entry').hidden, false);
   assert.equal(run.fixture.model.status.consent.mode, 'preview');
@@ -145,8 +175,9 @@ for (const mismatch of ['journey', 'creator', 'disclosure']) {
     if (mismatch === 'journey') prior.journey_id = crypto.randomUUID();
     if (mismatch === 'creator') prior.draft_scope.scope_id = crypto.randomUUID();
     if (mismatch === 'disclosure') prior.draft_scope.disclosure_bundle_id = 'b'.repeat(64);
-    createFullReviewPersistence(saved).write(prior, true);
-    const run = await initialize(saved, record, fullReviewIntent(prior.journey_id, prior.draft_scope));
+    const previous = await initialize(saved, prior, fullReviewIntent(prior.journey_id, prior.draft_scope));
+    assert.equal(previous.element('desktop-entry').hidden, false);
+    const run = await initialize(saved, record);
     assert.equal(run.element('desktop-entry').hidden, true);
     assert.equal(run.element('preview-metrics').hidden, false);
     assert.ok(!run.visibility.some(([id, visible]) => id === 'full-disclosure' && visible));

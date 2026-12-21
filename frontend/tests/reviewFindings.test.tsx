@@ -48,7 +48,7 @@ describe('reviewed chrome contracts', () => {
   it('keeps the original app mark unchanged', () => {
     const baseline = JSON.parse(fs.readFileSync('tests/fixtures/review-content-baseline.json', 'utf8'));
     // Popup disclosure protection is scoped to its exact blocks in staticTaskCopy.test.ts.
-    for (const [file, hash] of Object.entries(baseline.sha256).filter(([file]) => file !== 'extension/popup.html')) {
+    for (const [file, hash] of Object.entries(baseline.sha256)) {
       let source = fs.readFileSync('../' + file, 'utf8').replace(/\r\n/g, '\n').replace(/^ *<!-- static-font-preloads:start -->[\s\S]*?<!-- static-font-preloads:end -->\n/m, '');
       if (file === 'frontend/src/layouts/BrandMark.tsx') {
         source = source.replace('import { componentTokens, layoutTokens }', 'import { layoutTokens }')

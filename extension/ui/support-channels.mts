@@ -1,6 +1,11 @@
+import { isRecord } from '../contracts/values.mts';
+
 export const supportChannelLabels = Object.freeze({
   whatsapp: 'WhatsApp', telegram: 'Telegram', tiktok: 'TikTok',
 });
+
+type Channel = keyof typeof supportChannelLabels;
+export type SupportChannels = Readonly<Partial<Record<Channel, string>>>;
 
 const localSuffixes = new Set([
   'alt', 'arpa', 'corp', 'example', 'home', 'internal', 'intranet', 'invalid',
@@ -13,13 +18,13 @@ const addressPattern = new RegExp(
   'i',
 );
 
-function supportAddress(value) {
+function supportAddress(value: unknown) {
   if (typeof value !== 'string' || value.length > 1024) return null;
   const match = addressPattern.exec(value);
-  if (!match || match[0] !== value) return null;
+  if (!match?.[1] || match[0] !== value) return null;
   const host = match[1].toLowerCase();
   const suffix = host.split('.').at(-1);
-  if (host.length > 253 || !/^[a-z]/.test(suffix) || localSuffixes.has(suffix)) return null;
+  if (!suffix || host.length > 253 || !/^[a-z]/.test(suffix) || localSuffixes.has(suffix)) return null;
   const port = Number(match[2] ?? 443);
   if (port < 1 || port > 65535) return null;
   let unsafeEscape = false;
@@ -32,10 +37,10 @@ function supportAddress(value) {
   return `${protocol}//${host}${port === 443 ? '' : `:${port}`}${path}`;
 }
 
-export function projectSupportChannels(value) {
-  const channels = {};
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    for (const channel of Object.keys(supportChannelLabels)) {
+export function projectSupportChannels(value: unknown): SupportChannels {
+  const channels: Partial<Record<Channel, string>> = {};
+  if (isRecord(value)) {
+    for (const channel of ['whatsapp', 'telegram', 'tiktok'] as const) {
       const address = Object.hasOwn(value, channel) ? supportAddress(value[channel]) : null;
       if (address) channels[channel] = address;
     }

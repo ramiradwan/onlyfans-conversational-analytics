@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { SURFACE_FIXTURE_ORIGIN, SURFACE_STATES, renderSurfaceState } from './surface-fixtures.mjs';
 import { assertBackgroundTabLayout, backgroundTabLayoutCases, measureBackgroundTabLayout } from './setup-background-tab-layout.mjs';
 
-for (const request of ['ofca.ui.status', 'ofca.legal-activation.status']) {
+for (const request of ['ofca.ui.snapshot', 'ofca.workspace.v1']) {
   test(`initial ${request} delay keeps setup status visible until the Full task is ready`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 960 });
     const rendering = renderSurfaceState(page, { ...SURFACE_STATES.mode_choice_full, initialRequestHold: request });
@@ -106,8 +106,8 @@ for (const theme of ['light', 'dark']) {
       await footer.scrollIntoViewIfNeeded();
       await expect(footer).toBeInViewport();
       const safeReads = await page.evaluate(() => window.__surfaceFixture.calls.every(({ type, action }) =>
-        type === 'ofca.ui.status' || type === 'ofca.legal-activation.status'
-        || type === 'ofca.workspace.v1' && ['read', 'browser_task', 'desktop_adoption'].includes(action)));
+        type === 'ofca.ui.snapshot'
+        || type === 'ofca.workspace.v1' && action === 'snapshot'));
       expect(safeReads).toBe(true);
       expect(await page.evaluate(() => window.__supportClipboardWrites)).toBe(0);
       expect(outbound).toEqual([]);
@@ -650,7 +650,7 @@ test('a pending action cannot position or focus a page restored after pagehide',
     const originalSend = chrome.runtime.sendMessage;
     let held = false;
     chrome.runtime.sendMessage = async (message) => {
-      if (message.type === 'ofca.ui.status' && !held) {
+      if (message.type === 'ofca.ui.snapshot' && !held) {
         held = true;
         await new Promise((resolve) => { window.__releaseActionRead = resolve; });
       }

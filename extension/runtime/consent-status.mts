@@ -1,3 +1,4 @@
+import type { CaptureControlOwner } from '../contracts/browser.mts';
 import { localHistoryError, startupError, transportState } from '../contracts/delivery.mts';
 import type { CaptureState } from '../transport/acquisition-types.mts';
 import { fullCaptureMode, type ConsentPhase, type ConsentState } from './consent-state.mts';
@@ -79,7 +80,10 @@ function count(value: number | undefined) {
 }
 
 export type AuthorizationStatus = ReturnType<typeof projectAuthorizationStatus>;
-export interface ConsentStatus extends AuthorizationStatus { preview: PreviewSummary }
+export interface ConsentStatus extends AuthorizationStatus {
+  preview: PreviewSummary;
+  capture_control_owner: CaptureControlOwner;
+}
 
 // The caller waits for all asynchronous reads under the consent queue before
 // projecting. Observer and transport fields then refer to one instant.

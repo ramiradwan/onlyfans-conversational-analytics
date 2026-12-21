@@ -25,6 +25,7 @@
         </div>
         <div>
           <p class="product-name">Conversation Analytics</p>
+          <p id="mode-label" class="status-line">Checking status…</p>
         </div>
       <button id="open-options" class="secondary outlined header-action">Extension settings</button>
     </header>
@@ -67,6 +68,7 @@
       <h2 id="runtime-title" tabindex="-1">Can’t check the extension right now</h2>
       <p id="runtime-body">The app can’t connect right now.</p>
     </section>
+    <button id="runtime-retry" class="secondary outlined hidden" type="button">Try again</button>
     <section id="legal-unavailable" class="onboarding-card hidden" aria-labelledby="legal-unavailable-title" data-composition="guided">
       <span class="onboarding-status-icon" aria-hidden="true"><span class="onboarding-icon" data-icon="legal"></span></span>
       <h2 id="legal-unavailable-title">Setup is unavailable in this version</h2>
@@ -149,6 +151,21 @@
         <div><dt>Sent</dt><dd id="outbound-count">0</dd></div>
       </dl>
     </section>
+    <section id="preview-summary" class="setup-summary hidden" aria-labelledby="preview-title">
+      <div class="summary-heading">
+        <h3 id="preview-title">Observed in this browser</h3>
+        <button id="clear-preview" class="text-button" type="button">Clear</button>
+      </div>
+      <p class="fine-print" id="preview-period">Last seven days</p>
+      <dl class="connection-grid" aria-labelledby="preview-period">
+        <div><dt>Messages</dt><dd id="preview-messages-total">0</dd></div>
+        <div><dt>Active chats</dt><dd id="chats-count">0</dd></div>
+        <div><dt>Received</dt><dd id="preview-inbound-total">0</dd></div>
+        <div><dt>Sent</dt><dd id="preview-outbound-total">0</dd></div>
+      </dl>
+      <p id="preview-coverage" class="fine-print">Counts cover loaded activity for the most recently observed account. Unopened history may be missing.</p>
+      <p id="preview-limit" class="fine-print hidden" role="status">Preview has reached its counting limit. These counts are incomplete.</p>
+    </section>
     <button id="pause" class="secondary hidden">Pause</button>
 
       <div class="journey-actions">
@@ -160,7 +177,26 @@
         <button id="reopen-background-tab" class="secondary outlined hidden">Reopen creator site tab</button>
       </div>
     </section>
+    <section id="full-status" class="onboarding-card setup-summary hidden" aria-labelledby="full-status-title">
+      <div class="summary-heading">
+        <h3 id="full-status-title"></h3>
+        <button id="open-connection" class="text-button" type="button">Connection details</button>
+      </div>
+      <p id="full-status-body"></p>
+      <dl id="ready-details" class="connection-grid hidden" aria-label="Desktop readiness">
+        <div><dt>Desktop app</dt><dd id="desktop-status"></dd></div>
+        <div><dt>Secure connection</dt><dd id="delivery-status"></dd></div>
+        <div><dt>Full activation</dt><dd id="activation-status"></dd></div>
+        <div><dt>Analysis</dt><dd id="analysis-status"></dd></div>
+      </dl>
+      <div class="full-controls">
+        <button id="pause-full" class="secondary outlined hidden" type="button">Pause analytics</button>
+        <button id="resume-full" class="secondary outlined hidden" type="button">Resume analytics</button>
+        <p id="desktop-control-note" class="fine-print hidden">Pause and resume from the desktop app.</p>
+      </div>
+    </section>
     <div data-reserved-region="surface-feedback" class="reserved-status"><p id="feedback" data-region-content class="feedback" role="status" aria-live="polite"></p></div>
+    <button id="retry-draft" class="secondary outlined hidden" type="button">Try again</button>
     </div></div>
     </div>
   </main>

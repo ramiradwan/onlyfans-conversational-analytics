@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { previewCounts } from '../ui/preview-counts.mjs';
+import { previewCounts } from '../ui/preview-counts.mts';
 
 test('daily counts exclude earlier days and retain the owner calendar', () => {
   const current = { day: '2026-10-10', message_observations: 3, inbound_observations: 2, outbound_observations: 1 };

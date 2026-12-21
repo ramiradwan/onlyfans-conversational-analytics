@@ -4,16 +4,23 @@ export function installSurfaceFixture(input) {
   if (state.persistReview) Object.assign(state, JSON.parse(sessionStorage.getItem('fixture-review') ?? '{}'));
   function saveReview() {
     if (state.persistReview) {
-      const { terms, risk, agreement, choice, mode } = state;
-      sessionStorage.setItem('fixture-review', JSON.stringify({ terms, risk, agreement, choice, mode }));
+      const { terms, risk, agreement, choice, mode, draft, fullIntent, generation } = state;
+      sessionStorage.setItem('fixture-review', JSON.stringify({ terms, risk, agreement, choice, mode, draft, fullIntent, generation }));
     }
   }
   const journey = '11111111-1111-4111-8111-111111111111';
   let draftScope = { scope_id: '22222222-2222-4222-8222-222222222222', disclosure_bundle_id: 'a'.repeat(64) };
-  const draft = { terms_checked: false, risk_checked: false, full_checked: input.fullIntent === true };
-  const workspaceRecord = () => ({ journey_id: journey, draft_scope: draftScope, draft: structuredClone(draft) });
+  const emptyDraft = () => ({ terms_checked: false, risk_checked: false, choice: null });
+  state.draft ??= emptyDraft();
+  state.generation ??= 1;
+  const workspaceRecord = () => ({ journey_id: journey, version: 1, route: 'extension', draft_scope: draftScope, draft: structuredClone(state.draft) });
+  const workspaceSnapshot = () => ({ record: workspaceRecord(), generation: state.generation,
+    desktop_adopted: state.adopted === true,
+    full_review_intent: state.fullIntent ? { request_id: '33333333-3333-4333-8333-333333333333', journey_id: journey, draft_scope: draftScope } : null,
+    browser_task: state.browserTask ? { task, draft_scope: draftScope } : null });
   const task = { journey_id: journey, task_id: '12345678-1234-4234-8234-123456789abc',
-    admission_generation: '12345678-1234-4234-8234-abcdef012345', expires_at: Math.floor(Date.now() / 1000) + 300 };
+    operation_id: '44444444-4444-4444-8444-444444444444', purpose: 'browser.access', source_revision: 1,
+    scope_digest: 'e'.repeat(64), state: 'pending', admission_generation: '12345678-1234-4234-8234-abcdef012345', expires_at: Math.floor(Date.now() / 1000) + 300 };
   const event = () => { const listeners = new Set(); return { addListener: (fn) => listeners.add(fn),
     removeListener: (fn) => listeners.delete(fn), emit: (...values) => { for (const fn of listeners) fn(...values); } }; };
   const storageChanged = event(), sessionValues = structuredClone(input.sessionValues ?? {});
@@ -48,6 +55,7 @@ export function installSurfaceFixture(input) {
     desktop_attempt: state.desktopAttempt === true, desktop_control: state.desktopControl === true });
   const status = () => ({ consent: { mode: state.mode, resume_mode: state.resume ?? (state.mode === 'paused' ? 'preview' : null), consent_epoch: 'fixture-epoch',
     authorization_event_id: state.authorizationEventId ?? null },
+    capture_control_owner: state.pairing === 'unavailable' || state.portUnavailable ? 'unknown' : state.desktopControl ? 'desktop' : 'offline',
     brain_reachable: state.reachable === true,
     phase: state.phase ?? (state.mode === 'full' ? (state.paired ? 'full' : 'identity') : state.mode),
     reload_required: state.reload === true, onlyfans_permission: state.phase !== 'permission_required' && state.permissionGranted !== false,
@@ -55,7 +63,7 @@ export function installSurfaceFixture(input) {
     history_choice_revision: state.historyChoice ?? null,
     observer: state.observer ?? { attachment: 'ready', helper: 'none' },
     preview: state.preview ?? { message_observations: 128, chat_observations: 24, inbound_observations: 80, outbound_observations: 48 },
-    delivery: { transport_state: state.paired ? 'authenticated' : 'disconnected', browser_tab_sleeping: state.sleeping === true,
+    delivery: { transport_state: state.transport ?? (state.paired ? 'authenticated' : 'disconnected'), browser_tab_sleeping: state.sleeping === true,
       pending_entries: 0, capture_drop_counts: {} } });
   const legal = () => ({ configured: state.configured !== false, consent_mode: state.mode,
     requires_reauthorization: state.reauthorization === true,
@@ -70,9 +78,11 @@ export function installSurfaceFixture(input) {
     const previousBrowserTask = state.browserTask;
     if (replace) for (const key of Object.keys(state)) delete state[key];
     Object.assign(state, next);
+    state.draft ??= emptyDraft();
+    state.generation ??= 1;
     if (next.draftScope) {
       draftScope = next.draftScope;
-      draft.full_checked = false;
+      state.draft = emptyDraft(); state.fullIntent = false; state.generation++;
       storageChanged.emit({ onboarding_workspace_state_v3: { newValue: { record: workspaceRecord() } } }, 'local');
     }
     for (const port of ports) port.onMessage.emit(pairState());
@@ -92,10 +102,11 @@ export function installSurfaceFixture(input) {
           }; });
         }
         if (message.type === 'ofca.ui.history-choice') return { ok: true, result: { revision: state.historyChoice ?? null } };
+        if (message.type === 'ofca.ui.snapshot') return { ok: true, result: { status: status(), legal: legal() } };
         if (message.type === 'ofca.ui.status') return { ok: true, status: status() };
         if (message.type === 'ofca.legal-activation.status') return { ok: true, result: legal() };
         if (message.type === 'ofca.workspace.v1') {
-          if (message.action === 'read') {
+          if (message.action === 'snapshot') {
             if (state.holdWorkspaceRead) await new Promise((resolve) => {
               window.__releaseWorkspaceRead = () => {
                 delete state.holdWorkspaceRead;
@@ -103,10 +114,16 @@ export function installSurfaceFixture(input) {
                 resolve();
               };
             });
-            return { ok: true, result: workspaceRecord() };
+            return { ok: true, result: workspaceSnapshot() };
           }
-          if (message.action === 'draft') { Object.assign(draft, message.draft); return { ok: true, result: {} }; }
-          if (message.action === 'browser_task') return { ok: true, result: state.browserTask ? { task, draft_scope: draftScope } : null };
+          if (message.action === 'save_draft') {
+            if (message.scope_id !== draftScope.scope_id || message.generation !== state.generation) return { ok: false };
+            state.draft = structuredClone(message.draft);
+            state.generation++;
+            if (message.requested !== undefined) state.fullIntent = message.requested;
+            saveReview();
+            return { ok: true, result: workspaceSnapshot() };
+          }
           if (message.action === 'dismiss_browser_task') {
             if (state.browserTask) {
               state.browserTask = false;
@@ -114,9 +131,7 @@ export function installSurfaceFixture(input) {
             }
             return { ok: true, result: { dismissed: true } };
           }
-          if (message.action === 'desktop_adoption') return { ok: true, result: { adopted: state.adopted === true } };
           if (message.action === 'prepare_launch') return { ok: true, result: { journey_id: journey, app_link: `ofca://onboarding/?journey=${journey}` } };
-          if (message.action === 'full_presentation_intent') return { ok: true, result: message.requested ? '33333333-3333-4333-8333-333333333333' : null };
           throw Error('unknown_fixture_workspace_action');
         }
         if (message.type === 'ofca.legal-activation.accept-terms') state.terms = true;

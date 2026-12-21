@@ -10,8 +10,9 @@ const PROTOCOL_TERMS = /CapabilityLicense|activation package|reissue package|sea
 
 test('normal customer activation surfaces do not expose commercial protocol fields', async () => {
   const surfaces = await Promise.all([
-    readFile(path.join(EXTENSION, 'popup.html'), 'utf8'),
-    readFile(path.join(EXTENSION, 'runtime/customer-journey.mjs'), 'utf8'),
+    readFile(path.join(EXTENSION, 'setup.html'), 'utf8'),
+    readFile(path.join(EXTENSION, 'options.html'), 'utf8'),
+    readFile(path.join(EXTENSION, 'runtime/customer-journey.mts'), 'utf8'),
     readFile(path.join(PRODUCT, 'frontend/onboarding/index.html'), 'utf8'),
     readFile(path.join(PRODUCT, 'frontend/src/views/SettingsWithVaultView.tsx'), 'utf8'),
   ]);
