@@ -361,8 +361,6 @@ def verify_backup(
                 "created_at",
             }:
                 raise SQLiteBackupError("internal backup manifest is invalid")
-            reader = _reader_for_store(manifest.store_name)
-            recomputed_high_water = reader(connection)
             recomputed_witnesses = (
                 _witnesses(connection) if manifest.store_name == "canonical" else []
             )
@@ -375,7 +373,7 @@ def verify_backup(
                 != manifest.canonical_witnesses
                 or datetime.fromisoformat(metadata["created_at"])
                 != manifest.created_at
-                or recomputed_high_water != manifest.high_water
+                or not _matches_high_water(connection, manifest)
                 or recomputed_witnesses != manifest.canonical_witnesses
             ):
                 raise SQLiteBackupError("backup manifest does not match rows")
@@ -507,7 +505,7 @@ def _stage_verified_file_unlocked(
             target.commit()
             _verify_database(target, manifest.store_name)
             version = target.execute("PRAGMA user_version").fetchone()[0]
-            if version != manifest.schema_version or _reader_for_store(manifest.store_name)(target) != manifest.high_water:
+            if version != manifest.schema_version or not _matches_high_water(target, manifest):
                 raise SQLiteBackupError("restored_rows_differ")
             if manifest.store_name == 'projections' and version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
                 _retire_staged_graph_storage(target)
@@ -679,18 +677,37 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
             raise SQLiteBackupError("backup projection rows do not match digests") from error
 
 
-def _canonical_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
+def _matches_high_water(connection, manifest):
+    if manifest.store_name == "auth":
+        from app.persistence.authoritative_backup import auth_high_water
+        return auth_high_water(connection) == manifest.high_water
+    if manifest.store_name == "projections":
+        return _projections_high_water(connection) == manifest.high_water
+    if manifest.store_name != "canonical":
+        raise SQLiteBackupError("backup store type is unsupported")
+    # A backup uses one encoding for the entire manifest. Never mix accounts
+    # or carry the legacy digest into a new restore witness.
+    legacy = {}
+    current = _canonical_high_water(connection, legacy_accounts=legacy)
+    return current == manifest.high_water or dict(current, account_identities=legacy) == manifest.high_water
+
+
+def _canonical_high_water(connection: sqlite3.Connection, *, legacy_accounts=None) -> dict[str, Any]:
     accounts: dict[str, dict[str, Any]] = {}
-    for row in connection.execute(
-        "SELECT creator_account_id FROM account_heads ORDER BY creator_account_id"
+    for account, revision in connection.execute(
+        "SELECT creator_account_id, canonical_revision FROM account_heads ORDER BY creator_account_id"
     ):
-        identity = _sqlite_identity(connection, row[0])
-        if identity is None:
-            raise SQLiteBackupError("canonical identity is missing")
-        accounts[row[0]] = {
-            "revision": identity.revision,
-            "content_digest": identity.content_digest,
-        }
+        if legacy_accounts is None:
+            identity = _sqlite_identity(connection, account)
+            if identity is None:
+                raise SQLiteBackupError("canonical identity is missing")
+            digest = identity.content_digest
+        else:
+            from app.analytics.source_snapshot import stored_content_digests
+
+            digest, legacy = stored_content_digests(connection, account, revision)
+            legacy_accounts[account] = {"revision": revision, "content_digest": legacy}
+        accounts[account] = {"revision": revision, "content_digest": digest}
     checkpoints = [
         [row[0], row[1], row[2], int(row[3])]
         for row in connection.execute(
@@ -958,17 +975,6 @@ def _paired_witnesses_match(
         if key not in completed:
             return False
     return True
-
-
-def _reader_for_store(store_name: str) -> HighWaterReader:
-    if store_name == 'auth':
-        from app.persistence.authoritative_backup import auth_high_water
-        return auth_high_water
-    if store_name == "canonical":
-        return _canonical_high_water
-    if store_name == "projections":
-        return _projections_high_water
-    raise SQLiteBackupError("backup store type is unsupported")
 
 
 def _manifest_path(path: Path) -> Path:

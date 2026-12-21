@@ -35,7 +35,7 @@ def message_kind_column(connection):
     return 'event_kind_json' if any(row[1] == 'event_kind_json' for row in columns) else 'NULL AS event_kind_json'
 
 
-def _encoded_message(message, source_ordinal: int) -> str:
+def _encoded_message(message, source_ordinal: int, *, legacy=False) -> str:
     """Emit the established sorted canonical JSON without a per-message mapping."""
 
     return (
@@ -43,7 +43,7 @@ def _encoded_message(message, source_ordinal: int) -> str:
         + (',"event_kind":' + encoded(json.loads(message["event_kind_json"]))
            if message["event_kind_json"] is not None else '')
         + ',"message_id":' + encode_basestring(str(message["message_id"]))
-        + ',"sender_platform_user_id":' + encoded(message["sender_platform_user_id"])
+        + ('' if legacy else ',"sender_platform_user_id":' + encoded(message["sender_platform_user_id"]))
         + ',"sent_at":' + encode_basestring(instant(str(message["sent_at"])))
         + ',"sentiment":null,"source_ordinal":' + str(source_ordinal)
         + ',"text":' + encode_basestring(str(message["text"])) + '}'
@@ -82,19 +82,31 @@ class SourceCatalog:
         return value
 
 
+def stored_content_digests(db, account_id, revision, **kwargs):
+    """Check unversioned documents against both encodings in one bounded read."""
+    legacy = hashlib.sha256()
+    current, _, _ = scan_identity(db, account_id, revision, legacy_hash=legacy, **kwargs)
+    return current.content_digest, "sha256:" + legacy.hexdigest()
+
+
 def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
-                  consume=lambda: None, max_text: int | None = None):
+                  consume=lambda: None, max_text: int | None = None, legacy_hash=None):
     """Match canonical JSON byte for byte without holding message bodies."""
 
-    account_hash = hashlib.sha256(b"ofca:canonical-account:v1\0")
+    domain = b"ofca:canonical-account:v1\0"
+    account_hash = hashlib.sha256(domain)
+    if legacy_hash is not None:
+        legacy_hash.update(domain)
     digests, message_count = {}, 0
     coverage = AcquisitionCoverage(db, account_id, consume=consume)
     kind_column = message_kind_column(db)
 
-    def emit(text: str, conversation_hash=None) -> None:
+    def emit(text: str, conversation_hash=None, legacy_text=None) -> None:
         check()
         data = text.encode("utf-8")
         account_hash.update(data)
+        if legacy_hash is not None:
+            legacy_hash.update(data if legacy_text is None else legacy_text.encode("utf-8"))
         if conversation_hash is not None:
             conversation_hash.update(data)
 
@@ -126,10 +138,12 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
                 raise QuestionLimitExceeded()
             if index:
                 emit(',', part)
-            emit(_encoded_message(message, index), part)
+            emit(_encoded_message(message, index), part,
+                 _encoded_message(message, index, legacy=True) if legacy_hash is not None else None)
             message_count += 1
         participant = chat["platform_user_id"] or 'placeholder:' + chat_id
-        emit(_encoded_conversation_end(participant, chat["platform_user_id"] is None), part)
+        emit(_encoded_conversation_end(participant, chat["platform_user_id"] is None), part,
+             _encoded_conversation_end(participant, False) if legacy_hash is not None else None)
         digests[chat_id] = 'sha256:' + part.hexdigest()
     emit('},"view_revision":' + str(revision) + '}')
     return CanonicalIdentity(revision, 'sha256:' + account_hash.hexdigest()), digests, message_count

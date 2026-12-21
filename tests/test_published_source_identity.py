@@ -58,6 +58,107 @@ def test_post_publication_edit_cannot_keep_the_old_identity(tmp_path, monkeypatc
         cleanup(f)
 
 
+def _legacy_publication(f, patch, *, graph=False):
+    from app.analytics import graph_analysis_facts, query_facts, source_tokens, sqlite_projection_store
+    from app.analytics.identity import canonical_identity
+    from app.analytics.source_snapshot import conversation_digest
+    from tests.continuous_analytics_fixture import legacy_model
+
+    model = legacy_model(f.source)
+    identity = canonical_identity(model)
+    patch.setattr(source_tokens, "token_identity", lambda *_: identity)
+    if graph:
+        patch.setattr(f.source, "account_read_model", lambda _: model)
+        patch.setattr(f.repositories.projection_activation, "graph_source_digest", lambda _: identity.content_digest)
+    else:
+        # The old slots hashed whole conversations and normalized messages without ordinals.
+        analyze = graph_analysis_facts.analyze_conversation
+        patch.setattr(graph_analysis_facts, "analyze_conversation", lambda *args: analyze(*args[:-1], None))
+        patch.setattr(query_facts, "input_header", lambda raw: graph_analysis_facts.binary(
+            conversation_digest(model.conversations[raw["conversation_id"]])))
+        encode = sqlite_projection_store._json
+
+        def watermark(value):
+            assert value.pop("source_rows") == 1
+            return encode(dict(value, content_digest=identity.content_digest))
+
+        patch.setattr(sqlite_projection_store, "_json", watermark)
+    assert f.pipeline.project_account(ACCOUNT).changed
+    return identity
+
+
+def test_legacy_graph_publication_rebuilds(tmp_path, monkeypatch):
+    f = make_fixture(tmp_path, owned=True, conversations=1)
+    try:
+        with monkeypatch.context() as patch:
+            _legacy_publication(f, patch, graph=True)
+    finally:
+        cleanup(f)
+    from tests.continuous_analytics_fixture import NOW
+    from tests.test_append_materialization_work import _reopen
+
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        assert reopened.stores.database.active_generation(ACCOUNT) is None
+        assert reopened.pipeline.project_account(ACCOUNT).changed
+    finally:
+        cleanup(reopened)
+
+
+def test_legacy_digest_slots_are_replaced_on_upgrade(tmp_path, monkeypatch):
+    from tests.continuous_analytics_fixture import NOW
+    from tests.test_append_materialization_work import _reopen
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        with monkeypatch.context() as patch:
+            _legacy_publication(f, patch)
+        with f.stores.database.read() as db:
+            old = list(map(tuple, db.execute("SELECT message_id,input_digest FROM analysis_messages")))
+    finally:
+        cleanup(f)
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        assert reopened.stores.database.active_generation(ACCOUNT) is None
+        assert reopened.pipeline.project_account(ACCOUNT).changed
+        with reopened.stores.database.read() as db:
+            new = dict(db.execute("SELECT message_id,input_digest FROM analysis_messages WHERE valid_to IS NULL"))
+        assert old and all(new[key] != digest for key, digest in old)
+    finally:
+        cleanup(reopened)
+
+
+def test_legacy_backup_pair_restores_and_reseeds(tmp_path, monkeypatch):
+    from app.persistence import backup
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+    from tests.continuous_analytics_fixture import NOW
+    from tests.test_append_materialization_work import _reopen
+
+    f = make_fixture(tmp_path, conversations=1)
+    canonical, projections = tmp_path / "canonical.backup", tmp_path / "analytics.backup"
+    try:
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_chats SET platform_user_id=NULL")
+        with monkeypatch.context() as patch:
+            identity = _legacy_publication(f, patch)
+            patch.setattr(backup, "_sqlite_identity", lambda *_: identity)
+            manifest = backup.backup_canonical_database(f.repositories.database, canonical)
+            backup.backup_projections_database(f.stores.database, projections)
+    finally:
+        cleanup(f)
+    assert backup.verify_backup(canonical) == manifest
+    target = tmp_path / "restored"
+    _, paired = restore_backup_pair_with_deletion_barriers(
+        canonical, target / "canonical.sqlite3", projections_backup=projections,
+        projections_destination=target / "analytics.sqlite3", now=NOW)
+    assert paired is None
+    restored = _reopen(target, NOW)
+    try:
+        assert restored.pipeline.project_account(ACCOUNT).artifact.projection.creator_metrics.message_count == 3
+    finally:
+        cleanup(restored)
+
+
 def _untracked_change(f, sql):
     with f.repositories.database.transaction() as db:
         def token():

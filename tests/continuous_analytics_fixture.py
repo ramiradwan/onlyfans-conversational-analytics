@@ -24,6 +24,17 @@ def content_identity(source):
         return source._untracked_identity(db, ACCOUNT)
 
 
+def legacy_model(source):
+    """The original canonical JSON omitted senders and the missing-participant flag."""
+    model = source.account_read_model(ACCOUNT)
+    model.source_token = model.source_digest = None
+    for chat in model.conversations.values():
+        chat.pop("participant_missing", None)
+        for message in chat["messages"]:
+            del message["sender_platform_user_id"]
+    return model
+
+
 def match_fixture_token(original, replica, account):
     """Match random source tokens only for identical synthetic histories."""
     with original.history.database.read_snapshot() as db:
