@@ -468,6 +468,60 @@ def test_one_physical_validation_per_retained_store(tmp_path, monkeypatch, maint
             statements.clear()
 
 
+def test_packaged_checks_overlap_application_import_and_finish_before_open(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    from app.core import bootstrap_status, process_lifetime, startup_maintenance
+    from app.onboarding import timing
+    from app.persistence import migrations
+
+    stores = _retained_stores()
+    paths = [tmp_path / store.filename for store in stores]
+    for store, path in zip(stores, paths):
+        _owner(store)(path)
+    state = startup_maintenance.RetainedState(tmp_path, "configured", tuple(path.name for path in paths))
+    status = SimpleNamespace(cancelled=lambda: False, maintenance_phase=lambda phase: None,
+                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None)
+    monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda _: nullcontext(status))
+    monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)
+    monkeypatch.setattr(startup_maintenance, "_validate_configuration", lambda root: None)
+    monkeypatch.setattr(timing, "record_to", lambda _: None)
+    monkeypatch.setattr(packaged_entry, "uvicorn_loop", lambda: "asyncio")
+    app = SimpleNamespace(state=SimpleNamespace())
+    together = Barrier(4, timeout=5)
+    completed = []
+    statements = _trace_checks(monkeypatch)
+    validate = migrations.MigrationRunner._validate_database
+
+    def observe(connection):
+        path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+        if path != paths[0]:
+            together.wait()
+        validate(connection)
+        completed.append(path)
+
+    def select(**kwargs):
+        assert completed == [paths[0]]
+        together.wait()
+        return app
+
+    def serve():
+        with migrations.startup_migration_supervision(lambda: False, retained_history=tuple(paths[1:])):
+            for store, path in zip(stores, paths):
+                if path != paths[0]:
+                    app.state.retained_history_checks[path.name]()
+                assert path in completed
+                _owner(store)(path)
+                pairs = 2 if path == paths[0] and os.name != "nt" else 1
+                assert [event for event in statements if event[0] == path] == _pair(path) * pairs
+
+    monkeypatch.setattr(migrations.MigrationRunner, "_validate_database", staticmethod(observe))
+    monkeypatch.setattr(packaged_entry, "select_brain_application", select)
+    monkeypatch.setattr(packaged_entry, "supervised_server", lambda *_: SimpleNamespace(run=serve))
+    assert packaged_entry.run_brain() == 0
+
+
 def test_deferred_lineage_refuses_changed_target(tmp_path):
     from app.persistence.factory import open_canonical_history
     from app.persistence.upgrade_lifecycle import UpgradeRecoveryRequired, UpgradeStore, maintain_existing_stores
@@ -484,6 +538,40 @@ def test_deferred_lineage_refuses_changed_target(tmp_path):
     (catalog / f"{version + 1:04d}_another.sql").write_bytes(b"CREATE TABLE another(a INTEGER);\n")
     with pytest.raises(UpgradeRecoveryRequired, match="upgrade_retained_state_changed"):
         deferred[path.name]()
+
+
+@pytest.mark.parametrize("change", ["catalog", "database"])
+def test_retained_handoff_refuses_change_after_worker(tmp_path, change):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.persistence.database import CanonicalSQLite
+    from app.persistence.migrations import MigrationRunner, startup_migration_supervision
+    from app.persistence.upgrade_lifecycle import UpgradeRecoveryRequired, UpgradeStore, maintain_existing_stores
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    store = UpgradeStore("canonical.sqlite3", "canonical", catalog)
+    path = tmp_path / store.filename
+    older = tmp_path / "older.sqlite3"
+    (catalog / "0001_initial.sql").write_bytes(b"CREATE TABLE initial(id INTEGER PRIMARY KEY);")
+    if change == "database":
+        MigrationRunner(CanonicalSQLite(older), migrations_dir=catalog).run()
+    (catalog / "0002_second.sql").write_bytes(b"CREATE TABLE second(id INTEGER PRIMARY KEY);")
+    MigrationRunner(CanonicalSQLite(path), migrations_dir=catalog).run()
+    checks = {}
+    assert not maintain_existing_stores(tmp_path, (store,), release_id="synthetic", deferred_checks=checks)
+    check = checks[store.filename]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        check.start(executor)
+        check.pending.result()
+
+    if change == "catalog":
+        (catalog / "0003_third.sql").write_bytes(b"CREATE TABLE third(id INTEGER PRIMARY KEY);")
+    else:
+        older.replace(path)
+    with startup_migration_supervision(lambda: False, retained_history=(path,)):
+        with pytest.raises(UpgradeRecoveryRequired, match="upgrade_retained_state_changed"):
+            check()
 
 
 def _crash_with_wal(path, store, *, broken):

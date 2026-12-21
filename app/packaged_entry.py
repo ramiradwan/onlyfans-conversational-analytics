@@ -147,6 +147,7 @@ class ObservedApplication:
 def run_brain() -> int:
     """Run exactly one fixed-origin ASGI worker for the selected boot mode."""
     import threading
+    from concurrent.futures import ThreadPoolExecutor
     from app.core.process_lifetime import parent_lifetime
     from app.core.bootstrap_status import bootstrap_status
     from app.persistence.migrations import startup_migration_supervision
@@ -194,7 +195,15 @@ def run_brain() -> int:
         import uvicorn
         status.emit("validating")
         # The supervisor still bounds validating to 300 s and all startup to 900 s.
-        with status.heartbeats():
+        with status.heartbeats(), ThreadPoolExecutor(max_workers=3) as inspections:
+            def start_checks(checks):
+                for check in checks.values():
+                    check.start(inspections)
+                # Retire the workers after this batch. Context exit still drains on failure.
+                inspections.shutdown(wait=False)
+
+            if history_checks:
+                start_checks(history_checks)
             application = select_brain_application(provisioning_completion_exit=complete_setup)
             if history_checks:
                 application.state.retained_history_checks = history_checks
@@ -217,6 +226,8 @@ def run_brain() -> int:
                         if stopped.is_set():
                             raise StartupRefused("startup_cancelled")
                     await asyncio.to_thread(validate)
+                    if checks:
+                        start_checks(checks)
                     application = select_brain_application()
                     if checks:
                         application.state.retained_history_checks = checks

@@ -403,7 +403,6 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
 async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
     from app.core.lifecycle_receipts import startup_span
     from app.persistence.deletion_operations import ManagedDeletionOperations
-    from app.persistence.factory import open_bridge_repositories, open_canonical_history
     from app.persistence.history import ProjectionRepository
     from app.persistence.migrations import startup_migration_supervision
     from app.services.retention_maintenance import apply_startup_retention, start_default_retention_maintenance
@@ -421,7 +420,8 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
         try:
             with startup_span("startup.canonical_gate"):
                 await _check_retained_store("canonical.sqlite3")
-                history = await asyncio.to_thread(open_canonical_history, settings.canonical_database_path)
+                factory = await asyncio.to_thread(import_module, "app.persistence.factory")
+                history = await asyncio.to_thread(factory.open_canonical_history, settings.canonical_database_path)
                 with startup_span("startup.retention"):
                     await asyncio.to_thread(apply_startup_retention, history.database)
                     deletions = ManagedDeletionOperations(history.database)
@@ -456,7 +456,7 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                 verified_database = await bridge_open
                 if cancel.is_set():
                     return
-                repositories = open_bridge_repositories(
+                repositories = factory.open_bridge_repositories(
                     history, settings.projection_database_path, verified_database=verified_database,
                 )
                 manager = new_transport(repositories)

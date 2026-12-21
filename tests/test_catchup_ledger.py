@@ -590,6 +590,27 @@ async def _noop(*args, **kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("projected", [False, True])
+async def test_freshness_delta_reads_only_active_revision_and_live_state(rig, monkeypatch, projected):
+    from unittest.mock import AsyncMock
+    from app.transport.manager import InMemoryTransportManager
+
+    manager = InMemoryTransportManager(rig.repos)
+    if projected:
+        manager.projection.catch_up(ACCOUNT_ID)
+    expected = manager.state_snapshot_payload(ACCOUNT_ID)
+    broadcast = AsyncMock()
+    monkeypatch.setattr(manager, "_broadcast_bridge", broadcast)
+    monkeypatch.setattr(manager.projection, "snapshot", lambda _: pytest.fail("unneeded conversation list"))
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    account, kind, delta = broadcast.await_args_list[0].args
+    assert (account, kind) == (ACCOUNT_ID, "state.delta")
+    assert delta["view_revision"] == max(1, expected["view_revision"])
+    assert delta["changes"][0]["live_freshness"] == expected["live_freshness"]
+    assert delta["changes"][1]["catchup_freshness"] == state(rig)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("negotiated", [False, True])
 async def test_old_strict_parser_and_negotiated_snapshot(rig, negotiated):
     from app.transport.manager import InMemoryTransportManager

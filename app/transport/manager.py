@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from uuid import UUID, uuid4
 
 from fastapi import WebSocket
@@ -32,7 +32,6 @@ from app.services.command_execution import (
     CommandService,
 )
 from app.persistence.auth import SQLiteAuthenticationStore
-from app.persistence.factory import CanonicalRepositories
 from app.persistence.history import IngestResult, InvariantViolation, StreamKey
 from app.persistence.catchup import CatchupPolicy
 from app.persistence.catchup_events import subscribe_authority_changes
@@ -45,6 +44,9 @@ from app.security.activation_gate import runtime_is_activated
 from app.security.companion_session_authority import CompanionSessionError
 from app.transport.companion_records import CompanionRecordError
 from app.utils.logger import logger
+
+if TYPE_CHECKING:
+    from app.persistence.factory import CanonicalRepositories
 
 
 DEV_AGENT_AUTH_TICKET = "onlyfans-agent-local-ticket-v2"
@@ -1333,11 +1335,13 @@ class InMemoryTransportManager:
         self._catchup_states[account_id] = signature
         if previous == signature:
             return
-        payload = self.state_snapshot_payload(account_id)
+        live = self.history.live_freshness(account_id)
+        generation = self.projection.active_generation(account_id)
+        revision = generation["read_revision"] if generation else 0
         await self._broadcast_bridge(account_id, "state.delta", {
-            "creator_account_id": account_id, "view_revision": max(1, payload["view_revision"]),
+            "creator_account_id": account_id, "view_revision": max(1, revision),
             "committed_at": value["evaluated_at"], "changes": [
-                {"type": "live_freshness.replace", "live_freshness": payload["live_freshness"]},
+                {"type": "live_freshness.replace", "live_freshness": live},
                 {"type": "catchup_freshness.replace", "catchup_freshness": value},
             ],
         })

@@ -59,6 +59,11 @@ assert '/api/v1/nlp/execution' in paths
 assert '/api/v1/nlp/previews' in paths
 assert '/api/v1/nlp/text-analysis-acquisition/{kind}' in paths
 optional_services = {
+    'app.persistence.factory',
+    'app.persistence.contributions',
+    'app.services.text_analysis_client',
+    'app.services.text_analysis_reissue',
+    'app.services.saved_results',
     'app.analytics.nlp_report_read',
     'app.services.nlp_dependencies',
     'app.services.text_analysis_execution',

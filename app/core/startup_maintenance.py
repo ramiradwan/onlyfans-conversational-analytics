@@ -12,7 +12,7 @@ import json
 import re
 import sys
 import threading
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 from dotenv import dotenv_values
 
@@ -20,6 +20,9 @@ from app.core.runtime_paths import runtime_data_directory
 from app.persistence.migrations import InstallationMigrationLock, MigrationLockError
 from app.persistence.private_files import PrivateFileSecurityError, private_file_identity, reject_path_aliases
 from app.security.local_data_key import MASTER_KEY_FILENAME, LocalDataKeyError, database_key
+
+if TYPE_CHECKING:
+    from app.persistence.upgrade_lifecycle import RetainedHistoryCheck
 
 WRITER_LOCK_FILENAME = ".ofca-runtime-writer.lock"
 DATABASES = {
@@ -162,7 +165,7 @@ def runtime_root_lease():
 def admit_retained_schemas(state: RetainedState, *,
                           should_cancel: Callable[[], bool] = lambda: False,
                           on_phase: Callable[[str], None] = lambda _: None,
-                          deferred_checks: dict[str, Callable[[], None]] | None = None) -> None:
+                          deferred_checks: dict[str, RetainedHistoryCheck] | None = None) -> None:
     """Complete coordinated maintenance before a migrating constructor."""
     from app.persistence.database import SQLiteConfigurationError
     from app.persistence.migrations import MigrationError, MigrationCancelled

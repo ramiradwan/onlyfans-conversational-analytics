@@ -212,11 +212,9 @@ def _message_slice_provenance(
 
 
 def _aggregate_conversation_provenance(
-    projection: AnalyticsProjection,
+    projection: AnalyticsProjection, sample_count: int,
 ) -> MetricProvenance:
-    sample_count = sum(
-        item.provenance.sample_count for item in projection.conversation_metrics
-    )
+    # Preserve the order and rounding of the floating-point sum.
     covered = sum(
         item.provenance.sample_count * (item.provenance.sample_coverage or 0.0)
         for item in projection.conversation_metrics
@@ -631,6 +629,13 @@ def _analytics_update_from_projection(
     all_time = projection.window
     effective_all_time = _effective_projection_window(projection)
     conversation_count = len(projection.conversation_metrics)
+    priorities, unread = {}, {}
+    conversation_messages = samples = 0
+    for item in projection.conversation_metrics:
+        priorities[item.conversation_ref] = priority_score(item)
+        unread[item.conversation_ref] = item.unread_count
+        conversation_messages += item.message_count
+        samples += item.provenance.sample_count
     message_count = projection.creator_metrics.message_count
     slice_provenance = {
         "topics": selected_provenance,
@@ -653,9 +658,7 @@ def _analytics_update_from_projection(
         "conversation_metrics": _slice_provenance(
             projection,
             all_time,
-            sample_count=sum(
-                item.message_count for item in projection.conversation_metrics
-            ),
+            sample_count=conversation_messages,
             eligible_sample_count=message_count,
             effective_window=effective_all_time,
         ),
@@ -685,14 +688,8 @@ def _analytics_update_from_projection(
         topics=topics,
         sentiment_trend=sentiment,
         response_time_metrics=response,
-        priorityScores={
-            item.conversation_ref: priority_score(item)
-            for item in projection.conversation_metrics
-        },
-        unreadCounts={
-            item.conversation_ref: item.unread_count
-            for item in projection.conversation_metrics
-        },
+        priorityScores=priorities,
+        unreadCounts=unread,
         account_ref=projection.account_ref,
         source_revision=projection.source_revision,
         projection_generation=projection.projection_generation,
@@ -729,9 +726,7 @@ def _analytics_update_from_projection(
                 }
             ),
             "response_time_metrics": response.provenance,
-            "conversation_metrics": _aggregate_conversation_provenance(
-                projection
-            ),
+            "conversation_metrics": _aggregate_conversation_provenance(projection, samples),
             "creator_metrics": projection.creator_metrics.provenance,
         },
         conversation_metrics=projection.conversation_metrics,
@@ -948,22 +943,16 @@ async def get_full_snapshot(
             observed_account.view_revision == account.view_revision
             and _same_projection_generation(projection, observed_projection)
         ):
-            conversation_provenance = _aggregate_conversation_provenance(
-                projection
-            )
-            message_count = sum(
-                item.message_count for item in projection.conversation_metrics
-            )
             return FullSyncResponse(
                 account_ref=projection.account_ref,
                 conversations=conversations,
                 analytics=analytics,
                 conversation_window=projection.window,
-                conversation_metric_provenance=conversation_provenance,
+                conversation_metric_provenance=analytics.metric_provenance["conversation_metrics"],
                 conversation_range_provenance=_slice_provenance(
                     projection,
                     projection.window,
-                    sample_count=message_count,
+                    sample_count=analytics.slice_provenance["conversation_metrics"].sample_count,
                     eligible_sample_count=len(projection.message_enrichments),
                     effective_window=_effective_projection_window(projection),
                 ),
