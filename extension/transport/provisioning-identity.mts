@@ -1,139 +1,49 @@
 import {
-  captureSenderKey,
-  isCaptureEpoch,
-} from '../runtime/capture-context.mjs';
+  captureSender, type CaptureContext, type CaptureConsent,
+} from '../runtime/capture-context.mts';
+import { SerialExecutor } from '../runtime/operation-scope.mts';
+import {
+  PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION,
+  PROVISIONING_IDENTITY_RESET_TYPE, isProvisioningIdentityEnvelope,
+} from '../capture/envelopes.mts';
+import { profileLabels, type ProfileLabels } from '../capture/profile-labels.mts';
+import { MAX_CONTEXTS, loadStoredContexts, saveContexts } from './provisioning-contexts.mts';
 
-import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION,
-  PROVISIONING_IDENTITY_RESET_TYPE, isProvisioningIdentityEnvelope } from '../capture/envelopes.mts';
-import { profileLabels, validProfileLabels } from '../capture/profile-labels.mts';
+export { PROVISIONING_IDENTITY_MESSAGE_TYPE, PROVISIONING_IDENTITY_VERSION } from '../capture/envelopes.mts';
+export { PROVISIONING_IDENTITY_STORAGE_KEY, PROVISIONING_IDENTITY_STORAGE_SCHEMA } from './provisioning-contexts.mts';
 
-export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';
-export const PROVISIONING_IDENTITY_VERSION = 1;
-export const PROVISIONING_IDENTITY_STORAGE_KEY = 'provisioning_authenticated_profile_v1';
-export const PROVISIONING_IDENTITY_STORAGE_SCHEMA = 'ofca-provisioning-identities/v2';
-
-const MAX_CONTEXTS = 32;
 const PRESENTATION_PROOF_TIMEOUT_MS = 1000;
 
-function isRecord(value) {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+interface ObservedDocument {
+  senderKey: string;
+  documentId: string;
+  pageEpoch: string;
+  accountId: string | null;
+  incognito: boolean;
 }
 
-function hasExactKeys(value, expected) {
-  const keys = Object.keys(value);
-  return keys.length === expected.length && keys.every((key) => expected.includes(key));
+interface RememberedDocument extends ObservedDocument, ProfileLabels {
+  accountId: string;
+  proven: boolean;
 }
 
-function profileAccountId(profile) {
-  if (
-    !isRecord(profile)
-    || !hasExactKeys(profile, ['creator_account_id', ...['display_name', 'username'].filter(field => Object.hasOwn(profile, field))])
-    || !validProfileLabels(profile)
-    || typeof profile.creator_account_id !== 'string'
-    || profile.creator_account_id.length < 1
-    || profile.creator_account_id.length > 200
-  ) return undefined;
-  return profile.creator_account_id;
+type Candidate = Pick<CaptureContext,
+  'sender_key' | 'tab_id' | 'document_id' | 'page_epoch' | 'observed_platform_id' | 'incognito'>;
+
+interface PresentationFence {
+  promise: Promise<void>;
+  resolve: () => void;
+  timer: ReturnType<typeof setTimeout>;
+  refreshSent: boolean;
 }
 
-function identityUpdate(message) {
-  if (message?.type === PROVISIONING_IDENTITY_RESET_TYPE && isProvisioningIdentityEnvelope(message)) {
-    return { accountId: null, pageEpoch: message.page_epoch };
-  }
-  if (
-    !isRecord(message)
-    || !hasExactKeys(message, ['type', 'version', 'page_epoch', 'authenticated_profile'])
-    || message.type !== PROVISIONING_IDENTITY_MESSAGE_TYPE
-    || message.version !== PROVISIONING_IDENTITY_VERSION
-    || !isCaptureEpoch(message.page_epoch)
-  ) return undefined;
-  if (message.authenticated_profile === null) {
-    return { accountId: null, pageEpoch: message.page_epoch };
-  }
-  const accountId = profileAccountId(message.authenticated_profile);
-  return accountId === undefined
-    ? undefined
-    : { accountId, pageEpoch: message.page_epoch, ...profileLabels(message.authenticated_profile) };
+function createFence(expire: () => void): PresentationFence {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve, timer: setTimeout(expire, PRESENTATION_PROOF_TIMEOUT_MS), refreshSent: false };
 }
 
-function storageGet(storage, key, chromeApi) {
-  return new Promise((resolve, reject) => {
-    storage.get([key], (stored) => {
-      const error = chromeApi.runtime?.lastError;
-      if (error) reject(new Error(error.message));
-      else resolve(stored ?? {});
-    });
-  });
-}
-
-function storageSet(storage, value, chromeApi) {
-  return new Promise((resolve, reject) => {
-    storage.set(value, () => {
-      const error = chromeApi.runtime?.lastError;
-      if (error) reject(new Error(error.message));
-      else resolve();
-    });
-  });
-}
-
-function validStoredContext(value) {
-  if (!isRecord(value)) return false;
-  const keys = Object.keys(value);
-  const baseKeys = [
-    'sender_key',
-    'tab_id',
-    'document_id',
-    'page_epoch',
-    'observed_platform_id',
-    'consent_epoch',
-    ...['incognito'].filter(field => Object.hasOwn(value, field)),
-    ...['display_name', 'username'].filter(field => Object.hasOwn(value, field)),
-  ];
-  const validKeys = keys.length === baseKeys.length
-    ? hasExactKeys(value, baseKeys)
-    : hasExactKeys(value, [...baseKeys, 'identity_conflict']);
-  return validKeys && validProfileLabels(value)
-    && (value.incognito === undefined || typeof value.incognito === 'boolean')
-    && (value.identity_conflict === undefined || value.identity_conflict === true)
-    && typeof value.sender_key === 'string'
-    && value.sender_key.length > 0
-    && Number.isInteger(value.tab_id)
-    && typeof value.document_id === 'string'
-    && value.document_id.length > 0
-    && value.sender_key === `${value.tab_id}:${value.document_id}`
-    && isCaptureEpoch(value.consent_epoch)
-    && isCaptureEpoch(value.page_epoch)
-    && (
-      value.observed_platform_id === null
-      || (
-        typeof value.observed_platform_id === 'string'
-        && value.observed_platform_id.length >= 1
-        && value.observed_platform_id.length <= 200
-      )
-    );
-}
-
-function normalizeContexts(value) {
-  if (
-    !isRecord(value)
-    || !hasExactKeys(value, ['schema', 'contexts'])
-    || value.schema !== PROVISIONING_IDENTITY_STORAGE_SCHEMA
-    || !Array.isArray(value.contexts)
-  ) return [];
-  return value.contexts
-    .filter(validStoredContext)
-    .slice(-MAX_CONTEXTS)
-    .map((context) => structuredClone(context));
-}
-
-function storedDocument(contexts) {
-  return {
-    schema: PROVISIONING_IDENTITY_STORAGE_SCHEMA,
-    contexts: contexts.slice(-MAX_CONTEXTS).map((context) => structuredClone(context)),
-  };
-}
-
-function provisioningAccountId(contexts) {
+function provisioningAccountId(contexts: CaptureContext[]) {
   if (contexts.some((context) => context.identity_conflict === true
     || context.observed_platform_id === null)) return null;
   const identities = new Set(
@@ -141,45 +51,48 @@ function provisioningAccountId(contexts) {
       .map((context) => context.observed_platform_id)
       .filter((accountId) => typeof accountId === 'string'),
   );
-  return identities.size === 1 ? [...identities][0] : null;
+  return identities.size === 1 ? [...identities][0] ?? null : null;
 }
 
-/** @param {{
- * currentConsent: () => { mode: string, consent_epoch: string },
- * allowsIdentity: () => boolean,
- * ensureReady: () => Promise<unknown>
- * }} options */
+export interface ProvisioningIdentityOptions {
+  chromeApi?: typeof chrome;
+  currentConsent?: () => CaptureConsent | null | undefined;
+  allowsIdentity?: () => boolean;
+  ensureReady?: () => Promise<unknown>;
+}
+
+export type ProvisioningIdentityBridge = ReturnType<typeof createProvisioningIdentityBridge>;
+
 export function createProvisioningIdentityBridge({
   chromeApi = globalThis.chrome,
   currentConsent = () => null,
   allowsIdentity = () => currentConsent()?.mode === 'full',
-  ensureReady = async () => {},
-} = {}) {
+  ensureReady = () => Promise.resolve(),
+}: ProvisioningIdentityOptions = {}) {
   if (!chromeApi?.runtime?.onMessage?.addListener) {
     throw new Error('chrome.runtime.onMessage is unavailable');
   }
   if (!chromeApi?.storage?.session) throw new Error('chrome.storage.session is unavailable');
 
-  const sessionStorage = chromeApi.storage.session;
   let registered = false;
-  let contextQueue = Promise.resolve();
+  const contextQueue = new SerialExecutor();
   let generation = 0;
-  const accountListeners = new Set();
-  const authorityListeners = new Set();
+  const accountListeners = new Set<() => void>();
+  const authorityListeners = new Set<() => void>();
   const invalidateAuthority = () => { for (const listener of authorityListeners) listener(); };
   const notifyAccount = (invalidates = true) => {
     if (invalidates) invalidateAuthority();
     for (const listener of accountListeners) listener();
   };
-  const observedDocuments = new Map();
-  const remembered = new Map();
-  const withdrawn = new Map();
-  const presentationFences = new Map();
-  const fencedTabs = new Set();
+  const observedDocuments = new Map<number, ObservedDocument>();
+  const remembered = new Map<number, RememberedDocument>();
+  const withdrawn = new Map<string, Omit<CaptureContext, 'consent_epoch'> & { consent_epoch: string | undefined }>();
+  const presentationFences = new Map<number, PresentationFence>();
+  const fencedTabs = new Set<number>();
   // The bridge is constructed before its consent owner. Bind the first epoch
   // on use, before remembering any document or starting a presentation fence.
-  let presentationConsentEpoch;
-  const finishPresentationFence = (tabId) => {
+  let presentationConsentEpoch: string | undefined;
+  const finishPresentationFence = (tabId: number) => {
     const fence = presentationFences.get(tabId);
     if (!fence) return;
     clearTimeout(fence.timer);
@@ -195,7 +108,7 @@ export function createProvisioningIdentityBridge({
     if (epoch !== presentationConsentEpoch) clearPresentation();
     presentationConsentEpoch = epoch;
   };
-  const remember = (context) => {
+  const remember = (context: CaptureContext) => {
     if (context.observed_platform_id === null || context.identity_conflict === true) return;
     remembered.set(context.tab_id, { senderKey: context.sender_key,
       documentId: context.document_id,
@@ -203,56 +116,48 @@ export function createProvisioningIdentityBridge({
       incognito: context.incognito === true, ...profileLabels(context), proven: true });
     if (remembered.size > MAX_CONTEXTS) {
       const oldest = remembered.keys().next().value;
+      if (oldest === undefined) return;
       remembered.delete(oldest);
       finishPresentationFence(oldest);
     }
   };
-  let persistedContextTabs = null;
-  const documentGenerations = new Map();
-  const invalidateDocument = (tabId) => {
+  let persistedContextTabs: Set<number> | null = null;
+  const documentGenerations = new Map<number, number>();
+  const invalidateDocument = (tabId: number) => {
     documentGenerations.set(tabId, (documentGenerations.get(tabId) ?? 0) + 1);
     if (documentGenerations.size > MAX_CONTEXTS) {
       generation += 1;
-      documentGenerations.delete(documentGenerations.keys().next().value);
+      const oldest = documentGenerations.keys().next().value;
+      if (oldest !== undefined) documentGenerations.delete(oldest);
     }
-  };
-
-  const serializeContext = (work) => {
-    const operation = contextQueue.then(work);
-    contextQueue = operation.catch(() => undefined);
-    return operation;
   };
 
   const loadContexts = async () => {
     syncPresentationConsent();
-    const stored = await storageGet(sessionStorage, PROVISIONING_IDENTITY_STORAGE_KEY, chromeApi);
-    const contexts = normalizeContexts(stored[PROVISIONING_IDENTITY_STORAGE_KEY]);
+    const contexts = await loadStoredContexts(chromeApi);
     persistedContextTabs = new Set(contexts.map((context) => context.tab_id));
     const current = contexts.filter((context) => context.consent_epoch === currentConsent()?.consent_epoch);
     for (const context of current) if (context.identity_conflict === true) withdrawn.set(context.sender_key, context);
     return current;
   };
-  const publishContexts = async (contexts, previous, invalidates = true) => {
-    const document = storedDocument(contexts);
-    await storageSet(sessionStorage, {
-      [PROVISIONING_IDENTITY_STORAGE_KEY]: document,
-    }, chromeApi);
-    persistedContextTabs = new Set(document.contexts.map((context) => context.tab_id));
+  const publishContexts = async (contexts: CaptureContext[], previous: CaptureContext[], invalidates = true) => {
+    const saved = await saveContexts(chromeApi, contexts);
+    persistedContextTabs = new Set(saved.map((context) => context.tab_id));
     // The early notification fences work immediately. Readers also need an
     // event after persistence so they cannot keep the previous account until
     // an unrelated tab event happens to wake them.
-    const signature = (values) => JSON.stringify(values.map((context) => JSON.stringify([
+    const signature = (values: CaptureContext[]) => JSON.stringify(values.map((context) => JSON.stringify([
       context.sender_key, context.tab_id, context.document_id, context.page_epoch,
       context.observed_platform_id, context.consent_epoch, context.identity_conflict === true,
       context.display_name, context.username,
       context.incognito === true,
     ])).sort());
-    if (signature(document.contexts) !== signature(previous)) notifyAccount(invalidates);
+    if (signature(saved) !== signature(previous)) notifyAccount(invalidates);
   };
 
-  const isWithdrawn = (senderKey, pageEpoch) => withdrawn.get(senderKey)?.page_epoch === pageEpoch;
-  const withdrawOtherTabs = (sourceTab, incognito, accountId, contexts = []) => {
-    const candidates = new Map(contexts.map(context => [context.tab_id, context]));
+  const isWithdrawn = (senderKey: string, pageEpoch: string) => withdrawn.get(senderKey)?.page_epoch === pageEpoch;
+  const withdrawOtherTabs = (sourceTab: number, incognito: boolean, accountId: string | null, contexts: CaptureContext[] = []) => {
+    const candidates = new Map<number, Candidate>(contexts.map(context => [context.tab_id, context]));
     for (const [tabId, last] of remembered) candidates.set(tabId, {
       tab_id: tabId, sender_key: last.senderKey, document_id: last.documentId,
       page_epoch: last.pageEpoch, observed_platform_id: last.accountId, incognito: last.incognito,
@@ -263,20 +168,24 @@ export function createProvisioningIdentityBridge({
         page_epoch: observed.pageEpoch, observed_platform_id: observed.accountId, incognito: observed.incognito,
       });
     }
-    const removed = new Set();
+    const removed = new Set<number>();
     for (const context of candidates.values()) {
       if (context.tab_id === sourceTab || (context.incognito === true) !== incognito
         || context.observed_platform_id === null || context.observed_platform_id === accountId) continue;
       removed.add(context.tab_id);
-      if (isWithdrawn(context.sender_key, context.page_epoch)) {
-        withdrawn.get(context.sender_key).consent_epoch = currentConsent()?.consent_epoch;
+      const previous = withdrawn.get(context.sender_key);
+      if (previous?.page_epoch === context.page_epoch) {
+        previous.consent_epoch = currentConsent()?.consent_epoch;
         continue;
       }
       withdrawn.set(context.sender_key, { sender_key: context.sender_key, tab_id: context.tab_id,
         document_id: context.document_id, page_epoch: context.page_epoch, observed_platform_id: null,
         consent_epoch: currentConsent()?.consent_epoch, identity_conflict: true,
         ...(incognito ? { incognito: true } : {}) });
-      if (withdrawn.size > MAX_CONTEXTS) withdrawn.delete(withdrawn.keys().next().value);
+      if (withdrawn.size > MAX_CONTEXTS) {
+        const oldest = withdrawn.keys().next().value;
+        if (oldest !== undefined) withdrawn.delete(oldest);
+      }
       invalidateDocument(context.tab_id);
       remembered.delete(context.tab_id); observedDocuments.delete(context.tab_id);
       finishPresentationFence(context.tab_id);
@@ -287,33 +196,35 @@ export function createProvisioningIdentityBridge({
     return removed;
   };
 
-  const internalListener = (message, sender, sendResponse) => {
-    if (![PROVISIONING_IDENTITY_MESSAGE_TYPE, PROVISIONING_IDENTITY_RESET_TYPE].includes(message?.type)) return false;
-    const update = identityUpdate(message);
-    if (update === undefined) return false;
-    let senderKey;
+  const internalListener = (message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (value: unknown) => void) => {
+    if (!isProvisioningIdentityEnvelope(message)) return false;
+    const profile = message.type === PROVISIONING_IDENTITY_RESET_TYPE ? null : message.authenticated_profile;
+    const update = { pageEpoch: message.page_epoch, accountId: profile?.creator_account_id ?? null,
+      ...profileLabels(profile) };
+    let source;
     try {
-      senderKey = captureSenderKey(sender, chromeApi.runtime.id);
-    } catch (_error) {
+      source = captureSender(sender, chromeApi.runtime.id);
+    } catch {
       return false;
     }
+    const { senderKey, tabId, documentId, incognito } = source;
     if (isWithdrawn(senderKey, update.pageEpoch)) { sendResponse({ ok: false }); return false; }
     // Fence admitted captures before waiting for persistence or readiness.
-    invalidateDocument(sender.tab.id);
+    invalidateDocument(tabId);
     syncPresentationConsent();
-    const last = remembered.get(sender.tab.id);
+    const last = remembered.get(tabId);
     const authorityChanged = message.type === PROVISIONING_IDENTITY_RESET_TYPE || !last
       || last.senderKey !== senderKey || last.accountId !== update.accountId;
     if (last && (last.senderKey !== senderKey || message.type !== PROVISIONING_IDENTITY_RESET_TYPE
-      && update.accountId !== last.accountId)) remembered.delete(sender.tab.id);
+      && update.accountId !== last.accountId)) remembered.delete(tabId);
     else if (last && message.type === PROVISIONING_IDENTITY_RESET_TYPE) last.proven = true;
-    const previous = observedDocuments.get(sender.tab.id);
-    const observed = { senderKey, documentId: sender.documentId, pageEpoch: update.pageEpoch,
-      accountId: update.accountId, incognito: sender.tab.incognito === true };
-    const presentationFence = presentationFences.get(sender.tab.id);
-    observedDocuments.set(sender.tab.id, observed);
+    const previous = observedDocuments.get(tabId);
+    const observed = { senderKey, documentId, pageEpoch: update.pageEpoch,
+      accountId: update.accountId, incognito };
+    const presentationFence = presentationFences.get(tabId);
+    observedDocuments.set(tabId, observed);
     if (message.type !== PROVISIONING_IDENTITY_RESET_TYPE) {
-      withdrawOtherTabs(sender.tab.id, observed.incognito, update.accountId);
+      withdrawOtherTabs(tabId, observed.incognito, update.accountId);
     }
     if (!previous || previous.senderKey !== observed.senderKey
       || previous.pageEpoch !== observed.pageEpoch || previous.accountId !== observed.accountId) notifyAccount(authorityChanged);
@@ -323,45 +234,50 @@ export function createProvisioningIdentityBridge({
       await ensureReady();
       if (!allowsIdentity() || (admittedConsentEpoch !== undefined
         && admittedConsentEpoch !== currentConsent()?.consent_epoch)) return { ok: false };
-      return serializeContext(async () => {
+      return contextQueue.run(async () => {
         if (generation !== admittedGeneration || !allowsIdentity()
-          || observedDocuments.get(sender.tab.id) !== observed) return { ok: false };
+          || observedDocuments.get(tabId) !== observed) return { ok: false };
         const contexts = await loadContexts();
         if (isWithdrawn(senderKey, update.pageEpoch)) return { ok: false };
         if (message.type === PROVISIONING_IDENTITY_RESET_TYPE && withdrawn.has(senderKey)) {
-          fencedTabs.delete(sender.tab.id);
-          finishPresentationFence(sender.tab.id);
+          fencedTabs.delete(tabId);
+          finishPresentationFence(tabId);
           return { ok: true };
         }
-        const removed = message.type === PROVISIONING_IDENTITY_RESET_TYPE ? new Set()
-          : withdrawOtherTabs(sender.tab.id, observed.incognito, update.accountId, contexts);
-        if (message.type === PROVISIONING_IDENTITY_RESET_TYPE && !remembered.has(sender.tab.id)) {
+        const removed = message.type === PROVISIONING_IDENTITY_RESET_TYPE ? new Set<number>()
+          : withdrawOtherTabs(tabId, observed.incognito, update.accountId, contexts);
+        if (message.type === PROVISIONING_IDENTITY_RESET_TYPE && !remembered.has(tabId)) {
           const previousContext = contexts.find(context => context.sender_key === senderKey);
           if (previousContext) {
             remember(previousContext);
-            const last = remembered.get(sender.tab.id);
-            if (last) last.proven = observedDocuments.get(sender.tab.id) === observed
-              && presentationFences.get(sender.tab.id) === presentationFence;
+            const last = remembered.get(tabId);
+            if (last) last.proven = observedDocuments.get(tabId) === observed
+              && presentationFences.get(tabId) === presentationFence;
           }
         }
-        const retained = contexts.filter((context) => context.tab_id !== sender.tab.id && !removed.has(context.tab_id)
+        const retained = contexts.filter((context) => context.tab_id !== tabId && !removed.has(context.tab_id)
           && !isWithdrawn(context.sender_key, context.page_epoch));
+        const consent = currentConsent();
+        if (!consent) return { ok: false };
         for (const context of withdrawn.values()) {
-          if (context.tab_id !== sender.tab.id && context.consent_epoch === currentConsent()?.consent_epoch
-            && !retained.some(value => value.tab_id === context.tab_id)) retained.push(context);
+          if (context.tab_id !== tabId && context.consent_epoch === consent.consent_epoch
+            && !retained.some(value => value.tab_id === context.tab_id)) {
+            retained.push({ ...context, consent_epoch: context.consent_epoch });
+          }
         }
-        retained.push({
-          sender_key: senderKey, tab_id: sender.tab.id, document_id: sender.documentId,
+        const accepted: CaptureContext = {
+          sender_key: senderKey, tab_id: tabId, document_id: documentId,
           page_epoch: update.pageEpoch, observed_platform_id: update.accountId,
-          consent_epoch: currentConsent().consent_epoch,
+          consent_epoch: consent.consent_epoch,
           ...(observed.incognito ? { incognito: true } : {}),
           ...profileLabels(update),
-        });
+        };
+        retained.push(accepted);
         await publishContexts(retained, contexts, authorityChanged);
-        if (observedDocuments.get(sender.tab.id) === observed) {
-          fencedTabs.delete(sender.tab.id);
-          if (message.type !== PROVISIONING_IDENTITY_RESET_TYPE) remember(retained.at(-1));
-          if (presentationFences.get(sender.tab.id) === presentationFence) finishPresentationFence(sender.tab.id);
+        if (observedDocuments.get(tabId) === observed) {
+          fencedTabs.delete(tabId);
+          if (message.type !== PROVISIONING_IDENTITY_RESET_TYPE) remember(accepted);
+          if (presentationFences.get(tabId) === presentationFence) finishPresentationFence(tabId);
         }
         return { ok: true };
       });
@@ -369,12 +285,12 @@ export function createProvisioningIdentityBridge({
     return true;
   };
 
-  const contextForSender = async (sender) => {
-    const senderKey = captureSenderKey(sender, chromeApi.runtime.id);
+  const contextForSender = async (sender: chrome.runtime.MessageSender) => {
+    const { senderKey, tabId } = captureSender(sender, chromeApi.runtime.id);
     const contexts = await loadContexts();
     const context = contexts.find((candidate) => candidate.sender_key === senderKey);
-    const observed = observedDocuments.get(sender.tab.id);
-    return context === undefined || context.identity_conflict === true || fencedTabs.has(sender.tab.id)
+    const observed = observedDocuments.get(tabId);
+    return context === undefined || context.identity_conflict === true || fencedTabs.has(tabId)
       || observed && (observed.senderKey !== senderKey || observed.pageEpoch !== context.page_epoch
         || observed.accountId !== context.observed_platform_id)
       || isWithdrawn(senderKey, context.page_epoch) ? null : structuredClone(context);
@@ -389,13 +305,13 @@ export function createProvisioningIdentityBridge({
     clearPresentation();
     persistedContextTabs = null;
     notifyAccount();
-    return serializeContext(async () => {
+    return contextQueue.run(async () => {
       const previous = await loadContexts();
       withdrawn.clear();
       return publishContexts([], previous);
     });
   };
-  const refreshIdentity = (tabId, fence) => {
+  const refreshIdentity = (tabId: number, fence: PresentationFence) => {
     fence.refreshSent = true;
     void (async () => {
       await ensureReady();
@@ -407,19 +323,17 @@ export function createProvisioningIdentityBridge({
       if (presentationFences.get(tabId) === fence) { finishPresentationFence(tabId); invalidateAuthority(); }
     });
   };
-  const removeTab = (tabId, fenced = false) => {
+  const removeTab = (tabId: number, fenced = false) => {
     syncPresentationConsent();
     finishPresentationFence(tabId);
-    let fence;
+    let fence: PresentationFence | undefined;
     if (fenced) {
       fencedTabs.add(tabId);
       const last = remembered.get(tabId);
       if (last) last.proven = false;
-      let resolve;
-      const promise = new Promise(done => { resolve = done; });
-      fence = { promise, resolve, timer: setTimeout(() => {
+      fence = createFence(() => {
         if (presentationFences.get(tabId) === fence) { finishPresentationFence(tabId); invalidateAuthority(); }
-      }, PRESENTATION_PROOF_TIMEOUT_MS) };
+      });
       presentationFences.set(tabId, fence);
     } else {
       remembered.delete(tabId); fencedTabs.delete(tabId);
@@ -438,10 +352,10 @@ export function createProvisioningIdentityBridge({
       // session contexts by consent_epoch, otherwise the controller's fresh
       // default epoch can erase valid contexts from the previous worker.
       await ensureReady();
-      return serializeContext(async () => {
+      return contextQueue.run(async () => {
         const contexts = await loadContexts();
         if (!fenced) for (const [key, context] of withdrawn) if (context.tab_id === tabId) withdrawn.delete(key);
-        if (fenced && presentationFences.get(tabId) === fence) {
+        if (fence && presentationFences.get(tabId) === fence) {
           if (!remembered.has(tabId)) {
             const previous = contexts.find(context => context.tab_id === tabId);
             if (previous) remember(previous);
@@ -455,10 +369,10 @@ export function createProvisioningIdentityBridge({
         await publishContexts(retained, contexts, !fenced);
       });
     })().catch(() => undefined);
-    if (fenced && remembered.has(tabId)) refreshIdentity(tabId, fence);
+    if (fence && remembered.has(tabId)) refreshIdentity(tabId, fence);
   };
-  const tabRemoved = (tabId) => removeTab(tabId);
-  const tabUpdated = (tabId, changeInfo) => {
+  const tabRemoved = (tabId: number) => removeTab(tabId);
+  const tabUpdated = (tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo) => {
     if (changeInfo.status === 'loading' || changeInfo.url !== undefined) removeTab(tabId, true);
     if (changeInfo.status === 'complete') {
       // Browser loading events can also occur without replacing the top-level
@@ -466,7 +380,7 @@ export function createProvisioningIdentityBridge({
       // never restore a cached identity from a previous document.
       void (async () => {
         await ensureReady();
-        await contextQueue;
+        await contextQueue.drain();
         if (!allowsIdentity()) return;
         await chromeApi.tabs?.sendMessage?.(tabId, {
           type: PAGE_CONTROL_MESSAGE_TYPE,
@@ -483,7 +397,7 @@ export function createProvisioningIdentityBridge({
       syncPresentationConsent();
       // Wait outside the capture queue so a post-fence reset can prove its document.
       while (presentationFences.size) await Promise.all([...presentationFences.values()].map(fence => fence.promise));
-      const presented = await serializeContext(async () => {
+      const presented = await contextQueue.run(async () => {
         const contexts = await loadContexts();
         return contexts.map(context => {
           const last = remembered.get(context.tab_id);
@@ -499,9 +413,9 @@ export function createProvisioningIdentityBridge({
     }
   };
 
-  const confirmedContexts = async () => {
+  const confirmedContexts = async (): Promise<CaptureContext[]> => {
     while (presentationFences.size) await Promise.all([...presentationFences.values()].map(fence => fence.promise));
-    const contexts = await serializeContext(loadContexts);
+    const contexts = await contextQueue.run(loadContexts);
     if (presentationFences.size) return confirmedContexts();
     return contexts.map(context => fencedTabs.has(context.tab_id)
       || isWithdrawn(context.sender_key, context.page_epoch) ? { ...context, observed_platform_id: null } : context);
@@ -524,22 +438,23 @@ export function createProvisioningIdentityBridge({
       return { creator_account_id: accountId,
         ...profileLabels(contexts.findLast(context => context.observed_platform_id === accountId)) };
     },
-    onAccountChange(listener) { accountListeners.add(listener); return () => accountListeners.delete(listener); },
-    onAuthorityInvalidated(listener) { authorityListeners.add(listener); return () => authorityListeners.delete(listener); },
+    onAccountChange(listener: () => void) { accountListeners.add(listener); return () => accountListeners.delete(listener); },
+    onAuthorityInvalidated(listener: () => void) { authorityListeners.add(listener); return () => authorityListeners.delete(listener); },
     clearContexts,
-    contextFor(sender) {
-      return serializeContext(() => contextForSender(sender));
+    contextFor(sender: chrome.runtime.MessageSender) {
+      return contextQueue.run(() => contextForSender(sender));
     },
-    withCaptureContext(sender, work) {
+    withCaptureContext<T>(sender: chrome.runtime.MessageSender, work: (context: CaptureContext | null, assertCurrent: () => void) => T | Promise<T>) {
       if (typeof work !== 'function') throw new TypeError('Capture context work is required');
-      return serializeContext(async () => {
-        const snapshot = { generation, documentGeneration: documentGenerations.get(sender.tab.id) ?? 0,
+      return contextQueue.run(async () => {
+        const { tabId } = captureSender(sender, chromeApi.runtime.id);
+        const snapshot = { generation, documentGeneration: documentGenerations.get(tabId) ?? 0,
           consentEpoch: currentConsent()?.consent_epoch };
-        return { ...snapshot, context: await contextForSender(sender) };
+        return { ...snapshot, tabId, context: await contextForSender(sender) };
       }).then((snapshot) => work(snapshot.context, () => {
         if (snapshot.generation !== generation
           || snapshot.consentEpoch !== currentConsent()?.consent_epoch
-          || snapshot.documentGeneration !== (documentGenerations.get(sender.tab.id) ?? 0)) {
+          || snapshot.documentGeneration !== (documentGenerations.get(snapshot.tabId) ?? 0)) {
           throw Object.assign(new Error('stale_capture_context'), { code: 'stale_capture_context', retryable: false });
         }
       }));

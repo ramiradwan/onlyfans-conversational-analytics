@@ -1,7 +1,7 @@
 import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
+import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
 import { createConnectionRecovery, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mjs';
 
 import { CONSENT_STORAGE_KEY, CAPTURE_RECEIPT_KEY, ConsentController } from '../runtime/consent-controller.mjs';

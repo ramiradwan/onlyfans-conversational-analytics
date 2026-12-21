@@ -1,49 +1,119 @@
-import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
-import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
+import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
+import type { DropCounters } from '../transport/acquisition-types.mts';
+import type { QueueDrops } from '../capture/content-reports.mts';
+import { isRecord } from '../contracts/values.mts';
+import { SerialExecutor } from './operation-scope.mts';
+import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION, isPageStatus, type PageStatus, type CaptureMode } from '../capture/envelopes.mts';
 
 export const OBSERVER_HELPER_KEY = 'onboarding_observer_helper_v2';
 const HELPER_SESSION_KEY = 'onboarding_observer_session_v2';
-const ONLYFANS = 'https://onlyfans.com/*';
 const HELPER_URL = 'https://onlyfans.com/';
 export const SIGNING_HELPER_PAGE = 'signing-helper.html';
-const modes = ['identity', 'preview', 'full'];
-const ownedUrl = (value) => { try { return new URL(value).origin === 'https://onlyfans.com'; } catch { return false; } };
-const validStatus = (value) => value && Object.keys(value).length === 4 && modes.includes(value.mode)
-  && ['active', 'forwarding', 'ws2_socket_open'].every((key) => typeof value[key] === 'boolean');
+type Scheduler = Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
+interface ObserverOptions {
+  chromeApi: typeof chrome;
+  scheduler?: Scheduler;
+  changed?: () => void;
+}
+interface ObservedTab {
+  id: number;
+  discarded: boolean;
+  frozen: boolean;
+  status: PageStatus | null;
+  document_id: string | null;
+  pending_document_id?: string | null;
+}
+interface Helper {
+  version: 2;
+  tab_id: number | null;
+  initial_url: string;
+  closed: boolean;
+  touched: boolean;
+  closure: 'explicit' | 'none' | 'lifecycle';
+  owner_session: string | null;
+}
+
+export interface HelperCreation {
+  signal: AbortSignal;
+  helperPagePath: string;
+  trackCreation: <T>(create: () => Promise<T>) => Promise<T>;
+  onCreated: (id: number) => Promise<void>;
+}
+export interface SigningRecovery<Host, Result> {
+  signal?: AbortSignal | undefined;
+  reserve: (signal: AbortSignal) => Promise<unknown>;
+  readExisting: (tabId: number, signal: AbortSignal) => Promise<Result>;
+  createHelper: (options: HelperCreation) => Promise<Host>;
+  readHelper: (host: Host, signal: AbortSignal) => Promise<Result>;
+}
+
+function ownedUrl(value: string | undefined) {
+  try { return value !== undefined && new URL(value).origin === 'https://onlyfans.com'; } catch { return false; }
+}
+
+function observedTab(id: number, tab: chrome.tabs.Tab, prior?: ObservedTab): ObservedTab {
+  // Chrome's Tab.status describes page loading and must never overwrite observer status.
+  return { ...prior, id, discarded: tab.discarded, frozen: tab.frozen,
+    status: prior?.status ?? null, document_id: prior?.document_id ?? null };
+}
+
+function validDrops(value: unknown): value is QueueDrops {
+  return isRecord(value) && typeof value.document === 'string' && value.document.length < 128
+    && typeof value.expired === 'number' && Number.isSafeInteger(value.expired) && value.expired >= 0
+    && typeof value.rejected === 'number' && Number.isSafeInteger(value.rejected) && value.rejected >= 0;
+}
 
 // One operation owner attaches observers and owns fallback navigation. No operation
 // reloads or navigates a user tab. Cached document facts are invalidated by lifecycle
 // events; reading status never scans tabs or probes documents.
 export class DocumentObserverCoordinator {
-  constructor({ chromeApi, scheduler = globalThis, changed = () => {} }) {
-    this.chrome = chromeApi; this.scheduler = scheduler; this.changed = changed;
-    this.tabs = new Map(); this.mode = null; this.paused = false; this.generation = 0;
-    this.dropTotals = { expired: 0, rejected: 0 }; this.dropDocuments = new Map();
-    this.helper = null; this.started = false; this.queue = Promise.resolve();
-    this.ownerSession = null; this.helperSuspended = false;
-    this.helperEpoch = 0; this.helperPersistenceSuspended = false; this.helperWrites = new Set();
-    this.helperWriteTail = Promise.resolve();
-    this.signingCreation = null; this.retiringHelper = null;
-    this.signingAbort = new AbortController();
+  private readonly chrome: typeof chrome;
+  private readonly scheduler: Scheduler;
+  private readonly changed: () => void;
+  private readonly operations = new SerialExecutor();
+  private tabs = new Map<number, ObservedTab>();
+  private mode: CaptureMode | null = null;
+  private paused = false;
+  private generation = 0;
+  private dropTotals: DropCounters = { expired: 0, rejected: 0 };
+  private readonly dropDocuments = new Map<number, QueueDrops>();
+  helper: Helper | null = null;
+  private started = false;
+  private ownerSession: string | null = null;
+  private helperSuspended = false;
+  private helperEpoch = 0;
+  private helperPersistenceSuspended = false;
+  private readonly helperWrites = new Set<Promise<void>>();
+  private helperWriteTail = Promise.resolve();
+  private signingCreation: Promise<unknown> | null = null;
+  private retiringHelper: number | null = null;
+  private signingAbort = new AbortController();
+
+  constructor({ chromeApi, scheduler = globalThis, changed = () => {} }: ObserverOptions) {
+    this.chrome = chromeApi;
+    this.scheduler = scheduler;
+    this.changed = changed;
   }
-  serialize(work) {
-    const result = this.queue.then(work); this.queue = result.catch(() => undefined); return result;
+
+  private async bounded<T>(work: Promise<T>, ms = 1000) {
+    let timer: number | undefined;
+    try {
+      return await Promise.race([work, new Promise<null>((resolve) => {
+        timer = this.scheduler.setTimeout(() => resolve(null), ms);
+      })]);
+    } finally { if (timer !== undefined) this.scheduler.clearTimeout(timer); }
   }
-  async bounded(work, ms = 1000) {
-    let timer;
-    try { return await Promise.race([work, new Promise((resolve) => { timer = this.scheduler.setTimeout(() => resolve(null), ms); })]); }
-    finally { if (timer !== undefined) this.scheduler.clearTimeout(timer); }
-  }
+
   start() {
     if (this.started) return; this.started = true;
     this.chrome.tabs?.onCreated?.addListener((tab) => {
-      if (ownedUrl(tab.url)) { this.tabs.set(tab.id, { ...tab, status: null, document_id: null }); this.changed(); }
+      if (tab.id !== undefined && ownedUrl(tab.url)) { this.tabs.set(tab.id, observedTab(tab.id, tab)); this.changed(); }
     });
     this.chrome.tabs?.onUpdated?.addListener((id, change, tab) => {
       const prior = this.tabs.get(id);
       if (!prior && !ownedUrl(tab?.url ?? change.url)) return;
       if (change.url && !ownedUrl(change.url)) { this.tabs.delete(id); this.changed(); return; }
-      const next = { ...prior, ...tab, id };
+      const next = observedTab(id, tab, prior);
       if (change.status === 'loading' || change.url) {
         next.pending_document_id = prior?.document_id ?? prior?.pending_document_id ?? null;
         next.status = null; next.document_id = null;
@@ -59,13 +129,13 @@ export class DocumentObserverCoordinator {
       this.changed();
       if (change.status === 'complete' && this.mode && !this.paused) {
         const generation = this.generation;
-        void this.serialize(() => this.attach(id, generation)).catch(() => undefined);
+        void this.operations.run(() => this.attach(id, generation)).catch(() => undefined);
       }
     });
-    this.chrome.tabs?.onRemoved?.addListener((id, info = {}) => {
+    this.chrome.tabs?.onRemoved?.addListener((id, info) => {
       this.tabs.delete(id);
       if (this.helper?.tab_id === id) {
-        const windowClosing = info.isWindowClosing === true;
+        const windowClosing = info?.isWindowClosing === true;
         const retired = this.retiringHelper === id;
         if (!retired) this.cancelSigning();
         this.helperSuspended = windowClosing;
@@ -90,7 +160,7 @@ export class DocumentObserverCoordinator {
       // A replacement is not a stop request and is not automatically our tab.
       // Discover/attach it before considering any new helper navigation.
       const generation = this.generation;
-      void this.serialize(async () => {
+      void this.operations.run(async () => {
         await this.discover();
         if (generation === this.generation && this.tabs.has(added)) await this.attach(added, generation);
       }).catch(() => undefined);
@@ -108,26 +178,31 @@ export class DocumentObserverCoordinator {
   }
   async discover() {
     const epoch = this.helperEpoch;
-    const tabs = await this.chrome.tabs.query({ url: [ONLYFANS] }).catch(() => []);
+    const tabs = await this.chrome.tabs.query({ url: [ONLYFANS_ORIGIN_PATTERN] }).catch(() => []);
     if (epoch !== this.helperEpoch) return;
-    this.tabs = new Map(tabs.map((tab) => [tab.id, { ...this.tabs.get(tab.id), ...tab }]));
+    const discovered = new Map<number, ObservedTab>();
+    for (const tab of tabs) {
+      if (tab.id !== undefined) discovered.set(tab.id, observedTab(tab.id, tab, this.tabs.get(tab.id)));
+    }
+    this.tabs = discovered;
     if (this.helperPersistenceSuspended) return;
     if (!this.ownerSession) {
       const session = this.chrome.storage.session;
       const stored = session ? await session.get([HELPER_SESSION_KEY]) : {};
       if (epoch !== this.helperEpoch) return;
-      this.ownerSession = typeof stored[HELPER_SESSION_KEY] === 'string' ? stored[HELPER_SESSION_KEY] : crypto.randomUUID();
+      const savedSession: unknown = stored[HELPER_SESSION_KEY];
+      this.ownerSession = typeof savedSession === 'string' ? savedSession : crypto.randomUUID();
       if (session && !stored[HELPER_SESSION_KEY]) await session.set({ [HELPER_SESSION_KEY]: this.ownerSession });
       if (epoch !== this.helperEpoch) return;
     }
     if (!this.helper) {
       const stored = await this.chrome.storage.local.get([OBSERVER_HELPER_KEY]);
       if (epoch !== this.helperEpoch) return;
-      const candidate = stored?.[OBSERVER_HELPER_KEY];
-      if (candidate?.version === 2 && candidate.initial_url === HELPER_URL
+      const candidate: unknown = stored?.[OBSERVER_HELPER_KEY];
+      if (isRecord(candidate) && candidate.version === 2 && candidate.initial_url === HELPER_URL
         && typeof candidate.closed === 'boolean'
-        && (candidate.tab_id === null || Number.isSafeInteger(candidate.tab_id) && candidate.tab_id >= 0)) {
-        const owned = candidate.owner_session === this.ownerSession
+        && (candidate.tab_id === null || typeof candidate.tab_id === 'number' && Number.isSafeInteger(candidate.tab_id) && candidate.tab_id >= 0)) {
+        const owned = candidate.tab_id !== null && candidate.owner_session === this.ownerSession
           && (this.tabs.has(candidate.tab_id) || await this.isPackagedHelper(candidate.tab_id));
         if (epoch !== this.helperEpoch) return;
         this.helper = { version: 2, initial_url: HELPER_URL, owner_session: this.ownerSession,
@@ -145,7 +220,7 @@ export class DocumentObserverCoordinator {
     }
   }
 
-  async isPackagedHelper(id) {
+  async isPackagedHelper(id: number) {
     if (!Number.isInteger(id) || !this.chrome.tabs.get || !this.chrome.runtime.getURL) return false;
     try {
       const tab = await this.chrome.tabs.get(id);
@@ -159,7 +234,7 @@ export class DocumentObserverCoordinator {
     this.helper = null; this.ownerSession = null; this.helperSuspended = false;
     this.dropTotals = { expired: 0, rejected: 0 }; this.dropDocuments.clear();
     this.invalidate();
-    await this.queue;
+    await this.operations.drain();
     // Lifecycle writes run outside attachment work and must settle before storage is cleared.
     const writes = await Promise.allSettled([...this.helperWrites]);
     if (writes.some((write) => write.status === 'rejected')) throw Error('observer_persistence_failed');
@@ -174,12 +249,12 @@ export class DocumentObserverCoordinator {
     }
     this.changed();
   }
-  configure(mode, paused = false) {
+  configure(mode: CaptureMode | null, paused = false) {
     this.start(); const generation = ++this.generation; this.mode = mode; this.paused = paused;
     this.cancelSigning();
     if (mode) this.helperPersistenceSuspended = false;
     this.helperSuspended = false;
-    return this.serialize(async () => {
+    return this.operations.run(async () => {
       await this.discover();
       if (generation !== this.generation) return;
       await Promise.all([...this.tabs.keys()].map((id) => this.attach(id, generation)));
@@ -189,16 +264,16 @@ export class DocumentObserverCoordinator {
       this.changed();
     });
   }
-  async attach(id, generation) {
+  async attach(id: number, generation: number) {
     const tab = this.tabs.get(id);
     if (!tab || generation !== this.generation) return;
     const mode = this.mode;
     if (!mode || this.paused) {
       tab.status = null;
       try {
-        const reply = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
+        const reply: unknown = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
           version: PAGE_CONTROL_VERSION, action: mode ? 'pause' : 'stop' }, { frameId: 0 }));
-        if (mode && reply?.ok !== true) await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
+        if (mode && (!isRecord(reply) || reply.ok !== true)) await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
           version: PAGE_CONTROL_VERSION, action: 'stop' }, { frameId: 0 }));
       } catch {
         if (mode) try { await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
@@ -218,31 +293,31 @@ export class DocumentObserverCoordinator {
       if (generation !== this.generation) return;
       const document = documents?.find((value) => value.frameId === 0);
       tab.document_id = document?.documentId ?? null;
-      const status = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
+      const status: unknown = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
         version: PAGE_CONTROL_VERSION, action: 'status' }, document?.documentId ? { documentId: document.documentId } : { frameId: 0 }));
       if (generation !== this.generation || this.tabs.get(id) !== tab) return;
-      tab.status = validStatus(status) && status.mode === mode ? status : null;
+      tab.status = isPageStatus(status) && status.mode === mode ? status : null;
       await this.refreshDrops(id, generation);
     } catch { if (generation === this.generation) tab.status = null; }
     this.changed();
   }
-  async refreshDrops(id, generation = this.generation) {
+  async refreshDrops(id: number, generation = this.generation) {
     const tab = this.tabs.get(id); if (!tab) return;
     try {
-      const drops = await this.bounded(this.chrome.tabs.sendMessage(id, { type: 'ofca.capture.queue.status' },
+      const drops: unknown = await this.bounded(this.chrome.tabs.sendMessage(id, { type: 'ofca.capture.queue.status' },
         tab.document_id ? { documentId: tab.document_id } : { frameId: 0 }));
-      if (generation !== this.generation || this.tabs.get(id) !== tab || typeof drops?.document !== 'string' || drops.document.length >= 128
-        || !['expired', 'rejected'].every((key) => Number.isSafeInteger(drops[key]) && drops[key] >= 0)) return;
+      if (generation !== this.generation || this.tabs.get(id) !== tab || !validDrops(drops)) return;
       const saved = this.dropDocuments.get(id);
       const previous = saved?.document === drops.document ? saved : { expired: 0, rejected: 0 };
-      for (const key of ['expired', 'rejected']) this.dropTotals[key] += Math.max(0, drops[key] - previous[key]);
+      for (const key of ['expired', 'rejected'] as const) this.dropTotals[key] += Math.max(0, drops[key] - previous[key]);
       this.dropDocuments.set(id, drops); this.changed();
     } catch {}
   }
-  observe(message, sender) {
-    if (message?.type !== OBSERVER_STATE_TYPE || Object.keys(message).length !== 2 || !validStatus(message.status)
+  observe(message: unknown, sender: chrome.runtime.MessageSender) {
+    if (!isRecord(message) || message.type !== OBSERVER_STATE_TYPE || Object.keys(message).length !== 2 || !isPageStatus(message.status)
       || sender?.id !== this.chrome.runtime.id || sender.frameId !== 0 || !ownedUrl(sender.url)) return false;
-    const tab = this.tabs.get(sender.tab?.id);
+    if (sender.tab?.id === undefined) return false;
+    const tab = this.tabs.get(sender.tab.id);
     if (!tab?.document_id && sender.documentLifecycle !== 'active') return false;
     if (sender.documentLifecycle !== undefined && sender.documentLifecycle !== 'active') return false;
     if (!tab || sender.documentId !== (tab.document_id ?? tab.pending_document_id)
@@ -253,7 +328,7 @@ export class DocumentObserverCoordinator {
     // tab. The existing document and the bounded signer own their recovery.
     return true;
   }
-  async openHelper(generation, explicit = false) {
+  async openHelper(generation: number, explicit = false) {
     if (!this.mode || this.paused || this.helperSuspended || generation !== this.generation || (this.helper?.closed && !explicit)
       || this.signingCreation !== null || !this.chrome.tabs.create || !this.chrome.tabs.update) return;
     if (this.helper?.tab_id !== null && this.helper?.tab_id !== undefined) return;
@@ -261,11 +336,12 @@ export class DocumentObserverCoordinator {
     const epoch = this.helperEpoch;
     const tab = await this.chrome.tabs.create({ url: 'about:blank', active: false });
     if (epoch !== this.helperEpoch || generation !== this.generation) return;
+    if (tab.id === undefined) throw Error('helper_not_ready');
     this.helper = { version: 2, tab_id: tab.id, initial_url: HELPER_URL, closed: false, touched: false,
       closure: 'none', owner_session: this.ownerSession };
     await this.persistHelper(epoch);
     if (generation !== this.generation) return;
-    this.tabs.set(tab.id, { ...tab, url: HELPER_URL, status: null, document_id: null });
+    this.tabs.set(tab.id, observedTab(tab.id, tab));
     await this.chrome.tabs.update(tab.id, { url: HELPER_URL });
     this.changed();
   }
@@ -275,7 +351,7 @@ export class DocumentObserverCoordinator {
     this.signingAbort = new AbortController();
   }
 
-  recoverSigning({ signal: requestSignal, reserve, readExisting, createHelper, readHelper }) {
+  recoverSigning<Host, Result>({ signal: requestSignal, reserve, readExisting, createHelper, readHelper }: SigningRecovery<Host, Result>) {
     const signal = requestSignal ? AbortSignal.any([requestSignal, this.signingAbort.signal]) : this.signingAbort.signal;
     const generation = this.generation;
     const epoch = this.helperEpoch;
@@ -285,18 +361,18 @@ export class DocumentObserverCoordinator {
       if (generation !== this.generation || epoch !== this.helperEpoch || this.mode !== 'full'
         || this.paused || this.helperPersistenceSuspended || this.helperSuspended || this.helper?.closed) throw unavailable();
     };
-    return this.serialize(async () => {
+    return this.operations.run(async () => {
       assertCurrent();
       if (this.signingCreation !== null) throw unavailable();
       const permitted = await this.chrome.permissions.contains({
-        origins: [ONLYFANS], permissions: ['webRequest'],
+        origins: [ONLYFANS_ORIGIN_PATTERN], permissions: ['webRequest'],
       });
       assertCurrent();
       if (!permitted) throw unavailable();
       await this.discover();
       assertCurrent();
       const oldId = this.helper?.tab_id;
-      if (Number.isInteger(oldId)) {
+      if (typeof oldId === 'number' && Number.isInteger(oldId)) {
         if (!await this.isPackagedHelper(oldId)) {
           try {
             const result = await readExisting(oldId, signal);
@@ -305,7 +381,7 @@ export class DocumentObserverCoordinator {
           }
           catch (error) {
             assertCurrent();
-            if (error?.code !== 'browser_unavailable') throw error;
+            if (!isRecord(error) || error.code !== 'browser_unavailable') throw error;
           }
         }
         assertCurrent();
@@ -315,11 +391,11 @@ export class DocumentObserverCoordinator {
         assertCurrent();
         const helperUrl = this.chrome.runtime.getURL(SIGNING_HELPER_PAGE);
         if (this.helper?.tab_id !== oldId || this.helper.touched || oldTab.active !== false
-          || oldTab.pendingUrl || ![HELPER_URL, helperUrl].includes(oldTab.url)) throw unavailable();
+          || oldTab.pendingUrl || !oldTab.url || ![HELPER_URL, helperUrl].includes(oldTab.url)) throw unavailable();
       }
       await reserve(signal);
       assertCurrent();
-      if (Number.isInteger(oldId)) {
+      if (typeof oldId === 'number' && Number.isInteger(oldId)) {
         if (this.helper?.tab_id !== oldId || this.helper.touched) throw unavailable();
         this.retiringHelper = oldId;
         try { await this.chrome.tabs.remove(oldId); }
@@ -365,14 +441,16 @@ export class DocumentObserverCoordinator {
     });
   }
 
-  reopen() { return this.serialize(async () => {
+  reopen() { return this.operations.run(async () => {
     if (!this.mode || this.paused || !this.helper?.closed) throw Error('helper_not_ready');
     await this.openHelper(this.generation, true);
     if (this.helper?.tab_id == null || this.helper.closed) throw Error('helper_not_ready');
   }); }
+  drain() { return this.operations.drain(); }
+
   snapshot() {
     const tabs = [...this.tabs.values()];
     return { tabs, drops: { ...this.dropTotals }, drop_sources: Object.fromEntries(this.dropDocuments), attached: tabs.some((tab) => tab.status?.active === true && tab.status.mode === this.mode),
-      helper: this.helper?.closed ? 'closed' : this.helper?.tab_id != null ? 'open' : 'none' };
+      helper: this.helper?.closed ? 'closed' as const : this.helper?.tab_id != null ? 'open' as const : 'none' as const };
   }
 }

@@ -8,8 +8,8 @@ import {
 import {
   assertCaptureContext,
   captureSenderKey,
-} from '../runtime/capture-context.mjs';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
+} from '../runtime/capture-context.mts';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
 
 const EXTENSION_ID = 'synthetic-extension-id';
 const PAGE_EPOCH = '10000000-0000-4000-8000-000000000001';

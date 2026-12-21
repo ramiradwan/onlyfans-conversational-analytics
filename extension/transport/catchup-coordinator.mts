@@ -1,4 +1,4 @@
-import { prepareSigningDependency } from '../runtime/signing-parameters.mjs';
+import { prepareSigningDependency } from '../runtime/signing-parameters.mts';
 import { MAX_CURSOR_LENGTH, SAFE_CURSOR } from 'local-authenticated-read-connector/browser-signing';
 import { normalizeSignerConversation, normalizeSignerMessagePage } from './read-only-signer-normalization.mts';
 import { historyReadOptions } from './history-page.mts';

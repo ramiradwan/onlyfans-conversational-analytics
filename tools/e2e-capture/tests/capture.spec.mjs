@@ -9,7 +9,7 @@ import playwrightExpect from '../node_modules/playwright/lib/matchers/expect.js'
 import {
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
-} from '../../../extension/transport/provisioning-identity.mjs';
+} from '../../../extension/transport/provisioning-identity.mts';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
 import { BOOTSTRAP_CONFIG_REVISION, BRAIN_ORIGIN, BrainProcess } from '../lib/brain.mjs';
 import {

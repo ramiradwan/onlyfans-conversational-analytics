@@ -7,15 +7,15 @@ import { parseTypedResponse } from 'local-authenticated-read-connector/browser-s
 import { CAPTURE_LIMITS } from '../capture/delivery-queue.mts';
 import { readBoundedJson } from '../capture/bounded-json.mts';
 import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
-import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
+import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mts';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
-import { DocumentObserverCoordinator } from '../runtime/document-observer.mjs';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
+import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
 import { statusPresentation } from '../ui/presentation.mjs';
 import { browserSurface } from '../runtime/browser-surface.mjs';
 

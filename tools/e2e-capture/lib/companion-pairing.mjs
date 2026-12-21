@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
-} from '../../../extension/transport/provisioning-identity.mjs';
+} from '../../../extension/transport/provisioning-identity.mts';
 import { BRAIN_ORIGIN } from './brain.mjs';
 import { openCompanionPairing, readCompanionPairingStatus, confirmCompanionPairing } from './brain-probe-base.mjs';
 import { openPopup, openSetup } from './consent-ui.mjs';

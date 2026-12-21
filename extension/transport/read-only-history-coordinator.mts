@@ -1,4 +1,4 @@
-import { prepareSigningDependency } from '../runtime/signing-parameters.mjs';
+import { prepareSigningDependency } from '../runtime/signing-parameters.mts';
 import { abortError, awaitWithAbort, notifyHistoryStateChanged } from './acquisition-lifecycle.mts';
 import { AcquisitionAllowance } from './acquisition-allowance.mts';
 import { historyReadOptions } from './history-page.mts';

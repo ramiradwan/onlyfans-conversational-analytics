@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
 import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mjs';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
 
 const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
   await build({ entryPoints: [fileURLToPath(new URL(`../${name}.mts`, import.meta.url))],

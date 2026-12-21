@@ -1,61 +1,69 @@
+import type { ParameterResolution, ParameterResolver, ParameterState, VerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
+import type { AcquisitionSigner, HistoryJob, ParameterWait } from '../transport/acquisition-types.mts';
+import type { ParameterContext } from '../transport/agent-runtime-core.mts';
+import { SerialExecutor } from './operation-scope.mts';
+import { isRecord } from '../contracts/values.mts';
 import { createVerifiedSigningParameterSource } from 'local-authenticated-read-connector/browser-signing';
-import { signingPublicationTrust } from './signing-publication-trust.mjs';
-import { PARAMETER_FAILURES, parameterDependency, validateParameterWait } from '../protocol/signing-parameters.mjs';
+import { signingPublicationTrust } from './signing-publication-trust.mts';
+import { PARAMETER_FAILURES, parameterDependency, validateParameterWait } from '../protocol/signing-parameters.mts';
 
 export const PARAMETER_STATE_KEY = 'signing_publication_authority_v1';
 export const PARAMETER_INITIALIZED_KEY = 'signing_publication_initialized_v1';
 export const PARAMETER_ALARM = 'ofca-signing-parameter-dependency';
 const REFRESH_MS = 6 * 3600_000;
 
-export function createParameterPersistence(storage) {
-  let queue = Promise.resolve();
-  const write = (state, marker) => {
-    const writing = queue.then(() => storage.set({ [PARAMETER_STATE_KEY]: structuredClone(state), [PARAMETER_INITIALIZED_KEY]: marker }));
-    queue = writing.catch(() => undefined);
-    return writing;
-  };
+type Operation = { revision: string | null };
+type BoundResolver = (request: Parameters<ParameterResolver>[0], controls: {
+  signal: AbortSignal; context: ParameterContext;
+}) => Promise<unknown>;
+
+export function createParameterPersistence(storage: chrome.storage.StorageArea) {
+  const queue = new SerialExecutor();
+  const write = (state: ParameterState | null, marker: 'first_use' | 'checkpointed') =>
+    queue.run(() => storage.set({ [PARAMETER_STATE_KEY]: structuredClone(state), [PARAMETER_INITIALIZED_KEY]: marker }));
   return Object.freeze({
     async load() {
       // Consent/preview already restrict this same area. This does not change
       // the storage policy of another consumer or touch encrypted credentials.
       await storage.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
-      const saved = await storage.get([PARAMETER_STATE_KEY, PARAMETER_INITIALIZED_KEY]);
+      const saved: Record<string, unknown> = await storage.get([PARAMETER_STATE_KEY, PARAMETER_INITIALIZED_KEY]);
       if (!Object.hasOwn(saved, PARAMETER_STATE_KEY)) {
         if (saved[PARAMETER_INITIALIZED_KEY] !== undefined) throw new Error('Publication authority disappeared');
         await write(null, 'first_use');
         return null;
       }
-      if (!['first_use', 'checkpointed'].includes(saved[PARAMETER_INITIALIZED_KEY])
+      if ((saved[PARAMETER_INITIALIZED_KEY] !== 'first_use' && saved[PARAMETER_INITIALIZED_KEY] !== 'checkpointed')
         || (saved[PARAMETER_STATE_KEY] === null && saved[PARAMETER_INITIALIZED_KEY] !== 'first_use')) throw new Error('Publication authority marker is corrupt');
       return structuredClone(saved[PARAMETER_STATE_KEY]);
     },
-    save(state) {
+    save(state: ParameterState) {
       return write(state, 'checkpointed');
     },
-    drain: () => queue,
+    drain: () => queue.run(() => undefined),
   });
 }
 
 /** Exactly one verified publication owner per worker, across account owners. */
-/** @param {{
- * chromeApi: typeof chrome,
- * resolver: ReturnType<typeof import('./companion-client.mjs').createCompanionClient>['configAdapter']['resolveSigningParameters']
- * }} options */
-export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now, trust = signingPublicationTrust } = {}) {
+export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now, trust = signingPublicationTrust }: {
+  chromeApi: typeof chrome; resolver: BoundResolver; now?: () => number; trust?: typeof signingPublicationTrust;
+}) {
   const persistence = createParameterPersistence(chromeApi.storage.local);
-  let sourcePromise = null;
-  let queue = Promise.resolve();
-  let activeContext = null;
-  let activeOperation = null;
+  let sourcePromise: Promise<VerifiedSigningParameterSource> | null = null;
+  const queue = new SerialExecutor();
+  let activeContext: ParameterContext | null = null;
+  let activeOperation: Operation | null = null;
   let closed = false;
-  const nextRefresh = new Map();
-  const deferRefresh = (revision, delay) => {
+  const nextRefresh = new Map<string, number>();
+  const deferRefresh = (revision: string, delay: number) => {
     // At most the connector's 128 volatile dependency hints, across accounts.
     nextRefresh.delete(revision);
-    if (nextRefresh.size >= 128) nextRefresh.delete(nextRefresh.keys().next().value);
+    if (nextRefresh.size >= 128) {
+      const first = nextRefresh.keys().next();
+      if (!first.done) nextRefresh.delete(first.value);
+    }
     nextRefresh.set(revision, now() + delay);
   };
-  const waits = new Map();
+  const waits = new Set<string>();
   const source = () => sourcePromise ??= createVerifiedSigningParameterSource({ trust, persistence, now,
     resolver: async (request, controls) => {
       const operation = activeOperation;
@@ -68,12 +76,15 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
       context.signal?.throwIfAborted();
       context.assertCurrent();
       if (activeContext !== context || activeOperation !== operation || closed) throw new Error('Signing parameter owner changed');
-      return result;
+      // The connector validates the untrusted response before making a parameter lease available.
+      return result as ParameterResolution;
     },
   });
-  const exclusive = (context, work) => {
-    const operation = { revision: null };
-    const running = queue.then(async () => {
+  const exclusive = <T,>(context: ParameterContext, work: (
+    source: VerifiedSigningParameterSource, operation: Operation,
+  ) => Promise<T>) => {
+    const operation: Operation = { revision: null };
+    return queue.run(async () => {
       context.signal?.throwIfAborted(); context.assertCurrent();
       if (closed) throw new Error('Signing publication owner closed');
       activeContext = context; activeOperation = operation;
@@ -82,19 +93,17 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
         context.signal?.throwIfAborted(); context.assertCurrent();
         return result;
       } catch (error) {
-        if (operation.revision && PARAMETER_FAILURES.has(error?.code)) {
+        if (operation.revision && isRecord(error) && typeof error.code === 'string' && PARAMETER_FAILURES.has(error.code)) {
           error.neededRevision = operation.revision;
         }
         throw error;
       } finally { activeContext = null; activeOperation = null; }
     });
-    queue = running.catch(() => undefined);
-    return running;
   };
   return Object.freeze({
     source,
     operation: exclusive,
-    async refresh(context, revision, { force = false } = {}) {
+    async refresh(context: ParameterContext, revision?: string, { force = false } = {}) {
       if (!revision) return;
       await exclusive(context, async (current, operation) => {
         // Only admitted work may arm a deadline. Recheck inside the owner queue
@@ -108,13 +117,13 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
           return result;
         } catch (error) {
           context.signal?.throwIfAborted(); context.assertCurrent();
-          const dependency = parameterDependency({ ...error, neededRevision: revision });
+          const dependency = parameterDependency({ ...(isRecord(error) ? error : {}), neededRevision: revision });
           if (dependency) deferRefresh(revision, dependency.retry_after_ms);
           throw error;
         }
       });
     },
-    async prepareWait(context, wait, { providerPending = false } = {}) {
+    async prepareWait(context: ParameterContext, wait: ParameterWait, { providerPending = false } = {}) {
       validateParameterWait(wait);
       if (now() < wait.next_attempt_at) return false;
       // Only a live provider retains the document-bound observation. Let it
@@ -127,31 +136,36 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
       });
       return true;
     },
-    async scheduleWait(wait, jobId = wait.needed_revision) {
+    async scheduleWait(wait: ParameterWait, jobId = wait.needed_revision) {
       validateParameterWait(wait);
-      waits.set(jobId, wait);
+      waits.add(jobId);
       // The caller must have persisted its account-bound job before this call.
       const existing = await chromeApi.alarms?.get?.(PARAMETER_ALARM);
       const deadline = Math.min(now() + 300_000, Math.max(now() + 1_000, wait.next_attempt_at));
       if (!existing || existing.scheduledTime > deadline) await chromeApi.alarms?.create?.(PARAMETER_ALARM, { when: deadline });
     },
-    async clearWait(jobId) {
+    async clearWait(jobId: string) {
       waits.delete(jobId);
       if (waits.size === 0) await chromeApi.alarms?.clear?.(PARAMETER_ALARM);
     },
-    async drain() { await queue; await persistence.drain(); },
+    async drain() { await queue.run(() => undefined); await persistence.drain(); },
     async suspend() { waits.clear(); await chromeApi.alarms?.clear?.(PARAMETER_ALARM); },
     async close() {
       closed = true;
       nextRefresh.clear();
       if (sourcePromise) await (await sourcePromise).close();
-      await queue;
+      await queue.run(() => undefined);
       await persistence.drain();
     },
   });
 }
 
-export async function persistParameterWait({ error, job, save, owner, clock = Date.now }) {
+type Job = Exclude<HistoryJob, { kind: 'catchup_control' }>;
+type Persistence<T> = { job: T; save: (next: T) => Promise<unknown>; clock?: () => number };
+
+export async function persistParameterWait<T extends Job>({ error, job, save, owner, clock = Date.now }: Persistence<T> & {
+  error: unknown; owner: AcquisitionSigner['parameterOwner'];
+}) {
   const dependency = parameterDependency(error);
   if (!dependency) return false;
   const wait = { reason: dependency.reason, needed_revision: dependency.needed_revision,
@@ -161,18 +175,9 @@ export async function persistParameterWait({ error, job, save, owner, clock = Da
   return true;
 }
 
-/**
- * @template {Exclude<import('../transport/acquisition-types.mts').HistoryJob, { kind: 'catchup_control' }>} Job
- * @param {{
- *   signer: import('../transport/acquisition-types.mts').AcquisitionSigner,
- *   job: Job,
- *   save: (next: Job) => Promise<unknown>,
- *   signal: AbortSignal,
- *   clock?: () => number,
- *   reserveProof?: (() => Promise<boolean>) | null
- * }} options
- */
-export async function prepareSigningDependency({ signer, job, save, signal, clock = Date.now, reserveProof = null }) {
+export async function prepareSigningDependency<T extends Job>({
+  signer, job, save, signal, clock = Date.now, reserveProof,
+}: Persistence<T> & { signer: AcquisitionSigner; signal: AbortSignal; reserveProof: () => Promise<boolean> }) {
   if (!signer.prepare) return true;
   try {
     if (!await signer.prepare({ signal, parameterWait: job.parameter_wait ?? null, reserveProof })) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createObserverSigningProvider } from '../runtime/observer-signer.mjs';
-import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
+import { createObserverSigningProvider } from '../runtime/observer-signer.mts';
+import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
 import { createLazyAccountSigner } from '../transport/agent-runtime-core.mts';
 import { SIGNER_REFRESH_BUDGET_KEY } from '../transport/signer-refresh-budget.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
@@ -221,7 +221,7 @@ for (const deleting of [false, true]) {
     const creation = h.observer.signingCreation;
     cancelled.abort('cancelled');
     await rejected;
-    await h.observer.queue;
+    await h.observer.drain();
     assert.equal(h.observer.signingCreation, creation);
     await h.observer.openHelper(h.observer.generation);
     assert.equal(h.fixture.calls.created.length, 0);

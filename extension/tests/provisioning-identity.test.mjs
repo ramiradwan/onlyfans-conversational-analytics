@@ -4,7 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { identityNavigation, tick } from '../test-fixtures/identity-navigation.mjs';
-import { assertCaptureContext } from '../runtime/capture-context.mjs';
+import { assertCaptureContext } from '../runtime/capture-context.mts';
 import { payload } from '../test-fixtures/browser-task.mjs';
 
 import { build } from 'esbuild';
@@ -15,7 +15,7 @@ import {
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
   createProvisioningIdentityBridge,
-} from '../transport/provisioning-identity.mjs';
+} from '../transport/provisioning-identity.mts';
 
 test('worker composition can construct the identity bridge before the consent owner', () => {
   const chromeApi = {

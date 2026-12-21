@@ -5,7 +5,7 @@ import {
   PROVISIONING_IDENTITY_STORAGE_KEY,
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
   createProvisioningIdentityBridge,
-} from '../transport/provisioning-identity.mjs';
+} from '../transport/provisioning-identity.mts';
 
 const PERSISTED_EPOCH = '10000000-0000-4000-8000-000000000008';
 const DEFAULT_EPOCH = '10000000-0000-4000-8000-000000000009';

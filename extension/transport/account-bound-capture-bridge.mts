@@ -1,40 +1,52 @@
 import {
+  type CaptureDelivery,
+  type CaptureObservation,
+  type RecordObservation,
   CAPTURE_DELIVERY_TYPE,
   isCaptureDelivery,
 } from '../capture/envelopes.mts';
 import {
+  type CaptureConsent,
   assertCaptureContext,
   captureSenderKey,
   isCaptureContextError,
-} from '../runtime/capture-context.mjs';
+} from '../runtime/capture-context.mts';
 
-function observationWithoutPageEpoch(observation) {
-  if (observation?.event_type === 'hook.diagnostic') return observation;
-  const { page_epoch: _pageEpoch, ...mapped } = observation;
-  return mapped;
+import { isRecord, oneOf } from '../contracts/values.mts';
+import type { OperationLease, OperationScope } from '../runtime/operation-scope.mts';
+import type { AgentRuntime } from './agent-runtime-core.mts';
+import type { ProvisioningIdentityBridge } from './provisioning-identity.mts';
+import type { CaptureDiagnostics } from './read-only-capture-ingestion.mts';
+import type { DeliveryCaptureIngestionService } from './read-only-delivery-capture-ingestion.mts';
+
+function observationWithoutPageEpoch(observation: RecordObservation) {
+  const { event_type, observed_at, source_path, creator_platform_user_id, context_chat_id, record } = observation;
+  return { event_type, observed_at, source_path, creator_platform_user_id, context_chat_id, record };
 }
 
-/** @param {{
- * ingestion: import('./read-only-delivery-capture-ingestion.mts').DeliveryCaptureIngestionService,
- * runtime: import('./agent-runtime-core.mts').AgentRuntime,
- * provisioningIdentityBridge: ReturnType<typeof import('./provisioning-identity.mjs').createProvisioningIdentityBridge>,
- * allowsCapture: () => boolean,
- * currentConsent: () => { mode: string, consent_epoch: string },
- * ensureReady: () => Promise<unknown>,
- * diagnostics: import('./read-only-capture-ingestion.mts').CaptureDiagnostics,
- * operationScope: import('../runtime/operation-scope.mts').OperationScope
- * }} options */
+interface CaptureBridgeOptions {
+  ingestion: Pick<DeliveryCaptureIngestionService, 'ingest' | 'rejectBridgeMessage'>;
+  runtime: Pick<AgentRuntime, 'configuration' | 'transport' | 'wake'>;
+  provisioningIdentityBridge: Pick<ProvisioningIdentityBridge, 'withCaptureContext'>;
+  allowsCapture: () => boolean;
+  currentConsent?: () => CaptureConsent | null | undefined;
+  ensureReady?: () => Promise<unknown>;
+  diagnostics: Pick<CaptureDiagnostics, 'record'>;
+  operationScope?: Pick<OperationScope, 'run'> | null;
+  chromeApi?: typeof chrome;
+}
+
 export function createAccountBoundCaptureMessageBridge({
   ingestion,
   runtime,
   provisioningIdentityBridge,
   allowsCapture,
   currentConsent = () => null,
-  ensureReady = async () => {},
+  ensureReady = () => Promise.resolve(),
   diagnostics,
   operationScope = null,
   chromeApi = globalThis.chrome,
-}) {
+}: CaptureBridgeOptions) {
   if (
     typeof ingestion?.ingest !== 'function'
     || typeof ingestion?.rejectBridgeMessage !== 'function'
@@ -54,11 +66,10 @@ export function createAccountBoundCaptureMessageBridge({
 
   let registered = false;
 
-  const rejectContext = (error, eventType) => {
+  const rejectContext = (error: unknown, eventType: CaptureObservation['event_type']) => {
     const code = isCaptureContextError(error)
       ? error.code
-      : ['scope_closed', 'capture_transition', 'capture_reconcile', 'capture_disabled']
-          .includes(error?.code)
+      : isRecord(error) && oneOf(error.code, ['scope_closed', 'capture_transition', 'capture_reconcile', 'capture_disabled'])
         ? 'capture_disabled'
         : 'enqueue_failed';
     diagnostics.record(code, eventType);
@@ -69,9 +80,11 @@ export function createAccountBoundCaptureMessageBridge({
     };
   };
 
-  const ingestAuthorized = (delivery, sender, transport, lease = null) => (
+  const ingestAuthorized = (
+    delivery: CaptureDelivery, observation: RecordObservation, sender: chrome.runtime.MessageSender,
+    transport: AgentRuntime['transport'], lease: OperationLease | null,
+  ) => (
     provisioningIdentityBridge.withCaptureContext(sender, async (context, assertDocumentCurrent = () => {}) => {
-      const observation = delivery.observation;
       const assertAuthorized = () => {
         lease?.assertCurrent();
         assertDocumentCurrent();
@@ -89,13 +102,13 @@ export function createAccountBoundCaptureMessageBridge({
       };
       assertAuthorized();
       const result = await ingestion.ingest(observationWithoutPageEpoch(observation), {
-        delivery, transport, guard: { signal: lease?.signal, assertCurrent: assertAuthorized },
+        delivery, transport, guard: { signal: lease?.signal ?? null, assertCurrent: assertAuthorized },
       });
       return result;
     })
   );
 
-  const performCapture = async (delivery, sender, lease = null) => {
+  const performCapture = async (delivery: CaptureDelivery, sender: chrome.runtime.MessageSender, lease: OperationLease | null = null) => {
     const observation = delivery.observation;
     if (observation.event_type === 'hook.diagnostic') {
       return ingestion.ingest(observation, { delivery });
@@ -111,14 +124,15 @@ export function createAccountBoundCaptureMessageBridge({
     // (and therefore no unsealed account storage) exists yet.
     const transport = runtime.transport ?? await runtime.wake();
     lease?.assertCurrent();
-    return ingestAuthorized(delivery, sender, transport, lease);
+    const bound = 'creatorAccountId' in transport ? transport : null;
+    return ingestAuthorized(delivery, observation, sender, bound, lease);
   };
 
-  const listener = (message, sender, sendResponse) => {
-    if (![CAPTURE_DELIVERY_TYPE, 'ofca.capture.context.query'].includes(message?.type)) return false;
+  const listener = (message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (response: unknown) => void) => {
+    if (!isRecord(message) || !oneOf(message.type, [CAPTURE_DELIVERY_TYPE, 'ofca.capture.context.query'])) return false;
     try {
       captureSenderKey(sender, chromeApi.runtime.id);
-    } catch (_error) {
+    } catch {
       return false;
     }
     if (message.type === 'ofca.capture.context.query') {

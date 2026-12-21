@@ -1,7 +1,7 @@
 import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mjs';
+import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
 const event = () => { const listeners = []; return { addListener(fn) { listeners.push(fn); }, emit(...args) { for (const fn of listeners) fn(...args); } }; };
 function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/my/chats', frozen: false }] } = {}) {
   const stored = {}, session = {}, calls = [], documents = new Map(); let scans = 0;
@@ -70,7 +70,7 @@ test('a silent restored document becomes ready without opening or reloading anot
     status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: true } }, sender), true);
   assert.equal(f.observer.snapshot().attached, true);
   f.api.tabs.onUpdated.emit(7, { status: 'complete' }, f.browserTabs.get(7));
-  await f.observer.queue;
+  await f.observer.drain();
   assert.equal(f.calls.filter(([kind]) => kind === 'inject').length, 4, 'completion still reattaches the existing document');
   assert.equal(f.calls.some(([kind]) => ['create', 'update'].includes(kind)), false);
 });
@@ -123,7 +123,7 @@ test('socket-close pushes never create another tab or navigate the existing docu
   const f = fixture(); await f.observer.configure('preview');
   const message = { type: OBSERVER_STATE_TYPE, status: { mode: 'preview', active: true, forwarding: true, ws2_socket_open: false } };
   const sender = { id: 'fixture', frameId: 0, tab: { id: 7 }, url: 'https://onlyfans.com/my/chats', documentId: 'document-7' };
-  f.observer.observe(message, sender); f.observer.observe(message, sender); await f.observer.queue;
+  f.observer.observe(message, sender); f.observer.observe(message, sender); await f.observer.drain();
   assert.equal(f.calls.filter(([type]) => type === 'create').length, 0);
   assert.equal(f.scans(), 1);
   assert.equal(f.browserTabs.get(7).url, 'https://onlyfans.com/my/chats');
@@ -172,7 +172,7 @@ test('worker restart in the same browser keeps ownership and creates no duplicat
 test('replacement is discovered without stop intent, new navigation or stale readiness', async () => {
   const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
   f.browserTabs.delete(12); f.browserTabs.set(33, { id: 33, url: 'https://onlyfans.com/' });
-  f.api.tabs.onReplaced.emit(33, 12); await f.observer.queue;
+  f.api.tabs.onReplaced.emit(33, 12); await f.observer.drain();
   assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, false);
   assert.equal(f.observer.snapshot().helper, 'none');
   assert.ok(f.calls.some(([kind, id]) => kind === 'inject' && id === 33));

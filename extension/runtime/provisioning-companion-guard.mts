@@ -1,10 +1,10 @@
-import { captureSenderKey, isCaptureEpoch } from './capture-context.mjs';
+import { captureSenderKey, isCaptureEpoch } from './capture-context.mts';
 import {
   PROVISIONING_IDENTITY_MESSAGE_TYPE,
   PROVISIONING_IDENTITY_VERSION,
-} from '../transport/provisioning-identity.mjs';
+} from '../capture/envelopes.mts';
 
-function exactKeys(value, keys) {
+function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
   return value !== null
     && typeof value === 'object'
     && !Array.isArray(value)
@@ -12,7 +12,7 @@ function exactKeys(value, keys) {
     && keys.every((key) => Object.hasOwn(value, key));
 }
 
-function observedAccountId(message) {
+function observedAccountId(message: unknown) {
   if (
     !exactKeys(message, ['type', 'version', 'page_epoch', 'authenticated_profile'])
     || message.type !== PROVISIONING_IDENTITY_MESSAGE_TYPE
@@ -33,16 +33,17 @@ function observedAccountId(message) {
  * fence; this guard only tears down the companion when a trusted platform
  * identity observation proves sign-out or an actual creator switch.
  */
-/** @param {{
- * chromeApi: typeof chrome,
- * companionClient: { invalidate(): void },
- * configuredPlatformIdentity: () => string | null
- * }} options */
+export interface ProvisioningCompanionOptions {
+  chromeApi?: typeof chrome;
+  companionClient: { invalidate(): void };
+  configuredPlatformIdentity?: () => string | null;
+}
+
 export function createProvisioningCompanionGuard({
   chromeApi = globalThis.chrome,
   companionClient,
   configuredPlatformIdentity = () => null,
-} = {}) {
+}: ProvisioningCompanionOptions) {
   if (!chromeApi?.runtime?.onMessage?.addListener) {
     throw new Error('chrome.runtime.onMessage is unavailable');
   }
@@ -54,13 +55,13 @@ export function createProvisioningCompanionGuard({
   }
 
   let registered = false;
-  let lastStablePlatformIdentity = null;
-  const listener = (message, sender) => {
+  let lastStablePlatformIdentity: string | null = null;
+  const listener = (message: unknown, sender: chrome.runtime.MessageSender) => {
     const observed = observedAccountId(message);
     if (observed === undefined) return false;
     try {
       captureSenderKey(sender, chromeApi.runtime.id);
-    } catch (_error) {
+    } catch {
       return false;
     }
 
@@ -68,7 +69,7 @@ export function createProvisioningCompanionGuard({
     try {
       const value = configuredPlatformIdentity();
       if (typeof value === 'string' && value.length > 0) configured = value;
-    } catch (_error) {
+    } catch {
       companionClient.invalidate();
       return false;
     }

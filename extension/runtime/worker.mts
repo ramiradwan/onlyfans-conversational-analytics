@@ -1,5 +1,5 @@
 import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
-import { createWorkerParameterOwner } from './signing-parameters.mjs';
+import { createWorkerParameterOwner } from './signing-parameters.mts';
 import { openCreatorAccount } from '../ui/actions.mjs';
 import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mjs';
 import { registerDesktopPort } from './desktop-port.mjs';
@@ -12,12 +12,12 @@ import { onboardingHostedOrigin } from './onboarding-release-config.mjs';
 import { registerOnboardingWorkspace } from './onboarding-entry.mjs';
 import { retireSetupTransfer } from './setup-transfer-retirement.mjs';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mjs';
-import { createObserverSigningProvider } from './observer-signer.mjs';
+import { createObserverSigningProvider } from './observer-signer.mts';
 import { createCompanionClient } from './companion-client.mjs';
 import { CaptureDiagnostics } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
-import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mjs';
-import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
+import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
+import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
 import { ConsentController } from './consent-controller.mjs';
 import { PreviewMetricsStore } from './preview-metrics.mts';
 import { clearExtensionLocalData } from './local-data.mjs';
@@ -30,7 +30,7 @@ import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import type { RuntimeOptions } from '../transport/read-only-agent-runtime.mts';
 import type { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import type { accountDatabaseName } from '../transport/read-only-indexeddb-ingestion-storage.mts';
-import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mjs';
+import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mts';
 
 interface WorkerVariant {
   createRuntime(options: Omit<RuntimeOptions, 'ingestionStorageFactory' | 'outboxFactory'>): AgentRuntime;

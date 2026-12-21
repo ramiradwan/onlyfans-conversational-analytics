@@ -889,9 +889,9 @@
       "id": "signing-parameter-authority",
       "path_patterns": [
         "app/services/signing_parameters.py",
-        "extension/runtime/signing-parameters.mjs",
-        "extension/runtime/signing-publication-trust.mjs",
-        "extension/protocol/signing-parameters.mjs"
+        "extension/runtime/signing-parameters.mts",
+        "extension/runtime/signing-publication-trust.mts",
+        "extension/protocol/signing-parameters.mts"
       ],
       "role": "Independent public signing-publication verification, bounded background delivery and single worker publication ownership; authority grants no account access.",
       "authority": "authoritative",

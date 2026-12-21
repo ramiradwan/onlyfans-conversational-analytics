@@ -1,4 +1,4 @@
-import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mjs';
+import { createProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
 import { registerOnboardingWorkspace } from '../runtime/onboarding-entry.mjs';
 import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
 

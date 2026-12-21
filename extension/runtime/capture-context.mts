@@ -1,3 +1,34 @@
+import type { CaptureDelivery, RecordObservation } from '../capture/envelopes.mts';
+import type { ProfileLabels } from '../capture/profile-labels.mts';
+import { isRecord } from '../contracts/values.mts';
+
+export interface CaptureContext extends ProfileLabels {
+  sender_key: string;
+  tab_id: number;
+  document_id: string;
+  page_epoch: string;
+  observed_platform_id: string | null;
+  consent_epoch: string;
+  incognito?: boolean;
+  identity_conflict?: true;
+}
+
+export interface CaptureConsent { mode: string; consent_epoch: string }
+
+interface CaptureAdmission {
+  sender: chrome.runtime.MessageSender;
+  extensionId: string;
+  context: CaptureContext | null;
+  configuration: {
+    creator_account_id: string;
+    history_acquisition?: { authorized_platform_creator_id?: string | null } | null;
+  } | null | undefined;
+  boundCreatorAccountId: string | undefined;
+  observation: RecordObservation;
+  consent: CaptureConsent | null | undefined;
+  delivery: CaptureDelivery;
+}
+
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CONTEXT_ERROR_CODES = new Set([
   'account_mismatch',
@@ -7,32 +38,30 @@ const CONTEXT_ERROR_CODES = new Set([
   'stale_capture_context',
 ]);
 
-function captureContextError(code) {
-  const error = new Error(code);
-  error.code = code;
-  error.retryable = false;
-  return error;
+function captureContextError(code: string) {
+  return Object.assign(new Error(code), { code, retryable: false });
 }
 
-export function isCaptureEpoch(value) {
+export function isCaptureEpoch(value: unknown): value is string {
   return typeof value === 'string' && UUID_V4.test(value);
 }
 
-export function isCaptureContextError(error) {
-  return CONTEXT_ERROR_CODES.has(error?.code);
+export function isCaptureContextError(error: unknown): error is { code: string } {
+  return isRecord(error) && typeof error.code === 'string' && CONTEXT_ERROR_CODES.has(error.code);
 }
 
-export function captureSenderKey(sender, extensionId) {
+export function captureSender(sender: chrome.runtime.MessageSender, extensionId: string) {
   let origin = null;
   try {
     origin = typeof sender?.url === 'string' ? new URL(sender.url).origin : null;
-  } catch (_error) {
+  } catch {
     origin = null;
   }
   if (
     sender?.id !== extensionId
     || sender?.frameId !== 0
-    || !Number.isInteger(sender?.tab?.id)
+    || typeof sender?.tab?.id !== 'number'
+    || !Number.isInteger(sender.tab.id)
     || typeof sender?.documentId !== 'string'
     || sender.documentId.length === 0
     || origin !== 'https://onlyfans.com'
@@ -41,7 +70,13 @@ export function captureSenderKey(sender, extensionId) {
       && sender.documentLifecycle !== 'active'
     )
   ) throw captureContextError('invalid_sender');
-  return `${sender.tab.id}:${sender.documentId}`;
+  const { id: tabId, incognito } = sender.tab;
+  const { documentId } = sender;
+  return { tabId, documentId, incognito: incognito === true, senderKey: `${tabId}:${documentId}` };
+}
+
+export function captureSenderKey(sender: chrome.runtime.MessageSender, extensionId: string) {
+  return captureSender(sender, extensionId).senderKey;
 }
 
 export function assertCaptureContext({
@@ -53,7 +88,7 @@ export function assertCaptureContext({
   observation,
   consent,
   delivery,
-}) {
+}: CaptureAdmission) {
   const senderKey = captureSenderKey(sender, extensionId);
   if (consent?.mode !== 'full') throw captureContextError('capture_disabled');
   if (

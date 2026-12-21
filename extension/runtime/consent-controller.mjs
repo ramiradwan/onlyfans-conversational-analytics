@@ -10,7 +10,7 @@ import {
   OBSERVER_REOPEN_TYPE,
 } from '../contracts/browser.mts';
 import { localHistoryError, startupError, transportState } from '../contracts/delivery.mts';
-import { DocumentObserverCoordinator } from './document-observer.mjs';
+import { DocumentObserverCoordinator } from './document-observer.mts';
 import { allowsUiMessage } from './ui-surfaces.mjs';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { DELETE_INTENT_KEY, deletionIntent } from './deletion-state.mjs';

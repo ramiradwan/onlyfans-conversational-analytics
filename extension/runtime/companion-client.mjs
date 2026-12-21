@@ -8,8 +8,8 @@ import { parseMessage } from '../transport/pairing-contract.mjs';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mjs';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mjs';
 import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mjs';
-import { SIGNING_PARAMETER_METHOD, validateParameterRequest } from '../protocol/signing-parameters.mjs';
-import { PARAMETER_ALARM } from './signing-parameters.mjs';
+import { SIGNING_PARAMETER_METHOD, validateParameterRequest } from '../protocol/signing-parameters.mts';
+import { PARAMETER_ALARM } from './signing-parameters.mts';
 
 export const PAIRING_PORT_NAME = 'ofca.companion.pairing';
 const INSTALLATION_KEY = 'agent_installation_id';
