@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: extension/runtime/desktop-port.mts extension/runtime/ui-surfaces.mts extension/runtime/companion-client.mts extension/background.mts extension/runtime/worker.mts extension/setup.js extension/ui/surface-client.mts frontend/src/services/extensionPort.ts frontend/src/components/CompanionPairingControls.tsx app/security/companion_pairing.py app/api/endpoints/companion_pairing.py app/transport/manager.py app/persistence/auth_sql/0018_companion_confirmation_method.sql app/provisioning/provisioning.js app/api/endpoints/companion_session.py extension/transport/companion-channel.mts extension/runtime/browser-surface.mts extension/popup.js extension/options.js frontend/src/components/BrowserExtensionControls.tsx -->
+<!-- CODE-VERIFY: extension/runtime/desktop-port.mts extension/runtime/ui-surfaces.mts extension/runtime/companion-client.mts extension/background.mts extension/runtime/worker.mts extension/setup.mts extension/ui/surface-client.mts frontend/src/services/extensionPort.ts frontend/src/components/CompanionPairingControls.tsx app/security/companion_pairing.py app/api/endpoints/companion_pairing.py app/transport/manager.py app/persistence/auth_sql/0018_companion_confirmation_method.sql app/provisioning/provisioning.js app/api/endpoints/companion_session.py extension/transport/companion-channel.mts extension/runtime/browser-surface.mts extension/ui/setup-render.mts extension/options.mts frontend/src/components/BrowserExtensionControls.tsx -->
 
 # ADR 0045: Let the desktop app lead extension setup and controls with pushed state
 
@@ -32,19 +32,21 @@ A match commits the pin with `companion_confirmation_method = 'browser_verified'
 
 - Brain sends `companion.state` on the Bridge WebSocket at bind and after every pairing transition, including window expiry. It is a change notice with a revision and time. Bridge re-reads details through the authenticated pairing endpoints, which keep their per-session scope.
 - The extension worker tells open extension pages to re-read when the companion session opens or closes, permissions change, the detected account changes, or delivery progresses. The pages no longer refresh on a three-second interval.
-- An open desktop port counts as proof that the desktop app is running. Otherwise a page probes once per refresh, and refreshes are event-driven.
+- The worker reports desktop availability and control ownership. Pages refresh on events and do not probe the desktop service.
 
 ### Controls after pairing
+
+Amended 2026-12-21. The toolbar opens the persistent setup workspace. The separate status page has been retired.
 
 Bridge owns pause, resume, and disconnect while it can reach the extension. Each action has one control:
 
 | Action | Extension only, or desktop unreachable | Desktop can reach the extension |
 | --- | --- | --- |
-| Pause and resume | Popup | Bridge. The popup shows status and "Resume in the desktop app". |
+| Full pause and resume | Setup workspace | Bridge. Setup shows where to manage capture. |
 | Disconnect | Options, Forget | Bridge, Disconnect. It removes both pins. |
 | Site access and message history permission | Setup and Options | Bridge shows status and opens the one extension page with the browser prompt. |
 
-Options no longer has its own Pause row; the popup owns it for extension-only use.
+Preview pause and resume stay in the workspace. For Full, the worker reports an owner in the status snapshot and checks it again before the transition. Unknown ownership disables local changes.
 
 Browser state and controls use the companion session, so they work when Bridge is open in another browser:
 
@@ -54,7 +56,7 @@ Browser state and controls use the companion session, so they work when Bridge i
 - **Paused sessions.** Pause suspends the ingestion runtime. While paused from Full, the extension keeps a control-only session: it authenticates the pinned identity, reports browser state, and accepts controls. It opens no ingestion lease, unlocks no storage, carries no activity, and reconnects under the existing recovery budget.
 - **Disconnect.** Bridge's Disconnect makes Brain send `companion.revoked` to that pin's sessions just before it commits the revocation. The extension forgets its pin only if Brain then closes the session within three seconds, so a revocation that fails leaves both sides paired.
 
-The popup and Options learn whether Bridge can reach the extension from the worker (`desktop_control`), and hide the controls Bridge owns only while that is true.
+Setup and Options read `capture_control_owner` from the worker. The pairing port still carries `desktop_control` for existing clients.
 
 ## Why
 

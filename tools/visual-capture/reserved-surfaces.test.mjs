@@ -10,7 +10,7 @@ import { CANVAS_DELTA, LAYOUT_SHIFT, colorDistance, grade, gradeLayoutShifts } f
 import { inspectTaskCopy } from './task-copy.mjs';
 
 const { JSDOM } = createRequire(new URL('../../frontend/package.json', import.meta.url))('jsdom');
-for (const surface of ['popup', 'setup', 'options']) {
+for (const surface of ['setup', 'options']) {
   test(`${surface} retains feedback and content frames from its first document`, async () => {
     const html = await readFile(new URL(`../../extension/${surface}.html`, import.meta.url), 'utf8');
     const dom = new JSDOM(html);
@@ -19,7 +19,7 @@ for (const surface of ['popup', 'setup', 'options']) {
       assert(document.querySelector('[data-reserved-region]'));
       assert(document.querySelector('#feedback').closest('[data-reserved-region]'));
       assert.equal(document.querySelector('[data-reserved-region].hidden'), null);
-      if (surface === 'popup') assert(document.querySelector('[data-reserved-region="popup-status"] [data-region-content]'));
+      if (surface === 'setup') assert(document.querySelector('[data-reserved-region="extension-stage"] [data-region-content]'));
       if (surface === 'options') assert(document.querySelector('#connection-details-dialog'));
     } finally { dom.window.close(); }
   });

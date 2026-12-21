@@ -57,7 +57,7 @@ describe('task-focused static copy', () => {
     expect(doc.title).not.toMatch(/\bChrome\b/u);
     expect(doc.querySelector('.setup-eyebrow')?.textContent).toBe('Browser setup');
   });
-  it.each(['extension/popup.html', 'extension/setup.html', 'extension/options.html', 'frontend/onboarding/index.html', 'frontend/browser-tasks/index.html'])('has no semicolons in rendered copy in %s', (file) => {
+  it.each(['extension/setup.html', 'extension/options.html', 'frontend/onboarding/index.html', 'frontend/browser-tasks/index.html'])('has no semicolons in rendered copy in %s', (file) => {
     const doc = parse(file);
     doc.querySelectorAll('style,script').forEach((node) => node.remove());
     // Formatting rules cannot rewrite exact adopted text. Verify those bytes
@@ -71,8 +71,11 @@ describe('task-focused static copy', () => {
     }
     expect(doc.body.textContent).not.toContain(';');
   });
-  it.each(['extension/popup.js', 'extension/runtime/customer-journey.mts', 'frontend/onboarding/view.js', 'frontend/browser-tasks/view.js'])('has no semicolons in operational messages in %s', (file) => {
-    const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  it.each([
+    'extension/setup.mts', 'extension/ui/setup-render.mts', 'extension/options.mts',
+    'extension/runtime/customer-journey.mts', 'frontend/onboarding/view.js', 'frontend/browser-tasks/view.js',
+  ])('has no semicolons in operational messages in %s', (file) => {
+    const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
     const visit = (node: ts.Node) => {
       if (ts.isStringLiteralLike(node)) expect(node.text, file).not.toMatch(/[A-Za-z];\s/);
       ts.forEachChild(node, visit);

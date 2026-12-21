@@ -72,7 +72,7 @@ describe('production intent adapters', () => {
 });
 
 describe('production consumer boundaries', () => {
-  it('checks current React, design previews, popup and setup sources', () => {
+  it('checks current React, design previews, Setup and Options sources', () => {
     expect(() => validateRepositoryConsumers(path.resolve('..'))).not.toThrow();
   });
   it.each([

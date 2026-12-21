@@ -45,7 +45,10 @@
     "extension.setup": {
       "implementation": [
         "extension/setup.html",
-        "extension/setup.js",
+        "extension/setup.mts",
+        "extension/ui/setup-render.mts",
+        "extension/ui/setup-choice.mts",
+        "extension/contracts/workspace.mts",
         "extension/runtime/customer-journey.mts",
         "extension/ui/presentation.mts",
         "extension/ui/surface-client.mts",
@@ -57,7 +60,7 @@
     "extension.options": {
       "implementation": [
         "extension/options.html",
-        "extension/options.js",
+        "extension/options.mts",
         "extension/runtime/customer-journey.mts",
         "extension/ui/presentation.mts",
         "extension/ui/surface-client.mts",
@@ -72,13 +75,6 @@
         "frontend/browser-tasks/view.js",
         "frontend/browser-tasks/client.js",
         "frontend/browser-tasks/extension.js"
-      ]
-    },
-    "extension.popup": {
-      "implementation": [
-        "extension/popup.js",
-        "extension/ui/presentation.mts",
-        "extension/runtime/customer-journey.mts"
       ]
     },
     "desktop.installation": {
@@ -921,7 +917,7 @@
         {
           "kind": "unit",
           "file": "extension/tests/surface-pending-state.test.mjs",
-          "name": "setup and popup omit #retry-runtime and recover passively through surface-client"
+          "name": "Setup and Options recover passively when the worker returns"
         },
         {
           "kind": "browser",
@@ -931,7 +927,7 @@
         {
           "kind": "browser",
           "file": "extension/qualification/surface-interactions.spec.mjs",
-          "name": "popup reports an unavailable status without claiming reconnection is still running"
+          "name": "workspace reports an unavailable status without claiming reconnection is still running"
         }
       ]
     },
@@ -1121,13 +1117,13 @@
         {
           "kind": "browser",
           "file": "extension/qualification/surface-interactions.spec.mjs",
-          "name": "while the desktop app controls a paused browser, resume points to the desktop app"
+          "name": "persistent setup sends paused Full to desktop control instead of duplicating Resume"
         }
       ]
     },
     {
       "id": "extension.desktop_app_needed",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "DESKTOP_APP_NEEDED: 'desktop_app_needed'"
@@ -1197,7 +1193,7 @@
     },
     {
       "id": "extension.pairing_required",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_REQUIRED: 'pairing_required'"
@@ -1223,7 +1219,7 @@
     },
     {
       "id": "extension.pairing_in_progress",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_IN_PROGRESS: 'pairing_in_progress'"
@@ -1267,7 +1263,7 @@
     },
     {
       "id": "extension.pairing_not_ready",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_NOT_READY: 'pairing_not_ready'"
@@ -1298,7 +1294,7 @@
     },
     {
       "id": "extension.pairing_failed",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "PAIRING_FAILED: 'pairing_failed'"
@@ -1329,7 +1325,7 @@
     },
     {
       "id": "extension.full_unavailable",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "FULL_UNAVAILABLE: 'full_unavailable'"
@@ -1355,7 +1351,7 @@
     },
     {
       "id": "extension.desktop_app_unavailable",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "DESKTOP_APP_UNAVAILABLE: 'desktop_app_unavailable'"
@@ -1381,7 +1377,7 @@
     },
     {
       "id": "extension.activation_checking",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_CHECKING: 'activation_checking'"
@@ -1419,7 +1415,7 @@
     },
     {
       "id": "extension.activation_required",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_REQUIRED: 'activation_required'"
@@ -1445,7 +1441,7 @@
     },
     {
       "id": "extension.activation_unavailable",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_UNAVAILABLE: 'activation_unavailable'"
@@ -1471,7 +1467,7 @@
     },
     {
       "id": "extension.analysis_blocked",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "ACTIVATION_ACTIVE: 'activation_active'"
@@ -1497,7 +1493,7 @@
     },
     {
       "id": "extension.full_ready",
-      "surface": "extension.popup",
+      "surface": "extension.setup",
       "anchor": {
         "file": "extension/runtime/customer-journey.mts",
         "text": "FULL_READY: 'full_ready'"

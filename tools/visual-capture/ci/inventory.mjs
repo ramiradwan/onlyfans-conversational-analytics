@@ -18,7 +18,7 @@ export const dynamicName = ({ view, width, mode, fontScale, motion }) => [view, 
 export const freshnessName = ({ width, mode, fontScale, motion }) => ['freshness', width, mode, fontScale, motion].join('-');
 export function staticConfiguration({ mode, fixture, width }) {
   const viewport = fixture.pairing ? { width: 400, height: 488 }
-    : { width, height: fixture.surface === 'popup' ? 600 : width > 600 ? 900 : 844 };
+    : { width, height: width > 600 ? 900 : 844 };
   return { surface: fixture.surface, state: fixture.name, mode, viewport };
 }
 export const staticName = value => {
@@ -29,7 +29,7 @@ export const staticName = value => {
 export function reviewCases() {
   return MODES.flatMap(mode => [
     { key: 'rail', name: `${mode}: rail geometry, state hierarchy, tooltip and focus`, images: [`rail-hover-${mode}.png`, `rail-focus-${mode}.png`] },
-    { key: 'brand', name: `${mode}: popup and app brand pixels`, images: [] },
+    { key: 'brand', name: `${mode}: setup and app brand pixels`, images: [] },
     { key: 'navigation', name: `${mode}: narrow navigation and restored keyboard focus`, images: [`mobile-drawer-${mode}.png`, `mobile-focus-${mode}.png`] },
     ...[1440, 820, 390].map(width => ({ key: `analytics-${width}`, name: `${mode}: analytics typography and tracks at ${width}px`, images: [] })),
     { key: 'passkey', name: `${mode}: recent rows, status and passkey`, images: [1440, 390].flatMap(width => [`passkey-layout-${mode}-${width}.png`, `passkey-error-${mode}-${width}.png`]) },
@@ -43,7 +43,7 @@ export function reviewCases() {
 // These are workload estimates, not qualified wall-clock measurements.
 export const DYNAMIC_GROUPS_V2 = Object.freeze({
   'dynamic-a': Object.freeze(['settings', 'production-boot', 'options', 'graph']),
-  'dynamic-b': Object.freeze(['setup', 'inbox', 'home', 'popup', 'analytics', 'passkey']),
+  'dynamic-b': Object.freeze(['setup', 'inbox', 'home', 'analytics', 'passkey']),
 });
 
 export function validateDynamicPartition(groups, views = DYNAMIC_VIEWS) {

@@ -9,7 +9,6 @@ export const OBSERVER_REGIONS = Object.freeze(Object.fromEntries(Object.entries(
   graph: ['freshness-status', 'issue-band', 'graph-notice'],
   passkey: ['passkey-card', 'passkey-feedback'],
   'production-boot': ['passkey-card', 'passkey-feedback'],
-  popup: ['popup-content', 'popup-status', 'surface-feedback'],
   setup: ['extension-stage', 'surface-feedback'],
   'setup-code': ['setup-code-card'],
   options: ['options-notice', 'options-capture', 'options-connection', 'options-data', 'surface-feedback'],

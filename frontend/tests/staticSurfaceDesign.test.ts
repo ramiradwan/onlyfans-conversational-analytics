@@ -128,7 +128,7 @@ describe('opt-in static onboarding primitives', () => {
   });
 });
 
-it.each([['extension/popup.html', 2], ['extension/setup.html', 2], ['extension/options.html', 2]] as const)('keeps early font preloads current in %s', (file, count) => {
+it.each([['extension/setup.html', 2], ['extension/options.html', 2]] as const)('keeps early font preloads current in %s', (file, count) => {
   expect(replaceStaticFontPreloads(read(file), fonts, count)).toBe(read(file));
   expect(replaceStaticFontPreloads(read(file).replace(/\n/g, '\r\n'), fonts, count)).toBe(read(file));
 });
