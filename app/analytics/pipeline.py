@@ -938,9 +938,12 @@ class AnalyticsPipeline:
             "projection_digest": projection_digest(projection, check=check)
         })
         check()
+        from app.analytics.source_tokens import _graph_build_evidence
+
         artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
-        artifact._build_evidence = (account.source_digest or projection.canonical_content_digest,
-                                    projection.projection_digest)
+        artifact._build_evidence = _graph_build_evidence(
+            account.source_digest or projection.canonical_content_digest, projection.projection_digest
+        )
         return artifact
 
     def _artifact(

@@ -41,6 +41,12 @@ class SourceIdentityProof:
 _PROOF_SECRET = secrets.token_bytes(32)
 
 
+def _graph_build_evidence(source: str, projection_digest: str) -> tuple[str, str]:
+    """Bind the full graph's verified content to its source for this process."""
+    payload = json.dumps([source, projection_digest], separators=(",", ":")).encode()
+    return source, hmac.new(_PROOF_SECRET, b"graph-build\0" + payload, hashlib.sha256).hexdigest()
+
+
 def _proof_payload(account: str, token: SourceToken, identity: CanonicalIdentity, cut=None) -> bytes:
     return json.dumps(
         [account, token.schema, token.value, token.revision,

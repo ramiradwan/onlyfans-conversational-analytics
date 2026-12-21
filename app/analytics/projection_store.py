@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 from collections import Counter
@@ -46,8 +47,15 @@ def verified_build_source(artifact: RebuildArtifact) -> str | None:
         if artifact.nodes or artifact.edges:
             raise ProjectionActivationConflict("graph build required")
         return None
-    source, built = artifact._build_evidence
-    if artifact.projection.projection_digest != built:
+    from app.analytics.source_tokens import _graph_build_evidence
+
+    evidence = artifact._build_evidence
+    if (type(evidence) is not tuple or len(evidence) != 2 or type(evidence[0]) is not str
+            or type(evidence[1]) is not str or not evidence[1].isascii()):
+        raise ProjectionActivationConflict("graph build required")
+    source, signature = evidence
+    _, expected = _graph_build_evidence(source, artifact.projection.projection_digest)
+    if not hmac.compare_digest(signature, expected):
         raise ProjectionActivationConflict("graph content differs from build")
     return source
 

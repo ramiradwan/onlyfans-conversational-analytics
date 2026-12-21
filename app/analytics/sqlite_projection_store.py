@@ -1849,7 +1849,9 @@ class SQLiteAnalyticsProjectionStore:
                 if materialize_graph and generation["graph_layout"] == "graph":
                     source = json.loads(generation["canonical_high_water_json"]).get("content_digest")
                     if source:
-                        values["graph_build_evidence"] = source, values["projection_digest"]
+                        from app.analytics.source_tokens import _graph_build_evidence
+
+                        values["graph_build_evidence"] = _graph_build_evidence(source, values["projection_digest"])
                 check()
                 if capture_startup is not None:
                     try:

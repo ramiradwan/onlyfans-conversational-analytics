@@ -184,7 +184,8 @@ def test_graph_content_requires_a_staged_build(tmp_path, backend, route):
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "memory"])
-def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend):
+@pytest.mark.parametrize("rewrite_evidence", [False, True])
+def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend, rewrite_evidence):
     from app.analytics.projection_encoding import projection_digest
     from app.persistence.projection_activation import ProjectionActivationConflict
 
@@ -206,6 +207,8 @@ def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend):
         projection = projection.model_copy(update={"projection_digest": projection_digest(projection)})
         swapped = current.model_copy(update={"projection": projection, "nodes": old.nodes, "edges": old.edges})
         assert swapped != current
+        if rewrite_evidence:
+            swapped._build_evidence = current._build_evidence[0], projection.projection_digest
         with pytest.raises(ProjectionActivationConflict):
             f.stores.projections.stage_artifact(swapped, creator_account_id=ACCOUNT,
                                                canonical_identity=f.source.read_identity(ACCOUNT))
