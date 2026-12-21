@@ -34,8 +34,9 @@ def test_populated_canonical_upgrade_preserves_exact_source_identity(tmp_path):
             VALUES (?,'chat','full','fan','hash',1,1,0,?)''', (ACCOUNT,NOW.isoformat()))
         insert_message(db, 'chat', 'message', NOW)
     source = HistoryAnalyticsSource(SimpleNamespace(database=database))
-    expected = source.read_identity(ACCOUNT)
+    assert source.read_identity(ACCOUNT) is None
     with database.read() as db:
+        expected = source._untracked_identity(db, ACCOUNT)
         assert source._tokens.token(db, ACCOUNT) is None
     runner = MigrationRunner(database, migrations_dir=Path(__file__).parents[1]/'app/persistence/sql')
     runner.run()

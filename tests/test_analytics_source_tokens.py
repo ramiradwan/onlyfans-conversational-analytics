@@ -203,9 +203,16 @@ def test_missing_tracking_trigger_disables_reuse(fixture):
     with fixture.repositories.database.transaction() as db:
         db.execute('DROP TRIGGER analytics_source_token_account_messages_update')
         db.execute("UPDATE account_messages SET text='Changed without trigger'")
-    assert fixture.source.read_identity(ACCOUNT) == canonical_identity(fixture.source.account_read_model(ACCOUNT))
-    fixture.source.read_identity(ACCOUNT)
-    assert fixture.scan.call_count == 2
+    from app.analytics.errors import CanonicalRevisionChanged, ProjectionUnavailable
+    from app.analytics.query_identity import canonical_question_identity
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+
+    assert fixture.source.read_identity(ACCOUNT) is None
+    with pytest.raises(ProjectionUnavailable):
+        fixture.source.account_read_model(ACCOUNT)
+    with fixture.repositories.database.read() as db, pytest.raises(CanonicalRevisionChanged):
+        canonical_question_identity(db, ACCOUNT, 1, QuestionBudget(QuestionLimits()))
+    fixture.scan.assert_not_called()
 
 
 def test_change_during_question_verification_is_rejected(fixture, monkeypatch):

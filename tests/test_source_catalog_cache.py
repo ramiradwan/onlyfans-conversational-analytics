@@ -81,10 +81,18 @@ def test_supplied_transactions_never_reuse_a_committed_catalog(fixture):
     assert fixture.scan.call_count == 0
 
 
-def test_missing_source_tracking_requires_rescanning(fixture):
-    fixture.source.analytics_snapshot(ACCOUNT)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_catalog_requires_tracking_even_in_supplied_transaction(fixture, pinned):
+    from contextlib import nullcontext
+    from app.analytics.errors import ProjectionUnavailable
+
     with fixture.repositories.database.transaction() as db:
-        db.execute('DROP TRIGGER analytics_source_token_account_messages_update')
-    fixture.source.analytics_snapshot(ACCOUNT)
-    fixture.source.analytics_snapshot(ACCOUNT)
-    assert fixture.scan.call_count == 2
+        db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
+        source = HistoryAnalyticsSource(fixture.repositories.history, connection=db)
+        with source.build_snapshot() if pinned else nullcontext():
+            with pytest.raises(ProjectionUnavailable):
+                catalog = source.analytics_snapshot(ACCOUNT)
+                db.execute("UPDATE account_messages SET text=text||'x'")
+                catalog.conversation("chat-0")
+        assert db.in_transaction
+    fixture.scan.assert_not_called()

@@ -64,7 +64,7 @@ def test_rolled_back_changes_cannot_poison_witness_identity(fixture):
     assert fixture.scan.call_count == 0
 
 
-def test_only_missing_tracking_requires_another_source_scan(fixture):
+def test_witness_rejects_missing_tracking_without_a_scan(fixture):
     cache = fixture.repositories.projection_activation._verified_sources
     now = [0.0]
     cache._clock = lambda: now[0]
@@ -76,9 +76,8 @@ def test_only_missing_tracking_requires_another_source_scan(fixture):
     assert fixture.scan.call_count == 0
     with fixture.repositories.database.transaction() as db:
         db.execute('DROP TRIGGER analytics_source_token_account_messages_update')
-        read(fixture, db)
-        read(fixture, db)
-    assert fixture.scan.call_count == 2
+        assert read(fixture, db) is None
+    fixture.scan.assert_not_called()
 
 
 def test_backup_still_scans_content_without_a_tracking_provider(fixture):

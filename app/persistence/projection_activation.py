@@ -1032,9 +1032,8 @@ def _sqlite_identity(
 ) -> CanonicalIdentity | None:
     if tokens is not None:
         token = tokens.token(connection, creator_account_id)
-        if token is not None:
-            return token.identity
-    # Backup manifests and databases without tracking still bind the full content.
+        return token.identity if token is not None else None
+    # Backup manifests and graph verification independently bind the full content.
     return HistoryAnalyticsSource._untracked_identity(connection, creator_account_id)
 
 

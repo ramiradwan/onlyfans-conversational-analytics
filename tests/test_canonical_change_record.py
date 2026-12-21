@@ -48,7 +48,7 @@ SQL_PARTS = {
     **{name: getattr(canonical_source, name) for name in (
         "_EVIDENCE_COLUMNS", "_EVIDENCE_TABLES", "_LIVE_EVIDENCE", "_EVIDENCE_TEXT_BOUNDS",
     )},
-    "text_column": "text", "kind_column": "event_kind_json", "columns": canonical_source._EVIDENCE_COLUMNS,
+    "kind_column": "event_kind_json", "columns": canonical_source._EVIDENCE_COLUMNS,
     "placeholders": "?", "restriction": "", "participant": "m.sender_platform_user_id=c.platform_user_id",
     "relation": ">", "order": "ASC",
     "LIVE_CHAT": query_canonical.LIVE_CHAT, "LIVE_MESSAGE": query_canonical.LIVE_MESSAGE,

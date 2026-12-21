@@ -135,25 +135,35 @@ class HistoryAnalyticsSource:
         db = getattr(self._question_scope_local, 'build', None)
         return nullcontext(db) if db is not None else self._snapshot()
 
+    def _tracked_token(self, db, account):
+        from app.analytics.errors import ProjectionUnavailable
+
+        token = self._tokens.token(db, account)
+        if token is None and db.execute(
+            "SELECT 1 FROM account_heads WHERE creator_account_id=?", (account,)
+        ).fetchone():
+            raise ProjectionUnavailable(availability="error",
+                reason_code="analytics_question_source_tracking_unavailable")
+        return token
+
     def analytics_snapshot(self, account_id: str, *, cancellation_check=None):
         from app.analytics.cancellation import check_cancelled
         from app.analytics.errors import CanonicalAccountNotFound, CanonicalRevisionChanged
         from app.analytics.source_snapshot import SourceCatalog, cancellable_source_read
         from app.analytics.source_tokens import publication_cut, source_identity_proof
 
-        check = lambda: check_cancelled(cancellation_check)
         pinned = getattr(self._question_scope_local, "build", None)
         with self._build_read() as db, cancellable_source_read(db, cancellation_check):
-            token = self._tokens.token(db, account_id)
-            identity = token.identity if token else self._untracked_identity(db, account_id, check)
-            if identity is None:
+            token = self._tracked_token(db, account_id)
+            if token is None:
                 raise CanonicalAccountNotFound()
+            identity = token.identity
             cut = publication_cut(db, account_id) if pinned is db else None
             proof = source_identity_proof(account_id, token, identity, cut=cut) if self.connection is None else None
 
         @contextmanager
         def snapshot():
-            check()
+            check_cancelled(cancellation_check)
             if pinned is not None:
                 if (getattr(self._question_scope_local, "build", None) is not pinned
                         or not pinned.in_transaction):
@@ -163,8 +173,7 @@ class HistoryAnalyticsSource:
                 yield pinned
                 return
             with self.build_snapshot(), self._build_read() as current:
-                observed = self._tokens.token(current, account_id)
-                if observed != token or (not token and self._untracked_identity(current, account_id, check) != identity):
+                if self._tokens.token(current, account_id) != token:
                     raise CanonicalRevisionChanged()
                 yield current
 
@@ -181,10 +190,10 @@ class HistoryAnalyticsSource:
         return SourceCatalog(identity, chats, load, lambda key: load(key, header_only=True), proof, pinned)
 
     @staticmethod
-    def _untracked_identity(db, account, check=lambda: None):
+    def _untracked_identity(db, account):
         from app.analytics.source_snapshot import scan_identity
         head = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?", (account,)).fetchone()
-        return scan_identity(db, account, head[0], check=check)[0] if head else None
+        return scan_identity(db, account, head[0])[0] if head else None
 
     def build_still_valid(self, account_id, identity, proof):
         from app.analytics.source_tokens import allows_publication
@@ -206,7 +215,7 @@ class HistoryAnalyticsSource:
     def read_identity(self, account_id: str):
         with self._snapshot() as db:
             token = self._tokens.token(db, account_id)
-            return token.identity if token else self._untracked_identity(db, account_id)
+            return token.identity if token else None
 
     def observed_token_in(self, db, account_id):
         """Observe the current source change token without loading an account identity."""
@@ -218,7 +227,7 @@ class HistoryAnalyticsSource:
                                   budget=None, return_proof=False):
         """Confirm the source again outside the preparation snapshot."""
         from app.analytics.cancellation import check_cancelled
-        from app.analytics.errors import CanonicalRevisionChanged, ProjectionUnavailable
+        from app.analytics.errors import CanonicalRevisionChanged
         from app.analytics.source_tokens import source_identity_proof
         from app.analytics.query_sql import bounded_sql
         from contextlib import nullcontext
@@ -234,12 +243,9 @@ class HistoryAnalyticsSource:
                 bounded_sql(db, budget) if budget is not None and scoped is None else nullcontext()):
             db.execute("BEGIN")
             try:
-                token = self._tokens.token(db, account_id)
+                token = self._tracked_token(db, account_id)
                 if token is None:
-                    if not db.execute("SELECT 1 FROM account_heads WHERE creator_account_id=?", (account_id,)).fetchone():
-                        return None
-                    raise ProjectionUnavailable(availability="error",
-                        reason_code="analytics_question_source_tracking_unavailable")
+                    return None
             finally:
                 db.rollback()
             if self._tokens.token(db, account_id) != token:
@@ -661,8 +667,8 @@ class HistoryAnalyticsSource:
             if head is None:
                 return AccountReadModel()
 
-            token = self._tokens.token(connection, creator_account_id)
-            account = AccountReadModel(view_revision=int(head[0]), source_token=token.value if token else None)
+            token = self._tracked_token(connection, creator_account_id)
+            account = AccountReadModel(view_revision=int(head[0]), source_token=token.value)
             coverage = AcquisitionCoverage(connection, creator_account_id)
             chat_rows = connection.execute(
                 """SELECT chat_id,platform_user_id,display_name,upstream_updated_at
@@ -712,10 +718,9 @@ class HistoryAnalyticsSource:
                 }
                 conversation["messages"].append(message)
                 conversation["last_message_at"] = message["sent_at"]
-            if token:
-                from app.analytics.identity import model_content_identity
+            from app.analytics.identity import model_content_identity
 
-                account.source_digest = model_content_identity(account).content_digest
+            account.source_digest = model_content_identity(account).content_digest
             return account
 
     def canonical_content_digest(self, creator_account_id: str) -> str | None:

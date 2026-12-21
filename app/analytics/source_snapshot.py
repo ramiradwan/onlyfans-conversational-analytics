@@ -90,7 +90,7 @@ def stored_content_digests(db, account_id, revision, **kwargs):
 
 
 def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
-                  consume=lambda: None, max_text: int | None = None, legacy_hash=None):
+                  consume=lambda: None, legacy_hash=None):
     """Match canonical JSON byte for byte without holding message bodies."""
 
     domain = b"ofca:canonical-account:v1\0"
@@ -126,16 +126,11 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
             LIMIT 1""", (account_id, chat_id)).fetchone()
         emit(_encoded_conversation_start(chat_id, chat["display_name"], coverage.conversation(chat_id),
                                          instant(latest[0]) if latest else None), part)
-        text_column = 'text' if max_text is None else 'substr(text,1,?) AS text'
-        parameters = (account_id, chat_id) if max_text is None else (max_text + 1, account_id, chat_id)
-        messages = db.execute(f"""SELECT message_id,{text_column},sent_at,direction,sender_platform_user_id,{kind_column}
+        messages = db.execute(f"""SELECT message_id,text,sent_at,direction,sender_platform_user_id,{kind_column}
             FROM account_messages WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
-            ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""", parameters)
+            ORDER BY sent_at,winning_stream_epoch,winning_source_seq,message_id""", (account_id, chat_id))
         for index, message in enumerate(messages):
             consume()
-            if max_text is not None and len(message["text"]) > max_text:
-                from app.analytics.query_execution import QuestionLimitExceeded
-                raise QuestionLimitExceeded()
             if index:
                 emit(',', part)
             emit(_encoded_message(message, index), part,

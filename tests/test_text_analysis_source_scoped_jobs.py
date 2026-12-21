@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.analytics import nlp_preview_scope, query_identity, source_snapshot
+from app.analytics import nlp_preview_scope, source_snapshot
 from app.models.knowledge_contributions import (
     JobSpec, SourceScopedInput, SourceScopedJobSpec, inventory_digest, record_digest,
 )
@@ -34,7 +34,7 @@ def refuse_account_scans(monkeypatch):
     def refused(*args, **kwargs):
         calls.append(True)
         raise AssertionError('account scan')
-    for module in (source_snapshot, nlp_preview_scope, query_identity):
+    for module in (source_snapshot, nlp_preview_scope):
         monkeypatch.setattr(module, 'scan_identity', refused)
     return calls
 

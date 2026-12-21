@@ -67,7 +67,7 @@ def verify_source_identity_proof(
     proof: object,
     current_token: SourceToken | None,
 ) -> bool | None:
-    """Return True/False for a trusted proof, None when full scanning is required."""
+    """Return None when the proof cannot establish the source identity."""
 
     if not isinstance(proof, SourceIdentityProof) or current_token is None:
         return None
