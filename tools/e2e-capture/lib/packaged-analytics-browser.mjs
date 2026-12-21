@@ -1,4 +1,4 @@
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { createInterface } from 'node:readline';
 import {
   chats, seedMessage, appendedMessage, editedMessages, historicalMessages, interleavedMessage,
@@ -103,6 +103,32 @@ async function capture(values) {
   for (const value of values) messages.set(value.id, value);
 }
 
+// Let the installed desktop UI bind the operation to its current browser and
+// consent epoch. Keep the analytics page open for the remainder of the run.
+async function changeCollection(action) {
+  if (!['pause', 'resume'].includes(action)) throw new Error('invalid_capture_action');
+  const settings = await context.newPage();
+  try {
+    await settings.goto(new URL('/settings#browser-extension', input.bridge_origin).href);
+    const toggle = settings.getByLabel('Collect new messages', { exact: true });
+    const checked = action === 'resume';
+    await expect(toggle).toBeChecked({ checked: !checked, timeout: 30_000 });
+    await expect(toggle).toBeEnabled({ timeout: 30_000 });
+    const [response] = await Promise.all([
+      settings.waitForResponse(value => value.url() === `${input.bridge_origin}/api/v1/companion/browser/capture`
+        && value.request().method() === 'POST'),
+      toggle.press('Space'),
+    ]);
+    if (response.status() === 202) {
+      await expect(toggle).toBeChecked({ checked, timeout: 30_000 });
+      await expect(toggle).toBeEnabled({ timeout: 30_000 });
+    }
+    return { status: response.status(), body: await response.json() };
+  } finally {
+    await settings.close();
+  }
+}
+
 async function command(request) {
   const { action } = request;
   if (action === 'start') return start(request.inputs);
@@ -141,8 +167,7 @@ async function command(request) {
   }
   if (action === 'question') return bridge.evaluate(csrfRequest,
     { route: '/api/v1/insights/questions', body: request.plan });
-  if (action === 'capture_control') return bridge.evaluate(csrfRequest,
-    { route: '/api/v1/companion/browser/capture', body: { action: request.control } });
+  if (action === 'capture_control') return changeCollection(request.control);
   if (action === 'capture_status') {
     const result = await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
     return { mode: result?.status?.consent?.mode, pending_entries: result?.status?.delivery?.pending_entries };

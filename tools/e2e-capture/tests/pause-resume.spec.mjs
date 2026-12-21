@@ -10,6 +10,7 @@ import { connectFullAnalytics, openPopup } from '../lib/consent-ui.mjs';
 import { extensionId, extensionState, extensionWorker,
   launchExtensionBrowser } from '../lib/extension-browser.mjs';
 import { assertBuiltExtension, assertBuiltSpa } from '../lib/paths.mjs';
+import { appliedCaptureReceipt, captureCommand } from '../lib/capture-control.mjs';
 import { withCatchupDiagnostics } from '../lib/catchup-diagnostics.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -64,21 +65,35 @@ async function popupControlReady(popup) {
   })).catch(() => false);
 }
 
+async function waitForCaptureCommand(action, readBrowser) {
+  let command;
+  await expect.poll(async () => {
+    command = captureCommand(await readBrowser(), action, randomUUID());
+    return command !== null;
+  }, { timeout: 30_000, message: `wait for confirmed ${action} ownership` }).toBe(true);
+  return command;
+}
+
 async function setCaptureFromBridge(page, action) {
-  const result = await page.evaluate(async (captureAction) => {
+  const readBrowser = async () => (await readBrainSummary(page.context())).browser;
+  const command = await waitForCaptureCommand(action, readBrowser);
+  const result = await page.evaluate(async (payload) => {
     const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
     if (!csrf) throw new Error('Bridge CSRF token is unavailable');
     const response = await fetch('/api/v1/companion/browser/capture', {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-      body: JSON.stringify({ action: captureAction }),
+      body: JSON.stringify(payload),
     });
     return { status: response.status, body: await response.json().catch(() => null) };
-  }, action);
+  }, command);
   const reason = ['browser_unreachable', 'pairing_account_refused', 'pairing_state_refused',
     'pairing_storage_refused'].includes(result.body?.detail) ? result.body.detail : 'unavailable';
   expect(result.status, `Desktop capture delivery (${reason})`).toBe(202);
-  expect(result.body?.delivered).toBeGreaterThan(0);
+  expect(result.body?.delivered).toBe(1);
+  await expect.poll(async () => appliedCaptureReceipt(await readBrowser(), command), {
+    timeout: 30_000, message: `wait for a matching ${action} receipt from the extension`,
+  }).toBe(true);
 }
 
 async function admitted(context, worker, previousToken = null) {
