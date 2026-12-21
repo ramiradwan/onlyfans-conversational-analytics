@@ -65,6 +65,10 @@ export class OperationScope {
 export class SerialExecutor {
   #tail = Promise.resolve();
 
+  /** @template T
+   * @param {() => T | Promise<T>} work
+   * @returns {Promise<T>}
+   */
   run(work) {
     if (typeof work !== 'function') throw new TypeError('Serial executor work is required');
     const operation = this.#tail.then(work);

@@ -2,10 +2,10 @@
 /* JSON-lines test boundary around the production outbox; contains no delivery rules. */
 import readline from 'node:readline';
 import { readFile } from 'node:fs/promises';
-import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mjs';
-import { DurableIngestOutbox, INGESTION_STORES } from '../transport/read-only-durable-outbox.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+import { READ_ONLY_HELLO_CAPABILITIES } from '../protocol/read-only.mts';
+import { DurableIngestOutbox, INGESTION_STORES } from '../transport/read-only-durable-outbox.mts';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import { ObservedClient } from './observed-client.mjs';
 import { FakeIndexedDb } from '../tests/fake-indexeddb.mjs';
 
 const ACCOUNT = 'qualification-account';
@@ -20,31 +20,8 @@ const id = () => `70000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`
 let outbox;
 let transport = { connected: false, fence: null, sync_required: false, replay: [], frames: [], connection_id: null };
 let client = null; let socket = null;
-let transportErrors = [];
 let scheduledCallbacks = [];
 class Socket { constructor() { this.readyState=0; this.sent=[]; } send(value) { this.sent.push(JSON.parse(value)); } open() { this.readyState=1; this.onopen?.(); } receive(value) { this.onmessage?.({data:JSON.stringify(value)}); } close() { this.readyState=3; this.onclose?.(); } }
-const tick = () => new Promise((resolve) => setImmediate(resolve));
-// The socket callback starts dispatch without returning its promise. Observe
-// completion through the real receive path, including any ACK-triggered sends.
-class ObservedClient extends ReadOnlyAgentWebSocketClient {
-  dispatch(...args) {
-    this.pendingDispatch = super.dispatch(...args);
-    return this.pendingDispatch;
-  }
-
-  async receive(frame, label) {
-    transportErrors = [];
-    this.pendingDispatch = null;
-    socket.receive(frame);
-    try {
-      await this.pendingDispatch;
-    } catch (error) {
-      // The client reports dispatch errors through onValidationError.
-      if (!transportErrors.length) throw error;
-    }
-    if (transportErrors.length) throw new Error(`AgentWebSocketClient rejected ${label}: ${transportErrors.join('; ')}`);
-  }
-}
 function session(fence, committed, resumeAction='resume', pendingSnapshotId=null, nextExpectedChunkIndex=0) { const identity=outbox.identityState(); return { type:'agent.session', protocol_version:'2', message_id:id(), payload:{ connection_id:`60000000-0000-4000-8000-${String(serial + 1).padStart(12, '0')}`, fencing_token:fence, creator_account_id:ACCOUNT, agent_installation_id:'50000000-0000-4000-8000-000000000001', agent_stream_id:identity.agent_stream_id, committed_source_seq:committed, resume_action:resumeAction, required_config_revision:'config-1', reconnect_auth_ticket:'reconnect', config_auth_ticket:'config', pending_snapshot_id:pendingSnapshotId, next_expected_chunk_index:nextExpectedChunkIndex, lease:{heartbeat_interval_seconds:60,lease_timeout_seconds:120} } }; }
 function observedFrames() {
   return socket.sent.filter((frame) => frame.type === 'ingest.delta' || frame.type === 'ingest.snapshot').map((frame) => ({
@@ -68,7 +45,6 @@ async function connect(fence, committed, resumeAction='resume', pendingSnapshotI
   // Each qualification `connect` models a newly constructed worker/client.
   // Stop the previous client before opening the next session.
   client?.stop();
-  transportErrors = [];
   client = new ObservedClient({
     extensionVersion,
     capabilities: READ_ONLY_HELLO_CAPABILITIES,
@@ -90,15 +66,11 @@ async function connect(fence, committed, resumeAction='resume', pendingSnapshotI
       clearInterval: () => {},
     },
     persistReconnectAuthTicket: async () => {},
-    onValidationError: (error) => transportErrors.push(error.message),
   });
   const sessionCommitted=committed ?? identity.acknowledged_source_seq;
-  client.start(); socket.open(); socket.receive(session(fence, sessionCommitted, resumeAction, pendingSnapshotId, nextExpectedChunkIndex));
-  for (let turn=0; turn<20; turn+=1) {
-    if (transportErrors.length) throw new Error(`AgentWebSocketClient rejected session: ${transportErrors.join('; ')}`);
-    if (resumeAction !== 'snapshot_required' || observedFrames().some((frame) => frame.type === 'ingest.snapshot')) break;
-    await new Promise((resolve)=>setTimeout(resolve,0));
-  }
+  client.start();
+  socket.open();
+  await client.receive(session(fence, sessionCommitted, resumeAction, pendingSnapshotId, nextExpectedChunkIndex), 'session');
   await client.flushOutbox();
   transport = observedTransport(fence);
   return transport;
@@ -111,8 +83,9 @@ async function reconnectSameClient(fence, committed) {
   const [callback]=scheduledCallbacks.splice(reconnectIndex, 1);
   callback();
   if (!socket || socket.readyState !== 0) throw new Error('Scheduled reconnect did not open a socket');
-  socket.open(); socket.receive(session(fence, committed ?? outbox.identityState().acknowledged_source_seq));
-  await tick(); await client.flushOutbox();
+  socket.open();
+  await client.receive(session(fence, committed ?? outbox.identityState().acknowledged_source_seq), 'reconnect');
+  await client.flushOutbox();
   transport = { ...observedTransport(fence), scheduled_callbacks: scheduledCallbacks.filter((item) => item === callback).length };
   return transport;
 }
@@ -170,7 +143,7 @@ async function run(command) {
     case 'snapshot_create': return await outbox.createSnapshot(command.snapshot_id ?? id());
     case 'snapshot_build': return await outbox.buildNextSnapshotChunk();
     case 'snapshot_prepare': return await outbox.prepareSnapshot(command.snapshot_id ?? id());
-    case 'restart': client?.stop(); client=null; socket=null; transportErrors=[]; scheduledCallbacks=[]; transport={connected:false,fence:null,sync_required:false,replay:[],frames:[],connection_id:null,scheduled_callbacks:0}; await start(); return outbox.identityState();
+    case 'restart': client?.stop(); client=null; socket=null; scheduledCallbacks=[]; transport={connected:false,fence:null,sync_required:false,replay:[],frames:[],connection_id:null,scheduled_callbacks:0}; await start(); return outbox.identityState();
     // Observe transport state separately from protocol rejection.
     case 'connect': return await connect(command.fence, command.committed_source_seq, command.resume_action ?? 'resume', command.pending_snapshot_id ?? null, command.next_expected_chunk_index ?? 0);
     case 'same_client_reconnect': return await reconnectSameClient(command.fence, command.committed_source_seq);

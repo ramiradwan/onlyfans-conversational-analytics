@@ -144,6 +144,11 @@ function provisioningAccountId(contexts) {
   return identities.size === 1 ? [...identities][0] : null;
 }
 
+/** @param {{
+ * currentConsent: () => { mode: string, consent_epoch: string },
+ * allowsIdentity: () => boolean,
+ * ensureReady: () => Promise<unknown>
+ * }} options */
 export function createProvisioningIdentityBridge({
   chromeApi = globalThis.chrome,
   currentConsent = () => null,
@@ -171,7 +176,9 @@ export function createProvisioningIdentityBridge({
   const withdrawn = new Map();
   const presentationFences = new Map();
   const fencedTabs = new Set();
-  let presentationConsentEpoch = currentConsent()?.consent_epoch;
+  // The bridge is constructed before its consent owner. Bind the first epoch
+  // on use, before remembering any document or starting a presentation fence.
+  let presentationConsentEpoch;
   const finishPresentationFence = (tabId) => {
     const fence = presentationFences.get(tabId);
     if (!fence) return;

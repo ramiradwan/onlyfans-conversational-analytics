@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { captureIsEnabled } from '../transport/read-only-capture-ingestion.mjs';
+import { captureIsEnabled } from '../transport/read-only-capture-ingestion.mts';
 
 const capturePolicy = JSON.parse(readFileSync(
   new URL('../../shared/fixtures/protocol/live-socket-capture-policy.json', import.meta.url), 'utf8',

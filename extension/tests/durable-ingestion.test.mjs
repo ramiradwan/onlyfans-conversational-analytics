@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 const ACCOUNT = 'creator-account-1';

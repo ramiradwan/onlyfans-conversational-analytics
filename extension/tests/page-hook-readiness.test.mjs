@@ -8,9 +8,9 @@ import { CAPTURE_LIMITS } from '../capture/delivery-queue.mjs';
 import { readBoundedJson } from '../capture/bounded-json.mjs';
 import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
 import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mjs';
-import { normalizeSignerMessage } from '../transport/signer-normalization.mjs';
-import { mapPlatformObservation } from '../transport/capture-ingestion.mjs';
-import { mapPlatformObservation as mapReadOnlyPlatformObservation } from '../transport/read-only-capture-ingestion.mjs';
+import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
+import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
+import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
@@ -159,7 +159,6 @@ test('own echo, page HTTP, and history yield identical canonical message fields'
   assert.deepEqual(echo, history);
   const { page_epoch: _epoch, ...observation } = h.captures()[0].observation;
   assert.deepEqual(mapPlatformObservation(observation).change.message, history);
-  assert.deepEqual(mapReadOnlyPlatformObservation(observation), mapPlatformObservation(observation));
 });
 
 test('a partial or cursor page cannot select the first of two conflicting targets', async () => {
@@ -206,9 +205,7 @@ test('bounded GET and socket capture preserve the same reference without quoting
       is_from_queue: false, media_count: 0, changed_at: '2030-01-01T00:00:00.000Z', reply: ['ref', 'parent'] });
     assert.equal(JSON.stringify(capture).includes('synthetic-omitted'), false);
     const { page_epoch, ...input } = observation;
-    for (const map of [mapPlatformObservation, mapReadOnlyPlatformObservation]) {
-      assert.deepEqual(map(input).change.message, observation.record);
-    }
+    assert.deepEqual(mapPlatformObservation(input).change.message, observation.record);
   }
 });
 
@@ -232,8 +229,7 @@ test('own socket echo crosses worker ingestion into the durable outbound outbox'
   assert.equal(h.captures().length, 1);
   const { page_epoch: _epoch, ...observation } = h.captures()[0].observation;
   for (const prefix of ['', 'read-only-']) {
-    const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mjs`);
-    const { DeliveryCaptureIngestionService } = await import(`../transport/${prefix}delivery-capture-ingestion.mjs`);
+    const { DurableIngestOutbox } = await import(`../transport/${prefix}durable-outbox.mts`);
     const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(),
       creatorAccountId: 'synthetic-account' });
     await outbox.initialize();

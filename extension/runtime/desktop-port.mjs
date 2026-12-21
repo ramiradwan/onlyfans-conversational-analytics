@@ -68,6 +68,16 @@ function samePrepared(prepared, payload) {
 
 const NO_STAGES = Object.freeze({ begin() {}, mark() {}, flush() {} });
 
+/** @param {{
+ * chromeApi: typeof chrome,
+ * owner: ReturnType<typeof import('./browser-task-owner.mjs').createBrowserTaskOwner>,
+ * companion: ReturnType<typeof import('./companion-client.mjs').createCompanionClient>,
+ * authentication: ReturnType<typeof import('./browser-auth.mjs').createBrowserAuth>,
+ * onPaired: () => Promise<unknown>,
+ * changeSources: Array<(notify: () => void) => () => unknown>,
+ * stages: { begin: typeof import('./sign-in-timing.mjs').stageBegin,
+ *   mark: typeof import('./sign-in-timing.mjs').stageMark, flush: typeof import('./sign-in-timing.mjs').stageFlush }
+ * }} options */
 export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, companion, authentication,
   onPaired = async () => {}, changeSources = [], now = Date.now, endedGraceMs = ENDED_HELPER_GRACE_MS, stages = NO_STAGES } = {}) {
   if (!owner || !companion) throw TypeError('Browser task owners are required');

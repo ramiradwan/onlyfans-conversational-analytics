@@ -1,4 +1,4 @@
-import { isMessageObservation } from '../protocol/message-observation.mjs';
+import { isMessageObservation } from '../protocol/message-observation.mts';
 
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Reflect.ownKeys(value).length === keys.length
@@ -67,6 +67,11 @@ function metadata(row, source) {
 
 // The optional projection must match the accepted page as a whole. A failed
 // projection cannot attach a different row's evidence or trigger another read.
+/**
+ * @param {unknown} history
+ * @param {readonly { id: string, chat_id: string | null }[]} items
+ * @param {{source: string, accountId: string, conversationId: string, generationId?: string | null}} context
+ */
 export function projectHistory(history, items, { source, accountId, conversationId, generationId = null }) {
   const single = source === 'passive-message';
   if (!exact(history, ['schema', 'source', 'context', 'kinds', 'items'])

@@ -1,27 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import ts from 'typescript';
-import { compileBrowserBundles } from '../build.mjs';
+import { workerEntries, workerFixture } from './worker-fixture.mjs';
 import { createBrowserTaskOwner } from '../runtime/browser-task-owner.mjs';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 import { openCreatorAccount } from '../ui/actions.mjs';
 
-test('the compiled Store worker gives the task owner the same authentication instance', async () => {
-  const worker = (await compileBrowserBundles()).get('background.js');
-  const tree = ts.createSourceFile('background.js', new TextDecoder().decode(worker.bytes), ts.ScriptTarget.Latest);
-  const declarations = tree.statements.filter(ts.isVariableStatement)
-    .flatMap(statement => [...statement.declarationList.declarations]);
-  function initializedBy(factory) {
-    const matches = declarations.filter(({ initializer }) =>
-      initializer && ts.isCallExpression(initializer) && initializer.expression.text === factory);
-    assert.equal(matches.length, 1, factory);
-    return matches[0];
-  }
-  const auth = initializedBy('createBrowserAuth');
-  const options = initializedBy('createBrowserTaskOwner').initializer.arguments[0];
-  const binding = options.properties.find(property => property.name?.text === 'authentication');
-  assert.equal(binding?.initializer?.text, auth.name.text);
-});
+for (const entry of workerEntries) {
+  test(`${entry} shares one authentication instance with the browser task owner`, async () => {
+    const { worker } = await workerFixture(entry);
+    assert.ok(worker.browserAuth);
+    assert.equal(worker.browserTaskOwner.authentication, worker.browserAuth);
+  });
+}
 
 test('the task owner routes a creator click without changing settings', async () => {
   for (const existing of [true, false]) {

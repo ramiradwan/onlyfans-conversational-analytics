@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
-import * as generic from '../protocol/index.mjs';
-import * as readonly from '../protocol/read-only.mjs';
+import * as generic from '../protocol/index.mts';
+import * as readonly from '../protocol/read-only.mts';
 
 const root = fileURLToPath(new URL('../../shared/fixtures/protocol/v2/catchup/', import.meta.url));
 for (const [label, protocol] of [['generic', generic], ['readonly', readonly]]) {

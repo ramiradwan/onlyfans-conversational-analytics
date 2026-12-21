@@ -13,7 +13,7 @@ interface Transport {
     outbox_count: number;
     entity_counts: { chats: number; messages: number; coverage_evidence: number };
     pending_snapshot: unknown;
-  } | null };
+  } | null } | null;
 }
 
 interface Configuration {

@@ -92,7 +92,7 @@ def seed_history_copy(repositories, monkeypatch, *, values=None):
 
 def assert_paths(document):
     script = """
-import { captureIsEnabled } from './extension/transport/read-only-capture-ingestion.mjs';
+import { captureIsEnabled } from './extension/transport/read-only-capture-ingestion.mts';
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const document = JSON.parse(input);

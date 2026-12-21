@@ -1,8 +1,8 @@
 # Signer 0.2.0 consumer integration
 
-<!-- CODE-VERIFY: Check signer-release.mjs, build.mjs, agent-runtime-core.mjs, read-only-history-coordinator.mjs, signer-release tests, browser recovery harness, and tools/packaged-signing-rule/verify.mjs. Published identities were checked against authenticated release assets and the offline verifier. -->
+<!-- CODE-VERIFY: Check signer-release.mjs, build.mjs, agent-runtime-core.mts, read-only-history-coordinator.mts, signer-release tests, browser recovery harness, and tools/packaged-signing-rule/verify.mjs. Published identities were checked against authenticated release assets and the offline verifier. -->
 
-The extension loads the published archive through the public `local-authenticated-read-connector/browser-signing` export. The production entry is `background-read-only.js`, with its read-only runtime, coordinator, normalization and durable outbox. The authoring counterparts retain parity.
+The extension loads the published archive through the public `local-authenticated-read-connector/browser-signing` export. The production entry is `background-read-only.mts`, with its read-only runtime, coordinator, normalization and durable outbox. The authoring counterparts retain parity.
 
 ## Artifact identities
 

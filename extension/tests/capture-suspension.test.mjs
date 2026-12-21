@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseAgentToBrainMessage } from '../protocol/index.mjs';
-import { createAgentRuntime } from '../transport/agent-runtime.mjs';
-import { AgentWebSocketClient } from '../transport/agent-websocket.mjs';
+import { parseAgentToBrainMessage } from '../protocol/index.mts';
+import { createAgentRuntime } from '../transport/agent-runtime.mts';
+import { AgentWebSocketClient } from '../transport/agent-websocket.mts';
 import {
   CAPTURE_MESSAGE_TYPE,
   CAPTURE_PROTOCOL_VERSION,
   CaptureIngestionService,
   createCaptureMessageBridge,
-} from '../transport/capture-ingestion.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
+} from '../transport/read-only-capture-ingestion.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const ACCOUNT_ID = 'synthetic-account';

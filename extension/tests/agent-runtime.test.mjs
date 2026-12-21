@@ -5,8 +5,8 @@ import {
   AgentRuntime,
   createAccountSigningPersistence,
   createAgentRuntime,
-} from '../transport/agent-runtime.mjs';
-import { INGESTION_STORES } from '../transport/durable-outbox.mjs';
+} from '../transport/agent-runtime.mts';
+import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 
 function fakeTransport() {
@@ -304,6 +304,8 @@ test('same-account credential rotation preserves jobs while a real switch invali
     historyCoordinatorFactory: () => {
       const history = {
         stops: 0,
+        acknowledgements: [],
+        onIngestAcknowledged(payload) { this.acknowledgements.push(payload); },
         wake() { return Promise.resolve(); },
         stop() { this.stops += 1; },
         cancelCurrent() {},
@@ -313,7 +315,9 @@ test('same-account credential rotation preserves jobs while a real switch invali
     },
     transportFactory: (options) => {
       const transport = fakeTransport();
+      assert.equal(options.persistence, options.outbox);
       transport.outbox = options.outbox;
+      transport.acknowledge = options.onIngestAcknowledged;
       transport.authTickets = [options.authTicket];
       transport.replaceAuthTicket = (ticket) => transport.authTickets.push(ticket);
       transports.push(transport);
@@ -322,6 +326,9 @@ test('same-account credential rotation preserves jobs while a real switch invali
   });
 
   await runtime.start();
+  const receipt = { committed_source_seq: 10 };
+  transports[0].acknowledge(receipt);
+  assert.deepEqual(histories[0].acknowledgements, [receipt]);
   const firstState = accountStates.get('creator-account-1');
   const preservedJobs = [...firstState.jobs];
   binding = { creatorAccountId: 'creator-account-1', authTicket: 'ticket-2' };
@@ -337,6 +344,9 @@ test('same-account credential rotation preserves jobs while a real switch invali
   assert.equal(transports.length, 2);
   assert.equal(transports[0].stops, 1);
   assert.equal(histories[0].stops, 1);
+  transports[0].acknowledge({ committed_source_seq: 11 });
+  assert.deepEqual(histories[0].acknowledgements, [receipt]);
+  assert.deepEqual(histories[1].acknowledgements, []);
   assert.equal(firstState.invalidations, 1);
   assert.throws(() => transports[0].outbox.assertWritable(), /invalidated/);
   assert.deepEqual(firstState.jobs, preservedJobs);

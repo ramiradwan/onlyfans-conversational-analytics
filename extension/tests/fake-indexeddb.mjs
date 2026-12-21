@@ -25,9 +25,10 @@ class UpgradeObjectStore {
     this.schema = schema;
   }
 
-  createIndex(name, keyPath) {
+  createIndex(name, keyPath, { unique = false } = {}) {
     if (this.schema.indexes.has(name)) throw new Error(`Index ${name} already exists`);
     this.schema.indexes.set(name, keyPath);
+    this.schema.indexUnique.set(name, unique);
     return { name, keyPath };
   }
 
@@ -106,8 +107,8 @@ class FakeObjectStore {
   openCursor(range = undefined) {
     const rows = [...this.schema.records]
       .filter(([key]) => (
-        range?.__fake_lower_bound === undefined
-        || compareKeys(key, range.__fake_lower_bound) > (range.__fake_open ? 0 : -1)
+        range?.lower === undefined
+        || compareKeys(key, range.lower) > (range.lowerOpen ? 0 : -1)
       ))
       .sort(([left], [right]) => compareKeys(left, right));
     return cursorRequest(this.transaction, rows, ([key, value]) => ({
@@ -155,8 +156,8 @@ class FakeObjectStore {
         const rows = [...this.schema.records]
           .map(([primaryKey, value]) => [value?.[keyPath], primaryKey, value])
           .filter(([indexKey]) => (
-            range?.__fake_lower_bound === undefined
-            || compareKeys(indexKey, range.__fake_lower_bound) > (range.__fake_open ? 0 : -1)
+            range?.lower === undefined
+            || compareKeys(indexKey, range.lower) > (range.lowerOpen ? 0 : -1)
           ))
           .sort(([leftIndex, leftPrimary], [rightIndex, rightPrimary]) => (
             compareKeys(leftIndex, rightIndex) || compareKeys(leftPrimary, rightPrimary)
@@ -291,6 +292,7 @@ class FakeDatabase {
     const schema = {
       keyPath: options.keyPath ?? null,
       indexes: new Map(),
+      indexUnique: new Map(),
       records: new Map(),
     };
     this.state.stores.set(name, schema);
@@ -306,6 +308,10 @@ class FakeDatabase {
 
 /** Minimal deterministic IndexedDB implementation for storage and worker-restart tests. */
 export class FakeIndexedDb {
+  keyRangeFactory = {
+    lowerBound(lower, lowerOpen = false) { return { lower, lowerOpen }; },
+  };
+
   constructor() {
     this.databases = new Map();
   }

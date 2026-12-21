@@ -33,6 +33,11 @@ function observedAccountId(message) {
  * fence; this guard only tears down the companion when a trusted platform
  * identity observation proves sign-out or an actual creator switch.
  */
+/** @param {{
+ * chromeApi: typeof chrome,
+ * companionClient: { invalidate(): void },
+ * configuredPlatformIdentity: () => string | null
+ * }} options */
 export function createProvisioningCompanionGuard({
   chromeApi = globalThis.chrome,
   companionClient,

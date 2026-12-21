@@ -37,7 +37,7 @@
     "typescript-eslint": "8.72.0"
   },
   "description": "Conversation Analytics provides a consent-gated seven-day activity preview and connects creator-authorized analytics to an on-device service.",
-  "main": "background.js",
+  "main": "background.mts",
   "directories": {
     "test": "tests"
   },

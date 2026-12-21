@@ -3,13 +3,10 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { gunzipSync, gzipSync } from 'fflate';
 import { SIGNER_RELEASE, auditSignerArchive } from '../qualification/signer-release.mjs';
-import { normalizeSignerMessage as shipped } from '../transport/read-only-signer-normalization.mjs';
-import { normalizeSignerMessage as authoring } from '../transport/signer-normalization.mjs';
-import { normalizeSignerConversation as shippedConversation } from '../transport/read-only-signer-normalization.mjs';
-import { normalizeSignerConversation as authoringConversation } from '../transport/signer-normalization.mjs';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { normalizeSignerMessage, normalizeSignerConversation } from '../transport/read-only-signer-normalization.mts';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
 
 // Synthetic records and bounded observations.
@@ -29,11 +26,9 @@ const metadata = { schema: 'connector-history-kind/v1', mapping_version: 'onlyfa
 test('optional conversation head fields retain the canonical boundary', () => {
   const conversation = { id: context.conversationId, platform_user_id: record.sender_platform_user_id,
     display_name: null, updated_at: context.observedAt, head_message_id: record.id, head_sent_at: context.observedAt };
-  for (const normalize of [shippedConversation, authoringConversation]) {
-    assert.equal(normalize(conversation, context).chat.chat_id, conversation.id);
-    assert.throws(() => normalize({ ...conversation, head_message_id: 1 }, context));
-    assert.throws(() => normalize({ ...conversation, head_sent_at: 'synthetic-invalid' }, context));
-  }
+  assert.equal(normalizeSignerConversation(conversation, context).chat.chat_id, conversation.id);
+  assert.throws(() => normalizeSignerConversation({ ...conversation, head_message_id: 1 }, context));
+  assert.throws(() => normalizeSignerConversation({ ...conversation, head_sent_at: 'synthetic-invalid' }, context));
 });
 
 test('reviewed prerelease pin binds all release coordinates', () => {
@@ -75,7 +70,7 @@ test('installed provider delivers native synthetic per-record kinds in both read
   const request = { parameters: { conversationId: '7000' }, refreshMode: 'never' };
   const read = await provider.read({ ...request, operation: 'message-page' });
   assert.equal(read.success, true);
-  const changes = read.data.items.map(item => shipped(item, { ...context,
+  const changes = read.data.items.map(item => normalizeSignerMessage(item, { ...context,
     creatorPlatformId: EXPECTED_ID, conversationId: '7000' }));
   assert.deepEqual(changes.map(change => change.message.event_kind.kind), ['human_message', 'non_message_event', 'unknown']);
   for (const item of read.data.items) {
@@ -88,33 +83,31 @@ test('installed provider delivers native synthetic per-record kinds in both read
   assert.ok(wrapped.evidence.items.every(item => item.interpretation.kind === 'unknown'));
 });
 
-for (const [name, normalize] of [['shipped', shipped], ['authoring', authoring]]) {
-  test(`${name} carries per-record metadata for media-only history`, () => {
-    const value = normalize({ ...record, event_kind: structuredClone(metadata) }, context);
-    assert.deepEqual(value.message.event_kind, metadata);
-    assert.equal(value.message.text.length, 0);
-  });
-  test(`${name} rejects a detached account or conversation binding`, () => {
-    for (const key of ['account_id', 'conversation_id']) {
-      const detached = structuredClone(metadata);
-      detached.context[key] = 'synthetic-foreign';
-      assert.throws(() => normalize({ ...record, event_kind: detached }, context));
-    }
-  });
-}
+test('signer normalization carries per-record metadata for media-only history', () => {
+  const value = normalizeSignerMessage({ ...record, event_kind: structuredClone(metadata) }, context);
+  assert.deepEqual(value.message.event_kind, metadata);
+  assert.equal(value.message.text.length, 0);
+});
+test('signer normalization rejects a detached account or conversation binding', () => {
+  for (const key of ['account_id', 'conversation_id']) {
+    const detached = structuredClone(metadata);
+    detached.context[key] = 'synthetic-foreign';
+    assert.throws(() => normalizeSignerMessage({ ...record, event_kind: detached }, context));
+  }
+});
 
 test('durable merge and snapshot retain kind-only changes and passive replay', async () => {
   const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(), creatorAccountId: 'synthetic-partition' });
   await outbox.initialize();
   await outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: context.conversationId, record_kind: 'placeholder',
     platform_user_id: null, display_name: null, updated_at: null } });
-  const first = shipped({ ...record, event_kind: structuredClone(metadata) }, context);
+  const first = normalizeSignerMessage({ ...record, event_kind: structuredClone(metadata) }, context);
   await outbox.enqueue(first);
   const changed = structuredClone(first);
   changed.message.event_kind.evidence_state = 'unsupported';
   changed.message.event_kind.kind = 'unknown';
   await outbox.enqueue(changed);
-  await outbox.enqueue(shipped(record, context));
+  await outbox.enqueue(normalizeSignerMessage(record, context));
   const entries = await outbox.entries();
   assert.deepEqual(entries.filter(e => e.change.type === 'message.upsert').map(e => e.change.message.event_kind),
     [first.message.event_kind, changed.message.event_kind]);

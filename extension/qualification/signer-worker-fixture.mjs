@@ -2,10 +2,10 @@
 import { createSignerReleaseFixture } from '../tests/signer-release-fixture.mjs';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_TIME, TRAVERSAL_KEY,
   nativeTraversalBody, traversalConfiguration } from '../tests/signer-traversal-scenario.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mts';
 import { reserveSignerRecovery } from '../transport/signer-refresh-budget.mjs';
 
 const realStorage = createReadOnlyIndexedDbIngestionStorage(indexedDB, {

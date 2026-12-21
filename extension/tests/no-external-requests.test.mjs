@@ -96,7 +96,7 @@ test('the hosted origin reaches only the sign-in popup owner', () => {
     owners.push(owner);
     if (owner !== 'runtime/onboarding-release-config') assertHostedOriginOwner(file, text);
   }
-  assert.deepEqual(owners.sort(), ['background', 'background-read-only', 'runtime/onboarding-release-config']);
+  assert.deepEqual(owners.sort(), ['runtime/onboarding-release-config', 'runtime/worker']);
 });
 
 test('hosted origin ownership is independent of formatting and source language', () => {

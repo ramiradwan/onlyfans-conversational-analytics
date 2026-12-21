@@ -20,6 +20,7 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
     return operation;
   };
   return Object.freeze({
+    /** @returns {Promise<number>} */
     retryAfterMs() {
       return serialize(async () => {
         const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];

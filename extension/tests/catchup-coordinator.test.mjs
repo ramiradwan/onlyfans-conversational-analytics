@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
-import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
-import { parseAgentToBrainMessage } from '../protocol/read-only.mjs';
+import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
+import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { ConsentController } from '../runtime/consent-controller.mjs';
 
 const START = Date.parse('2026-09-29T12:00:00Z');
@@ -25,7 +25,7 @@ const observing = () => ({ observing: true, reason: 'ok', runnable: true,
 
 async function rig({ list = [conversation('101')], messages = { '101': [message('m101')] },
   kind = 'catch_up', budget = 50, cap = 1000, read, rpc, Outbox = DurableIngestOutbox, storage = new InMemoryIngestionStorage() } = {}) {
-  const { CatchupCoordinator } = await import('../transport/catchup-coordinator.mjs');
+  const { CatchupCoordinator } = await import('../transport/catchup-coordinator.mts');
   const outbox = new Outbox({ storage, creatorAccountId: TRAVERSAL_ACCOUNT });
   await outbox.initialize();
   const r = { storage, outbox, clock: START, calls: [], rpcs: [], state: observing(),
@@ -376,7 +376,7 @@ test('report counters stay fixed until ACK then include intervening requests', a
 });
 
 test('stopping capture cancels history synchronously and retains its report while disconnected', async () => {
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mjs');
+  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   const r = await rig({ list: [] });
   const session = r.session;
   r.session = null;
@@ -522,7 +522,7 @@ test('notification report waits for a catch-up run without aborting it', async (
     return page(q.operation, []);
   } });
   r.grant.blind = true;
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mjs');
+  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   let historyCanceled = false;
   const coordinated = coordinateAcquisition({ cancelCurrent() { historyCanceled = true; } }, r.coordinator);
   const run = r.coordinator.wake('admission').then(() => { finished = true; });
@@ -721,7 +721,7 @@ test('a capture-state trigger arriving during a check is processed after that ch
 });
 
 test('coordinated acquisition preserves a trigger that arrives while acquisition is running', async () => {
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mjs');
+  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   let release;
   let entered;
   const waiting = new Promise(resolve => { entered = resolve; });
@@ -760,7 +760,7 @@ test('coordinated acquisition preserves a trigger that arrives while acquisition
 
 for (const twin of ['read-only-durable-outbox', 'durable-outbox']) {
   test(`stale job save preserves a passive mover in ${twin}`, async () => {
-    const { DurableIngestOutbox: Outbox } = await import(`../transport/${twin}.mjs`);
+    const { DurableIngestOutbox: Outbox } = await import(`../transport/${twin}.mts`);
     const r = await rig({ Outbox, list: [conversation('101', stamp(-900_001))],
       messages: { '102': [message('live', '102', 1), message('missed', '102')] } });
     const save = r.outbox.saveHistoryJob.bind(r.outbox);

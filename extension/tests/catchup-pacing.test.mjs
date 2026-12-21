@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mjs';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
 

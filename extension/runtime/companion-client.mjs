@@ -39,6 +39,20 @@ function validatedAnalysisReadiness(value) {
   });
 }
 
+/** @param {{
+ * allowsFull: () => boolean,
+ * allowsControl: () => boolean,
+ * readinessConsentEpoch: () => string | null,
+ * detectedAccountId: () => Promise<string | null>,
+ * accountDatabaseName: typeof import('../transport/read-only-indexeddb-ingestion-storage.mts').accountDatabaseName,
+ * onControl: (action: string) => unknown,
+ * onBrowserTask: (payload: unknown, controls: unknown) => Promise<unknown>,
+ * onBrowserTaskEnd: (end: { task_id: string, admission_generation: number }) => Promise<unknown>,
+ * onBrowserTaskWaiting: (kind: string, value: unknown) => Promise<unknown>,
+ * readFullPresentationIntent: (account: string) => Promise<unknown>,
+ * readCaptureControlStatus: (identity: unknown) => Promise<unknown>,
+ * onCaptureControl: (payload: unknown, identity: unknown, guard: () => void) => Promise<unknown>
+ * }} options */
 export function createCompanionClient({
   chromeApi = globalThis.chrome, allowsFull, detectedAccountId,
   // Paused Full keeps a control-only session so the desktop app can resume it.
@@ -577,6 +591,7 @@ export function createCompanionClient({
     await (await store()).forget();
     announce({ state: 'unpaired', comparison_code: null });
   }
+  /** @returns {import('../transport/read-only-agent-websocket.mts').CompanionSocket} */
   function webSocketFactory() {
     const facade = { readyState: 0, onopen: null, onmessage: null, onclose: null,
       onerror: null, authTicket: null, retryAfterMs: 0 };

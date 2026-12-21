@@ -120,7 +120,7 @@ def create_overlay(output: Path, publication_trust: Path, runtime_python: Path):
     shutil.copytree(ROOT / "extension/node_modules", output / "extension/node_modules")
     receipt = {"schema": "ofca-signing-parameter-qualification-overlay/v1", "scope": SCOPE,
                "production_usable": False, "origin": FIXTURE_ORIGIN, "publication_trust_sha256": trust_hash,
-               "shipping_background_entry": "background-read-only.js", "patches": source_receipts(output),
+               "shipping_background_entry": "background-read-only.mts", "patches": source_receipts(output),
                "qualification_helpers_sha256": helper_hashes,
                "runtime_provenance": runtime_receipt(runtime_python),
                "composition_substitutions": ["fixed compiled public synthetic publication trust and loopback origin",

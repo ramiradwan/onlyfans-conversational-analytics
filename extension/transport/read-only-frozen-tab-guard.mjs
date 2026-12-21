@@ -40,7 +40,12 @@ export async function assertOnlyFansTabCanRun(chromeApi, tabId = null) {
   return resolvedTabId;
 }
 
-/** Adds a second pre-dispatch fence in case the selected tab changes after signing starts. */
+/**
+ * Adds a second pre-dispatch fence in case the selected tab changes after signing starts.
+ * @param {typeof chrome} chromeApi
+ * @param {{signal?: AbortSignal}} controls
+ * @returns {typeof chrome}
+ */
 export function guardMainWorldDispatch(chromeApi, { signal } = {}) {
   if (!chromeApi?.scripting?.executeScript || !chromeApi?.tabs?.query) throw frozenTabError();
   // The signer's initial read and inactive-tab refresh selection must see the

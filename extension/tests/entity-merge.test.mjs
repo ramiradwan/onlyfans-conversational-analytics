@@ -5,7 +5,7 @@ import {
   InvariantViolation,
   mergeChat,
   mergeMessage,
-} from '../transport/entity-merge.mjs';
+} from '../transport/entity-merge.mts';
 
 const fullChat = (overrides = {}) => ({
   chat_id: 'chat-1',

@@ -751,7 +751,7 @@ def test_inventory_label_recovery_reaches_the_frontend_message_api(module: str) 
     seed_projection()
     program = """
 import { InMemoryIngestionStorage } from './extension/tests/in-memory-ingestion-storage.mjs';
-const { DurableIngestOutbox } = await import(`./extension/transport/${process.argv[2]}.mjs`);
+const { DurableIngestOutbox } = await import(`./extension/transport/${process.argv[2]}.mts`);
 const outbox = new DurableIngestOutbox({
   storage: new InMemoryIngestionStorage(), creatorAccountId: 'dev-creator-account',
 });

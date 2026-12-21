@@ -1,24 +1,24 @@
-import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mjs';
+import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSignerReleaseFixture, deferred } from './signer-release-fixture.mjs';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
-import { HistoryAcquisitionCoordinator } from '../transport/history-coordinator.mjs';
-import { HistoryAcquisitionCoordinator as ReadOnlyCoordinator } from '../transport/read-only-history-coordinator.mjs';
-import { DurableIngestOutbox } from '../transport/durable-outbox.mjs';
-import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mjs';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mjs';
+import { normalizeSignerConversation, normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
+import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
+import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
+import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME, TRAVERSAL_KEY,
   TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS, nativeTraversalBody, traversalConfiguration,
   expectedTraversalMessage } from './signer-traversal-scenario.mjs';
 
 const variants = [
-  ['authoring', HistoryAcquisitionCoordinator, DurableIngestOutbox, createIndexedDbIngestionStorage],
-  ['read-only', ReadOnlyCoordinator, ReadOnlyOutbox, createReadOnlyIndexedDbIngestionStorage],
+  ['authoring', DurableIngestOutbox, createIndexedDbIngestionStorage],
+  ['read-only', ReadOnlyOutbox, createReadOnlyIndexedDbIngestionStorage],
 ];
 
-for (const [name, Coordinator, Outbox, storageFactory] of variants) {
+for (const [name, Outbox, storageFactory] of variants) {
   test(`${name}: installed signer traverses native opaque pages with reconstruction after every page`, async () => {
     const indexedDb = new FakeIndexedDb();
     const f = createSignerReleaseFixture();
@@ -35,7 +35,7 @@ for (const [name, Coordinator, Outbox, storageFactory] of variants) {
       await outbox.initialize();
       f.persistence = createAccountSigningPersistence(storage, TRAVERSAL_ACCOUNT);
       const provider = await f.createProvider();
-      const coordinator = new Coordinator({ outbox, signer: { async read(request) {
+      const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer: { async read(request) {
         if (request.operation === 'message-page') {
           assert.equal(request.historyEvidence, 'connector-history/v1');
           assert.equal(request.counterpartyId, request.parameters.conversationId);
@@ -91,7 +91,7 @@ for (const [name, Coordinator, Outbox, storageFactory] of variants) {
 }
 
 async function releaseHarness(variant, policy = {}, { wrapStorage = (value) => value } = {}) {
-  const [name, Coordinator, Outbox, storageFactory] = variant;
+  const [name, Outbox, storageFactory] = variant;
   const indexedDb = new FakeIndexedDb();
   const storage = wrapStorage(storageFactory(indexedDb, { databaseName: `release-case-${name}`, encryptionKey: TRAVERSAL_KEY }));
   const outbox = new Outbox({ storage, creatorAccountId: TRAVERSAL_ACCOUNT });
@@ -100,7 +100,7 @@ async function releaseHarness(variant, policy = {}, { wrapStorage = (value) => v
   const provider = await f.createProvider();
   const configuration = traversalConfiguration(policy);
   let clock = Date.parse(TRAVERSAL_TIME);
-  const coordinator = new Coordinator({ outbox, signer: provider, configuration: () => configuration,
+  const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer: provider, configuration: () => configuration,
     session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }),
     now: () => TRAVERSAL_TIME, clock: () => clock });
   const wake = coordinator.wake.bind(coordinator);
@@ -314,30 +314,26 @@ for (const variant of variants) {
   });
 }
 
-for (const prefix of ['', 'read-only-']) {
-  const { normalizeSignerConversation, normalizeSignerMessage } = await import(`../transport/${prefix}signer-normalization.mjs`);
-  test(`${prefix || 'authoring-'}canonical normalization never repairs malformed signer scalar types`, () => {
-    const context = { creatorPlatformId: TRAVERSAL_CREATOR, conversationId: '101', observedAt: TRAVERSAL_TIME };
-    const message = { id: '900', chat_id: '101', sender_platform_user_id: '101', text: 'Synthetic',
-      sent_at: TRAVERSAL_TIME, direction: null };
-    for (const sent_at of [null, 123, 'not-a-time']) {
-      assert.throws(() => normalizeSignerMessage({ ...message, sent_at }, context), { code: 'invalid_response' });
-    }
-    assert.throws(() => normalizeSignerMessage({ ...message, id: 900 }, context), { code: 'invalid_response' });
-    const conversation = { id: '101', platform_user_id: '101', display_name: null, updated_at: null };
-    for (const changed of [{ display_name: 123 }, { updated_at: 'not-a-time' }, { platform_user_id: 101 }]) {
-      assert.throws(() => normalizeSignerConversation({ ...conversation, ...changed }, context), { code: 'invalid_response' });
-    }
-    assert.equal(normalizeSignerMessage(message, context).message.direction, 'inbound');
-    assert.equal(normalizeSignerConversation(conversation, context).chat.updated_at, TRAVERSAL_TIME);
-  });
-}
+test('canonical normalization never repairs malformed signer scalar types', () => {
+  const context = { creatorPlatformId: TRAVERSAL_CREATOR, conversationId: '101', observedAt: TRAVERSAL_TIME };
+  const message = { id: '900', chat_id: '101', sender_platform_user_id: '101', text: 'Synthetic',
+    sent_at: TRAVERSAL_TIME, direction: null };
+  for (const sent_at of [null, 123, 'not-a-time']) {
+    assert.throws(() => normalizeSignerMessage({ ...message, sent_at }, context), { code: 'invalid_response' });
+  }
+  assert.throws(() => normalizeSignerMessage({ ...message, id: 900 }, context), { code: 'invalid_response' });
+  const conversation = { id: '101', platform_user_id: '101', display_name: null, updated_at: null };
+  for (const changed of [{ display_name: 123 }, { updated_at: 'not-a-time' }, { platform_user_id: 101 }]) {
+    assert.throws(() => normalizeSignerConversation({ ...conversation, ...changed }, context), { code: 'invalid_response' });
+  }
+  assert.equal(normalizeSignerMessage(message, context).message.direction, 'inbound');
+  assert.equal(normalizeSignerConversation(conversation, context).chat.updated_at, TRAVERSAL_TIME);
+});
 
 for (const variant of variants) {
   for (const phase of ['open', 'closed']) {
     for (const incompatible of ['changed mapping', 'legacy inventory']) {
       test(`${variant[0]}: ${phase} history with ${incompatible} cannot resume or report current after reconstruction`, async () => {
-        const [, Coordinator] = variant;
         const h = await releaseHarness(variant);
         h.f.reply = (request) => h.f.response(nativeTraversalBody(request));
         await h.coordinator.wake();
@@ -367,7 +363,7 @@ for (const variant of variants) {
         });
         replacement.persistence = createAccountSigningPersistence(h.storage, TRAVERSAL_ACCOUNT);
         const provider = await replacement.createProvider();
-        const coordinator = new Coordinator({ outbox: h.outbox, signer: provider,
+        const coordinator = new HistoryAcquisitionCoordinator({ outbox: h.outbox, signer: provider,
           configuration: () => h.configuration,
           session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT,
             applied_config_revision: h.configuration.config_revision }), now: () => TRAVERSAL_TIME });
@@ -445,7 +441,7 @@ for (const variant of variants) {
   });
 
   test(`${variant[0]}: a new account epoch retains old jobs and verifies a fresh generation`, async () => {
-    const [, Coordinator, Outbox] = variant;
+    const [, Outbox] = variant;
     const h = await releaseHarness(variant);
     h.f.reply = (request) => h.f.response(nativeTraversalBody(request));
     await h.coordinator.wake(); h.coordinator.stop();
@@ -455,7 +451,7 @@ for (const variant of variants) {
     await outbox.initialize();
     const provider = await h.f.createProvider();
     const reads = h.f.calls.reads.length;
-    const coordinator = new Coordinator({ outbox, signer: provider, configuration: () => h.configuration,
+    const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer: provider, configuration: () => h.configuration,
       session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: h.configuration.config_revision }),
       now: () => TRAVERSAL_TIME, clock: () => Date.parse(TRAVERSAL_TIME) + 120_000 });
     await coordinator.wake();

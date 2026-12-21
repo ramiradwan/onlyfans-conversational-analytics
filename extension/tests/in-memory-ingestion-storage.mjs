@@ -1,4 +1,4 @@
-import { INGESTION_STORES } from '../transport/durable-outbox.mjs';
+import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 
 const clone = (value) => structuredClone(value);
 

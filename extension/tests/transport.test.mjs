@@ -7,13 +7,14 @@ import { fileURLToPath } from 'node:url';
 import {
   AgentWebSocketClient,
   LEASE_EXPIRED_CLOSE_CODE,
-} from '../transport/agent-websocket.mjs';
-import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mjs';
+} from '../transport/agent-websocket.mts';
+import { ObservedClient } from '../qualification/observed-client.mjs';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 
 import {
   parseAgentToBrainMessage,
   parseBrainToAgentMessage,
-} from '../protocol/index.mjs';
+} from '../protocol/index.mts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_ROOT = path.resolve(HERE, '../../shared/fixtures/protocol/v2');
@@ -661,3 +662,26 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
     });
   }
 }
+
+test('delivery qualification waits for snapshot storage before observing an admitted session', async () => {
+  const snapshot = await fixture('ingest.snapshot');
+  const session = await fixture('agent.session');
+  session.payload.resume_action = 'snapshot_required';
+  const gate = Promise.withResolvers();
+  const h = harness({
+    Client: ObservedClient,
+    outbox: {
+      prepareSnapshot: () => gate.promise,
+      snapshotBeginFrame: async () => snapshot.payload,
+    },
+  });
+  h.client.start();
+  h.sockets[0].open();
+  let finished = false;
+  const admission = h.client.receive(session, 'session').then(() => { finished = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(finished, false);
+  gate.resolve({ snapshot_id: snapshot.payload.snapshot_id });
+  await admission;
+  assert.equal(JSON.parse(h.sockets[0].sent.at(-1)).type, 'ingest.snapshot');
+});
