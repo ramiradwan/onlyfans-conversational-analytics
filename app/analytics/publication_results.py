@@ -1,6 +1,6 @@
 """Exact window totals and ordered latest replies carried by a publication."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
@@ -208,7 +208,7 @@ class FullResults:
         return _encode_totals(totals), _encode_index(self.latest, legacy=_legacy(owner["reply_index"]))
 
 
-def _shift_midpoint(db, account, totals, old, new, check):
+def _shift_midpoint(parent, totals, old, new, check):
     """Move the previous selection's topic boundary before applying additions and removals."""
     if old is None or old == new or not totals.topics:
         return
@@ -216,13 +216,22 @@ def _shift_midpoint(db, account, totals, old, new, check):
         totals.early.clear()
         return
     low, high = sorted((old, new))
-    for key, in db.execute("""SELECT c.taxonomy_or_type FROM analysis_messages m
-            CROSS JOIN analysis_mentions t ON t.fact_id=m.row_id AND t.kind=0
-            JOIN analysis_concepts c USING(concept_id)
-            WHERE m.creator_account_id=? AND m.valid_to IS NULL AND m.sent_at>? AND m.sent_at<=?""",
-            (account, timestamp(low), timestamp(high))):
+    sign = 1 if new > old else -1
+
+    def sent(row):
+        return row[0].enrichment.sent_at
+
+    for metric in parent.metrics:
+        if not metric.topic_counts or metric.ended_at <= low or metric.started_at > high:
+            continue
         check()
-        totals.early[key] += 1 if new > old else -1
+        rows = parent.rows[binary(metric.conversation_ref)]
+        start = bisect_right(rows, low, key=sent)
+        stop = bisect_right(rows, high, lo=start, key=sent)
+        for i in range(start, stop):
+            check()
+            for topic in rows[i][0].enrichment.topic_entities.topics:
+                totals.early[topic.taxonomy_id] += sign
 
 
 def _apply_message(totals, message, sign, midpoint):
@@ -264,7 +273,7 @@ def advance(db, owner, transition, graph, projection, check):
     old = totals.first + (totals.last - totals.first) / 2 if totals.first else None
     totals.first, totals.last = projection.window.start, projection.window.end
     midpoint = totals.first + (totals.last - totals.first) / 2 if totals.first else None
-    _shift_midpoint(db, owner["creator_account_id"], totals, old, midpoint, check)
+    _shift_midpoint(transition.parent, totals, old, midpoint, check)
     edits = []
     for chat in transition.touched:
         for sign, generation, rows, metric, changes in (
