@@ -101,18 +101,21 @@ class SQLiteExchangeTarget:
             receipt = self.receipt(bundle, existing[0])
             self.export(receipt)
             return receipt
-        candidate = None
+        account = self.source.account
+        identity = self.source.read_identity(account)
         generation = existing[0] if existing else None
         if generation is None or self.active_generation() != generation:
             if generation is not None:
                 self.stores.projections.reconcile_startup()
                 self.stores.projections.discard_generation(generation)
-            pipeline = self._pipeline()
-            candidate = pipeline.build_candidate(self.source.account, force=True)
-            generation = candidate.staged_generation_id
-            if candidate.artifact() != bundle.artifact:
-                self.stores.projections.discard_generation(generation)
+            # An interrupted stage can advance the local sequence. Reproduce the
+            # transported generation from local inputs before staging a new copy.
+            artifact = self._pipeline()._build(account, self.source.account_read_model(account),
+                                               projection_generation=bundle.snapshot.projection_generation)
+            if artifact != bundle.artifact:
                 raise ExchangeInvalid("analytics_exchange_source_changed")
+            generation = self.stores.projections.stage_artifact(
+                artifact, creator_account_id=account, canonical_identity=identity)
             self.pending.add(generation)
             with self.sidecar:
                 self.sidecar.execute("INSERT OR REPLACE INTO exchanges VALUES (?,?,'building',?)",
@@ -120,9 +123,8 @@ class SQLiteExchangeTarget:
         fault("staged")
         validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
         if self.active_generation() != generation:
-            if candidate is None:
-                raise ExchangeInvalid("analytics_exchange_source_changed")
-            pipeline.publish_candidate(candidate)
+            self.stores.projections.publish_generation(generation, creator_account_id=account,
+                                                       canonical_identity=identity)
         self.pending.discard(generation)
         fault("projection_published")
         validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
