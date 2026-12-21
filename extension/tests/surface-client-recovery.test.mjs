@@ -84,6 +84,26 @@ test('connection recovery exhausts safely and resumes from explicit retry or pag
   }
 });
 
+test('closing a page during the initial status read disconnects its port and retires the result', async t => {
+  const fixture = surfaceHarness(t);
+  const status = Promise.withResolvers();
+  let disconnected = 0;
+  fixture.chromeApi.runtime.onConnect.addListener(port => {
+    port.onDisconnect.addListener(() => { disconnected++; });
+  });
+  fixture.holdStatus(status.promise);
+  const starting = fixture.client.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fixture.readCount(), 1);
+  window.dispatchEvent(new Event('pagehide'));
+  status.resolve(fullStatus);
+  await starting;
+  assert.equal(disconnected, 1);
+  assert.deepEqual(fixture.published, []);
+  assert.deepEqual(fixture.errors, []);
+  assert.deepEqual(fixture.posts, []);
+});
+
 function checkLostInvalidation(channel, notify) {
   test('F07 ' + channel + ' invalidation during a held read results in one follow-up read', async t => {
     const fixture = surfaceHarness(t);

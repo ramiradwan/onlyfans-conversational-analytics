@@ -57,7 +57,7 @@ export function surfaceHarness(t) {
   const replacements = {
     chrome: chromeApi, fetch: async () => Response.json({}),
     document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
-    window: { addEventListener() {}, removeEventListener() {} },
+    window: new EventTarget(),
   };
   const originals = new Map(Object.keys(replacements).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, replacements);

@@ -253,6 +253,8 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
     if (area === 'local') visible();
   };
   async function start() {
+    if (stopped) return;
+    window.addEventListener('pagehide', stop, { once: true });
     try {
       const value: unknown = await (await fetch(chrome.runtime.getURL('extension-config.json'))).json();
       if (isRecord(value) && value.schema === 'ofca-extension-config/v1'
@@ -267,12 +269,12 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('focus', wake);
     chrome.storage.onChanged.addListener(changed);
-    window.addEventListener('pagehide', stop, { once: true });
   }
   function stop() {
     stopped = true; latest.invalidate(); clearTimeout(reconnectTimer); resetReadiness();
     port?.disconnect(); port = null; cancelPendingCommand();
     document.removeEventListener('visibilitychange', wake); window.removeEventListener('focus', wake);
+    window.removeEventListener('pagehide', stop);
     chrome.storage.onChanged.removeListener(changed);
   }
   return { model, start, stop, refresh, sync, post, command };
