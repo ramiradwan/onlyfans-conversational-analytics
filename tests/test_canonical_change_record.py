@@ -14,7 +14,7 @@ from uuid import uuid4
 import pytest
 
 from app.analytics import canonical_source
-from app.analytics import query_canonical
+from app.analytics import query_canonical, source_tokens
 from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.opaque_refs import conversation_ref
 from app.analytics.query_canonical import CanonicalQuestionScope
@@ -45,6 +45,8 @@ NOW = CLOCK.isoformat()
 # Render the SQL variants that expose the complete set of referenced columns.
 SQL_PARTS = {
     "MESSAGE_INPUT": MESSAGE_INPUT,
+    "read_columns": source_tokens._READ_HEAD_COLUMNS,
+    "read_join": source_tokens._READ_HEAD_JOIN,
     **{name: getattr(canonical_source, name) for name in (
         "_EVIDENCE_COLUMNS", "_EVIDENCE_TABLES", "_LIVE_EVIDENCE", "_EVIDENCE_TEXT_BOUNDS",
     )},

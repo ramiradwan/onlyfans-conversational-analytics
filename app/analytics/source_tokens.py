@@ -117,15 +117,29 @@ class SourceTokens:
         return SourceToken(schema, row[0], int(row[1]))
 
 
+_READ_HEAD_COLUMNS = """, a.canonical_revision,EXISTS(SELECT 1 FROM canonical_change_record
+                   WHERE creator_account_id=e.creator_account_id AND pending_from IS NOT NULL)"""
+_READ_HEAD_JOIN = "JOIN account_heads a USING(creator_account_id)"
+
+
 def publication_cut(db, account):
     """Observe the independent barrier sequence in the source snapshot."""
-    row = db.execute("""
+    return _publication_state(db, account, check_head=False)
+
+
+def _publication_state(db, account, *, check_head):
+    """Only readers need the head and pending changes in the marker snapshot."""
+    read_columns = _READ_HEAD_COLUMNS if check_head else ""
+    read_join = _READ_HEAD_JOIN if check_head else ""
+    row = db.execute(f"""
         SELECT hex(e.epoch),i.store_id,i.restore_incarnation,p.canonical_store_id,p.incarnation,
                p.installation_id,p.auth_store_id,p.valid,h.safety_revision,
-               coalesce((SELECT max(deletion_revision) FROM deletion_barriers WHERE creator_account_id=?),0)
+               coalesce((SELECT max(deletion_revision) FROM deletion_barriers
+                         WHERE creator_account_id=e.creator_account_id),0){read_columns}
         FROM canonical_change_epochs e JOIN analytics_change_heads h USING(creator_account_id)
+        {read_join}
         CROSS JOIN knowledge_store_identity i LEFT JOIN authoritative_pair p ON p.singleton=i.singleton
-        WHERE e.creator_account_id=? AND i.singleton=1""", (account, account)).fetchone()
+        WHERE e.creator_account_id=? AND i.singleton=1""", (account,)).fetchone()
     if row is None or row[7] == 0 or row[3] not in (None, row[1]):
         return None
     return tuple(row)
@@ -146,14 +160,13 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
     from app.analytics.errors import ProjectionUnavailable
     from app.analytics.opaque_refs import conversation_ref
 
-    current = publication_cut(db, account)
-    head = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
-                      (account,)).fetchone()
-    if (not isinstance(cut, (tuple, list)) or len(cut) != 10 or current is None
-            or tuple(cut[:8]) != current[:8] or head is None
-            or head[0] < revision or current[8] < cut[8] or current[9] < cut[9]
-            or db.execute("SELECT 1 FROM canonical_change_record WHERE creator_account_id=? "
-                          "AND pending_from IS NOT NULL LIMIT 1", (account,)).fetchone()):
+    state = _publication_state(db, account, check_head=True)
+    if state is None:
+        raise ProjectionUnavailable(availability="building")
+    current, head, pending = state[:10], state[10], state[11]
+    if (not isinstance(cut, (tuple, list)) or len(cut) != 10
+            or tuple(cut[:8]) != current[:8] or pending
+            or head < revision or current[8] < cut[8] or current[9] < cut[9]):
         raise ProjectionUnavailable(availability="building")
     # Exact evidence uses the indexed live-message and barrier checks on the same snapshot.
     if exact_evidence or current[8:] == tuple(cut[8:]):

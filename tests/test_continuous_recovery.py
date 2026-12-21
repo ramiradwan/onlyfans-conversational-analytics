@@ -15,6 +15,34 @@ from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
+def test_published_cut_cannot_mix_a_deletion_with_an_earlier_head(ready):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.source_tokens import check_published_cut, publication_cut
+
+    f = ready
+    database = f.repositories.database
+    with database.read() as db:
+        cut = publication_cut(db, ACCOUNT)
+        revision = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]
+
+        class Interleaved:
+            deleted = False
+
+            def execute(self, sql, args):
+                cursor = db.execute(sql, args)
+                if "canonical_change_epochs" in sql and not self.deleted:
+                    self.deleted = True
+                    CreatorVaultRetention(database, clock=lambda: NOW).delete_message(ACCOUNT, "m-1-1")
+                return cursor
+
+        # Neither committed state has both the old barriers and the new revision.
+        connection = Interleaved()
+        with pytest.raises(ProjectionUnavailable):
+            check_published_cut(connection, ACCOUNT, revision + 1, cut)
+        assert connection.deleted
+        assert db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0] > revision
+
+
 def test_summary_transfers_one_ordered_metric_array(ready):
     from app.analytics import summary_buckets
     from app.persistence import sqlite_api
