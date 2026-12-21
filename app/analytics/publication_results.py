@@ -134,8 +134,10 @@ def _edit_index(raw, edits):
 
 
 def _encode_totals(totals):
+    # A split bucket may have a topic but no occurrences before the midpoint.
+    early = {key: count for key, count in totals.early.items() if count}
     return json.dumps([[(day.isoformat(), str(score), n) for day, (score, n) in sorted(totals.days.items())],
-                       str(totals.confidence), totals.topics, totals.labels, totals.early, vars(totals.responses),
+                       str(totals.confidence), totals.topics, totals.labels, early, vars(totals.responses),
                        totals.count, timestamp(totals.first), timestamp(totals.last)],
                       sort_keys=True, separators=(",", ":"))
 

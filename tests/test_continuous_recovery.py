@@ -43,6 +43,29 @@ def test_published_cut_cannot_mix_a_deletion_with_an_earlier_head(ready):
         assert db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0] > revision
 
 
+def test_late_topic_in_midpoint_minute_has_one_encoding(tmp_path):
+    import json
+    from app.analytics.sqlite_projection_store import recompute_generation
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=0)
+    minute = (NOW - timedelta(days=1)).replace(second=0, microsecond=0)
+    try:
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "first", minute, 1, text="first")
+            insert_message(db, "chat-0", "last", minute + timedelta(seconds=40), 2, text="price")
+            advance(db)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        with f.stores.database.read() as db:
+            generation, raw = db.execute("SELECT generation_id,window_totals FROM analysis_publications "
+                                         "WHERE published=1").fetchone()
+            totals = json.loads(raw)
+            assert totals[2] == {"pricing": 1} and totals[4] == {}
+            recompute_generation(db, generation, materialize_projection=False)
+    finally:
+        cleanup(f)
+
+
 def test_summary_transfers_one_ordered_metric_array(ready):
     from app.analytics import summary_buckets
     from app.persistence import sqlite_api
