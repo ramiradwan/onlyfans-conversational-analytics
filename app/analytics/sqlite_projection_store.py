@@ -815,7 +815,7 @@ class SQLiteAnalyticsProjectionStore:
         cancellation_check: CancellationCheck | None = None,
         _copy_graph: bool = True,
         source_identity_proof=None,
-        removals=(),
+        removals=None,
     ) -> str:
         """Persist and validate an inactive generation from one canonical snapshot."""
 
@@ -968,9 +968,10 @@ class SQLiteAnalyticsProjectionStore:
                     _json(
                         {
                             "view_revision": canonical_identity.revision,
-                            **({"source_rows": 1} if row_layout and getattr(source_identity_proof, "cut", None)
+                            **({"source_rows": 1} if row_layout and removals is not None
                                else {"content_digest": content}),
-                            **({"cut": source_identity_proof.cut, "removals": removals,
+                            **({"removals": removals} if removals is not None else {}),
+                            **({"cut": source_identity_proof.cut,
                                 "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),
                         }
@@ -1400,13 +1401,16 @@ class SQLiteAnalyticsProjectionStore:
 
         watermark = json.loads(row["canonical_high_water_json"])
         cut = watermark.get("cut")
-        if cut:
+        if not cut and self.canonical_identity_reader(account) != identity:
+            return False
+        if cut or watermark.get("source_rows") == 1:
             try:
                 from app.analytics.query_canonical import retained_membership
                 with self.activation.database.read_snapshot() as db, self.database.read() as analytics:
                     analytics.execute("BEGIN")
-                    check_published_cut(db, account, identity.revision, cut,
-                        membership=retained_membership(analytics, row["generation_id"], account))
+                    if cut:
+                        check_published_cut(db, account, identity.revision, cut,
+                            membership=retained_membership(analytics, row["generation_id"], account))
                     current = True
                     if row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION:
                         from app.analytics.canonical_source import HistoryAnalyticsSource
@@ -1427,11 +1431,9 @@ class SQLiteAnalyticsProjectionStore:
                     ValueError, TypeError):
                 return False
             return True
-        if (row["graph_layout"] == "graph" and row["pipeline_revision"] != CLEAR_PIPELINE_REVISION
-                and hasattr(self.activation, "graph_source_digest")
-                and self.activation.graph_source_digest(account) != watermark.get("content_digest")):
-            return False
-        return self.canonical_identity_reader(account) == identity
+        if row["pipeline_revision"] != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
+            return self.activation.graph_source_digest(account) == watermark.get("content_digest")
+        return True
 
     def _reuse_publication(self, generation, intent):
         from app.analytics.historical_derivation import same_pipeline

@@ -310,8 +310,7 @@ class AnalyticsPipeline:
 
     def _capture_source(self, account_id, cancellation_check):
         capture = getattr(self.source, "analytics_snapshot", None)
-        if (callable(capture) and self._uses_analysis_facts
-                and all(self.enrichment._input_policies)):
+        if callable(capture) and self._uses_analysis_facts:
             self.enrichment.validate_configuration()
             return capture(account_id, cancellation_check=cancellation_check)
         return self.source.account_read_model(account_id)
@@ -476,10 +475,12 @@ class AnalyticsPipeline:
                     except CanonicalRevisionChanged:
                         continue
                     publication = {}
-                    if getattr(source_proof, "cut", None):
+                    if getattr(account, "question_db", None) is not None:
                         from app.analytics.query_canonical import capture_removals
-                        publication = dict(source_identity_proof=source_proof,
-                            removals=capture_removals(account.question_db, creator_account_id))
+
+                        publication = dict(removals=capture_removals(account.question_db, creator_account_id))
+                        if getattr(source_proof, "cut", None):
+                            publication["source_identity_proof"] = source_proof
                 check_cancelled(cancellation_check)
                 if not self._source_identity_matches(
                     creator_account_id, account_identity, source_proof

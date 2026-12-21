@@ -122,3 +122,43 @@ def test_graph_with_cut_checks_content_on_restart(tmp_path):
     finally:
         cleanup(f)
     _check_restart(tmp_path)
+
+
+def _publish(f, interrupted):
+    if not interrupted:
+        assert f.pipeline.project_account(ACCOUNT).changed
+        return
+
+    def stop(stage, generation):
+        if stage == "canonical_completed":
+            raise InterruptedError()
+
+    f.stores.projections.crash_hook = stop
+    candidate = f.pipeline.build_candidate(ACCOUNT)
+    with pytest.raises(InterruptedError):
+        f.pipeline.publish_candidate(candidate)
+    with f.stores.database.transaction() as db:
+        assert db.execute("UPDATE projection_generations SET lease_expires_at=started_at WHERE generation_id=?",
+                          (candidate.staged_generation_id,)).rowcount == 1
+    assert f.stores.database.active_generation(ACCOUNT) is None
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("cut", [True, False])
+def test_uncached_analyzer_checks_inputs(tmp_path, interrupted, cut, monkeypatch):
+    from app.analytics.enrichment import EnrichmentStage
+    from app.analytics.pipeline import AnalyticsPipeline
+    from tests.continuous_analytics_fixture import NOW
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        if not cut:
+            monkeypatch.setattr("app.analytics.source_tokens.publication_cut", lambda db, owner: None)
+        f.analyzers[0].cache_policy = None
+        stage = EnrichmentStage(sentiment=f.analyzers[0], topics_entities=f.analyzers[1], engagement=f.analyzers[2])
+        f.pipeline = AnalyticsPipeline(f.source, projections=f.stores.projections, enrichment=stage, clock=lambda: NOW)
+        _publish(f, interrupted)
+        _untracked_change(f, "UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
+    finally:
+        cleanup(f)
+    _check_restart(tmp_path)
