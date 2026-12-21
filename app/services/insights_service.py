@@ -451,8 +451,16 @@ def _read_published(runtime, account, consume, *, summary=False):
             raise ProjectionUnavailable(availability="building")
         return consume(projection, *args)
 
+    from app.analytics.query_publication import PublicationAdvanced
+
     try:
-        return read(account, accept, summary=True) if summary else read(account, accept)
+        if not summary:
+            return read(account, accept)
+        try:
+            return read(account, accept, summary=True)
+        except PublicationAdvanced:
+            # Discard the assembled response. The replacement needs both live checks.
+            return read(account, accept, summary=True)
     except ProjectionStorageUnavailable:
         return None
 
@@ -978,7 +986,7 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
     cancelled = Event()
     operation = (resources.evidence_context if context else
                  resources.findings if findings
-                 else resources.resolve if evidence else resources.execute)
+                 else resources.resolve if evidence else partial(resources.execute, retry_advanced=True))
     try:
         with nullcontext() if evidence or findings or context else runtime.scheduler.question_read():
             return await anyio.to_thread.run_sync(

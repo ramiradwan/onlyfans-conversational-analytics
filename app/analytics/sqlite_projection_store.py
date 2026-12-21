@@ -595,7 +595,7 @@ class SQLiteAnalyticsProjectionStore:
             cancellation_check=cancellation_check, confirm_identity=confirm_identity,
         )
 
-    def _validate_read(self, row, account, db, witness, first, *, summary=False):
+    def _validate_read(self, row, account, db, witness, first, *, summary=False, handles=None):
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.query_canonical import retained_membership
         from app.analytics.source_tokens import check_published_cut
@@ -607,13 +607,26 @@ class SQLiteAnalyticsProjectionStore:
                 or self.database._restrict_permissions() != self._opening_file_identity
                 or not self._startup_retention_valid(first, getattr(self, "_retention_clock", None))):
             raise ProjectionUnavailable()
-        with self.database.read() as fresh:
-            if summary:
+        if handles is not None:
+            from app.analytics.query_publication import refuse_replaced
+
+            fresh, canonical = handles
+            with fresh:
                 fresh.execute("BEGIN")
                 active = self._startup_active_row(fresh, account_ref(account))
-                if active is None or dict(active) != dict(row) or not self._summary_verified(fresh, active, witness):
+                if active is None or active["generation_id"] != generation:
+                    refuse_replaced(row, active)
+                if dict(active) != dict(row) or (summary and not self._summary_verified(fresh, active, witness)):
                     raise ProjectionUnavailable()
-            elif fresh.execute("SELECT 1 FROM projection_generations WHERE generation_id=? "
+            if canonical._secured_file_identity != self.activation.database._restrict_permissions():
+                raise ProjectionUnavailable()
+            with canonical:
+                canonical.execute("BEGIN")
+                check_published_cut(canonical, account, row["canonical_revision"], cut,
+                    membership=retained_membership(db, generation, account))
+            return
+        with self.database.read() as fresh:
+            if fresh.execute("SELECT 1 FROM projection_generations WHERE generation_id=? "
                              "AND creator_account_id=? AND status='active'",
                              (generation, account_ref(account))).fetchone() is None:
                 raise ProjectionUnavailable()
@@ -641,17 +654,24 @@ class SQLiteAnalyticsProjectionStore:
             if meta is None:
                 raise ProjectionUnavailable()
             first = utc_instant(meta[0]) if meta[0] else None
-            witness = self.activation.get(generation)
-
-            self._validate_read(row, account, db, witness, first)
             if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] in (47, 48, 49):
                 from app.analytics.summary_buckets import consume_summary
 
-                if not self._summary_verified(db, row, witness):
-                    raise ProjectionUnavailable()
-                result = consume_summary(db, row, consume)
-                self._validate_read(row, account, db, witness, first, summary=True)
-                return result
+                # The payload stays pinned on db. The other handles take independent
+                # snapshots before and after assembly, including a new witness read.
+                with self.database.read() as fresh, self.activation.database.read_snapshot() as canonical:
+                    canonical.rollback()
+                    handles = fresh, canonical
+                    with self.activation.read_scope(connection=canonical):
+                        witness = self.activation.get(generation)
+                        self._validate_read(row, account, db, witness, first, handles=handles)
+                        if not self._summary_verified(db, row, witness):
+                            raise ProjectionUnavailable()
+                        result = consume_summary(db, row, consume)
+                        self._validate_read(row, account, db, witness, first, summary=True, handles=handles)
+                        return result
+            witness = self.activation.get(generation)
+            self._validate_read(row, account, db, witness, first)
             with self._startup_lock:
                 entry = self._startup_projections.get(partition)
             if entry and self._startup_verification_matches(db, row, witness, entry[0]):

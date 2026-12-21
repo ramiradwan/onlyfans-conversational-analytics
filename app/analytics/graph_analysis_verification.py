@@ -548,7 +548,10 @@ def verify_analysis(db, generation, projection_row, check, *, materialize_graph,
         from app.analytics import publication_results
 
         if isinstance(graph, delta.VerifiedGraph) and (building or owner["window_totals"] is not None):
-            results = publication_results.compute(db, owner, graph, projection, check)
+            results = (publication_results.advance(db, owner, transition, graph, projection, check)
+                       if transition else None)
+            if results is None:
+                results = publication_results.compute(db, owner, graph, projection, check)
             if building:
                 values["read_results"] = results
             else:

@@ -59,6 +59,9 @@ class _CancellationToken:
     def cancelled(self) -> bool:
         return self._cancelled.is_set()
 
+    def yield_to_reader(self) -> bool:
+        return self._cancelled.wait(0.010)
+
 
 @dataclass(slots=True)
 class _AccountWork:
@@ -1052,10 +1055,24 @@ class InProcessProjectionScheduler:
         fields = dict(account_id=account, canonical_revision=revision,
                       attempt_id=attempt, full_rebuild=bool(force))
         emit("build_started", **fields)
+        resume = 0.0
+
+        def cancelled():
+            nonlocal resume
+            if token.cancelled():
+                return True
+            # Share the interpreter at existing checkpoints. Keep a slice of
+            # uninterrupted work even when requests arrive continuously.
+            if (self._reads or self._active_questions) and time.monotonic() >= resume:
+                stopped = token.yield_to_reader()
+                resume = time.monotonic() + 0.005
+                return stopped
+            return False
+
         try:
             with rebuild_scope() if rebuild_scope else nullcontext():
                 candidate = self.pipeline.build_candidate(
-                    account, publication_epoch=epoch, cancellation_check=token.cancelled,
+                    account, publication_epoch=epoch, cancellation_check=cancelled,
                     **({"force": True, "full_rebuild": True} if force else {}),
                 )
         except ProjectionBuildCancelled:

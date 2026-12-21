@@ -15,6 +15,168 @@ from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
+def test_summary_transfers_one_ordered_metric_array(ready):
+    from app.analytics import summary_buckets
+    from app.persistence import sqlite_api
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    expected = f.stores.projections.get(ACCOUNT).conversation_metrics
+    transfers = []
+
+    class Observed:
+        oversized = False
+
+        def execute(self, sql, args):
+            cursor = db.execute(sql, args)
+            if "selected_analysis_metrics" not in sql:
+                return cursor
+            if self.oversized and "group_concat" in sql:
+                raise sqlite_api.DataError("string or blob too big")
+            rows = cursor.fetchall()
+            self.rows = rows
+            transfers.append(len(rows))
+            return self
+
+        def __iter__(self):
+            return iter(self.rows)
+
+        def fetchone(self):
+            return self.rows[0]
+
+    with f.stores.database.read() as db:
+        row = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        observed = Observed()
+        for observed.oversized in (False, True):
+            assert summary_buckets.consume_summary(
+                observed, row, lambda projection, totals: projection.conversation_metrics,
+            ) == expected
+    assert transfers == [1, len(expected)]
+
+
+def test_summary_guard_catalog_is_read_once_per_snapshot(ready):
+    from app.analytics.validation_receipt import content_stamp
+
+    with ready.stores.database.read() as db:
+        db.execute("BEGIN")
+        statements = []
+        db.set_trace_callback(statements.append)
+        try:
+            assert content_stamp(db)
+        finally:
+            db.set_trace_callback(None)
+        assert len([s for s in statements if "type='trigger'" in s]) == 1
+
+
+@pytest.mark.asyncio
+async def test_busy_build_yields_at_bounded_checkpoints(ready, monkeypatch):
+    from app.analytics.scheduling import _CancellationToken
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    token = _CancellationToken()
+    waits = []
+    monkeypatch.setattr(token._cancelled, "wait", lambda seconds: waits.append(seconds) or False)
+
+    def build(account, *, publication_epoch, cancellation_check):
+        from types import SimpleNamespace
+
+        assert not cancellation_check()
+        assert not waits
+        with scheduler.question_read():
+            for _ in range(100):
+                assert not cancellation_check()
+            assert 0 < len(waits) < 100 and max(waits) <= 0.01
+            token.cancel()
+            assert cancellation_check()
+        return SimpleNamespace(source_revision=1, staged_generation_id="candidate")
+
+    monkeypatch.setattr(ready.pipeline, "build_candidate", build)
+    try:
+        scheduler._build_observed(ACCOUNT, 1, False, 0, token)
+    finally:
+        assert await scheduler.close(timeout=10)
+
+
+def test_summary_uses_request_handles_for_live_checks(ready, monkeypatch):
+    from app.persistence.database import LocalSQLite
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    opens = []
+    connect = LocalSQLite.connect
+
+    def count(store, *args, **kwargs):
+        opens.append(store.path)
+        return connect(store, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSQLite, 'connect', count)
+    result = f.stores.projections.published_read(ACCOUNT, lambda p, totals: totals(p.window), summary=True)
+    assert result.count == 9
+    assert opens.count(f.repositories.database.path) == 1
+    assert opens.count(f.stores.database.path) <= 2
+
+
+def test_summary_reselects_after_append_during_assembly(ready, monkeypatch):
+    from app.services.insights_service import _read_published
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-1', 'append', NOW, 10)
+        advance(db)
+    candidate = f.pipeline.build_candidate(ACCOUNT)
+    seen = []
+
+    def consume(header, totals):
+        seen.append(totals(header.window).count)
+        if len(seen) == 1:
+            f.pipeline.publish_candidate(candidate)
+        return seen[-1]
+
+    assert _read_published(f, ACCOUNT, consume, summary=True) == 10
+    assert seen == [9, 10]
+
+
+def test_incremental_publication_matches_full_results(ready, monkeypatch):
+    from app.analytics import publication_results
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        for i in range(75):
+            insert_message(db, "chat-0", f"history-{i}", NOW-timedelta(days=6, minutes=i), 10+i)
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    compute = publication_results.compute
+    full = []
+
+    def observed(*args, **kwargs):
+        full.append(True)
+        return compute(*args, **kwargs)
+
+    def results():
+        with f.stores.database.read() as db:
+            return tuple(db.execute("""SELECT window_totals,reply_index FROM analysis_publications
+                JOIN projection_generations USING(generation_id) WHERE status='active'""").fetchone())
+
+    monkeypatch.setattr(publication_results, "compute", observed)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "new", NOW-timedelta(minutes=1), 88)
+        insert_message(db, "chat-1", "same-time", NOW-timedelta(minutes=1), 90)
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    first = results()
+    assert not full
+    with f.repositories.database.transaction() as db:
+        db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='new'",
+                   ((NOW-timedelta(days=7)).isoformat(),))
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    second = results()
+    assert not full and first != second
+    f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT, force=True, full_rebuild=True))
+    assert full and results() == second
+
+
 def test_published_summary_does_not_decode_chat_buckets(ready, monkeypatch):
     from app.analytics import summary_buckets
     from app.services.insights_service import _analytics_update_from_projection

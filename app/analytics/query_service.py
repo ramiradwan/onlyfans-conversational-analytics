@@ -117,6 +117,7 @@ class AnalyticsQuestionService:
         request: object,
         *,
         cancellation_check: CancellationCheck | None = None,
+        retry_advanced: bool = False,
     ) -> QuestionResult:
         account = account_ref(authorized_account(policy, None))
         try:
@@ -132,6 +133,18 @@ class AnalyticsQuestionService:
         )
         budget.check()
         now = utc_instant(self._clock())
+        from app.analytics.query_publication import PublicationAdvanced
+
+        try:
+            return self._answer(account, plan, budget, now)
+        except PublicationAdvanced:
+            if not retry_advanced or plan.cursor:
+                raise
+        # A first page may start again. Its time, cost and cutoff stay fixed.
+        budget.check()
+        return self._answer(account, plan, budget, now)
+
+    def _answer(self, account, plan, budget, now):
         cursor = self._cursors.decode(plan.cursor) if plan.cursor else None
         cutoff = plan.cutoff or (cursor.cutoff if cursor else now)
         if plan.end > cutoff or cutoff > now:

@@ -78,18 +78,19 @@ class QuestionResources:
             self._connections.invalidate()
         return account
 
-    def execute(self, policy, request, *, cancellation_check=None):
+    def execute(self, policy, request, *, cancellation_check=None, retry_advanced=False):
         from app.analytics.errors import ProjectionBackpressure
 
         if not self._slots.acquire(blocking=False):
             raise ProjectionBackpressure()
         try:
             with self.evidence.registrations():
-                return self._execute(policy, request, cancellation_check=cancellation_check)
+                return self._execute(policy, request, cancellation_check=cancellation_check,
+                                     retry_advanced=retry_advanced)
         finally:
             self._slots.release()
 
-    def _execute(self, policy, request, *, cancellation_check=None):
+    def _execute(self, policy, request, *, cancellation_check=None, retry_advanced=False):
         from app.analytics.query_contracts import QuestionPlan
         from app.analytics.errors import InvalidAnalyticsRequest
 
@@ -114,7 +115,8 @@ class QuestionResources:
             [RegisteredQuestion("no_later_creator_reply.v1", "canonical.client-parity.v1", no_later_creator_reply),
              RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", participant_activity_decline)],
             cursor_secret=self.secret, clock=lambda: self.clock())
-        return service.execute(policy, plan, cancellation_check=lambda: self._cancelled(account, cancellation_check))
+        return service.execute(policy, plan, cancellation_check=lambda: self._cancelled(account, cancellation_check),
+                               retry_advanced=retry_advanced)
 
     def resolve(self, policy, reference, *, cancellation_check=None):
         from app.analytics.errors import ProjectionBackpressure

@@ -413,18 +413,19 @@ class _ProcessingSlot:
                     return None
                 self.busy = True
                 _PROCESSING.setdefault(self.path, set()).add(self)
-            try:
-                if self.retire:
-                    raise SQLiteConfigurationError('Processing store retired')
-                if self.connection is None:
-                    self.connection = self.open_fresh()
-                else:
-                    if self._checked_files() != self.connection._secured_file_identities:
-                        raise SQLiteConfigurationError('Processing files changed')
-                return self.connection
-            except BaseException:
-                self.release(True)
-                raise
+        # A registered busy lease already excludes exclusive lifecycle changes.
+        # Existing handles can verify their files without blocking other opens.
+        try:
+            if self.retire:
+                raise SQLiteConfigurationError('Processing store retired')
+            if self.connection is None:
+                self.connection = self.open_fresh()
+            elif self._checked_files() != self.connection._secured_file_identities:
+                raise SQLiteConfigurationError('Processing files changed')
+            return self.connection
+        except BaseException:
+            self.release(True)
+            raise
 
     def release(self, failed):
         with _CONNECTION_COUNTS_LOCK:

@@ -1993,6 +1993,27 @@ class ProjectionRepository:
         """Share a canonical handle only while delivering one synchronous page."""
         return self.canonical.database.shared_reads()
 
+    def page_retry_check(self, account_id: str) -> Callable[[], bool]:
+        """Only restart across forward activation in the same erasure scope."""
+        def basis():
+            with self.canonical.database.read() as db:
+                row = db.execute("""SELECT a.view_revision,e.epoch,h.safety_revision,
+                           coalesce((SELECT max(deletion_revision) FROM deletion_barriers
+                                     WHERE creator_account_id=?),0)
+                    FROM account_heads a JOIN canonical_change_epochs e USING(creator_account_id)
+                    JOIN analytics_change_heads h USING(creator_account_id)
+                    WHERE a.creator_account_id=?""", (account_id, account_id)).fetchone()
+                return tuple(row) if row else None
+
+        initial = basis()
+
+        def safe():
+            current = basis()
+            return (initial is not None and current is not None and current[0] > initial[0]
+                    and current[1:] == initial[1:])
+
+        return safe
+
     def _projection_authority(
         self, account_id: str, *, require_replay: bool = False
     ) -> tuple[int, dict[str, Any] | None]:

@@ -1086,6 +1086,30 @@ def test_budget_stopped_read_outside_an_sql_scope_raises_the_budget_error(lazy_r
     assert seen == ['SQLITE_INTERRUPT']
     assert (store._store is opened, store._needs_recovery, len(told)) == (True, False, 0)
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+async def test_question_reselects_after_append_with_one_budget(ready, monkeypatch):
+    from app.analytics.query_reader import _QuestionSession
+
+    with ready.stored.database.transaction() as db:
+        _append_reply(db)
+    replacement = ready.pipeline.build_candidate(ACCOUNT)
+    original = _QuestionSession.assert_current
+    budgets = []
+
+    def publish(session, snapshot, budget):
+        budgets.append(budget)
+        if len(budgets) == 1:
+            ready.pipeline.publish_candidate(replacement)
+        original(session, snapshot, budget)
+
+    monkeypatch.setattr(_QuestionSession, "assert_current", publish)
+    _question_clock(monkeypatch)
+    newest = await insights_service.answer_question(policy(), plan())
+    assert newest.question.snapshot.source_revision == replacement.source_revision
+    assert len(budgets) == 2 and budgets[0] is budgets[1]
+
+
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
 def test_published_flow_keeps_question_until_retirement(ready, monkeypatch):
     from app.analytics.query_reader import _QuestionSession

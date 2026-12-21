@@ -1,5 +1,6 @@
 """Exact window totals and ordered latest replies carried by a publication."""
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
@@ -56,18 +57,80 @@ def _latest(rows, chat, coverage):
     return ()
 
 
-def _encode_index(latest):
+_COVERAGE = Struct(">q")
+
+
+def _layout(raw):
+    count, = _COUNT.unpack_from(raw)
+    offset = _COUNT.size + count * _PREFIX.size
+    matches = _PREFIX.unpack_from(raw, offset - _PREFIX.size)[3] if count else 0
+    return offset, offset + matches * _MATCH.size
+
+
+def _legacy(raw):
+    return raw is not None and len(raw) == _layout(raw)[1]
+
+
+def _pack_index(facts, matches, *, legacy=False):
+    """Keep the original page offsets. Store non-cumulative coverage for edit replay."""
+    prefixes, keys = bytearray(), bytearray()
+    unknown, matched, through = 0, 0, (1 << 63) - 1
+    varying = False
+    for sent, coverage, uncertain, match in facts:
+        through = min(through, coverage)
+        varying |= through != coverage
+        unknown += uncertain
+        matched += match
+        prefixes.extend(_PREFIX.pack(sent, through, unknown, matched))
+    for sent, chat in matches:
+        keys.extend(_MATCH.pack(sent, chat))
+    if not legacy:
+        keys.append(1)
+        if varying:
+            for _, coverage, _, _ in facts:
+                keys.extend(_COVERAGE.pack(coverage))
+    return _COUNT.pack(len(facts)) + prefixes + keys
+
+
+def _encode_index(latest, *, legacy=False):
     if None in latest:
         return None
-    prefixes, matches = bytearray(), bytearray()
-    unknown, through = 0, (1 << 63) - 1
-    for sent, chat, coverage, uncertain, match in sorted(row for row in latest if row):
-        through = min(through, coverage)
-        unknown += uncertain
-        if match:
-            matches.extend(_MATCH.pack(sent, chat))
-        prefixes.extend(_PREFIX.pack(sent, through, unknown, len(matches) // _MATCH.size))
-    return _COUNT.pack(len(prefixes) // _PREFIX.size) + prefixes + matches
+    rows = sorted(row for row in latest if row)
+    facts = [(sent, coverage, uncertain, match) for sent, _, coverage, uncertain, match in rows]
+    if not legacy:
+        facts.sort()
+    return _pack_index(facts, [(row[0], row[1]) for row in rows if row[4]], legacy=legacy)
+
+
+def _edit_index(raw, edits):
+    """Splice changed keys into the prior index and emit its cumulative counts."""
+    offset, end = _layout(raw)
+    view = memoryview(raw)
+    matches = list(_MATCH.iter_unpack(view[offset:end]))
+    facts = []
+    unknown = matched = 0
+    for i, (sent, through, u, m) in enumerate(_PREFIX.iter_unpack(view[_COUNT.size:offset])):
+        if len(raw) > end + 1:
+            through, = _COVERAGE.unpack_from(raw, end + 1 + i * _COVERAGE.size)
+        facts.append((sent, through, u - unknown, m - matched))
+        unknown, matched = u, m
+
+    def change(items, key, adding):
+        pos = bisect_left(items, key)
+        if adding:
+            items.insert(pos, key)
+        elif pos == len(items) or items.pop(pos) != key:
+            raise ValueError("analysis_reply_index_mismatch")
+
+    for adding, row in edits:
+        if row is None:
+            return None
+        if row:
+            sent, chat, coverage, uncertain, match = row
+            change(facts, (sent, coverage, uncertain, match), adding)
+            if match:
+                change(matches, (sent, chat), adding)
+    return _pack_index(facts, matches)
 
 
 def _encode_totals(totals):
@@ -126,7 +189,102 @@ def compute(db, owner, graph, projection, check):
     totals.days = {day: [sum(exact(s)*n for s, n in values.items()), values.total()]
                    for day, values in scores.items()}
     totals.confidence = sum(exact(s)*n for s, n in confidence.items())
-    return _encode_totals(totals), _encode_index(latest)
+    return _encode_totals(totals), _encode_index(latest, legacy=_legacy(owner["reply_index"]))
+
+
+def _shift_midpoint(db, account, totals, old, new, check):
+    """Move the previous selection's topic boundary before applying additions and removals."""
+    if old is None or old == new or not totals.topics:
+        return
+    if new is None:
+        totals.early.clear()
+        return
+    low, high = sorted((old, new))
+    for key, in db.execute("""SELECT c.taxonomy_or_type FROM analysis_messages m
+            CROSS JOIN analysis_mentions t ON t.fact_id=m.row_id AND t.kind=0
+            JOIN analysis_concepts c USING(concept_id)
+            WHERE m.creator_account_id=? AND m.valid_to IS NULL AND m.sent_at>? AND m.sent_at<=?""",
+            (account, timestamp(low), timestamp(high))):
+        check()
+        totals.early[key] += 1 if new > old else -1
+
+
+def _apply_message(totals, message, sign, midpoint):
+    at = message.sent_at
+    day = totals.days.setdefault(at.date(), [Fraction(), 0])
+    day[0] += sign * exact(message.sentiment.score)
+    day[1] += sign
+    if not day[1]:
+        del totals.days[at.date()]
+    totals.confidence += sign * exact(message.sentiment.confidence)
+    for topic in message.topic_entities.topics:
+        key = topic.taxonomy_id
+        totals.topics[key] += sign
+        if sign > 0:
+            totals.labels[key] = topic.label
+        if midpoint is not None and at <= midpoint:
+            totals.early[key] += sign
+
+
+def advance(db, owner, transition, graph, projection, check):
+    """Apply the verifier's actual closures and inserts to the last sealed publication."""
+    from app.analytics.graph_analysis_order import key
+
+    previous = db.execute("""SELECT generation_id,window_totals,reply_index FROM analysis_publications
+        WHERE seq=? AND creator_account_id=? AND published=1""", (owner["basis"], owner["creator_account_id"])).fetchone()
+    if previous is None or not previous[1]:
+        return None
+    totals = decode_totals(previous[1])
+    old = totals.first + (totals.last - totals.first) / 2 if totals.first else None
+    totals.first, totals.last = projection.window.start, projection.window.end
+    midpoint = totals.first + (totals.last - totals.first) / 2 if totals.first else None
+    _shift_midpoint(db, owner["creator_account_id"], totals, old, midpoint, check)
+    edits = []
+    for chat in transition.touched:
+        for sign, generation, rows, metric, changes in (
+                (-1, previous[0], transition.parent.rows, transition.old, transition.deleted[chat]),
+                (1, owner["generation_id"], graph.rows, transition.new, transition.added[chat].values())):
+            check()
+            if chat not in metric:
+                continue
+            coverage, ticks = db.execute("""SELECT coverage,response_ticks FROM selected_analysis_metrics
+                WHERE generation_id=? AND conversation_ref=?""", (generation, chat)).fetchone()
+            messages = rows[chat]
+            edits.append((sign > 0, _latest(((item.enrichment.sent_at, source[4])
+                for item, source in reversed(messages)), chat, coverage) if coverage else None))
+            value = metric[chat]
+            totals.count += sign * value.message_count
+            response = totals.responses
+            response.chats += sign
+            response.turns += sign * value.turn_count
+            response.opportunities += sign * value.response_opportunity_count
+            response.replied += sign * value.responded_count
+            response.ticks += sign * int(ticks)
+            for change in changes:
+                check()
+                order = (instant(change["sent_at"]), change["stream_epoch"], change["source_seq"], change["message_id"])
+                pos = bisect_left(messages, order, key=key)
+                if pos == len(messages) or key(messages[pos]) != order:
+                    raise ValueError("analysis_publication_message_invalid")
+                _apply_message(totals, messages[pos][0].enrichment, sign, midpoint)
+    if any(n < 0 for n in (*totals.early.values(), *totals.topics.values())):
+        raise ValueError("analysis_publication_topic_invalid")
+    totals.early = +totals.early
+    totals.topics = +totals.topics
+    totals.labels = {key: totals.labels[key] for key in totals.topics}
+    if previous[2] is None or _legacy(previous[2]):
+        # A legacy prefix lost its individual coverage values. Upgrade the
+        # reply keys once without replaying the Summary's message history.
+        latest = []
+        for chat, coverage in db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
+                WHERE generation_id=?""", (owner["generation_id"],)):
+            check()
+            latest.append(_latest(((item.enrichment.sent_at, source[4])
+                for item, source in reversed(graph.rows[chat])), chat, coverage) if coverage else None)
+        index = _encode_index(latest)
+    else:
+        index = _edit_index(previous[2], edits)
+    return _encode_totals(totals), index
 
 
 def verify(db, owner, projection, check):
@@ -150,7 +308,7 @@ def verify(db, owner, projection, check):
         check()
         latest.append(_latest(((instant(sent), binding) for binding, _, sent in rows), chat, coverage)
                       if coverage else None)
-    if (_encode_totals(totals), _encode_index(latest)) != (owner["window_totals"], owner["reply_index"]):
+    if (_encode_totals(totals), _encode_index(latest, legacy=_legacy(owner["reply_index"]))) != (owner["window_totals"], owner["reply_index"]):
         raise ValueError("analysis_publication_results_invalid")
 
 

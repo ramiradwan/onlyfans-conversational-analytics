@@ -78,8 +78,8 @@ def content_stamp(connection):
     table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_content_epoch'").fetchone()
     if not table:
         return None
-    rows = connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'generation_content_*'")
-    signatures = {row[0]: hashlib.sha256(row[1].encode()).hexdigest() for row in rows}
+    signatures = {name: digest for name, digest in guard_signatures.items()
+                  if name.startswith("generation_content_")}
     encoded = json.dumps(signatures, sort_keys=True, separators=(',', ':')).encode()
     if hashlib.sha256(encoded).hexdigest() != expected:
         return None
