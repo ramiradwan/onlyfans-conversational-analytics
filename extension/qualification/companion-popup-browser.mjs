@@ -14,8 +14,8 @@ let context;
 try {
   await cp(path.join(root, 'dist'), directory, { recursive: true });
   const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
-  for (const name of ['popup', 'setup', 'options']) await build({
-    entryPoints: [path.join(root, `${name}.js`)], bundle: true, format: 'iife', outfile: path.join(directory, `${name}.js`),
+  for (const name of ['setup', 'options']) await build({
+    entryPoints: [path.join(root, `${name}.mts`)], bundle: true, format: 'iife', outfile: path.join(directory, `${name}.js`),
   });
   await build({ stdin: { resolveDir: root, contents: `
     import { createCompanionClient } from './runtime/companion-client.mts';
@@ -42,13 +42,13 @@ try {
     });
     client.registerPopup();
     chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-      if (message.type === 'ofca.ui.status') reply({ ok: true, status: {
+      if (message.type === 'ofca.ui.snapshot') reply({ ok: true, result: { status: {
+        onlyfans_permission: true, local_service_permission: true, capture_control_owner: 'offline',
         consent: { mode: 'full' }, phase: 'identity', preview: { message_observations: 0, chat_observations: 0, inbound_observations: 0, outbound_observations: 0 },
         brain_reachable: false, delivery: { transport_state: 'disconnected', runtime_ready: false, pending_entries: 0 },
-      } });
-      else if (message.type === 'ofca.legal-activation.status') reply({ ok: true, result: {
+      }, legal: {
         configured: true, consent_mode: 'full', flow: { terms_event_id: 'synthetic', risk_event_id: 'synthetic', stage: 'complete' },
-      } });
+      } } });
     });
   ` }, bundle: true, format: 'esm', outfile: path.join(directory, 'popup-qualification.mjs') });
   await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ ...manifest,
@@ -65,26 +65,27 @@ try {
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const id = new URL(worker.url()).host;
   const state = () => worker.evaluate(() => globalThis.popupQualificationState());
-  const popup = await context.newPage();
-  await popup.goto(`chrome-extension://${id}/popup.html`);
-  await expect(popup.locator('#journey-primary')).toBeVisible();
+  const options = await context.newPage();
+  await options.goto(`chrome-extension://${id}/options.html`);
+  await options.locator('#open-connection-details').click();
+  await expect(options.locator('#open-code-comparison')).toBeVisible();
   const opened = context.waitForEvent('page');
-  await popup.locator('#journey-primary').click();
+  await options.locator('#open-code-comparison').click();
   const comparison = await opened;
   await comparison.waitForURL(`chrome-extension://${id}/setup.html`);
   assert.equal((await state()).receivedPair, 0);
-  await comparison.locator('#pair-companion').click();
-  await expect(comparison.locator('#pairing-code')).toHaveText('123 456');
-  await popup.bringToFront();
-  await expect(comparison.locator('#pairing-code')).toHaveText('123 456');
+  await comparison.locator('#open-desktop').click();
+  await expect(comparison.locator('#desktop-comparison-code')).toHaveText('123 456');
+  await options.bringToFront();
+  await expect(comparison.locator('#desktop-comparison-code')).toHaveText('123 456');
   assert.equal((await state()).cancelled, 0);
   assert.equal((await state()).receivedPair, 1);
   assert.ok((await state()).senders.includes(`chrome-extension://${id}/setup.html`));
   await comparison.close();
   await expect.poll(async () => (await state()).cancelled).toBe(1);
-  const cdp = await context.newCDPSession(popup);
+  const cdp = await context.newCDPSession(options);
   const version = await cdp.send('Browser.getVersion');
-  const report = { result: 'passed', browser: version.product, scope: 'synthetic_peer_popup_composition',
+  const report = { result: 'passed', browser: version.product, scope: 'synthetic_peer_workspace_composition',
     scenarios: ['persistent_setup_tab', 'focus_change_preserves_comparison', 'exact_packaged_sender_admission', 'setup_close_cancels_pairing'] };
   if (process.argv[3]) await writeFile(process.argv[3], JSON.stringify(report, null, 2) + '\n');
   process.stdout.write(JSON.stringify(report) + '\n');

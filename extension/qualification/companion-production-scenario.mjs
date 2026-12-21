@@ -1,4 +1,4 @@
-import { LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE } from '../contracts/browser.mts';
+import { UI_SNAPSHOT_MESSAGE_TYPE } from '../contracts/browser.mts';
 import { createCompanionClient } from '../runtime/companion-client.mts';
 import { ConsentController } from '../runtime/consent-controller.mts';
 import { openCompanionChannel } from '../transport/companion-channel.mts';
@@ -44,13 +44,16 @@ export async function startReadiness() {
       authorizeTransition: async () => true, authorizeResume: async () => true, reconcileActiveMode: async () => true,
     },
     runtimeSummary: () => ({ transport_state: client.connected ? 'authenticated' : 'disconnected' }),
-    fetchImpl: async () => new Response(null, { status: 200 }),
+    captureControlOwner: () => client.captureControlOwner(),
   });
   await advanceReadinessConsent();
   client.registerPopup();
   consent.subscribe(client.notifySurfaces);
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
-    if (message?.type === LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE) respond({ ok: true, result: {} });
+    if (message?.type !== UI_SNAPSHOT_MESSAGE_TYPE) return false;
+    consent.status().then(status => respond({ ok: true, result: { status, legal: { configured: true } } }),
+      () => respond({ ok: false }));
+    return true;
   });
 }
 

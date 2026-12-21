@@ -8,7 +8,7 @@ import path from 'node:path';
 import { chromium, expect, test } from '@playwright/test';
 
 import { EXTENSION_DIST, EXTENSION_ROOT, assertBuiltExtension } from '../lib/paths.mjs';
-import { admitSyntheticBrowserAccess } from '../lib/consent-ui.mjs';
+import { admitSyntheticBrowserAccess, openOptions, openSetupFromOptions } from '../lib/consent-ui.mjs';
 
 // Drives the persistent status and setup pages against a loopback desktop
 // peer. The peer moves off the production port so a running desktop app is
@@ -131,7 +131,7 @@ function loopbackPort(port) {
   };
 }
 
-const workerSource = (port) => `
+const workerSource = () => `
   import { createCompanionClient } from './runtime/companion-client.mts';
   import { createSurfaceOpener, registerSurfaceNavigation } from './runtime/ui-surfaces.mts';
   import { registerOnboardingWorkspace } from './runtime/onboarding-entry.mts';
@@ -195,22 +195,22 @@ const workerSource = (port) => `
   } });
 
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-    if (message.type === 'ofca.ui.status') reply({ ok: true, status: {
+    if (message.type === 'ofca.ui.snapshot') reply({ ok: true, result: { status: {
       consent: { mode: state.mode },
       phase: state.mode === 'full' ? (state.paired ? 'full' : 'identity') : state.mode,
       reload_required: false, brain_reachable: state.paired,
+      capture_control_owner: client.captureControlOwner(), onlyfans_permission: true, local_service_permission: true,
       preview: { message_observations: 3, chat_observations: 2, inbound_observations: 2, outbound_observations: 1 },
       delivery: { transport_state: state.paired ? 'authenticated' : 'disconnected', runtime_ready: state.paired, pending_entries: 0 },
-    } });
-    else if (message.type === 'ofca.legal-activation.status') reply({ ok: true, result: {
+    }, legal: {
       configured: true, consent_mode: state.mode, requires_reauthorization: false,
       bindings: { public_origin: LEGAL_ORIGIN, instruments: {
         terms_of_service: { public_url: '/terms' },
         risk_disclosure: { public_url: '/risk' },
         extension_privacy_notice: { public_url: '/extension-privacy' },
       } },
-      flow: { terms_event_id: 'synthetic-terms', risk_event_id: 'synthetic-risk', stage: 'complete' },
-    } });
+      flow: { terms_event_id: 'synthetic-terms', risk_event_id: 'synthetic-risk', stage: 'mode_selection' },
+    } } });
   });
 
   globalThis.popupLifecycle = {
@@ -225,15 +225,15 @@ async function buildExtension(port) {
   extensionDirectory = path.join(temporaryRoot, 'extension');
   await cp(EXTENSION_DIST, extensionDirectory, { recursive: true });
   const plugins = [loopbackPort(port)];
-  for (const name of ['popup', 'setup', 'options']) await build({
-    entryPoints: [path.join(EXTENSION_ROOT, `${name}.js`)], bundle: true, format: 'iife', plugins,
+  for (const name of ['setup', 'options']) await build({
+    entryPoints: [path.join(EXTENSION_ROOT, `${name}.mts`)], bundle: true, format: 'iife', plugins,
     outfile: path.join(extensionDirectory, `${name}.js`), logLevel: 'silent',
   });
   await build({
-    stdin: { resolveDir: EXTENSION_ROOT, contents: workerSource(port) }, bundle: true, format: 'esm', plugins,
+    stdin: { resolveDir: EXTENSION_ROOT, contents: workerSource() }, bundle: true, format: 'esm', plugins,
     outfile: path.join(extensionDirectory, 'popup-lifecycle-worker.mjs'), logLevel: 'silent',
   });
-  for (const bundle of ['popup.js', 'setup.js', 'options.js', 'popup-lifecycle-worker.mjs']) {
+  for (const bundle of ['setup.js', 'options.js', 'popup-lifecycle-worker.mjs']) {
     expect(await readFile(path.join(extensionDirectory, bundle), 'utf8')).not.toContain(PRODUCTION_PORT);
   }
   const manifestPath = path.join(extensionDirectory, 'manifest.json');
@@ -270,6 +270,7 @@ async function launchBrowser() {
   });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const extensionId = new URL(worker.url()).host;
+  const pageErrors = [];
   return {
     context,
     worker,
@@ -277,44 +278,32 @@ async function launchBrowser() {
     set: (values) => worker.evaluate((next) => globalThis.popupLifecycle.set(next), values),
     state: () => worker.evaluate(() => globalThis.popupLifecycle.state()),
     pairing: () => worker.evaluate(() => globalThis.popupLifecycle.pairing()),
-    // The shipping action has no dismissible popup. This secondary status page
-    // remains a read-only observer while the single setup workspace owns pairing.
-    async openStatusPage() {
-      const page = await context.newPage();
-      await page.goto(`chrome-extension://${extensionId}/popup.html`);
-      await expect(page.locator('main')).toHaveAttribute('data-ready', 'true');
-      return {
-        text: (selector) => page.locator(selector).textContent(),
-        visible: (selector) => page.locator(selector).isVisible(),
-        click: (selector) => page.locator(selector).click(),
-        close: () => page.close(),
-      };
-    },
+    openOptions: () => openOptions(context, extensionId, pageErrors),
     async close() {
       await context.close();
       await rm(profile, { recursive: true, force: true });
+      expect(pageErrors).toEqual([]);
     },
   };
 }
 
-async function setupFrom(browser, popup) {
+// The Options dialog opens an unscoped Setup tab. That tab alone owns the
+// manual comparison, distinct from the worker-managed onboarding workspace.
+async function openComparison(browser) {
+  const options = await browser.openOptions();
+  await options.locator('#open-connection-details').click();
   const opened = browser.context.waitForEvent('page');
-  await popup.click('#journey-primary');
-  const page = await opened;
-  await expect(page).toHaveURL(/\/setup\.html#journey=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-  await expect(page.locator('main')).toHaveAttribute('data-ready', 'true');
-  return page;
+  await options.locator('#open-code-comparison').click();
+  const setup = await opened;
+  await expect(setup).toHaveURL(`chrome-extension://${browser.extensionId}/setup.html`);
+  await expect(setup.locator('#open-desktop')).toHaveText('Compare connection codes');
+  await options.close();
+  return setup;
 }
 
-// Supplemental client lifecycle proof. Same-browser product UX now starts
-// pairing automatically in App home; the real-Brain capture scenarios cover
-// that route. These commands preserve the separate port ownership/cancellation
-// contract without inventing an unavailable extension-side UI action.
-async function sendPairingCommand(setup) {
-  await setup.evaluate(() => {
-    globalThis.fixturePairingPort ??= chrome.runtime.connect({ name: 'ofca.companion.pairing' });
-    globalThis.fixturePairingPort.postMessage({ type: 'pair' });
-  });
+async function startComparison(setup) {
+  const action = setup.getByRole('button', { name: 'Compare connection codes' });
+  await action.click();
 }
 
 test.beforeAll(async () => {
@@ -349,18 +338,18 @@ test('connection details open in Options and repeated entry reuses that tab', as
   const browser = await launchBrowser();
   try {
     await browser.set({ mode: 'full', paired: true });
-    const popup = await browser.openStatusPage();
-    await expect.poll(() => popup.text('#journey-title')).toBe('Ready');
-    const opened = browser.context.waitForEvent('page');
-    await popup.click('#open-connection');
-    const options = await opened;
+    const options = await browser.openOptions();
+    const setup = await openSetupFromOptions(options);
+    await expect(setup.locator('#full-status-title')).toHaveText('Ready');
+    await setup.locator('#open-connection').click();
     await options.waitForURL(`chrome-extension://${browser.extensionId}/options.html#connection`);
     await expect(options.locator('#delivery-status')).toHaveText('Connected');
     await options.locator('#open-dashboard').click();
     await expect.poll(() => desktop.pages).toContain('/');
     expect(options.isClosed()).toBe(false);
-    const reopened = await browser.openStatusPage();
-    await reopened.click('#open-connection');
+    await setup.bringToFront();
+    await setup.locator('#open-connection').click();
+    await expect.poll(() => options.evaluate(() => document.hasFocus())).toBe(true);
     await expect.poll(() => browser.context.pages().filter((page) => page.url().includes('/options.html')).length).toBe(1);
   } finally { await browser.close(); }
 });
@@ -369,10 +358,11 @@ test('Full disclosure stays in the setup tab while a legal document is reviewed'
   const browser = await launchBrowser();
   try {
     await browser.set({ mode: 'preview', paired: false });
-    const popup = await browser.openStatusPage();
-    await expect.poll(() => popup.visible('#preview-metrics')).toBe(true);
-    expect(await popup.visible('#full-disclosure')).toBe(false);
-    const setup = await setupFrom(browser, popup);
+    const options = await browser.openOptions();
+    const setup = await openSetupFromOptions(options);
+    await expect(setup.locator('#preview-metrics')).toBeVisible();
+    await expect(setup.locator('#full-disclosure')).toBeHidden();
+    await setup.locator('#journey-primary').click();
     await expect(setup.locator('#desktop-entry')).toBeVisible();
     expect((await browser.state()).mode).toBe('preview');
     await admitSyntheticBrowserAccess(setup);
@@ -383,8 +373,9 @@ test('Full disclosure stays in the setup tab while a legal document is reviewed'
     expect(setup.isClosed()).toBe(false);
     await setup.bringToFront();
     await expect(setup.locator('#enable-full')).toBeVisible();
-    const reopened = await browser.openStatusPage();
-    await reopened.click('#journey-primary');
+    await options.bringToFront();
+    expect(await openSetupFromOptions(options)).toBe(setup);
+    await expect(setup.locator('#full-disclosure')).toBeVisible();
     await expect.poll(() => browser.context.pages().filter((page) => page.url().includes('/setup.html')).length).toBe(1);
     expect((await browser.state()).mode).toBe('preview');
     expect(desktop.requests).toBe(0);
@@ -394,15 +385,14 @@ test('Full disclosure stays in the setup tab while a legal document is reviewed'
 test('companion client pairs only after an explicit command and recovers from the desktop not being ready', async () => {
   const browser = await launchBrowser();
   try {
-    const popup = await browser.openStatusPage();
-    const setup = await setupFrom(browser, popup);
-    await expect(setup.locator('#pair-companion')).toBeHidden();
+    const setup = await openComparison(browser);
+    await expect(setup.locator('#desktop-comparison-code')).toBeHidden();
     expect(desktop.requests).toBe(0);
-    await sendPairingCommand(setup);
+    await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).state).toBe('desktop_not_ready');
     expect(desktop.refusals).toBe(1);
     desktop.pairingWindowOpen = true;
-    await sendPairingCommand(setup);
+    await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
     await expect(setup.locator('#desktop-entry')).toBeVisible();
     expect(desktop.requests).toBe(2);
@@ -413,14 +403,14 @@ test('companion client ownership survives focus and observer closure; owner clos
   const browser = await launchBrowser();
   try {
     desktop.pairingWindowOpen = true;
-    const popup = await browser.openStatusPage();
-    const setup = await setupFrom(browser, popup);
-    await sendPairingCommand(setup);
+    const setup = await openComparison(browser);
+    await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
-    const observer = await browser.openStatusPage();
-    await expect.poll(() => observer.text('#journey-title')).toBe('Confirm connection');
-    await expect.poll(() => observer.text('#journey-primary')).toBe('Continue in the desktop app');
-    expect(await observer.visible('#pairing-code')).toBe(false);
+    await expect(setup.locator('#desktop-comparison-code')).toHaveText('483 217');
+    const observer = await browser.openOptions();
+    await observer.locator('#open-connection-details').click();
+    await expect(observer.locator('#open-code-comparison')).toBeHidden();
+    await expect(observer.locator('body')).not.toContainText('483 217');
     await observer.close();
     const other = await browser.context.newPage(); await other.goto('about:blank'); await other.bringToFront();
     expect((await browser.state()).cancelled).toBe(0);
@@ -429,9 +419,8 @@ test('companion client ownership survives focus and observer closure; owner clos
     await expect.poll(async () => (await browser.state()).cancelled).toBe(1);
     await expect.poll(() => desktop.abandoned).toBe(1);
     expect(desktop.results).toBe(0);
-    const reopened = await browser.openStatusPage();
-    const freshSetup = await setupFrom(browser, reopened);
-    await expect(freshSetup.locator('#pairing-code')).toBeHidden();
+    const freshSetup = await openComparison(browser);
+    await expect(freshSetup.locator('#desktop-comparison-code')).toBeHidden();
     expect(desktop.requests).toBe(1);
   } finally { await browser.close(); }
 });
@@ -440,21 +429,21 @@ test('companion client confirmation preserves setup and readiness comes from the
   const browser = await launchBrowser();
   try {
     desktop.pairingWindowOpen = true;
-    const popup = await browser.openStatusPage();
-    const setup = await setupFrom(browser, popup);
-    await sendPairingCommand(setup);
+    const setup = await openComparison(browser);
+    await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
     expect((await browser.state()).readinessRequests).toBe(0);
     desktop.confirm();
     await expect.poll(async () => (await browser.pairing()).state).toBe('paired');
-    await expect(setup.locator('#pairing-code')).toBeHidden();
+    await expect(setup.locator('#desktop-comparison-code')).toBeHidden();
     await expect(setup.locator('#desktop-entry')).toBeVisible();
     await expect.poll(async () => (await browser.state()).readinessRequests).toBeGreaterThan(0);
     expect(setup.isClosed()).toBe(false);
     expect(await browser.state()).toMatchObject({ paired: true, cancelled: 0 });
-    const reopened = await browser.openStatusPage();
-    await expect.poll(() => reopened.text('#journey-title')).toBe('Ready');
-    await expect.poll(() => reopened.text('#analysis-status')).toBe('Ready');
-    expect(await reopened.visible('#pair-companion')).toBe(false);
+    const reopened = await browser.openOptions();
+    await expect(setup.locator('#full-status-title')).toHaveText('Ready');
+    await expect(reopened.locator('#analysis-status')).toHaveText('Ready');
+    await reopened.locator('#open-connection-details').click();
+    await expect(reopened.locator('#open-code-comparison')).toBeHidden();
   } finally { await browser.close(); }
 });

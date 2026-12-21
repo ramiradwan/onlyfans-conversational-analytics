@@ -8,7 +8,7 @@ import {
   completePreModeLegalActions,
   configureSyntheticLegalBindings,
   enablePreviewAnalytics,
-  openPopup,
+  openSetup,
   upgradePreviewToFull,
 } from '../lib/consent-ui.mjs';
 import {
@@ -46,13 +46,13 @@ test('runtime Legal flow proves Preview activation then distinct Full upgrade ev
     context = await launchExtensionBrowser(browserProfile);
     const worker = await extensionWorker(context);
     const actualExtensionId = extensionId(worker);
-    const popup = await openPopup(context, actualExtensionId, pageErrors);
+    const setup = await openSetup(context, actualExtensionId, pageErrors);
 
     await test.step('Terms → risk → Activate Software → Preview', async () => {
-      await configureSyntheticLegalBindings(worker, popup);
-      await completePreModeLegalActions(popup);
-      await enablePreviewAnalytics(context, popup, worker);
-      await expect(popup.locator('#mode-label')).toHaveText('Preview on');
+      await configureSyntheticLegalBindings(worker, setup);
+      await completePreModeLegalActions(setup);
+      await enablePreviewAnalytics(context, setup, worker);
+      await expect(setup.locator('#mode-label')).toHaveText('Preview on');
     });
 
     const auditAfterPreview = await legalAudit(worker);
@@ -68,8 +68,8 @@ test('runtime Legal flow proves Preview activation then distinct Full upgrade ev
     const previewRecordBeforeUpgrade = structuredClone(previewModes[0]);
 
     await test.step('Preview → accepted Full disclosure → Enable Full analytics', async () => {
-      await upgradePreviewToFull(context, popup, worker);
-      await expect(popup.locator('#mode-label')).toHaveText('Full setup in progress');
+      await upgradePreviewToFull(context, setup, worker);
+      await expect(setup.locator('#mode-label')).toHaveText('Full setup in progress');
     });
 
     const auditAfterUpgrade = await legalAudit(worker);

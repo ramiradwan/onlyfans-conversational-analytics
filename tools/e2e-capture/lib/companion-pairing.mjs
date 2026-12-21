@@ -8,7 +8,7 @@ import {
 } from '../../../extension/transport/provisioning-identity.mts';
 import { BRAIN_ORIGIN } from './brain.mjs';
 import { openCompanionPairing, readCompanionPairingStatus, confirmCompanionPairing } from './brain-probe-base.mjs';
-import { openPopup, openSetup } from './consent-ui.mjs';
+import { openSetup } from './consent-ui.mjs';
 import { observeProductTabReloads } from './extension-browser.mjs';
 import { EXTENSION_DIST, PRODUCT_ROOT } from './paths.mjs';
 
@@ -218,9 +218,7 @@ export async function pairCompanionForCapture(context) {
   const productReloads = await observeProductTabReloads(worker);
   const identity = await establishPairingIdentity(context, worker, config.CREATOR_ID);
   const documentId = await identity.page.evaluate(() => globalThis.__OFCA_E2E_DOCUMENT__);
-  const popup = context.pages().find(page => page.url() === `chrome-extension://${config.EXTENSION_ID}/popup.html`)
-    ?? await openPopup(context, config.EXTENSION_ID, []);
-  const setup = await openSetup(popup);
+  const setup = await openSetup(context, config.EXTENSION_ID, []);
   let routeRemoved = false;
   try {
     const opened = await openCompanionPairing(context);

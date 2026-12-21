@@ -17,7 +17,7 @@ import {
   readBrainSummary,
   pairCompanionForCapture,
 } from '../lib/brain-probe.mjs';
-import { connectFullAnalytics, openPopup } from '../lib/consent-ui.mjs';
+import { connectFullAnalytics, openOptions, openSetup } from '../lib/consent-ui.mjs';
 import {
   contentBridgeIsActive,
   extensionId,
@@ -210,10 +210,10 @@ test('first captured activity becomes visible before history is complete', async
     brain = new BrainProcess({ authDatabasePath, ...paths, extensionId: actualExtensionId });
     await brain.start();
     const listenerReady = elapsed();
-    const popup = await openPopup(context, actualExtensionId, pageErrors);
-    await connectFullAnalytics(context, popup, worker);
+    const setup = await openSetup(context, actualExtensionId, pageErrors);
+    await connectFullAnalytics(context, setup, worker);
     await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('identity');
-    await popup.close();
+    await setup.close();
     const bindingPage = context.pages()[0] ?? await context.newPage();
     await establishBrowserWebAuthnSession(bindingPage, authDatabasePath);
     let pairing;
@@ -326,12 +326,12 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       });
       await brain.start();
 
-      const popup = await openPopup(context, actualExtensionId, pageErrors);
-      await connectFullAnalytics(context, popup, worker);
+      const setup = await openSetup(context, actualExtensionId, pageErrors);
+      await connectFullAnalytics(context, setup, worker);
       await expect.poll(async () => (await extensionState(worker)).capturePhase, {
         message: 'Granting both origins did not move capture into the identity phase.',
       }).toBe('identity');
-      await popup.close();
+      await setup.close();
 
       const bindingPage = context.pages()[0] ?? await context.newPage();
       await establishBrowserWebAuthnSession(bindingPage, authDatabasePath);
@@ -646,7 +646,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       let statusPolls = 0;
       let lastStatusPollAt = null;
       let popupClosedAt = null;
-      const recoveryPopup = await openPopup(context, extensionId(worker), pageErrors);
+      const recoveryOptions = await openOptions(context, extensionId(worker), pageErrors);
       try {
         await verifyStableConnection({
           initialConnection, expect, playwrightExpect, context, worker, extensionState,
@@ -657,12 +657,12 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
               await expect.poll(async () => {
                 statusPolls++;
                 lastStatusPollAt = Date.now();
-                await recoveryPopup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
+                await recoveryOptions.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' }));
                 return worker.evaluate(async () => (await chrome.storage.local.get(['companion_recovery_v1']))
                   .companion_recovery_v1?.attempts);
               }, { timeout: 75_000, intervals: [1_000] }).toBe(0);
             } finally {
-              await recoveryPopup.close();
+              await recoveryOptions.close();
               popupClosedAt = Date.now();
             }
             return readBrainSummary(context);

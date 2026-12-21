@@ -11,7 +11,7 @@ import {
   acceptNativeHostPermissionPrompt,
   connectFullAnalytics,
   openManageExtension,
-  openPopup,
+  openSetup,
 } from '../lib/consent-ui.mjs';
 import { extensionId, extensionWorker, launchExtensionBrowser,
   terminateExtensionWorker } from '../lib/extension-browser.mjs';
@@ -38,14 +38,14 @@ import { agentRuntime, consentController } from './production-background.mjs';
 `);
 }
 
-async function grantHistoryPermission(context, popup, worker) {
+async function grantHistoryPermission(context, setup, worker) {
   const granted = await worker.evaluate(async (origin) => chrome.permissions.contains({
     permissions: ['webRequest'],
     origins: [origin],
   }), ONLYFANS_ORIGIN_PATTERN);
   if (granted) return;
 
-  const options = await openManageExtension(popup);
+  const options = await openManageExtension(setup);
   await expect(options.getByRole('button', { name: 'Allow browser access' })).toBeVisible();
   await options.getByRole('button', { name: 'Allow browser access' }).click();
   const hasPermission = () => worker.evaluate(async (origin) => chrome.permissions.contains({
@@ -131,8 +131,8 @@ for (const enabled of [true, false]) {
         projectionDatabasePath: path.join(root, 'projections.sqlite3'), extensionId: id,
         environmentOverrides: { CATCHUP_ENABLED: String(enabled), CATCHUP_GRANT_MIN_INTERVAL_MINUTES: '1' } });
       await brain.start();
-      const popup = await openPopup(context, id, []);
-      await connectFullAnalytics(context, popup, worker);
+      const setup = await openSetup(context, id, []);
+      await connectFullAnalytics(context, setup, worker);
       for (const page of context.pages()) if (page.url().startsWith('chrome-extension://')) await page.close();
       const bridge = context.pages()[0] ?? await context.newPage();
       await establishBrowserWebAuthnSession(bridge, auth);
@@ -154,9 +154,9 @@ for (const enabled of [true, false]) {
       let page = await reopen();
       await withCatchupDiagnostics(async () => {
         expect(await enableHistory(bridge)).toBe(200);
-        const historyPopup = await openPopup(context, id, []);
-        await grantHistoryPermission(context, historyPopup, worker);
-        await historyPopup.close();
+        const historySetup = await openSetup(context, id, []);
+        await grantHistoryPermission(context, historySetup, worker);
+        await historySetup.close();
       }, { summary, platform, context, brain, failureContext: 'capture' });
       await poll(async () => (await summary()).coverage.status, 'complete', 60_000, 'initial_history');
       if (enabled) await poll(async () => (await summary()).catchupFreshness?.status, 'current');

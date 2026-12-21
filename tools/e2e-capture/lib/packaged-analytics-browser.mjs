@@ -4,7 +4,7 @@ import {
   chats, seedMessage, appendedMessage, editedMessages, historicalMessages, interleavedMessage,
 } from './packaged-analytics-fixture.mjs';
 
-let context, bridge, platform, worker, popup, input;
+let context, bridge, platform, worker, optionsPage, input;
 let messages = new Map();
 let selectedPage = [];
 
@@ -73,15 +73,20 @@ async function start(config) {
   platform = await context.newPage();
   await platform.goto(input.platform_origin, { waitUntil: 'domcontentloaded' });
   await read(input.identity_path);
-  popup = await context.newPage();
-  await popup.goto(new URL('popup.html', worker.url()).href);
-  const status = await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
-  if (status?.ok !== true || status.status?.consent?.mode !== 'full') {
+  optionsPage = await context.newPage();
+  await optionsPage.goto(new URL('options.html', worker.url()).href);
+  const status = await readExtensionStatus();
+  if (status?.consent?.mode !== 'full') {
     throw new Error('packaged_full_consent_unavailable');
   }
   if (!input.seeded_size) await read(input.conversations_path);
   return { authenticated: true, agent_extension_id: new URL(worker.url()).hostname,
     node_version: process.version, browser_version: context.browser()?.version() ?? null };
+}
+
+async function readExtensionStatus() {
+  const reply = await optionsPage.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' }));
+  return reply?.ok === true ? reply.result?.status : undefined;
 }
 
 async function read(path) {
@@ -169,8 +174,8 @@ async function command(request) {
     { route: '/api/v1/insights/questions', body: request.plan });
   if (action === 'capture_control') return changeCollection(request.control);
   if (action === 'capture_status') {
-    const result = await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'ofca.ui.status' }));
-    return { mode: result?.status?.consent?.mode, pending_entries: result?.status?.delivery?.pending_entries };
+    const status = await readExtensionStatus();
+    return { mode: status?.consent?.mode, pending_entries: status?.delivery?.pending_entries };
   }
   if (action === 'rebuild') return bridge.evaluate(csrfRequest,
     { route: '/api/v1/insights/rebuild', body: {} });
