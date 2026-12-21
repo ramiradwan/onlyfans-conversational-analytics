@@ -6,6 +6,7 @@ from typing import Callable
 
 import pytest
 
+from app.analytics.source_tokens import SourceTokens
 from app.analytics.identity import CanonicalIdentity, canonical_identity
 from app.analytics.opaque_refs import account_ref
 from app.analytics.ownership import capability_digest, current_build_owner
@@ -63,13 +64,14 @@ def activation_case(request, tmp_path: Path) -> ActivationCase:
                    creator_account_id,canonical_revision,view_revision,data_revision,updated_at
                ) VALUES ('account-a',0,0,0,'2026-07-19T00:00:00+00:00')"""
         )
+        initial = SourceTokens().token(connection, "account-a").identity
 
     def advance() -> CanonicalIdentity:
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE account_heads SET canonical_revision=1 WHERE creator_account_id='account-a'"
             )
-        return advanced
+            return SourceTokens().token(connection, "account-a").identity
 
     def reopen() -> ProjectionActivationRepository:
         reopened = CanonicalSQLite(path)

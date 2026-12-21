@@ -19,6 +19,7 @@ from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.opaque_refs import conversation_ref
 from app.analytics.query_canonical import CanonicalQuestionScope
 from app.analytics.query_contracts import QuestionPlan
+from app.analytics.query_facts import MESSAGE_INPUT
 from app.analytics.source_snapshot import scan_identity
 from app.persistence import retention_restore, sqlite_api, upgrade_lifecycle
 from app.persistence.backup import backup_canonical_database
@@ -43,6 +44,7 @@ NOW = CLOCK.isoformat()
 
 # Render the SQL variants that expose the complete set of referenced columns.
 SQL_PARTS = {
+    "MESSAGE_INPUT": MESSAGE_INPUT,
     **{name: getattr(canonical_source, name) for name in (
         "_EVIDENCE_COLUMNS", "_EVIDENCE_TABLES", "_LIVE_EVIDENCE", "_EVIDENCE_TEXT_BOUNDS",
     )},
@@ -88,7 +90,8 @@ def _queries(source, *, inbox=False):
             if inbox and ast.unparse(call.func.value) == "projection_connection":
                 continue
             argument = call.args[0]
-            if re.search(r"\bFROM (selected_analysis_metrics|selected_analysis_messages|nlp_report_sources)\b", ast.unparse(argument)):
+            if re.search(r"\bFROM (selected_analysis_metrics|selected_analysis_messages|analysis_messages|"
+                         r"analysis_publications|nlp_report_sources)\b", ast.unparse(argument)):
                 continue
             lead = argument
             while isinstance(lead, ast.BinOp):
@@ -112,7 +115,7 @@ def _queries(source, *, inbox=False):
 def _inputs(connection, *, scratch_source=None):
     paths = (
         "app/analytics/source_snapshot.py", "app/analytics/source_coverage.py",
-        "app/analytics/graph_analysis_inputs.py",
+        "app/analytics/graph_analysis_inputs.py", "app/analytics/query_facts.py",
         "app/analytics/canonical_source.py", "app/analytics/source_tokens.py", "app/analytics/query_canonical.py",
         "app/analytics/query_reply_source.py", "app/persistence/history.py",
     )

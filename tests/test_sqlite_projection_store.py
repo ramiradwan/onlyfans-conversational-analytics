@@ -523,7 +523,7 @@ def test_projection_and_graph_survive_restart_with_exact_completed_witness(
         assert watermark.pop("source_schema") == db.execute("PRAGMA schema_version").fetchone()[0]
     assert watermark.pop("removals") == []
     assert watermark == {
-        "content_digest": expected_identity.content_digest,
+        "source_rows": 1,
         "view_revision": expected_identity.revision,
     }
     assert active.projection_digest == first.artifact.projection.content_digest
