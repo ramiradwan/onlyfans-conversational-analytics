@@ -7,29 +7,33 @@ import {
   UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
   LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE,
 } from '../contracts/browser.mts';
-// Packaged UI admission and navigation. These checks do not authorize capture.
-const PAGES = Object.freeze(['popup', 'setup', 'options']);
+import { hasExactKeys, isRecord, oneOf } from '../contracts/values.mts';
+import { SerialExecutor } from './operation-scope.mts';
 
-export function uiSurface(sender, chromeApi) {
+// Packaged UI admission and navigation. These checks do not authorize capture.
+const PAGES = ['setup', 'options'] as const;
+
+export function uiSurface(sender: chrome.runtime.MessageSender | undefined, chromeApi: typeof chrome) {
   if (sender?.id !== chromeApi.runtime.id || typeof sender.url !== 'string'
     || (sender.frameId !== undefined && sender.frameId !== 0)) return null;
+  const url = sender.url;
   return PAGES.find((page) => {
     const base = chromeApi.runtime.getURL(`${page}.html`);
-    return sender.url === base || sender.url.startsWith(`${base}#`);
+    return url === base || url.startsWith(`${base}#`);
   }) ?? null;
 }
 
-export function allowsUiMessage(sender, message, chromeApi) {
+export function allowsUiMessage(sender: chrome.runtime.MessageSender, message: unknown, chromeApi: typeof chrome) {
   const surface = uiSurface(sender, chromeApi);
-  if (!surface) return false;
-  if (message?.type === UI_HISTORY_CHOICE_MESSAGE_TYPE) return surface === 'options';
-  if (message?.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE || message?.type === UI_CLEAR_PREVIEW_MESSAGE_TYPE) {
+  if (!surface || !isRecord(message)) return false;
+  if (message.type === UI_HISTORY_CHOICE_MESSAGE_TYPE) return surface === 'options';
+  if (message.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE || message.type === UI_CLEAR_PREVIEW_MESSAGE_TYPE) {
     return surface === 'options';
   }
-  if (typeof message?.type === 'string' && message.type.startsWith('ofca.legal-activation.')
+  if (typeof message.type === 'string' && message.type.startsWith('ofca.legal-activation.')
     && message.type !== LEGAL_ACTIVATION_STATUS_MESSAGE_TYPE) return surface === 'setup';
-  if (message?.type === UI_TRANSITION_MESSAGE_TYPE) {
-    if (surface === 'popup') return ['pause', 'resume'].includes(message.mode);
+  if (message.type === UI_TRANSITION_MESSAGE_TYPE) {
+    if (message.mode === 'pause' || message.mode === 'resume') return surface === 'setup';
     if (message.mode === 'revoked') return surface === 'options';
   }
   return true;
@@ -39,10 +43,18 @@ export const DESKTOP_HANDOFF_STORAGE_KEY = 'desktop_handoff_v1';
 const SECTIONS = Object.freeze({ setup: ['', 'full', 'desktop'], options: ['', 'connection', 'data', 'history'] });
 const WINDOW_SIZE = Object.freeze({ width: 480, height: 760 });
 
-async function centredOn(chromeApi, windowId) {
+export interface SurfaceRequest {
+  surface: string;
+  section?: string;
+  presentation?: string;
+  anchorTab?: { id: number; windowId: number } | null;
+}
+
+async function centredOn(chromeApi: typeof chrome, windowId: number) {
   try {
     const anchor = await chromeApi.windows.get(windowId);
-    if (![anchor.left, anchor.top, anchor.width, anchor.height].every(Number.isInteger)) return {};
+    const valid = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value);
+    if (!valid(anchor.left) || !valid(anchor.top) || !valid(anchor.width) || !valid(anchor.height)) return {};
     return {
       left: Math.max(0, anchor.left + Math.round((anchor.width - WINDOW_SIZE.width) / 2)),
       top: Math.max(0, anchor.top + Math.round((anchor.height - WINDOW_SIZE.height) / 2)),
@@ -51,8 +63,10 @@ async function centredOn(chromeApi, windowId) {
 }
 
 // Reuse an existing page. Only windows created here acquire completion ownership.
-export async function openSurfacePage(chromeApi, { surface, section = '', presentation = 'tab', anchorTab = null }) {
-  if (!Object.hasOwn(SECTIONS, surface) || !SECTIONS[surface].includes(section)) throw new Error('page_unavailable');
+export async function openSurfacePage(
+  chromeApi: typeof chrome, { surface, section = '', presentation = 'tab', anchorTab = null }: SurfaceRequest,
+) {
+  if (!oneOf(surface, PAGES) || !SECTIONS[surface].includes(section)) throw new Error('page_unavailable');
   const base = chromeApi.runtime.getURL(`${surface}.html`);
   const url = base + (section ? `#${section}` : '');
   if (presentation === 'window' && anchorTab !== null) {
@@ -66,8 +80,8 @@ export async function openSurfacePage(chromeApi, { surface, section = '', presen
   if (existing) {
     await chromeApi.tabs.update(existing.tabId, { active: true, ...(section ? { url } : {}) });
     if (presentation === 'window' && section) {
-      const saved = (await chromeApi.storage.session.get?.([DESKTOP_HANDOFF_WINDOW_KEY]))?.[DESKTOP_HANDOFF_WINDOW_KEY];
-      if (saved?.window_id === existing.windowId && saved.url === existing.documentUrl) {
+      const saved: unknown = (await chromeApi.storage.session.get?.([DESKTOP_HANDOFF_WINDOW_KEY]))?.[DESKTOP_HANDOFF_WINDOW_KEY];
+      if (isRecord(saved) && saved.window_id === existing.windowId && saved.url === existing.documentUrl) {
         await chromeApi.storage.session.set({ [DESKTOP_HANDOFF_WINDOW_KEY]: { window_id: existing.windowId, url } });
       }
     }
@@ -77,7 +91,7 @@ export async function openSurfacePage(chromeApi, { surface, section = '', presen
       url, type: 'popup', focused: true, ...WINDOW_SIZE,
       ...(anchorTab ? await centredOn(chromeApi, anchorTab.windowId) : {}),
     });
-    if (Number.isInteger(opened?.id)) await chromeApi.storage.session.set({
+    if (opened && Number.isInteger(opened.id)) await chromeApi.storage.session.set({
       [DESKTOP_HANDOFF_WINDOW_KEY]: { window_id: opened.id, url },
     });
   } else {
@@ -87,24 +101,18 @@ export async function openSurfacePage(chromeApi, { surface, section = '', presen
 
 // One worker serializes opens from all extension pages and the desktop port.
 export function createSurfaceOpener(chromeApi = globalThis.chrome) {
-  let queue = Promise.resolve();
-  return (request) => {
-    const operation = queue.then(() => openSurfacePage(chromeApi, request));
-    queue = operation.catch(() => undefined);
-    return operation;
-  };
+  const queue = new SerialExecutor();
+  return (request: SurfaceRequest) => queue.run(() => openSurfacePage(chromeApi, request));
 }
 
-export function registerSurfaceNavigation(chromeApi = globalThis.chrome, open = createSurfaceOpener(chromeApi)) {
-  chromeApi.runtime.onMessage.addListener((message, sender, reply) => {
-    if (message?.type !== UI_OPEN_SURFACE_MESSAGE_TYPE || !uiSurface(sender, chromeApi)) return false;
-    const requestedFull = Object.keys(message).sort().join(',') === 'requestedFull,section,surface,type'
-      && message.requestedFull === true && message.surface === 'setup' && message.section === 'full'
-      && uiSurface(sender, chromeApi) === 'popup';
-    if (!requestedFull && Object.keys(message).sort().join(',') !== 'section,surface,type'
-      || !['setup', 'options'].includes(message.surface)
-      || !(message.surface === 'setup' ? ['', 'full'] : ['', 'connection', 'data']).includes(message.section)) return false;
-    void open({ surface: message.surface, section: message.section, ...(requestedFull ? { requestedFull: true } : {}) })
+export function registerSurfaceNavigation(chromeApi = globalThis.chrome,
+  open: (request: SurfaceRequest) => Promise<unknown> = createSurfaceOpener(chromeApi),
+) {
+  chromeApi.runtime.onMessage.addListener((message: unknown, sender, reply) => {
+    if (!isRecord(message) || message.type !== UI_OPEN_SURFACE_MESSAGE_TYPE || !uiSurface(sender, chromeApi)) return false;
+    if (!hasExactKeys(message, ['type', 'surface', 'section']) || !oneOf(message.surface, PAGES)
+      || !oneOf(message.section, message.surface === 'setup' ? ['', 'full'] : ['', 'connection', 'data'])) return false;
+    void open({ surface: message.surface, section: message.section })
       .then(() => reply({ ok: true }), () => reply({ ok: false, code: 'page_unavailable' }));
     return true;
   });

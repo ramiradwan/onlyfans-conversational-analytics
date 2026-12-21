@@ -4,9 +4,9 @@ import { OBSERVER_REGIONS, collectObserverDiagnostics, validateObserverDiagnosti
 import { observeRegions, readWatcher } from './shift-watcher.mjs';
 import { failureSummary } from './failure-summary.mjs';
 
-const missing = { code: 'required_region_missing_at_first_surface', phase: 'first_surface', region: 'popup-status' };
+const missing = { code: 'required_region_missing_at_first_surface', phase: 'first_surface', region: 'extension-stage' };
 const read = { code: 'observer_read_failed', phase: 'observer_read', region: null };
-const config = { view: 'popup' };
+const config = { view: 'setup' };
 const canary = 'PRIVATE-cookie-account=https://private.example.test/';
 
 test('the actual first-surface assertion produces only registered diagnostic regions', t => {
@@ -24,33 +24,33 @@ test('the actual first-surface assertion produces only registered diagnostic reg
     t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
   }
   t.after(() => { delete globalThis.__regionWatcher; delete globalThis.__regionWatchControl; });
-  observeRegions({ requiredRegions: OBSERVER_REGIONS.popup });
+  observeRegions({ requiredRegions: OBSERVER_REGIONS.setup });
   nextFrame();
   const failures = window.__regionWatcher.errors;
-  assert.equal(failures.length, 3);
-  const diagnostics = collectObserverDiagnostics('popup', failures);
-  assert.deepEqual(diagnostics.map(row => row.region), OBSERVER_REGIONS.popup);
+  assert.equal(failures.length, OBSERVER_REGIONS.setup.length);
+  const diagnostics = collectObserverDiagnostics('setup', failures);
+  assert.deepEqual(diagnostics.map(row => row.region), OBSERVER_REGIONS.setup);
   assert(diagnostics.every(row => row.code === missing.code && row.phase === missing.phase));
-  assert.equal(failureSummary([], failures).other, 3);
+  assert.equal(failureSummary([], failures).other, OBSERVER_REGIONS.setup.length);
 });
 
 test('observer read rejection is distinct from initial-region absence without error text', async () => {
   const page = { evaluate: async () => { throw new Error(canary); } };
   let readFailed = false;
   const watcher = await readWatcher(page).catch(error => { readFailed = true; return { failures: [error.message] }; });
-  assert.deepEqual(collectObserverDiagnostics('popup', watcher.failures, readFailed), [read]);
-  assert.deepEqual(collectObserverDiagnostics('popup', ['popup-status: missing on first surface frame']), [missing]);
+  assert.deepEqual(collectObserverDiagnostics('setup', watcher.failures, readFailed), [read]);
+  assert.deepEqual(collectObserverDiagnostics('setup', ['extension-stage: missing on first surface frame']), [missing]);
   assert.equal(failureSummary([], watcher.failures).other, 1);
-  assert(!JSON.stringify(collectObserverDiagnostics('popup', watcher.failures, readFailed)).includes(canary));
+  assert(!JSON.stringify(collectObserverDiagnostics('setup', watcher.failures, readFailed)).includes(canary));
 });
 
 test('unknown values stay classified failures without exposing arbitrary prefixes or objects', () => {
   const failures = [canary, `${canary}: missing on first surface frame`, { private: canary }, null];
-  assert.deepEqual(collectObserverDiagnostics('popup', failures), [
+  assert.deepEqual(collectObserverDiagnostics('setup', failures), [
     { code: 'observer_unclassified', phase: 'observer_inspection', region: null },
   ]);
   assert.equal(failureSummary([], failures).other, 4);
-  assert.deepEqual(collectObserverDiagnostics('popup', []), []);
+  assert.deepEqual(collectObserverDiagnostics('setup', []), []);
   assert.throws(() => collectObserverDiagnostics(canary, failures), /invalid_observer_diagnostics/);
 });
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as presentation from '../ui/presentation.mjs';
-import { openCreatorAccount } from '../ui/actions.mjs';
+import * as presentation from '../ui/presentation.mts';
+import { openCreatorAccount } from '../runtime/creator-navigation.mts';
 
 const model = () => ({ status: { consent: { mode: 'full' }, phase: 'full', reload_required: false,
   delivery: { transport_state: 'authenticated' } }, pairing: { state: 'paired' }, desktopRuntimeReachable: true,
@@ -41,7 +41,8 @@ test('desktop control applies to Full, not Preview, and requires a live control 
   ]) {
     const value = model();
     value.status.consent = { mode, resume_mode: resumeMode };
-    value.pairing.desktop_control = channel;
+    value.status.capture_control_owner = channel ? 'desktop' : 'offline';
+    value.pairing.desktop_control = !channel; // a stale port cannot authorize a transition
     assert.equal(presentation.desktopOwnsCapture(value), expected);
   }
 });

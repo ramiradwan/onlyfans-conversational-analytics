@@ -315,14 +315,11 @@ export function observeRegions({ requiredRegions = [], taskTransitions = false, 
         state.startedAt = performance.now();
         for (const id of requiredRegions) if (!ids.has(id)) state.errors.push(`${id}: missing on first surface frame`);
       }
-      // The popup's task is the set of sections it shows.
       const task = taskTransitions === 'provisioning'
         ? document.querySelector('.provisioning-stage')?.dataset.complete === 'true' ? 'finalization-complete'
           : document.querySelector('.provisioning-stage .step[aria-current="step"]')?.dataset.step ?? null
-        : taskTransitions === 'popup'
-          ? [...document.querySelectorAll('.popup-content > [data-region-content] > *')].filter(visible).map(node => node.id || node.dataset.reservedRegion).join(' ')
-          : taskTransitions === 'passkey'
-            ? document.querySelector('[data-passkey-task]')?.dataset.passkeyTask ?? null
+        : taskTransitions === 'passkey'
+          ? document.querySelector('[data-passkey-task]')?.dataset.passkeyTask ?? null
           : taskTransitions === 'dashboard'
             ? (() => {
               const dashboard = document.querySelector('[data-dashboard-task]');

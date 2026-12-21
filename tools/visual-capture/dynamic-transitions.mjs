@@ -22,12 +22,11 @@ export const REQUIRED_STATES = {
   settings: ['loading', 'control:pending', 'control:9999', 'control:10000', 'control:authoritative', 'disconnect:cancel', 'archive:invalid', 'delete:error', 'redemption:success:readiness', 'redemption:network:readiness', 'export:success:response', 'pairing:expired', 'pairing:confirmed:result'],
   graph: ['loading', 'pending:current', 'current:pending', 'current:unavailable', 'current:degraded'],
   passkey: ['loading', 'Sign in with passkey:NotAllowedError:pending', 'Set up a passkey:NotAllowedError:pending'],
-  popup: ['unknown:phase', 'unknown:pairing', 'unknown:commercial', 'preview-counts:null'],
-  setup: ['unknown:phase', 'unknown:pairing', 'unknown:commercial'],
+  setup: ['off:preview', 'off:desktop_controlled', 'unknown:phase', 'unknown:pairing', 'unknown:commercial', 'preview-counts:null'],
   options: ['unknown:phase', 'unknown:pairing', 'unknown:commercial'],
   'production-boot': ['delayed-renderer-and-fonts', 'request-error:Sign in with passkey', 'request-error:Create passkey', 'session-status-unavailable'],
 };
-const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 18, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 269, passkey: 17, graph: 9, popup: 22, setup: 68, options: 16, 'production-boot': 4 };
+const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 18, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 269, passkey: 17, graph: 9, setup: 84, options: 16, 'production-boot': 4 };
 export function validateInventory(reports, expected = DYNAMIC_VIEWS) {
   for (const report of reports) {
     assert(DYNAMIC_VIEWS.includes(report.view), `Unknown captured view: ${report.view}`);
@@ -45,7 +44,7 @@ const stable = (page) => page.evaluate(() => new Promise((resolve) => requestAni
 
 async function prepare(page, { fontScale, mode, view, nativeTimeline }) {
   const taskTransitions = ['passkey', 'production-boot'].includes(view) ? 'passkey'
-    : view === 'home' ? 'dashboard' : view === 'popup' ? 'popup' : view === 'setup';
+    : view === 'home' ? 'dashboard' : view === 'setup';
   await installWatcher(page, { requiredRegions: REQUIRED_REGIONS[view], taskTransitions, nativeTimeline });
   await page.addInitScript(({ fontScale, mode }) => {
     localStorage.setItem('mui-mode', mode);
@@ -183,7 +182,7 @@ async function driveSurface(page, surface, step) {
     }
   }
   for (const field of ['phase', 'pairing', 'commercial']) await step(`unknown:${field}`, () => page.evaluate(({ field, value, initial }) => window.__surfaceFixture.change({ ...initial, [field]: value }, true), { field, value: unseen, initial }));
-  for (const value of [null, 0, Number.MAX_SAFE_INTEGER]) await step(`preview-counts:${value ?? 'null'}`, () => page.evaluate(({ value, initial }) => window.__surfaceFixture.change({ ...initial, preview: Object.fromEntries(['message_observations', 'chat_observations', 'inbound_observations', 'outbound_observations'].map((key) => [key, value])) }, true), { value, initial }));
+  for (const value of [null, 0, Number.MAX_SAFE_INTEGER]) await step(`preview-counts:${value ?? 'null'}`, () => page.evaluate(({ value, initial }) => window.__surfaceFixture.change({ ...initial, preview: Object.fromEntries(['message_observations', 'chat_observations', 'inbound_observations', 'outbound_observations'].map((key) => [key, value])) }, true), { value, initial: surface === 'setup' ? SURFACE_STATES.preview : initial }));
 }
 
 async function driveProduction(page, step) {
@@ -240,7 +239,7 @@ export async function captureDynamicTransitions(browser, base, outDir, only = DY
   const reports = [];
   const cases = dynamicCases(only, focused);
   await runCaptureJobs(cases, async ({ view, width, mode, fontScale, motion }) => {
-      const viewport = { width, height: view === 'popup' || width === 1366 ? 600 : width === 480 ? 760 : width === 390 ? 844 : 900 };
+      const viewport = { width, height: width === 320 || width === 1366 ? 600 : width === 480 ? 760 : width === 390 ? 844 : 900 };
       const name = [view, width, mode, fontScale, motion].join('-');
       const finish = recorder?.begin(`dynamic-${name}`, { view, width, mode, fontScale, motion });
       const page = await browser.newPage({ viewport, colorScheme: mode, reducedMotion: motion });
@@ -265,7 +264,7 @@ export async function captureDynamicTransitions(browser, base, outDir, only = DY
       const step = (id, action) => observe(id, action, transitions);
       step.fixture = (id, action) => { settingsFixturePolicy(id); return observe(id, action, auxiliary); };
       try {
-        if (['popup', 'setup', 'options'].includes(view)) await driveSurface(page, view, step);
+        if (['setup', 'options'].includes(view)) await driveSurface(page, view, step);
         else if (view === 'production-boot') segments = await driveProduction(page, step);
         else await driveWorkspace(page, view, base, step, mode);
         if (!transitions.length) errors.push('No transitions captured');

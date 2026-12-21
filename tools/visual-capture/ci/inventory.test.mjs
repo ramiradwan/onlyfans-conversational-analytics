@@ -83,7 +83,7 @@ test('only observed starts and terminals enter restricted metadata; private extr
   now = 60_000;
   // Four three-width and six two-width surfaces, each with 2 themes, font
   // scales and motion modes. The retired provisioning surface adds no cases.
-  assert.match(recorder.progress('dynamic'), /elapsed_seconds=60 selected=120 completed=1$/);
+  assert.match(recorder.progress('dynamic'), /elapsed_seconds=60 selected=112 completed=1$/);
   await recorder.writeInventory(directory);
   const receipt = await recorder.finish(directory, { exitCode: 1, phaseTimings: { dynamic: 60 } });
   assert.equal(receipt.complete, false); assert.equal(receipt.cases.length, 2);
@@ -101,15 +101,15 @@ test('receipt provenance must resolve actual HEAD even with an expected revision
 });
 
 test('observer diagnostics retain closed failure metadata without changing case outcome rules', () => {
-  const definition = inventory.cases.find(value => value.kind === 'dynamic' && value.configuration.view === 'popup');
-  const diagnostic = { code: 'required_region_missing_at_first_surface', phase: 'first_surface', region: 'popup-status' };
+  const definition = inventory.cases.find(value => value.kind === 'dynamic' && value.configuration.view === 'setup');
+  const diagnostic = { code: 'required_region_missing_at_first_surface', phase: 'first_surface', region: 'extension-stage' };
   const recorder = new CaptureRecorder({ group: 'dynamic-b', source });
   recorder.begin(definition.id, definition.configuration)({ outcome: 'failed', observations: definition.observations,
     files: definition.files, observerDiagnostics: [diagnostic], error: 'PRIVATE-error' });
   diagnostic.region = 'PRIVATE-mutated';
   const record = recorder.records.get(definition.id);
   assert.equal(record.outcome, 'failed');
-  assert.equal(record.observer_diagnostics[0].region, 'popup-status');
+  assert.equal(record.observer_diagnostics[0].region, 'extension-stage');
   assert(!JSON.stringify(record).includes('PRIVATE'));
   const success = new CaptureRecorder({ group: 'dynamic-b', source });
   success.begin(definition.id, definition.configuration)({ outcome: 'passed', observations: definition.observations, files: definition.files });
@@ -137,7 +137,7 @@ test('candidate v2 preserves all existing case identities, observations and file
     assert(actual.every(value => value.kind === 'dynamic'));
   }
   assert.equal(cases.filter(value => value.group === 'dynamic-a').length, 72);
-  assert.equal(cases.filter(value => value.group === 'dynamic-b').length, 120);
+  assert.equal(cases.filter(value => value.group === 'dynamic-b').length, 112);
   assert.equal(inventoryBytes(), inventoryBytes({ layout: 'visual-v2' }));
   assert.throws(() => generateInventory({ layout: 'unknown' }), /invalid_inventory_layout/);
 });

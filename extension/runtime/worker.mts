@@ -1,16 +1,16 @@
 import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
 import { createWorkerParameterOwner } from './signing-parameters.mts';
-import { openCreatorAccount } from '../ui/actions.mjs';
-import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mjs';
+import { openCreatorAccount } from './creator-navigation.mts';
+import { createSurfaceOpener, registerSurfaceNavigation } from './ui-surfaces.mts';
 import { registerDesktopPort } from './desktop-port.mts';
 import { tabChangeSource } from './tab-change-source.mts';
 import { createBrowserTaskOwner } from './browser-task-owner.mts';
 import { createBrowserAuth } from './browser-auth.mts';
 import { observePopupCreation, observePopupLifecycle, observePopupRemoval, observeSignInStage, stageBegin, stageFlush, stageMark } from './sign-in-timing.mts';
 import { createPairedBrowserTasks } from './paired-browser-tasks.mts';
-import { onboardingHostedOrigin } from './onboarding-release-config.mjs';
-import { registerOnboardingWorkspace } from './onboarding-entry.mjs';
-import { retireSetupTransfer } from './setup-transfer-retirement.mjs';
+import { onboardingHostedOrigin } from './onboarding-release-config.mts';
+import { registerOnboardingWorkspace } from './onboarding-entry.mts';
+import { retireSetupTransfer } from './setup-transfer-retirement.mts';
 import { applyControl, openBrowserControl, createSurfaceReporter } from './browser-surface.mts';
 import { createObserverSigningProvider } from './observer-signer.mts';
 import { createCompanionClient } from './companion-client.mts';
@@ -163,7 +163,7 @@ export function startWorker(variant: WorkerVariant) {
     adapter: chromeAdapter,
     provisioningIdentityBridge,
     previewMetrics,
-    clearLocalData: () => clearExtensionLocalData(),
+    clearLocalData: () => onboarding.clearLocalData(clearExtensionLocalData),
     activeModeAuthorization: legalConsentAuthorization,
     captureScope,
     controlQueue,
@@ -171,6 +171,7 @@ export function startWorker(variant: WorkerVariant) {
     runtimeSummary,
     hasSavedPairing: () => companionClient.hasSavedPairing(),
     isConnected: () => companionClient.connected,
+    captureControlOwner: () => companionClient.captureControlOwner(),
   });
 
   const legalActivationController = new LegalActivationController({
@@ -212,9 +213,9 @@ export function startWorker(variant: WorkerVariant) {
     onForget: () => consentController.reconcile(),
   });
   companionClient.onRevoked(() => consentController.reconcile());
+  const onboarding = registerOnboardingWorkspace({ chromeApi: chrome, consentController, identityBridge: provisioningIdentityBridge });
   void consentController.initialize().catch(() => undefined);
 
-  const onboarding = registerOnboardingWorkspace({ chromeApi: chrome, consentController, identityBridge: provisioningIdentityBridge });
   retireSetupTransfer({ chromeApi: chrome });
   const openLegacySurface = createSurfaceOpener(chrome);
   const openSurface = (request: { surface: string; section?: string; presentation?: string }) => request.surface === 'setup' ? onboarding.open(request) : openLegacySurface(request);

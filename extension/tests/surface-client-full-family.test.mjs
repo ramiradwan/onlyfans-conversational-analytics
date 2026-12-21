@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createSurfaceClient, isFullFamilyStatus } from '../ui/surface-client.mjs';
-import { DESKTOP_LINK_STORAGE_KEY } from '../contracts/browser.mts';
+import { createSurfaceClient, isFullFamilyStatus } from '../ui/surface-client.mts';
+import { canControlCapture, desktopOwnsCapture } from '../ui/presentation.mts';
 
 test('paused Full remains in the desktop-control family after worker replacement', () => {
   assert.equal(isFullFamilyStatus({ consent: { mode: 'full', resume_mode: null } }), true);
@@ -12,16 +12,30 @@ test('paused Full remains in the desktop-control family after worker replacement
   assert.equal(isFullFamilyStatus(null), false);
 });
 
-test('an open desktop page does not establish Brain reachability', async () => {
+test('a stale pairing flag cannot assign ownership for paused Full', async t => {
   const previous = globalThis.chrome;
+  t.after(() => { globalThis.chrome = previous; });
+  let owner = 'unknown';
   globalThis.chrome = {
-    runtime: { async sendMessage() { return { ok: true, status: { consent: { mode: 'paused', resume_mode: 'full' } } }; } },
-    storage: { session: { async get() { return { [DESKTOP_LINK_STORAGE_KEY]: 1 }; } } },
+    runtime: { async sendMessage() {
+      return { ok: true, result: {
+        status: { consent: { mode: 'paused', resume_mode: 'full' }, capture_control_owner: owner,
+          delivery: { transport_state: 'disconnected' }, brain_reachable: false },
+        legal: { configured: true, requires_reauthorization: false },
+      } };
+    } },
   };
-  try {
-    const client = createSurfaceClient(() => {}, error => { throw error; });
-    await client.refresh();
-    assert.equal(client.model.desktopLinked, true);
-    assert.equal(client.model.desktopRuntimeReachable, false);
-  } finally { globalThis.chrome = previous; }
+  const client = createSurfaceClient(() => {}, error => { throw error; });
+  await client.refresh();
+  assert.equal(client.model.desktopRuntimeReachable, false);
+  assert.equal(canControlCapture(client.model), false);
+  assert.equal(desktopOwnsCapture(client.model), false);
+  owner = 'desktop';
+  await client.refresh();
+  assert.equal(canControlCapture(client.model), false);
+  assert.equal(desktopOwnsCapture(client.model), true);
+  owner = 'offline';
+  await client.refresh();
+  assert.equal(canControlCapture(client.model), true);
+  assert.equal(desktopOwnsCapture(client.model), false);
 });

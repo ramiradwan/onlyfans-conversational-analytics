@@ -34,23 +34,16 @@ export async function assertSetupTaskGeometry(page) {
 /** Checks visible task hierarchy separately from the protected disclosure content. */
 export async function inspectTaskCopy(page, fixture) {
   const result = {};
-  if (fixture.surface === 'popup') {
-    assert.equal(await page.locator('#pre-mode, #companion-pairing, #delete-local-data').count(), 0, 'setup or destructive controls leaked into the popup');
-    if (fixture.name === 'preview') {
-      assert(await page.locator('#preview-metrics').isVisible(), 'Preview counts are missing');
-      assert.equal(await page.locator('#journey-title').innerText(), 'Ready');
-    }
-    if (fixture.name === 'full_ready') assert.equal(await page.locator('#journey-primary').textContent(), 'Continue in the desktop app');
-    return result;
-  }
   if (fixture.surface === 'setup') {
+    if (fixture.name === 'preview') assert.equal(await page.locator('#journey-title').innerText(), 'Preview is ready');
+    if (fixture.name === 'full_ready') assert.equal(await page.locator('#open-desktop').innerText(), 'Open desktop app');
     result.geometry = await assertSetupTaskGeometry(page);
     if (['mode_choice', 'mode_choice_full', 'full_review'].includes(fixture.name)) {
       assert(!await page.locator('#journey-card').isVisible(), 'another task competes with required review');
     }
     assert.equal(await page.locator('#delete-local-data').count(), 0, 'Destructive controls must remain in Options');
     assert.equal(await page.locator('#preview-metrics').isVisible(),
-      ['preview_complete', 'reload_required'].includes(fixture.name),
+      ['preview', 'paused', 'preview_complete', 'reload_required'].includes(fixture.name),
       'Preview counts belong in the persistent ready workspace, outside required review');
     if (fixture.name === 'preview_complete') assert(!await page.locator('[data-step="connect"]').isVisible());
     const fullProgress = await page.locator('.onboarding-layout').getAttribute('data-progress') === 'full';

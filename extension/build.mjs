@@ -20,7 +20,9 @@ import { readArchiveEntries } from './qualification/archive-entries.mjs';
 import { signingPublicationTrust, SIGNING_PUBLICATION_TRUST_SHA256, SIGNING_PUBLICATION_TRUST_B64 } from './runtime/signing-publication-trust.mts';
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner, auditSignerMetadata } from './qualification/signer-release.mjs';
 import { auditPackagedSnow, SNOW_WASM_FILE } from './qualification/companion-snow-release.mjs';
-import { projectSupportChannels } from './ui/support-channels.mjs';
+import { requireCustomerRelease } from './runtime/customer-release-config.mts';
+import { writeTechnicalReview } from './qualification/technical-review.mjs';
+import { projectSupportChannels } from './ui/support-channels.mts';
 
 import { canonicalLegalBindingsJson } from '../tools/legal-release-bindings/canonical-json.mjs';
 import {
@@ -91,18 +93,18 @@ export const BROWSER_ENTRIES = Object.freeze({
   'page-hook-mode-identity.js': 'page-hook-mode-identity.mts',
   'page-hook-mode-preview.js': 'page-hook-mode-preview.mts',
   'page-hook-mode-full.js': 'page-hook-mode-full.mts',
-  'popup.js': 'popup.js',
-  'setup.js': 'setup.js',
-  'options.js': 'options.js',
+  'setup.js': 'setup.mts',
+  'options.js': 'options.mts',
 });
 const SCRIPT_FILES = Object.freeze(Object.keys(BROWSER_ENTRIES));
 const NOTICE_FILE = 'THIRD_PARTY_NOTICES.txt';
 const ICON_FILES = Object.freeze(['icons/icon48.png', 'icons/icon128.png']);
-const STATIC_UI_FILES = Object.freeze(['popup.html', 'popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
+const STATIC_UI_FILES = Object.freeze(['popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
 const UI_FILES = Object.freeze([...STATIC_UI_FILES, 'extension-config.json']);
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
-const ZIP_TIMESTAMP = new Date('1980-01-01T00:00:00.000Z');
+// fflate serializes local date fields into DOS time, with 1980 as the first legal year.
+const ZIP_TIMESTAMP = new Date(1980, 0, 1, 0, 0, 0);
 
 function sha256Hex(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -410,8 +412,7 @@ const PASSIVE_CONNECTOR_FILES = new Set([
     'history-observations', 'history-normalization'].map((name) => `src/signing/${name}.js`),
 ]);
 
-// esbuild reports these paths relative to ROOT. Only first-party sources use
-// interchangeable suffixes. The virtual signer and reviewed files keep exact names.
+// esbuild reports paths relative to ROOT. Only pinned third-party inputs may supply JavaScript.
 export function auditBrowserGraph(output, inputNames) {
   assert.ok(Object.hasOwn(BROWSER_ENTRIES, output), `unknown browser bundle: ${output}`);
   const entry = BROWSER_ENTRIES[output];
@@ -421,6 +422,10 @@ export function auditBrowserGraph(output, inputNames) {
   const sources = [];
   const modules = new Set();
   for (const name of inputs) {
+    if (name === 'desktop-download.json') {
+      assert.ok(output === 'setup.js' || output === 'options.js', 'desktop download input belongs to the UI');
+      continue;
+    }
     if (name === SIGNER_WRAPPER || name === SNOW_GLUE) {
       assert.ok(worker, `passive bundle ${output} includes worker input: ${name}`);
       continue;
@@ -432,10 +437,10 @@ export function auditBrowserGraph(output, inputNames) {
       assert.ok(worker || PASSIVE_CONNECTOR_FILES.has(file), `unreviewed passive connector module: ${file}`);
       continue;
     }
-    const module = name.replace(/\.m?[jt]s$/u, '');
+    const module = name.replace(/\.mts$/u, '');
     const allowed = name === entry || module === '../shared/browser-tasks/wire'
       || /^(?:capture|contracts|protocol|runtime|transport|ui)\/(?:[\w-]+\/)*[\w-]+$/u.test(module);
-    const excluded = EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
+    const excluded = worker && module.startsWith('ui/') || EXCLUDED_MODULES.some(id => module === id || module.endsWith(`/${id}`))
       || /(?:^|\/)(?:qa|qualification|test-fixtures|tests|tools|vendor|node_modules)\//u.test(module);
     assert.ok(allowed && module !== name && !excluded, `${output} includes forbidden module: ${name}`);
     assert.ok(!modules.has(module), `${output} includes two sources for ${module}`);
@@ -490,7 +495,8 @@ async function compileOnce(signingRule, legalBindings) {
       outfile: path.join(DIST, output),
     });
     const sources = auditBrowserGraph(output, Object.keys(bundle.metafile.inputs));
-    return [output, { sources, bytes: outputBytes(bundle, output) }];
+    return [output, { sources, inputs: Object.keys(bundle.metafile.inputs).map(name => name.replaceAll('\\', '/')).sort(),
+      bytes: outputBytes(bundle, output) }];
   })));
 }
 
@@ -815,13 +821,12 @@ async function auditArtifactView(view, {
     }
   }
 
-  const popup = TEXT_DECODER.decode(await view.read('popup.html'));
-  assert.match(popup, /Observed in this browser/);
-  auditActivationDisclosures(TEXT_DECODER.decode(await view.read('setup.html')));
-  assert.doesNotMatch(popup, /id="(?:pre-mode|mode-choice|companion-pairing|delete-local-data)"/);
-  assert.match(popup, /not affiliated with or endorsed by OnlyFans/);
-  assert.equal(popup.match(/<footer>[\s\S]*?<\/footer>/u)?.[0].replace(/>\s+</gu, '><'), [
-    '<footer>',
+  const workspace = TEXT_DECODER.decode(await view.read('setup.html'));
+  auditActivationDisclosures(workspace);
+  assert.match(workspace, /Observed in this browser/);
+  assert.doesNotMatch(workspace, /id="delete-local-data"/);
+  assert.equal(workspace.match(/<footer class="onboarding-footer">[\s\S]*?<\/footer>/u)?.[0].replace(/>\s+</gu, '><'), [
+    '<footer class="onboarding-footer">',
     '<span>Use only with a creator account you are authorized to analyze.</span>',
     '<span>Independent software. It is not affiliated with or endorsed by OnlyFans.</span>',
     '<a id="privacy-link" href="#" aria-disabled="true">Privacy information unavailable</a>',
@@ -924,9 +929,14 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
       ...Object.keys(previous.outputs).map((name) => name.split('/')[0]),
       BUILD_METADATA_FILE,
       ...existing.filter((name) => /^conversation-analytics-[0-9.]+\.zip$/.test(name)),
-      ...existing.filter((name) => name === 'release'),
+      ...existing.filter((name) => name === 'release' || name === 'technical-review.json'),
     ])].sort(), 'output directory contains unrelated files');
     // Preserve promoted releases and delete only known previous output files.
+    if (existing.includes('technical-review.json')) {
+      const review = path.join(DIST, 'technical-review.json');
+      assert.equal((await readJson(review)).schema, 'ofca-extension-technical-review/v1');
+      await rm(review);
+    }
     for (const filename of Object.keys(previous.outputs)) {
       assert.ok(!path.isAbsolute(filename) && !filename.includes('..') && !filename.includes('\\'));
       await rm(path.join(DIST, filename), { force: true });
@@ -1028,10 +1038,13 @@ async function writeChromeArchive(metadata) {
   return filename;
 }
 
-export async function packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels) {
+export async function packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels, {
+  qualification = false,
+} = {}) {
   const filename = await writeChromeArchive(metadata);
   try {
     const { digest } = await auditChromeArchive(filename, signingRule, legalBindings, expectedSupportChannels);
+    if (!qualification) requireCustomerRelease();
     return { filename, digest };
   } catch (error) {
     // A refused package must never be mistaken for a release candidate.
@@ -1062,7 +1075,7 @@ async function buildArtifact(
     expectedLegalBindings: legalBindings,
     expectedSupportChannels,
   });
-  return metadata;
+  return { metadata, compiled };
 }
 
 export function validateOnboardingReleaseConfig(document, { required = false } = {}) {
@@ -1131,18 +1144,25 @@ async function main() {
   }
 
   const packageRequested = process.argv.includes('--package');
+  if (packageRequested && !process.argv.includes('--qualification')) requireCustomerRelease();
   const signingRule = await loadSigningRule({ required: packageRequested });
   const legalBindings = await verifyLegalReleaseBindings({ required: packageRequested });
   const extensionConfig = await loadExtensionConfig({
     requirePrivacyPolicy: packageRequested,
     supportChannels: expectedSupportChannels,
   });
-  const metadata = await buildArtifact(signingRule, extensionConfig, legalBindings, {
+  const { metadata, compiled } = await buildArtifact(signingRule, extensionConfig, legalBindings, {
     requirePrivacyPolicy: packageRequested,
     expectedSupportChannels,
   });
   if (packageRequested) {
-    const { filename, digest } = await packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels);
+    const qualification = process.argv.includes('--qualification');
+    const { filename, digest } = await packageChromeArtifact(metadata, signingRule, legalBindings, expectedSupportChannels, { qualification });
+    const report = process.argv.includes('--review-report') ? path.join(DIST, 'technical-review.json') : argumentValue('--review-report');
+    if (report) await writeTechnicalReview({
+      path: path.resolve(report), filename, digest, entries: BROWSER_ENTRIES, compiled, qualification,
+      excludedModules: EXCLUDED_MODULES,
+    });
     process.stdout.write(`Chrome package created: ${filename} (${digest}).\n`);
     return;
   }

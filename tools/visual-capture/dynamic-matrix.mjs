@@ -1,12 +1,12 @@
 import { SURFACE_STATES } from '../../extension/qualification/surface-states.mjs';
 
-export const DYNAMIC_VIEWS = ['home', 'analytics', 'inbox', 'settings', 'passkey', 'graph', 'popup', 'setup', 'options', 'production-boot'];
+export const DYNAMIC_VIEWS = ['home', 'analytics', 'inbox', 'settings', 'passkey', 'graph', 'setup', 'options', 'production-boot'];
 export function dynamicCases(only = DYNAMIC_VIEWS, focused = false) {
   return only.flatMap(view => {
     if (!DYNAMIC_VIEWS.includes(view)) throw new Error('Unknown transition view');
-    const widths = view === 'popup' ? [320, 390] : view === 'inbox' ? [390, 820, 1440]
+    const widths = view === 'inbox' ? [390, 820, 1440]
       : ['passkey', 'production-boot'].includes(view) ? [390, 1366, 1440]
-        : view === 'setup' ? [390, 480, 1440] : [390, 1440];
+        : view === 'setup' ? [320, 390, 480, 1440] : [390, 1440];
     return widths.flatMap(width => ['light', 'dark'].flatMap(mode => [1, 1.25].flatMap(fontScale => ['reduce', 'no-preference']
       .filter(motion => !focused || (width === widths[0] && mode === 'light' && fontScale === 1 && motion === 'reduce'))
       .map(motion => ({ view, width, mode, fontScale, motion })))));
@@ -20,7 +20,7 @@ export function dynamicSequence(view, width) {
   if (!DYNAMIC_VIEWS.includes(view)) throw new Error('Unknown transition view');
   const steps = [];
   const add = (...values) => steps.push(...values);
-  if (['popup', 'setup', 'options'].includes(view)) {
+  if (['setup', 'options'].includes(view)) {
     const cases = Object.entries(SURFACE_STATES).filter(([, state]) => state.surface === view);
     for (const prior of [cases[0], cases.at(-1)]) for (const [name, state] of cases) {
       add(`${prior[0]}:${name}`);

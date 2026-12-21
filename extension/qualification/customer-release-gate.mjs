@@ -1,4 +1,4 @@
-import { customerReleaseConfig, validateCustomerReleaseConfig } from '../runtime/customer-release-config.mjs';
+import { requireCustomerRelease } from '../runtime/customer-release-config.mts';
 
-validateCustomerReleaseConfig(customerReleaseConfig, { requireDesktopDownload: true });
+requireCustomerRelease();
 console.log('Customer release configuration is ready for Chrome packaging.');

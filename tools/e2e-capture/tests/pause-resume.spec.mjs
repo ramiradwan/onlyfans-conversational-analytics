@@ -6,7 +6,7 @@ import { expect, test } from '@playwright/test';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
 import { BOOTSTRAP_CONFIG_REVISION, BrainProcess } from '../lib/brain.mjs';
 import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture } from '../lib/brain-probe.mjs';
-import { connectFullAnalytics, openPopup } from '../lib/consent-ui.mjs';
+import { connectFullAnalytics, openSetup } from '../lib/consent-ui.mjs';
 import { extensionId, extensionState, extensionWorker,
   launchExtensionBrowser } from '../lib/extension-browser.mjs';
 import { assertBuiltExtension, assertBuiltSpa } from '../lib/paths.mjs';
@@ -15,54 +15,32 @@ import { withCatchupDiagnostics } from '../lib/catchup-diagnostics.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function popupConsent(popup, step) {
-  return popup.evaluate(async (stepName) => {
+async function setupConsent(setup, step) {
+  return setup.evaluate(async (stepName) => {
     let timer;
     try {
       const reply = await Promise.race([
-        chrome.runtime.sendMessage({ type: 'ofca.ui.status' }),
+        chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error(`${stepName}: status request timed out`)), 6_000);
         }),
       ]);
       if (reply?.ok !== true) throw new Error(`${stepName}: status request failed`);
-      return { mode: reply.status.consent.mode, reload: reply.status.reload_required };
+      const { status } = reply.result;
+      return { mode: status.consent.mode, reload: status.reload_required };
     } catch (error) {
-      throw new Error(`${stepName}: popup status read failed`, { cause: error });
+      throw new Error(`${stepName}: setup status read failed`, { cause: error });
     } finally {
       clearTimeout(timer);
     }
   }, step);
 }
 
-async function popupControlReady(popup) {
-  return popup.evaluate(() => new Promise((resolve) => {
-    let port = null, timer, settled = false;
-    const finish = (ready) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        port?.onMessage.removeListener(onMessage);
-        port?.onDisconnect.removeListener(onDisconnect);
-      } catch {}
-      try { port?.disconnect(); } catch {}
-      resolve(ready);
-    };
-    const onMessage = (value) => {
-      if (typeof value?.state === 'string' && typeof value.desktop_control === 'boolean') {
-        finish(value.desktop_control);
-      }
-    };
-    const onDisconnect = () => { void chrome.runtime.lastError; finish(false); };
-    timer = setTimeout(() => finish(false), 6_000);
-    try {
-      port = chrome.runtime.connect({ name: 'ofca.companion.pairing' });
-      port.onMessage.addListener(onMessage);
-      port.onDisconnect.addListener(onDisconnect);
-      port.postMessage({ type: 'status' });
-    } catch { finish(false); }
-  })).catch(() => false);
+async function desktopOwnsControl(setup) {
+  return setup.evaluate(async () => {
+    const snapshot = await chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' });
+    return snapshot?.ok === true && snapshot.result.status.capture_control_owner === 'desktop';
+  }).catch(() => false);
 }
 
 async function waitForCaptureCommand(action, readBrowser) {
@@ -207,8 +185,8 @@ test('soft pause survives worker replacement and resumes the existing socket wit
       projectionDatabasePath: path.join(root, 'projections.sqlite3'), extensionId: id });
     await brain.start();
     const errors = [];
-    const popup = await openPopup(context, id, errors);
-    await connectFullAnalytics(context, popup, worker);
+    const setup = await openSetup(context, id, errors);
+    await connectFullAnalytics(context, setup, worker);
     for (const page of context.pages()) {
       if (page.url().startsWith('chrome-extension://')) await page.close();
     }
@@ -247,15 +225,17 @@ test('soft pause survives worker replacement and resumes the existing socket wit
     expect(previousInstance).not.toBeNull();
     await expect.poll(async () => (await readBrainSummary(context)).browser?.capture ?? null,
       { timeout: 30_000, message: 'wait for active browser control state' }).toBe('active');
-    let controls = await openPopup(context, id, errors);
-    await expect(controls.locator('#pause'), 'desktop-owned Pause is hidden').toBeHidden();
+    let controls = await openSetup(context, id, errors);
+    await expect(controls.locator('#desktop-control-note')).toBeVisible();
+    await expect(controls.locator('#pause-full'), 'desktop-owned Pause is hidden').toBeHidden();
     const capture = action => withCatchupDiagnostics(() => setCaptureFromBridge(binding, action), {
       summary: () => readBrainSummary(context), platform, context, brain, failureContext: 'capture',
     });
     await capture('pause');
-    await expect(controls.locator('#journey-primary'), 'wait for desktop entry after pause')
-      .toHaveText('Continue in the desktop app', { timeout: 8_000 });
-    expect(await popupConsent(controls, 'read paused consent')).toEqual({ mode: 'paused', reload: false });
+    await expect(controls.locator('#mode-label'), 'wait for paused Full after pause')
+      .toHaveText('Analytics paused', { timeout: 8_000 });
+    await expect(controls.locator('#resume-full')).toBeHidden();
+    expect(await setupConsent(controls, 'read paused consent')).toEqual({ mode: 'paused', reload: false });
     platform.sendPauseProbe('paused-probe');
     await expect.poll(() => page.evaluate(() => globalThis.fixtureSocketFrames),
       { timeout: 12_000, message: 'wait for paused socket frame' }).toBe(1);
@@ -264,20 +244,21 @@ test('soft pause survives worker replacement and resumes the existing socket wit
 
     await controls.close();
     worker = await stopAndObserveReplacement(context, page, worker);
-    controls = await openPopup(context, id, errors);
-    await expect(controls.locator('main'), 'wait for popup after worker replacement')
+    controls = await openSetup(context, id, errors);
+    await expect(controls.locator('main'), 'wait for setup after worker replacement')
       .toHaveAttribute('data-ready', 'true', { timeout: 8_000 });
-    await expect(controls.locator('#journey-primary'), 'wait for desktop entry after worker replacement')
-      .toHaveText('Continue in the desktop app', { timeout: 8_000 });
-    expect(await popupConsent(controls, 'read paused consent after worker replacement'))
+    await expect(controls.locator('#mode-label'), 'wait for paused Full after worker replacement')
+      .toHaveText('Analytics paused', { timeout: 8_000 });
+    await expect(controls.locator('#resume-full')).toBeHidden();
+    expect(await setupConsent(controls, 'read paused consent after worker replacement'))
       .toEqual({ mode: 'paused', reload: false });
     expect((await readBrainSummary(context)).messageCount).toBe(3);
     await expect.poll(async () => {
-      const ready = await popupControlReady(controls);
+      const ready = await desktopOwnsControl(controls);
       return ready && (await readBrainSummary(context)).browser?.capture === 'paused';
     }, { timeout: 30_000, message: 'wait for replacement paused browser control admission' }).toBe(true);
     await capture('resume');
-    await expect.poll(() => popupConsent(controls, 'read resumed consent'),
+    await expect.poll(() => setupConsent(controls, 'read resumed consent'),
       { timeout: 8_000, message: 'wait for Full consent after resume' })
       .toEqual({ mode: 'full', reload: false });
     await admitted(context, worker, before.connectionToken);
@@ -292,7 +273,7 @@ test('soft pause survives worker replacement and resumes the existing socket wit
       { timeout: 30_000, message: 'wait for delivered resumed record' })
       .toEqual({ paused: false, resumed: true, count: 4 });
     expect((await readBrainSummary(context)).messageCount).toBe(4);
-    expect(await popupConsent(controls, 'read final Full consent')).toEqual({ mode: 'full', reload: false });
+    expect(await setupConsent(controls, 'read final Full consent')).toEqual({ mode: 'full', reload: false });
     expect(await page.evaluate(() => globalThis.fixtureDocumentToken)).toBe(documentToken);
     expect(await page.evaluate(() => globalThis.fixtureSocketFrames)).toBe(2);
     expect(errors).toEqual([]);

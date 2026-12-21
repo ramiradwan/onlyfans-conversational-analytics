@@ -2,7 +2,7 @@
 
 # Bridge intent tokens
 
-Author tokens in `tokens.json`. Do not edit generated TypeScript, CSS, or the marked token blocks in the popup and setup page.
+Author tokens in `tokens.json`. Do not edit generated TypeScript, CSS, or the marked token blocks in the shared extension stylesheet.
 
 `tier2.intents` owns product meaning in each color scheme. Its `_intent` references share policies from `tier2._intentContracts`. The generator validates those records before removing metadata. `tier2.colorSchemes` is a checked compatibility adapter; its color fields must reference the corresponding intent paths.
 
@@ -58,11 +58,11 @@ Motion keyframes live in the token source and run through `presentationMotion.ts
 
 The header remains 72px and opaque. Dashboard and Stored messages glows remain outside the approved glow scope. Do not infer a freshness status for Stored messages or a tone column for Topics from the reference template; their current data does not provide those fields.
 
-The visual workflow records computed review measurements in `review/acceptance.json`, including rail geometry, state contrast, focus restoration, popup brand parity, numeric roles, aligned topic tracks and reduced-motion behavior. Its checks supplement the ordinary screenshot matrix; neither replaces visual review.
+The visual workflow records computed review measurements in `review/acceptance.json`, including rail geometry, state contrast, focus restoration, extension brand parity, numeric roles, aligned topic tracks and reduced-motion behavior. Its checks supplement the ordinary screenshot matrix; neither replaces visual review.
 
 ## Static surfaces
 
-The popup and setup page load local Latin Inter and Space Grotesk from the same pinned Fontsource packages as Bridge. `static-fonts.ts` embeds the WOFF2 bytes and redistribution notices in their existing CSS, copies the measured fallbacks from `src/index.css`, and generates early font preloads. Setup preloads Inter only; the popup also preloads its numeric face. No new runtime route, external font request, or JavaScript font gate is required.
+Setup and Options load local Latin Inter and Space Grotesk from the same pinned Fontsource packages as Bridge. `static-fonts.ts` embeds the WOFF2 bytes and redistribution notices in their existing CSS, copies the measured fallbacks from `src/index.css`, and generates early font preloads. Both pages preload Inter and the numeric face. No new runtime route, external font request, or JavaScript font gate is required.
 
 Run `npm run sync:static-tokens` after changing the font source or static roles. Do not edit the `static-fonts` or `static-font-preloads` blocks directly. The old font-stack variable remains compatible; the new UI and numeric variables include the bundled fallback faces.
 

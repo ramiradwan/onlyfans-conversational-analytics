@@ -12,11 +12,11 @@ export const SURFACE_FIXTURE_ORIGIN = 'https://extension-ui.test';
 const bundles = new Map();
 async function bundle(surface, receiving = false) {
   const key = `${surface}:${receiving}`;
-  if (!bundles.has(key)) bundles.set(key, build({ entryPoints: [path.join(ROOT, `${surface}.js`)],
+  if (!bundles.has(key)) bundles.set(key, build({ entryPoints: [path.join(ROOT, `${surface}.mts`)],
     bundle: true, format: 'iife', write: false, logLevel: 'silent', plugins: [{ name: 'fixture-download', setup(context) {
-      context.onLoad({ filter: /customer-release-config\.mjs$/ }, () => ({ contents:
+      context.onLoad({ filter: /customer-release-config\.mts$/ }, () => ({ contents:
         `export const customerReleaseConfig = { desktop_app_download_url: 'https://downloads.example.test/desktop' };`, loader: 'js' }));
-      if (receiving) context.onLoad({ filter: /onboarding-release-config\.mjs$/ }, () => ({ contents:
+      if (receiving) context.onLoad({ filter: /onboarding-release-config\.mts$/ }, () => ({ contents:
         `export const onboardingHostedOrigin = 'https://setup.example.test';`, loader: 'js' }));
     } }] }).then((result) => result.outputFiles[0].text));
   return bundles.get(key);

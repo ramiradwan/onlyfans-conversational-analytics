@@ -33,7 +33,7 @@ frontend/public/setup-theme-init.js text eol=lf
 
 # Onboarding fixtures and their qualification source hashes are byte-stable.
 shared/onboarding/** text eol=lf
-extension/runtime/onboarding-workspace.mjs text eol=lf
+extension/runtime/onboarding-workspace.mts text eol=lf
 extension/qualification/workspace-feasibility.* text eol=lf
 extension/qualification/evidence/workspace-feasibility.json text eol=lf
 

@@ -8,8 +8,7 @@ Integrated upstream recovery fix: `e70f634a1cbf4cbccae3e895978bea8e28572da2`.
 
 | Surface | Responsibilities |
 | --- | --- |
-| `extension/popup.html` | Status, Preview counts, Pause/Resume while Bridge cannot reach the extension, and contextual links. |
-| `extension/setup.html` | Legal review, mode choice, browser access, extension-side pairing, and continuation. |
+| `extension/setup.html` | Legal review, mode choice, browser access, pairing, status, Preview counts, pause, resume and continuation. |
 | `extension/options.html` | Extension access, connection details, local data controls, and links to desktop settings. Forget appears only while Bridge cannot reach the extension. |
 | Bridge | Starts extension setup and pairing through the desktop port, confirms pairing, owns desktop settings, and owns pause, resume, and disconnect while it can reach the extension. See [ADR 0045](adr/0045-desktop-led-extension-setup.md). |
 
@@ -21,12 +20,18 @@ origins, or network policy are added to make the full pages work.
 
 ## State and commands
 
-`extension/runtime/ui-surfaces.mjs` admits only named top-level extension documents.
+`extension/runtime/ui-surfaces.mts` admits only named top-level extension documents.
 Setup owns legal acceptance and pairing requests. Options owns deletion, revocation,
-and forgetting a connection. The popup may pause or resume but cannot accept terms,
-choose Full, delete data, or start a pairing attempt. While the worker reports that
-Bridge can reach the extension (`desktop_control`), the popup and Options hide pause,
-resume, and Forget, and Bridge owns them.
+and forgetting a connection. The workspace owns Preview pause and resume.
+The worker reports Full control ownership as `desktop`, `offline` or `unknown`.
+Only confirmed offline status enables local Full controls. The worker checks
+ownership again when applying an action. Options follows the same rule for Forget.
+
+Setup reads the current workspace, draft, desktop adoption and browser task
+in one snapshot. A draft write must match the current scope and generation.
+The worker stores the review position with the draft and keeps authorization
+separate. Deleting extension data retires the draft. A user can explicitly
+restart setup from the open tab.
 
 The existing consent and legal controllers still authorize transitions. The existing
 companion client owns pairing and readiness. Pages submit actions and render those
@@ -35,7 +40,7 @@ results; a remembered review position is never proof of consent or completed set
 Opening setup focuses an existing setup tab rather than starting another ceremony.
 Pairing begins only after an explicit action: Pair in setup, or Connect extension
 in Bridge through the desktop port. The initiating port owns the attempt: closing
-an observing popup or switching apps does not cancel it; closing the owning setup
+an observing Options page or switching apps does not cancel it; closing the owning setup
 page or Bridge page does. Only its initiating port can issue the pairing Cancel
 command. Only setup and the owning desktop port receive the comparison code, and
 confirmation remains in Bridge. While a desktop port is connected, setup hides
@@ -49,18 +54,18 @@ port, and the compact window returns to it when its step is complete.
 A connected desktop does not imply active commercial authority or admitted analysis.
 Readiness is requested separately through the existing authenticated companion path.
 A stale, malformed, or unavailable response cannot produce a ready state.
-The paired Full popup shows desktop availability, secure connection, Full activation,
-and analysis readiness separately; connection loss clears its ready indication. Status invalidations that arrive during a read trigger a follow-up. The local popup port links each readiness reply to its request. The worker checks the current consent epoch, account and authenticated companion channel before returning it.
+The paired Full workspace shows desktop availability, secure connection, Full activation,
+and analysis readiness separately; connection loss clears its ready indication. Status invalidations that arrive during a read trigger a follow-up. The local pairing port links each readiness reply to its request. The worker checks the current consent epoch, account and authenticated companion channel before returning it.
 
 ## Design details
 
-Preview is a complete two-milestone path. Its popup offers **Review Full analytics**,
+Preview is a complete two-milestone path. The workspace offers **Review Full analytics**,
 not a claim that setup remains unfinished. Full adds Connect and Activate milestones.
 The mock's checked legal checkbox is not a default: actual acceptance records decide
 which checkboxes are checked. Required disclosure text and instrument links remain.
 
-The popup's Clear link opens the data section in Options. Connection details also
-open Options, not a popup subview. Disconnect, revocation, and deletion require a scoped confirmation.
+The workspace's Clear link opens the data section in Options. Connection details also
+open Options. Disconnect, revocation, and deletion require a scoped confirmation.
 Desktop-stored messages are never deleted by the extension's data action.
 During comparison, opening the desktop app is the primary action and Cancel remains secondary.
 
@@ -97,7 +102,7 @@ from a full production Windows/desktop/hosted end-to-end qualification.
 The visual workflow runs surface interactions using its cached Chromium executable,
 then captures actual extension, provisioning, and Bridge pages. The existing Windows
 E2E suite keeps its consent, native permission, capture, and desktop-pairing checks;
-its helpers now follow setup/Options handoffs instead of retired popup controls.
+its helpers follow setup and Options handoffs.
 
 For a Full-mode source test, build with `--legal-release-bindings=<path>` and the
 required packaged production public trust and engine resources. Generic builds
@@ -205,13 +210,13 @@ Invariant / boundary actually affected:
 release-integrity: extension packaging includes the new documents and bundles. The Agent UI trust boundary admits named extension pages and assigns commands to their owning surface; existing runtime authority remains unchanged. Bridge changes are presentation-only handoff guidance.
 
 Safety evidence:
-Extension unit tests cover sender restrictions, pairing ownership, consent, legal evidence, permissions, and recovery. Browser tests exercise the real popup, persistent setup, comparison, confirmation, deletion, and reacceptance. Deterministic artifact audits, dependency boundaries, journey validation, accessible state captures, and frontend tests cover the pages. Native Windows and release-matrix checks remain CI obligations.
+Extension unit tests cover sender restrictions, pairing ownership, consent, legal evidence, permissions, and recovery. Browser tests exercise Options, persistent setup, comparison, confirmation, deletion, and reacceptance. Deterministic artifact audits, dependency boundaries, journey validation, accessible state captures, and frontend tests cover the pages. Native Windows and release-matrix checks remain CI obligations.
 
 ## Preview count correction
 
 Preview now counts unique observed activity in today and the preceding six UTC
 calendar days. Source message dates and last-message dates determine inclusion;
-loading older data does not make it recent. The popup says Active chats and explains
+loading older data does not make it recent. The workspace says Active chats and explains
 that unopened history may be missing. Repeated reads, reloads and worker/browser
 restarts do not add duplicate activity. Raw IDs are used transiently to derive local
 HMAC tokens, and never retained in the Preview index. The bounded token index and

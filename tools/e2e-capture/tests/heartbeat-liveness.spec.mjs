@@ -10,7 +10,7 @@ import {
   readBrainSummary,
   pairCompanionForCapture,
 } from '../lib/brain-probe.mjs';
-import { connectFullAnalytics, openPopup } from '../lib/consent-ui.mjs';
+import { connectFullAnalytics, openOptions, openSetup } from '../lib/consent-ui.mjs';
 import {
   extensionId,
   extensionState,
@@ -63,12 +63,12 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     await brain.start();
 
     const pageErrors = [];
-    const popup = await openPopup(context, actualExtensionId, pageErrors);
-    await connectFullAnalytics(context, popup, worker);
+    const setup = await openSetup(context, actualExtensionId, pageErrors);
+    await connectFullAnalytics(context, setup, worker);
     await expect.poll(async () => (await extensionState(worker)).capturePhase, {
       message: 'Granting both origins did not move capture into the identity phase.',
     }).toBe('identity');
-    await popup.close();
+    await setup.close();
 
     const bindingPage = context.pages()[0] ?? await context.newPage();
     await establishBrowserWebAuthnSession(bindingPage, authDatabasePath);
@@ -78,11 +78,11 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     }).toBe('full');
 
     // The external E2E binding helper is intentionally not itself an internal
-    // Agent wake event. Reopen the real popup once: its normal status requests
-    // exercise chrome.runtime.onMessage and therefore the production wake path,
+    // Agent wake event. Opening Options sends a status request. It can
+    // exercise chrome.runtime.onMessage and the production wake path
     // without creating capture traffic or a test-only transport hook.
-    const wakePopup = await openPopup(context, actualExtensionId, pageErrors);
-    await wakePopup.close();
+    const wakeOptions = await openOptions(context, actualExtensionId, pageErrors);
+    await wakeOptions.close();
 
     const first = await waitForConnectedBrain(context);
     const before = await extensionState(worker);

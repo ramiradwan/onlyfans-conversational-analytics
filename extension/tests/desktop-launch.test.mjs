@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createDesktopLaunch, desktopLaunchPresentation } from '../ui/desktop-launch.mjs';
-import { workspaceAppLink } from '../runtime/onboarding-native-launch.mjs';
+import { createDesktopLaunch, desktopLaunchPresentation } from '../ui/desktop-launch.mts';
+import { workspaceAppLink } from '../runtime/onboarding-native-launch.mts';
 
 const record = { journey_id: 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fed', draft_scope: {
   scope_id: 'b88c2d88-dbbf-4fdb-8743-9f92cbe46fea', disclosure_bundle_id: 'a'.repeat(64),

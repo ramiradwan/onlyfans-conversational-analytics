@@ -559,8 +559,9 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
     catch (error) { failures.push(`${name}: ${error.message}`); }
     finally { finish?.({ outcome: passed ? 'passed' : 'failed', observations: passed ? [name] : [], files: capturedFiles }); }
   };
-  const popupHtml = (await readFile(new URL('../../extension/popup.html', import.meta.url), 'utf8'))
+  const setupHtml = (await readFile(new URL('../../extension/setup.html', import.meta.url), 'utf8'))
     .replace('<link rel="stylesheet" href="popup.css">', `<style>${await readFile(new URL('../../extension/popup.css', import.meta.url), 'utf8')}</style>`)
+    .replace('<link rel="stylesheet" href="setup.css">', `<style>${await readFile(new URL('../../extension/setup.css', import.meta.url), 'utf8')}</style>`)
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
   for (const mode of ['light', 'dark']) {
     const context = await browser.newContext({ colorScheme: mode, locale: 'en-US', reducedMotion: 'reduce', timezoneId: 'UTC', viewport: { width: 1440, height: 900 } });
@@ -614,20 +615,20 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
         await screenshot(page, `rail-focus-${mode}.png`);
         return { paper, canvas, header, heading, sideInset, boxes, rest, hovered, selected, focus, tooltip };
       });
-      await record(`${mode}: popup and app brand pixels`, async () => {
+      await record(`${mode}: setup and app brand pixels`, async () => {
         await open('home');
         const app = page.locator('[data-visual="brand-tile"]').first();
         const appPixel = await centerPixel(page, app), appStyle = await appearance(app);
-        const popup = await context.newPage();
+        const setup = await context.newPage();
         try {
-          await popup.setContent(popupHtml);
-          const tile = popup.locator('.brand-mark'); const popupStyle = await appearance(tile);
-          const popupPixel = await centerPixel(popup, tile);
-          assert.equal(popupStyle.gradient, appStyle.gradient); assert.deepEqual(popupStyle.ink, appStyle.ink);
-          // The popup tile sits on a fractional CSS pixel; a gradient sample can round by one channel level.
-          assert(popupPixel.every((channel, i) => Math.abs(channel - appPixel[i]) <= 1), 'brand center differs beyond raster rounding');
-          return { appPixel, popupPixel, appStyle, popupStyle };
-        } finally { await popup.close(); }
+          await setup.setContent(setupHtml);
+          const tile = setup.locator('.brand-mark'); const setupStyle = await appearance(tile);
+          const setupPixel = await centerPixel(setup, tile);
+          assert.equal(setupStyle.gradient, appStyle.gradient); assert.deepEqual(setupStyle.ink, appStyle.ink);
+          // The setup tile sits on a fractional CSS pixel; a gradient sample can round by one channel level.
+          assert(setupPixel.every((channel, i) => Math.abs(channel - appPixel[i]) <= 1), 'brand center differs beyond raster rounding');
+          return { appPixel, setupPixel, appStyle, setupStyle };
+        } finally { await setup.close(); }
       });
       await record(`${mode}: narrow navigation and restored keyboard focus`, async () => {
         await page.setViewportSize({ width: 390, height: 844 }); await open('home');

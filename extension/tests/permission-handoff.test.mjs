@@ -1,7 +1,7 @@
 import { DESKTOP_HANDOFF_WINDOW_KEY } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHandoffFinisher } from '../ui/handoff.mjs';
+import { createHandoffFinisher } from '../ui/handoff.mts';
 
 test('permission completion closes only the exact recorded compact window', async () => {
   const url = 'chrome-extension://fixture/options.html#history';

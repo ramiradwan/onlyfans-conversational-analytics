@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
@@ -23,15 +23,14 @@ function* productionSources(dir = root) {
   }
 }
 
-test('first-party browser code moves only toward strict TypeScript', () => {
+test('all first-party browser code is checked with strict TypeScript', () => {
   const sources = [...productionSources()].sort();
-  const legacy = JSON.parse(readFileSync(join(root, 'qualification/legacy-sources.json'), 'utf8'));
-  assert.deepEqual(sources.filter(name => name.endsWith('js')), legacy,
-    'Write new production modules in TypeScript. Remove converted files from the legacy inventory.');
+  assert.deepEqual(sources.filter(name => !name.endsWith('.mts') && !name.endsWith('.d.ts')), []);
   const config = ts.readConfigFile(join(root, 'tsconfig.json'), ts.sys.readFile);
   const project = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
   assert.deepEqual(project.errors, []);
   assert.equal(project.options.strict, true);
+  assert.ok(!project.options.allowJs);
   const included = new Set(project.fileNames.map(path => relative(root, path).split(sep).join('/')));
   for (const file of sources.filter(name => name.endsWith('ts'))) {
     assert.ok(included.has(file), file + ' must be checked by tsc');

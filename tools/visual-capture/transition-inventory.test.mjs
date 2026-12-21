@@ -32,7 +32,7 @@ test('each current browser setup fixture retains its production renderer and inp
 });
 test('serialized capture fixtures publish storage changes and return the requested readiness identity', async () => {
   const window = { fetch() {} };
-  runInNewContext(`(${installSurfaceFixture})({ surface: 'popup', mode: 'full', ready: true, paired: true })`,
+  runInNewContext(`(${installSurfaceFixture})({ surface: 'setup', mode: 'full', ready: true, paired: true })`,
     { window, structuredClone, queueMicrotask, location: { origin: 'http://fixture.localhost' } });
   const calls = [];
   window.chrome.storage.onChanged.addListener((changes, area) => calls.push({ changes, area }));
@@ -50,7 +50,7 @@ test('serialized capture fixtures publish storage changes and return the request
 });
 
 test('every dynamic view requires its reservations on the first surface frame', () => {
-  assert.deepEqual(dynamic.DYNAMIC_VIEWS, ['home', 'analytics', 'inbox', 'settings', 'passkey', 'graph', 'popup', 'setup', 'options', 'production-boot']);
+  assert.deepEqual(dynamic.DYNAMIC_VIEWS, ['home', 'analytics', 'inbox', 'settings', 'passkey', 'graph', 'setup', 'options', 'production-boot']);
   for (const view of dynamic.DYNAMIC_VIEWS) assert(dynamic.REQUIRED_REGIONS?.[view]?.length, `${view} has no reservation inventory`);
 });
 

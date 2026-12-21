@@ -26,9 +26,44 @@ async function exerciseToolbar(context, extensionId) {
       browser.send('Extensions.triggerAction', { id: extensionId, targetId }),
     ]);
     await expectSetup(setup, extensionId);
-    await setup.close();
+    return setup;
   } finally {
     await browser.detach();
+  }
+}
+
+async function exerciseOptions(context, extensionId) {
+  const options = await context.newPage();
+  await options.goto(`chrome-extension://${extensionId}/options.html`);
+  const [setup] = await Promise.all([context.waitForEvent('page'), options.locator('#open-setup').click()]);
+  await expectSetup(setup, extensionId);
+  await options.close();
+  return setup;
+}
+
+async function reconstructWorker(context, page, worker) {
+  const cdp = await context.newCDPSession(page);
+  let current;
+  const stopped = new Set();
+  cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+    for (const version of versions) {
+      if (version.scriptURL !== worker.url()) continue;
+      current = version;
+      if (version.runningStatus === 'stopped') stopped.add(version.versionId);
+    }
+  });
+  try {
+    await cdp.send('ServiceWorker.enable');
+    await expect.poll(() => current?.runningStatus).toBe('running');
+    const versionId = current.versionId;
+    await cdp.send('ServiceWorker.stopWorker', { versionId });
+    await expect.poll(() => stopped.has(versionId)).toBe(true);
+    await page.reload();
+    await expect.poll(() => current.runningStatus).toBe('running');
+    await expect(page.locator('#mode-label')).toHaveText('Analytics off');
+    await expect(page.locator('#enable-preview')).toBeEnabled();
+  } finally {
+    await cdp.detach();
   }
 }
 
@@ -38,7 +73,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
   const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
   const context = await chromium.launchPersistentContext('', {
     ...(process.env.OFCA_CHROMIUM ? { executablePath: process.env.OFCA_CHROMIUM } : { channel: 'chromium' }),
-    headless: process.env.OFCA_HEADLESS === '1',
+    headless: process.env.OFCA_HEADLESS === '1' || process.env.OFCA_BROWSER_LABEL === 'edge',
     args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`],
   });
   try {
@@ -51,30 +86,25 @@ test('extracted release starts disabled, records UI choices and deletes without 
     const extensionId = new URL(worker.url()).hostname;
     const session = await context.newCDPSession(context.pages()[0]);
     const version = await session.send('Browser.getVersion');
-    const major = Number(/(?:Chrome|Chromium)\/(\d+)/.exec(version.product)?.[1]);
+    const label = process.env.OFCA_BROWSER_LABEL ?? 'current';
+    const edge = /Edg\/([\d.]+)/.exec(version.userAgent);
+    expect(Boolean(edge)).toBe(label === 'edge');
+    const major = edge ? Number(edge[1].split('.')[0]) : Number(/(?:Chrome|Chromium)\/(\d+)/.exec(version.product)?.[1]);
     if (process.env.OFCA_BROWSER_LABEL === 'minimum') expect(major).toBe(132);
     else expect(major).toBeGreaterThan(132);
     const requests = [];
     context.on('request', (request) => {
       if (/^(https?:|wss?:)/.test(request.url())) requests.push(new URL(request.url()).origin);
     });
-    // Chromium 132 predates Extensions.triggerAction. Record only listener
-    // registration and the separate popup route on that browser.
+    // Chromium 132 predates the CDP action command. Check listener registration
+    // and use the packaged Options entry there and in the isolated Edge smoke.
     await expect.poll(() => worker.evaluate(() => chrome.action?.onClicked.hasListeners())).toBe(true);
     const scenarios = ['toolbar_listener_registered'];
-    if (major !== 132) {
-      await exerciseToolbar(context, extensionId);
-      await expectOnlyBridgeAccess();
-      scenarios.push('toolbar_opens_setup');
-    }
-    const popup = await context.newPage();
-    await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-    await expect(popup.locator('#mode-label')).toHaveText('Analytics off');
+    const toolbar = label === 'current';
+    const setup = await (toolbar ? exerciseToolbar : exerciseOptions)(context, extensionId);
+    scenarios.push(toolbar ? 'toolbar_opens_setup' : 'options_opens_setup');
+    await expect(setup.locator('#mode-label')).toHaveText('Analytics off');
     await expectOnlyBridgeAccess();
-    const openedSetup = context.waitForEvent('page');
-    await popup.locator('#journey-primary').click();
-    const setup = await openedSetup;
-    await expectSetup(setup, extensionId);
     await setup.locator('#start-preview').click();
     await expect(setup.locator('#pre-mode')).toBeVisible();
     await setup.locator('#not-now-preview').click();
@@ -84,7 +114,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     await setup.locator('#risk-acknowledged').check();
     await expect(setup.locator('#enable-preview')).toBeEnabled();
     await expect(setup.locator('#mode-permission-note')).toBeVisible();
-    await expect(popup.locator('#mode-label')).toHaveText('Analytics off');
+    await expect(setup.locator('#mode-label')).toHaveText('Analytics off');
     await expectOnlyBridgeAccess();
     const openedOptions = context.waitForEvent('page');
     await setup.locator('#open-options').click();
@@ -94,10 +124,15 @@ test('extracted release starts disabled, records UI choices and deletes without 
     await options.getByRole('dialog').getByRole('button', { name: 'Delete extension data', exact: true }).click();
     await expect(options.locator('#feedback')).toHaveText('Extension data deleted.');
     await setup.bringToFront();
+    // Deletion retires this draft. An explicit action must start the next review.
+    await expect(setup.locator('#runtime-retry')).toBeVisible();
+    await setup.locator('#runtime-retry').click();
     await expect(setup.locator('#start-choice')).toBeVisible();
     // Reaccept through the setup page after the worker has closed its database.
     await setup.locator('#start-preview').click();
     await expect(setup.locator('#pre-mode')).toBeVisible();
+    await expect(setup.locator('#terms-accepted')).not.toBeChecked();
+    await expect(setup.locator('#risk-acknowledged')).not.toBeChecked();
     await setup.locator('#terms-accepted').check();
     await setup.locator('#risk-acknowledged').check();
     await expect(setup.locator('#enable-preview')).toBeEnabled();
@@ -105,17 +140,21 @@ test('extracted release starts disabled, records UI choices and deletes without 
     await expect(setup.locator('#enable-preview')).toBeEnabled();
     await expect(setup.locator('#terms-recorded')).toHaveText('Recorded');
     await expect(setup.locator('#risk-recorded')).toHaveText('Recorded');
-    await expect(popup.locator('#mode-label')).toHaveText('Analytics off');
+    await expect(setup.locator('#mode-label')).toHaveText('Analytics off');
+    if (label === 'edge') {
+      await reconstructWorker(context, setup, worker);
+      scenarios.push('worker_restart_preserves_draft');
+    }
     expect(requests).toEqual([]);
     const report = {
-      label: process.env.OFCA_BROWSER_LABEL ?? 'current',
+      label, artifact_sha256: process.env.OFCA_ARTIFACT_SHA256,
       product: version.product,
       revision: version.revision,
       extension_id: extensionId,
       minimum_chrome_version: manifest.minimum_chrome_version,
       result: 'passed',
-      scenarios: [...scenarios, 'popup_opens_setup', 'fresh_install_off', 'legal_ui_choices',
-        'no_http_during_popup_actions', 'delete_reaccept_same_worker'],
+      scenarios: [...scenarios, 'fresh_install_off', 'legal_ui_choices',
+        'no_http_during_setup_actions', 'delete_reaccept_same_worker'],
     };
     if (process.env.OFCA_BROWSER_REPORT) {
       await writeFile(process.env.OFCA_BROWSER_REPORT, `${JSON.stringify(report, null, 2)}\n`);

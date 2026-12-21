@@ -3,6 +3,7 @@ import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
+import { CompanionOfflineError } from '../transport/companion-channel.mts';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -148,7 +149,7 @@ test('worker wake subscriptions retain message and tab wakes plus the minute ala
 function event() { const listeners = []; return { listeners, addListener(fn) { listeners.push(fn); }, removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } }; }
 function area() { const values = {}; return { values, async get(keys) { return Object.fromEntries(keys.filter((key) => Object.hasOwn(values, key)).map((key) => [key, values[key]])); }, async set(update) { Object.assign(values, structuredClone(update)); }, async remove(keys) { for (const key of keys) delete values[key]; } }; }
 
-function harness({ detectedAccountId = null, full = true, accountGate = null, channelGate = null, unsealGate = null, wrongPin = false, malformed = false, chromeApi = null, refusal = null, now = Date.now, scheduler = null, enforcePairing = false, channelCloseReason = null, surfaceFailures = 0, readFullPresentationIntent = null, intentUnsupported = false, readCaptureControlStatus = null, onCaptureControl = null } = {}) {
+function harness({ offline = false, detectedAccountId = null, full = true, accountGate = null, channelGate = null, unsealGate = null, wrongPin = false, malformed = false, chromeApi = null, refusal = null, now = Date.now, scheduler = null, enforcePairing = false, channelCloseReason = null, surfaceFailures = 0, readFullPresentationIntent = null, intentUnsupported = false, readCaptureControlStatus = null, onCaptureControl = null } = {}) {
   const stats = { stores: 0, snow: 0, networks: 0, cancel: 0, forget: 0, proofValid: false, closedStores: 0 }, channels = [];
   const chrome = chromeApi ?? { runtime: { id: 'a'.repeat(32), getURL: (path) => `chrome-extension://${'a'.repeat(32)}/${path}`, onConnect: event(), onStartup: event(), onInstalled: event(), onMessage: event() }, storage: { local: area(), session: area() }, tabs: { onUpdated: event(), onCreated: event(), onRemoved: event() }, alarms: { onAlarm: event(), async create() {} } };
   let enabled = full, account = ACCOUNT, paired = true, pairingWait, remainingSurfaceFailures = surfaceFailures, accountReads = 0;
@@ -185,6 +186,7 @@ function harness({ detectedAccountId = null, full = true, accountGate = null, ch
     },
     channelFactory: async (options) => {
       stats.networks++; assert.equal(options.url, 'ws://127.0.0.1:17871/ws/agent');
+      if (offline) throw new CompanionOfflineError();
       if (enforcePairing && !paired && options.requestId === undefined) {
         throw new Error('pairing_state_refused');
       }
@@ -661,12 +663,15 @@ test('setup pairing is restricted to its packaged page and disconnect cancels co
   for (let i = 0; i < 10 && !states.some((state) => state.state === 'compare'); i++) await tick();
   assert.equal(states.find((state) => state.state === 'compare').comparison_code, vector.expected.comparison_code);
   port.onDisconnect.listeners[0](); await tick(); assert.equal(h.stats.cancel, 1); assert.equal(h.stats.networks, 0);
-  assert.ok(states.every((state) => Object.keys(state).sort().join() === 'comparison_code,desktop_attempt,desktop_control,owns_attempt,state'));
+  for (const state of states) {
+    if (state.type === 'surface_changed') assert.deepEqual(state, { type: 'surface_changed' });
+    else assert.equal(Object.keys(state).sort().join(), 'comparison_code,desktop_attempt,desktop_control,owns_attempt,state');
+  }
 });
 
-test('the transient toolbar popup can inspect status but cannot start a comparison', async () => {
+test('Options can inspect status but cannot start a comparison', async () => {
   const h = harness(); h.unpair(); h.client.registerPopup();
-  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('popup.html') }, onMessage: event(), onDisconnect: event(), postMessage() {} };
+  const port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('options.html') }, onMessage: event(), onDisconnect: event(), postMessage() {} };
   h.chrome.runtime.onConnect.listeners[0](port); await tick();
   port.onMessage.listeners[0]({ type: 'pair' }); await tick();
   assert.equal(h.stats.snow, 0); assert.equal(h.stats.networks, 0);
@@ -720,7 +725,7 @@ function uiPort(h, page) {
 }
 test('only the owning setup page can cancel a comparison and observers receive no code', async () => {
   const h = harness(); h.unpair(); h.client.registerPopup();
-  const owner = uiPort(h, 'setup.html'), observer = uiPort(h, 'popup.html'), second = uiPort(h, 'setup.html#full');
+  const owner = uiPort(h, 'setup.html'), observer = uiPort(h, 'options.html'), second = uiPort(h, 'setup.html#full');
   await tick(); owner.send('pair');
   for (let i = 0; i < 20 && !owner.values.some((value) => value.state === 'compare'); i++) await tick();
   assert.equal(owner.values.at(-1).owns_attempt, true);
@@ -735,10 +740,11 @@ test('only the owning setup page can cancel a comparison and observers receive n
   assert.equal((await h.client.status()).state, 'unpaired');
 });
 test('forget is an Options-only action and acknowledgement follows reconciliation', async () => {
-  const h = harness(), gate = deferred();
+  const h = harness({ offline: true }), gate = deferred();
+  await assert.rejects(h.client.adapter.loadBrainBinding(), CompanionOfflineError);
   h.client.registerPopup({ onForget: () => gate.promise });
-  const popup = uiPort(h, 'popup.html'), setup = uiPort(h, 'setup.html'), options = uiPort(h, 'options.html');
-  await tick(); popup.send('forget'); setup.send('forget'); await tick();
+  const setup = uiPort(h, 'setup.html'), options = uiPort(h, 'options.html');
+  await tick(); setup.send('forget'); await tick();
   assert.equal(h.stats.forget, 0);
   options.send('forget'); await tick();
   assert.equal(h.stats.forget, 1);
@@ -858,4 +864,15 @@ test('capture status is reported on the authenticated channel and commands are g
     channel.control({ id: crypto.randomUUID(), action: 'capture.control', payload }); await tick();
     assert.deepEqual(handled, [payload]);
   } finally { h.client.invalidate(); }
+});
+
+test('Options cannot forget a paired companion until offline is confirmed', async () => {
+  const h = harness();
+  h.client.registerPopup();
+  const options = uiPort(h, 'options.html');
+  await tick();
+  options.send('forget'); await tick();
+  assert.equal(h.stats.forget, 0);
+  assert.deepEqual(options.values.find(value => value.type === 'pairing_command_result'),
+    { type: 'pairing_command_result', command: 'forget', ok: false });
 });

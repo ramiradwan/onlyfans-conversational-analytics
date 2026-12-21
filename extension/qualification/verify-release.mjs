@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import { auditReleaseArchive } from './artifact-contract.mjs';
 import { extractAuditedArchive } from './archive-entries.mjs';
+import { recordBrowserResults } from './technical-review.mjs';
 import { validateAcceptanceEvidence } from './acceptance-evidence.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -67,7 +68,10 @@ async function main() {
   const privacyPolicyUrl = argumentValue('--privacy-policy-url');
   const minimumChromium = argumentValue('--chromium-min');
   const currentChromium = argumentValue('--chromium-current');
+  const edge = argumentValue('--edge');
+  const qualificationReport = argumentValue('--qualification-report');
   const acceptancePath = argumentValue('--acceptance-evidence');
+  if (qualificationReport && acceptancePath) throw Error('Internal qualification cannot promote a package');
   if (!customerRelease || !legalBindings || !privacyPolicyUrl || !minimumChromium || !currentChromium) {
     throw new Error(
       'verify:release requires customer release configuration, packaged production signing trust/engine, Legal release bindings, privacy policy URL, minimum Chrome 132 Chromium, and current Chromium',
@@ -79,15 +83,18 @@ async function main() {
   const candidateRoot = await mkdtemp(path.join(os.tmpdir(), 'ofca-release-'));
   const buildDir = path.join(candidateRoot, 'build');
   const extractedDir = path.join(candidateRoot, 'artifact');
+  const review = path.join(candidateRoot, 'technical-review.json');
   const buildArgs = [
     path.join(EXTENSION_ROOT, 'build.mjs'),
     '--package',
+    ...(qualificationReport ? ['--qualification'] : []),
+    `--review-report=${review}`,
     `--customer-release-config=${path.resolve(customerRelease)}`,
     `--outdir=${buildDir}`,
     `--legal-release-bindings=${path.resolve(legalBindings)}`,
     `--privacy-policy-url=${privacyPolicyUrl}`,
   ];
-  let promoted = false;
+  let completed = false;
 
   try {
     const sourceRevision = await run('git', ['rev-parse', 'HEAD'], { capture: true });
@@ -117,10 +124,14 @@ async function main() {
 
     await extractAuditedArchive(await readFile(artifact), extractedDir, contract.archive_files);
     const browsers = {};
-    for (const [label, executable] of [['minimum', minimumChromium], ['current', currentChromium]]) {
+    const matrix = [['minimum', minimumChromium], ['current', currentChromium]];
+    if (edge) matrix.push(['edge', edge]);
+    for (const [label, executable] of matrix) {
       const reportPath = path.join(candidateRoot, `${label}.json`);
       await run(process.execPath, [npmCli, 'run', 'test:browser:release'], { env: {
         ...process.env,
+        ...(qualificationReport ? { OFCA_HEADLESS: '1' } : {}),
+        OFCA_ARTIFACT_SHA256: before,
         EXTENSION_ARTIFACT_DIR: extractedDir,
         OFCA_CHROMIUM: path.resolve(executable),
         OFCA_BROWSER_LABEL: label,
@@ -131,10 +142,17 @@ async function main() {
       assert.equal(browsers[label].result, 'passed');
     }
 
+    await recordBrowserResults({ path: review, artifact, browsers });
     const after = sha256(await readFile(artifact));
     assert.equal(after, before, 'audited Chrome ZIP changed during browser qualification');
     assert.equal(await run('git', ['rev-parse', 'HEAD'], { capture: true }), sourceRevision);
     assert.equal(await run('git', ['status', '--porcelain', '--untracked-files=no'], { capture: true }), '');
+    if (qualificationReport) {
+      await writeFile(path.resolve(qualificationReport), await readFile(review), { flag: 'wx' });
+      completed = true;
+      process.stdout.write(`Internal qualification passed for ${Object.keys(browsers).join(', ')} (sha256:${before}). No promotion.\n`);
+      return;
+    }
     if (!acceptancePath) {
       throw new Error(`Browser smoke tests passed for sha256:${before}; promotion requires --acceptance-evidence with all production scenarios. Candidate: ${artifact}`);
     }
@@ -150,6 +168,7 @@ async function main() {
     const releaseDirectory = path.join(RELEASE_ROOT, before);
     const promotedArtifact = path.join(promotionDirectory, path.basename(artifact));
     await copyFile(artifact, promotedArtifact);
+    await copyFile(review, path.join(promotionDirectory, 'technical-review.json'));
     assert.equal(sha256(await readFile(promotedArtifact)), before);
 
     const report = {
@@ -175,10 +194,10 @@ async function main() {
     );
     await writeFile(path.join(promotionDirectory, 'acceptance-evidence.json'), acceptanceBytes);
     await rename(promotionDirectory, releaseDirectory);
-    promoted = true;
+    completed = true;
     process.stdout.write(`Release verification passed: ${releaseDirectory} (sha256:${before})\n`);
   } finally {
-    if (promoted) await rm(candidateRoot, { force: true, recursive: true });
+    if (completed) await rm(candidateRoot, { force: true, recursive: true });
     else process.stderr.write(`Unpromoted candidate retained for investigation: ${candidateRoot}\n`);
   }
 }

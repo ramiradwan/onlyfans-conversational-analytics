@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: Check native-entry routing, expiry and return flow against app/provisioning/session.py, app/provisioning/native_return.py, app/provisioning/native-return.js, extension/runtime/onboarding-workspace.mjs and the native admission tests before editing. -->
+<!-- CODE-VERIFY: Check native-entry routing, expiry and return flow against app/provisioning/session.py, app/provisioning/native_return.py, app/provisioning/native-return.js, extension/runtime/onboarding-workspace.mts and the native admission tests before editing. -->
 
 # Diagnose desktop setup return
 

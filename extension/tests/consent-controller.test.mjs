@@ -1,4 +1,4 @@
-import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
+import { UI_TRANSITION_MESSAGE_TYPE, OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
@@ -887,4 +887,83 @@ test('a changed capture control guard stops the command before mutation or recei
   assert.equal(checks, 2);
   assert.equal(CAPTURE_RECEIPT_KEY in h.local, false);
   assert.deepEqual(await h.controller.captureControlStatus(identity), initial);
+});
+
+function requestTransition(h, mode) {
+  const { runtime } = h.chromeApi;
+  const sender = { id: runtime.id, frameId: 0, url: runtime.getURL('setup.html') };
+  return new Promise(resolve => {
+    const admitted = runtime.onMessage.listeners[0]({ type: UI_TRANSITION_MESSAGE_TYPE, mode }, sender, resolve);
+    assert.equal(admitted, true);
+  });
+}
+
+test('Full page controls require confirmed offline ownership, including when paused', async () => {
+  let owner = 'desktop';
+  const h = harness({ captureControlOwner: () => owner });
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  for (const action of ['pause', 'resume']) {
+    const before = await h.controller.status();
+    const suspensions = h.counters.suspends;
+    let invalidations = 0;
+    h.controller.adapter.invalidate = () => { invalidations++; };
+    for (owner of ['desktop', 'unknown']) {
+      assert.equal((await h.controller.status()).capture_control_owner, owner);
+      assert.deepEqual(await requestTransition(h, action), { ok: false, code: 'transition_rejected' });
+      assert.deepEqual((await h.controller.status()).consent, before.consent);
+      assert.equal(h.counters.suspends, suspensions);
+      assert.equal(invalidations, 0);
+    }
+    owner = 'offline';
+    assert.equal((await requestTransition(h, action)).ok, true);
+    assert.equal(h.controller.state.mode, action === 'pause' ? 'paused' : 'full');
+    assert.equal(invalidations, 1);
+  }
+});
+
+test('a stale Full page action cannot take control after reconnection during suspension', async () => {
+  let owner = 'offline';
+  const h = harness({ captureControlOwner: () => owner });
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  const before = await h.controller.status();
+  h.controller.adapter.invalidate = () => assert.fail('the current channel must remain open');
+  h.controller.runtime.suspend = async () => { owner = 'desktop'; };
+  assert.deepEqual(await requestTransition(h, 'pause'), { ok: false, code: 'transition_rejected' });
+  assert.deepEqual((await h.controller.status()).consent, before.consent);
+});
+
+test('Full resume checks legal approval, site access and current ownership before committing', async () => {
+  let owner = 'offline', authorized = false, changeOwner = false;
+  const h = harness({ captureControlOwner: () => owner, activeModeAuthorization: {
+    async authorizeTransition() { return true; },
+    async reconcileActiveMode() { return true; },
+    async authorizeResume() {
+      if (changeOwner) owner = 'unknown';
+      return authorized;
+    },
+  } });
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  await h.controller.setMode('pause');
+  const before = await h.controller.status();
+  assert.equal((await requestTransition(h, 'resume')).ok, false);
+  authorized = true;
+  h.permissionState.onlyFans = false;
+  assert.equal((await requestTransition(h, 'resume')).ok, false);
+  h.permissionState.onlyFans = true;
+  changeOwner = true;
+  assert.equal((await requestTransition(h, 'resume')).ok, false);
+  assert.deepEqual((await h.controller.status()).consent, before.consent);
+  assert.equal((await requestTransition(h, 'full')).ok, false, 'restoring access cannot bypass resume');
+});
+
+test('Preview page controls stay independent of the desktop', async () => {
+  const h = harness({ captureControlOwner: () => 'unknown' });
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('preview');
+  assert.equal((await requestTransition(h, 'pause')).ok, true);
+  assert.equal((await requestTransition(h, 'resume')).ok, true);
+  assert.equal(h.controller.state.mode, 'preview');
 });

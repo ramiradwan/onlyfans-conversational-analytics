@@ -1,13 +1,9 @@
-import { uiSurface } from './ui-surfaces.mjs';
+import { uiSurface } from './ui-surfaces.mts';
 import { isReadinessRequest, READINESS_RESPONSE, type Readiness, type ReadinessResponse } from './surface-readiness.mts';
 
-export const PAIRING_PORT_NAME = 'ofca.companion.pairing';
+import { PAIRING_PORT_NAME, type PairingState } from '../contracts/browser.mts';
+export { PAIRING_PORT_NAME, type PairingState };
 export class ReadinessSuperseded extends Error {}
-
-export interface PairingState {
-  state: 'unpaired' | 'paired' | 'pairing' | 'compare' | 'pairing_failed' | 'desktop_not_ready' | 'unavailable' | 'setup_incomplete';
-  comparison_code: string | null;
-}
 
 export type PairingOwner = chrome.runtime.Port | { desktop: boolean };
 export interface PairOptions {

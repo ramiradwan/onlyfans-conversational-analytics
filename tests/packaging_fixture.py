@@ -35,6 +35,11 @@ def configured_release_source(module, destination: Path):
     native = destination / "desktop/src-tauri/target/x86_64-pc-windows-msvc/release/Bridge.exe"
     native.parent.mkdir(parents=True, exist_ok=True)
     native.write_bytes(b"native-desktop-build-fixture")
+    # Exercise the public Store build with complete synthetic release inputs.
+    (destination / "extension/desktop-download.json").write_text(json.dumps({
+        "schema": "ofca-customer-release/v1",
+        "desktop_app_download_url": "https://downloads.example.com/desktop",
+    }), encoding="utf-8")
     config = destination / "app/core/customer-release.json"
     config.write_text(json.dumps({
         "schema": "ofca-customer-release/v2",

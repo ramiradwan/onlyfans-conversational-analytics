@@ -15,7 +15,7 @@ const FIXTURES_ROOT = path.join(EXTENSION_ROOT, 'test-fixtures', 'architecture-i
 const baseOptions = await extractDepcruiseOptions(CONFIG_PATH);
 
 test('production Agent dependency graph passes all architecture boundary rules', async () => {
-  const result = await cruise(['capture', 'contracts', 'protocol', 'transport', 'runtime', 'ui', 'setup.js', 'options.js', 'popup.js'], {
+  const result = await cruise(['capture', 'contracts', 'protocol', 'transport', 'runtime', 'ui', 'setup.mts', 'options.mts', 'background.mts', 'background-read-only.mts', 'content.mts', 'page-hook.mts'], {
     ...baseOptions,
     baseDir: EXTENSION_ROOT,
   });

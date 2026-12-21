@@ -11,6 +11,9 @@ export class CompanionChannelError extends Error {
   readonly code;
   constructor(code = 'companion_session_refused') { super(code); this.code = code; }
 }
+// Only a connection error before open establishes that this endpoint was
+// unavailable. A timeout, cancellation or rejected session cannot prove that.
+export class CompanionOfflineError extends CompanionChannelError {}
 const refused = () => new CompanionChannelError();
 const MAX_BUFFERED = 128 * 1024;
 const actions = ['capture.pause', 'capture.resume', 'companion.revoked',
@@ -147,7 +150,11 @@ export async function openLoopbackSocket(url: string, { webSocketFactory = (valu
   };
   const openTimer = setTimeout(close, 10_000);
   socket.onopen = () => { clearTimeout(openTimer); openedResolve(); };
-  socket.onerror = close;
+  socket.onerror = () => {
+    // Once opened has settled, a subsequent rejection has no effect.
+    openedReject(new CompanionOfflineError());
+    close();
+  };
   // Keeps the peer's refusal code when the peer ends the connection first.
   socket.onclose = (event) => {
     if (!stopped && Number.isInteger(event?.code)) closeCode = event.code;

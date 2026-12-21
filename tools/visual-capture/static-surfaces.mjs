@@ -1,4 +1,4 @@
-// Browser qualification for the existing popup and setup page using synthetic states.
+// Browser qualification for the setup and Options pages using synthetic states.
 import assert from 'node:assert/strict';
 import { runCaptureJobs } from './capture-jobs.mjs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -83,9 +83,9 @@ async function inspect(page, fixture, width, session) {
     assert(metrics.overflow <= 1, 'Unexpected horizontal overflow: ' + metrics.overflow);
     assert.equal(metrics.brand.width, 32); assert.equal(metrics.brand.height, 32);
     assert(colorDistance(metrics.canvas, metrics.canvasToken) < 0.001, 'Canvas must use its semantic color');
-    if (fixture.surface === 'popup') {
+    if (fixture.surface === 'setup') {
       if (fixture.name === 'full_ready') {
-        const fill = await page.locator('#journey-card').evaluate((node) => getComputedStyle(node).backgroundColor);
+        const fill = await page.locator('#desktop-entry').evaluate((node) => getComputedStyle(node).backgroundColor);
         assert(colorDistance(fill, metrics.paper) < 0.001, 'Settled success must remain paper');
         metrics.successFill = fill;
       }
@@ -93,8 +93,6 @@ async function inspect(page, fixture, width, session) {
         metrics.numericFonts = await actualFonts(session, '#messages-count');
         assert(metrics.numericFonts.some((font) => font.isCustomFont && /Space Grotesk/.test(font.familyName)), 'Counts must use Space Grotesk');
       }
-    }
-    if (fixture.surface === 'setup') {
       const disclosure = { mode_choice: '#preview-disclosure',
         mode_choice_full: '#full-disclosure', full_review: '#full-disclosure' }[fixture.name];
       if (disclosure) {
@@ -209,7 +207,7 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
   const cases = staticCases(fixtures);
   await runCaptureJobs(cases, async ({ mode, fixture, width }) => {
         const viewport = fixture.pairing ? { width: 400, height: 488 }
-          : { width, height: fixture.surface === 'popup' ? 600 : width > 600 ? 900 : 844 };
+          : { width, height: width > 600 ? 900 : 844 };
         const name = `${fixture.surface}-${fixture.name}-${mode}-${viewport.width}`;
         if (process.env.STATIC_SURFACE_ONLY && !name.includes(process.env.STATIC_SURFACE_ONLY)) return;
         const finish = recorder?.begin(`static-${name}`, staticConfiguration({ mode, fixture, width }));
@@ -219,7 +217,7 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
         const context = await browser.newContext({ viewport, colorScheme: mode, reducedMotion: 'reduce', locale: 'en-US', deviceScaleFactor: 1 });
         const page = await context.newPage();
         await installWatcher(page, { requiredRegions: REQUIRED_REGIONS[fixture.surface],
-          taskTransitions: fixture.surface === 'popup' ? 'popup' : fixture.surface === 'setup' });
+          taskTransitions: fixture.surface === 'setup' });
         // Cold-delivery paint probes run without the CSS inspector affecting font discovery.
         const session = fixture.deliveryDelay ? null : await context.newCDPSession(page);
         if (session) { await session.send('DOM.enable'); await session.send('CSS.enable'); }
@@ -260,7 +258,7 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
           const paint = await page.evaluate(() => window.__staticPaint);
           const inter = paint.first.faces.find((face) => face.family === 'Inter Variable');
           assert.equal(inter?.status, 'loaded', 'Inter must be loaded at the first text frame');
-          if (fixture.surface === 'popup' && fixture.name.startsWith('preview')) {
+          if (fixture.surface === 'setup' && fixture.name.startsWith('preview')) {
             const numeric = paint.firstNumeric?.faces.find((face) => face.family === 'Space Grotesk Variable');
             assert.equal(numeric?.status, 'loaded', 'Numeric font must be loaded at the first visible count frame');
           }

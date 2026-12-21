@@ -7,7 +7,7 @@ export const workerEntries = ['background.mts', 'background-read-only.mts'];
 
 const bundles = new Map();
 const ports = new Set([
-  'companion-client', 'browser-auth', 'browser-task-owner', 'onboarding-entry',
+  'companion-client', 'browser-auth', 'browser-task-owner',
   'legal-activation-controller', 'legal-consent-authorization', 'provisioning-identity', 'account-bound-capture-bridge',
 ]);
 
@@ -36,11 +36,13 @@ async function bundle(entry) {
 function storage(values = {}) {
   return {
     async get(keys) {
+      if (keys === null) return structuredClone(values);
       return Object.fromEntries([keys].flat().filter(key => Object.hasOwn(values, key))
         .map(key => [key, structuredClone(values[key])]));
     },
     async set(update) { Object.assign(values, structuredClone(update)); },
     async remove(keys) { for (const key of [keys].flat()) delete values[key]; },
+    async clear() { for (const key of Object.keys(values)) delete values[key]; },
   };
 }
 
@@ -53,7 +55,8 @@ function event() {
   };
 }
 
-export async function workerFixture(entry, { local = {} } = {}) {
+export async function workerFixture(entry, { local = {}, session = {} } = {}) {
+  const tabs = new Map();
   const accountChange = event(), authorityInvalidated = event();
   const chrome = {
     runtime: {
@@ -61,24 +64,34 @@ export async function workerFixture(entry, { local = {} } = {}) {
       getURL: page => 'chrome-extension://synthetic-extension-id/' + page,
       onConnectExternal: event(), onMessage: event(), onInstalled: event(), onStartup: event(),
     },
-    storage: { local: storage(local), session: storage(), onChanged: event() },
-    permissions: { async contains() { return true; }, onAdded: event(), onRemoved: event() },
+    storage: { local: storage(local), session: storage(session), onChanged: event() },
+    permissions: { async contains() { return true; }, async remove() { return true; }, onAdded: event(), onRemoved: event() },
     alarms: { onAlarm: event(), async create() {}, async get() {} },
-    tabs: { async query() { return []; }, onUpdated: event(), onRemoved: event() },
+    tabs: {
+      async query() { return []; }, onUpdated: event(), onRemoved: event(),
+      async create(options) {
+        const tab = { ...options, id: tabs.size + 1, windowId: 1 };
+        tabs.set(tab.id, tab);
+        return { ...tab };
+      },
+      async get(id) { return { ...tabs.get(id) }; },
+      async update(id, options) { return { ...Object.assign(tabs.get(id), options) }; },
+    },
+    windows: { async update() {} },
     scripting: {
       async getRegisteredContentScripts() { return []; },
       async registerContentScripts() {},
       async unregisterContentScripts() {},
     },
   };
-  const observations = { invalidations: 0, notifications: 0, intentAccounts: [], sockets: [] };
+  const observations = { invalidations: 0, notifications: 0, sockets: [] };
   const companion = {
     adapter: {
       onWake() { return () => {}; },
       async clearBrainBinding() {},
       async loadBrainBinding() { throw new Error('Unpaired'); },
     },
-    registerPopup() {}, onRevoked() {}, async ensureControl() {}, reportSurface() {},
+    captureControlOwner: () => 'offline', registerPopup() {}, onRevoked() {}, async ensureControl() {}, reportSurface() {},
     async hasSavedPairing() { return false; },
     invalidate() { observations.invalidations += 1; },
     notifySurfaces() { observations.notifications += 1; },
@@ -90,12 +103,6 @@ export async function workerFixture(entry, { local = {} } = {}) {
     } },
     'browser-auth': { createBrowserAuth: options => options },
     'browser-task-owner': { createBrowserTaskOwner: options => options },
-    'onboarding-entry': { registerOnboardingWorkspace: () => ({
-      async fullPresentationIntent(account) {
-        observations.intentAccounts.push(account);
-        return observations.intent ?? null;
-      },
-    }) },
     'legal-activation-controller': { LegalActivationController: class {
       register() {}
       async status() { return { configured: true, requires_reauthorization: false }; }
@@ -118,6 +125,7 @@ export async function workerFixture(entry, { local = {} } = {}) {
   const module = { exports: {} };
   runInNewContext(await bundle(entry), {
     module, exports: module.exports, require: name => dependencies[name], chrome,
+    indexedDB: { async databases() { return []; } },
     console, crypto, URL, AbortController, AbortSignal, TextEncoder, TextDecoder, btoa, atob,
     performance, queueMicrotask, structuredClone, clearTimeout,
     setTimeout(callback, ms) { const timer = setTimeout(callback, ms); timer.unref(); return timer; },
