@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   CAPTURE_DELIVERY_TYPE,
   CAPTURE_DELIVERY_VERSION,
-} from '../capture/envelopes.mjs';
+} from '../capture/envelopes.mts';
 import {
   assertCaptureContext,
   captureSenderKey,

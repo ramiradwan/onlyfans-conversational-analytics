@@ -1,11 +1,9 @@
-import { normalizeObservedHistory, normalizeObservedMessage } from 'local-authenticated-read-connector/observations';
-import { projectHistory } from './history-observation.mjs';
+import { normalizeObservedHistory, normalizeObservedMessage, type CanonicalMessage, type MessagePageParameters } from 'local-authenticated-read-connector/observations';
+import { isRecord } from '../contracts/values.mts';
+import type { ChatRecord, MessageRecord, PreviewObservation } from './envelopes.mts';
+import { projectHistory, type ProjectedRow } from './history-observation.mts';
 
-function isRecord(value) {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function firstDefined(record, paths) {
+function firstDefined(record: unknown, paths: readonly (readonly string[])[]): unknown {
   for (const path of paths) {
     let value = record;
     for (const segment of path) {
@@ -20,13 +18,13 @@ function firstDefined(record, paths) {
   return undefined;
 }
 
-export function identifier(value) {
+export function identifier(value: unknown) {
   if (typeof value === 'string' && value.length <= 200 && value.trim().length > 0) return value.trim();
-  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
   return null;
 }
 
-export function normalizedTimestamp(value) {
+export function normalizedTimestamp(value: unknown) {
   let milliseconds;
   if (typeof value === 'number' && Number.isFinite(value)) {
     milliseconds = Math.abs(value) < 1_000_000_000_000 ? value * 1000 : value;
@@ -41,12 +39,12 @@ export function normalizedTimestamp(value) {
   if (!Number.isFinite(milliseconds)) return null;
   try {
     return new Date(milliseconds).toISOString();
-  } catch (_error) {
+  } catch {
     return null;
   }
 }
 
-export function messageDirection(record, senderId) {
+export function messageDirection(record: unknown, senderId: string | null): MessageRecord['direction'] | null {
   const counterpartyId = identifier(firstDefined(record, [['chatUserId']]));
   if (senderId === null || counterpartyId === null) return null;
   return senderId === counterpartyId ? 'inbound' : 'outbound';
@@ -74,7 +72,7 @@ export const CHAT_DISPLAY_NAME_ALIASES = Object.freeze([
 ]);
 
 /** Reduce a platform chat record to the only fields allowed across the page boundary. */
-export function normalizeChatRecord(record, observedAt) {
+export function normalizeChatRecord(record: unknown, observedAt: string): ChatRecord | null {
   if (!isRecord(record)) return null;
   const chatId = identifier(firstDefined(record, [
     ['chat_id'],
@@ -112,7 +110,7 @@ export function normalizeChatRecord(record, observedAt) {
 
 // This narrow socket-only exception has no directly observed sender. Never
 // manufacture a connector record from the recipient or attach its metadata.
-function ownEcho(record, chatId, creatorId) {
+function ownEcho(record: Record<string, unknown>, chatId: string, creatorId: string): MessageRecord | null {
   if (!creatorId || ['sender_platform_user_id', 'senderPlatformUserId', 'sender_id', 'senderId',
     'fromUser', 'from_user', 'sender', 'author'].some((key) => Object.hasOwn(record, key))) return null;
   const recipientId = identifier(firstDefined(record, [
@@ -143,11 +141,11 @@ function ownEcho(record, chatId, creatorId) {
   };
 }
 
-function passiveRecord(item, row, accountId) {
+function passiveRecord(item: CanonicalMessage, row: ProjectedRow | undefined, accountId: string): MessageRecord | null {
   const self = item.sender_platform_user_id === accountId;
   const direction = row ? row.direction : item.direction ?? (self ? 'outbound' : null);
   if (row?.conflict || row?.observation.basis === 'unknown' || direction !== (self ? 'outbound' : 'inbound')
-    || !identifier(item.id) || !identifier(item.sender_platform_user_id) || !identifier(item.chat_id)) return null;
+    || !identifier(item.id) || !identifier(item.sender_platform_user_id) || item.chat_id === null || !identifier(item.chat_id)) return null;
   return {
     message_id: item.id,
     chat_id: item.chat_id,
@@ -159,7 +157,16 @@ function passiveRecord(item, row, accountId) {
   };
 }
 
-export function normalizeMessageRecord(record, { contextChatId, creatorId, ownEchoCreatorId = null, alias } = {}) {
+interface MessageContext {
+  contextChatId?: string | null;
+  creatorId?: string | null;
+  ownEchoCreatorId?: string | null;
+  alias?: unknown;
+}
+
+export function normalizeMessageRecord(record: unknown, {
+  contextChatId, creatorId, ownEchoCreatorId = null, alias,
+}: MessageContext = {}): MessageRecord | null {
   const accountId = identifier(creatorId);
   const conversationId = identifier(contextChatId);
   if (!isRecord(record) || !accountId || !conversationId) return null;
@@ -176,8 +183,8 @@ export function normalizeMessageRecord(record, { contextChatId, creatorId, ownEc
     const rows = projectHistory(result.history, [result.data], { source: 'passive-message', accountId, conversationId });
     const primary = passiveRecord(result.data, rows?.[0], accountId);
     if (!primary || alias === undefined) return primary;
-    const other = normalizeMessageRecord(alias, { contextChatId, creatorId });
-    if (!other || ['message_id', 'chat_id', 'sender_platform_user_id', 'direction', 'sent_at', 'text']
+    const other = normalizeMessageRecord(alias, { contextChatId: conversationId, creatorId: accountId });
+    if (!other || (['message_id', 'chat_id', 'sender_platform_user_id', 'direction', 'sent_at', 'text'] as const)
       .some(key => primary[key] !== other[key])) return null;
     const a = primary.observation;
     const b = other.observation;
@@ -187,7 +194,7 @@ export function normalizeMessageRecord(record, { contextChatId, creatorId, ownEc
     }
     // Two representations of one observation must agree. Neither is a
     // later read capable of enriching a missing value on the other.
-    for (const key of ['media_count', 'is_from_queue', 'changed_at']) {
+    for (const key of ['media_count', 'is_from_queue', 'changed_at'] as const) {
       if (a[key] !== b[key]) a[key] = 'conflict';
     }
     if (a.reply[0] !== b.reply[0] || a.reply[1] !== b.reply[1]) a.reply = ['conflict'];
@@ -200,16 +207,24 @@ export function normalizeMessageRecord(record, { contextChatId, creatorId, ownEc
 
 // Only qualify a page when its actual request scope is available. Partial
 // responses and opaque native continuations can still supply individual rows.
-export function normalizeMessagePage({ accountId, conversationId, method, url, status, contentType, body }) {
+export interface ObservedRequest {
+  method: string | null;
+  url: URL;
+  status: number;
+  contentType: string | null;
+}
+
+export function normalizeMessagePage({ accountId, conversationId, method, url, status, contentType, body }:
+  ObservedRequest & { accountId: string; conversationId: string | null; body: unknown }) {
   if (method !== 'GET' || !isRecord(body) || !conversationId
     || !(Object.hasOwn(body, 'hasMore') || Object.hasOwn(body, 'next_cursor'))
     || url.searchParams.has('id')) return null;
-  const query = {};
+  const query: NonNullable<MessagePageParameters['query']> = {};
   if (url.searchParams.has('limit')) query.limit = Number(url.searchParams.get('limit'));
   if (url.searchParams.has('offset')) query.cursor = url.searchParams.get('offset');
   try {
     const page = normalizeObservedHistory({
-      accountId, parameters: { conversationId, query }, method, url: url.href, status, contentType, body,
+      accountId, parameters: { conversationId, query }, method, url: url.href, status, contentType: contentType ?? '', body,
     });
     // A matched but rejected page must not be reinterpreted one row at a time.
     if (!page.success) return [];
@@ -221,15 +236,18 @@ export function normalizeMessagePage({ accountId, conversationId, method, url, s
 }
 
 /** Transient IDs are used only to derive local deduplication tokens; no text is emitted. */
-export function previewMessageObservation(record, observedAt, creatorId, contextChatId) {
-  if (!isRecord(record) || normalizedTimestamp(observedAt) === null) return null;
+export function previewMessageObservation(record: unknown, observedAt: string, creatorId: string,
+  contextChatId: string | null): PreviewObservation | null {
+  const normalized = normalizedTimestamp(observedAt);
+  const accountId = identifier(creatorId);
+  if (!isRecord(record) || normalized === null || accountId === null) return null;
   const recordId = identifier(firstDefined(record, [['message_id'], ['messageId'], ['id']]));
   const chatId = identifier(firstDefined(record, [['chat_id'], ['chatId'], ['chat', 'id'], ['chatUserId']]))
     ?? identifier(contextChatId);
   const activityAt = normalizedTimestamp(firstDefined(record, [
     ['sent_at'], ['sentAt'], ['created_at'], ['createdAt'], ['postedAt'],
   ]));
-  if (recordId === null || chatId === null || identifier(creatorId) === null || activityAt === null) return null;
+  if (recordId === null || chatId === null || activityAt === null) return null;
   const senderId = identifier(firstDefined(record, [
     ['sender_platform_user_id'],
     ['senderPlatformUserId'],
@@ -241,27 +259,28 @@ export function previewMessageObservation(record, observedAt, creatorId, context
   ]));
   return {
     kind: 'message',
-    observed_at: normalizedTimestamp(observedAt),
+    observed_at: normalized,
     activity_at: activityAt,
-    creator_id: identifier(creatorId),
+    creator_id: accountId,
     record_id: recordId,
     chat_id: chatId,
     direction: messageDirection(record, senderId) ?? 'unknown',
   };
 }
 
-export function previewChatObservation(record, observedAt, creatorId) {
+export function previewChatObservation(record: unknown, observedAt: string, creatorId: string): PreviewObservation | null {
+  const accountId = identifier(creatorId);
   if (!isRecord(record)) return null;
   const normalized = normalizedTimestamp(observedAt);
   const recordId = identifier(firstDefined(record, [['chat_id'], ['chatId'], ['id'], ['withUser', 'id'], ['with_user', 'id']]));
   const activityAt = normalizedTimestamp(firstDefined(record, [
     ['lastMessage', 'createdAt'], ['last_message', 'created_at'], ['updated_at'], ['updatedAt'], ['changedAt'],
   ]));
-  return normalized === null || recordId === null || identifier(creatorId) === null || activityAt === null ? null : {
+  return normalized === null || recordId === null || accountId === null || activityAt === null ? null : {
     kind: 'chat',
     observed_at: normalized,
     activity_at: activityAt,
-    creator_id: identifier(creatorId),
+    creator_id: accountId,
     record_id: recordId,
   };
 }

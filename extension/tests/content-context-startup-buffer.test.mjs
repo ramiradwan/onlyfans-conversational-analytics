@@ -9,15 +9,16 @@ import {
   CAPTURE_MESSAGE_TYPE,
   CAPTURE_PROTOCOL_VERSION,
   isCaptureDelivery,
-} from '../capture/envelopes.mjs';
-import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
+} from '../capture/envelopes.mts';
+import { installContentReports } from '../capture/content-reports.mts';
+import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
 
 const CONSENT_EPOCH = '10000000-0000-4000-8000-000000000008';
 const PAGE_EPOCH = '10000000-0000-4000-8000-000000000001';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 const bundle = (await build({
-  entryPoints: [fileURLToPath(new URL('../content.js', import.meta.url))],
+  entryPoints: [fileURLToPath(new URL('../content.mts', import.meta.url))],
   bundle: true,
   format: 'iife',
   platform: 'browser',
@@ -242,13 +243,15 @@ test('100 queue drops send at most 11 queue notifications in 10 seconds', () => 
   globalThis.clearTimeout = timers.clearTimeout;
   globalThis.chrome = { runtime: { sendMessage(message) { delivered.push(structuredClone(message)); } } };
   try {
-    const queue = new CaptureDeliveryQueue({ send: async () => ({ ok: true }), maxEntries: 0 });
+    const queue = new CaptureDeliveryQueue({ send: async () => ({ ok: true }), maxEntries: 0,
+      onDrop: installContentReports().reportDrop });
     for (let i = 0; i < 100; i++) {
       assert.throws(() => queue.enqueue({ sequence: i }));
       timers.tick(100);
     }
     timers.tick(1_000);
-    assert.ok(delivered.filter(message => message.type === 'ofca.capture.queue.changed').length <= 11);
+    const notifications = delivered.filter(message => message.type === 'ofca.capture.queue.changed');
+    assert.ok(notifications.length >= 1 && notifications.length <= 11);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
     globalThis.clearTimeout = originalClearTimeout;

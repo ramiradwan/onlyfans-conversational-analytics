@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
+import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { DeliveryAcceptance } from '../transport/delivery-acceptance-core.mts';
 

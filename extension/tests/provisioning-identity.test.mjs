@@ -327,8 +327,8 @@ test('hooked identity responses bind the observed account to the current documen
     window: pageWindow,
   });
   await Promise.all([
-    bundledSource('../page-hook.js').then((source) => vm.runInContext(source, pageContext)),
-    bundledSource('../content.js').then((source) => vm.runInContext(source, contentContext)),
+    bundledSource('../page-hook.mts').then((source) => vm.runInContext(source, pageContext)),
+    bundledSource('../content.mts').then((source) => vm.runInContext(source, contentContext)),
   ]);
 
   dispatchPageMessage({ type: 'ofca.capture.control', version: 2, action: 'resume' });

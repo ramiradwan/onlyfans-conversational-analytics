@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   messageDirection,
   previewMessageObservation,
-} from '../capture/normalization.mjs';
+} from '../capture/normalization.mts';
 
 test('message direction is inbound when the sender is the record counterparty', () => {
   assert.equal(messageDirection({ chatUserId: 'fan-synthetic' }, 'fan-synthetic'), 'inbound');

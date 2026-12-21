@@ -86,18 +86,16 @@ const FORBIDDEN_PERMISSIONS = Object.freeze([
 // Browser-visible names stay fixed when their source files move to TypeScript.
 export const BROWSER_ENTRIES = Object.freeze({
   'background.js': 'background-read-only.mts',
-  'content.js': 'content.js',
-  'page-hook.js': 'page-hook.js',
+  'content.js': 'content.mts',
+  'page-hook.js': 'page-hook.mts',
+  'page-hook-mode-identity.js': 'page-hook-mode-identity.mts',
+  'page-hook-mode-preview.js': 'page-hook-mode-preview.mts',
+  'page-hook-mode-full.js': 'page-hook-mode-full.mts',
   'popup.js': 'popup.js',
   'setup.js': 'setup.js',
   'options.js': 'options.js',
 });
-const MODE_SCRIPT_FILES = Object.freeze([
-  'page-hook-mode-identity.js',
-  'page-hook-mode-preview.js',
-  'page-hook-mode-full.js',
-]);
-const SCRIPT_FILES = Object.freeze([...Object.keys(BROWSER_ENTRIES), ...MODE_SCRIPT_FILES]);
+const SCRIPT_FILES = Object.freeze(Object.keys(BROWSER_ENTRIES));
 const NOTICE_FILE = 'THIRD_PARTY_NOTICES.txt';
 const ICON_FILES = Object.freeze(['icons/icon48.png', 'icons/icon128.png']);
 const STATIC_UI_FILES = Object.freeze(['popup.html', 'popup.css', 'setup.html', 'setup.css', 'options.html', 'signing-helper.html', 'sign-in-waiting.html']);
@@ -943,7 +941,7 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
   for (const [filename, { bytes }] of compiled) {
     await writeFile(path.join(DIST, filename), bytes);
   }
-  for (const filename of [...MODE_SCRIPT_FILES, ...STATIC_UI_FILES]) {
+  for (const filename of STATIC_UI_FILES) {
     await copyFile(path.join(ROOT, filename), path.join(DIST, filename));
   }
   await writeFile(

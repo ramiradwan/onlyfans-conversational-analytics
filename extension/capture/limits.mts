@@ -10,11 +10,11 @@ export const CAPTURE_LIMITS = Object.freeze({
 
 const encoder = new TextEncoder();
 
-export function utf8Bytes(value) {
+export function utf8Bytes(value: string) {
   return encoder.encode(value).byteLength;
 }
 
-export function fitsUtf8(value, maxBytes) {
+export function fitsUtf8(value: unknown, maxBytes: number): value is string {
   return typeof value === 'string'
     && value.length <= maxBytes
     && utf8Bytes(value) <= maxBytes;

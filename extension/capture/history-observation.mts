@@ -1,10 +1,11 @@
-import { isMessageObservation } from '../protocol/message-observation.mts';
+import { oneOf } from '../contracts/values.mts';
+import { isMessageObservation, type MessageObservation } from '../protocol/message-observation.mts';
 
-const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const exact = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Reflect.ownKeys(value).length === keys.length
   && keys.every(key => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
 
-function dense(value, limit) {
+function dense(value: unknown, limit: number): value is unknown[] {
   if (!Array.isArray(value) || value.length > limit || Reflect.ownKeys(value).length !== value.length + 1) return false;
   for (let i = 0; i < value.length; i++) {
     if (!Object.hasOwn(Object.getOwnPropertyDescriptor(value, i) ?? {}, 'value')) return false;
@@ -12,33 +13,33 @@ function dense(value, limit) {
   return true;
 }
 
-function field(value, name) {
+function field(value: unknown, name: string) {
   if (!exact(value, ['present', 'value_type', 'value_token'])) return false;
   if (value.present === false) return value.value_type === null && value.value_token === null;
-  if (value.present !== true || !['null', 'string', 'number', 'boolean', 'array', 'object'].includes(value.value_type)) return false;
+  if (value.present !== true || !oneOf(value.value_type, ['null', 'string', 'number', 'boolean', 'array', 'object'])) return false;
   if (value.value_token === null) return true;
   return value.value_type === 'string' && (name === 'responseType' ? value.value_token === 'literal-message'
-    : ['literal-call_requested', 'literal-call_missed', 'literal-call_approved', 'literal-call_paid',
-      'literal-call_ended', 'literal-call_declined', 'literal-call_disconnected'].includes(value.value_token));
+    : oneOf(value.value_token, ['literal-call_requested', 'literal-call_missed', 'literal-call_approved', 'literal-call_paid',
+      'literal-call_ended', 'literal-call_declined', 'literal-call_disconnected']));
 }
 
 // Keep the connector's classification. Only its bounded, reviewed vocabulary
 // may cross this boundary, never arbitrary page fields or a bare kind index.
-function kindTemplate(value) {
+function kindTemplate(value: unknown): value is Record<string, unknown> {
   if (!exact(value, ['schema', 'mapping_version', 'evidence_standard', 'client_pin_set_version',
     'kind', 'rule_id', 'evidence_state', 'source_kind_evidence'])
     || value.schema !== 'connector-history-kind/v1' || value.mapping_version !== 'onlyfans-event-kind/0.2.0'
     || value.evidence_standard !== 'client-parity' || value.client_pin_set_version !== 'onlyfans-client-parity-pins/2026-10-04.1'
-    || !['human_message', 'non_message_event', 'unknown'].includes(value.kind)) return false;
+    || !oneOf(value.kind, ['human_message', 'non_message_event', 'unknown'])) return false;
   if (value.kind === 'unknown') {
-    if (!['U-UNAVAILABLE', 'U-CONFLICT', 'U-SCOPE', 'U-RESPONSE', 'U-SYSTEM'].includes(value.rule_id)
-      || !['missing', 'unsupported', 'unavailable', 'conflicting', 'out_of_scope'].includes(value.evidence_state)) return false;
+    if (!oneOf(value.rule_id, ['U-UNAVAILABLE', 'U-CONFLICT', 'U-SCOPE', 'U-RESPONSE', 'U-SYSTEM'])
+      || !oneOf(value.evidence_state, ['missing', 'unsupported', 'unavailable', 'conflicting', 'out_of_scope'])) return false;
   } else if (value.evidence_state !== 'supported'
     || value.rule_id !== (value.kind === 'human_message' ? 'CP-H1' : 'CP-S1')) return false;
   const source = value.source_kind_evidence;
   if (!exact(source, ['availability', 'representations', 'alias_comparisons'])
     || !exact(source.alias_comparisons, ['responseType', 'systemType'])
-    || !Object.values(source.alias_comparisons).every(state => ['not-applicable', 'equal', 'different', 'indeterminate'].includes(state))
+    || !Object.values(source.alias_comparisons).every(state => oneOf(state, ['not-applicable', 'equal', 'different', 'indeterminate']))
     || !dense(source.representations, 2)) return false;
   const rows = source.representations;
   if (source.availability === 'unavailable') return rows.length === 0 && value.kind === 'unknown';
@@ -49,7 +50,7 @@ function kindTemplate(value) {
       && field(item.fields.responseType, 'responseType') && field(item.fields.systemType, 'systemType'));
 }
 
-function metadata(row, source) {
+function metadata(row: Record<string, unknown>, id: string, source: string): MessageObservation | null {
   if (!dense(row.reply, 2)) return null;
   const targetTooLong = row.reply.length === 2 && row.reply[0] === 'ref'
     && typeof row.reply[1] === 'string' && row.reply[1].length > 200;
@@ -62,17 +63,30 @@ function metadata(row, source) {
     changed_at: typeof row.changedAt === 'string' && row.changedAt.startsWith('0000-') ? 'unsupported' : row.changedAt,
     reply: targetTooLong ? ['unsupported'] : row.reply,
   };
-  return isMessageObservation(observation, row.id) ? { ...observation, reply: [...observation.reply] } : null;
+  return isMessageObservation(observation, id) ? { ...observation, reply: [...observation.reply] } : null;
 }
 
 // The optional projection must match the accepted page as a whole. A failed
 // projection cannot attach a different row's evidence or trigger another read.
-/**
- * @param {unknown} history
- * @param {readonly { id: string, chat_id: string | null }[]} items
- * @param {{source: string, accountId: string, conversationId: string, generationId?: string | null}} context
- */
-export function projectHistory(history, items, { source, accountId, conversationId, generationId = null }) {
+interface HistoryScope {
+  source: MessageObservation['sources'][number];
+  accountId: string;
+  conversationId: string;
+  generationId?: string | null;
+}
+
+export interface ProjectedRow {
+  direction: 'inbound' | 'outbound' | null;
+  conflict: boolean;
+  observation: MessageObservation;
+  event_kind?: { context: Record<string, unknown> };
+}
+
+export function projectHistory(
+  history: unknown,
+  items: readonly { id: string; chat_id: string | null }[],
+  { source, accountId, conversationId, generationId = null }: HistoryScope,
+): ProjectedRow[] | null {
   const single = source === 'passive-message';
   if (!exact(history, ['schema', 'source', 'context', 'kinds', 'items'])
     || history.schema !== 'connector-history/v1' || history.source !== source
@@ -85,22 +99,22 @@ export function projectHistory(history, items, { source, accountId, conversation
     || context.method !== (single ? null : 'GET')
     || context.endpoint !== (single ? null : '/api2/v2/chats/{id}/messages')
     || (single ? context.surface !== 'passive-message' || items.length !== 1 || kinds.length !== 0
-      : !['native-rest-message-page', 'reduced-message-page'].includes(context.surface))
+      : !oneOf(context.surface, ['native-rest-message-page', 'reduced-message-page']))
     || !kinds.every(kindTemplate)) return null;
   const result = [];
   for (const [index, item] of items.entries()) {
     const row = history.items[index];
     if (!exact(row, ['id', 'kind', 'direction', 'basis', 'conflict', 'mediaCount', 'isFromQueue', 'changedAt', 'reply'])
       || row.id !== item.id || item.chat_id !== conversationId
-      || ![null, 'inbound', 'outbound'].includes(row.direction) || typeof row.conflict !== 'boolean'
-      || (single ? row.kind !== null : !Number.isInteger(row.kind) || row.kind < 0 || row.kind >= kinds.length)) return null;
-    const observation = metadata(row, source);
+      || (row.direction !== null && !oneOf(row.direction, ['inbound', 'outbound'])) || typeof row.conflict !== 'boolean'
+      || (single ? row.kind !== null : typeof row.kind !== 'number' || !Number.isInteger(row.kind) || row.kind < 0 || row.kind >= kinds.length)) return null;
+    const observation = metadata(row, item.id, source);
     if (!observation) return null;
     result.push({
       direction: row.direction,
       conflict: row.conflict,
       observation,
-      ...(source === 'authenticated-history' ? { event_kind: { ...kinds[row.kind], context } } : {}),
+      ...(source === 'authenticated-history' && typeof row.kind === 'number' ? { event_kind: { ...kinds[row.kind], context } } : {}),
     });
   }
   return result;

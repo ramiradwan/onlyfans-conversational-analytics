@@ -1,4 +1,4 @@
-import { isPreviewObservation } from '../capture/envelopes.mjs';
+import { isPreviewObservation } from '../capture/envelopes.mts';
 
 export const PREVIEW_METRICS_STORAGE_KEY = 'ofca_preview_metrics_v2';
 export const LEGACY_PREVIEW_METRICS_STORAGE_KEY = 'ofca_preview_metrics_v1';

@@ -1,5 +1,5 @@
 import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
-import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION } from '../capture/envelopes.mjs';
+import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 
 export const OBSERVER_HELPER_KEY = 'onboarding_observer_helper_v2';
 const HELPER_SESSION_KEY = 'onboarding_observer_session_v2';

@@ -1,11 +1,11 @@
-import { fitsUtf8 } from './limits.mjs';
+import { fitsUtf8 } from './limits.mts';
 
-export function parseBoundedJson(text, maxBytes) {
+export function parseBoundedJson(text: unknown, maxBytes: number): unknown {
   if (!fitsUtf8(text, maxBytes)) throw new Error('capture_response_too_large');
   return JSON.parse(text);
 }
 
-export async function readBoundedJson(response, maxBytes, timeoutMs = 5_000) {
+export async function readBoundedJson(response: Response, maxBytes: number, timeoutMs = 5_000): Promise<unknown> {
   const length = Number(response.headers?.get('content-length'));
   if (Number.isFinite(length) && length > maxBytes) {
     void response.body?.cancel().catch(() => undefined);
@@ -13,9 +13,9 @@ export async function readBoundedJson(response, maxBytes, timeoutMs = 5_000) {
   }
   if (!response.body?.getReader) throw new Error('capture_response_unreadable');
   const reader = response.body.getReader();
-  let timer;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let completed = false;
-  const timeout = new Promise((_, reject) => {
+  const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error('capture_response_timeout')), timeoutMs);
   });
   const decoder = new TextDecoder();

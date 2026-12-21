@@ -1,7 +1,7 @@
 import {
   CAPTURE_DELIVERY_TYPE,
   isCaptureDelivery,
-} from '../capture/envelopes.mjs';
+} from '../capture/envelopes.mts';
 import {
   assertCaptureContext,
   captureSenderKey,

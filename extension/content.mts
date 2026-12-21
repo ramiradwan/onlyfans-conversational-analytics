@@ -8,31 +8,52 @@ import {
   PAGE_CONTROL_STATUS_TYPE,
   CAPTURE_STATE_QUERY_TYPE,
   PREVIEW_MESSAGE_TYPE,
+  type CaptureDelivery,
+  type CaptureEnvelope,
+  type PageStatus,
+  isPageStatus,
   isCaptureEnvelope,
   isPreviewEnvelope,
   isProvisioningIdentityEnvelope,
-} from './capture/envelopes.mjs';
-import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
+} from './capture/envelopes.mts';
+import { installContentReports } from './capture/content-reports.mts';
+import { isRecord, oneOf } from './contracts/values.mts';
+import { CaptureDeliveryQueue } from './capture/delivery-queue.mts';
+
+type CaptureBridgeGlobals = {
+  __OFCA_CAPTURE_BRIDGE_CONTROLLER__?: { version: string | number; resume(): Promise<void>; stop(): void };
+  __OFCA_CAPTURE_BRIDGE_ACTIVE__?: boolean;
+};
+
+function errorCode(error: unknown) {
+  return isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
+}
+
+function failed(response: unknown) {
+  return !isRecord(response) || response.ok !== true;
+}
 
 (function installCaptureBridge() {
-  const previous = globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
+  const bridge: typeof globalThis & CaptureBridgeGlobals = globalThis;
+  const previous = bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
   if (previous?.version === CAPTURE_PROTOCOL_VERSION) {
     void previous.resume();
     return;
   }
   previous?.stop?.();
-  if (globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__) return;
-  globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__ = true;
+  if (bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__) return;
+  bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__ = true;
 
+  const reports = installContentReports();
   const pageOrigin = window.location.origin;
   let active = true;
   let forwarding = false;
   let stateGeneration = 0;
-  const statusWaiters = new Set();
+  const statusWaiters = new Set<(status: PageStatus | null) => void>();
   let droppedEnvelopeCount = 0;
   let deliveryFailureCount = 0;
 
-  function reportBridgeDrop(reason) {
+  function reportBridgeDrop(reason: string) {
     droppedEnvelopeCount += 1;
     console.warn('[Conversation Analytics] page observation rejected', {
       reason,
@@ -48,8 +69,8 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
     });
   }
 
-  function sendRuntimeMessage(message, signal = null) {
-    return new Promise((resolve, reject) => {
+  function sendRuntimeMessage(message: unknown, signal: AbortSignal | null = null) {
+    return new Promise<unknown>((resolve, reject) => {
       signal?.throwIfAborted();
       let settled = false;
       const timeout = setTimeout(() => {
@@ -64,7 +85,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
-        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
       };
       signal?.addEventListener('abort', abort, { once: true });
       try {
@@ -84,39 +105,40 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
         settled = true;
         clearTimeout(timeout);
         signal?.removeEventListener('abort', abort);
-        reject(error);
+        reject(error instanceof Error ? error : new Error('runtime_delivery_failed'));
       }
     });
   }
 
-  let consentEpoch = null;
+  let consentEpoch: string | null = null;
   const createQueue = () => new CaptureDeliveryQueue({
-    send: (delivery, signal) => sendRuntimeMessage(delivery, signal),
+    send: sendRuntimeMessage,
+    onDrop: reason => reports.reportDrop(reason),
   });
   let deliveryQueue = createQueue();
 
-  function enqueueCaptureDelivery(delivery) {
+  function enqueueCaptureDelivery(delivery: CaptureDelivery) {
     try {
-      void deliveryQueue.enqueue(delivery).catch((error) => {
-        reportDeliveryFailure(error?.code ?? 'runtime_delivery_failed');
+      void deliveryQueue.enqueue(delivery).catch((error: unknown) => {
+        reportDeliveryFailure(errorCode(error) ?? 'runtime_delivery_failed');
       });
     } catch (error) {
-      reportDeliveryFailure(error?.code ?? 'delivery_queue_full');
+      reportDeliveryFailure(errorCode(error) ?? 'delivery_queue_full');
     }
   }
 
-  function makeCaptureDelivery(envelope, createdAtMs = Date.now(), deliveryId = crypto.randomUUID()) {
+  function makeCaptureDelivery(envelope: CaptureEnvelope, epoch: string): CaptureDelivery {
     return {
       type: CAPTURE_DELIVERY_TYPE,
       version: CAPTURE_DELIVERY_VERSION,
-      delivery_id: deliveryId,
-      created_at_ms: createdAtMs,
-      consent_epoch: consentEpoch,
+      delivery_id: crypto.randomUUID(),
+      created_at_ms: Date.now(),
+      consent_epoch: epoch,
       observation: envelope.observation,
     };
   }
 
-  function pageControl(action) {
+  function pageControl(action: string) {
     window.postMessage({ type: PAGE_CONTROL_MESSAGE_TYPE, version: PAGE_CONTROL_VERSION, action }, pageOrigin);
   }
 
@@ -134,7 +156,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
     try {
       const response = await sendRuntimeMessage({ type: CAPTURE_STATE_QUERY_TYPE });
       if (!active || generation !== stateGeneration) return;
-      if (response?.ok !== true || !['full', 'preview'].includes(response.mode)
+      if (!isRecord(response) || response.ok !== true || !oneOf(response.mode, ['full', 'preview'])
         || typeof response.consent_epoch !== 'string') { pause(); return; }
       if (consentEpoch !== response.consent_epoch || !forwarding) {
         pause();
@@ -152,7 +174,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
     }
   }
 
-  function forwardRuntimeMessage(message, isDeliveryFailure) {
+  function forwardRuntimeMessage(message: unknown, isDeliveryFailure = failed) {
     void sendRuntimeMessage(message).then(
       (response) => {
         if (isDeliveryFailure(response)) reportDeliveryFailure();
@@ -161,11 +183,14 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
     );
   }
 
-  function pageMessageListener(event) {
+  function pageMessageListener(event: MessageEvent<unknown>) {
     if (event.source !== window || event.origin !== pageOrigin) return;
     const envelope = event.data;
+    if (!isRecord(envelope)) return;
     if (envelope?.type === PAGE_CONTROL_STATUS_TYPE && envelope.version === PAGE_CONTROL_VERSION) {
-      if (active && forwarding && envelope.status?.active === true && envelope.status.forwarding === false) {
+      if (!isPageStatus(envelope.status)) return;
+      reports.observePageStatus(envelope.status);
+      if (active && forwarding && envelope.status.active === true && envelope.status.forwarding === false) {
         pageControl('resume');
         pageControl('refresh_identity');
       }
@@ -181,7 +206,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
         return;
       }
       if (consentEpoch === null) return;
-      enqueueCaptureDelivery(makeCaptureDelivery(envelope));
+      enqueueCaptureDelivery(makeCaptureDelivery(envelope, consentEpoch));
       return;
     }
     if (envelope?.type === PREVIEW_MESSAGE_TYPE) {
@@ -189,7 +214,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
         reportBridgeDrop('invalid_preview_envelope');
         return;
       }
-      forwardRuntimeMessage({ type: 'ofca.preview.delivery', consent_epoch: consentEpoch, envelope }, (response) => response?.ok !== true);
+      forwardRuntimeMessage({ type: 'ofca.preview.delivery', consent_epoch: consentEpoch, envelope });
       return;
     }
     if (!isProvisioningIdentityEnvelope(envelope)) {
@@ -198,7 +223,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
       }
       return;
     }
-    forwardRuntimeMessage(envelope, (response) => response?.ok !== true);
+    forwardRuntimeMessage(envelope);
   }
 
   function stop() {
@@ -214,26 +239,25 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
       action: 'stop',
     }, pageOrigin);
     chrome.runtime.onMessage.removeListener?.(runtimeMessageListener);
-    delete globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
-    delete globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
+    delete bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
+    delete bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
   }
 
-  const runtimeMessageListener = (message, _sender, sendResponse) => {
-    if (message?.type !== PAGE_CONTROL_MESSAGE_TYPE) return false;
+  const runtimeMessageListener = (message: unknown, _sender: chrome.runtime.MessageSender, sendResponse: (response: unknown) => void) => {
+    if (!isRecord(message) || message.type !== PAGE_CONTROL_MESSAGE_TYPE) return false;
     if (message.action === 'status' && message.version === PAGE_CONTROL_VERSION) {
-      let timer;
-      const finish = (status) => {
+      const finish = (status: PageStatus | null) => {
         clearTimeout(timer);
         statusWaiters.delete(finish);
         sendResponse?.(status ? { ...status, active: active && status.active,
           forwarding: forwarding && status.forwarding } : null);
       };
       statusWaiters.add(finish);
-      timer = setTimeout(() => finish(null), 1_000);
+      const timer = setTimeout(() => finish(null), 1_000);
       pageControl('status');
       return true;
     }
-    if (['pause', 'resume'].includes(message.action) && message.version === PAGE_CONTROL_VERSION) {
+    if (oneOf(message.action, ['pause', 'resume']) && message.version === PAGE_CONTROL_VERSION) {
       if (active) {
         if (message.action === 'pause') pause();
         else {
@@ -268,7 +292,7 @@ import { CaptureDeliveryQueue } from './capture/delivery-queue.mjs';
     return false;
   };
   chrome.runtime.onMessage.addListener(runtimeMessageListener);
-  globalThis.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_PROTOCOL_VERSION, resume, stop });
+  bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_PROTOCOL_VERSION, resume, stop });
   window.addEventListener('message', pageMessageListener);
   window.addEventListener('pagehide', stop);
   void resume();

@@ -4,8 +4,8 @@ import {
 } from '../runtime/capture-context.mjs';
 
 import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION,
-  PROVISIONING_IDENTITY_RESET_TYPE, isProvisioningIdentityEnvelope } from '../capture/envelopes.mjs';
-import { profileLabels, validProfileLabels } from '../capture/profile-labels.mjs';
+  PROVISIONING_IDENTITY_RESET_TYPE, isProvisioningIdentityEnvelope } from '../capture/envelopes.mts';
+import { profileLabels, validProfileLabels } from '../capture/profile-labels.mts';
 
 export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';
 export const PROVISIONING_IDENTITY_VERSION = 1;

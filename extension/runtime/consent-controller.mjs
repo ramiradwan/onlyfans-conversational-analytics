@@ -22,7 +22,7 @@ import {
   CAPTURE_STATE_QUERY_TYPE,
   PREVIEW_MESSAGE_TYPE,
   isPreviewEnvelope,
-} from '../capture/envelopes.mjs';
+} from '../capture/envelopes.mts';
 
 export const CONSENT_STORAGE_KEY = 'ofca_consent_v1';
 export const ACTIVE_ACCOUNT_PARTITION_KEY = 'active_account_partition_v5';

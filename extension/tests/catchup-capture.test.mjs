@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConsentController } from '../runtime/consent-controller.mjs';
-import { CaptureDeliveryQueue } from '../capture/delivery-queue.mjs';
+import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
 
 test('capture reports reuse page status and preserve sleeping tabs', async () => {
   const controller = Object.create(ConsentController.prototype);
@@ -46,8 +46,9 @@ test('delivery drop reporting survives content script reinjection', async () => 
     sendMessage: async () => {} } };
   try {
     for (const name of ['first', 'second']) {
-      const { CaptureDeliveryQueue: Queue } = await import(`../capture/delivery-queue.mjs?${name}`);
-      const queue = new Queue({ send: async () => ({ ok: false, retryable: false }), now: () => 1_000_000 });
+      const { installContentReports } = await import(`../capture/content-reports.mts?${name}`);
+      const queue = new CaptureDeliveryQueue({ onDrop: installContentReports().reportDrop,
+        send: async () => ({ ok: false, retryable: false }), now: () => 1_000_000 });
       await assert.rejects(queue.enqueue({ created_at_ms: 0 }));
     }
     assert.equal(listeners.length, 1);

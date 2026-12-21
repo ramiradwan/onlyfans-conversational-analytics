@@ -7,13 +7,14 @@ const wrapper = 'packaged-signer-rule:packaged-signer-rule';
 const snow = 'vendor/companion-snow/ofca_snow_wasm.js';
 const workerOnly = [snow, wrapper, connector + 'signing/index.js'];
 const required = {
-  'background.js': [...workerOnly, 'runtime/desktop-port.mts', 'runtime/browser-surface.ts', 'runtime/packaged-snow.mjs'],
+  'background.js': [...workerOnly, 'runtime/desktop-port.mjs', 'runtime/browser-surface.ts', 'runtime/packaged-snow.mjs'],
   'page-hook.js': [connector + 'observations.js'],
 };
 
-test('the browser keeps six stable script names and a read-only service worker', () => {
+test('the browser keeps stable script names and a read-only service worker', () => {
   assert.deepEqual(Object.keys(BROWSER_ENTRIES).sort(), [
-    'background.js', 'content.js', 'options.js', 'page-hook.js', 'popup.js', 'setup.js',
+    'background.js', 'content.js', 'options.js', 'page-hook-mode-full.js', 'page-hook-mode-identity.js', 'page-hook-mode-preview.js',
+    'page-hook.js', 'popup.js', 'setup.js',
   ]);
   assert.match(BROWSER_ENTRIES['background.js'], /^background-read-only\.m?[jt]s$/u);
 });
