@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from threading import Event
 
 import pytest
 
@@ -12,6 +13,248 @@ from tests.test_continuous_analytics import ready
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal, insert_message
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
+
+
+@pytest.mark.asyncio
+async def test_summary_reads_while_all_build_workers_are_busy(ready, monkeypatch):
+    from app.services import insights_service
+
+    f = ready
+    f.scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=1)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: f)
+    started, release = Event(), Event()
+    build = f.pipeline.build_candidate
+
+    def held(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return build(*args, **kwargs)
+
+    try:
+        await f.scheduler.start()
+        await f.scheduler.wait(ACCOUNT)
+        monkeypatch.setattr(f.pipeline, "build_candidate", held)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "pending", NOW, 10)
+            advance(db)
+        await f.scheduler.schedule(ACCOUNT, f.source.account_revision(ACCOUNT))
+        assert await asyncio.to_thread(started.wait, 3)
+        update = await asyncio.wait_for(insights_service.build_analytics_update(ACCOUNT, None, None), 2)
+        assert update.creator_metrics.message_count == 9
+    finally:
+        release.set()
+        assert await f.scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_yields_during_question_and_finishes_its_checks(ready, monkeypatch):
+    from types import SimpleNamespace
+    from app.services import insights_service
+    from tests.test_analytics_evidence import policy
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    started, release = Event(), Event()
+    checks, yields = [], []
+
+    def execute(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+
+    def prepare(account, revision, cancellation_check):
+        for _ in range(3):
+            assert not cancellation_check()
+            checks.append(revision)
+        return True
+
+    def pause(timeout):
+        assert 0 < timeout <= .01
+        yields.append(len(checks))
+        return False
+
+    ready.scheduler = scheduler
+    ready.questions = SimpleNamespace(closed=False, execute=execute)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: ready)
+    monkeypatch.setattr(ready.pipeline, "prepare_questions", prepare)
+    monkeypatch.setattr(scheduler._publication_closed, "wait", pause)
+    question = asyncio.create_task(insights_service.answer_question(policy(ACCOUNT), {}))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        assert await scheduler._projection_is_current(ACCOUNT, 1)
+        release.set()
+        await question
+        assert await scheduler._projection_is_current(ACCOUNT, 2)
+        assert checks == [1, 1, 1, 2, 2, 2]
+        assert yields == [0, 1, 2]
+    finally:
+        release.set()
+        await question
+        assert await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_revision_supersedes_an_older_currentness_check(ready, monkeypatch):
+    scheduler = InProcessProjectionScheduler(ready.pipeline, worker_count=1)
+    started, release = Event(), Event()
+    checked = []
+
+    def verify(account, revision, *, cancellation_check):
+        started.set()
+        assert release.wait(10)
+        checked.append(cancellation_check())
+        return False
+
+    monkeypatch.setattr(ready.pipeline, "_prepare_questions", verify)
+    probe = asyncio.create_task(scheduler._projection_is_current(ACCOUNT, 1))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        with ready.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "pending", NOW, 10)
+            advance(db)
+        await scheduler.schedule(ACCOUNT, 2)
+        release.set()
+        assert not await probe
+        assert checked == [True]
+        assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        cold_equal(ready, ready.stores.projections.get_artifact(ACCOUNT))
+    finally:
+        release.set()
+        await probe
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_published_read_keeps_storage_until_return(ready):
+    from app.analytics.errors import ProjectionBackpressure, ProjectionCoordinatorClosed
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline, worker_count=1)
+    started, release = Event(), Event()
+
+    def held():
+        started.set()
+        assert release.wait(10)
+
+    read = asyncio.create_task(scheduler.run_read(held))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        with pytest.raises(ProjectionBackpressure):
+            await scheduler.run_read(lambda: None)
+        assert not await scheduler.close(timeout=0)
+        assert scheduler.detached_worker_count == 1
+        with pytest.raises(ProjectionCoordinatorClosed):
+            await scheduler.run_read(lambda: None)
+    finally:
+        release.set()
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_pending_arrivals_coalesce_while_a_published_read_is_open(ready, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.services.insights_service import _published
+
+    f = ready
+    f.scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=1, queue_capacity=1)
+    started, release = Event(), Event()
+    revisions = []
+
+    def hold(projection):
+        started.set()
+        assert release.wait(10)
+        return projection.source_revision
+
+    def record(*args, **kwargs):
+        candidate = build(*args, **kwargs)
+        revisions.append(candidate.source_revision)
+        return candidate
+
+    read = None
+    try:
+        await f.scheduler.start()
+        await f.scheduler.wait(ACCOUNT)
+        build = f.pipeline.build_candidate
+        monkeypatch.setattr(f.pipeline, "build_candidate", record)
+        read = asyncio.create_task(_published(f, ACCOUNT, hold))
+        assert await asyncio.to_thread(started.wait, 3)
+        for i in range(8):
+            with f.repositories.database.transaction() as db:
+                insert_message(db, "chat-0", f"arrival-{i}", NOW, 10+i)
+                advance(db)
+            revision = f.source.account_revision(ACCOUNT)
+            await f.scheduler.schedule(ACCOUNT, revision)
+        state = await asyncio.wait_for(f.scheduler.wait(ACCOUNT), 4)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert revisions == [revision]
+        release.set()
+        with pytest.raises(ProjectionUnavailable):
+            await read
+        cold_equal(f, f.stores.projections.get_artifact(ACCOUNT))
+    finally:
+        release.set()
+        if read:
+            await asyncio.gather(read, return_exceptions=True)
+        assert await f.scheduler.close(timeout=10)
+
+
+def test_summary_combines_repeated_exact_contributions(monkeypatch):
+    import json
+    from fractions import Fraction
+    from app.analytics import summary_buckets as buckets
+    from app.models.analytics import AnalyticsWindow, WindowScope
+
+    instants = [buckets.timestamp(NOW + timedelta(minutes=i)) for i in range(10)]
+    raw = json.dumps([[at, at, True, True, 1, 1, 1, 0, 0, "-1/3", "2/7", {}] for at in instants])
+    values = []
+
+    def observe(value):
+        values.append(value)
+        return Fraction(value)
+
+    monkeypatch.setattr(buckets, "Fraction", observe)
+    window = AnalyticsWindow(scope=WindowScope.ALL_TIME)
+    totals = buckets.read(None, None, None, [(None, raw)], window)
+    assert totals.confidence == Fraction(20, 7)
+    assert totals.days == {NOW.date(): [Fraction(-10, 3), 10]}
+    assert len(values) == 2
+
+
+@pytest.mark.parametrize("messages", [1, 3])
+def test_idle_question_rechecks_triggers_without_per_chat_queries(tmp_path, analytics_schema, monkeypatch, messages):
+    import time_machine
+    from app.analytics.question_connections import QuestionReadLease
+    from app.analytics.query_runtime import QuestionResources
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+    from tests.test_analytics_evidence import policy
+
+    f = make_fixture(tmp_path, schema=analytics_schema, messages=messages)
+    now = [0.0]
+    monkeypatch.setattr(f.source._tokens, "_clock", lambda: now[0])
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    reads = []
+    execute = QuestionReadLease.execute
+
+    def observe(lease, sql, *args):
+        reads.append(sql)
+        return execute(lease, sql, *args)
+
+    monkeypatch.setattr(QuestionReadLease, "execute", observe)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC",
+                start=NOW-timedelta(days=9), end=NOW, cutoff=NOW)
+    try:
+        warm = resources.execute(policy(ACCOUNT), plan)
+        reads.clear()
+        now[0] += 60
+        idle = resources.execute(policy(ACCOUNT), plan)
+        assert idle.page == warm.page
+        assert sum("analytics_source_token_*" in sql for sql in reads) == 1
+        assert sum("selected_analysis_messages" in sql for sql in reads) == 1
+    finally:
+        resources.close()
+        cleanup(f)
 
 
 @pytest.mark.asyncio

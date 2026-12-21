@@ -137,7 +137,12 @@ def backfill(db, row_id):
 
 def _selected(db, generation, account, chat, buckets, window):
     for bucket in buckets:
-        first, last = instant(bucket[0]), instant(bucket[1])
+        first = instant(bucket[0])
+        last = first if bucket[0] == bucket[1] else instant(bucket[1])
+        if first == last:
+            if (window.start is None or window.start <= first) and (window.end is None or first <= window.end):
+                yield first, last, bucket
+            continue
         start, end = max(window.start or first, first), min(window.end or last, last)
         if start > end:
             continue
@@ -148,19 +153,50 @@ def _selected(db, generation, account, chat, buckets, window):
                 yield instant(part[0]), instant(part[1]), part
 
 
+def _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics):
+    split = first <= midpoint < last
+    partial_second = split and any(flags & (1 << midpoint.second) for _, _, flags in topics.values())
+    for key, (label, seconds, _) in topics.items():
+        volume = sum(seconds.values())
+        totals.topics[key] += volume
+        totals.labels[key] = label
+        if last <= midpoint:
+            totals.early[key] += volume
+        elif split:
+            stop = midpoint.second if partial_second else midpoint.second + 1
+            totals.early[key] += sum(n for sec, n in seconds.items() if int(sec) < stop)
+    if partial_second:
+        start = max(first, midpoint.replace(microsecond=0))
+        for *_, mentions in _rows(db, generation, account, chat, start, midpoint):
+            totals.early.update(key for key, _ in mentions)
+
+
+def _weighted_sum(counts):
+    return sum(Fraction(value) * n for value, n in counts.items())
+
+
 def read(db, generation, account, summaries, window):
     totals = WindowTotals()
     selected = []
+    midpoint = None
+    if window.start is not None and window.end is not None:
+        midpoint = window.start + (window.end - window.start) / 2
+    confidence_counts, scores = Counter(), {}
     for chat, raw in summaries:
         previous = None
         for first, last, bucket in _selected(db, generation, account, chat, json.loads(raw), window):
             _, _, head, tail, count, turns, opportunities, replied, delay, score, confidence, topics = bucket
-            totals.first = min(totals.first or first, first)
-            totals.last = max(totals.last or last, last)
+            if totals.first is None or first < totals.first:
+                totals.first = first
+            if totals.last is None or last > totals.last:
+                totals.last = last
             totals.count += count
-            totals.confidence += Fraction(confidence)
-            day = totals.days.setdefault(first.date(), [0, 0])
-            day[0] += Fraction(score)
+            confidence_counts[confidence] += 1
+            date = first.date()
+            if date not in scores:
+                scores[date] = [Counter(), 0]
+            day = scores[date]
+            day[0][score] += 1
             day[1] += count
             response = totals.responses
             response.join(previous, first, head)
@@ -169,27 +205,17 @@ def read(db, generation, account, summaries, window):
             response.replied += replied
             response.ticks += delay
             previous = last, tail
-            if topics:
+            if topics and midpoint is not None:
+                _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics)
+            elif topics:
                 selected.append((chat, first, last, topics))
+    totals.confidence = _weighted_sum(confidence_counts)
+    totals.days = {date: [_weighted_sum(values), n] for date, (values, n) in scores.items()}
     if selected:
         lower, upper = window.start or totals.first, window.end or totals.last
         midpoint = lower + (upper - lower) / 2
         for chat, first, last, topics in selected:
-            split = first <= midpoint < last
-            partial_second = split and any(flags & (1 << midpoint.second) for _, _, flags in topics.values())
-            for key, (label, seconds, _) in topics.items():
-                volume = sum(seconds.values())
-                totals.topics[key] += volume
-                totals.labels[key] = label
-                if last <= midpoint:
-                    totals.early[key] += volume
-                elif split:
-                    stop = midpoint.second if partial_second else midpoint.second + 1
-                    totals.early[key] += sum(n for sec, n in seconds.items() if int(sec) < stop)
-            if partial_second:
-                start = max(first, midpoint.replace(microsecond=0))
-                for *_, mentions in _rows(db, generation, account, chat, start, midpoint):
-                    totals.early.update(key for key, _ in mentions)
+            _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics)
     return totals
 
 

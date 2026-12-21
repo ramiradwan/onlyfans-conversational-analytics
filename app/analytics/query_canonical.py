@@ -3,7 +3,8 @@
 from datetime import timedelta
 import json
 from functools import cached_property
-from itertools import islice
+from itertools import groupby, islice
+from operator import itemgetter
 
 from app.analytics.errors import CanonicalAccountNotFound, ProjectionUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
@@ -235,6 +236,42 @@ def retained_membership(analytics, generation, account, budget=None):
     return present
 
 
+def _published_chats(db, generation, only, start, cutoff):
+    """Fetch the newest row and its tie check in the same statement as coverage."""
+    bounds = (generation, start, cutoff)
+    chats = db.execute("""
+        SELECT c.row_id,c.conversation_ref,c.coverage,m.question,m.message_ref,m.sent_at
+        FROM selected_analysis_metrics c
+        LEFT JOIN analysis_messages m ON m.row_id IN (
+            SELECT row_id FROM selected_analysis_messages
+            WHERE generation_id=?1 AND conversation_ref=c.conversation_ref
+                AND sent_at>=?2 AND sent_at<=?3
+            ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC LIMIT 2)
+        WHERE c.generation_id=?1""" + (" AND c.conversation_ref=?4" if only else "") + """
+        ORDER BY c.conversation_ref,c.row_id,m.sent_at DESC,m.stream_epoch DESC,m.source_seq DESC,m.message_id DESC
+        """, (*bounds, only) if only else bounds)
+    # groupby can request another row after the lease closes its exhausted cursor.
+    for _, group in groupby((row for row in chats), itemgetter(0)):
+        first = next(group)
+        yield first[1], first[2], _published_rows(db, bounds, first, group)
+
+
+def _published_rows(db, bounds, first, group):
+    if first[4] is None:
+        return
+    yield first[3:]
+    second = next(group, None)
+    if second is None:
+        return
+    yield second[3:]
+    # Ties, system rows, later replies and activity can require more of the same pinned range.
+    yield from db.execute("""
+        SELECT question,message_ref,sent_at FROM selected_analysis_messages
+        WHERE generation_id=?1 AND conversation_ref=?4 AND sent_at>=?2 AND sent_at<=?3
+        ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC LIMIT -1 OFFSET 2
+        """, (*bounds, first[1]))
+
+
 def published_conversations(scope, question, budget):
     from app.analytics.graph_analysis_facts import binary, opaque, timestamp
     from app.analytics.query_sql import bounded_sql
@@ -253,10 +290,9 @@ def published_conversations(scope, question, budget):
     removed = gaps - {None}
     pending = set(removed)
     with bounded_sql(db, budget):
-        chats = db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
-            WHERE generation_id=?""" + (" AND conversation_ref=?" if only else ""),
-            (snapshot.generation_id, binary(only)) if only else (snapshot.generation_id,))
-        for chat, data in chats:
+        chats = _published_chats(db, snapshot.generation_id, binary(only) if only else None,
+                                 timestamp(start), timestamp(question.cutoff))
+        for chat, data, rows in chats:
             budget.consume()
             ref = opaque('c1', chat)
             pending.discard(ref)
@@ -264,10 +300,6 @@ def published_conversations(scope, question, budget):
             if not data:
                 raise ProjectionUnavailable(availability='building')
             coverage = json.loads(data)
-            rows = db.execute("""SELECT question,message_ref,sent_at FROM selected_analysis_messages
-                WHERE generation_id=? AND conversation_ref=? AND sent_at>=? AND sent_at<=?
-                ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC""",
-                (snapshot.generation_id, chat, timestamp(start), timestamp(question.cutoff)))
             for binding, key, sent in rows:
                 budget.consume()
                 at = utc_instant(sent)

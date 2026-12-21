@@ -15,6 +15,8 @@ from dataclasses import dataclass, replace
 from typing import Callable, Literal, TypeVar, cast
 from uuid import uuid4
 
+import anyio
+
 from app.analytics.errors import (
     AnalyticsError,
     ProjectionBackpressure,
@@ -418,6 +420,9 @@ class InProcessProjectionScheduler:
         self._active_reconciliations = 0
         self._reconciliation_failed = False
         self._closing_calls = ()
+        self._reads: set[concurrent.futures.Future[None]] = set()
+        self._read_capacity = anyio.CapacityLimiter(worker_count)
+        self._active_questions = 0
         self._closing_tasks = ()
         self._closing_epoch = None
         self._cleanup = None
@@ -500,6 +505,35 @@ class InProcessProjectionScheduler:
     async def _run_owned(self, callable_: Callable[[], _Result]) -> _Result:
         return await asyncio.wrap_future(self._submit_owned(callable_))
 
+    async def run_read(self, operation: Callable[[], _Result]) -> _Result:
+        """Use shared request threads without waiting for a worker slot."""
+        receipt: concurrent.futures.Future[None] = concurrent.futures.Future()
+        with self._state_lock:
+            if self._publication_closed.is_set():
+                raise ProjectionCoordinatorClosed()
+            if len(self._reads) >= self.worker_count:
+                raise ProjectionBackpressure()
+            self._reads.add(receipt)
+
+        def finish(_):
+            with self._state_lock:
+                self._reads.remove(receipt)
+
+        def read():
+            if not receipt.set_running_or_notify_cancel():
+                raise ProjectionCoordinatorClosed()
+            try:
+                return operation()
+            finally:
+                receipt.set_result(None)
+
+        receipt.add_done_callback(finish)
+        try:
+            return await anyio.to_thread.run_sync(read, limiter=self._read_capacity)
+        finally:
+            # Cancellation cannot release storage underneath a running read.
+            receipt.cancel()
+
     def attach_report_maintenance(self, maintenance) -> None:
         self._reports.attach(maintenance)
 
@@ -519,7 +553,7 @@ class InProcessProjectionScheduler:
     async def canonical_account(self, creator_account_id: str) -> AccountReadModel:
         """Read canonical state without blocking the event-loop thread."""
 
-        return await self._run_owned(
+        return await self.run_read(
             functools.partial(self.pipeline.canonical_account, creator_account_id)
         )
 
@@ -528,7 +562,7 @@ class InProcessProjectionScheduler:
     ):
         """Read a witness-bound projection without blocking the event loop."""
 
-        return await self._run_owned(
+        return await self.run_read(
             functools.partial(
                 self.pipeline.active_projection,
                 creator_account_id,
@@ -894,6 +928,30 @@ class InProcessProjectionScheduler:
             self._pending.append(creator_account_id)
             self._launch_workers_locked(loop)
 
+    @contextmanager
+    def question_read(self):
+        with self._state_lock:
+            self._active_questions += 1
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._active_questions -= 1
+
+    def _reconciliation_cancelled(self, account, revision):
+        # A newer request needs this account's lock. An obsolete probe cannot
+        # establish currentness and must leave publication to the queued build.
+        with self._state_lock:
+            work = self._work.get(account)
+            if work is not None and work.requested_revision > revision:
+                return True
+            active = self._active_questions
+        # Give the bounded question time to run between verification steps.
+        # Each step still runs, even under continuous demand. Shutdown wakes the wait.
+        if active:
+            return self._publication_closed.wait(0.001)
+        return self._publication_closed.is_set()
+
     async def _projection_is_current(
         self,
         creator_account_id: str,
@@ -907,7 +965,9 @@ class InProcessProjectionScheduler:
                 self.pipeline.prepare_questions,
                 creator_account_id,
                 canonical_revision,
-                cancellation_check=self._publication_closed.is_set,
+                cancellation_check=functools.partial(
+                    self._reconciliation_cancelled, creator_account_id, canonical_revision,
+                ),
             )
         )
 
@@ -1210,7 +1270,7 @@ class InProcessProjectionScheduler:
             self._recovery_requests.clear()
             self._reports.clear()
             self._closing_calls = (
-                self._reports.executor.begin_shutdown() + self._executor.begin_shutdown()
+                self._reports.executor.begin_shutdown() + self._executor.begin_shutdown() + tuple(self._reads)
             )
             self._closing_tasks = tuple(t for t in (
                 *self._workers, self._recovery_task, self._reconciliation_task,
