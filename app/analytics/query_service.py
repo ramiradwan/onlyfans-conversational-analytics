@@ -117,6 +117,7 @@ class AnalyticsQuestionService:
         request: object,
         *,
         cancellation_check: CancellationCheck | None = None,
+        retry_advanced: bool = False,
     ) -> QuestionResult:
         account = account_ref(authorized_account(policy, None))
         try:
@@ -132,6 +133,28 @@ class AnalyticsQuestionService:
         )
         budget.check()
         now = utc_instant(self._clock())
+        from app.analytics.query_publication import PublicationAdvanced
+
+        last = now
+
+        def checked_time():
+            nonlocal last
+            current = utc_instant(self._clock())
+            if current < last:
+                raise QuestionResultInvalid()
+            last = current
+            return current
+
+        try:
+            return self._answer(account, plan, budget, now, checked_time)
+        except PublicationAdvanced:
+            if not retry_advanced or plan.cursor:
+                raise
+        # A first page may start again. Keep its deadline, cost and cutoff.
+        budget.check()
+        return self._answer(account, plan, budget, now, checked_time, retry=True)
+
+    def _answer(self, account, plan, budget, now, checked_time, *, retry=False):
         cursor = self._cursors.decode(plan.cursor) if plan.cursor else None
         cutoff = plan.cutoff or (cursor.cutoff if cursor else now)
         if plan.end > cutoff or cutoff > now:
@@ -154,7 +177,11 @@ class AnalyticsQuestionService:
             with self._reader.open(account, budget) as session:
                 budget.check()
                 snapshot = QuestionSnapshot.model_validate(session.snapshot)
-                self._check_snapshot(snapshot, account, now)
+                # Only a replacement selected on retry may postdate the request.
+                acquired = checked_time()
+                if not retry and snapshot.derived_at > now:
+                    raise QuestionResultInvalid()
+                self._check_snapshot(snapshot, account, acquired)
                 snapshot_digest = digest(snapshot.model_dump(mode="json"))
                 if cursor and (
                     cursor.snapshot_digest != snapshot_digest
@@ -162,7 +189,7 @@ class AnalyticsQuestionService:
                 ):
                     raise StaleQuestionCursor()
                 clean_plan = plan.model_copy(update={"cursor": None, "cutoff": cutoff})
-                retention_cutoff = historical_retention_cutoff(now)
+                retention_cutoff = historical_retention_cutoff(acquired)
                 projection_cutoff = getattr(session, "projection_cutoff", None)
                 if projection_cutoff is not None:
                     retention_cutoff = max(retention_cutoff, projection_cutoff)
@@ -181,10 +208,8 @@ class AnalyticsQuestionService:
                 )
                 budget.check()
                 last = self._check_page(page, resolved, after, budget)
-                checked_at = utc_instant(self._clock())
+                checked_at = checked_time()
                 self._check_snapshot(snapshot, account, checked_at)
-                if checked_at < now:
-                    raise QuestionResultInvalid()
                 budget.check()
                 next_cursor = None
                 if page.has_more:
@@ -212,7 +237,7 @@ class AnalyticsQuestionService:
                     next_cursor=next_cursor,
                 )
             budget.check()
-            self._check_snapshot(snapshot, account, utc_instant(self._clock()))
+            self._check_snapshot(snapshot, account, checked_time())
             return result
         except AnalyticsError:
             raise

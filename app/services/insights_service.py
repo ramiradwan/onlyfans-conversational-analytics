@@ -451,14 +451,22 @@ def _read_published(runtime, account, consume, *, summary=False):
             raise ProjectionUnavailable(availability="building")
         return consume(projection, *args)
 
+    from app.analytics.query_publication import PublicationAdvanced
+
     try:
-        return read(account, accept, summary=True) if summary else read(account, accept)
+        if not summary:
+            return read(account, accept)
+        try:
+            return read(account, accept, summary=True)
+        except PublicationAdvanced:
+            # Discard the assembled response. The replacement needs both live checks.
+            return read(account, accept, summary=True)
     except ProjectionStorageUnavailable:
         return None
 
 
 async def _published(runtime, account, consume, *, summary=False):
-    run = getattr(getattr(runtime, "scheduler", None), "_run_owned", None)
+    run = getattr(getattr(runtime, "scheduler", None), "run_read", None)
     return await run(lambda: _read_published(runtime, account, consume, summary=summary)) if run else None
 
 
@@ -963,6 +971,7 @@ async def get_full_snapshot(
 async def _run_question_read(policy, value, *, evidence=False, findings=False, context=False):
     """Run bounded reads off the event loop and schedule only permitted recovery."""
 
+    from contextlib import nullcontext
     from functools import partial
     from threading import Event
     import anyio
@@ -977,11 +986,12 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
     cancelled = Event()
     operation = (resources.evidence_context if context else
                  resources.findings if findings
-                 else resources.resolve if evidence else resources.execute)
+                 else resources.resolve if evidence else partial(resources.execute, retry_advanced=True))
     try:
-        return await anyio.to_thread.run_sync(
-            partial(operation, policy, value, cancellation_check=cancelled.is_set),
-            abandon_on_cancel=True)
+        with nullcontext() if evidence or findings or context else runtime.scheduler.question_read():
+            return await anyio.to_thread.run_sync(
+                partial(operation, policy, value, cancellation_check=cancelled.is_set),
+                abandon_on_cancel=True)
     except (ProjectionUnavailable, ProjectionStorageUnavailable, EvidenceUnavailable) as error:
         if (findings or context
                 or (evidence and isinstance(value, dict) and 'report_publication' in value)):

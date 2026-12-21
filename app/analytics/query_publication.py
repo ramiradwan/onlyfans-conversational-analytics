@@ -12,6 +12,19 @@ from app.analytics.query_contracts import QuestionSnapshot, utc_instant
 from app.analytics.query_sql import bounded_sql
 
 
+class PublicationAdvanced(ProjectionUnavailable):
+    """A later revision replaced the selection without a change in safety scope."""
+
+
+def refuse_replaced(previous, current):
+    if current and current["canonical_revision"] > previous["canonical_revision"]:
+        before = json.loads(previous["canonical_high_water_json"]).get("cut")
+        after = json.loads(current["canonical_high_water_json"]).get("cut")
+        if before and before == after:
+            raise PublicationAdvanced()
+    raise ProjectionUnavailable()
+
+
 def published_snapshot(store, account, identity, budget, *, connection=None):
     partition = account_ref(account)
     budget.check()
@@ -50,9 +63,11 @@ def published_snapshot(store, account, identity, budget, *, connection=None):
                         or generation["canonical_content_digest"] != current.content_digest):
                     raise ProjectionUnavailable(availability="building")
             if scope is not None and getattr(scope, "metadata", None) is not None:
-                if db.execute("SELECT 1 FROM projection_generations WHERE creator_account_id=? "
-                        "AND generation_id=? AND status='active'", (partition, generation["generation_id"])).fetchone() is None:
-                    raise ProjectionUnavailable()
+                active = db.execute("""SELECT generation_id,canonical_revision,canonical_high_water_json
+                    FROM projection_generations WHERE creator_account_id=? AND status='active'""",
+                    (partition,)).fetchone()
+                if not active or active["generation_id"] != generation["generation_id"]:
+                    refuse_replaced(generation, active)
                 return scope.metadata
             row = db.execute("""SELECT projection_digest AS content_digest,
                 projection_generation AS sequence, source_message_count AS messages, first_source

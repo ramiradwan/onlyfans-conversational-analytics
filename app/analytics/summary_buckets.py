@@ -8,8 +8,16 @@ from itertools import groupby
 import json
 from struct import unpack
 
+from pydantic import TypeAdapter
+
 from app.analytics.graph_analysis_facts import instant, timestamp
-from app.models.analytics import MessageDirection
+from app.models.analytics import ConversationMetrics, MessageDirection
+from app.persistence import sqlite_api
+
+
+_METRICS = TypeAdapter(list[ConversationMetrics])
+_ORDERED_METRICS = """SELECT metrics FROM selected_analysis_metrics
+    WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key"""
 
 
 def exact(value):
@@ -137,7 +145,12 @@ def backfill(db, row_id):
 
 def _selected(db, generation, account, chat, buckets, window):
     for bucket in buckets:
-        first, last = instant(bucket[0]), instant(bucket[1])
+        first = instant(bucket[0])
+        last = first if bucket[0] == bucket[1] else instant(bucket[1])
+        if first == last:
+            if (window.start is None or window.start <= first) and (window.end is None or first <= window.end):
+                yield first, last, bucket
+            continue
         start, end = max(window.start or first, first), min(window.end or last, last)
         if start > end:
             continue
@@ -148,19 +161,50 @@ def _selected(db, generation, account, chat, buckets, window):
                 yield instant(part[0]), instant(part[1]), part
 
 
+def _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics):
+    split = first <= midpoint < last
+    partial_second = split and any(flags & (1 << midpoint.second) for _, _, flags in topics.values())
+    for key, (label, seconds, _) in topics.items():
+        volume = sum(seconds.values())
+        totals.topics[key] += volume
+        totals.labels[key] = label
+        if last <= midpoint:
+            totals.early[key] += volume
+        elif split:
+            stop = midpoint.second if partial_second else midpoint.second + 1
+            totals.early[key] += sum(n for sec, n in seconds.items() if int(sec) < stop)
+    if partial_second:
+        start = max(first, midpoint.replace(microsecond=0))
+        for *_, mentions in _rows(db, generation, account, chat, start, midpoint):
+            totals.early.update(key for key, _ in mentions)
+
+
+def _weighted_sum(counts):
+    return sum(Fraction(value) * n for value, n in counts.items())
+
+
 def read(db, generation, account, summaries, window):
     totals = WindowTotals()
     selected = []
+    midpoint = None
+    if window.start is not None and window.end is not None:
+        midpoint = window.start + (window.end - window.start) / 2
+    confidence_counts, scores = Counter(), {}
     for chat, raw in summaries:
         previous = None
         for first, last, bucket in _selected(db, generation, account, chat, json.loads(raw), window):
             _, _, head, tail, count, turns, opportunities, replied, delay, score, confidence, topics = bucket
-            totals.first = min(totals.first or first, first)
-            totals.last = max(totals.last or last, last)
+            if totals.first is None or first < totals.first:
+                totals.first = first
+            if totals.last is None or last > totals.last:
+                totals.last = last
             totals.count += count
-            totals.confidence += Fraction(confidence)
-            day = totals.days.setdefault(first.date(), [0, 0])
-            day[0] += Fraction(score)
+            confidence_counts[confidence] += 1
+            date = first.date()
+            if date not in scores:
+                scores[date] = [Counter(), 0]
+            day = scores[date]
+            day[0][score] += 1
             day[1] += count
             response = totals.responses
             response.join(previous, first, head)
@@ -169,27 +213,17 @@ def read(db, generation, account, summaries, window):
             response.replied += replied
             response.ticks += delay
             previous = last, tail
-            if topics:
+            if topics and midpoint is not None:
+                _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics)
+            elif topics:
                 selected.append((chat, first, last, topics))
+    totals.confidence = _weighted_sum(confidence_counts)
+    totals.days = {date: [_weighted_sum(values), n] for date, (values, n) in scores.items()}
     if selected:
         lower, upper = window.start or totals.first, window.end or totals.last
         midpoint = lower + (upper - lower) / 2
         for chat, first, last, topics in selected:
-            split = first <= midpoint < last
-            partial_second = split and any(flags & (1 << midpoint.second) for _, _, flags in topics.values())
-            for key, (label, seconds, _) in topics.items():
-                volume = sum(seconds.values())
-                totals.topics[key] += volume
-                totals.labels[key] = label
-                if last <= midpoint:
-                    totals.early[key] += volume
-                elif split:
-                    stop = midpoint.second if partial_second else midpoint.second + 1
-                    totals.early[key] += sum(n for sec, n in seconds.items() if int(sec) < stop)
-            if partial_second:
-                start = max(first, midpoint.replace(microsecond=0))
-                for *_, mentions in _rows(db, generation, account, chat, start, midpoint):
-                    totals.early.update(key for key, _ in mentions)
+            _add_topics(db, generation, account, totals, midpoint, chat, first, last, topics)
     return totals
 
 
@@ -226,19 +260,45 @@ def verify(raw, messages):
         raise ValueError("analysis_summary_invalid")
 
 
+def _read_metrics(db, owner):
+    # Each immutable metric is one non-null JSON value. Cross the SQLite
+    # boundary once and validate every item with the same model.
+    try:
+        count, data = db.execute(f"""SELECT count(*),
+            CAST('[' || coalesce(group_concat(metrics), '') || ']' AS BLOB)
+            FROM ({_ORDERED_METRICS})""", owner).fetchone()
+    except sqlite_api.DataError:
+        # A complete response can exceed SQLite's single-value limit.
+        return [ConversationMetrics.model_validate_json(row[0])
+                for row in db.execute(_ORDERED_METRICS, owner)]
+    metrics = _METRICS.validate_json(data)
+    if len(metrics) != count:
+        raise ValueError("analysis_metrics_binding_invalid")
+    return metrics
+
+
 def consume_summary(db, generation, consume):
     """Keep the compact header, buckets and any edge queries on one active basis."""
     from app.analytics.projection_verification import read_projection_model
-    from app.models.analytics import ConversationMetrics
     generation_id = generation["generation_id"]
     account = generation["creator_account_id"]
     raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? AND creator_account_id=?",
                      (generation_id, account)).fetchone()
     projection = read_projection_model(raw[0])
-    summaries, metrics = [], []
-    for chat, metric, summary in db.execute("""SELECT conversation_ref,metrics,summary FROM selected_analysis_metrics
-            WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account)):
-        metrics.append(ConversationMetrics.model_validate_json(metric))
-        summaries.append((chat, summary))
+    metrics = _read_metrics(db, (generation_id, account))
     projection = projection.model_copy(update={"conversation_metrics": metrics})
-    return consume(projection, lambda window: read(db, generation_id, account, summaries, window))
+
+    def totals(window):
+        if (window.start == projection.window.start and window.end == projection.window.end
+                and db.execute("PRAGMA user_version").fetchone()[0] >= 49):
+            from app.analytics.publication_results import decode_totals
+
+            row = db.execute("""SELECT window_totals FROM analysis_publications
+                WHERE generation_id=? AND creator_account_id=? AND published=1""", (generation_id, account)).fetchone()
+            if row and row[0] is not None:
+                return decode_totals(row[0])
+        summaries = db.execute("""SELECT conversation_ref,summary FROM selected_analysis_metrics
+            WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account))
+        return read(db, generation_id, account, summaries, window)
+
+    return consume(projection, totals)

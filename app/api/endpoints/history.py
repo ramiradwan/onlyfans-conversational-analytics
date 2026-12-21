@@ -88,6 +88,24 @@ def get_message_page(
     account_id = policy.identity.creator_account_id
     projection_repository = bridge_store.require(account_id).projection
 
+    with projection_repository.page_reads():
+        retry = projection_repository.page_retry_check(account_id) if before is None else None
+        try:
+            return _message_page(projection_repository, account_id, conversation_id, before, limit)
+        except ProjectionCursorStale as error:
+            if retry is None or not retry():
+                raise HTTPException(status_code=409, detail="cursor_stale") from error
+        # No client cursor binds a first page. Repeat the fetch and authority check.
+        try:
+            page = _message_page(projection_repository, account_id, conversation_id, before, limit)
+        except ProjectionCursorStale as error:
+            raise HTTPException(status_code=409, detail="cursor_stale") from error
+        if not retry():
+            raise HTTPException(status_code=409, detail="cursor_stale")
+        return page
+
+
+def _message_page(projection_repository, account_id, conversation_id, before, limit):
     def decode_cursor():
         if before is None:
             return None, None, None
@@ -123,9 +141,7 @@ def get_message_page(
         )
     except ProjectionConversationMissing as error:
         raise HTTPException(status_code=404, detail="Conversation was not found") from error
-    except ProjectionCursorStale as error:
-        raise HTTPException(status_code=409, detail="cursor_stale") from error
-    except ProjectionReplayPending:
+    except (ProjectionCursorStale, ProjectionReplayPending):
         raise
     except LookupError as error:
         raise HTTPException(status_code=503, detail="projection_unavailable") from error
@@ -145,10 +161,7 @@ def get_message_page(
         })
     )
 
-    try:
-        projection_repository.confirm_page_authority(account_id, generation)
-    except ProjectionCursorStale as error:
-        raise HTTPException(status_code=409, detail="cursor_stale") from error
+    projection_repository.confirm_page_authority(account_id, generation)
     return page
 
 

@@ -2183,6 +2183,24 @@ class SQLiteGraphGenerationWriter:
                     if not clean:
                         verified_stamp = None
                     keepalive()
+                    if "read_results" in values:
+                        # The write lock still protects the checked selection. Only the
+                        # new publication row may advance the verified content epoch.
+                        before = content_stamp(connection)
+                        results = values["read_results"]
+                        written = connection.execute("""UPDATE analysis_publications
+                            SET window_totals=?,reply_index=? WHERE generation_id=? AND creator_account_id=?
+                            AND published=0 AND window_totals IS NULL AND reply_index IS NULL""",
+                            (*results, self._generation_id, self.partition_key))
+                        stored = connection.execute("""SELECT window_totals,reply_index
+                            FROM analysis_publications WHERE generation_id=?""", (self._generation_id,)).fetchone()
+                        if written.rowcount != 1 or not stored or tuple(stored) != results:
+                            raise GraphStoreError("analysis_publication_results_invalid")
+                        if verified_stamp is not None:
+                            after = content_stamp(connection)
+                            if before != verified_stamp or after != (*before[:3], before[3] + 1):
+                                raise GraphStoreError("analysis_generation_changed")
+                            verified_stamp = after
                     now = _now()
                     updated = connection.execute(
                         """

@@ -166,6 +166,32 @@ def service(
     )
 
 
+def test_initial_activation_must_precede_request_start():
+    reader = PreparedReader()
+    reader.snapshot = reader.snapshot.model_copy(update={"derived_at": NOW + timedelta(seconds=1)})
+    clock = iter([NOW, NOW + timedelta(seconds=2)])
+    executor = service(reader, clock=lambda: next(clock, NOW + timedelta(seconds=2)))
+    with pytest.raises(QuestionResultInvalid):
+        executor.execute(policy(), plan())
+    assert reader.calls == 0
+
+
+def test_clock_reversal_after_assembly_is_refused():
+    reader = PreparedReader()
+    clock = [NOW]
+    original = reader.assert_current
+
+    def check(snapshot, budget):
+        original(snapshot, budget)
+        if reader.checks == 2:
+            clock[0] -= timedelta(seconds=1)
+
+    reader.assert_current = check
+    with pytest.raises(QuestionResultInvalid):
+        service(reader, clock=lambda: clock[0]).execute(policy(), plan())
+    assert reader.checks == 2
+
+
 def test_pages_have_stable_order_and_fixed_cutoff():
     reader = PreparedReader([row(str(i)) for i in range(5)])
     clock = [NOW]

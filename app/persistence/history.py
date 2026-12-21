@@ -18,6 +18,7 @@ from app.persistence.database import (
     CanonicalSQLite,
     LocalSQLite,
     ProjectionsSQLite,
+    SQLiteFileChangedError,
 )
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
@@ -1989,11 +1990,37 @@ class ProjectionRepository:
             connection.execute("DELETE FROM conversation_summaries")
             connection.execute("DELETE FROM projection_accounts")
 
+    def page_reads(self):
+        """Share a canonical handle only while delivering one synchronous page."""
+        return self.canonical.database.shared_reads()
+
+    def page_retry_check(self, account_id: str) -> Callable[[], bool]:
+        """Only restart across forward activation in the same erasure scope."""
+        def basis():
+            with self.canonical.database.read() as db:
+                row = db.execute("""SELECT a.view_revision,e.epoch,h.safety_revision,
+                           coalesce((SELECT max(deletion_revision) FROM deletion_barriers
+                                     WHERE creator_account_id=?),0)
+                    FROM account_heads a JOIN canonical_change_epochs e USING(creator_account_id)
+                    JOIN analytics_change_heads h USING(creator_account_id)
+                    WHERE a.creator_account_id=?""", (account_id, account_id)).fetchone()
+                return tuple(row) if row else None
+
+        initial = basis()
+
+        def safe():
+            current = basis()
+            return (initial is not None and current is not None and current[0] > initial[0]
+                    and current[1:] == initial[1:])
+
+        return safe
+
     def _projection_authority(
         self, account_id: str, *, require_replay: bool = False
     ) -> tuple[int, dict[str, Any] | None]:
         """Read the canonical activation pointer that makes a projection generation visible."""
-        with self.canonical.database.read() as connection:
+        # End this snapshot before another authority check reuses the handle.
+        with self.canonical.database.read() as connection, connection:
             connection.execute("BEGIN")
             head = connection.execute(
                 """SELECT canonical_revision,view_revision FROM account_heads
@@ -3002,7 +3029,11 @@ class ProjectionRepository:
         return items, has_more, generation, coverage, state
 
     def confirm_page_authority(self, account_id: str, generation: dict[str, Any]) -> None:
-        _, current = self._projection_authority(account_id, require_replay=True)
+        database = self.canonical.database
+        with database.shared_reads(), database.read() as connection:
+            if database._observe_private_files() != connection._secured_file_identities:
+                raise SQLiteFileChangedError("page_authority_files_changed")
+            _, current = self._projection_authority(account_id, require_replay=True)
         if current is None or current["generation_id"] != generation["generation_id"]:
             raise ProjectionCursorStale("cursor_stale")
 

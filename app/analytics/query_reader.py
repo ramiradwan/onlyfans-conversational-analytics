@@ -90,6 +90,19 @@ class _QuestionSession:
             raise EvidenceUnavailable()
         self.scope.check(budget)
 
+    def reply_slice(self, question, after, budget):
+        from app.analytics.publication_results import reply_page
+        from app.analytics.query_sql import bounded_sql
+
+        db = getattr(self.scope, "analytics", None)
+        if db is None or 'conversations' in vars(self.scope):
+            return None
+        with bounded_sql(db, budget):
+            page = reply_page(db, question, after, budget)
+        if page is not None:
+            self.scope.reply_refs = page[0]
+        return page
+
     def conversations(self, question, budget):
         for conversation in self.scope.conversations(question, budget):
             if question.plan.question == "pricing_discussions.v1":

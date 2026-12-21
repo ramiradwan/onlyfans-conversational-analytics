@@ -322,6 +322,122 @@ def replay_seed(tmp_path_factory):
     return root, key, _reference(repo, root, 2)
 
 
+def test_inbox_authority_can_open_during_update_handle_check(tmp_path, replay_seed, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    pause, resume = Event(), Event()
+
+    def update():
+        with repo.database.update_connections():
+            with repo.database.read():
+                pass
+            slot = repo.database._update_slot.get()
+            check = slot._checked_files
+
+            def paused():
+                pause.set()
+                assert resume.wait(10)
+                return check()
+
+            monkeypatch.setattr(slot, "_checked_files", paused)
+            with repo.database.read():
+                pass
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        running = workers.submit(update)
+        try:
+            assert pause.wait(5)
+            read = workers.submit(repo.projection._projection_authority, ACCOUNT)
+            assert read.result(timeout=2)[1]
+        finally:
+            resume.set()
+        running.result()
+
+
+def test_first_page_restarts_if_authority_rotates(tmp_path, replay_seed, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import Response
+    from app.api.endpoints import history
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(history.bridge_store, "require", lambda account: repo)
+    policy = SimpleNamespace(identity=SimpleNamespace(creator_account_id=ACCOUNT))
+    confirm = repo.projection.confirm_page_authority
+    seen = []
+
+    def rotate(account, generation):
+        seen.append(generation["generation_id"])
+        if len(seen) == 1:
+            _append(repo, replay_seed[1], 2, raw_message("next"))
+            repo.projection.catch_up(ACCOUNT)
+        confirm(account, generation)
+
+    monkeypatch.setattr(repo.projection, "confirm_page_authority", rotate)
+    page = history.get_message_page("chat-1", Response(), before=None, limit=50, policy=policy)
+    assert len(set(seen)) == 2 and page.projection_generation == seen[-1]
+
+
+@pytest.mark.parametrize("file", [0, 1, 2])
+def test_final_page_check_rejects_replaced_files(tmp_path, replay_seed, monkeypatch, file):
+    from types import SimpleNamespace
+    from fastapi import Response
+    from app.api.endpoints import history
+    from app.persistence.database import SQLiteFileChangedError
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(history.bridge_store, "require", lambda account: repo)
+    policy = SimpleNamespace(identity=SimpleNamespace(creator_account_id=ACCOUNT))
+    confirm = repo.projection.confirm_page_authority
+    observe = repo.database._observe_private_files
+
+    def replaced():
+        files = list(observe())
+        files[file] = (0, 0)
+        return tuple(files)
+
+    def change(account, generation):
+        monkeypatch.setattr(repo.database, "_observe_private_files", replaced)
+        confirm(account, generation)
+
+    monkeypatch.setattr(repo.projection, "confirm_page_authority", change)
+    with pytest.raises(SQLiteFileChangedError):
+        history.get_message_page("chat-1", Response(), before=None, limit=50, policy=policy)
+
+
+def test_page_reuses_one_canonical_connection_with_fresh_authority(tmp_path, replay_seed, monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import history
+    from fastapi import Response
+
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    monkeypatch.setattr(history.bridge_store, "require", lambda account: repo)
+    policy = SimpleNamespace(identity=SimpleNamespace(creator_account_id=ACCOUNT))
+    opens, checks = [], []
+    connect = repo.database.connect
+    authority = repo.projection._projection_authority
+
+    def counted(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        opens.append(connection)
+        return connection
+
+    def observe(*args, **kwargs):
+        checks.append(authority(*args, **kwargs))
+        return checks[-1]
+
+    monkeypatch.setattr(repo.database, "connect", counted)
+    monkeypatch.setattr(repo.projection, "_projection_authority", observe)
+    page = history.get_message_page("chat-1", Response(), before=None, limit=50, policy=policy)
+    assert page.items and len(checks) == 3
+    assert len(opens) == 1
+
+
 @pytest.mark.parametrize("operation", ["append", "message", "conversation"])
 @pytest.mark.parametrize("phase", [
     "before-1", "after-1", "material", "before-2", "after-2", "before-3", "after-3", "snapshot",

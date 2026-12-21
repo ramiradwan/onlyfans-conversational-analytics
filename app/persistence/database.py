@@ -46,7 +46,7 @@ _CAPACITY = {
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -413,18 +413,19 @@ class _ProcessingSlot:
                     return None
                 self.busy = True
                 _PROCESSING.setdefault(self.path, set()).add(self)
-            try:
-                if self.retire:
-                    raise SQLiteConfigurationError('Processing store retired')
-                if self.connection is None:
-                    self.connection = self.open_fresh()
-                else:
-                    if self._checked_files() != self.connection._secured_file_identities:
-                        raise SQLiteConfigurationError('Processing files changed')
-                return self.connection
-            except BaseException:
-                self.release(True)
-                raise
+        # A registered busy lease already excludes exclusive lifecycle changes.
+        # Existing handles can verify their files without blocking other opens.
+        try:
+            if self.retire:
+                raise SQLiteConfigurationError('Processing store retired')
+            if self.connection is None:
+                self.connection = self.open_fresh()
+            elif self._checked_files() != self.connection._secured_file_identities:
+                raise SQLiteConfigurationError('Processing files changed')
+            return self.connection
+        except BaseException:
+            self.release(True)
+            raise
 
     def release(self, failed):
         with _CONNECTION_COUNTS_LOCK:

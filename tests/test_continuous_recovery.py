@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from threading import Event
 
 import pytest
 
@@ -12,6 +13,598 @@ from tests.test_continuous_analytics import ready
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal, insert_message
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
+
+
+def test_published_cut_cannot_mix_a_deletion_with_an_earlier_head(ready):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.source_tokens import check_published_cut, publication_cut
+
+    f = ready
+    database = f.repositories.database
+    with database.read() as db:
+        cut = publication_cut(db, ACCOUNT)
+        revision = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]
+
+        class Interleaved:
+            deleted = False
+
+            def execute(self, sql, args):
+                cursor = db.execute(sql, args)
+                if "canonical_change_epochs" in sql and not self.deleted:
+                    self.deleted = True
+                    CreatorVaultRetention(database, clock=lambda: NOW).delete_message(ACCOUNT, "m-1-1")
+                return cursor
+
+        # Neither committed state has both the old barriers and the new revision.
+        connection = Interleaved()
+        with pytest.raises(ProjectionUnavailable):
+            check_published_cut(connection, ACCOUNT, revision + 1, cut)
+        assert connection.deleted
+        assert db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0] > revision
+
+
+def test_late_topic_in_midpoint_minute_has_one_encoding(tmp_path):
+    import json
+    from app.analytics.sqlite_projection_store import recompute_generation
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=0)
+    minute = (NOW - timedelta(days=1)).replace(second=0, microsecond=0)
+    try:
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "first", minute, 1, text="first")
+            insert_message(db, "chat-0", "last", minute + timedelta(seconds=40), 2, text="price")
+            advance(db)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        with f.stores.database.read() as db:
+            generation, raw = db.execute("SELECT generation_id,window_totals FROM analysis_publications "
+                                         "WHERE published=1").fetchone()
+            totals = json.loads(raw)
+            assert totals[2] == {"pricing": 1} and totals[4] == {}
+            recompute_generation(db, generation, materialize_projection=False)
+    finally:
+        cleanup(f)
+
+
+def test_projection_recomputation_uses_only_its_verified_input_rows(ready, monkeypatch):
+    from app.analytics import query_canonical, summary_buckets
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    store = f.stores.projections
+    expected = store.get(ACCOUNT)
+    scans = []
+    for owner, name in ((summary_buckets, "read"), (query_canonical, "_published_chats")):
+        original = getattr(owner, name)
+
+        def watch(*args, original=original, name=name, **kwargs):
+            scans.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, watch)
+    assert store.published_read(ACCOUNT, lambda value: value) == expected
+    assert scans == []
+    with f.stores.database.transaction() as db:
+        db.execute("DROP TRIGGER analysis_results_once")
+        db.execute("UPDATE analysis_publications SET window_totals='[]' WHERE published=1")
+    with pytest.raises(ValueError, match="analysis_publication_results_invalid"):
+        store.published_read(ACCOUNT, lambda value: value)
+
+
+def test_summary_transfers_one_ordered_metric_array(ready):
+    from app.analytics import summary_buckets
+    from app.persistence import sqlite_api
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    expected = f.stores.projections.get(ACCOUNT).conversation_metrics
+    transfers = []
+
+    class Observed:
+        oversized = False
+
+        def execute(self, sql, args):
+            cursor = db.execute(sql, args)
+            if "selected_analysis_metrics" not in sql:
+                return cursor
+            if self.oversized and "group_concat" in sql:
+                raise sqlite_api.DataError("string or blob too big")
+            rows = cursor.fetchall()
+            self.rows = rows
+            transfers.append(len(rows))
+            return self
+
+        def __iter__(self):
+            return iter(self.rows)
+
+        def fetchone(self):
+            return self.rows[0]
+
+    with f.stores.database.read() as db:
+        row = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        observed = Observed()
+        for observed.oversized in (False, True):
+            assert summary_buckets.consume_summary(
+                observed, row, lambda projection, totals: projection.conversation_metrics,
+            ) == expected
+    assert transfers == [1, len(expected)]
+
+
+def test_summary_guard_catalog_is_read_once_per_snapshot(ready):
+    from app.analytics.validation_receipt import content_stamp
+
+    with ready.stores.database.read() as db:
+        db.execute("BEGIN")
+        statements = []
+        db.set_trace_callback(statements.append)
+        try:
+            assert content_stamp(db)
+        finally:
+            db.set_trace_callback(None)
+        assert len([s for s in statements if "type='trigger'" in s]) == 1
+
+
+@pytest.mark.asyncio
+async def test_busy_build_yields_at_bounded_checkpoints(ready, monkeypatch):
+    from app.analytics.scheduling import _CancellationToken
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    token = _CancellationToken()
+    waits = []
+    monkeypatch.setattr(token._cancelled, "wait", lambda seconds: waits.append(seconds) or False)
+
+    def build(account, *, publication_epoch, cancellation_check):
+        from types import SimpleNamespace
+
+        assert not cancellation_check()
+        assert not waits
+        with scheduler.question_read():
+            for _ in range(100):
+                assert not cancellation_check()
+            assert 0 < len(waits) < 100 and max(waits) <= 0.01
+            token.cancel()
+            assert cancellation_check()
+        return SimpleNamespace(source_revision=1, staged_generation_id="candidate")
+
+    monkeypatch.setattr(ready.pipeline, "build_candidate", build)
+    try:
+        scheduler._build_observed(ACCOUNT, 1, False, 0, token)
+    finally:
+        assert await scheduler.close(timeout=10)
+
+
+def test_summary_uses_request_handles_for_live_checks(ready, monkeypatch):
+    from app.persistence.database import LocalSQLite
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    opens = []
+    connect = LocalSQLite.connect
+
+    def count(store, *args, **kwargs):
+        opens.append(store.path)
+        return connect(store, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSQLite, 'connect', count)
+    result = f.stores.projections.published_read(ACCOUNT, lambda p, totals: totals(p.window), summary=True)
+    assert result.count == 9
+    assert opens.count(f.repositories.database.path) == 1
+    assert opens.count(f.stores.database.path) <= 2
+
+
+def test_summary_reselects_after_append_during_assembly(ready, monkeypatch):
+    from app.services.insights_service import _read_published
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-1', 'append', NOW, 10)
+        advance(db)
+    candidate = f.pipeline.build_candidate(ACCOUNT)
+    seen = []
+
+    def consume(header, totals):
+        seen.append(totals(header.window).count)
+        if len(seen) == 1:
+            f.pipeline.publish_candidate(candidate)
+        return seen[-1]
+
+    assert _read_published(f, ACCOUNT, consume, summary=True) == 10
+    assert seen == [9, 10]
+
+
+def test_incremental_publication_matches_full_results(ready, monkeypatch):
+    from app.analytics import publication_results
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        for i in range(75):
+            insert_message(db, "chat-0", f"history-{i}", NOW-timedelta(days=6, minutes=i), 10+i)
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    compute = publication_results.compute
+    full = []
+
+    def observed(*args, **kwargs):
+        full.append(True)
+        return compute(*args, **kwargs)
+
+    def results():
+        with f.stores.database.read() as db:
+            return tuple(db.execute("""SELECT window_totals,reply_index FROM analysis_publications
+                JOIN projection_generations USING(generation_id) WHERE status='active'""").fetchone())
+
+    monkeypatch.setattr(publication_results, "compute", observed)
+    with f.repositories.database.transaction() as db:
+        insert_message(db, "chat-0", "new", NOW-timedelta(minutes=1), 88)
+        insert_message(db, "chat-1", "same-time", NOW-timedelta(minutes=1), 90)
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    first = results()
+    assert not full
+    with f.repositories.database.transaction() as db:
+        db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='new'",
+                   ((NOW-timedelta(days=7)).isoformat(),))
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    second = results()
+    assert not full and first != second
+    f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT, force=True, full_rebuild=True))
+    assert full and results() == second
+
+
+def test_published_summary_does_not_decode_chat_buckets(ready, monkeypatch):
+    from app.analytics import summary_buckets
+    from app.services.insights_service import _analytics_update_from_projection
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    projection = f.stores.projections.get_artifact(ACCOUNT).projection
+    expected = _analytics_update_from_projection(projection, None, None)
+
+    def consume(header, totals):
+        return _analytics_update_from_projection(header, None, None, totals)
+
+    monkeypatch.setattr(summary_buckets, 'read', lambda *args: pytest.fail('walked chat buckets'))
+    assert f.stores.projections.published_read(ACCOUNT, consume, summary=True) == expected
+
+
+@pytest.mark.parametrize("damage", ["receipt", "guard", "coverage", "count", "omission"])
+def test_index_refuses_unbound_reply_results(ready, damage):
+    import json
+    import time_machine
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.query_runtime import QuestionResources
+    from tests.test_analytics_evidence import policy
+    from tests.test_history_kind_adoption import synthetic_kind
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        for i in range(3):
+            chat = f"chat-{i}"
+            kind = synthetic_kind(conversation=chat)
+            kind["context"]["account_id"] = ACCOUNT
+            db.execute("UPDATE account_messages SET event_kind_json=? WHERE chat_id=?", (json.dumps(kind), chat))
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC", page_size=1,
+                start=NOW-timedelta(days=9), end=NOW, cutoff=NOW)
+    try:
+        page = resources.execute(policy(ACCOUNT), plan).page
+        assert page.total_matching_conversations == 3 and page.has_more
+        with f.stores.database.transaction() as db:
+            if damage == "receipt":
+                db.execute("UPDATE projection_generations SET startup_receipt=zeroblob(40) WHERE status='active'")
+            elif damage == "guard":
+                db.execute("DROP TRIGGER analysis_results_once")
+            else:
+                # Exercise a damaged payload with the same schema and epoch.
+                seq, = db.execute("SELECT seq FROM analysis_publications WHERE published=1").fetchone()
+                blob = db.open_blob("analysis_publications", "reply_index", seq, False)
+                try:
+                    offset = 4 + 2 * 24
+                    blob.seek(offset + {"coverage": 8, "count": 16, "omission": 20}[damage])
+                    blob.write((1).to_bytes(8 if damage == "coverage" else 4, "big"))
+                finally:
+                    blob.close()
+        with pytest.raises(ProjectionUnavailable):
+            resources.execute(policy(ACCOUNT), plan)
+    finally:
+        resources.close()
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_reply_page_skips_unreturned_conversations(ready, monkeypatch, later):
+    import time_machine
+    from app.analytics import query_canonical
+    from app.analytics.query_runtime import QuestionResources
+    from tests.test_analytics_evidence import policy
+    from tests.test_history_kind_adoption import synthetic_kind
+    import json
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        if later:
+            insert_message(db, "chat-0", "after-cutoff", NOW-timedelta(hours=1), 16)
+        for i in range(3):
+            chat = f'chat-{i}'
+            kind = synthetic_kind(conversation=chat)
+            kind['context']['account_id'] = ACCOUNT
+            db.execute("UPDATE account_messages SET event_kind_json=? WHERE chat_id=?", (json.dumps(kind), chat))
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    end = NOW-timedelta(hours=2)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC", page_size=1,
+                start=NOW-timedelta(days=9), end=end, cutoff=end)
+    read = query_canonical._published_chats
+    visited = []
+
+    def counted(*args):
+        for row in read(*args):
+            visited.append(row[0])
+            yield row
+
+    monkeypatch.setattr(query_canonical, "_published_chats", counted)
+    try:
+        first = resources.execute(policy(ACCOUNT), plan)
+        assert first.page.total_matching_conversations == 3
+        assert first.page.evaluated_conversation_count == 3
+        assert len(first.page.rows) == 1 and first.page.has_more
+        assert len(visited) <= 1 + later
+        second = resources.execute(policy(ACCOUNT), dict(plan, cursor=first.next_cursor))
+        assert second.page.total_matching_conversations == 3
+        assert second.page.rows[0].conversation_ref != first.page.rows[0].conversation_ref
+        assert len(visited) <= 2 * (1 + later)
+        third = resources.execute(policy(ACCOUNT), dict(plan, cursor=second.next_cursor))
+        assert not third.page.has_more
+        assert [p.page.rows[0].latest_evidence_at for p in (first, second, third)] == [
+            NOW-timedelta(days=8)+timedelta(hours=i, minutes=2) for i in (2, 1, 0)]
+    finally:
+        resources.close()
+
+
+@pytest.mark.asyncio
+async def test_summary_reads_while_all_build_workers_are_busy(ready, monkeypatch):
+    from app.services import insights_service
+
+    f = ready
+    f.scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=1)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: f)
+    started, release = Event(), Event()
+    build = f.pipeline.build_candidate
+
+    def held(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return build(*args, **kwargs)
+
+    try:
+        await f.scheduler.start()
+        await f.scheduler.wait(ACCOUNT)
+        monkeypatch.setattr(f.pipeline, "build_candidate", held)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "pending", NOW, 10)
+            advance(db)
+        await f.scheduler.schedule(ACCOUNT, f.source.account_revision(ACCOUNT))
+        assert await asyncio.to_thread(started.wait, 3)
+        update = await asyncio.wait_for(insights_service.build_analytics_update(ACCOUNT, None, None), 2)
+        assert update.creator_metrics.message_count == 9
+    finally:
+        release.set()
+        assert await f.scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_yields_during_question_and_finishes_its_checks(ready, monkeypatch):
+    from types import SimpleNamespace
+    from app.services import insights_service
+    from tests.test_analytics_evidence import policy
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline)
+    started, release = Event(), Event()
+    checks, yields = [], []
+
+    def execute(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+
+    def prepare(account, revision, cancellation_check):
+        for _ in range(3):
+            assert not cancellation_check()
+            checks.append(revision)
+        return True
+
+    def pause(timeout):
+        assert 0 < timeout <= .01
+        yields.append(len(checks))
+        return False
+
+    ready.scheduler = scheduler
+    ready.questions = SimpleNamespace(closed=False, execute=execute)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: ready)
+    monkeypatch.setattr(ready.pipeline, "prepare_questions", prepare)
+    monkeypatch.setattr(scheduler._publication_closed, "wait", pause)
+    question = asyncio.create_task(insights_service.answer_question(policy(ACCOUNT), {}))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        assert await scheduler._projection_is_current(ACCOUNT, 1)
+        release.set()
+        await question
+        assert await scheduler._projection_is_current(ACCOUNT, 2)
+        assert checks == [1, 1, 1, 2, 2, 2]
+        assert yields == [0, 1, 2]
+    finally:
+        release.set()
+        await question
+        assert await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_revision_supersedes_an_older_currentness_check(ready, monkeypatch):
+    scheduler = InProcessProjectionScheduler(ready.pipeline, worker_count=1)
+    started, release = Event(), Event()
+    checked = []
+
+    def verify(account, revision, *, cancellation_check):
+        started.set()
+        assert release.wait(10)
+        checked.append(cancellation_check())
+        return False
+
+    monkeypatch.setattr(ready.pipeline, "_prepare_questions", verify)
+    probe = asyncio.create_task(scheduler._projection_is_current(ACCOUNT, 1))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        with ready.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "pending", NOW, 10)
+            advance(db)
+        await scheduler.schedule(ACCOUNT, 2)
+        release.set()
+        assert not await probe
+        assert checked == [True]
+        assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        cold_equal(ready, ready.stores.projections.get_artifact(ACCOUNT))
+    finally:
+        release.set()
+        await probe
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_published_read_keeps_storage_until_return(ready):
+    from app.analytics.errors import ProjectionBackpressure, ProjectionCoordinatorClosed
+
+    scheduler = InProcessProjectionScheduler(ready.pipeline, worker_count=1)
+    started, release = Event(), Event()
+
+    def held():
+        started.set()
+        assert release.wait(10)
+
+    read = asyncio.create_task(scheduler.run_read(held))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        with pytest.raises(ProjectionBackpressure):
+            await scheduler.run_read(lambda: None)
+        assert not await scheduler.close(timeout=0)
+        assert scheduler.detached_worker_count == 1
+        with pytest.raises(ProjectionCoordinatorClosed):
+            await scheduler.run_read(lambda: None)
+    finally:
+        release.set()
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_pending_arrivals_coalesce_while_a_published_read_is_open(ready, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.services.insights_service import _published
+
+    f = ready
+    f.scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=1, queue_capacity=1)
+    started, release = Event(), Event()
+    revisions = []
+
+    def hold(projection):
+        started.set()
+        assert release.wait(10)
+        return projection.source_revision
+
+    def record(*args, **kwargs):
+        candidate = build(*args, **kwargs)
+        revisions.append(candidate.source_revision)
+        return candidate
+
+    read = None
+    try:
+        await f.scheduler.start()
+        await f.scheduler.wait(ACCOUNT)
+        build = f.pipeline.build_candidate
+        monkeypatch.setattr(f.pipeline, "build_candidate", record)
+        read = asyncio.create_task(_published(f, ACCOUNT, hold))
+        assert await asyncio.to_thread(started.wait, 3)
+        for i in range(8):
+            with f.repositories.database.transaction() as db:
+                insert_message(db, "chat-0", f"arrival-{i}", NOW, 10+i)
+                advance(db)
+            revision = f.source.account_revision(ACCOUNT)
+            await f.scheduler.schedule(ACCOUNT, revision)
+        state = await asyncio.wait_for(f.scheduler.wait(ACCOUNT), 4)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert revisions == [revision]
+        release.set()
+        with pytest.raises(ProjectionUnavailable):
+            await read
+        cold_equal(f, f.stores.projections.get_artifact(ACCOUNT))
+    finally:
+        release.set()
+        if read:
+            await asyncio.gather(read, return_exceptions=True)
+        assert await f.scheduler.close(timeout=10)
+
+
+def test_summary_combines_repeated_exact_contributions(monkeypatch):
+    import json
+    from fractions import Fraction
+    from app.analytics import summary_buckets as buckets
+    from app.models.analytics import AnalyticsWindow, WindowScope
+
+    instants = [buckets.timestamp(NOW + timedelta(minutes=i)) for i in range(10)]
+    raw = json.dumps([[at, at, True, True, 1, 1, 1, 0, 0, "-1/3", "2/7", {}] for at in instants])
+    values = []
+
+    def observe(value):
+        values.append(value)
+        return Fraction(value)
+
+    monkeypatch.setattr(buckets, "Fraction", observe)
+    window = AnalyticsWindow(scope=WindowScope.ALL_TIME)
+    totals = buckets.read(None, None, None, [(None, raw)], window)
+    assert totals.confidence == Fraction(20, 7)
+    assert totals.days == {NOW.date(): [Fraction(-10, 3), 10]}
+    assert len(values) == 2
+
+
+@pytest.mark.parametrize("messages", [1, 3])
+def test_idle_question_rechecks_triggers_without_per_chat_queries(tmp_path, analytics_schema, monkeypatch, messages):
+    import time_machine
+    from app.analytics.question_connections import QuestionReadLease
+    from app.analytics.query_runtime import QuestionResources
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+    from tests.test_analytics_evidence import policy
+
+    f = make_fixture(tmp_path, schema=analytics_schema, messages=messages)
+    now = [0.0]
+    monkeypatch.setattr(f.source._tokens, "_clock", lambda: now[0])
+    with time_machine.travel(NOW, tick=False):
+        f.pipeline.project_account(ACCOUNT)
+    resources = QuestionResources(f.source, f.pipeline, clock=lambda: NOW)
+    reads = []
+    execute = QuestionReadLease.execute
+
+    def observe(lease, sql, *args):
+        reads.append(sql)
+        return execute(lease, sql, *args)
+
+    monkeypatch.setattr(QuestionReadLease, "execute", observe)
+    plan = dict(question="no_later_creator_reply.v1", timezone="UTC",
+                start=NOW-timedelta(days=9), end=NOW, cutoff=NOW)
+    try:
+        warm = resources.execute(policy(ACCOUNT), plan)
+        reads.clear()
+        now[0] += 60
+        idle = resources.execute(policy(ACCOUNT), plan)
+        assert idle.page == warm.page
+        assert sum("analytics_source_token_*" in sql for sql in reads) == 1
+        assert sum("selected_analysis_messages" in sql for sql in reads) == 1
+    finally:
+        resources.close()
+        cleanup(f)
 
 
 @pytest.mark.asyncio

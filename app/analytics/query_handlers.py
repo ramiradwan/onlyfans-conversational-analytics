@@ -30,7 +30,20 @@ def _last(messages):
 
 
 def no_later_creator_reply(session, question, after, budget):
-    return _page(session, question, after, budget, reason="no_later_creator_reply")
+    select = getattr(session, "reply_slice", None)
+    indexed = select(question, after, budget) if select else None
+    page = _page(session, question, after, budget, reason="no_later_creator_reply")
+    if indexed is None:
+        return page
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.graph_analysis_facts import binary
+
+    refs, evaluated, unknown, total, history, more = indexed
+    if tuple(binary(r.conversation_ref) for r in page.rows) != refs:
+        raise ProjectionUnavailable()
+    return QuestionPage(rows=page.rows, has_more=more, evaluated_conversation_count=evaluated,
+        undetermined_conversation_count=unknown, total_matching_conversations=total,
+        coverage=QuestionCoverage(history=history, ordering="inferred" if evaluated else "unknown"))
 
 
 def pricing_discussions(session, question, after, budget):
