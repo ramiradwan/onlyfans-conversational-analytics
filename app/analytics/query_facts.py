@@ -49,8 +49,13 @@ MESSAGE_INPUT = """CAST(json_array(m.chat_id,m.message_id,m.rowid,m.sent_at,m.wi
     m.upstream_updated_at,m.content_hash) AS BLOB) AS source_bytes"""
 
 
+def input_header(raw):
+    participant = None if raw.get("participant_missing") else raw["platform_user_id"]
+    return header_digest(raw["conversation_id"], participant, raw.get("display_name"), raw.get("acquisition_coverage"))
+
+
 def header_digest(chat, participant, display, coverage):
-    return sha256(json.dumps([chat, participant or "placeholder:" + chat, display, coverage],
+    return sha256(json.dumps([chat, participant is None, participant, display, coverage],
                              sort_keys=True, separators=(",", ":")).encode()).digest()
 
 

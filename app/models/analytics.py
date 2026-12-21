@@ -588,6 +588,7 @@ class CanonicalConversation(AnalyticsModel):
 
     conversation_id: str
     platform_user_id: str
+    participant_missing: bool = Field(default=False, exclude=True)
     display_name: str | None = None
     unread_count: int = Field(default=0, ge=0)
     last_message_at: AwareDatetime | None = None

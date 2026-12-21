@@ -189,3 +189,32 @@ def test_sender_change_invalidates_legacy_binding(tmp_path, path):
     finally:
         cleanup(f)
     _check_restart(tmp_path)
+
+
+def test_missing_participant_is_distinct_from_placeholder(tmp_path):
+    from tests.continuous_analytics_fixture import NOW, advance
+    from tests.test_append_materialization_work import _reopen
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_chats SET platform_user_id=NULL")
+            db.execute("UPDATE account_messages SET sender_platform_user_id='placeholder:chat-0'")
+            advance(db)
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_chats SET platform_user_id='placeholder:chat-0'")
+            advance(db)
+        f.pipeline.project_account(ACCOUNT)
+    finally:
+        cleanup(f)
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        active = reopened.stores.database.active_generation(ACCOUNT)
+        assert active is not None
+        with reopened.stores.database.read() as db:
+            role = db.execute("""SELECT json_extract(question, '$[1]') FROM selected_analysis_messages
+                WHERE generation_id=? AND message_id='m-0-0'""", (active.generation_id,)).fetchone()[0]
+            assert role == "participant"
+    finally:
+        cleanup(reopened)

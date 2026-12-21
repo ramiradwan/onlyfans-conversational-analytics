@@ -45,12 +45,11 @@ def changed_scopes(account, snapshot, previous):
     if ("account", "") in scopes:
         # Barriers also stamp the account. A generation change affects every
         # header, while a changed coverage member has its own conversation stamp.
-        from app.analytics.query_facts import header_digest
+        from app.analytics.query_facts import input_header
         for chat, digest in previous.proof.headers.values():
             if chat not in changed:
                 raw = snapshot.load_header(chat)
-                if not raw or digest != header_digest(chat, raw["platform_user_id"], raw["display_name"],
-                                                       raw["acquisition_coverage"]):
+                if not raw or digest != input_header(raw):
                     changed.update(name for name, _ in previous.proof.headers.values())
                 break
     return changed

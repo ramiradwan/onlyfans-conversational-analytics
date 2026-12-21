@@ -57,8 +57,9 @@ def _encoded_conversation_start(chat_id, display_name, coverage, last_message_at
             + ',"last_message_at":' + encoded(last_message_at) + ',"messages":[')
 
 
-def _encoded_conversation_end(participant):
-    return '],"platform_user_id":' + encoded(participant) + ',"unread_count":0}'
+def _encoded_conversation_end(participant, missing):
+    marker = ',"participant_missing":true' if missing else ''
+    return ']' + marker + ',"platform_user_id":' + encoded(participant) + ',"unread_count":0}'
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +129,7 @@ def scan_identity(db, account_id: str, revision: int, *, check=lambda: None,
             emit(_encoded_message(message, index), part)
             message_count += 1
         participant = chat["platform_user_id"] or 'placeholder:' + chat_id
-        emit(_encoded_conversation_end(participant), part)
+        emit(_encoded_conversation_end(participant, chat["platform_user_id"] is None), part)
         digests[chat_id] = 'sha256:' + part.hexdigest()
     emit('},"view_revision":' + str(revision) + '}')
     return CanonicalIdentity(revision, 'sha256:' + account_hash.hexdigest()), digests, message_count
@@ -152,6 +153,7 @@ def read_conversation(db, account_id: str, conversation_id: str, *, check=lambda
     check()
     return {"acquisition_coverage": coverage.conversation(conversation_id),
         "conversation_id": conversation_id, "platform_user_id": row[0] or f"placeholder:{conversation_id}",
+        **({"participant_missing": True} if row[0] is None else {}),
         "display_name": row[1], "unread_count": 0,
         "last_message_at": messages[-1]["sent_at"] if messages else None, "messages": messages}
 

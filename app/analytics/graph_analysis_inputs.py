@@ -12,7 +12,7 @@ from app.analytics.graph_constructors import _OrderedAnalysisInput
 from app.analytics.enrichment_inputs import analyze_messages
 from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import message_ref, participant_ref
-from app.analytics.query_facts import MESSAGE_INPUT, header_digest, imported_history_kind, source_binding
+from app.analytics.query_facts import MESSAGE_INPUT, imported_history_kind, input_header, source_binding
 from app.analytics.source_snapshot import _message_value
 from app.models.analytics import CanonicalConversation, CanonicalMessage
 
@@ -60,7 +60,9 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
     raw = snapshot.load_header(chat)
     conversation = CanonicalConversation.model_validate(raw)
     coverage = raw["acquisition_coverage"]
-    header = header_digest(chat, raw["platform_user_id"], raw["display_name"], coverage)
+    header = input_header(raw)
+    if header != previous.input_digest and conversation.platform_user_id == "placeholder:" + chat:
+        return NotImplemented
     if coverage:
         coverage.pop("generation_id")
     prior = {item.enrichment.message_ref: i for i, (item, _) in enumerate(previous.rows)}
@@ -158,7 +160,11 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     if participant_ref(account, conversation.platform_user_id) != old.participant_ref:
         return None
     coverage = raw["acquisition_coverage"]
-    header = header_digest(chat, raw["platform_user_id"], raw["display_name"], coverage)
+    header = input_header(raw)
+    # A missing participant and a literal placeholder share the graph reference.
+    # A changed header must reclassify the retained senders in that case.
+    if header != parent.headers[ref][1] and conversation.platform_user_id == "placeholder:" + chat:
+        return None
     if coverage:
         coverage.pop("generation_id")
     locations, current = points

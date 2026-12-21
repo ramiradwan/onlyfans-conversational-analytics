@@ -660,6 +660,7 @@ class HistoryAnalyticsSource:
                     "acquisition_coverage": coverage.conversation(str(row[0])),
                     "conversation_id": str(row[0]),
                     "platform_user_id": row[1] or f"placeholder:{row[0]}",
+                    **({"participant_missing": True} if row[1] is None else {}),
                     "display_name": row[2],
                     "unread_count": 0,
                     "last_message_at": None,

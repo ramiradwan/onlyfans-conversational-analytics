@@ -239,9 +239,9 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
             )
             if not conversations:
                 return None
-            from app.analytics.query_facts import capture_questions, header_digest
+            from app.analytics.query_facts import capture_questions, input_header
             coverage = raw.get("acquisition_coverage")
-            content = header_digest(chat, raw["platform_user_id"], raw.get("display_name"), coverage)
+            content = input_header(raw)
             captured = (capture_questions(snapshot.question_db, account_id, chat, check)
                         if catalog and snapshot.question_db is not None else None)
             fact = analyze_conversation(pipeline, account_id, conversations[0], content, cutoff, cancellation,
