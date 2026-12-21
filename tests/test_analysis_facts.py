@@ -1424,6 +1424,33 @@ def test_bounded_traversal_does_not_expand_unrelated_conversations(persisted, mo
     assert len(set(seen)) == 1 and len(seen) < 20
 
 
+def test_populated_version_48_publication_survives_49(tmp_path, pre_retirement_catalog):
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         migrations_dir=pre_retirement_catalog(48)) as fixture:
+        with fixture.stores.database.read() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 48
+            generation = active(db, ACCOUNT)["generation_id"]
+            original = tuple(db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
+                                        (generation,)).fetchone())
+        fixture.stores.projections.close()
+        pipeline = builtin_pipeline(fixture)
+        try:
+            pipeline.ensure_projection_storage()
+            store = pipeline.projections._store
+            assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
+            with store.database.read() as db:
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 49
+                assert active(db, ACCOUNT)["generation_id"] == generation
+                assert tuple(db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
+                                        (generation,)).fetchone()) == (*original, None, None)
+            expected = fixture.artifacts[ACCOUNT].projection.creator_metrics.message_count
+            assert expected > 0
+            assert store.published_read(ACCOUNT, lambda p, totals: totals(p.window).count, summary=True) == expected
+        finally:
+            pipeline.projections.close()
+
+
 def test_summary_backfills_existing_publication(tmp_path, pre_retirement_catalog):
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},

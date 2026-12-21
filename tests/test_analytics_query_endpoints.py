@@ -48,10 +48,20 @@ class KnownSyntheticSource(HistoryAnalyticsSource):
 
 
 @pytest.fixture
-def ready(stored, tmp_path, monkeypatch):
+def ready(stored, tmp_path, monkeypatch, request):
+    indexed = getattr(request, "param", None) == "indexed"
     with stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET sent_at=?", ((SOURCE_NOW-timedelta(hours=1)).isoformat(),))
-    source = KnownSyntheticSource(stored.history)
+        if indexed:
+            import json
+            from tests.test_history_kind_adoption import synthetic_kind
+
+            for chat in ("synthetic-chat-a", "synthetic-chat-b"):
+                kind = synthetic_kind(conversation=chat)
+                kind["context"]["account_id"] = ACCOUNT
+                db.execute("UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND chat_id=?",
+                           (json.dumps(kind), ACCOUNT, chat))
+    source = (HistoryAnalyticsSource if indexed else KnownSyntheticSource)(stored.history)
     stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
         activation=stored.projection_activation,
         canonical_identity_reader=lambda account: canonical_identity(source.account_read_model(account)),
@@ -1088,11 +1098,23 @@ def test_budget_stopped_read_outside_an_sql_scope_raises_the_budget_error(lazy_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-@pytest.mark.parametrize("advance_clock", [False, True])
-async def test_question_reselects_after_append_with_one_budget(ready, monkeypatch, advance_clock):
-    from app.analytics import sqlite_projection_store
+@pytest.mark.parametrize("advance_clock,damage", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
+async def test_question_reselects_after_append_with_one_budget(ready, monkeypatch, advance_clock, damage):
+    from app.analytics import publication_results, sqlite_projection_store
+    from app.analytics.errors import ProjectionUnavailable
     from app.analytics.query_reader import _QuestionSession
 
+    pages = []
+    read = publication_results.reply_page
+
+    def indexed(*args):
+        page = read(*args)
+        assert page is not None
+        pages.append(page)
+        return page
+
+    monkeypatch.setattr(publication_results, "reply_page", indexed)
     with ready.stored.database.transaction() as db:
         _append_reply(db)
     replacement = ready.pipeline.build_candidate(ACCOUNT)
@@ -1108,14 +1130,24 @@ async def test_question_reselects_after_append_with_one_budget(ready, monkeypatc
                 now[0] += timedelta(seconds=1)
                 monkeypatch.setattr(sqlite_projection_store, "_now", lambda: now[0])
             ready.pipeline.publish_candidate(replacement)
+            if damage:
+                with ready.stores.database.transaction() as db:
+                    db.execute("UPDATE projection_generations SET startup_receipt=zeroblob(40) WHERE status='active'")
         original(session, snapshot, budget)
 
     monkeypatch.setattr(_QuestionSession, "assert_current", publish)
     _question_clock(monkeypatch)
+    if damage:
+        with pytest.raises(ProjectionUnavailable):
+            await insights_service.answer_question(policy(), plan(cutoff=None))
+        assert [page[3] for page in pages] == [2]
+        return
     newest = await insights_service.answer_question(policy(), plan(cutoff=None))
     assert newest.question.cutoff == NOW
     assert newest.question.snapshot.source_revision == replacement.source_revision
     assert len(budgets) == 2 and budgets[0] is budgets[1]
+    assert [page[3] for page in pages] == [2, 1]
+    assert newest.page.total_matching_conversations == 1
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
