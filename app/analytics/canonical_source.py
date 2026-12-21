@@ -98,20 +98,32 @@ class HistoryAnalyticsSource:
         self._question_scope_local = local()
 
     def _read(self):
-        if self.connection is not None:
-            from contextlib import nullcontext
+        return self._snapshot() if self.connection is not None else self.history.database.read()
 
-            return nullcontext(self.connection)
-        return self.history.database.read()
+    @contextmanager
+    def _snapshot(self, *, existing_only=False):
+        db = self.connection
+        if db is None:
+            with self.history.database.read_snapshot(existing_only=existing_only) as owned:
+                yield owned
+        elif db.in_transaction:
+            yield db
+        else:
+            db.execute("BEGIN")
+            try:
+                yield db
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
 
     @contextmanager
     def build_snapshot(self):
         """Keep lazy conversation loads on the transaction that supplied the token."""
-        if self.connection is not None:
+        if getattr(self._question_scope_local, "build", None) is not None:
             yield
             return
         # Witness checks need the live head even while the build snapshot stays pinned.
-        with self.history.database.read_snapshot(existing_only=True) as db:
+        with self._snapshot(existing_only=True) as db:
             self._question_scope_local.build = db
             try:
                 yield
@@ -121,7 +133,7 @@ class HistoryAnalyticsSource:
     def _build_read(self):
         from contextlib import nullcontext
         db = getattr(self._question_scope_local, 'build', None)
-        return nullcontext(db) if db is not None else self._read()
+        return nullcontext(db) if db is not None else self._snapshot()
 
     def analytics_snapshot(self, account_id: str, *, cancellation_check=None):
         from app.analytics.cancellation import check_cancelled
@@ -143,7 +155,10 @@ class HistoryAnalyticsSource:
         def snapshot():
             check()
             if pinned is not None:
-                if getattr(self._question_scope_local, "build", None) is not pinned:
+                if (getattr(self._question_scope_local, "build", None) is not pinned
+                        or not pinned.in_transaction):
+                    raise CanonicalRevisionChanged()
+                if self.connection is not None and self._tokens.token(pinned, account_id) != token:
                     raise CanonicalRevisionChanged()
                 yield pinned
                 return
@@ -189,7 +204,7 @@ class HistoryAnalyticsSource:
             return verify_source_identity_proof(account_id, identity, proof, current)
 
     def read_identity(self, account_id: str):
-        with self._read() if self.connection is not None else self.history.database.read_snapshot() as db:
+        with self._snapshot() as db:
             token = self._tokens.token(db, account_id)
             return token.identity if token else self._untracked_identity(db, account_id)
 
@@ -637,7 +652,7 @@ class HistoryAnalyticsSource:
         from app.analytics.source_coverage import AcquisitionCoverage
         from app.analytics.source_snapshot import message_kind_column
 
-        with self._read() if self.connection is not None else self.history.database.read_snapshot() as connection:
+        with self._snapshot() as connection:
             head = connection.execute(
                 """SELECT canonical_revision FROM account_heads
                    WHERE creator_account_id=?""",

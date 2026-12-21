@@ -233,3 +233,64 @@ def test_removal_time_is_part_of_the_publication(tmp_path, path):
     finally:
         cleanup(f)
     _check_restart(tmp_path)
+
+
+def test_supplied_autocommit_snapshot_pins_lazy_load(tmp_path, monkeypatch):
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from app.analytics.errors import CanonicalRevisionChanged
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        database = f.repositories.database
+        with database.read() as db:
+            assert not db.in_transaction
+            source = HistoryAnalyticsSource(f.repositories.history, connection=db)
+            original = source.conversation_read_model
+            old = original(ACCOUNT, "chat-0")["messages"][0]["text"]
+
+            def change(*args, **kwargs):
+                with database.transaction() as writer:
+                    writer.execute("UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(source, "conversation_read_model", change)
+            snapshot = source.analytics_snapshot(ACCOUNT)
+            try:
+                observed = snapshot.conversation("chat-0")["messages"][0]["text"]
+            except CanonicalRevisionChanged:
+                pass
+            else:
+                assert observed == old
+            assert not db.in_transaction
+            assert original(ACCOUNT, "chat-0")["messages"][0]["text"] != old
+    finally:
+        cleanup(f)
+
+
+def test_supplied_autocommit_model_reads_one_revision(tmp_path):
+    from app.analytics.canonical_source import HistoryAnalyticsSource
+    from tests.continuous_analytics_fixture import advance
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        database = f.repositories.database
+        expected = f.source.account_read_model(ACCOUNT)
+        writes = []
+
+        def change(sql):
+            if "SELECT chat_id,message_id,text" in sql and not writes:
+                with database.transaction() as writer:
+                    writer.execute("UPDATE account_messages SET text=text||'x'")
+                    advance(writer)
+                writes.append(True)
+
+        with database.read() as db:
+            source = HistoryAnalyticsSource(f.repositories.history, connection=db)
+            db.set_trace_callback(change)
+            model = source.account_read_model(ACCOUNT)
+            db.set_trace_callback(None)
+            assert writes and not db.in_transaction
+            assert model == expected
+            assert source.account_read_model(ACCOUNT).view_revision == expected.view_revision + 1
+    finally:
+        cleanup(f)
