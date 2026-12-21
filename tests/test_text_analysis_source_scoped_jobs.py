@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.analytics import nlp_contribution_sources, nlp_preview_scope, query_identity, source_snapshot
+from app.analytics import nlp_preview_scope, query_identity, source_snapshot
 from app.models.knowledge_contributions import (
     JobSpec, SourceScopedInput, SourceScopedJobSpec, inventory_digest, record_digest,
 )
@@ -34,7 +34,7 @@ def refuse_account_scans(monkeypatch):
     def refused(*args, **kwargs):
         calls.append(True)
         raise AssertionError('account scan')
-    for module in (source_snapshot, nlp_contribution_sources, nlp_preview_scope, query_identity):
+    for module in (source_snapshot, nlp_preview_scope, query_identity):
         monkeypatch.setattr(module, 'scan_identity', refused)
     return calls
 
@@ -186,14 +186,14 @@ def test_a_source_scoped_job_needs_a_registered_child(execution, contribution_da
 
 def test_the_preview_path_still_scans_the_account(execution, monkeypatch):
     x = execution('preview')
-    calls, scan = [], nlp_contribution_sources.scan_identity
+    calls, scan = [], source_snapshot.scan_identity
 
     def counted(*args, **kwargs):
         calls.append(True)
         return scan(*args, **kwargs)
-    monkeypatch.setattr(nlp_contribution_sources, 'scan_identity', counted)
+    monkeypatch.setattr(source_snapshot, 'scan_identity', counted)
     assert prepare(x).state == 'prepared'
-    assert calls
+    assert calls == [True]
 
 
 @pytest.mark.parametrize('value', [True, 1.0, 0, 2])

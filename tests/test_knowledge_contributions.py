@@ -110,6 +110,19 @@ def seal(data):
     return token, repo.commit(token, policy=policy)
 
 
+def test_saved_legacy_job_validates_and_commits(data):
+    from app.analytics.identity import canonical_identity
+    from tests.continuous_analytics_fixture import legacy_model
+
+    f, repo, spec, members, profile, frames, policy = data
+    legacy = canonical_identity(legacy_model(f.source)).content_digest.removeprefix("sha256:")
+    assert legacy != spec.input.canonical_content_sha256
+    saved = spec.model_copy(update={"input": spec.input.model_copy(update={"canonical_content_sha256": legacy})})
+    restored = JobSpec.model_validate_json(saved.model_dump_json())
+    seal((f, repo, restored, members, profile, frames, policy))
+    assert repo.get_committed(spec.contribution_id, policy=policy)
+
+
 def durable_frame(raw):
     return v2.encode_record(v2.read_record(raw), reference_profile=True)
 
