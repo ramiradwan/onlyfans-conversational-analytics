@@ -326,7 +326,7 @@ class HistoryAnalyticsSource:
                     lease.close_cursors()
                     lease.observe()
                 scope.check(budget)
-                if verify_source_token:
+                if verify_source_token or (scope.published and scope.cut is None):
                     budget.consume(2)
                     # This scope does not open a transaction: recheck the live
                     # account token after every admitted source has been read.

@@ -18,6 +18,7 @@ from app.analytics.query_facts import imported_history_kind
 class CanonicalQuestionScope:
     def __init__(self, connection, account, budget, *, published=False):
         self.published = published
+        self.cut = None
         self.connection, self.account, self.budget = connection, account, budget
         self.token = connection.execute("PRAGMA data_version").fetchone()[0]
         row = connection.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",

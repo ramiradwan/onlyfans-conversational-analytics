@@ -296,6 +296,27 @@ def test_uncached_analyzer_checks_inputs(tmp_path, interrupted, cut, monkeypatch
     _check_restart(tmp_path)
 
 
+def test_no_cut_question_rechecks_source_at_close(tmp_path, monkeypatch):
+    from app.analytics.errors import ProjectionUnavailable
+    from app.analytics.opaque_refs import account_ref
+    from app.analytics.query_reader import PublishedQuestionReader
+
+    f = make_fixture(tmp_path, conversations=1)
+    try:
+        monkeypatch.setattr("app.analytics.source_tokens.publication_cut", lambda *_: None)
+        f.pipeline.project_account(ACCOUNT)
+        reader = PublishedQuestionReader(f.source, f.stores.projections, ACCOUNT, None, Mock(),
+            f.pipeline.pipeline_revision, f.pipeline.pipeline_config_digest)
+        with reader.open(account_ref(ACCOUNT), QuestionBudget(QuestionLimits())) as session:
+            assert not getattr(session.scope, "cut", None)
+        with pytest.raises(ProjectionUnavailable):
+            with reader.open(account_ref(ACCOUNT), QuestionBudget(QuestionLimits())):
+                with f.repositories.database.transaction() as db:
+                    db.execute("UPDATE account_messages SET text=text||'x'")
+    finally:
+        cleanup(f)
+
+
 def _check_backup_pair(f, tmp_path):
     from app.persistence.backup import backup_canonical_database, backup_projections_database
     from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
