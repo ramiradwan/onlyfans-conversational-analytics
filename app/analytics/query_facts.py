@@ -71,8 +71,8 @@ def selection_matches(db, analytics, account, generation):
     from app.analytics.source_coverage import AcquisitionCoverage
 
     owner = generation["generation_id"]
-    published = analytics.execute("SELECT retention_cutoff FROM analysis_publications WHERE generation_id=?",
-                                  (owner,)).fetchone()
+    published = analytics.execute("""SELECT retention_cutoff,published,creator_account_id,basis
+        FROM analysis_publications WHERE generation_id=?""", (owner,)).fetchone()
     if not published:
         return False
     cutoff = datetime.fromisoformat(published[0])
@@ -82,8 +82,15 @@ def selection_matches(db, analytics, account, generation):
         if chat in headers:
             return False
         headers[chat] = ref, digest
-    for key, ref, digest in analytics.execute("""SELECT message_id,conversation_ref,input_digest
-            FROM selected_analysis_messages WHERE generation_id=?""", (owner,)):
+    if published[1]:
+        # A published selection has no staged rows or pending closures.
+        rows = analytics.execute("""SELECT message_id,conversation_ref,input_digest FROM analysis_messages
+            WHERE creator_account_id=? AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)""",
+            (published[2], published[3], published[3]))
+    else:
+        rows = analytics.execute("""SELECT message_id,conversation_ref,input_digest
+            FROM selected_analysis_messages WHERE generation_id=?""", (owner,))
+    for key, ref, digest in rows:
         if key in messages:
             return False
         messages[key] = ref, digest
@@ -98,7 +105,7 @@ def selection_matches(db, analytics, account, generation):
             WHERE m.creator_account_id=? AND m.is_deleted=0""", (account,)):
         if chat not in visible or datetime.fromisoformat(sent_at) <= cutoff:
             continue
-        if kind is not None and imported_history_kind(json.loads(kind), chat) == "system":
+        if kind is not None and imported_history_kind(kind, chat) == "system":
             continue
         if chat not in selected:
             header = headers.pop(chat, None)

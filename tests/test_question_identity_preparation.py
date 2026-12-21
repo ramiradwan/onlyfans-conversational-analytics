@@ -1,8 +1,6 @@
-"""Question identity preparation belongs to cancellable scheduler work, not reads."""
+"""Check bounded token reads and cancellation during question preparation."""
 
-import asyncio
 from datetime import timedelta
-from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,23 +18,12 @@ from tests.analytics_coverage_fixture import seed_coverage
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
-def cooperative_work(sleep):
-    from app.analytics.question_work import QuestionWork
-    ticks = [0.0]
-
-    def clock():
-        ticks[0] += 0.003
-        return ticks[0]
-
-    return QuestionWork(clock=clock, sleep=sleep)
-
-
 @pytest.fixture
 def source_fixture(tmp_path, monkeypatch):
     import app.analytics.source_snapshot as snapshots
     fixture = make_fixture(tmp_path)
     fixture.now = [0.0]
-    fixture.source._identity_cache._clock = lambda: fixture.now[0]
+    fixture.source._tokens._clock = lambda: fixture.now[0]
     fixture.scan = Mock(wraps=snapshots.scan_identity)
     monkeypatch.setattr(snapshots, "scan_identity", fixture.scan)
     yield fixture
@@ -96,9 +83,8 @@ def test_coverage_cache_stays_with_its_scope_and_source_identity(source_fixture)
         db.execute("UPDATE coverage_members SET history_started_at=NULL WHERE creator_account_id=?", (ACCOUNT,))
         # Model a restore with different coverage at the same revision.
         finish_canonical_change_record(db, restored=True)
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
+    with bounded_scope(f.source) as scope:
+        assert scope.identity != original
     refreshed = f.source.prepare_question_identity(ACCOUNT)
     assert refreshed.revision == original.revision and refreshed != original
     budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
@@ -106,95 +92,20 @@ def test_coverage_cache_stays_with_its_scope_and_source_identity(source_fixture)
         assert {row.coverage for row in scope.conversations(question, budget)} == {"partial"}
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_unprepared_questions_do_not_attempt_an_inline_scan(source_fixture, monkeypatch, expired):
-    import app.analytics.query_identity as identity
+@pytest.mark.parametrize("instant", [0, 61])
+def test_unprepared_questions_check_live_identity_without_scanning(source_fixture, instant):
     f = source_fixture
-    if expired:
-        f.source.read_identity(ACCOUNT)
-        f.now[0] = 61
-    scan = Mock(wraps=identity.scan_identity)
-    monkeypatch.setattr(identity, "scan_identity", scan)
-    for _ in range(3):
-        with pytest.raises(ProjectionUnavailable) as error:
-            with bounded_scope(f.source):
-                pytest.fail("unprepared identity reached a question")
-        assert error.value.availability == "building"
-    assert scan.call_count == 0
-
-
-def test_preparation_renews_only_after_an_independent_scan(source_fixture):
-    f = source_fixture
-    expected = canonical_identity(f.source.account_read_model(ACCOUNT))
-    assert f.source.prepare_question_identity(ACCOUNT) == expected
-    assert f.scan.call_count == 1
-    f.now[0] = 29
-    assert f.source.prepare_question_identity(ACCOUNT) == expected
-    assert f.scan.call_count == 1
-    f.now[0] = 30
-    assert f.source.prepare_question_identity(ACCOUNT) == expected
-    assert f.scan.call_count == 2
-    f.now[0] = 61
+    f.now[0] = instant
     with bounded_scope(f.source) as scope:
-        assert scope.identity == expected
-    f.now[0] = 90
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
-    assert f.scan.call_count == 2
-
-
-@pytest.mark.asyncio
-async def test_reconciliation_prepares_before_expiry_on_owned_thread(source_fixture, monkeypatch):
-    f = source_fixture
-    f.pipeline.project_account(ACCOUNT)
-    f.scan.reset_mock()
-    seen = []
-    original = f.source.prepare_question_identity
-    def observed(*args, **kwargs):
-        seen.append(current_thread().name)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(f.source, "prepare_question_identity", observed)
-    scheduler = InProcessProjectionScheduler(f.pipeline)
-    try:
-        await scheduler.start()
-        f.now[0] = 30
-        await scheduler.reconcile_once()
-        f.now[0] = 61
-        with bounded_scope(f.source):
-            pass
-        assert f.scan.call_count == 1
-        assert seen and all(name.startswith("analytics-projection-") for name in seen)
-    finally:
-        assert await scheduler.close(timeout=10)
-        assert scheduler.detached_worker_count == 0
-
-
-def test_cancelled_refresh_does_not_replace_or_extend_identity(source_fixture, monkeypatch):
-    f = source_fixture
-    expected = f.source.read_identity(ACCOUNT)
-    f.now[0] = 30
-    stop = Event()
-    scan = f.scan
-    def cancel(*args, **kwargs):
-        stop.set()
-        return scan(*args, **kwargs)
-    monkeypatch.setattr("app.analytics.source_snapshot.scan_identity", cancel)
-    with pytest.raises(ProjectionBuildCancelled):
-        f.source.prepare_question_identity(ACCOUNT, cancellation_check=stop.is_set)
-    with bounded_scope(f.source) as scope:
-        assert scope.identity == expected
-    f.now[0] = 60
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
+        assert scope.identity == canonical_identity(f.source.account_read_model(ACCOUNT))
+    f.scan.assert_not_called()
 
 
 def test_preparation_is_account_scoped(source_fixture):
     f = source_fixture
     f.source.prepare_question_identity(ACCOUNT)
     assert f.source.prepare_question_identity("another-account") is None
-    assert f.scan.call_count == 1
+    assert f.scan.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -241,118 +152,47 @@ async def test_reconciliation_coalesces_with_admitted_update(source_fixture, mon
         assert await scheduler.close(timeout=5)
 
 
-@pytest.mark.asyncio
-async def test_scheduler_close_cancels_identity_scan(source_fixture, monkeypatch):
+def test_cancelled_preparation_releases_the_snapshot(source_fixture, monkeypatch):
     f = source_fixture
-    f.pipeline.project_account(ACCOUNT)
-    f.now[0] = 61
-    entered = Event()
-    def waiting_scan(*args, **kwargs):
-        entered.set()
-        while True:
-            kwargs["check"]()
-            Event().wait(0.005)
-    monkeypatch.setattr("app.analytics.source_snapshot.scan_identity", waiting_scan)
-    scheduler = InProcessProjectionScheduler(f.pipeline)
-    task = asyncio.create_task(scheduler.reconcile_once())
-    try:
-        async with asyncio.timeout(5):
-            while not entered.is_set():
-                await asyncio.sleep(0.005)
-        assert await scheduler.close(timeout=5)
-        await task
-        assert scheduler.detached_worker_count == 0
-        assert scheduler.executor_thread_count == 0
-    finally:
-        await scheduler.close(timeout=5)
-        await asyncio.gather(task, return_exceptions=True)
+    original = f.source._tokens.token
+    observed = []
+    def watch(db, account):
+        observed.append(db.in_transaction)
+        return original(db, account)
+    monkeypatch.setattr(f.source._tokens, "token", watch)
+    with pytest.raises(ProjectionBuildCancelled):
+        f.source.prepare_question_identity(ACCOUNT, cancellation_check=lambda: bool(observed))
+    assert observed == [True, False]
+    f.scan.assert_not_called()
 
 
-def test_missing_tracking_cannot_prepare_or_use_a_cached_identity(source_fixture, monkeypatch):
+def test_missing_tracking_cannot_prepare_or_read_an_identity(source_fixture, monkeypatch):
     f = source_fixture
     f.source.prepare_question_identity(ACCOUNT)
-    monkeypatch.setattr(f.source._identity_cache, "token", lambda *args: None)
+    monkeypatch.setattr(f.source._tokens, "token", lambda *args: None)
     with pytest.raises(ProjectionUnavailable) as error:
         f.source.prepare_question_identity(ACCOUNT)
     assert error.value.availability == "error"
     with pytest.raises(ProjectionUnavailable):
         with bounded_scope(f.source):
             pass
-    assert f.scan.call_count == 1
-
-
-def test_cancelled_lock_wait_does_not_start_another_scan(source_fixture):
-    f = source_fixture
-    cancelled = Event()
-    cancelled.set()
-    with f.source._question_preparation_lock:
-        with pytest.raises(ProjectionBuildCancelled):
-            f.source.prepare_question_identity(ACCOUNT, cancellation_check=cancelled.is_set)
     assert f.scan.call_count == 0
 
 
-@pytest.mark.asyncio
-async def test_identity_upkeep_is_not_blocked_by_slow_projection_reconciliation(source_fixture, monkeypatch):
-    f = source_fixture
-    f.pipeline.project_account(ACCOUNT)
-    scheduler = InProcessProjectionScheduler(f.pipeline, reconciliation_interval=0.01)
-    release = asyncio.Event()
-    entered = asyncio.Event()
-    async def delayed_reconciliation():
-        entered.set()
-        await release.wait()
-    monkeypatch.setattr(scheduler, "reconcile_once", delayed_reconciliation)
-    starting = asyncio.create_task(scheduler.start())
-    try:
-        await entered.wait()
-        f.now[0] = 61
-        async with asyncio.timeout(2):
-            while True:
-                try:
-                    with bounded_scope(f.source):
-                        break
-                except ProjectionUnavailable:
-                    await asyncio.sleep(0.01)
-    finally:
-        release.set()
-        await starting
-        assert await scheduler.close(timeout=5)
-
-
-def test_changed_token_after_scan_cannot_publish_prepared_identity(source_fixture, monkeypatch):
+def test_changed_token_during_preparation_cannot_publish_prepared_identity(source_fixture, monkeypatch):
     from dataclasses import replace
     from app.analytics.errors import CanonicalRevisionChanged
     f = source_fixture
-    original = f.source._identity_cache.token
+    original = f.source._tokens.token
     calls = []
     def changing_token(db, account):
         value = original(db, account)
         calls.append(value)
         return value if len(calls) == 1 else replace(value, value="changed-during-scan")
-    monkeypatch.setattr(f.source._identity_cache, "token", changing_token)
+    monkeypatch.setattr(f.source._tokens, "token", changing_token)
     with pytest.raises(CanonicalRevisionChanged):
         f.source.prepare_question_identity(ACCOUNT)
-    assert f.scan.call_count == 1 and len(calls) == 2
-    assert f.source._identity_cache.get(ACCOUNT, calls[0]) is None
-
-
-def test_question_preparation_rebinds_scan_after_identity_cache_expiry(source_fixture, monkeypatch):
-    f = source_fixture
-    f.pipeline.project_account(ACCOUNT)
-    revision = f.source.account_revision(ACCOUNT)
-    store = f.stores.projections
-    original = store._validate_persisted_generation
-
-    def expire(*args, **kwargs):
-        result = original(*args, **kwargs)
-        f.now[0] += 61
-        return result
-
-    monkeypatch.setattr(store, "_validate_persisted_generation", expire)
-    f.now[0] += 61
-    f.scan.reset_mock()
-    assert f.pipeline.prepare_questions(ACCOUNT, revision)
-    assert f.scan.call_count == 1
+    assert f.scan.call_count == 0 and len(calls) == 2
 
 
 def test_preparation_proof_keeps_the_store_authority_check(source_fixture, monkeypatch):
@@ -396,100 +236,17 @@ def test_committed_changes_are_rechecked_before_preparation(source_fixture, muta
             db.execute("DELETE FROM account_messages WHERE message_id=?", ("m-1-1",))
         else:
             db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
     if mutation == "schema":
+        with pytest.raises(ProjectionUnavailable):
+            with bounded_scope(f.source):
+                pass
         with pytest.raises(ProjectionUnavailable) as error:
             f.source.prepare_question_identity(ACCOUNT)
         assert error.value.availability == "error"
     else:
         expected = canonical_identity(f.source.account_read_model(ACCOUNT))
-        assert expected != previous
-        assert f.source.prepare_question_identity(ACCOUNT) == expected
-        assert f.scan.call_count == 2
-
-
-def test_cooperative_refresh_preserves_expiry_while_scan_is_paused(source_fixture):
-    f = source_fixture
-    expected = f.source.prepare_question_identity(ACCOUNT)
-    f.now[0] = 30
-    pauses = []
-
-    def pause(duration):
-        pauses.append(duration)
-        if len(pauses) != 1:
-            return
         with bounded_scope(f.source) as scope:
             assert scope.identity == expected
-        f.now[0] = 60
-        with pytest.raises(ProjectionUnavailable):
-            with bounded_scope(f.source):
-                pytest.fail("an incomplete refresh extended the old identity")
-
-    f.source._question_work = cooperative_work(pause)
-    with f.source._question_work.foreground():
+        assert expected != previous
         assert f.source.prepare_question_identity(ACCOUNT) == expected
-    assert pauses and f.scan.call_count == 2
-    assert expected == canonical_identity(f.source.account_read_model(ACCOUNT))
-    f.now[0] = 119
-    with bounded_scope(f.source) as scope:
-        assert scope.identity == expected
-    f.now[0] = 120
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
-
-
-def test_cancellation_at_cooperative_pause_does_not_renew_identity(source_fixture):
-    f = source_fixture
-    expected = f.source.prepare_question_identity(ACCOUNT)
-    f.now[0] = 30
-    stop = Event()
-    f.source._question_work = cooperative_work(lambda duration: stop.set())
-    with f.source._question_work.foreground():
-        with pytest.raises(ProjectionBuildCancelled):
-            f.source.prepare_question_identity(ACCOUNT, cancellation_check=stop.is_set)
-    assert not f.source._question_preparation_lock.locked()
-    with bounded_scope(f.source) as scope:
-        assert scope.identity == expected
-    f.now[0] = 60
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
-    assert f.source.prepare_question_identity(ACCOUNT) == expected
-
-
-@pytest.mark.parametrize("mutation", ["edit", "delete", "schema"])
-def test_committed_change_during_cooperative_pause_cannot_publish_identity(source_fixture, mutation):
-    from app.analytics.errors import CanonicalRevisionChanged
-    f = source_fixture
-    f.source.prepare_question_identity(ACCOUNT)
-    f.now[0] = 30
-    changed = []
-
-    def pause(duration):
-        if changed:
-            return
-        with f.repositories.database.transaction() as db:
-            if mutation == "edit":
-                db.execute("UPDATE account_messages SET text=? WHERE message_id=?",
-                           ("Synthetic changed during audit", "m-1-1"))
-            elif mutation == "delete":
-                db.execute("DELETE FROM account_messages WHERE message_id=?", ("m-1-1",))
-            else:
-                db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
-        changed.append(mutation)
-
-    f.source._question_work = cooperative_work(pause)
-    with f.source._question_work.foreground():
-        with pytest.raises(CanonicalRevisionChanged):
-            f.source.prepare_question_identity(ACCOUNT)
-    assert changed == [mutation] and f.scan.call_count == 2
-    assert not f.source._question_preparation_lock.locked()
-    with pytest.raises(ProjectionUnavailable):
-        with bounded_scope(f.source):
-            pass
-    if mutation != "schema":
-        expected = canonical_identity(f.source.account_read_model(ACCOUNT))
-        assert f.source.prepare_question_identity(ACCOUNT) == expected
+        assert f.scan.call_count == 0

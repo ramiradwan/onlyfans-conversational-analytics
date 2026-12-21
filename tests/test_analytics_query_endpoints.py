@@ -79,11 +79,10 @@ def ready(stored, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('stored', ['sqlite'], indirect=True)
-def test_first_question_after_publication_near_cache_expiry(ready, monkeypatch):
+def test_first_question_after_publication_near_trigger_recheck(ready, monkeypatch):
     x = ready
     now = [0.0]
-    monkeypatch.setattr(x.source._identity_cache, '_clock', lambda: now[0])
-    x.source._identity_cache.clear()
+    monkeypatch.setattr(x.source._tokens, '_clock', lambda: now[0])
     monkeypatch.setattr(x.stores.projections, 'canonical_identity_reader', x.source.read_identity)
     with x.stored.database.transaction() as db:
         db.execute('UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?',
@@ -101,7 +100,7 @@ def plan(**updates):
             "cutoff": NOW.isoformat(), **updates}
 
 
-def test_streamed_identity_equals_the_canonical_read_model(ready):
+def test_token_identity_equals_the_canonical_read_model(ready):
     expected = canonical_identity(ready.source.account_read_model(ACCOUNT))
     with ready.source.open_question_scope(ACCOUNT, QuestionBudget(QuestionLimits())) as scope:
         assert scope.identity == expected
@@ -597,7 +596,6 @@ def test_unsupported_body_encoding_is_refused(ready, headers):
 
 
 def test_cold_question_reads_the_publication_without_preparation(ready):
-    ready.source._identity_cache.clear()
     response = ready.client.post("/api/v1/insights/questions", json=plan())
     ready.scheduler.request_recovery.assert_not_called()
     assert response.status_code == 200, response.text

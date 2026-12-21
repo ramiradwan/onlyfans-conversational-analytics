@@ -259,7 +259,7 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                 from app.analytics.graph_analysis_delta import changed_scopes
                 from app.analytics.graph_analysis_reuse import build_from_parent
 
-                scopes = changed_scopes(account_id, snapshot, load_previous.publication)
+                scopes = changed_scopes(account_id, snapshot, load_previous)
                 if scopes is not None:
                     from app.analytics.graph_analysis_inputs import point_changes
                     points = point_changes(snapshot, account_id, load_previous.publication, check)
@@ -277,7 +277,7 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                         points = None
                         plan = Changes(timestamp(cutoff), parent=load_previous.generation)
         missing = dict(load_previous.metrics) if load_previous else {}
-        for chat in sorted(snapshot.digests if catalog else snapshot.conversations):
+        for chat in snapshot.chat_ids() if catalog else sorted(snapshot.conversations):
             check()
             previous = load_previous(conversation_ref(account_id, chat)) if load_previous is not None else None
             if previous:
@@ -363,17 +363,8 @@ def analyze_conversation(pipeline, account, conversation, content, cutoff, cance
         (stage.sentiment, stage.topics_entities, stage.engagement), stage._descriptors, cancellation,
         reuse=reuse_at if previous_rows else None)
     rows = []
-    verified_prefix = 0
     for position, ((message, outputs), (reference, digest, length)) in enumerate(zip(analyzed, inputs, strict=True)):
         sentiment, topics, engagement = outputs
-        if position == verified_prefix and matched[position] == position:
-            old_item, old_digest = previous_rows[position]
-            old = old_item.enrichment
-            if (digest == old_digest and length == old_item.character_count
-                    and sentiment is old.sentiment and topics is old.topic_entities and engagement is old.engagement):
-                rows.append(previous_rows[position])
-                verified_prefix += 1
-                continue
         result = FactEnrichment(account_ref=account_key, conversation_ref=chat_key, participant_ref=participant,
             message_ref=reference, sent_at=message.sent_at,
             direction=message.direction, sentiment=sentiment, topic_entities=topics, engagement=engagement)

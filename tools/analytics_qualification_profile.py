@@ -17,7 +17,7 @@ FUNCTIONS = frozenset({
     '_activate_completed_generation', 'collect_garbage',
     '_available_store', '_identity_matches_unlocked', 'store_identity',
     '_owned_transaction', 'take',
-    '_quiesce_heartbeat_for_terminal_transition', 'refresh_identity_cache',
+    '_quiesce_heartbeat_for_terminal_transition',
 })
 
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import json
 from app.persistence import sqlite_api as sqlite3
 from datetime import datetime
-from threading import Lock, local
+from threading import local
 
 from pydantic import ValidationError
 
@@ -62,7 +62,7 @@ class ProcessingScope:
     def _compare(self, seen):
         from app.analytics.errors import ProjectionUnavailable
 
-        current = self.source._identity_cache.token(self.connection, self.account)
+        current = self.source._tokens.token(self.connection, self.account)
         if seen != self.token or current != self.token or current.revision != self.identity.revision:
             raise ProjectionUnavailable(availability="building")
 
@@ -75,7 +75,7 @@ class ProcessingScope:
         """One read in one read transaction. The caller writes or calls a worker only after it."""
         self.connection.execute("BEGIN")
         try:
-            seen = self.source._identity_cache.token(self.connection, self.account)
+            seen = self.source._tokens.token(self.connection, self.account)
             yield
         finally:
             self.connection.rollback()
@@ -93,14 +93,9 @@ class HistoryAnalyticsSource:
     ) -> None:
         self.history = history
         self.connection = connection
-        from app.analytics.source_tokens import SourceIdentityCache
-        self._identity_cache = SourceIdentityCache()
-        from app.analytics.question_work import QuestionWork
-        self._question_work = QuestionWork()
-        self._question_preparation_lock = Lock()
+        from app.analytics.source_tokens import SourceTokens
+        self._tokens = SourceTokens()
         self._question_scope_local = local()
-        from app.analytics.catalog_cache import SourceCatalogCache
-        self._catalog_cache = SourceCatalogCache(self._identity_cache)
 
     def _read(self):
         if self.connection is not None:
@@ -111,7 +106,7 @@ class HistoryAnalyticsSource:
 
     @contextmanager
     def build_snapshot(self):
-        """Keep lazy conversation loads on the transaction that computed the digest."""
+        """Keep lazy conversation loads on the transaction that supplied the token."""
         if self.connection is not None:
             yield
             return
@@ -130,162 +125,114 @@ class HistoryAnalyticsSource:
 
     def analytics_snapshot(self, account_id: str, *, cancellation_check=None):
         from app.analytics.cancellation import check_cancelled
-        from app.analytics.source_snapshot import SourceCatalog, scan_identity, cancellable_source_read
-        from app.analytics.errors import CanonicalAccountNotFound
+        from app.analytics.errors import CanonicalAccountNotFound, CanonicalRevisionChanged
+        from app.analytics.source_snapshot import SourceCatalog, cancellable_source_read
+        from app.analytics.source_tokens import publication_cut, source_identity_proof
 
         check = lambda: check_cancelled(cancellation_check)
-        with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
-            own_transaction = self.connection is None and not connection.in_transaction
-            if own_transaction:
-                connection.execute("BEGIN")
-            try:
-                row = connection.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?", (account_id,)).fetchone()
-                if row is None:
-                    raise CanonicalAccountNotFound()
-                token = self._identity_cache.token(connection, account_id) if self.connection is None else None
-                cached = self._catalog_cache.get(account_id, token) if self.connection is None else None
-                if cached is None:
-                    identity, digests, count = scan_identity(connection, account_id, int(row[0]), check=check)
-                    check()
-                    self._identity_cache.put(account_id, token, identity)
-                    self._catalog_cache.put(account_id, token, identity, digests)
-                else:
-                    identity, digests = cached
-                    count = 0
-                    check()
-                from app.analytics.source_tokens import source_identity_proof
-                from app.analytics.source_tokens import publication_cut
-                pinned = getattr(self._question_scope_local, 'build', None)
-                cut = publication_cut(connection, account_id) if pinned is connection else None
-                proof = source_identity_proof(account_id, token, identity, cut=cut)
-            finally:
-                if own_transaction:
-                    connection.rollback()
-        return SourceCatalog(
-            identity, digests,
-            lambda chat: self.conversation_read_model(
-                account_id, chat, cancellation_check=cancellation_check
-            ),
-            count,
-            identity_proof=proof, question_db=pinned,
-            load_header=lambda chat: self.conversation_read_model(
-                account_id, chat, cancellation_check=cancellation_check, header_only=True),
-            load_append=lambda chat, count, previous, current: self.conversation_append(
-                account_id, chat, count, previous, current, cancellation_check=cancellation_check,
-            ),
-        )
+        pinned = getattr(self._question_scope_local, "build", None)
+        with self._build_read() as db, cancellable_source_read(db, cancellation_check):
+            token = self._tokens.token(db, account_id)
+            identity = token.identity if token else self._untracked_identity(db, account_id, check)
+            if identity is None:
+                raise CanonicalAccountNotFound()
+            cut = publication_cut(db, account_id) if pinned is db else None
+            proof = source_identity_proof(account_id, token, identity, cut=cut) if self.connection is None else None
+
+        @contextmanager
+        def snapshot():
+            check()
+            if pinned is not None:
+                if getattr(self._question_scope_local, "build", None) is not pinned:
+                    raise CanonicalRevisionChanged()
+                yield pinned
+                return
+            with self.build_snapshot(), self._build_read() as current:
+                observed = self._tokens.token(current, account_id)
+                if observed != token or (not token and self._untracked_identity(current, account_id, check) != identity):
+                    raise CanonicalRevisionChanged()
+                yield current
+
+        def chats():
+            with snapshot() as current:
+                return [row[0] for row in current.execute("SELECT chat_id FROM account_chats "
+                    "WHERE creator_account_id=? AND is_deleted=0 ORDER BY chat_id", (account_id,))]
+
+        def load(chat, *, header_only=False):
+            with snapshot():
+                return self.conversation_read_model(account_id, chat, cancellation_check=cancellation_check,
+                                                    header_only=header_only)
+
+        return SourceCatalog(identity, chats, load, lambda key: load(key, header_only=True), proof, pinned)
+
+    @staticmethod
+    def _untracked_identity(db, account, check=lambda: None):
+        from app.analytics.source_snapshot import scan_identity
+        head = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?", (account,)).fetchone()
+        return scan_identity(db, account, head[0], check=check)[0] if head else None
 
     def build_still_valid(self, account_id, identity, proof):
         from app.analytics.source_tokens import allows_publication
 
         with self.history.database.read_snapshot() as db:
-            return allows_publication(db, account_id, identity, proof, self._identity_cache.token(db, account_id))
+            return allows_publication(db, account_id, identity, proof, self._tokens.token(db, account_id))
 
-    def verify_identity_proof(self, account_id: str, identity, proof, *, renew=False):
-        """Rebind a scanned identity to the current token without rescanning content."""
-
+    def verify_identity_proof(self, account_id: str, identity, proof):
         if self.connection is not None:
             return None
         from app.analytics.source_tokens import publication_cut, verify_source_identity_proof
 
-        with self._read() as connection:
-            current = self._identity_cache.token(connection, account_id)
-            if getattr(proof, "cut", None) is not None and publication_cut(connection, account_id) != proof.cut:
+        with self.history.database.read_snapshot() as db:
+            current = self._tokens.token(db, account_id)
+            if getattr(proof, "cut", None) is not None and publication_cut(db, account_id) != proof.cut:
                 return False
-        matched = verify_source_identity_proof(account_id, identity, proof, current)
-        if matched and (renew or self._identity_cache.get(account_id, current) is None):
-            self._identity_cache.put(account_id, current, identity)
-        return matched
+            return verify_source_identity_proof(account_id, identity, proof, current)
 
     def read_identity(self, account_id: str):
-        from app.analytics.errors import CanonicalAccountNotFound
-
-        try:
-            if self.connection is None:
-                with self._read() as connection:
-                    cached = self._identity_cache.get(account_id, self._identity_cache.token(connection, account_id))
-                if cached is not None:
-                    return cached
-            return self.analytics_snapshot(account_id).identity
-        except CanonicalAccountNotFound:
-            return None
-
-    def refresh_identity_cache(self, account_id: str) -> None:
-        """Ensure an unexpired identity without extending an existing cache lifetime."""
-
-        if self.connection is None:
-            self.read_identity(account_id)
+        with self._read() if self.connection is not None else self.history.database.read_snapshot() as db:
+            token = self._tokens.token(db, account_id)
+            return token.identity if token else self._untracked_identity(db, account_id)
 
     def observed_token_in(self, db, account_id):
         """Observe the current source change token without loading an account identity."""
         if not self.history.database.owns_connection(db) or not db.in_transaction:
             raise ValueError("canonical_snapshot_required")
-        return self._identity_cache.token(db, account_id)
+        return self._tokens.token(db, account_id)
 
     def prepare_question_identity(self, account_id: str, *, cancellation_check=None,
                                   budget=None, return_proof=False):
-        """Independently prepare expiring identities on the runtime's owned worker."""
-        from app.analytics.cancellation import check_cancelled
-
-        if self.connection is not None:
-            raise ValueError("question_live_read_required")
-        if budget is not None:
-            original_check = cancellation_check
-            def cancellation_check():
-                budget.check()
-                return original_check is not None and original_check()
-        check_cancelled(cancellation_check)
-        while not self._question_preparation_lock.acquire(timeout=0.05):
-            check_cancelled(cancellation_check)
-        try:
-            return self._prepare_question_identity(account_id, cancellation_check,
-                                                  budget=budget, return_proof=return_proof)
-        finally:
-            self._question_preparation_lock.release()
-
-    def _prepare_question_identity(self, account_id, cancellation_check, *, budget=None,
-                                  return_proof=False):
+        """Confirm the source again outside the preparation snapshot."""
         from app.analytics.cancellation import check_cancelled
         from app.analytics.errors import CanonicalRevisionChanged, ProjectionUnavailable
-        from app.analytics.source_snapshot import scan_identity, cancellable_source_read
         from app.analytics.source_tokens import source_identity_proof
         from app.analytics.query_sql import bounded_sql
         from contextlib import nullcontext
 
-        check = lambda: check_cancelled(cancellation_check)
-        # Background scope preparation shares its owned connection and SQL
-        # budget. Standalone preparation retains its existing cancellation path.
-        scoped = (getattr(self._question_scope_local, 'connection', None)
-                  if budget is not None and getattr(self._question_scope_local, 'lease', None) is None else None)
-        with nullcontext(scoped) if scoped is not None else self._read() as db, \
-                (nullcontext() if scoped is not None else bounded_sql(db, budget)
-                 if budget is not None else cancellable_source_read(db, cancellation_check)):
+        if self.connection is not None:
+            raise ValueError("question_live_read_required")
+        if budget is not None:
+            budget.check()
+        check_cancelled(cancellation_check)
+        scoped = (getattr(self._question_scope_local, "connection", None)
+                  if budget is not None and getattr(self._question_scope_local, "lease", None) is None else None)
+        with nullcontext(scoped) if scoped is not None else self._read() as db, (
+                bounded_sql(db, budget) if budget is not None and scoped is None else nullcontext()):
             db.execute("BEGIN")
             try:
-                row = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
-                                 (account_id,)).fetchone()
-                if row is None:
-                    return None
-                token = self._identity_cache.token(db, account_id)
+                token = self._tokens.token(db, account_id)
                 if token is None:
+                    if not db.execute("SELECT 1 FROM account_heads WHERE creator_account_id=?", (account_id,)).fetchone():
+                        return None
                     raise ProjectionUnavailable(availability="error",
                         reason_code="analytics_question_source_tracking_unavailable")
-                cached = self._identity_cache.get(account_id, token)
-                if cached is not None and not self._identity_cache.preparation_due(account_id, token):
-                    check()
-                    return source_identity_proof(account_id, token, cached) if return_proof else cached
-                identity, digests, _ = scan_identity(db, account_id, int(row[0]), check=check,
-                    consume=self._question_work.background(cancellation_check=cancellation_check))
-                check()
             finally:
                 db.rollback()
-            # Recheck outside the scan snapshot before retaining its identity.
-            if self._identity_cache.token(db, account_id) != token:
+            if self._tokens.token(db, account_id) != token:
                 raise CanonicalRevisionChanged()
-            check()
-            self._identity_cache.put(account_id, token, identity)
-            self._catalog_cache.put(account_id, token, identity, digests)
-            return source_identity_proof(account_id, token, identity) if return_proof else identity
+            if budget is not None:
+                budget.check()
+            check_cancelled(cancellation_check)
+            return source_identity_proof(account_id, token, token.identity) if return_proof else token.identity
 
     def conversation_read_model(self, account_id: str, conversation_id: str, *, cancellation_check=None, header_only=False):
         from app.analytics.cancellation import check_cancelled
@@ -294,22 +241,6 @@ class HistoryAnalyticsSource:
         with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
             return read_conversation(connection, account_id, conversation_id, header_only=header_only,
                 check=lambda: check_cancelled(cancellation_check))
-
-    def conversation_append(self, account_id, chat_id, prefix_count, prefix_digest, current_digest,
-                            *, cancellation_check=None):
-        from app.analytics.cancellation import check_cancelled
-        from app.analytics.source_snapshot import cancellable_source_read, read_conversation_append
-
-        with self._build_read() as connection, cancellable_source_read(connection, cancellation_check):
-            own_transaction = not connection.in_transaction
-            if own_transaction:
-                connection.execute("BEGIN")
-            try:
-                return read_conversation_append(connection, account_id, chat_id, prefix_count,
-                    prefix_digest, current_digest, check=lambda: check_cancelled(cancellation_check))
-            finally:
-                if own_transaction:
-                    connection.rollback()
 
     @contextmanager
     def use_question_connection(self, lease):
@@ -354,7 +285,7 @@ class HistoryAnalyticsSource:
                             if prepare_identity else None)
                 scope = CanonicalQuestionScope(connection, account_id, budget,
                     published=getattr(self._question_scope_local, "published", False))
-                token = self._identity_cache.token(connection, account_id)
+                token = self._tokens.token(connection, account_id)
                 if prepare_identity:
                     from app.analytics.source_tokens import SourceIdentityProof, verify_source_identity_proof
                     if (not isinstance(prepared, SourceIdentityProof)
@@ -363,14 +294,11 @@ class HistoryAnalyticsSource:
                         raise ProjectionUnavailable(availability="building")
                     scope.identity = prepared.identity
                 else:
-                    scope.identity = self._identity_cache.get(account_id, token)
-                if scope.identity is None and (not scope.published or token is None):
+                    scope.identity = token.identity if token else None
+                if scope.identity is None:
                     from app.analytics.errors import ProjectionUnavailable
-                    if token is None:
-                        raise ProjectionUnavailable(availability="error",
-                            reason_code="analytics_question_source_tracking_unavailable")
-                    raise ProjectionUnavailable(availability="building",
-                        reason_code="analytics_question_identity_preparing")
+                    raise ProjectionUnavailable(availability="error",
+                        reason_code="analytics_question_source_tracking_unavailable")
                 scope.check(budget)
                 yield scope
                 if lease is not None:
@@ -381,7 +309,7 @@ class HistoryAnalyticsSource:
                     budget.consume(2)
                     # This scope does not open a transaction: recheck the live
                     # account token after every admitted source has been read.
-                    current = self._identity_cache.token(connection, account_id)
+                    current = self._tokens.token(connection, account_id)
                     if current != token or current.revision != scope.identity.revision:
                         from app.analytics.errors import ProjectionUnavailable
                         raise ProjectionUnavailable(availability="building")
@@ -414,7 +342,7 @@ class HistoryAnalyticsSource:
                 # Preparation reads in its own transaction and compares the token after closing it.
                 prepared = (self.prepare_question_identity(account_id, budget=budget, return_proof=True)
                             if prepare_identity else None)
-                token = self._identity_cache.token(connection, account_id)
+                token = self._tokens.token(connection, account_id)
                 if token is None:
                     if connection.execute("SELECT 1 FROM account_heads WHERE creator_account_id=?",
                                           (account_id,)).fetchone() is None:
@@ -446,7 +374,7 @@ class HistoryAnalyticsSource:
             from app.analytics.evidence import EvidenceUnavailable
 
             budget.consume(2)
-            token = self._identity_cache.token(connection, account_id)
+            token = self._tokens.token(connection, account_id)
             if token is None:
                 raise EvidenceUnavailable()
             row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
@@ -650,7 +578,7 @@ class HistoryAnalyticsSource:
     def erasure_source_identity(self, account_id):
         """Capture guarded source tracking without materializing an account."""
         with self._read() as db:
-            token = self._identity_cache.token(db, account_id)
+            token = self._tokens.token(db, account_id)
             if token is None:
                 raise ValueError("nlp_erasure_source_tracking_unavailable")
             return f"{token.schema}:{token.value}:{token.revision}"
@@ -662,7 +590,7 @@ class HistoryAnalyticsSource:
             raise ValueError('nlp_selection_live_source_required')
         # The same writer can record a selection against this exact source cut.
         with self.history.database.transaction() as db:
-            token = self._identity_cache.token(db, account_id)
+            token = self._tokens.token(db, account_id)
             exists = db.execute('SELECT 1 FROM account_heads WHERE creator_account_id=?', (account_id,)).fetchone()
             if (exists is None or token is None or
                     f'{token.schema}:{token.value}:{token.revision}' != expected_token):
@@ -709,7 +637,7 @@ class HistoryAnalyticsSource:
         from app.analytics.source_coverage import AcquisitionCoverage
         from app.analytics.source_snapshot import message_kind_column
 
-        with self._read() as connection:
+        with self._read() if self.connection is not None else self.history.database.read_snapshot() as connection:
             head = connection.execute(
                 """SELECT canonical_revision FROM account_heads
                    WHERE creator_account_id=?""",
@@ -718,7 +646,8 @@ class HistoryAnalyticsSource:
             if head is None:
                 return AccountReadModel()
 
-            account = AccountReadModel(view_revision=int(head[0]))
+            token = self._tokens.token(connection, creator_account_id)
+            account = AccountReadModel(view_revision=int(head[0]), source_token=token.value if token else None)
             coverage = AcquisitionCoverage(connection, creator_account_id)
             chat_rows = connection.execute(
                 """SELECT chat_id,platform_user_id,display_name,upstream_updated_at

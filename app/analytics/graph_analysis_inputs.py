@@ -22,7 +22,7 @@ def point_changes(snapshot, account, publication, check):
 
     db = snapshot.question_db
     watermark = json.loads(publication["canonical_high_water_json"])
-    if (not snapshot.load_header or watermark.get("source_schema") != snapshot.identity_proof.token.schema
+    if (watermark.get("source_rows") != 1 or watermark.get("source_schema") != snapshot.identity_proof.token.schema
             or db.execute("PRAGMA user_version").fetchone()[0] < 35):
         return None
     # A newer witness can consume addresses before local activation or be withdrawn.

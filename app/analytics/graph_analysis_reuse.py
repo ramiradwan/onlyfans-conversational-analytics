@@ -206,7 +206,9 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         ref = conversation_ref(account, key)
         chat = binary(ref)
         prior = by_ref.pop(ref, None)
-        if prior and key in snapshot.digests and parent.headers[chat][0] == key:
+        visible = snapshot.question_db.execute("SELECT 1 FROM account_chats WHERE creator_account_id=? "
+                                               "AND chat_id=? AND is_deleted=0", (account, key)).fetchone()
+        if prior and visible and parent.headers[chat][0] == key:
             update = local(key, prior)
             if update is not None:
                 new, replacements[chat] = _apply_edit(parent, plan, confidence, graph, prior, *update)
@@ -217,7 +219,7 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         old = previous(ref) if prior else None
         if old is not None and old.chat != key:
             raise ValueError("analysis_metrics_binding_invalid")
-        new = derive(key, old) if key in snapshot.digests else None
+        new = derive(key, old) if visible else None
         if not old and not new:
             continue
         if old:

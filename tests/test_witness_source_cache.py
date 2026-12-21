@@ -24,7 +24,7 @@ def fixture(tmp_path, monkeypatch):
 
 def read(fixture, connection):
     return _sqlite_identity(connection, ACCOUNT,
-        cache=fixture.repositories.projection_activation._verified_sources)
+        tokens=fixture.repositories.projection_activation._verified_sources)
 
 
 def test_repeated_transaction_read_keeps_its_independent_identity(fixture):
@@ -32,7 +32,7 @@ def test_repeated_transaction_read_keeps_its_independent_identity(fixture):
         first = read(fixture, db)
     with fixture.repositories.database.transaction() as db:
         assert read(fixture, db) == first
-    assert fixture.scan.call_count == 1
+    assert fixture.scan.call_count == 0
 
 
 @pytest.mark.parametrize('sql', [
@@ -47,7 +47,7 @@ def test_changes_in_the_current_transaction_invalidate_previous_proof(fixture, s
     with fixture.repositories.database.transaction() as db:
         db.execute(sql)
         assert read(fixture, db) != first
-    assert fixture.scan.call_count == 2
+    assert fixture.scan.call_count == 0
     assert fixture.source.read_identity(ACCOUNT) == canonical_identity(fixture.source.account_read_model(ACCOUNT))
 
 
@@ -61,10 +61,10 @@ def test_rolled_back_changes_cannot_poison_witness_identity(fixture):
         db.rollback()
     with fixture.repositories.database.transaction() as db:
         assert read(fixture, db) == first
-    assert fixture.scan.call_count == 3
+    assert fixture.scan.call_count == 0
 
 
-def test_missing_tracking_and_expiry_require_another_source_scan(fixture):
+def test_only_missing_tracking_requires_another_source_scan(fixture):
     cache = fixture.repositories.projection_activation._verified_sources
     now = [0.0]
     cache._clock = lambda: now[0]
@@ -73,40 +73,38 @@ def test_missing_tracking_and_expiry_require_another_source_scan(fixture):
     now[0] = 60
     with fixture.repositories.database.transaction() as db:
         read(fixture, db)
-    assert fixture.scan.call_count == 2
+    assert fixture.scan.call_count == 0
     with fixture.repositories.database.transaction() as db:
         db.execute('DROP TRIGGER analytics_source_token_account_messages_update')
         read(fixture, db)
         read(fixture, db)
-    assert fixture.scan.call_count == 4
-
-
-def test_witness_cache_does_not_accept_a_caller_supplied_digest(fixture):
-    fixture.source.analytics_snapshot(ACCOUNT)
-    assert not fixture.repositories.projection_activation._verified_sources._entries
-    with fixture.repositories.database.transaction() as db:
-        result = read(fixture, db)
-    assert result == canonical_identity(fixture.source.account_read_model(ACCOUNT))
     assert fixture.scan.call_count == 2
 
 
-def test_witness_transaction_accepts_only_the_scanned_process_proof(fixture):
+def test_backup_still_scans_content_without_a_tracking_provider(fixture):
+    with fixture.repositories.database.transaction() as db:
+        before = _sqlite_identity(db, ACCOUNT)
+        db.execute("UPDATE account_messages SET text='Changed' WHERE message_id='m-0-0'")
+        assert _sqlite_identity(db, ACCOUNT) != before
+    assert len(fixture.scan.call_args_list) == 2
+
+
+def test_witness_transaction_accepts_only_the_signed_process_proof(fixture):
     snapshot = fixture.source.analytics_snapshot(ACCOUNT)
     cache = fixture.repositories.projection_activation._verified_sources
     with fixture.repositories.database.transaction() as db:
         assert _sqlite_identity_matches(
-            db, ACCOUNT, snapshot.identity, cache=cache,
+            db, ACCOUNT, snapshot.identity, tokens=cache,
             proof=snapshot.identity_proof,
         )
-    assert fixture.scan.call_count == 1
+    assert fixture.scan.call_count == 0
 
     forged = replace(snapshot.identity_proof, signature='0' * 64)
-    cache.clear()
     with fixture.repositories.database.transaction() as db:
-        assert _sqlite_identity_matches(
-            db, ACCOUNT, snapshot.identity, cache=cache, proof=forged,
+        assert not _sqlite_identity_matches(
+            db, ACCOUNT, snapshot.identity, tokens=cache, proof=forged,
         )
-    assert fixture.scan.call_count == 2
+    assert fixture.scan.call_count == 0
 
 
 def test_witness_process_proof_rejects_a_new_transactional_source_token(fixture):
@@ -115,7 +113,7 @@ def test_witness_process_proof_rejects_a_new_transactional_source_token(fixture)
         db.execute("UPDATE account_messages SET text='Changed witness source' WHERE message_id='m-0-0'")
         assert not _sqlite_identity_matches(
             db, ACCOUNT, snapshot.identity,
-            cache=fixture.repositories.projection_activation._verified_sources,
+            tokens=fixture.repositories.projection_activation._verified_sources,
             proof=snapshot.identity_proof,
         )
-    assert fixture.scan.call_count == 1
+    assert fixture.scan.call_count == 0

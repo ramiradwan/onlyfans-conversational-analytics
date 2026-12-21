@@ -27,10 +27,9 @@ def test_catalog_matches_canonical_identity_without_materializing_an_account(rea
     catalog = ready.source.analytics_snapshot(ACCOUNT)
     raw = HistoryAnalyticsSource(ready.repositories.history).account_read_model(ACCOUNT)
     assert catalog.identity == canonical_identity(raw)
-    assert catalog.scanned_messages == 9
-    assert len(catalog.digests) == 3
+    assert len(catalog.chat_ids()) == 3
     assert ready.source.full_reads == 0
-    for chat in catalog.digests:
+    for chat in catalog.chat_ids():
         assert catalog.conversation(chat) == raw.conversations[chat]
 
 

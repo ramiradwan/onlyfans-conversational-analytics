@@ -130,6 +130,39 @@ def test_restart_checks_selected_inputs_without_change_triggers(tmp_path, analyt
         cleanup(reopened)
 
 
+def test_tracked_updates_bind_token_without_scanning(tmp_path, analytics_schema, monkeypatch):
+    from app.analytics import source_snapshot
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        def unexpected(*args, **kwargs):
+            pytest.fail("tracked updates must not scan the account")
+        monkeypatch.setattr(source_snapshot, "scan_identity", unexpected)
+        original = f.source.analytics_snapshot
+        def bounded(*args, **kwargs):
+            from dataclasses import replace
+            return replace(original(*args, **kwargs), chat_ids=unexpected)
+        monkeypatch.setattr(f.source, "analytics_snapshot", bounded)
+        for change in ("append", "edit", "delete"):
+            if change == "delete":
+                from app.persistence.retention import CreatorVaultRetention
+                CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, "extra")
+            else:
+                with f.repositories.database.transaction() as db:
+                    if change == "append":
+                        insert_message(db, "chat-0", "extra", NOW)
+                    else:
+                        db.execute("UPDATE account_messages SET text=text||'x' WHERE message_id='extra'")
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+            assert candidate.source_identity_proof.identity == f.source.read_identity(ACCOUNT)
+            f.pipeline.publish_candidate(candidate)
+            assert f.pipeline.prepare_questions(ACCOUNT, candidate.source_revision)
+    finally:
+        cleanup(f)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (

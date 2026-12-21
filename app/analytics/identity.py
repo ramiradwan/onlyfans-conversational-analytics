@@ -14,7 +14,7 @@ from app.models.analytics import AnalyticsProjection
 
 @dataclass(frozen=True, slots=True)
 class CanonicalIdentity:
-    """Revision plus a digest of the exact canonical account snapshot."""
+    """Revision and the binding of one canonical snapshot."""
 
     revision: int
     content_digest: str
@@ -37,11 +37,17 @@ def _digest(domain: bytes, value: Any) -> str:
     return "sha256:" + hashlib.sha256(domain + b"\0" + encoded).hexdigest()
 
 
+def token_identity(revision, value):
+    return CanonicalIdentity(revision, _digest(b"ofca:analytics-source:v1", [revision, value]))
+
+
 def canonical_identity(account: AccountReadModel) -> CanonicalIdentity:
     """Identify one immutable account snapshot without retaining its content."""
 
     if account.view_revision < 0:
         raise ValueError("canonical revision must be non-negative")
+    if account.source_token is not None:
+        return token_identity(account.view_revision, account.source_token)
     return CanonicalIdentity(
         revision=account.view_revision,
         content_digest=_digest(
@@ -79,7 +85,7 @@ def pipeline_identity_digest(projection: AnalyticsProjection) -> str:
 
 
 def source_identity(source, account_id: str) -> CanonicalIdentity | None:
-    """Prefer the gateway's streaming identity without changing its digest format."""
+    """Use the gateway binding when available."""
 
     read = getattr(source, "read_identity", None)
     if callable(read):

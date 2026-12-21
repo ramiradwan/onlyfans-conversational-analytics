@@ -364,14 +364,14 @@ class AnalyticsPipeline:
         )
 
     def _source_identity_matches(
-        self, account_id: str, identity: CanonicalIdentity, proof: object | None, *, renew=False
+        self, account_id: str, identity: CanonicalIdentity, proof: object | None
     ) -> bool:
         if getattr(proof, "cut", None) is not None:
             if self.source.build_still_valid(account_id, identity, proof):
                 return True
         verify = getattr(self.source, "verify_identity_proof", None)
         if proof is not None and callable(verify):
-            matched = verify(account_id, identity, proof, **({"renew": True} if renew else {}))
+            matched = verify(account_id, identity, proof)
             if matched is not None:
                 return bool(matched)
         return source_identity(self.source, account_id) == identity
@@ -558,7 +558,6 @@ class AnalyticsPipeline:
             candidate.creator_account_id,
             expected_identity,
             candidate.source_identity_proof,
-            renew=candidate.staged_generation_id is not None,
         ):
             raise CanonicalRevisionChanged()
 
@@ -579,17 +578,6 @@ class AnalyticsPipeline:
                     source_identity_proof=candidate.source_identity_proof,
                     cancellation_check=cancelled,
                 )
-                try:
-                    verify = getattr(self.source, "verify_identity_proof", None)
-                    refreshed = (verify(candidate.creator_account_id, expected_identity,
-                                        candidate.source_identity_proof, renew=True)
-                                 if callable(verify) and candidate.source_identity_proof is not None else None)
-                    refresh = getattr(self.source, "refresh_identity_cache", None)
-                    if refreshed is None and callable(refresh):
-                        refresh(candidate.creator_account_id)
-                except Exception:
-                    # Optional cache warming cannot undo a completed publication.
-                    pass
                 return PipelineRun(
                     _artifact=artifact,
                     _artifact_reader=candidate.artifact if artifact is None else None,
@@ -783,7 +771,7 @@ class AnalyticsPipeline:
                 and (not through_boundary or not self._needs_roll(projection))
                 and projection.pipeline_config_digest == self.pipeline_config_digest
             )
-        # Stored-state verification can outlive the source identity cache.
+        # Recheck the live token after stored-state verification.
         return bool(current) and read() == identity
 
     def project_account(

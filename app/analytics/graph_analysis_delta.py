@@ -24,12 +24,13 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def changed_scopes(account, snapshot, parent):
+def changed_scopes(account, snapshot, previous):
     """Use only the canonical snapshot that supplied the witnessed identity."""
     db = snapshot.question_db
     cut = getattr(snapshot.identity_proof, "cut", None)
     if db is None or not cut:
         return None
+    parent = previous.publication
     prior = json.loads(parent["canonical_high_water_json"]).get("cut")
     revision = parent["canonical_revision"]
     if (not prior or len(prior) != 10 or tuple(prior[:8]) != cut[:8]
@@ -38,12 +39,21 @@ def changed_scopes(account, snapshot, parent):
                           "AND pending_from IS NOT NULL LIMIT 1", (account,)).fetchone()):
         return None
     position, scopes = read_canonical_changes(db, account, (bytes.fromhex(prior[0]), revision))
-    if (scopes is None or position[1] != snapshot.view_revision
-            or (not scopes and revision != position[1])):
+    if scopes is None or position[1] != snapshot.view_revision:
         return None
-    if any(scope == "account" for scope, _ in scopes):
-        return None
-    return {key for scope, key in scopes if scope == "conversation"}
+    changed = {key for scope, key in scopes if scope == "conversation"}
+    if ("account", "") in scopes:
+        # Barriers also stamp the account. A generation change affects every
+        # header, while a changed coverage member has its own conversation stamp.
+        from app.analytics.query_facts import header_digest
+        for chat, digest in previous.proof.headers.values():
+            if chat not in changed:
+                raw = snapshot.load_header(chat)
+                if not raw or digest != header_digest(chat, raw["platform_user_id"], raw["display_name"],
+                                                       raw["acquisition_coverage"]):
+                    changed.update(name for name, _ in previous.proof.headers.values())
+                break
+    return changed
 
 
 class VerifiedGraph(GraphHashes):

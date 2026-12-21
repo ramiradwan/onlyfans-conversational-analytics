@@ -1392,7 +1392,8 @@ class SQLiteAnalyticsProjectionStore:
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.source_tokens import check_published_cut
 
-        cut = json.loads(row["canonical_high_water_json"]).get("cut")
+        watermark = json.loads(row["canonical_high_water_json"])
+        cut = watermark.get("cut")
         if cut:
             try:
                 from app.analytics.query_canonical import retained_membership
@@ -1402,7 +1403,7 @@ class SQLiteAnalyticsProjectionStore:
                         membership=retained_membership(analytics, row["generation_id"], account))
                     if row["graph_layout"] == "analysis":
                         from app.analytics.query_facts import selection_matches
-                        if json.loads(row["canonical_high_water_json"]).get("source_rows") != 1:
+                        if watermark.get("source_rows") != 1:
                             return False
                         if not selection_matches(db, analytics, account, row):
                             return False
