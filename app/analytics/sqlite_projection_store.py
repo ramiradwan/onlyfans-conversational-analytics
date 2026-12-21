@@ -962,7 +962,8 @@ class SQLiteAnalyticsProjectionStore:
                     _json(
                         {
                             "view_revision": canonical_identity.revision,
-                            "content_digest": canonical_identity.content_digest,
+                            **({"source_rows": 1} if row_layout and getattr(source_identity_proof, "cut", None)
+                               else {"content_digest": canonical_identity.content_digest}),
                             **({"cut": source_identity_proof.cut, "removals": removals,
                                 "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),
@@ -1396,9 +1397,16 @@ class SQLiteAnalyticsProjectionStore:
             try:
                 from app.analytics.query_canonical import retained_membership
                 with self.activation.database.read_snapshot() as db, self.database.read() as analytics:
+                    analytics.execute("BEGIN")
                     check_published_cut(db, account, identity.revision, cut,
                         membership=retained_membership(analytics, row["generation_id"], account))
-            except ProjectionUnavailable:
+                    if row["graph_layout"] == "analysis":
+                        from app.analytics.query_facts import selection_matches
+                        if json.loads(row["canonical_high_water_json"]).get("source_rows") != 1:
+                            return False
+                        if not selection_matches(db, analytics, account, row):
+                            return False
+            except (ProjectionUnavailable, ValueError, TypeError):
                 return False
             return True
         return self.canonical_identity_reader(account) == identity
@@ -1555,7 +1563,8 @@ class SQLiteAnalyticsProjectionStore:
                 self._retire(generation["generation_id"])
                 counts["retired"] += 1
                 continue
-            if self.canonical_identity_reader(intent.creator_account_id) != identity:
+            if (self.canonical_identity_reader(intent.creator_account_id) != identity
+                    or not self._recoverable_cut(generation, intent.creator_account_id, identity)):
                 if intent.state == "reserved":
                     try:
                         self.activation.cancel(intent.intent_id)

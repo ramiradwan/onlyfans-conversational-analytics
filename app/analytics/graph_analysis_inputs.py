@@ -12,8 +12,8 @@ from app.analytics.graph_constructors import _OrderedAnalysisInput
 from app.analytics.enrichment_inputs import analyze_messages
 from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import message_ref, participant_ref
-from app.analytics.query_facts import imported_history_kind, source_binding
-from app.analytics.source_snapshot import _message_value, encoded
+from app.analytics.query_facts import MESSAGE_INPUT, header_digest, imported_history_kind, source_binding
+from app.analytics.source_snapshot import _message_value
 from app.models.analytics import CanonicalConversation, CanonicalMessage
 
 
@@ -39,7 +39,7 @@ def point_changes(snapshot, account, publication, check):
         check()
         changes[chat][locator] = not inserted
         row = db.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.message_id,m.rowid,
-            m.event_kind_json,c.platform_user_id,m.chat_id FROM {_EVIDENCE_TABLES}
+            m.event_kind_json,c.platform_user_id,m.chat_id,{MESSAGE_INPUT} FROM {_EVIDENCE_TABLES}
             WHERE m.rowid=? AND m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
             (locator, account)).fetchone()
         if row and row["chat_id"] == chat:
@@ -60,6 +60,7 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
     raw = snapshot.load_header(chat)
     conversation = CanonicalConversation.model_validate(raw)
     coverage = raw["acquisition_coverage"]
+    header = header_digest(chat, raw["platform_user_id"], raw["display_name"], coverage)
     if coverage:
         coverage.pop("generation_id")
     prior = {item.enrichment.message_ref: i for i, (item, _) in enumerate(previous.rows)}
@@ -77,7 +78,7 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
     rows = list(_analyze(pipeline.enrichment, account, conversation, inputs, previous, cancellation, db, check))
     metrics = build_conversation_metrics(account, conversation, [item.enrichment for item, _ in rows])
     sources = tuple(entry[2] for entry in inputs)
-    return AnalysisConversation(metrics, binary(snapshot.digests[chat]), timestamp(cutoff),
+    return AnalysisConversation(metrics, header, timestamp(cutoff),
                                 tuple(rows), (coverage, sources), chat, sources)
 
 
@@ -132,8 +133,7 @@ def _changed(pipeline, account, chat, current, cutoff, check, prior=None, previo
         message = message.model_copy(update={"sent_at": pipeline._utc(message.sent_at)})
         if message.sent_at <= cutoff or imported_history_kind(message.event_kind, chat) == "system":
             continue
-        document = message.model_dump(mode="json", exclude={"source_ordinal"})
-        digest = sha256(encoded(document).encode()).digest()
+        digest = sha256(row["source_bytes"]).digest()
         i = prior.get(message_ref(account, chat, message.message_id)) if prior else None
         match = i if i is not None and digest == previous.rows[i][1] else None
         binding = source_binding(account, chat, row)
@@ -158,6 +158,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     if participant_ref(account, conversation.platform_user_id) != old.participant_ref:
         return None
     coverage = raw["acquisition_coverage"]
+    header = header_digest(chat, raw["platform_user_id"], raw["display_name"], coverage)
     if coverage:
         coverage.pop("generation_id")
     locations, current = points
@@ -173,7 +174,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
         return None
     sources = tuple(entry[2] for entry in inputs)
     fact = AnalysisConversation(detached_metrics(old, unread_count=conversation.unread_count),
-        binary(snapshot.digests[chat]), timestamp(cutoff), (), (coverage, sources), chat, sources)
+        header, timestamp(cutoff), (), (coverage, sources), chat, sources)
     additions = tuple(_analyze(pipeline.enrichment, account, conversation, inputs, fact,
                                cancellation, snapshot.question_db, check))
     fact = replace(fact, rows=additions)

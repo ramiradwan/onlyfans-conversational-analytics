@@ -41,6 +41,8 @@ def changed_scopes(account, snapshot, parent):
     if (scopes is None or position[1] != snapshot.view_revision
             or (not scopes and revision != position[1])):
         return None
+    if any(scope == "account" for scope, _ in scopes):
+        return None
     return {key for scope, key in scopes if scope == "conversation"}
 
 

@@ -197,9 +197,6 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
     graph = parent.fork()
     changed = set(scopes)
     changed.update(parent.headers[chat][0] for chat in previous.expiring(plan.cutoff))
-    # Account-wide coverage can change a conversation without a message edit.
-    changed.update(name for name, digest in parent.headers.values()
-                   if snapshot.digests.get(name) != "sha256:" + digest.hex())
     confidence = Confidence(parent)
     by_ref = parent.by_ref.copy()
     removed, facts = [], []

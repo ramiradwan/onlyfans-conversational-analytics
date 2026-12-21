@@ -88,6 +88,48 @@ def test_update_reuses_connections_between_checks(tmp_path, analytics_schema, mo
         cleanup(f)
 
 
+@pytest.mark.parametrize("change", ["edit", "leave", "enter", "insert", "header", "outside"])
+def test_restart_checks_selected_inputs_without_change_triggers(tmp_path, analytics_schema, change):
+    from datetime import timedelta
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=2, schema=analytics_schema)
+    try:
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "outside", NOW - timedelta(days=120))
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            def position():
+                return tuple(db.execute("SELECT token,canonical_revision FROM analytics_source_tokens "
+                                        "JOIN account_heads USING(creator_account_id)").fetchone())
+            before = position()
+            triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                                  "AND tbl_name IN ('account_messages','account_chats') ORDER BY rowid").fetchall()
+            for name, _ in triggers:
+                db.execute(f'DROP TRIGGER "{name}"')
+            if change == "insert":
+                insert_message(db, "chat-0", "extra", NOW)
+            elif change == "header":
+                db.execute("UPDATE account_chats SET display_name='other'")
+            elif change == "leave":
+                db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='m-0-0'")
+            elif change == "enter":
+                db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='outside'", (NOW.isoformat(),))
+            else:
+                key = "outside" if change == "outside" else "m-0-0"
+                db.execute("UPDATE account_messages SET text=text||'x' WHERE message_id=?", (key,))
+            for _, ddl in triggers:
+                db.execute(ddl)
+            assert position() == before
+    finally:
+        cleanup(f)
+    reopened = _reopen(tmp_path, NOW)
+    try:
+        assert (reopened.stores.database.active_generation(ACCOUNT) is not None) == (change == "outside")
+    finally:
+        cleanup(reopened)
+
+
 def _assert_canonical(f, actual):
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from tests.state_models.analytics_oracle import (
