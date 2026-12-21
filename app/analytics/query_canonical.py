@@ -210,7 +210,10 @@ def retained_membership(analytics, generation, account, budget=None):
     def present(db, key, ref):
         rows = analytics.execute("""SELECT question,message_ref FROM selected_analysis_messages
             WHERE generation_id=? AND conversation_ref=?""", (generation, binary(ref)))
+        # A graph without analysis rows cannot prove that its messages survived.
+        found = False
         while group := rows.fetchmany(128):
+            found = True
             if budget:
                 budget.check()
                 budget.consume(len(group))
@@ -228,7 +231,7 @@ def retained_membership(analytics, generation, account, budget=None):
                     return False
             if slots:
                 return False
-        return True
+        return found
     return present
 
 

@@ -238,18 +238,58 @@ def test_caller_graph_rejects_altered_snapshot(tmp_path, change):
         cleanup(f)
 
 
+def _stage_graph_with_cut(f):
+    with f.source.build_snapshot():
+        snapshot = f.source.analytics_snapshot(ACCOUNT)
+        assert snapshot.identity_proof.cut
+        artifact = f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
+    options = dict(creator_account_id=ACCOUNT, canonical_identity=snapshot.identity,
+                   source_identity_proof=snapshot.identity_proof)
+    store = f.stores.projections
+    generation = store.stage_artifact(artifact, **options)
+    assert store.publish_generation(generation, **options)
+    return generation
+
+
+@pytest.mark.parametrize("layout", ["analysis", "graph", "graph_with_cut"])
+def test_message_deletion_invalidates_publication(tmp_path, layout):
+    from app.analytics.errors import ProjectionUnavailable
+
+    f = make_fixture(tmp_path, owned=layout != "analysis", conversations=1)
+    store = f.stores.projections
+    try:
+        if layout == "graph_with_cut":
+            _stage_graph_with_cut(f)
+        else:
+            assert f.pipeline.project_account(ACCOUNT).changed
+        with f.stores.database.read() as db:
+            row = db.execute("SELECT generation_id,json_extract(canonical_high_water_json,'$.cut') "
+                             "FROM projection_generations WHERE status='active'").fetchone()
+            count = db.execute("SELECT count(*) FROM selected_analysis_messages WHERE generation_id=?",
+                               (row[0],)).fetchone()[0]
+            assert bool(row[1]) == (layout != "graph")
+            assert count == (3 if layout == "analysis" else 0)
+
+        def read():
+            return store.published_read(ACCOUNT, lambda p: p.creator_metrics.message_count)
+
+        if row[1]:
+            assert read() == 3
+        assert store.get(ACCOUNT).creator_metrics.message_count == 3
+        with f.repositories.database.transaction() as db:
+            assert db.execute("DELETE FROM account_messages WHERE message_id='m-0-0'").rowcount == 1
+        assert store.get(ACCOUNT) is None
+        if row[1]:
+            with pytest.raises(ProjectionUnavailable):
+                read()
+    finally:
+        cleanup(f)
+
+
 def test_graph_with_cut_checks_content_on_restart(tmp_path):
     f = make_fixture(tmp_path, owned=True, conversations=1)
     try:
-        with f.source.build_snapshot():
-            snapshot = f.source.analytics_snapshot(ACCOUNT)
-            assert snapshot.identity_proof.cut
-            artifact = f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
-        options = dict(creator_account_id=ACCOUNT, canonical_identity=snapshot.identity,
-                       source_identity_proof=snapshot.identity_proof)
-        store = f.stores.projections
-        generation = store.stage_artifact(artifact, **options)
-        assert store.publish_generation(generation, **options)
+        _stage_graph_with_cut(f)
         _untracked_change(f, "UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
     finally:
         cleanup(f)
