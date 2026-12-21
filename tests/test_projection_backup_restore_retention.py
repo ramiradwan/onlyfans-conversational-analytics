@@ -174,7 +174,7 @@ def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path, 
 
 
 def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
-    from app.analytics.projection_encoding import projection_digest
+    from app.analytics.graph_projection import RelationshipGraphProjector
     from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
 
     other = 'other-restore-account'
@@ -184,24 +184,24 @@ def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
     source = _history_source(repositories)
     pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
     obsolete = pipeline.project_account(other).artifact
-    artifact = pipeline.project_account(ACCOUNT).artifact
     foreign_ref = message_ref(other, TARGET_CHAT, TARGET_MESSAGE)
     assert foreign_ref in {item.message_ref for item in obsolete.projection.message_enrichments}
-    first, *rest = artifact.projection.message_enrichments
-    projection = artifact.projection.model_copy(update={
-        'message_enrichments': [first.model_copy(update={'message_ref': foreign_ref}), *rest],
-    })
-    projection = projection.model_copy(update={'projection_digest': projection_digest(projection)})
+
+    class ForeignReferenceProjector(RelationshipGraphProjector):
+        def project(self, account, revision, conversations, enrichments, metrics, **kwargs):
+            graph = super().project(account, revision, conversations, enrichments, metrics, **kwargs)
+            enrichments[0] = enrichments[0].model_copy(update={"message_ref": foreign_ref})
+            return graph
+
     legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=other,
         identity=source.read_identity(other), activation=repositories.projection_activation, now=NOW, artifact=obsolete)
     store = RetentionBoundSQLiteAnalyticsProjectionStore(legacy, clock=lambda: NOW,
         activation=repositories.projection_activation, canonical_identity_reader=source.read_identity, reconcile=False)
     canonical_backup, projection_backup = tmp_path / 'canonical.backup', tmp_path / 'analytics.backup'
     try:
-        # Seed an internally consistent generation to exercise the restore check.
-        foreign = artifact.model_copy(update={'projection': projection})
-        foreign._build_evidence = artifact._build_evidence[0], projection.projection_digest
-        store.replace_artifact(foreign, creator_account_id=ACCOUNT, canonical_identity=source.read_identity(ACCOUNT))
+        writer = AnalyticsPipeline(source, projections=store, clock=lambda: NOW,
+                                   graph_projector=ForeignReferenceProjector())
+        assert writer.project_account(ACCOUNT).artifact.projection.message_enrichments[0].message_ref == foreign_ref
         backup_canonical_database(repositories.database, canonical_backup)
         manifest = backup_projections_database(legacy, projection_backup)
         assert verify_backup(projection_backup, expected_store='projections') == manifest

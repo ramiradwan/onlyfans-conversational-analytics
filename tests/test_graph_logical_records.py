@@ -123,7 +123,7 @@ def reference(tmp_path_factory):
     yield from build_reference(tmp_path_factory.mktemp("graph-reference"), layout="owned")
 
 
-def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", **pipeline_options):
+def build_reference(directory, *, rows=None, project=True, migrations_dir=None, legacy_version=None, layout="analysis", match_source=None, **pipeline_options):
     owned = layout == "owned"
     repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
     pipeline_type = FrozenGraphPipeline if rows is None else AnalyticsPipeline
@@ -148,6 +148,10 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
                         (account, key, chat, account if outbound else participant, text, at.isoformat(),
                          "outbound" if outbound else "inbound", ordinal, now, json.dumps(kind)))
     source = HistoryAnalyticsSource(repositories.history)
+    if match_source is not None:
+        from tests.continuous_analytics_fixture import match_fixture_token
+        for account in rows:
+            match_fixture_token(match_source, source, account)
     options = dict(activation=repositories.projection_activation, canonical_identity_reader=source.read_identity)
     path = directory / "analytics.sqlite3"
     if legacy_version is not None:
@@ -176,21 +180,19 @@ def build_reference(directory, *, rows=None, project=True, migrations_dir=None, 
         projections = RetentionBoundSQLiteAnalyticsProjectionStore(database, clock=lambda: NOW, **options)
         stores = AnalyticsStores(projections, projections.graph, database)
     try:
+        if owned:
+            from tests.continuous_analytics_fixture import OwnedGraphProjector
+            pipeline_options["graph_projector"] = OwnedGraphProjector()
         pipeline = pipeline_type(source, projections=stores.projections, clock=lambda: NOW, **pipeline_options)
-        caller = pipeline_type(source, clock=lambda: NOW) if owned else None
         artifacts = {}
         for account in rows if project else ():
-            if caller is None and migrations_dir is not None and not (migrations_dir / "0046_message_versions.sql").exists():
+            if not owned and migrations_dir is not None and not (migrations_dir / "0046_message_versions.sql").exists():
                 from unittest.mock import patch
                 from tests.retired_graph_fixture import seed_analysis_blocks
                 with patch("app.analytics.sqlite_projection_store.write_analysis", seed_analysis_blocks):
                     pipeline.project_account(account)
-            elif caller is None:
-                pipeline.project_account(account)
             else:
-                artifact = caller.project_account(account).artifact
-                stores.projections.replace_artifact(artifact, creator_account_id=account,
-                                                    canonical_identity=source.read_identity(account))
+                pipeline.project_account(account)
             artifacts[account] = stores.projections.get_artifact(account)
             assert artifacts[account].projection.projection_generation == SEQUENCE
         yield SimpleNamespace(directory=directory, source=source, stores=stores, artifacts=artifacts,

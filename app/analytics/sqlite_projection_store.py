@@ -770,6 +770,8 @@ class SQLiteAnalyticsProjectionStore:
         force: bool = False,
         cancellation_check: CancellationCheck | None = None,
     ) -> bool:
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
         if artifact.projection.account_ref != account_ref(creator_account_id):
             raise ProjectionActivationConflict("canonical account is unavailable")
         identity = canonical_identity or self.canonical_identity_reader(
@@ -777,9 +779,7 @@ class SQLiteAnalyticsProjectionStore:
         )
         if identity is None:
             raise ProjectionActivationConflict("canonical account is unavailable")
-        if not force and self._artifact_matches_active(
-            creator_account_id, artifact, identity
-        ):
+        if not force and self.get_artifact(creator_account_id, canonical_identity=identity) == artifact:
             return False
         generation_id = self.stage_artifact(
             artifact,
@@ -875,7 +875,9 @@ class SQLiteAnalyticsProjectionStore:
             else:
                 same_content = False
         else:
-            content = verified_build_source(artifact) or canonical_identity.content_digest
+            source = verified_build_source(artifact)
+            if source is not None:
+                content = source
             if projection.pipeline_revision != CLEAR_PIPELINE_REVISION and hasattr(self.activation, "graph_source_digest"):
                 if self.activation.graph_source_digest(creator_account_id) != content:
                     raise ProjectionActivationConflict("graph source content differs")
@@ -2152,29 +2154,6 @@ class SQLiteAnalyticsProjectionStore:
                 cancellation_check=cancellation_check,
             )
         return generation_id
-
-    def _artifact_matches_active(
-        self,
-        creator_account_id: str,
-        artifact: RebuildArtifact,
-        identity: CanonicalIdentity,
-    ) -> bool:
-        current = self.get_artifact(
-            creator_account_id,
-            canonical_identity=identity,
-        )
-        if current is None:
-            return False
-        source = verified_build_source(current)
-        if (source and hasattr(self.activation, "graph_source_digest")
-                and self.activation.graph_source_digest(creator_account_id) != source):
-            return False
-        safe_nodes, safe_edges = safe_graph_records(artifact.nodes, artifact.edges)
-        return (
-            current.projection == artifact.projection
-            and current.nodes == safe_nodes
-            and current.edges == safe_edges
-        )
 
     def _require_generation_identity(
         self, generation: sqlite3.Row, identity: CanonicalIdentity

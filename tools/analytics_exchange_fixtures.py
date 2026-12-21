@@ -76,6 +76,12 @@ class SyntheticSource:
                              message["text"], utc_instant(message["sent_at"]).isoformat(), message["direction"],
                              content_digest(message), message["source_ordinal"], self.now.isoformat()))
         self.gateway = HistoryAnalyticsSource(repositories.history)
+        if exists is None:
+            # Give identical synthetic seeds the same initial binding across targets.
+            with repositories.database.transaction() as db:
+                digest = self.gateway._untracked_identity(db, self.account).content_digest
+                db.execute("UPDATE analytics_source_tokens SET token=? WHERE creator_account_id=?",
+                           (digest.removeprefix("sha256:")[:32], self.account))
         return repositories
 
     def account_exists(self, account):

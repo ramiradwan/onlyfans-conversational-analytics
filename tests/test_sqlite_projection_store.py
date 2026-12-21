@@ -28,7 +28,6 @@ from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline, _auth_sto
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.opaque_refs import account_ref, validated_account_ref
 from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.projection_store import projection_content_digest
 from app.analytics.resilient_projection_store import (
     LazySQLiteAnalyticsProjectionStore,
 )
@@ -44,7 +43,6 @@ from app.models.analytics import (
     GraphAlgorithmBounds,
     GraphNode,
     GraphNodeKind,
-    GraphProjectionSummary,
     RebuildArtifact,
 )
 from app.persistence import sqlite_api as sqlite3
@@ -846,9 +844,8 @@ def test_50000_node_stage_renews_short_writer_lease_through_validation(
         repositories,
         lease_seconds=0.5,
     )
-    pipeline = pipeline_for(repositories, store)
-    canonical = history_source_for(repositories).account_read_model("account-a")
-    base = pipeline._build("account-a", canonical, projection_generation=1)
+    from app.analytics.graph_projection import RelationshipGraphProjector
+
     occurred_at = datetime.now(timezone.utc)
     nodes = [
         GraphNode(
@@ -860,28 +857,14 @@ def test_50000_node_stage_renews_short_writer_lease_through_validation(
         )
         for index in range(50_000)
     ]
-    from app.analytics.graph_digest import projection_graph_digest
 
-    graph_digest = projection_graph_digest(base.projection.pipeline_revision, nodes, [])
-    projection = base.projection.model_copy(
-        update={
-            "graph_digest": graph_digest,
-            "graph": GraphProjectionSummary(
-                account_ref=account_ref("account-a"),
-                source_revision=canonical.view_revision,
-                node_count=len(nodes),
-                edge_count=0,
-                node_counts_by_kind={"message": len(nodes)},
-                edge_counts_by_relation={},
-            ),
-            "projection_digest": "sha256:" + "0" * 64,
-        }
-    )
-    projection = projection.model_copy(
-        update={"projection_digest": projection_content_digest(projection)}
-    )
-    artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=[])
-    artifact._build_evidence = canonical.source_digest, projection.projection_digest
+    class BulkProjector(RelationshipGraphProjector):
+        def batches(self, *args, **kwargs):
+            yield nodes, []
+
+    pipeline = AnalyticsPipeline(history_source_for(repositories), projections=store, graph_projector=BulkProjector())
+    canonical = pipeline.source.account_read_model("account-a")
+    artifact = pipeline._build("account-a", canonical, projection_generation=1)
     identity = canonical_identity(canonical)
 
     started = time.monotonic()

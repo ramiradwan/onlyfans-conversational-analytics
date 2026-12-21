@@ -13,6 +13,7 @@ from app.analytics.exchange_codec import (
 )
 from app.analytics.exchange_contracts import PublishedExchange
 from app.analytics.factory import create_analytics_stores
+from app.analytics.graph_projection import RelationshipGraphProjector
 from app.analytics.opaque_refs import account_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.query_contracts import QuestionSnapshot
@@ -38,6 +39,10 @@ def bundle_from_artifact(source, artifact):
                          source_facts_digest=facts_digest(facts), question_definitions=question_definitions())
 
 
+class _ExchangeProjector(RelationshipGraphProjector):
+    """Build the complete graph represented by the exchange."""
+
+
 class SQLiteExchangeTarget:
     def __init__(self, directory: Path, source):
         directory.mkdir(parents=True, exist_ok=True)
@@ -56,10 +61,12 @@ class SQLiteExchangeTarget:
         self.prepared = {}
         self.pending = set()
 
+    def _pipeline(self):
+        return AnalyticsPipeline(self.source, projections=self.stores.projections,
+                                 graph_projector=_ExchangeProjector(), clock=lambda: self.source.now)
+
     def build(self):
-        pipeline = AnalyticsPipeline(self.source, projections=self.stores.projections,
-                                     clock=lambda: self.source.now)
-        artifact = pipeline.rebuild_account(self.source.account).artifact
+        artifact = self._pipeline().rebuild_account(self.source.account).artifact
         bundle = bundle_from_artifact(self.source, artifact)
         generation = self.active_generation()
         with self.sidecar:
@@ -94,14 +101,18 @@ class SQLiteExchangeTarget:
             receipt = self.receipt(bundle, existing[0])
             self.export(receipt)
             return receipt
-        identity = self.source.read_identity(self.source.account)
+        candidate = None
         generation = existing[0] if existing else None
         if generation is None or self.active_generation() != generation:
             if generation is not None:
                 self.stores.projections.reconcile_startup()
                 self.stores.projections.discard_generation(generation)
-            generation = self.stores.projections.stage_artifact(
-                bundle.artifact, creator_account_id=self.source.account, canonical_identity=identity)
+            pipeline = self._pipeline()
+            candidate = pipeline.build_candidate(self.source.account, force=True)
+            generation = candidate.staged_generation_id
+            if candidate.artifact() != bundle.artifact:
+                self.stores.projections.discard_generation(generation)
+                raise ExchangeInvalid("analytics_exchange_source_changed")
             self.pending.add(generation)
             with self.sidecar:
                 self.sidecar.execute("INSERT OR REPLACE INTO exchanges VALUES (?,?,'building',?)",
@@ -109,8 +120,9 @@ class SQLiteExchangeTarget:
         fault("staged")
         validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
         if self.active_generation() != generation:
-            self.stores.projections.publish_generation(generation, creator_account_id=self.source.account,
-                                                       canonical_identity=identity)
+            if candidate is None:
+                raise ExchangeInvalid("analytics_exchange_source_changed")
+            pipeline.publish_candidate(candidate)
         self.pending.discard(generation)
         fault("projection_published")
         validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)

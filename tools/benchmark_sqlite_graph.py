@@ -17,7 +17,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -25,23 +24,20 @@ from typing import Any, Callable, TypeVar
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from app.analytics.graph_identity import graph_id
-from app.analytics.graph_privacy import graph_content_digest
+from app.analytics.graph_constructors import graph_summary
+from app.analytics.graph_projection import RelationshipGraphProjector
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.graph_store import InMemoryGraphRepository
-from app.analytics.identity import canonical_identity
 from app.analytics.opaque_refs import account_ref, validated_account_ref
 from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.projection_store import projection_content_digest
 from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from app.models.analytics import (
     GraphAlgorithmBounds,
     GraphEdge,
     GraphNode,
     GraphNodeKind,
-    GraphProjectionSummary,
     GraphRelation,
     GraphTraversalBounds,
-    RebuildArtifact,
 )
 from app.persistence.factory import create_canonical_repositories
 
@@ -232,42 +228,6 @@ def benchmark_in_memory_edge_upserts() -> dict[str, Any]:
     }
 
 
-def _artifact(
-    pipeline: AnalyticsPipeline,
-    account,
-    nodes: list[GraphNode],
-    edges: list[GraphEdge],
-    *,
-    projection_generation: int,
-) -> RebuildArtifact:
-    base = pipeline._build(
-        ACCOUNT_ID,
-        account,
-        projection_generation=projection_generation,
-    )
-    summary = GraphProjectionSummary(
-        account_ref=account_ref(ACCOUNT_ID),
-        source_revision=account.view_revision,
-        node_count=len(nodes),
-        edge_count=len(edges),
-        node_counts_by_kind=dict(Counter(item.kind.value for item in nodes)),
-        edge_counts_by_relation=dict(
-            Counter(item.relation.value for item in edges)
-        ),
-    )
-    projection = base.projection.model_copy(
-        update={
-            "graph": summary,
-            "graph_digest": graph_content_digest(nodes, edges),
-            "projection_digest": "sha256:" + "0" * 64,
-        }
-    )
-    projection = projection.model_copy(
-        update={"projection_digest": projection_content_digest(projection)}
-    )
-    return RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
-
-
 def run(path: Path, size: int, *, retention_updates: int = 2) -> dict[str, Any]:
     (nodes, edges), fixture_seconds, fixture_peak = _measure(
         lambda: build_graph(size)
@@ -284,21 +244,18 @@ def run(path: Path, size: int, *, retention_updates: int = 2) -> dict[str, Any]:
             assert repositories.database is not None
             with repositories.database.transaction() as connection:
                 connection.execute(
-                    "INSERT INTO account_read_models VALUES (?, 1)",
-                    (ACCOUNT_ID,),
+                    "INSERT INTO account_heads(creator_account_id, canonical_revision, updated_at) VALUES (?, 1, ?)",
+                    (ACCOUNT_ID, NOW.isoformat()),
                 )
 
-            def read_identity(account_id: str):
-                if not history_source.account_exists(account_id):
-                    return None
-                return canonical_identity(
-                    history_source.account_read_model(account_id)
-                )
+            class SyntheticProjector(RelationshipGraphProjector):
+                def project(self, account, revision, *args, **kwargs):
+                    return nodes, edges, graph_summary(account_ref(account), revision, nodes, edges)
 
             store = SQLiteAnalyticsProjectionStore(
                 path,
                 activation=repositories.projection_activation,
-                canonical_identity_reader=read_identity,
+                canonical_identity_reader=history_source.read_identity,
                 rollback_retention=ROLLBACK_RETENTION,
                 gc_batch_size=8,
             )
@@ -306,20 +263,9 @@ def run(path: Path, size: int, *, retention_updates: int = 2) -> dict[str, Any]:
                 history_source,
                 projections=store,
                 graph=store.graph,
+                graph_projector=SyntheticProjector(),
             )
-            account = history_source.account_read_model(ACCOUNT_ID)
-            artifact = _artifact(
-                pipeline,
-                account,
-                nodes,
-                edges,
-                projection_generation=1,
-            )
-            changed = store.replace_artifact(
-                artifact,
-                creator_account_id=ACCOUNT_ID,
-                canonical_identity=canonical_identity(account),
-            )
+            changed = pipeline.project_account(ACCOUNT_ID).changed
             if not changed:
                 raise RuntimeError("benchmark_generation_not_published")
             return repositories, store, pipeline
@@ -334,24 +280,12 @@ def run(path: Path, size: int, *, retention_updates: int = 2) -> dict[str, Any]:
                 with repositories.database.transaction() as connection:
                     connection.execute(
                         """
-                        UPDATE account_read_models SET view_revision=?
+                        UPDATE account_heads SET canonical_revision=?
                         WHERE creator_account_id=?
                         """,
                         (revision, ACCOUNT_ID),
                     )
-                account = pipeline.source.account_read_model(ACCOUNT_ID)
-                artifact = _artifact(
-                    pipeline,
-                    account,
-                    nodes,
-                    edges,
-                    projection_generation=revision,
-                )
-                if not store.replace_artifact(
-                    artifact,
-                    creator_account_id=ACCOUNT_ID,
-                    canonical_identity=canonical_identity(account),
-                ):
+                if not pipeline.project_account(ACCOUNT_ID).changed:
                     raise RuntimeError("benchmark_update_not_published")
 
         _, update_seconds, update_peak = _measure(publish_updates)

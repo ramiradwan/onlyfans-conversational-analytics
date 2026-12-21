@@ -160,6 +160,30 @@ def test_legacy_backup_pair_restores_and_reseeds(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "memory"])
+@pytest.mark.parametrize("route", ["replace", "detached"])
+def test_graph_content_requires_a_staged_build(tmp_path, backend, route):
+    from app.models.analytics import RebuildArtifact
+    from app.persistence.projection_activation import ProjectionActivationConflict
+
+    f = make_fixture(tmp_path, backend, owned=True, conversations=1)
+    try:
+        artifact = f.pipeline._build(ACCOUNT, f.source.account_read_model(ACCOUNT), projection_generation=1)
+        assert artifact.nodes
+        store = f.stores.projections
+        with pytest.raises(ProjectionActivationConflict, match="graph build required"):
+            if route == "replace":
+                store.replace_artifact(artifact, creator_account_id=ACCOUNT, force=True)
+            else:
+                detached = RebuildArtifact.model_validate_json(artifact.model_dump_json())
+                store.stage_artifact(detached, creator_account_id=ACCOUNT,
+                                     canonical_identity=f.source.read_identity(ACCOUNT))
+        assert store.get(ACCOUNT) is None
+        assert f.pipeline.project_account(ACCOUNT).changed
+    finally:
+        cleanup(f)
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "memory"])
 def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend):
     from app.analytics.projection_encoding import projection_digest
     from app.persistence.projection_activation import ProjectionActivationConflict
@@ -183,9 +207,10 @@ def test_build_evidence_rejects_replaced_graph_content(tmp_path, backend):
         swapped = current.model_copy(update={"projection": projection, "nodes": old.nodes, "edges": old.edges})
         assert swapped != current
         with pytest.raises(ProjectionActivationConflict):
-            f.stores.projections.replace_artifact(swapped, creator_account_id=ACCOUNT, force=True)
+            f.stores.projections.stage_artifact(swapped, creator_account_id=ACCOUNT,
+                                               canonical_identity=f.source.read_identity(ACCOUNT))
         assert f.stores.projections.get(ACCOUNT) is None
-        assert f.stores.projections.replace_artifact(current, creator_account_id=ACCOUNT, force=True)
+        assert f.pipeline.project_account(ACCOUNT).changed
     finally:
         cleanup(f)
 
@@ -232,7 +257,8 @@ def test_caller_graph_rejects_altered_snapshot(tmp_path, change):
             artifact = f.pipeline._build(ACCOUNT, model, projection_generation=1)
             if change == "database":
                 _untracked_change(f, "UPDATE account_messages SET text=text||'x' WHERE message_id='m-0-0'")
-            f.stores.projections.replace_artifact(artifact, creator_account_id=ACCOUNT)
+            f.stores.projections.stage_artifact(artifact, creator_account_id=ACCOUNT,
+                                               canonical_identity=f.source.read_identity(ACCOUNT))
         assert f.stores.database.active_generation(ACCOUNT) is None
     finally:
         cleanup(f)

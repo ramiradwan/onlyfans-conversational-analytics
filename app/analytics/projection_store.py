@@ -43,6 +43,8 @@ CLEAR_PIPELINE_CONFIG_DIGEST = "sha256:" + hashlib.sha256(
 def verified_build_source(artifact: RebuildArtifact) -> str | None:
     """The projection digest also binds the independently checked graph digest."""
     if artifact._build_evidence is None:
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
         return None
     source, built = artifact._build_evidence
     if artifact.projection.projection_digest != built:
@@ -264,6 +266,8 @@ class InMemoryAnalyticsProjectionStore:
         cancellation_check=None,
     ) -> bool:
         del cancellation_check
+        if artifact.nodes or artifact.edges:
+            raise ProjectionActivationConflict("graph build required")
         if artifact.projection.account_ref != account_ref(creator_account_id):
             raise ProjectionActivationConflict("projection_account_ref_invalid")
         identity = canonical_identity or self._observed_identity(creator_account_id)

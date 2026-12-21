@@ -38,9 +38,9 @@ RETIRED_GRAPH_OBJECTS = {
 
 
 @pytest.fixture(scope="module")
-def persisted(tmp_path_factory):
+def persisted(tmp_path_factory, reference):
     yield from build_reference(tmp_path_factory.mktemp("analysis-facts"),
-                               layout="analysis")
+                               layout="analysis", match_source=reference.source)
 
 
 def test_complete_artifact_matches_base(reference, persisted):
@@ -321,8 +321,10 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             crash_hook=seed_optional_references, reconcile=False)
         try:
             artifact = AnalyticsPipeline(fixture.source, clock=lambda: NOW).project_account(ACCOUNT).artifact
-            old.replace_artifact(artifact, creator_account_id=ACCOUNT,
-                                 canonical_identity=fixture.source.read_identity(ACCOUNT))
+            from tests.continuous_analytics_fixture import OwnedGraphProjector
+            writer = AnalyticsPipeline(fixture.source, projections=old, graph_projector=OwnedGraphProjector(),
+                                       clock=lambda: NOW)
+            assert writer.project_account(ACCOUNT).artifact == artifact
             with old.database.read() as db:
                 selected = _discarded_built_in_generations(db)
                 assert selected == {db.execute('SELECT generation_id FROM projection_generations WHERE creator_account_id=?',

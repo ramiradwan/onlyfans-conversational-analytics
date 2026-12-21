@@ -42,10 +42,12 @@ def seed_owned_projection(path, *, version, account, source, activation, now):
     from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 
     database = ProjectionsDatabase(path, migrations_dir=earlier_catalog(path.parent, version))
-    artifact = AnalyticsPipeline(source, clock=lambda: now).project_account(account).artifact
+    from tests.continuous_analytics_fixture import OwnedGraphProjector
+
     store = SQLiteAnalyticsProjectionStore(database, activation=activation, canonical_identity_reader=source.read_identity)
     try:
-        assert store.replace_artifact(artifact, creator_account_id=account)
+        pipeline = AnalyticsPipeline(source, projections=store, graph_projector=OwnedGraphProjector(), clock=lambda: now)
+        artifact = pipeline.project_account(account).artifact
     finally:
         store.close()
     return database, artifact
