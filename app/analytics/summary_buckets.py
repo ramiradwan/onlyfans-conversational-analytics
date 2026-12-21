@@ -177,13 +177,19 @@ def _stored(db, generation, account, chat, window=None):
 
 
 def verify_minutes(db, header, messages):
-    values = []
-    for key, raw in _stored(db, header["generation_id"], header["creator_account_id"], header["conversation_ref"]):
-        if not raw.startswith('["' + key) or header["summary"] != MINUTES:
-            raise ValueError("analysis_summary_invalid")
-        values.append(raw)
-    verify("[" + ",".join(values) + "]" if header["summary"] == MINUTES else header["summary"], messages)
-    return len(values)
+    stored = _stored(db, header["generation_id"], header["creator_account_id"], header["conversation_ref"])
+    count = 0
+    if header["summary"] == MINUTES:
+        for minute, bucket in _verified_minutes(messages):
+            row = next(stored, None)
+            if row is None or row[0] != minute or row[1] != json.dumps(bucket, sort_keys=True, separators=(",", ":")):
+                raise ValueError("analysis_summary_invalid")
+            count += 1
+    else:
+        verify(header["summary"], messages)
+    if next(stored, None) is not None:
+        raise ValueError("analysis_summary_invalid")
+    return count
 
 
 def verify_edit(header, rows, deleted, added, staged):
@@ -320,11 +326,10 @@ def read(db, generation, account, summaries, window):
     return totals
 
 
-def verified_summary(messages):
+def _verified_minutes(messages):
     """Derive each slice independently from the verifier's ordered selection."""
     from itertools import pairwise
-    expected = []
-    for _, group in groupby(messages, lambda m: timestamp(m.sent_at)[:16]):
+    for minute, group in groupby(messages, lambda m: timestamp(m.sent_at)[:16]):
         items = list(group)
         inbound = [m.direction == MessageDirection.INBOUND for m in items]
         turns = [inbound[0]] + [right for left, right in pairwise(inbound) if left != right]
@@ -340,12 +345,15 @@ def verified_summary(messages):
                     fractional.setdefault(key, set()).add(item.sent_at.second)
         topics = {key: (label, counts[key], sum(2 ** sec for sec in fractional.get(key, ())))
                   for key, label in labels.items()}
-        expected.append([timestamp(items[0].sent_at), timestamp(items[-1].sent_at),
-                         inbound[0], inbound[-1], len(items), len(turns), sum(turns), len(replies),
-                         sum(t // timedelta(microseconds=1) for t in replies),
-                         str(sum(exact(m.sentiment.score) for m in items)),
-                         str(sum(exact(m.sentiment.confidence) for m in items)), topics])
-    return json.dumps(expected, sort_keys=True, separators=(",", ":"))
+        yield minute, [timestamp(items[0].sent_at), timestamp(items[-1].sent_at),
+                       inbound[0], inbound[-1], len(items), len(turns), sum(turns), len(replies),
+                       sum(t // timedelta(microseconds=1) for t in replies),
+                       str(sum(exact(m.sentiment.score) for m in items)),
+                       str(sum(exact(m.sentiment.confidence) for m in items)), topics]
+
+
+def verified_summary(messages):
+    return json.dumps([bucket for _, bucket in _verified_minutes(messages)], sort_keys=True, separators=(",", ":"))
 
 
 def verify(raw, messages):
