@@ -7,7 +7,7 @@ const wrapper = 'packaged-signer-rule:packaged-signer-rule';
 const snow = 'vendor/companion-snow/ofca_snow_wasm.js';
 const workerOnly = [snow, wrapper, connector + 'signing/index.js'];
 const required = {
-  'background.js': [...workerOnly, 'runtime/desktop-port.mjs', 'runtime/browser-surface.ts', 'runtime/packaged-snow.mjs'],
+  'background.js': [...workerOnly, 'runtime/desktop-port.mjs', 'runtime/browser-surface.ts', 'runtime/packaged-snow.mts'],
   'page-hook.js': [connector + 'observations.js'],
 };
 

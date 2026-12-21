@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: Cargo.toml rust-toolchain.toml build.mjs ../../runtime/packaged-snow.mjs ../../qualification/companion-snow-release.mjs ../../build.mjs -->
+<!-- CODE-VERIFY: Cargo.toml rust-toolchain.toml build.mjs ../../runtime/packaged-snow.mts ../../qualification/companion-snow-release.mjs ../../build.mjs -->
 
 # Packaged companion Noise WASM
 
@@ -8,6 +8,6 @@ The toolchain is Rust 1.98.1 with the `wasm32-unknown-unknown` target and wasm-b
 
 The generator maps complete Rust source filenames to canonical paths, removes the WASM name and producer sections, normalizes upstream license line endings, and sorts dependencies without locale-sensitive comparison. Windows and Linux must rebuild the same vendored bytes; a digest mismatch fails qualification.
 
-The generated release record binds Cargo inputs, source, build helpers, glue, WASM, and upstream notices. The normal extension build verifies this record, bundles the static glue through `runtime/packaged-snow.mjs`, and packages the WASM file under its fixed extension URL. No runtime compiler download or remote executable code is used.
+The generated release record binds Cargo inputs, source, build helpers, glue, WASM, and upstream notices. The normal extension build verifies this record, bundles the static glue through `runtime/packaged-snow.mts`, and packages the WASM file under its fixed extension URL. No runtime compiler download or remote executable code is used.
 
 The extension build records the release identity and audits both the binary and production grant trust set in the resulting directory or Chrome archive. MV3 qualification and independent Python interoperability tests consume these same vendored bytes.

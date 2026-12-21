@@ -1,13 +1,13 @@
 import { uiSurface } from './ui-surfaces.mjs';
-import { isReadiness, isReadinessRequest, READINESS_RESPONSE } from './surface-readiness.mjs';
-import { openPairingStore } from './companion-pairing-store.mjs';
-import { loadPackagedSnow } from './packaged-snow.mjs';
-import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-identity.mjs';
-import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mjs';
-import { parseMessage } from '../transport/pairing-contract.mjs';
-import { loadGrantTrustSet } from '../transport/grant-verifier.mjs';
+import { isReadiness, isReadinessRequest, READINESS_RESPONSE } from './surface-readiness.mts';
+import { openPairingStore } from './companion-pairing-store.mts';
+import { loadPackagedSnow } from './packaged-snow.mts';
+import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-identity.mts';
+import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
+import { parseMessage } from '../transport/pairing-contract.mts';
+import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mjs';
-import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mjs';
+import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';
 import { SIGNING_PARAMETER_METHOD, validateParameterRequest } from '../protocol/signing-parameters.mts';
 import { PARAMETER_ALARM } from './signing-parameters.mts';
 

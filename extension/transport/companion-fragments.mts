@@ -1,5 +1,5 @@
-import { b64u, unb64u } from './pairing-contract.mjs';
-import { parseStrictJson } from './grant-verifier.mjs';
+import { b64u, unb64u } from './pairing-contract.mts';
+import { parseStrictJson } from './grant-verifier.mts';
 
 export const MAX_COMPANION_MESSAGE_BYTES = 524_288;
 export const MAX_FRAGMENT_BYTES = 2_800;
@@ -8,9 +8,22 @@ const MAX_RECORD_BYTES = 4_079;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
-const fail = () => { throw Object.assign(new Error('session_fragment_refused'), { code: 'session_fragment_refused' }); };
+function fail(): never {
+  throw Object.assign(new Error('session_fragment_refused'), { code: 'session_fragment_refused' });
+}
 
-export function fragmentMessage(document, id = crypto.randomUUID()) {
+interface Assembly {
+  id: string;
+  index: number;
+  started: number;
+  chunks: Uint8Array[];
+  length: number;
+}
+function isMessage(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function fragmentMessage(document: unknown, id: string = crypto.randomUUID()) {
   if (!UUID.test(id)) fail();
   let bytes;
   try { bytes = encoder.encode(JSON.stringify(document)); } catch { fail(); }
@@ -28,7 +41,7 @@ export function fragmentMessage(document, id = crypto.randomUUID()) {
 }
 
 export function createFragmentReceiver({ now = () => performance.now() } = {}) {
-  let current = null;
+  let current: Assembly | null = null;
   return Object.freeze({
     clear() { current = null; },
     get remainingMs() {
@@ -37,14 +50,14 @@ export function createFragmentReceiver({ now = () => performance.now() } = {}) {
       if (!Number.isFinite(elapsed) || elapsed < 0) fail();
       return Math.max(0, FRAGMENT_DEADLINE_MS - elapsed);
     },
-    receive(bytes) {
+    receive(bytes: Uint8Array) {
       try {
         if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > MAX_RECORD_BYTES) fail();
         const record = parseStrictJson(bytes);
         if (!record || Array.isArray(record) || Object.keys(record).length !== 5
           || !['type', 'id', 'index', 'final', 'data'].every((key) => Object.hasOwn(record, key))) fail();
-        if (record.type !== 'fragment' || !UUID.test(record.id)
-          || !Number.isSafeInteger(record.index) || record.index < 0 || typeof record.final !== 'boolean') fail();
+        if (record.type !== 'fragment' || typeof record.id !== 'string' || !UUID.test(record.id)
+          || typeof record.index !== 'number' || !Number.isSafeInteger(record.index) || record.index < 0 || typeof record.final !== 'boolean') fail();
         const chunk = unb64u(record.data);
         if (chunk.length < 1 || chunk.length > MAX_FRAGMENT_BYTES) fail();
         if (!record.final && chunk.length !== MAX_FRAGMENT_BYTES) fail();
@@ -66,9 +79,9 @@ export function createFragmentReceiver({ now = () => performance.now() } = {}) {
         for (const part of current.chunks) { message.set(part, offset); offset += part.length; }
         current = null;
         parseStrictJson(message); // Reject duplicates before normal protocol numeric decoding.
-        const document = JSON.parse(decoder.decode(message));
-        if (!document || typeof document !== 'object' || Array.isArray(document)) fail();
-        const check = (value, depth = 0) => {
+        const document: unknown = JSON.parse(decoder.decode(message));
+        if (!isMessage(document)) fail();
+        const check = (value: unknown, depth = 0) => {
           if (depth > 64) fail();
           if (typeof value === 'number' && !Number.isFinite(value)) fail();
           if (typeof value === 'string' && !value.isWellFormed()) fail();

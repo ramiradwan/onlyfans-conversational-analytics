@@ -7,7 +7,7 @@ import {
 import { customerReleaseConfig } from '../runtime/customer-release-config.mjs';
 import { probeDesktopRuntime } from '../runtime/customer-journey.mjs';
 import { LOCAL_SERVICE_ORIGIN, assertLocalServiceUrl } from '../transport/local-service-endpoints.mjs';
-import { isReadinessResponse, READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mjs';
+import { isReadinessResponse, READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
 import { projectSupportChannels } from './support-channels.mjs';
 
 const unknownReadiness = () => ({ commercial_authority: 'unknown', analysis_admission: 'blocked' });

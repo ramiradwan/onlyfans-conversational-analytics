@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/security/companion_pairing.py app/security/installation_key.py app/security/grant_verifier.py app/security/hosted_grants.py contracts/grant-profile-v1 contracts/production/grant-profile-v1/trust-set.json extension/runtime/companion-agent-identity.mjs extension/runtime/companion-pairing-store.mjs extension/transport/pairing-contract.mjs extension/transport/companion-noise-session.mjs extension/qualification/snow-wasm-spike/src/lib.rs -->
+<!-- CODE-VERIFY: app/security/companion_pairing.py app/security/installation_key.py app/security/grant_verifier.py app/security/hosted_grants.py contracts/grant-profile-v1 contracts/production/grant-profile-v1/trust-set.json extension/runtime/companion-agent-identity.mts extension/runtime/companion-pairing-store.mts extension/transport/pairing-contract.mts extension/transport/companion-noise-session.mts extension/qualification/snow-wasm-spike/src/lib.rs -->
 
 # Companion pairing contract
 

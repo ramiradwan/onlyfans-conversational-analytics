@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import { safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../../../extension/transport/companion-channel.mjs';
+import { safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../../../extension/transport/companion-channel.mts';
 
 const EVENTS = new Set(['connect-start', 'connect-admitted', 'connect-failed', 'circuit-reset', 'channel-close', 'facade-close', 'invalidate', 'credential-rotation-failed', 'control-admitted', 'control-close']);
 const ERROR_CLASSES = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'EvalError']);

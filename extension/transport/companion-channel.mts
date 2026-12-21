@@ -1,16 +1,86 @@
-import { createCompanionSession } from './companion-noise-session.mjs';
-import { key32 } from './pairing-contract.mjs';
-import { createFragmentReceiver, fragmentMessage } from './companion-fragments.mjs';
+import { isCaptureCommand, isControlId, type CaptureCommand } from '../contracts/capture-control.mts';
+import { createCompanionSession, type SessionOptions } from './companion-noise-session.mts';
+import { key32 } from './pairing-contract.mts';
+import { createFragmentReceiver, fragmentMessage } from './companion-fragments.mts';
+import type { BrowserTaskControl, BrowserTaskEnd, BrowserTaskWaiting, BrowserTaskWaitingEnd }
+  from '../../shared/browser-tasks/wire.mts';
 import { END_CONTROL, WAITING_CONTROL, WAITING_END_CONTROL, isBrowserTaskControl, isBrowserTaskEnd,
   isBrowserTaskWaiting, isBrowserTaskWaitingEnd } from '../../shared/browser-tasks/wire.mts';
 
 export class CompanionChannelError extends Error {
+  readonly code;
   constructor(code = 'companion_session_refused') { super(code); this.code = code; }
 }
 const refused = () => new CompanionChannelError();
 const MAX_BUFFERED = 128 * 1024;
-export const SESSION_CONTROLS = Object.freeze(new Set(['capture.pause', 'capture.resume', 'companion.revoked',
-  'browser.open.setup', 'browser.open.access', 'browser.open.history', 'browser.open.creator']));
+const actions = ['capture.pause', 'capture.resume', 'companion.revoked',
+  'browser.open.setup', 'browser.open.access', 'browser.open.history', 'browser.open.creator'] as const;
+export const SESSION_CONTROLS = Object.freeze(new Set<string>(actions));
+type Action = typeof actions[number];
+function isAction(value: unknown): value is Action {
+  return typeof value === 'string' && SESSION_CONTROLS.has(value);
+}
+
+export type TaskEnd = Pick<BrowserTaskEnd, 'task_id' | 'admission_generation'>;
+export type TaskWaiting = Pick<BrowserTaskWaiting, 'operation_id' | 'expires_at'>
+  | Pick<BrowserTaskWaitingEnd, 'operation_id'>;
+export type SessionControl =
+  | { id: string; action: Action }
+  | Pick<BrowserTaskControl, 'id' | 'action' | 'payload'>
+  | { id: string; action: typeof END_CONTROL; end: TaskEnd }
+  | { id: string; action: typeof WAITING_CONTROL | typeof WAITING_END_CONTROL; waiting: TaskWaiting }
+  | { id: string; action: 'capture.control'; payload: CaptureCommand };
+
+function parseControl(document: Record<string, unknown>, endControl: boolean, waitingControl: boolean): SessionControl {
+  const { action, id, payload } = document;
+  if (action === 'browser.task') {
+    if (!isBrowserTaskControl(document)) throw refused();
+    return { id: document.id, action, payload: document.payload };
+  }
+  if (action === END_CONTROL) {
+    // Brain may replay ends only after this channel advertised them.
+    if (!endControl || !isBrowserTaskEnd(document)) throw refused();
+    const end = { task_id: document.task_id, admission_generation: document.admission_generation };
+    return { id: document.id, action, end };
+  }
+  if (action === WAITING_CONTROL || action === WAITING_END_CONTROL) {
+    if (!waitingControl || !(isBrowserTaskWaiting(document) || isBrowserTaskWaitingEnd(document))) throw refused();
+    const waiting = { operation_id: document.operation_id,
+      ...(document.action === WAITING_CONTROL ? { expires_at: document.expires_at } : {}) };
+    return { id: document.id, action, waiting };
+  }
+  if (action === 'capture.control') {
+    if (Object.keys(document).length !== 4 || !isControlId(id) || !isCaptureCommand(payload)) throw refused();
+    return { id, action, payload };
+  }
+  if (Object.keys(document).length !== 3 || typeof id !== 'string'
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id)
+    || !isAction(action)) throw refused();
+  return { id, action };
+}
+
+export interface CallControls {
+  signal?: AbortSignal | undefined;
+  assertCurrent?: () => void;
+}
+type SocketFactory = (url: string) => WebSocket;
+interface SocketOptions {
+  webSocketFactory?: SocketFactory | undefined;
+  signal?: AbortSignal | undefined;
+  text?: boolean;
+}
+interface ChannelOptions extends SessionOptions {
+  url: string;
+  webSocketFactory?: SocketFactory | undefined;
+}
+interface Waiter<T> {
+  resolve(value: T): void;
+  reject(error: Error): void;
+}
+type Frame = Uint8Array | string;
+export type CompanionChannel = Awaited<ReturnType<typeof openCompanionChannel>>;
+export type LoopbackSocket = Awaited<ReturnType<typeof openLoopbackSocket>>;
+
 const CLOSE_REASONS = new Set([
   'pairing_account_refused', 'pairing_generation_refused', 'pairing_grant_refused',
   'pairing_key_refused', 'pairing_message_invalid', 'pairing_nonce_refused',
@@ -34,30 +104,35 @@ const LOCAL_CLOSE_REASONS = new Map([
   ['Session identity conflict', 'identity_conflict'],
 ]);
 
-export function safeCompanionChannelDiagnostic(value) {
+export function safeCompanionChannelDiagnostic(value: unknown) {
   if (value == null) return null;
+  const object = typeof value === 'object' ? value : {};
+  const cause = 'cause' in object ? object.cause : null;
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
   return {
-    cause: ['rpc_capacity', 'send_capacity', 'rpc_backlog', 'caller_aborted', 'rpc_timeout',
-      'send_failed', 'receive_failed', 'wire_closed', 'local_close', 'closed'].includes(value.cause) ? value.cause : 'other',
-    ...Object.fromEntries(['pendingRpcs', 'abandonedRpcs', 'queuedSends'].map(key => [key,
-      Number.isSafeInteger(value[key]) && value[key] >= 0 ? value[key] : null])),
+    cause: typeof cause === 'string' && ['rpc_capacity', 'send_capacity', 'rpc_backlog', 'caller_aborted', 'rpc_timeout',
+      'send_failed', 'receive_failed', 'wire_closed', 'local_close', 'closed'].includes(cause) ? cause : 'other',
+    pendingRpcs: count('pendingRpcs' in object && object.pendingRpcs),
+    abandonedRpcs: count('abandonedRpcs' in object && object.abandonedRpcs),
+    queuedSends: count('queuedSends' in object && object.queuedSends),
   };
 }
 
-export function safeCompanionCloseReason(reason) {
+export function safeCompanionCloseReason(reason: unknown) {
+  if (typeof reason !== 'string') return reason == null ? null : 'other';
   if (reason === 'Agent heartbeat lease expired') return 'heartbeat_lease_expired';
-  if (LOCAL_CLOSE_REASONS.has(reason)) return LOCAL_CLOSE_REASONS.get(reason);
-  return reason === null || reason === undefined ? null : CLOSE_REASONS.has(reason) ? reason : 'other';
+  return LOCAL_CLOSE_REASONS.get(reason) ?? (CLOSE_REASONS.has(reason) ? reason : 'other');
 }
 
-export async function openLoopbackSocket(url, { webSocketFactory = (value) => new WebSocket(value), signal, text = false } = {}) {
+export async function openLoopbackSocket(url: string, { webSocketFactory = (value) => new WebSocket(value), signal, text = false }: SocketOptions = {}) {
   const socket = webSocketFactory(url);
   socket.binaryType = 'arraybuffer';
-  let pending = null, stopped = false, closeReason = null, closeCode = null;
-  const queue = [];
-  const listeners = new Set();
-  let openedResolve, openedReject;
-  const opened = new Promise((resolve, reject) => { openedResolve = resolve; openedReject = reject; });
+  let pending: Waiter<Frame> | null = null, stopped = false;
+  let closeReason: string | null = null, closeCode: number | null = null;
+  const queue: Frame[] = [];
+  const listeners = new Set<() => void>();
+  let openedResolve: () => void, openedReject: (error: Error) => void;
+  const opened = new Promise<void>((resolve, reject) => { openedResolve = resolve; openedReject = reject; });
   const close = () => {
     if (stopped) return;
     stopped = true;
@@ -79,7 +154,7 @@ export async function openLoopbackSocket(url, { webSocketFactory = (value) => ne
     if (!stopped) closeReason = safeCompanionCloseReason(event?.reason);
     close();
   };
-  socket.onmessage = ({ data }) => {
+  socket.onmessage = ({ data }: MessageEvent<unknown>) => {
     if (stopped) return;
     let value;
     if (text) {
@@ -101,8 +176,8 @@ export async function openLoopbackSocket(url, { webSocketFactory = (value) => ne
     get closeReason() { return closeReason; },
     get closeCode() { return closeCode; },
     close,
-    onClose(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    async send(value, deadline = performance.now() + 10_000) {
+    onClose(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
+    async send(value: Frame, deadline = performance.now() + 10_000) {
       while (!stopped && socket.bufferedAmount > MAX_BUFFERED) {
         if (performance.now() >= deadline) { close(); throw refused(); }
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -112,10 +187,11 @@ export async function openLoopbackSocket(url, { webSocketFactory = (value) => ne
     },
     async receive(timeoutMs = 10_000) {
       if (stopped || pending) throw refused();
-      if (queue.length) return queue.shift();
-      let timer;
+      const queued = queue.shift();
+      if (queued !== undefined) return queued;
+      let timer: number | undefined;
       try {
-        return await new Promise((resolve, reject) => {
+        return await new Promise<Frame>((resolve, reject) => {
           pending = { resolve, reject };
           timer = setTimeout(() => { close(); reject(refused()); }, timeoutMs);
         });
@@ -124,11 +200,12 @@ export async function openLoopbackSocket(url, { webSocketFactory = (value) => ne
   });
 }
 
-export async function openCompanionChannel({ url, store, SnowSession, accountId, requestId, trust, signal, webSocketFactory, clock }) {
+export async function openCompanionChannel({ url, store, SnowSession, accountId, requestId, trust, signal, webSocketFactory, clock }: ChannelOptions) {
   const wire = await openLoopbackSocket(url, { signal, webSocketFactory });
-  let session;
+  let opened: Awaited<ReturnType<typeof createCompanionSession>> | undefined;
   try {
-    session = await createCompanionSession({ store, SnowSession, accountId, requestId, trust, signal, clock, onClose: () => wire.close() });
+    const session = await createCompanionSession({ store, SnowSession, accountId, requestId, trust, signal, clock, onClose: () => wire.close() });
+    opened = session;
     wire.onClose(() => session.close());
     const first = session.writeHandshake();
     const selected = new Uint8Array(first.length + 32);
@@ -138,23 +215,23 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
     await wire.send(session.writeConfirmation());
     session.readConfirmation(await wire.receive(2_000));
     const identity = await session.authorize(await wire.receive(2_000));
-    const pending = new Map();
-    const abandoned = new Map();
-    let rotationId = null;
-    const discardAbandoned = (id) => {
+    const pending = new Map<string, Waiter<unknown>>();
+    const abandoned = new Map<string, { timer: number; deadline: number }>();
+    let rotationId: string | null = null;
+    const discardAbandoned = (id: string) => {
       clearTimeout(abandoned.get(id)?.timer);
       abandoned.delete(id);
       if (rotationId === id) rotationId = null;
     };
-    const observers = new Set();
-    const controlObservers = new Set();
-    const closedObservers = new Set();
+    const observers = new Set<(message: Record<string, unknown>) => void>();
+    const controlObservers = new Set<(message: SessionControl) => void>();
+    const closedObservers = new Set<() => void>();
     const fragments = createFragmentReceiver();
     let sending = Promise.resolve(), queued = 0, rotationQueued = 0, stopped = false;
-    let closeDiagnostic = null;
-    const diagnostic = cause => safeCompanionChannelDiagnostic({ cause,
+    let closeDiagnostic: ReturnType<typeof safeCompanionChannelDiagnostic> = null;
+    const diagnostic = (cause: string) => safeCompanionChannelDiagnostic({ cause,
       pendingRpcs: pending.size, abandonedRpcs: abandoned.size, queuedSends: queued + rotationQueued });
-    const failure = cause => Object.assign(refused(), { diagnostic: diagnostic(cause) });
+    const failure = (cause: string) => Object.assign(refused(), { diagnostic: diagnostic(cause) });
     function close(cause = wire.closed ? 'wire_closed' : 'local_close') {
       if (stopped) return;
       closeDiagnostic = diagnostic(cause);
@@ -167,7 +244,7 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
       for (const listener of closedObservers) listener();
     }
     wire.onClose(close);
-    const send = (document, rotation = false) => {
+    const send = (document: unknown, rotation = false) => {
       if (stopped || (rotation ? rotationQueued >= 1 : queued >= 8)) {
         close('send_capacity');
         return Promise.reject(Object.assign(refused(), { diagnostic: closeDiagnostic }));
@@ -187,7 +264,7 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
     let endControl = false;
     // Brain may replay ends before it answers, so the end control is accepted
     // from the moment the advertisement is sent. An older Brain never sends one.
-    async function advertiseBrowserTasks(taskPurposes = []) {
+    async function advertiseBrowserTasks(taskPurposes: readonly string[] = []) {
       endControl = true;
       try {
         await rpc('agent.browser-task.capabilities', { controls: [END_CONTROL], task_purposes: [...taskPurposes] });
@@ -209,10 +286,10 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
         return false;
       }
     }
-    async function rpc(method, params = {}, controls = {}) {
+    async function rpc(method: string, params: unknown = {}, controls: CallControls = {}) {
       const rotation = method === 'agent.storage.rotate';
-      const ordinaryPending = pending.size - Number(pending.has(rotationId));
-      const ordinaryTotal = ordinaryPending + abandoned.size - Number(abandoned.has(rotationId));
+      const ordinaryPending = pending.size - Number(rotationId !== null && pending.has(rotationId));
+      const ordinaryTotal = ordinaryPending + abandoned.size - Number(rotationId !== null && abandoned.has(rotationId));
       const atCapacity = rotation ? rotationId !== null : ordinaryPending >= 8;
       const atBacklog = !rotation && ordinaryTotal >= 64;
       if (stopped || atCapacity || atBacklog || controls.signal?.aborted) {
@@ -223,7 +300,11 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
       const id = crypto.randomUUID();
       if (rotation) rotationId = id;
       const deadline = performance.now() + 10_000;
-      let timer, abort;
+      const timer = setTimeout(() => {
+        if (abandoned.has(id)) { discardAbandoned(id); return; }
+        close('rpc_timeout');
+      }, 10_000);
+      let abort: (() => void) | undefined;
       const result = new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         abort = () => {
@@ -231,10 +312,6 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
           abandoned.set(id, { timer, deadline });
           reject(failure('caller_aborted'));
         };
-        timer = setTimeout(() => {
-          if (abandoned.has(id)) { discardAbandoned(id); return; }
-          close('rpc_timeout'); reject(failure('rpc_timeout'));
-        }, 10_000);
         controls.signal?.addEventListener('abort', abort, { once: true });
       });
       void result.catch(() => undefined);
@@ -244,7 +321,8 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
         return value;
       } finally {
         if (!abandoned.has(id)) clearTimeout(timer);
-        controls.signal?.removeEventListener('abort', abort); pending.delete(id);
+        if (abort) controls.signal?.removeEventListener('abort', abort);
+        pending.delete(id);
         if (rotationId === id && !abandoned.has(id)) rotationId = null;
       }
     }
@@ -257,55 +335,22 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
             const keys = Object.keys(document);
             const success = keys.length === 3 && keys.includes('result');
             const failure = keys.length === 3 && keys.includes('error') && typeof document.error === 'string' && /^[a-z_]{1,64}$/u.test(document.error);
-            if (!keys.includes('id') || (!success && !failure)) throw refused();
-            if (abandoned.has(document.id)) {
-              const expired = performance.now() >= abandoned.get(document.id).deadline;
+            if (typeof document.id !== 'string' || (!success && !failure)) throw refused();
+            const discarded = abandoned.get(document.id);
+            if (discarded) {
+              const expired = performance.now() >= discarded.deadline;
               discardAbandoned(document.id);
               if (expired) throw refused();
               continue;
             }
-            if (!pending.has(document.id)) throw refused();
-            const item = pending.get(document.id); pending.delete(document.id);
-            if (failure) item.reject(new CompanionChannelError(document.error)); else item.resolve(document.result);
+            const item = pending.get(document.id);
+            if (!item) throw refused();
+            pending.delete(document.id);
+            if (failure && typeof document.error === 'string') item.reject(new CompanionChannelError(document.error));
+            else item.resolve(document.result);
           } else if (document.type === 'session.control') {
-            if (document.action === 'browser.task') {
-              if (!isBrowserTaskControl(document)) throw refused();
-              for (const listener of controlObservers) listener({ id: document.id, action: document.action, payload: document.payload });
-              continue;
-            }
-            if (document.action === END_CONTROL) {
-              // Accepted only once this channel has advertised it; otherwise the closed set holds.
-              if (!endControl || !isBrowserTaskEnd(document)) throw refused();
-              const end = { task_id: document.task_id, admission_generation: document.admission_generation };
-              for (const listener of controlObservers) listener({ id: document.id, action: document.action, end });
-              continue;
-            }
-            if (document.action === WAITING_CONTROL || document.action === WAITING_END_CONTROL) {
-              if (!waitingControl || !(isBrowserTaskWaiting(document) || isBrowserTaskWaitingEnd(document))) throw refused();
-              const waiting = { operation_id: document.operation_id,
-                ...(document.action === WAITING_CONTROL ? { expires_at: document.expires_at } : {}) };
-              for (const listener of controlObservers) listener({ id: document.id, action: document.action, waiting });
-              continue;
-            }
-            if (document.action === 'capture.control') {
-              const payload = document.payload;
-              const uuid = value => typeof value === 'string'
-                && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
-              if (Object.keys(document).length !== 4 || !uuid(document.id)
-                || !payload || Object.keys(payload).length !== 5 || !uuid(payload.operation_id)
-                || typeof payload.owner_scope !== 'string' || !/^[0-9a-f]{64}$/.test(payload.owner_scope)
-                || !uuid(payload.consent_epoch) || !['pause', 'resume'].includes(payload.action)
-                || typeof payload.policy_revision !== 'string' || !/^[0-9]{1,10}$/.test(payload.policy_revision)) throw refused();
-              for (const listener of controlObservers) listener({ id: document.id, action: document.action, payload });
-              continue;
-            }
-            // A session-level control from Brain (ADR 0045). It is closed and
-            // carries no data; the receiver applies it through its own controllers.
-            const keys = Object.keys(document);
-            if (keys.length !== 3 || typeof document.id !== 'string'
-              || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(document.id)
-              || !SESSION_CONTROLS.has(document.action)) throw refused();
-            for (const listener of controlObservers) listener({ id: document.id, action: document.action });
+            const control = parseControl(document, endControl, waitingControl);
+            for (const listener of controlObservers) listener(control);
           } else {
             if (document.protocol_version !== '2' || observers.size !== 1) throw refused();
             for (const listener of observers) listener(document);
@@ -319,14 +364,14 @@ export async function openCompanionChannel({ url, store, SnowSession, accountId,
       get closeReason() { return wire.closeReason; },
       get closeCode() { return wire.closeCode; },
       get closeDiagnostic() { return safeCompanionChannelDiagnostic(closeDiagnostic); },
-      rpc, send: document => send(document), close, advertiseBrowserTasks, advertiseBrowserTaskWaiting,
+      rpc, send: (document: unknown) => send(document), close, advertiseBrowserTasks, advertiseBrowserTaskWaiting,
       get endControl() { return endControl; },
       get waitingControl() { return waitingControl; },
-      onMessage(listener) { if (observers.size) throw refused(); observers.add(listener); return () => observers.delete(listener); },
-      onControl(listener) { controlObservers.add(listener); return () => controlObservers.delete(listener); },
-      onClose(listener) { closedObservers.add(listener); return () => closedObservers.delete(listener); },
+      onMessage(listener: (message: Record<string, unknown>) => void) { if (observers.size) throw refused(); observers.add(listener); return () => observers.delete(listener); },
+      onControl(listener: (message: SessionControl) => void) { controlObservers.add(listener); return () => controlObservers.delete(listener); },
+      onClose(listener: () => void) { closedObservers.add(listener); return () => closedObservers.delete(listener); },
     });
   } catch {
-    session?.close(); wire.close(); throw refused();
+    opened?.close(); wire.close(); throw refused();
   }
 }

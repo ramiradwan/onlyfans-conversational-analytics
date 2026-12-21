@@ -52,7 +52,22 @@ const COMMON_CLAIMS = [
 ];
 const encoder = new TextEncoder();
 
+type GrantType = keyof typeof GRANT_PROFILES;
+interface GrantContext {
+  expectedGrantType: GrantType;
+  expectedAudience: string;
+  expectedOrganizationId: string;
+  expectedInstallationId: string;
+  expectedInstallationKeyId: string;
+  expectedInstallationKeyJkt: string;
+  expectedSubject: string;
+  verifierTime: number;
+  tombstones?: readonly { scope_type: string; grant_jti: string; effective_at: number }[];
+}
+export type GrantTrust = Awaited<ReturnType<typeof loadGrantTrustSet>>;
+
 export class GrantTrustError extends Error {
+  readonly code;
   constructor() {
     super("invalid_trust_set");
     this.name = "GrantTrustError";
@@ -61,25 +76,26 @@ export class GrantTrustError extends Error {
 }
 
 class Refusal extends Error {
-  constructor(code) {
+  readonly code;
+  constructor(code: string) {
     super(code);
     this.code = code;
   }
 }
 
-const outcome = (valid, result, timeState = "invalid") =>
+const outcome = (valid: boolean, result: string, timeState = "invalid") =>
   Object.freeze({ valid, result, time_state: timeState });
 
-const codePointLength = (value) =>
+const codePointLength = (value: string) =>
   value.length > 32_768 ? Infinity : [...value].length;
 
-function b64uEncode(bytes) {
+function b64uEncode(bytes: Uint8Array) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
 }
 
-function b64uDecode(value) {
+function b64uDecode(value: unknown) {
   if (typeof value !== "string" || !B64U.test(value))
     throw new Refusal("noncanonical_base64url");
   let decoded;
@@ -104,21 +120,21 @@ const UNSUPPORTED = Symbol("unsupported_json_value");
 
 // Strict JSON: Python json.loads grammar with duplicate members refused when an
 // object closes.
-function strictJson(bytes) {
-  let text;
+function strictJson(bytes: Uint8Array): Record<string, unknown> {
+  let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new Refusal("invalid_json");
   }
   let pos = 0;
-  const fail = () => {
+  function fail(): never {
     throw new Refusal("invalid_json");
-  };
+  }
   const space = () => {
-    while (pos < text.length && " \t\n\r".includes(text[pos])) pos += 1;
+    while (pos < text.length && " \t\n\r".includes(text.charAt(pos))) pos += 1;
   };
-  const literal = (word, value) => {
+  const literal = (word: string, value: unknown) => {
     if (text.startsWith(word, pos)) {
       pos += word.length;
       return value;
@@ -130,7 +146,7 @@ function strictJson(bytes) {
     let result = "";
     for (;;) {
       if (pos >= text.length) fail();
-      const ch = text[pos];
+      const ch = text.charAt(pos);
       if (ch === '"') {
         pos += 1;
         return result;
@@ -141,8 +157,8 @@ function strictJson(bytes) {
         pos += 1;
         continue;
       }
-      const esc = text[pos + 1];
-      const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+      const esc = text.charAt(pos + 1);
+      const simple: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
       if (Object.hasOwn(simple, esc)) {
         result += simple[esc];
         pos += 2;
@@ -162,12 +178,12 @@ function strictJson(bytes) {
     const value = Number(found[0]);
     return Number.isSafeInteger(value) ? value : UNSUPPORTED;
   };
-  const value = () => {
+  const value = (): unknown => {
     space();
     const ch = text[pos];
     if (ch === "{") {
       pos += 1;
-      const pairs = [];
+      const pairs: [string, unknown][] = [];
       space();
       if (text[pos] === "}") pos += 1;
       else
@@ -186,7 +202,8 @@ function strictJson(bytes) {
             break;
           } else fail();
         }
-      const result = Object.create(null);
+      const result: Record<string, unknown> = {};
+      Object.setPrototypeOf(result, null);
       for (const [key, item] of pairs) {
         if (Object.hasOwn(result, key)) throw new Refusal("duplicate_json_member");
         result[key] = item;
@@ -222,27 +239,27 @@ function strictJson(bytes) {
   const result = value();
   space();
   if (pos !== text.length) fail();
-  if (!result || typeof result !== "object" || Array.isArray(result))
+  if (!isObject(result))
     throw new Refusal("schema_invalid");
   return result;
 }
 
-const isObject = (item) =>
+const isObject = (item: unknown): item is Record<string, unknown> =>
   item !== null && typeof item === "object" && !Array.isArray(item);
 
-function compareCodePoints(a, b) {
+function compareCodePoints(a: string, b: string) {
   const x = [...a];
   const y = [...b];
   for (let i = 0; i < Math.min(x.length, y.length); i += 1) {
-    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    const d = (x[i]?.codePointAt(0) ?? 0) - (y[i]?.codePointAt(0) ?? 0);
     if (d) return d;
   }
   return x.length - y.length;
 }
 
 // Sorted keys, compact separators, non-ASCII kept literal.
-function canonicalJson(item) {
-  const write = (v) => {
+function canonicalJson(item: unknown) {
+  const write = (v: unknown): string => {
     if (v === null || v === UNSUPPORTED) throw new Refusal("unsupported_json_value");
     if (typeof v === "string") {
       if (!v.isWellFormed()) throw new Refusal("unsupported_json_value");
@@ -261,17 +278,25 @@ function canonicalJson(item) {
   return encoder.encode(write(item));
 }
 
-const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-const toBigInt = (bytes) =>
+const toBigInt = (bytes: Uint8Array) =>
   BigInt("0x" + [...bytes].map((x) => x.toString(16).padStart(2, "0")).join(""));
 
-export async function jwkThumbprint(jwk) {
+export async function jwkThumbprint(jwk: JsonWebKey) {
   const bare = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
   return new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(bare)));
 }
 
-const exactKeys = (object, names) =>
+function safeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value);
+}
+
+function isPurpose(value: unknown): value is keyof typeof PURPOSE_CODES {
+  return typeof value === "string" && Object.hasOwn(PURPOSE_CODES, value);
+}
+
+const exactKeys = (object: unknown, names: string[]): object is Record<string, unknown> =>
   isObject(object) &&
   Object.keys(object).length === names.length &&
   names.every((name) => Object.hasOwn(object, name));
@@ -280,24 +305,25 @@ const exactKeys = (object, names) =>
  * Load a packaged trust set. Refuses one not marked production-usable unless
  * allowNonProduction is set, which only test harnesses do.
  */
-export async function loadGrantTrustSet(input, { allowNonProduction = false } = {}) {
+export async function loadGrantTrustSet(input: unknown, { allowNonProduction = false } = {}) {
   try {
     const trust = structuredClone(input);
     if (!isObject(trust)) throw new GrantTrustError();
     if (!allowNonProduction && trust.production_usable !== true) throw new GrantTrustError();
     if (typeof trust.profile !== "string" || !Array.isArray(trust.keys) || !trust.keys.length)
       throw new GrantTrustError();
-    const keys = new Map();
+    const keys = new Map<string, { readonly purpose: string; readonly key: CryptoKey }>();
     for (const entry of trust.keys) {
       if (!isObject(entry)) throw new GrantTrustError();
       const { purpose, jwk, thumbprint } = entry;
-      if (!Object.hasOwn(PURPOSE_CODES, purpose) || typeof thumbprint !== "string")
+      if (!isPurpose(purpose) || typeof thumbprint !== "string")
         throw new GrantTrustError();
       if (!exactKeys(jwk, ["crv", "kid", "kty", "x", "y"]) || jwk.crv !== "P-256" || jwk.kty !== "EC")
         throw new GrantTrustError();
-      if (b64uDecode(jwk.x).length !== 32 || b64uDecode(jwk.y).length !== 32)
+      if (typeof jwk.x !== "string" || typeof jwk.y !== "string"
+        || b64uDecode(jwk.x).length !== 32 || b64uDecode(jwk.y).length !== 32)
         throw new GrantTrustError();
-      const digest = await jwkThumbprint(jwk);
+      const digest = await jwkThumbprint({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
       const kid = `bc1.${PURPOSE_CODES[purpose]}.${b64uEncode(digest.slice(0, 16))}`;
       if (jwk.kid !== kid || thumbprint !== b64uEncode(digest) || keys.has(kid))
         throw new GrantTrustError();
@@ -310,7 +336,7 @@ export async function loadGrantTrustSet(input, { allowNonProduction = false } = 
       );
       keys.set(kid, Object.freeze({ purpose, key }));
     }
-    return Object.freeze({ lookup: (kid) => (typeof kid === "string" ? keys.get(kid) : undefined) });
+    return Object.freeze({ lookup: (kid: unknown) => (typeof kid === "string" ? keys.get(kid) : undefined) });
   } catch {
     throw new GrantTrustError();
   }
@@ -320,12 +346,12 @@ export async function loadGrantTrustSet(input, { allowNonProduction = false } = 
  * Parse one JSON object under the grant parser's grammar. Objects have null
  * prototypes; floats, NaN, and unsafe integers parse as an opaque marker.
  */
-export function parseStrictJson(bytes) {
+export function parseStrictJson(bytes: Uint8Array) {
   return strictJson(bytes);
 }
 
 /** Decode a grant payload without verifying it, to propose context values. */
-export function peekGrantClaims(token) {
+export function peekGrantClaims(token: unknown) {
   try {
     if (typeof token !== "string" || token.length > 16_384) return null;
     const parts = token.split(".");
@@ -341,14 +367,14 @@ export function peekGrantClaims(token) {
  * expectedOrganizationId, expectedInstallationId, expectedInstallationKeyId,
  * expectedInstallationKeyJkt, expectedSubject, verifierTime, tombstones.
  */
-export async function verifyGrant(token, context, trust) {
+export async function verifyGrant(token: unknown, context: GrantContext, trust: GrantTrust) {
   const profile = Object.hasOwn(GRANT_PROFILES, context.expectedGrantType)
     ? GRANT_PROFILES[context.expectedGrantType]
     : null;
   if (!profile) return outcome(false, "unsupported_grant_type");
   if (typeof token !== "string" || codePointLength(token) > 16_384 || token.split(".").length !== 3)
     return outcome(false, "invalid_compact_jws");
-  const [headerSegment, payloadSegment, signatureSegment] = token.split(".");
+  const [headerSegment = "", payloadSegment, signatureSegment] = token.split(".");
   let header, payload, headerBytes, payloadBytes, signature;
   try {
     if (codePointLength(headerSegment) > 512) throw new Refusal("header_too_large");
@@ -380,7 +406,7 @@ export async function verifyGrant(token, context, trust) {
   if (payload.profile !== GRANT_PROFILE || payload.iss !== GRANT_ISSUER)
     return outcome(false, "issuer_or_profile_mismatch");
   if (typeof payload.jti !== "string" || !UUIDV7.test(payload.jti)) return outcome(false, "invalid_jti");
-  if (!["iat", "nbf", "exp"].every((name) => Number.isSafeInteger(payload[name])))
+  if (!safeInteger(payload.iat) || !safeInteger(payload.nbf) || !safeInteger(payload.exp))
     return outcome(false, "invalid_numeric_date");
   if (payload.iat !== payload.nbf || payload.exp !== payload.iat + profile.lifetime)
     return outcome(false, "invalid_time_contract");
@@ -396,7 +422,7 @@ export async function verifyGrant(token, context, trust) {
   if (payload.sub !== context.expectedSubject) return outcome(false, "subject_mismatch");
   if (
     context.expectedGrantType === "creator_account_binding" &&
-    !(Number.isSafeInteger(payload.approval_revision) && payload.approval_revision > 0)
+    !(safeInteger(payload.approval_revision) && payload.approval_revision > 0)
   )
     return outcome(false, "schema_invalid");
   const now = context.verifierTime;
@@ -412,7 +438,7 @@ export async function verifyGrant(token, context, trust) {
   return outcome(false, "expired");
 }
 
-async function verifySignature(key, signingInput, signature) {
+async function verifySignature(key: CryptoKey, signingInput: string, signature: Uint8Array<ArrayBuffer>) {
   if (signature.length !== 64) return false;
   const r = toBigInt(signature.slice(0, 32));
   const s = toBigInt(signature.slice(32));

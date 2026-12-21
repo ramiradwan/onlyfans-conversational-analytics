@@ -3,11 +3,12 @@
 // the Agent checks. tools/companion-session-spike/local_pairing.py is the
 // reference; both reproduce the vendored contracts/companion-pairing-v1 vectors.
 import {
+  type GrantTrust,
   GRANT_PROFILES,
   parseStrictJson,
   peekGrantClaims,
   verifyGrant,
-} from "./grant-verifier.mjs";
+} from "./grant-verifier.mts";
 
 export const SUITE = "Noise_KK_25519_ChaChaPoly_SHA256";
 export const SESSION_PROFILE =
@@ -41,7 +42,7 @@ export const OUTCOMES = Object.freeze([
   "declined",
   "expired",
   "cancelled",
-]);
+] as const);
 const DOMAINS = Object.freeze({
   grants: "OFCA-LOCAL-PAIRING-GRANTS-V1",
   transcript: "OFCA-LOCAL-PAIRING-TRANSCRIPT-V1",
@@ -72,7 +73,29 @@ const SCHEMAS = Object.freeze({
     installation_grant: "grant",
     creator_account_binding: "grant",
   },
-});
+} as const);
+
+export interface PairingIdentity {
+  organization_id: string;
+  installation_id: string;
+  installation_key_id: string;
+  installation_key_jkt: string;
+  creator_account_id: string;
+}
+interface GrantVerification {
+  trust: GrantTrust;
+  now: number;
+}
+type MessageType = keyof typeof SCHEMAS;
+type FieldValue<Field> = Field extends "generation" ? number
+  : Field extends "jwk" ? ReturnType<typeof publicJwk>
+  : Field extends "outcome" ? typeof OUTCOMES[number]
+  : string;
+
+export type PairingMessage<T extends MessageType> = {
+  type: T;
+} & { [Field in keyof typeof SCHEMAS[T]]: FieldValue<typeof SCHEMAS[T][Field]> };
+
 export const TRANSCRIPT_FIELDS = Object.freeze([
   "pairing_id",
   "generation",
@@ -88,19 +111,21 @@ export const TRANSCRIPT_FIELDS = Object.freeze([
   "agent_nonce",
   "brain_nonce",
   "grant_digest",
-]);
+] as const);
 
 export class PairingFailure extends Error {
-  constructor(code = "pairing_refused", detail = null) {
+  readonly code;
+  readonly detail;
+  constructor(code = "pairing_refused", detail: string | null = null) {
     super(detail === null ? code : `${code} ${detail}`);
     this.name = "PairingFailure";
     this.code = code;
     this.detail = detail;
   }
 }
-export const requirePairing = (condition, code) => {
+export function requirePairing(condition: unknown, code?: string): asserts condition {
   if (!condition) throw new PairingFailure(code);
-};
+}
 
 const enc = new TextEncoder();
 const ID = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/u;
@@ -115,25 +140,25 @@ const B = BigInt(
   "0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
 );
 
-export const toHex = (bytes) =>
+export const toHex = (bytes: Uint8Array) =>
   [...bytes].map((x) => x.toString(16).padStart(2, "0")).join("");
-export const fromHex = (value) => {
+export const fromHex = (value: unknown) => {
   requirePairing(typeof value === "string" && /^(?:[0-9a-f]{2})*$/u.test(value));
   return Uint8Array.from(value.match(/../gu) ?? [], (x) => parseInt(x, 16));
 };
-const toBigInt = (bytes) => BigInt("0x" + (toHex(bytes) || "0"));
-export const sameBytes = (a, b) =>
+const toBigInt = (bytes: Uint8Array) => BigInt("0x" + (toHex(bytes) || "0"));
+export const sameBytes = (a: unknown, b: unknown) =>
   a instanceof Uint8Array &&
   b instanceof Uint8Array &&
   a.length === b.length &&
   a.every((x, i) => x === b[i]);
 
-export function b64u(bytes) {
+export function b64u(bytes: Uint8Array) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
 }
-export function unb64u(value) {
+export function unb64u(value: unknown) {
   requirePairing(typeof value === "string" && /^[A-Za-z0-9_-]+$/u.test(value));
   let result;
   try {
@@ -150,13 +175,13 @@ export function unb64u(value) {
   requirePairing(b64u(result) === value);
   return result;
 }
-export function key32(value) {
+export function key32(value: unknown) {
   requirePairing(typeof value === "string" && value.length === 43);
   const bytes = unb64u(value);
   requirePairing(bytes.length === 32);
   return bytes;
 }
-export function exact(object, fields) {
+export function exact(object: unknown, fields: string[]): asserts object is Record<string, unknown> {
   requirePairing(
     object !== null &&
       typeof object === "object" &&
@@ -166,8 +191,8 @@ export function exact(object, fields) {
   );
 }
 
-export function lp(domain, fields) {
-  const parts = [enc.encode(domain + "\0")];
+export function lp(domain: string, fields: (string | number | Uint8Array)[]) {
+  const parts: Uint8Array[] = [enc.encode(domain + "\0")];
   for (const field of fields) {
     let bytes;
     if (typeof field === "string") bytes = enc.encode(field);
@@ -191,7 +216,7 @@ export function lp(domain, fields) {
   }
   return result;
 }
-export const digest = async (bytes) =>
+export const digest = async (bytes: Uint8Array<ArrayBuffer>) =>
   new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 
 // libsodium's X25519 small-order encodings, compared with the top bit cleared.
@@ -206,20 +231,20 @@ export const SMALL_ORDER_POINTS = Object.freeze(
     "ee" + "ff".repeat(30) + "7f",
   ].map(fromHex),
 );
-export function isSmallOrder(key) {
+export function isSmallOrder(key: Uint8Array) {
   requirePairing(key instanceof Uint8Array && key.length === 32);
   const masked = key.slice();
-  masked[31] &= 0x7f;
+  masked[31] = (masked[31] ?? 0) & 0x7f;
   return SMALL_ORDER_POINTS.some((point) => sameBytes(point, masked));
 }
 
-export function lowSignature(signature) {
+export function lowSignature(signature: Uint8Array) {
   requirePairing(signature instanceof Uint8Array && signature.length === 64);
   const r = toBigInt(signature.slice(0, 32)),
     s = toBigInt(signature.slice(32));
   requirePairing(r > 0n && r < ORDER && s > 0n && s <= ORDER / 2n);
 }
-export function normalizeSignature(signature) {
+export function normalizeSignature(signature: Uint8Array) {
   requirePairing(signature instanceof Uint8Array && signature.length === 64);
   const s = toBigInt(signature.slice(32));
   if (s > ORDER / 2n)
@@ -229,23 +254,24 @@ export function normalizeSignature(signature) {
 }
 
 /** Exactly {crv, kty, x, y} on P-256, and a point on the curve. */
-export function publicJwk(jwk) {
+export function publicJwk(jwk: unknown) {
   exact(jwk, ["crv", "kty", "x", "y"]);
   requirePairing(jwk.crv === "P-256" && jwk.kty === "EC");
+  requirePairing(typeof jwk.x === "string" && typeof jwk.y === "string");
   const x = toBigInt(key32(jwk.x)),
     y = toBigInt(key32(jwk.y));
   requirePairing(
     x < P && y < P && (y * y) % P === (((x * x - 3n) * x + B) % P + P) % P,
   );
-  return { crv: "P-256", kty: "EC", x: jwk.x, y: jwk.y };
+  return { crv: "P-256", kty: "EC", x: jwk.x, y: jwk.y } as const;
 }
 /** RFC 7638 SHA-256 thumbprint as unpadded base64url. */
-export async function thumbprint(jwk) {
+export async function thumbprint(jwk: JsonWebKey) {
   const bare = publicJwk({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
   return b64u(await digest(enc.encode(JSON.stringify(bare))));
 }
 
-export const grantDigest = async (creatorAccountBinding, installationGrant) =>
+export const grantDigest = async (creatorAccountBinding: string, installationGrant: string) =>
   digest(
     lp(DOMAINS.grants, [
       "creator_account_binding",
@@ -254,10 +280,11 @@ export const grantDigest = async (creatorAccountBinding, installationGrant) =>
       await digest(enc.encode(installationGrant)),
     ]),
   );
-export const pairingTranscript = (t) =>
+type Transcript = Awaited<ReturnType<typeof transcriptOf>>;
+export const pairingTranscript = (t: Transcript) =>
   lp(DOMAINS.transcript, [SUITE, ...TRANSCRIPT_FIELDS.map((name) => t[name])]);
-export const pairingDigest = (t) => digest(pairingTranscript(t));
-export function proofMessage(role, pairingDigestBytes) {
+export const pairingDigest = (t: Transcript) => digest(pairingTranscript(t));
+export function proofMessage(role: "agent" | "brain", pairingDigestBytes: Uint8Array) {
   requirePairing(
     (role === "agent" || role === "brain") &&
       pairingDigestBytes instanceof Uint8Array &&
@@ -265,13 +292,13 @@ export function proofMessage(role, pairingDigestBytes) {
   );
   return lp(DOMAINS.proof, [role, pairingDigestBytes]);
 }
-export async function comparisonCode(pairingDigestBytes) {
+export async function comparisonCode(pairingDigestBytes: Uint8Array) {
   requirePairing(pairingDigestBytes instanceof Uint8Array && pairingDigestBytes.length === 32);
   const hash = await digest(lp(DOMAINS.code, [pairingDigestBytes]));
   const value = new DataView(hash.buffer).getUint32(0);
   return String(value % 1_000_000).padStart(6, "0");
 }
-export function sessionPrologue(pairingDigestBytes) {
+export function sessionPrologue(pairingDigestBytes: Uint8Array) {
   requirePairing(pairingDigestBytes instanceof Uint8Array && pairingDigestBytes.length === 32);
   const prefix = enc.encode(SESSION_PROFILE + "\0");
   const prologue = new Uint8Array(prefix.length + 32);
@@ -280,7 +307,7 @@ export function sessionPrologue(pairingDigestBytes) {
   return prologue;
 }
 
-export async function verifyProof(jwk, role, pairingDigestBytes, signature) {
+export async function verifyProof(jwk: unknown, role: "agent" | "brain", pairingDigestBytes: Uint8Array, signature: unknown) {
   try {
     const raw = unb64u(signature);
     lowSignature(raw);
@@ -302,7 +329,7 @@ export async function verifyProof(jwk, role, pairingDigestBytes, signature) {
   }
 }
 
-function validField(kind, value) {
+function validField(kind: string, value: unknown) {
   if (kind === "id") return typeof value === "string" && ID.test(value);
   if (kind === "key") return key32(value).length === 32;
   if (kind === "signature")
@@ -310,31 +337,39 @@ function validField(kind, value) {
   if (kind === "jwk") return Boolean(publicJwk(value));
   if (kind === "grant")
     return typeof value === "string" && value.length <= MAX_GRANT_LENGTH && JWS.test(value);
-  if (kind === "generation") return Number.isSafeInteger(value) && value >= 1;
-  return typeof value === "string" && OUTCOMES.includes(value);
+  if (kind === "generation") return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+  return typeof value === "string" && OUTCOMES.some((outcome) => outcome === value);
+}
+
+function validateMessage<T extends MessageType>(
+  message: Record<string, unknown>,
+  type: T,
+): asserts message is PairingMessage<T> {
+  const schema = Object.hasOwn(SCHEMAS, type) ? SCHEMAS[type] : null;
+  requirePairing(schema && message.type === type);
+  exact(message, ["type", ...Object.keys(schema)]);
+  for (const [name, kind] of Object.entries(schema)) {
+    requirePairing(validField(kind, message[name]));
+  }
 }
 
 /** Parse one pairing text frame under its closed schema. */
-export function parseMessage(frame, type) {
+export function parseMessage<T extends MessageType>(frame: string | Uint8Array, type: T): PairingMessage<T> {
   try {
     requirePairing(typeof frame !== "string" || frame.isWellFormed());
     const bytes = typeof frame === "string" ? enc.encode(frame) : frame;
     const limit = Object.hasOwn(MESSAGE_LIMITS, type) ? MESSAGE_LIMITS[type] : 0;
     requirePairing(bytes instanceof Uint8Array && bytes.length <= limit);
-    const schema = Object.hasOwn(SCHEMAS, type) ? SCHEMAS[type] : null;
     const message = parseStrictJson(bytes);
-    requirePairing(schema && message.type === type);
-    exact(message, ["type", ...Object.keys(schema)]);
-    for (const [name, kind] of Object.entries(schema))
-      requirePairing(validField(kind, message[name]));
+    validateMessage(message, type);
     return message;
   } catch {
     throw new PairingFailure("pairing_message_invalid");
   }
 }
-export const encodeMessage = (message) => JSON.stringify(message);
+export const encodeMessage = (message: unknown) => JSON.stringify(message);
 
-const claimText = (claims, name) =>
+const claimText = (claims: Record<string, unknown> | null, name: string) =>
   claims && typeof claims[name] === "string" ? claims[name] : "";
 
 /**
@@ -343,16 +378,16 @@ const claimText = (claims, name) =>
  * creator_account_id); return the earliest exp plus grace.
  */
 export async function verifyGrants(
-  installationGrant,
-  creatorAccountBinding,
-  identity,
-  { trust, now },
+  installationGrant: string,
+  creatorAccountBinding: string,
+  identity: PairingIdentity,
+  { trust, now }: GrantVerification,
 ) {
-  let notAfter = null;
+  let notAfter = Infinity;
   for (const [grantType, token] of [
     ["installation_grant", installationGrant],
     ["creator_account_binding", creatorAccountBinding],
-  ]) {
+  ] as const) {
     let subject = `installation:${identity.installation_id}`;
     if (grantType === "creator_account_binding")
       subject += `:creator:${identity.creator_account_id}`;
@@ -373,15 +408,19 @@ export async function verifyGrants(
     );
     if (!outcome.valid)
       throw new PairingFailure("pairing_grant_refused", `${grantType}:${outcome.result}`);
-    const limit = peekGrantClaims(token).exp + GRANT_PROFILES[grantType].grace;
-    notAfter = notAfter === null ? limit : Math.min(notAfter, limit);
+    const expiry = peekGrantClaims(token)?.exp;
+    requirePairing(typeof expiry === "number", "pairing_grant_refused");
+    notAfter = Math.min(notAfter, expiry + GRANT_PROFILES[grantType].grace);
   }
   if (claimText(peekGrantClaims(creatorAccountBinding), "creator_account_id") !== identity.creator_account_id)
     throw new PairingFailure("pairing_account_refused");
   return notAfter;
 }
 
-export async function transcriptOf(request, offer, identity, grants) {
+export async function transcriptOf(
+  request: PairingMessage<"pair.request">, offer: PairingMessage<"pair.offer">,
+  identity: PairingIdentity, grants: Uint8Array,
+) {
   return {
     pairing_id: key32(offer.pairing_id),
     generation: offer.generation,
@@ -400,11 +439,20 @@ export async function transcriptOf(request, offer, identity, grants) {
   };
 }
 
+export function generationFloor(highWater: Record<string, number>, installationId: string): number {
+  return highWater && Object.hasOwn(highWater, installationId) ? highWater[installationId] ?? 0 : 0;
+}
+
 /**
  * Agent checks for pair.offer, in contract order. highWater maps installation_id
  * to the highest admitted generation.
  */
-export async function verifyOffer(request, frame, { trust, detectedAccountId, highWater, now }) {
+export async function verifyOffer(
+  request: PairingMessage<"pair.request">, frame: string | Uint8Array,
+  { trust, detectedAccountId, highWater, now }: GrantVerification & {
+    detectedAccountId: string; highWater: Record<string, number>;
+  },
+) {
   const offer = parseMessage(frame, "pair.offer");
   const agentNoiseKey = key32(request.agent_noise_key),
     brainNoiseKey = key32(offer.brain_noise_key);
@@ -428,10 +476,8 @@ export async function verifyOffer(request, frame, { trust, detectedAccountId, hi
   );
   if (offer.creator_account_id !== detectedAccountId)
     throw new PairingFailure("pairing_account_refused");
-  const floor = highWater && Object.hasOwn(highWater, identity.installation_id)
-    ? highWater[identity.installation_id]
-    : 0;
-  if (offer.generation <= floor) throw new PairingFailure("pairing_generation_refused");
+  if (offer.generation <= generationFloor(highWater, identity.installation_id))
+    throw new PairingFailure("pairing_generation_refused");
   const grants = await grantDigest(offer.creator_account_binding, offer.installation_grant);
   const pairing = await pairingDigest(await transcriptOf(request, offer, identity, grants));
   if (!(await verifyProof(offer.installation_jwk, "brain", pairing, offer.brain_proof)))
@@ -450,7 +496,7 @@ export async function verifyOffer(request, frame, { trust, detectedAccountId, hi
 }
 
 /** Agent check for the first session record; returns the session limit. */
-export async function verifySessionAuthorization(frame, identity, { trust, now }) {
+export async function verifySessionAuthorization(frame: string | Uint8Array, identity: PairingIdentity, { trust, now }: GrantVerification) {
   const record = parseMessage(frame, "session.authorization");
   return verifyGrants(record.installation_grant, record.creator_account_binding, identity, {
     trust,

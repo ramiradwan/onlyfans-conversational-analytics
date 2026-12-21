@@ -1,9 +1,42 @@
+import type { SnowSession as PackagedSession } from "../vendor/companion-snow/ofca_snow_wasm.js";
+import type { GrantTrust } from "./grant-verifier.mts";
 import {
+  type PairingIdentity,
   PairingFailure,
   requirePairing,
   sessionPrologue,
   verifySessionAuthorization,
-} from "./pairing-contract.mjs";
+} from "./pairing-contract.mts";
+
+interface CommitToken { requestId: string; epoch: number }
+interface SessionSource {
+  onInvalidate(close: () => void): () => void;
+  sessionMaterial(options: { accountId: string; requestId?: string | undefined; signal: AbortSignal }): Promise<{
+    privateKey: Uint8Array;
+    peerKey: Uint8Array;
+    pairingDigest: Uint8Array;
+    pairingId: string;
+    identity: PairingIdentity;
+    commit: CommitToken | null;
+  }>;
+  commit(token: CommitToken, signal: AbortSignal, controls: { assertCurrent: () => void }): Promise<void>;
+}
+export interface SessionOptions {
+  store: SessionSource;
+  SnowSession: typeof PackagedSession;
+  accountId: string;
+  requestId?: string | undefined;
+  trust: GrantTrust;
+  signal?: AbortSignal | undefined;
+  maxActiveSessionSeconds?: number;
+  clock?: (() => number) | undefined;
+  monotonic?: () => number;
+  schedule?: (run: () => void, delay: number) => number;
+  unschedule?: (timer?: number) => void;
+  onClose?: () => void;
+}
+
+type SessionState = "handshake" | "confirming" | "authorizing" | "verifying" | "ready" | "closed";
 
 const enc = new TextEncoder(),
   MAX_FRAME = 4096,
@@ -22,25 +55,24 @@ export async function createCompanionSession({
   accountId,
   requestId,
   trust,
-  signal,
+  signal: externalSignal,
   maxActiveSessionSeconds = 900,
   clock = () => Date.now() / 1000,
   monotonic = () => performance.now() / 1000,
   schedule = setTimeout,
   unschedule = clearTimeout,
   onClose = () => {},
-}) {
+}: SessionOptions) {
   const lifecycle = new AbortController();
-  signal = signal ? AbortSignal.any([signal, lifecycle.signal]) : lifecycle.signal;
+  const signal = externalSignal ? AbortSignal.any([externalSignal, lifecycle.signal]) : lifecycle.signal;
   requirePairing(
     Number.isSafeInteger(maxActiveSessionSeconds) &&
       maxActiveSessionSeconds > 0 &&
       maxActiveSessionSeconds <= 900,
   );
-  let state = "handshake",
-    inner,
-    timer,
-    unsubscribe,
+  let state: SessionState = "handshake",
+    inner: PackagedSession | null = null,
+    timer: number | undefined,
     count = 0,
     sent = false;
   const start = clock(),
@@ -50,10 +82,10 @@ export async function createCompanionSession({
     phaseDeadline = monoStart + 2,
     lastWall = start,
     lastMono = monoStart;
-  const failure = (code) => {
+  function failure(code: string): never {
     close();
     throw new PairingFailure(code);
-  };
+  }
   const abort = () => close();
   function close() {
     if (state === "closed") return;
@@ -73,7 +105,12 @@ export async function createCompanionSession({
       onClose();
     }
   }
-  function check(expected) {
+  function isClosed() { return state === "closed"; }
+  function session() {
+    if (!inner) failure("session_state_refused");
+    return inner;
+  }
+  function check(expected: SessionState) {
     const wall = clock(),
       mono = monotonic();
     if (
@@ -91,14 +128,14 @@ export async function createCompanionSession({
     lastMono = mono;
     if (state !== expected) failure("session_state_refused");
   }
-  function guarded(fn) {
+  function guarded<T>(fn: () => T) {
     try {
       return fn();
     } catch {
       return failure("session_authentication_failed");
     }
   }
-  function frame(value, limit = MAX_FRAME) {
+  function frame(value: unknown, limit = MAX_FRAME) {
     if (!(value instanceof Uint8Array) || value.length < 1 || value.length > limit)
       failure("session_frame_refused");
     return value;
@@ -113,7 +150,7 @@ export async function createCompanionSession({
       ),
     );
   }
-  unsubscribe = store.onInvalidate(close);
+  const unsubscribe = store.onInvalidate(close);
   arm();
   let material;
   try {
@@ -124,7 +161,7 @@ export async function createCompanionSession({
   }
   const { identity, commit } = material;
   try {
-    requirePairing(state !== "closed" && !signal?.aborted && trust);
+    requirePairing(!isClosed() && !signal?.aborted && trust);
     requirePairing(clock() < deadline && monotonic() < phaseDeadline);
     inner = new SnowSession(
       true,
@@ -150,14 +187,14 @@ export async function createCompanionSession({
       check("handshake");
       if (sent) failure("session_state_refused");
       sent = true;
-      return frame(guarded(() => inner.write_handshake()));
+      return frame(guarded(() => session().write_handshake()));
     },
-    readHandshake(value) {
+    readHandshake(value: unknown) {
       check("handshake");
       if (!sent) failure("session_state_refused");
-      guarded(() => inner.read_handshake(frame(value)));
-      if (!inner.handshake_finished()) failure("session_authentication_failed");
-      guarded(() => inner.enter_transport());
+      guarded(() => session().read_handshake(frame(value)));
+      if (!session().handshake_finished()) failure("session_authentication_failed");
+      guarded(() => session().enter_transport());
       state = "confirming";
       sent = false;
     },
@@ -167,12 +204,12 @@ export async function createCompanionSession({
       sent = true;
       const record = new Uint8Array(ready.length + 1);
       record.set(ready, 1);
-      return frame(guarded(() => inner.encrypt_transport(record)));
+      return frame(guarded(() => session().encrypt_transport(record)));
     },
-    readConfirmation(value) {
+    readConfirmation(value: unknown) {
       check("confirming");
       if (!sent) failure("session_state_refused");
-      const plain = guarded(() => inner.decrypt_transport(frame(value)));
+      const plain = guarded(() => session().decrypt_transport(frame(value)));
       if (
         plain.length !== peerReady.length + 1 ||
         plain[0] !== 0 ||
@@ -183,11 +220,11 @@ export async function createCompanionSession({
     },
     // Brain's first application record carries its current grants. No
     // application record is sealed or opened before they verify.
-    async authorize(value) {
+    async authorize(value: unknown) {
       check("authorizing");
       state = "verifying";
       const plain = guarded(() =>
-        inner.decrypt_transport(frame(value, MAX_AUTHORIZATION_FRAME)),
+        session().decrypt_transport(frame(value, MAX_AUTHORIZATION_FRAME)),
       );
       if (plain[0] !== 1) failure("session_authentication_failed");
       let notAfter;
@@ -216,7 +253,7 @@ export async function createCompanionSession({
       arm();
       return Object.freeze({ ...identity, notAfter: deadline });
     },
-    seal(value) {
+    seal(value: Uint8Array) {
       check("ready");
       if (
         !(value instanceof Uint8Array) ||
@@ -227,12 +264,12 @@ export async function createCompanionSession({
       const record = new Uint8Array(value.length + 1);
       record[0] = 1;
       record.set(value, 1);
-      return frame(guarded(() => inner.encrypt_transport(record)));
+      return frame(guarded(() => session().encrypt_transport(record)));
     },
-    open(value) {
+    open(value: unknown) {
       check("ready");
       if (++count > MAX_RECORDS) failure("session_frame_refused");
-      const plain = guarded(() => inner.decrypt_transport(frame(value)));
+      const plain = guarded(() => session().decrypt_transport(frame(value)));
       if (plain[0] !== 1) failure("session_authentication_failed");
       return plain.slice(1);
     },

@@ -6,15 +6,17 @@ import {
   lp,
   key32,
   requirePairing,
-} from "../transport/pairing-contract.mjs";
+} from "../transport/pairing-contract.mts";
 
-async function sign(privateKey, message) {
+interface AgentSigningKey { privateKey: CryptoKey }
+
+async function sign(privateKey: CryptoKey, message: Uint8Array<ArrayBuffer>) {
   try {
     requirePairing(
       privateKey.type === "private" &&
         privateKey.extractable === false &&
         privateKey.algorithm.name === "ECDSA" &&
-        privateKey.algorithm.namedCurve === "P-256",
+        "namedCurve" in privateKey.algorithm && privateKey.algorithm.namedCurve === "P-256",
     );
     return normalizeSignature(
       new Uint8Array(
@@ -27,12 +29,17 @@ async function sign(privateKey, message) {
 }
 
 /** Agent pairing proof over a verified pairing digest, as unpadded base64url. */
-export async function signPairingProof(identity, pairingDigest) {
+export async function signPairingProof(identity: AgentSigningKey, pairingDigest: Uint8Array) {
   const message = proofMessage("agent", pairingDigest.slice());
   return b64u(await sign(identity.privateKey, message));
 }
 
-export async function signAgentSessionProof(identity, challenge, pin, agentInstallationId) {
+export async function signAgentSessionProof(
+  identity: AgentSigningKey,
+  challenge: { challenge: unknown; session_id: unknown },
+  pin: { creator_account_id: string; pairing_id: string; installation_id: string },
+  agentInstallationId: string,
+) {
   requirePairing(typeof challenge?.challenge === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(challenge.challenge));
   key32(challenge.challenge);
   requirePairing(typeof challenge.session_id === 'string' && /^[A-Za-z0-9._~-]{1,128}$/u.test(challenge.session_id));
@@ -45,7 +52,7 @@ export async function signAgentSessionProof(identity, challenge, pin, agentInsta
   return b64u(await sign(identity.privateKey, message));
 }
 
-export function snowKeypairGenerator(generateStaticKeypair) {
+export function snowKeypairGenerator(generateStaticKeypair: () => Uint8Array) {
   return () => {
     const bytes = generateStaticKeypair();
     requirePairing(bytes instanceof Uint8Array && bytes.length === 64);

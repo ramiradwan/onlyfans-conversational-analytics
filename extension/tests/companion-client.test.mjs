@@ -3,7 +3,7 @@ import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mjs';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
-import { lp, unb64u } from '../transport/pairing-contract.mjs';
+import { lp, unb64u } from '../transport/pairing-contract.mts';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };

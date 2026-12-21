@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { fullStatus, offStatus, surfaceHarness } from './surface-client-fixture.mjs';
-import { READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mjs';
+import { READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
 import { createSurfaceClient } from '../ui/surface-client.mjs';
 
 const status = { consent: { mode: 'full', resume_mode: null, consent_epoch: 1 },

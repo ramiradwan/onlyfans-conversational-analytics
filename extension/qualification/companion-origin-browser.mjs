@@ -61,8 +61,8 @@ try {
   await build({
     stdin: {
       resolveDir: root,
-      contents: `import {loadPackagedSnow} from './runtime/packaged-snow.mjs';
-        import {openCompanionChannel,openLoopbackSocket} from './transport/companion-channel.mjs';
+      contents: `import {loadPackagedSnow} from './runtime/packaged-snow.mts';
+        import {openCompanionChannel,openLoopbackSocket} from './transport/companion-channel.mts';
         globalThis.qualifyOrigin=async()=>{
           const snow=await loadPackagedSnow();
           let refused=false;

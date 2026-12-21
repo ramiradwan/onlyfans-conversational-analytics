@@ -7,7 +7,7 @@ import { staticFixtures } from './static-fixtures.mjs';
 import { runInNewContext } from 'node:vm';
 import { installSurfaceFixture } from '../../extension/qualification/surface-runtime-fixture.mjs';
 import { SURFACE_STATES } from '../../extension/qualification/surface-states.mjs';
-import { READINESS_REQUEST, READINESS_RESPONSE } from '../../extension/runtime/surface-readiness.mjs';
+import { READINESS_REQUEST, READINESS_RESPONSE } from '../../extension/runtime/surface-readiness.mts';
 
 test('the route inventory includes every graph projection state', () => {
   for (const state of ['current', 'pending', 'unavailable', 'degraded']) assert(SCREENS.some((screen) => screen.workspace === 'graph' && screen.state === state));

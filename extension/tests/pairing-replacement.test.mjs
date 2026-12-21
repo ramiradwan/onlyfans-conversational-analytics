@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { openPairingStore } from '../runtime/companion-pairing-store.mjs';
+import { openPairingStore } from '../runtime/companion-pairing-store.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 test('explicit pairing replacement can forget only the exact saved pin presented for confirmation', async () => {

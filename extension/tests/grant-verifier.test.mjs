@@ -6,7 +6,7 @@ import {
   jwkThumbprint,
   loadGrantTrustSet,
   verifyGrant,
-} from "../transport/grant-verifier.mjs";
+} from "../transport/grant-verifier.mts";
 
 const contracts = new URL("../../contracts/grant-profile-v1/", import.meta.url);
 const readJson = async (url) => JSON.parse(await readFile(url, "utf8"));

@@ -1,18 +1,84 @@
 import {
+  type PairingIdentity,
+  type PairingMessage,
   PAIRING_WINDOW_SECONDS,
   PairingFailure,
   b64u,
+  generationFloor,
   key32,
+  publicJwk,
   requirePairing,
   thumbprint,
   verifyOffer,
-} from "../transport/pairing-contract.mjs";
-import { signPairingProof } from "./companion-agent-identity.mjs";
+} from "../transport/pairing-contract.mts";
+import type { GrantTrust } from "../transport/grant-verifier.mts";
+import { signPairingProof } from "./companion-agent-identity.mts";
 
 export const PAIRING_STORE_FORMAT = "ofca-companion-pairing/v1";
 const ID = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/u;
-const floor = (highWater, installationId) =>
-  Object.hasOwn(highWater, installationId) ? highWater[installationId] : 0;
+
+interface StoredOffer {
+  pairingId: string;
+  generation: number;
+  identity: PairingIdentity;
+  brainNoiseKey: string;
+  pairingDigest: Uint8Array<ArrayBuffer>;
+  grantDigest: Uint8Array<ArrayBuffer>;
+  comparisonCode: string;
+}
+interface WrappedKey {
+  iv: Uint8Array<ArrayBuffer>;
+  encrypted: ArrayBuffer;
+}
+interface CommitToken {
+  requestId: string;
+  epoch: number;
+}
+interface Pending extends WrappedKey, CommitToken {
+  request: PairingMessage<"pair.request">;
+  started: number;
+  deadline: number;
+  offer: StoredOffer | null;
+}
+interface Pin extends StoredOffer, WrappedKey {
+  agentInstallationId: string;
+  committedAt: number;
+}
+interface PairingState {
+  format: typeof PAIRING_STORE_FORMAT;
+  identity: CryptoKeyPair;
+  wrapping: CryptoKey;
+  pending: Pending | null;
+  pin: Pin | null;
+  epoch: number;
+  highWater: Record<string, number>;
+}
+// The root is written by this module. Check the version and envelope before
+// using it. Each transition checks its own pending or saved pairing fields.
+function isPairingState(value: unknown): value is PairingState {
+  return typeof value === "object" && value !== null
+    && "format" in value && value.format === PAIRING_STORE_FORMAT
+    && "epoch" in value && Number.isSafeInteger(value.epoch)
+    && "identity" in value && typeof value.identity === "object" && value.identity !== null
+    && "wrapping" in value && typeof value.wrapping === "object" && value.wrapping !== null
+    && "highWater" in value && typeof value.highWater === "object" && value.highWater !== null
+    && "pending" in value && typeof value.pending === "object"
+    && "pin" in value && typeof value.pin === "object";
+}
+interface Options {
+  indexedDB?: IDBFactory;
+  name?: string;
+  clock?: () => number;
+}
+interface Controls {
+  signal?: AbortSignal | undefined;
+  assertCurrent?: () => void;
+}
+interface PairingKeys {
+  publicKey: Uint8Array<ArrayBuffer>;
+  privateKey: Uint8Array<ArrayBuffer>;
+}
+export type PairingStore = Awaited<ReturnType<typeof openPairingStore>>;
 
 // Agent pairing state: one pending pairing, at most one pin, and the admitted
 // generation high-water per Brain installation. The store has no network
@@ -21,8 +87,8 @@ async function openPairingStoreImpl({
   indexedDB = globalThis.indexedDB,
   name = "ofca-companion-pairing-v1",
   clock = () => Math.floor(Date.now() / 1000),
-} = {}) {
-  const db = await new Promise((resolve, reject) => {
+}: Options = {}) {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
     let refused = false;
     const fail = () => {
       refused = true;
@@ -32,7 +98,7 @@ async function openPairingStoreImpl({
     const timer = setTimeout(fail, 5000);
     const request = indexedDB.open(name, 1);
     request.onupgradeneeded = () => {
-      if (refused) request.transaction.abort();
+      if (refused) request.transaction?.abort();
       else request.result.createObjectStore("state");
     };
     request.onsuccess = () => {
@@ -42,7 +108,7 @@ async function openPairingStoreImpl({
     };
     request.onerror = request.onblocked = fail;
   });
-  const listeners = new Set();
+  const listeners = new Set<() => void>();
   const invalidate = () => {
     for (const close of listeners) {
       try {
@@ -55,13 +121,20 @@ async function openPairingStoreImpl({
     invalidate();
     db.close();
   };
-  function transaction(mode, update, signal) {
-    return new Promise((resolve, reject) => {
+  function transaction<T>(
+    mode: "readonly" | "readwrite",
+    update: (state: PairingState) => T,
+    signal?: AbortSignal,
+    initial?: PairingState,
+  ) {
+    return new Promise<T>((resolve, reject) => {
       if (signal?.aborted) {
         reject(new PairingFailure("pairing_cancelled"));
         return;
       }
-      let tx, result, error;
+      let tx: IDBTransaction;
+      let result: T;
+      let error: PairingFailure | undefined;
       try {
         tx = db.transaction("state", mode);
       } catch {
@@ -93,15 +166,12 @@ async function openPairingStoreImpl({
       read.onsuccess = () => {
         try {
           requirePairing(!signal?.aborted && performance.now() < expires);
-          const state = read.result;
-          requirePairing(
-            state === undefined || state?.format === PAIRING_STORE_FORMAT,
-            "pairing_storage_refused",
-          );
-          const outcome = update(state);
-          requirePairing(!outcome?.then); // No asynchronous work inside IndexedDB callbacks.
-          result = outcome.result;
-          if (mode === "readwrite") store.put(outcome.state, "root");
+          const state: unknown = read.result === undefined ? initial : read.result;
+          requirePairing(isPairingState(state), "pairing_storage_refused");
+          result = update(state);
+          // IndexedDB must commit the same state the synchronous callback checked.
+          requirePairing(!result || typeof result !== "object" || !("then" in result));
+          if (mode === "readwrite") store.put(state, "root");
         } catch (e) {
           error =
             e instanceof PairingFailure
@@ -112,7 +182,7 @@ async function openPairingStoreImpl({
       };
     });
   }
-  const read = () => transaction("readonly", (state) => ({ result: state }));
+  const read = () => transaction("readonly", state => state);
   // CryptoKey structured cloning preserves non-exportability across worker restarts.
   const candidate = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
@@ -124,25 +194,22 @@ async function openPairingStoreImpl({
     false,
     ["encrypt", "decrypt"],
   );
-  await transaction("readwrite", (state) => ({
-    state: state ?? {
-      format: PAIRING_STORE_FORMAT,
-      identity: candidate,
-      wrapping,
-      epoch: 0,
-      pending: null,
-      pin: null,
-      highWater: {},
-    },
-    result: null,
-  }));
+  await transaction("readwrite", () => undefined, undefined, {
+    format: PAIRING_STORE_FORMAT,
+    identity: candidate,
+    wrapping,
+    epoch: 0,
+    pending: null,
+    pin: null,
+    highWater: {},
+  });
   async function identity() {
     const state = await read(),
       jwk = await crypto.subtle.exportKey("jwk", state.identity.publicKey),
-      publicJwk = { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y };
+      ownJwk = publicJwk({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
     return {
-      publicJwk,
-      thumbprint: await thumbprint(publicJwk),
+      publicJwk: ownJwk,
+      thumbprint: await thumbprint(ownJwk),
       privateKey: state.identity.privateKey,
     };
   }
@@ -151,10 +218,13 @@ async function openPairingStoreImpl({
     requirePairing(Number.isSafeInteger(n) && n >= 0);
     return n;
   }
-  const clone = (value) => structuredClone(value);
 
   /** Start a pairing attempt with a fresh Noise key and nonce; returns pair.request. */
-  async function begin({ agentInstallationId, generateNoiseKeypair, deadline, signal }) {
+  async function begin({ agentInstallationId, generateNoiseKeypair, deadline, signal }: Controls & {
+    agentInstallationId: string;
+    generateNoiseKeypair: () => PairingKeys | Promise<PairingKeys>;
+    deadline: number;
+  }) {
     const state = await read(),
       started = now();
     requirePairing(typeof agentInstallationId === "string" && ID.test(agentInstallationId));
@@ -183,7 +253,7 @@ async function openPairingStoreImpl({
     } finally {
       pair.privateKey?.fill?.(0);
     }
-    const request = {
+    const request: PairingMessage<"pair.request"> = {
       type: "pair.request",
       agent_installation_id: agentInstallationId,
       agent_identity_jwk: own.publicJwk,
@@ -209,19 +279,19 @@ async function openPairingStoreImpl({
           "pairing_state_refused",
         );
         current.pending = pending;
-        return { state: current, result: null };
       },
       signal,
     );
     invalidate();
-    return { requestId: pending.requestId, request: clone(request), deadline };
+    return { requestId: pending.requestId, request: structuredClone(request), deadline };
   }
 
   /**
    * Verify pair.offer for the pending attempt and record it; returns pair.confirm
    * and the comparison code.
    */
-  async function acceptOffer(requestId, frame, { trust, detectedAccountId, signal }) {
+  async function acceptOffer(requestId: string, frame: string | Uint8Array, { trust, detectedAccountId, signal }:
+    Controls & { trust: GrantTrust; detectedAccountId: string }) {
     const before = await read(),
       p = before.pending;
     requirePairing(
@@ -253,7 +323,7 @@ async function openPairingStoreImpl({
           "pairing_state_refused",
         );
         requirePairing(
-          verified.generation > floor(state.highWater, installation_id),
+          verified.generation > generationFloor(state.highWater, installation_id),
           "pairing_generation_refused",
         );
         current.offer = {
@@ -265,7 +335,6 @@ async function openPairingStoreImpl({
           grantDigest: verified.grantDigest.slice(),
           comparisonCode: verified.comparisonCode,
         };
-        return { state, result: null };
       },
       signal,
     );
@@ -280,7 +349,8 @@ async function openPairingStoreImpl({
    * Key material for one KK session: the pin, or with requestId the verified
    * pending pairing, whose session commits the pin.
    */
-  async function sessionMaterial({ accountId, requestId, signal }) {
+  async function sessionMaterial({ accountId, requestId, signal }:
+    Controls & { accountId: string; requestId?: string | undefined }) {
     requirePairing(!signal?.aborted);
     const state = await read(),
       p = state.pending;
@@ -329,7 +399,7 @@ async function openPairingStoreImpl({
   }
 
   /** Commit the pending pairing as the pin after its first session authorizes. */
-  async function commit(token, signal, controls = {}) {
+  async function commit(token: CommitToken, signal?: AbortSignal, controls: Pick<Controls, "assertCurrent"> = {}) {
     await transaction(
       "readwrite",
       (state) => {
@@ -347,7 +417,7 @@ async function openPairingStoreImpl({
         );
         const { installation_id } = p.offer.identity;
         requirePairing(
-          p.offer.generation > floor(state.highWater, installation_id),
+          p.offer.generation > generationFloor(state.highWater, installation_id),
           "pairing_generation_refused",
         );
         state.pin = {
@@ -359,7 +429,6 @@ async function openPairingStoreImpl({
         };
         state.highWater[installation_id] = p.offer.generation;
         state.pending = null;
-        return { state, result: null };
       },
       signal,
     );
@@ -370,14 +439,13 @@ async function openPairingStoreImpl({
     await transaction("readwrite", (state) => {
       if (state.pending) invalidate();
       state.pending = null;
-      return { state, result: null };
     });
   }
 
   /** Forget the companion: pin and pending state go, the high-water stays. */
-  const replacementToken = (state) => state.pin ? JSON.stringify([state.epoch, state.pin.pairingId]) : null;
+  const replacementToken = (state: PairingState) => state.pin ? JSON.stringify([state.epoch, state.pin.pairingId]) : null;
   async function savedPairing() { return replacementToken(await read()); }
-  async function forget({ expectedToken, signal, assertCurrent } = {}) {
+  async function forget({ expectedToken, signal, assertCurrent }: Controls & { expectedToken?: string } = {}) {
     await transaction("readwrite", (state) => {
       assertCurrent?.();
       requirePairing(expectedToken === undefined || expectedToken !== null && replacementToken(state) === expectedToken,
@@ -387,7 +455,6 @@ async function openPairingStoreImpl({
       state.epoch++;
       state.pending = null;
       state.pin = null;
-      return { state, result: null };
     }, signal);
   }
 
@@ -411,7 +478,7 @@ async function openPairingStoreImpl({
     forget: payloadFree(forget),
     savedPairing: payloadFree(savedPairing),
     status: payloadFree(status),
-    onInvalidate(close) {
+    onInvalidate(close: () => void) {
       listeners.add(close);
       return () => listeners.delete(close);
     },
@@ -422,8 +489,8 @@ async function openPairingStoreImpl({
   });
 }
 
-function payloadFree(operation) {
-  return async (...args) => {
+function payloadFree<Args extends unknown[], Result>(operation: (...args: Args) => Promise<Result>) {
+  return async (...args: Args) => {
     try {
       return await operation(...args);
     } catch (error) {

@@ -10,8 +10,8 @@ import {
   BRAIN_PRIVATE_HEX,
   BRAIN_PUBLIC_HEX,
 } from "../web/fixture.mjs";
-import { createCompanionSession } from "../../../transport/companion-noise-session.mjs";
-import { loadGrantTrustSet } from "../../../transport/grant-verifier.mjs";
+import { createCompanionSession } from "../../../transport/companion-noise-session.mts";
+import { loadGrantTrustSet } from "../../../transport/grant-verifier.mts";
 
 import {
   authorizationCases,

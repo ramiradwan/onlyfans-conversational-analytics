@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { DESKTOP_PORT_NAME, admitDesktopSender, closeEndedHelper, closeFinishedHelper, desktopStage, registerDesktopPort } from '../runtime/desktop-port.mjs';
 import { payload, observation, id } from '../test-fixtures/browser-task.mjs';
-import { openPairingStore } from '../runtime/companion-pairing-store.mjs';
+import { openPairingStore } from '../runtime/companion-pairing-store.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 const ORIGIN = 'http://bridge.localhost:17871';
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
