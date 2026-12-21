@@ -47,7 +47,11 @@ def seed_owned_projection(path, *, version, account, source, activation, now):
     store = SQLiteAnalyticsProjectionStore(database, activation=activation, canonical_identity_reader=source.read_identity)
     try:
         pipeline = AnalyticsPipeline(source, projections=store, graph_projector=OwnedGraphProjector(), clock=lambda: now)
-        artifact = pipeline.project_account(account).artifact
+        # These catalogs predate graph_layout. Materialize the stored graph only after migration.
+        artifact = pipeline._build(account, source.account_read_model(account), projection_generation=1)
+        options = dict(creator_account_id=account, canonical_identity=source.read_identity(account))
+        generation = store.stage_artifact(artifact, **options)
+        assert store.publish_generation(generation, **options)
     finally:
         store.close()
     return database, artifact
