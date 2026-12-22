@@ -134,7 +134,6 @@ class BrokenAtomicCommitAdapter(ProductionBrainAdapter):
         "ingest checkpoint remains at the snapshot starting checkpoint",
         "committed_snapshots marker is absent",
         "snapshot_upload remains staging after staged-record cleanup",
-        "stream chat membership for the committed snapshot is absent",
     )
 
     def commit_snapshot(
@@ -189,16 +188,6 @@ class BrokenAtomicCommitAdapter(ProductionBrainAdapter):
                         str(key.agent_installation_id),
                         str(key.agent_stream_id),
                         str(cmd.snapshot_id),
-                    ),
-                )
-                conn.execute(
-                    """DELETE FROM stream_chat_membership
-                       WHERE creator_account_id=? AND agent_installation_id=?
-                         AND agent_stream_id=?""",
-                    (
-                        key.creator_account_id,
-                        str(key.agent_installation_id),
-                        str(key.agent_stream_id),
                     ),
                 )
         return result

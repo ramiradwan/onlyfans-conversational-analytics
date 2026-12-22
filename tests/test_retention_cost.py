@@ -86,7 +86,6 @@ def _seed(db, size, spacing):
         assert cx.execute("PRAGMA cipher_version").fetchone()[0]
         for table, expected in {
             "account_messages": size, "account_chats": count, "archive_membership": size,
-            "stream_message_membership": size, "stream_chat_membership": count,
             "raw_ingest_events": size, "snapshot_uploads": 1, "committed_snapshots": 1,
             "snapshot_chunks": parts, "snapshot_message_records": 0, "snapshot_chat_records": 0,
             "deletion_barriers": 0,
@@ -226,7 +225,7 @@ def _check(db, case, size):
     barriers = {"one": 1, "ten": 10, "message": 1, "conversation": 1,
                 "person": 1, "hour": (10 if size == 100000 else 1) * (size // 720), "absence": size * 7 // 30}.get(case, 0)
     with db.read() as cx:
-        for table in ("account_messages", "archive_membership", "stream_message_membership"):
+        for table in ("account_messages", "archive_membership"):
             assert cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == size - expected
         raw = size - (10 if case == "year" else expected)
         assert cx.execute("SELECT count(*) FROM raw_ingest_events").fetchone()[0] == raw
@@ -338,7 +337,7 @@ def test_canonical_work_budget(samples, size, case):
 def test_insert_is_independent_of_prior_expiries(samples):
     totals = samples(100000)
     fresh, aged, tenfold = (totals[case] for case in ("insert", "aged_insert", "tenfold_insert"))
-    assert aged[1] == tenfold[1] == fresh[1] == 22
+    assert aged[1] == tenfold[1] == fresh[1] == 21
     assert max(fresh[0], aged[0], tenfold[0]) <= 1.03 * min(fresh[0], aged[0], tenfold[0])
 
 

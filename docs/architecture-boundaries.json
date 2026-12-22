@@ -459,7 +459,7 @@
         "app/persistence/retention_restore.py",
         "app/persistence/authoritative_backup.py"
       ],
-      "role": "Repository aggregation, backup coordination, and retention restore operations bridging persistence with service, transport, and analytics concerns.",
+      "role": "Repository aggregation, backup coordination, and retention restore operations bridging persistence with service and analytics concerns.",
       "authority": "authoritative",
       "zone": "red",
       "protected_invariants": [

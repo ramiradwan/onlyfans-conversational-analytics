@@ -158,8 +158,6 @@ class HistoryRepository:
                 "snapshot_chat_records",
                 "snapshot_chunks",
                 "snapshot_uploads",
-                "stream_message_membership",
-                "stream_chat_membership",
                 "stream_epochs",
                 "ingest_checkpoints",
                 "ingest_streams",
@@ -1260,38 +1258,6 @@ class HistoryRepository:
                 (*key.sql(), str(payload.snapshot_id), through_seq, int(upload[3]),
                  int(upload[4]), int(upload[5]), now),
             )
-            # A snapshot replaces this source stream's provenance membership,
-            # while canonical account entities remain merge-only.
-            connection.execute(
-                """DELETE FROM stream_message_membership
-                   WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?""",
-                key.sql(),
-            )
-            connection.execute(
-                """DELETE FROM stream_chat_membership
-                   WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?""",
-                key.sql(),
-            )
-            connection.execute(
-                """INSERT INTO stream_chat_membership(
-                       creator_account_id,agent_installation_id,agent_stream_id,chat_id,
-                       observed_source_seq
-                   ) SELECT creator_account_id,agent_installation_id,agent_stream_id,chat_id,?
-                     FROM snapshot_chat_records
-                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
-                      AND snapshot_id=? AND json_extract(record_json,'$.tombstone')=0""",
-                (through_seq, *key.sql(), str(payload.snapshot_id)),
-            )
-            connection.execute(
-                """INSERT INTO stream_message_membership(
-                       creator_account_id,agent_installation_id,agent_stream_id,message_id,chat_id,
-                       observed_source_seq
-                   ) SELECT creator_account_id,agent_installation_id,agent_stream_id,message_id,chat_id,?
-                     FROM snapshot_message_records
-                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
-                      AND snapshot_id=? AND json_extract(record_json,'$.tombstone')=0""",
-                (through_seq, *key.sql(), str(payload.snapshot_id)),
-            )
             self._advance_checkpoint(connection, key, through_seq, now)
             connection.execute(
                 """UPDATE snapshot_uploads SET state='committed',committed_at=?
@@ -1567,59 +1533,21 @@ class HistoryRepository:
                     changed |= self._invalidate_complete_coverage_for_conversation(
                         connection, key.creator_account_id, conversation_id, now
                     )
-                connection.execute(
-                    """INSERT INTO stream_chat_membership(
-                           creator_account_id,agent_installation_id,agent_stream_id,chat_id,
-                           observed_source_seq
-                       ) VALUES (?,?,?,?,?)
-                       ON CONFLICT(creator_account_id,agent_installation_id,agent_stream_id,chat_id)
-                       DO UPDATE SET observed_source_seq=excluded.observed_source_seq""",
-                    (*key.sql(), conversation_id, payload.source_seq),
-                )
             elif kind == "chat.delete":
                 conversation_id = change["chat_id"]
                 changed = self._delete_entity(connection, key.creator_account_id, "chat",
                                               conversation_id, conversation_id, epoch, payload.source_seq,
                                               str(payload.event_id), now)
-                connection.execute(
-                    """DELETE FROM stream_chat_membership
-                       WHERE creator_account_id=? AND agent_installation_id=?
-                         AND agent_stream_id=? AND chat_id=?""",
-                    (*key.sql(), conversation_id),
-                )
-                connection.execute(
-                    """DELETE FROM stream_message_membership
-                       WHERE creator_account_id=? AND agent_installation_id=?
-                         AND agent_stream_id=? AND chat_id=?""",
-                    (*key.sql(), conversation_id),
-                )
             elif kind == "message.upsert":
                 conversation_id = change["message"]["chat_id"]
                 changed = self._merge_message(connection, key.creator_account_id, change["message"], epoch,
                                               payload.source_seq, str(payload.event_id), now, document.get("check_id"))
                 observe_message(connection, key, str(payload.event_id), change["message"], now)
-                connection.execute(
-                    """INSERT INTO stream_message_membership(
-                           creator_account_id,agent_installation_id,agent_stream_id,message_id,chat_id,
-                           observed_source_seq
-                       ) VALUES (?,?,?,?,?,?)
-                       ON CONFLICT(creator_account_id,agent_installation_id,agent_stream_id,message_id)
-                       DO UPDATE SET chat_id=excluded.chat_id,
-                                     observed_source_seq=excluded.observed_source_seq""",
-                    (*key.sql(), change["message"]["message_id"], conversation_id,
-                     payload.source_seq),
-                )
             elif kind == "message.delete":
                 conversation_id = change["chat_id"]
                 changed = self._delete_entity(connection, key.creator_account_id, "message",
                                               change["message_id"], conversation_id, epoch,
                                               payload.source_seq, str(payload.event_id), now)
-                connection.execute(
-                    """DELETE FROM stream_message_membership
-                       WHERE creator_account_id=? AND agent_installation_id=?
-                         AND agent_stream_id=? AND message_id=?""",
-                    (*key.sql(), change["message_id"]),
-                )
             elif kind == "coverage.observed":
                 conversation_id = change["evidence"].get("conversation_id")
                 if change["evidence"]["type"].startswith("check."):

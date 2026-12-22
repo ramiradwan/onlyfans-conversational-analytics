@@ -198,11 +198,6 @@ def assert_source_absent(
                WHERE creator_account_id=? AND message_id='message-1'""",
             (ACCOUNT,),
         ).fetchone() is None
-        assert connection.execute(
-            """SELECT 1 FROM stream_message_membership
-               WHERE creator_account_id=? AND message_id='message-1'""",
-            (ACCOUNT,),
-        ).fetchone() is None
         rows = connection.execute(
             """SELECT event_json FROM raw_ingest_events
                WHERE creator_account_id=? ORDER BY source_seq""",
@@ -426,8 +421,7 @@ def test_removal_scrubs_every_copy_and_fences_replay(marked, expire):
     with db.transaction() as cx:
         if marked:
             cx.execute("UPDATE account_messages SET is_deleted=1")
-        for table in ("account_messages", "snapshot_message_records", "stream_message_membership",
-                      "raw_ingest_events"):
+        for table in ("account_messages", "snapshot_message_records", "raw_ingest_events"):
             assert cx.execute(f"SELECT 1 FROM {table}").fetchone()
     now = datetime.fromisoformat(message()["sent_at"]) + timedelta(days=30)
     retention = CreatorVaultRetention(db, clock=lambda: now)

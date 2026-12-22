@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-22 (stream membership tables removed).
 - Amended: 2026-12-20 (message observations, explicit reply links and provider pause).
 - Amended: 2026-12-19 (align inbox storage with ADR 0020).
 - Amended: 2026-12-19 (repeated upstream deletions and restore authority).
@@ -83,7 +84,7 @@ Agent creates the as-of snapshot incrementally with a durable scan cursor and co
 
 ### Canonical and projection persistence
 
-`canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, stream membership, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model keeps account analytics in `projections.sqlite3`. The analytics projection and its graph live in `analytics-projections.sqlite3`.**
+`canonical.sqlite3` owns raw events, stream epochs/fences/checkpoints, snapshot staging and receipts, account-level canonical entities and tombstones, conflicts, coverage state, canonical revisions, durable projection work, activation intents, and Bridge revision allocation. `projections.sqlite3` owns active/building read-model generations, conversation summaries, message pages, analytics/NLP/LPG output, coverage presentation state, projection high-water marks, and the Bridge change log. **Narrowed by [ADR 0020](0020-projection-store-topology-and-activation.md): the Bridge read model keeps account analytics in `projections.sqlite3`. The analytics projection and its graph live in `analytics-projections.sqlite3`.**
 
 Snapshot commit records projection work in the transaction that merges the staged changes. Each changed conversation gets its changed message identifiers. A chat update alone carries an empty list. A chat tombstone removes the whole conversation. Message and chat tombstones fence reads until both slots have applied the erasure. An unchanged snapshot queues nothing. Coverage evidence refreshes the named conversation, or all summaries for generation start, inventory close and generation close.
 
@@ -99,7 +100,7 @@ Projection rows are account-scoped and stored in exactly two slots. Canonical ac
 
 The retention pass uses the original source instant in UTC, including microseconds. The working purpose lasts 30 days. A finite archive purpose lasts for its configured period. A valid indefinite purpose remains active until deletion. A message expires as soon as no purpose remains valid, including at the exact limit. Marking a message deleted upstream hides it without resetting its clock or exempting its stored content from expiry.
 
-Expiry and creator deletion keep durable deletion barriers. Ordinary deltas, snapshots, replay and restore must respect them. A deliberate creator import starts a separate lifecycle. Removal clears the canonical row, affected snapshot uploads, stream membership and matching raw events in the same transaction.
+Expiry and creator deletion keep durable deletion barriers. Ordinary deltas, snapshots, replay and restore must respect them. A deliberate creator import starts a separate lifecycle. Removal clears the canonical row, affected snapshot uploads and matching raw events in the same transaction.
 
 Each retained raw event owns a distinct set of references under its account, installation, stream and event identity. References include every occurrence of `message_id`, `chat_id`, `conversation_id`, `sender_platform_user_id` and `platform_user_id` at any nesting depth, using the text value from the JSON tree. Null values cannot match. A barrier or a mapped participant chat removes all matching events. A matching later delivery retains only the redacted payload and replay metadata. References follow replacement and removal of the event. An unreadable event prevents the index from being installed.
 
