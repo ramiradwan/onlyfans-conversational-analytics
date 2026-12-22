@@ -248,8 +248,8 @@ def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store
     db = backup._destination_database('projections', target).open_detached(target, read_only=True)
     try:
         assert db.execute('SELECT generation_id FROM projection_generations').fetchone() is None
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 51
-        assert checks == [41, 41, 51]
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 52
+        assert checks == [41, 41, 52]
     finally:
         db.close()
 
@@ -368,7 +368,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
         else:
             assert stores.projections.get_artifact(ACCOUNT) == artifact
         with stores.database.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 51
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 52
             assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
             stores.database.verify_capacity_in(db)
             if schema_version == 38:

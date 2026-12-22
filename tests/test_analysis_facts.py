@@ -338,7 +338,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 51
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 52
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -585,7 +585,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 51
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 52
     finally:
         assert await scheduler.close(timeout=15)
 
@@ -1430,6 +1430,8 @@ def test_bounded_traversal_does_not_expand_unrelated_conversations(persisted, mo
 
 @pytest.mark.parametrize("version", [48, 49])
 def test_populated_publication_survives_summary_split(tmp_path, pre_retirement_catalog, version):
+    from app.services.insights_service import _analytics_update_from_projection
+
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:96])}},
                                          migrations_dir=pre_retirement_catalog(version)) as fixture:
@@ -1445,16 +1447,178 @@ def test_populated_publication_survives_summary_split(tmp_path, pre_retirement_c
             store = pipeline.projections._store
             assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
             with store.database.read() as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 51
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 52
                 assert active(db, ACCOUNT)["generation_id"] == generation
                 assert tuple(db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
                                         (generation,)).fetchone()) == (
                     (*original, None, None) if version == 48 else original)
+                sealed = db.execute("SELECT window_totals FROM analysis_publications WHERE generation_id=?",
+                                    (generation,)).fetchone()[0]
+                assert (sealed is None) == (version == 48)
             expected = fixture.artifacts[ACCOUNT].projection.creator_metrics.message_count
             assert expected > 0
             assert store.published_read(ACCOUNT, lambda p, totals: totals(p.window).count, summary=True) == expected
+            # At 48 nothing is sealed, so the Summary reads every metric and walks the buckets.
+            # The build at 49 seals the totals, so that Summary reads them instead.
+            summary = store.published_read(ACCOUNT, lambda p, totals:
+                _analytics_update_from_projection(p, None, None, totals), summary=True)
+            assert summary == _analytics_update_from_projection(fixture.artifacts[ACCOUNT].projection, None, None)
         finally:
             pipeline.projections.close()
+
+
+@pytest.fixture
+def sealed_publications(tmp_path, pre_retirement_catalog, monkeypatch, request):
+    import json
+    from app.analytics import graph_analysis_verification, metrics, publication_results
+    from app.models.analytics import AnalysisMode, CalibrationStatus
+
+    original = publication_results._encode_totals
+    build = metrics.build_conversation_metrics_from_bound_values
+
+    def legacy(totals, metrics):
+        return json.dumps(json.loads(original(totals, metrics))[:-1], sort_keys=True, separators=(",", ":"))
+
+    def calibrated(*args, **kwargs):
+        metric = build(*args, **kwargs)
+        if metric.conversation_ref == conversation_ref(OTHER, "trail"):
+            return metric
+        provenance = metric.provenance.model_copy(update={
+            "mode": AnalysisMode.MODEL, "calibration_status": CalibrationStatus.CALIBRATED,
+        })
+        return metric.model_copy(update={"provenance": provenance})
+
+    for module in (metrics, graph_analysis_verification):
+        monkeypatch.setattr(module, "build_conversation_metrics_from_bound_values", calibrated)
+    chats = source_rows()[ACCOUNT]
+    rows = {account: {key: chats[key] for key in ("market", "workshop", "trail")} for account in (ACCOUNT, OTHER)}
+    monkeypatch.setattr(publication_results, "_encode_totals", legacy)
+    version = getattr(request, "param", 51)
+    with contextmanager(build_reference)(tmp_path, rows=rows, migrations_dir=pre_retirement_catalog(version)) as fixture:
+        monkeypatch.setattr(publication_results, "_encode_totals", original)
+        fixture.version = version
+        with fixture.stores.database.read() as db:
+            fixture.sealed = {account: _sealed_results(db, account) for account in rows}
+            assert all(len(json.loads(raw)) == 9 for _, raw, _ in fixture.sealed.values())
+        yield fixture
+
+
+def _sealed_results(db, account):
+    generation = active(db, account)["generation_id"]
+    return (generation, *db.execute("SELECT window_totals,reply_index FROM analysis_publications "
+                                    "WHERE generation_id=?", (generation,)).fetchone())
+
+
+def _check_backfill(db, fixture, account):
+    import json
+
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 52
+    generation, raw, replies = fixture.sealed[account]
+    current, updated, index = _sealed_results(db, account)
+    assert (current, index) == (generation, replies)
+    assert updated.startswith(raw[:-1] + ",")
+    assert json.loads(updated)[9] == {"samples": 4, "coverage": 1.0, "all_model": account == ACCOUNT}
+
+
+def test_summary_upgrades_sealed_totals_without_republishing(sealed_publications, monkeypatch):
+    from datetime import timedelta
+    from app.analytics import summary_buckets
+    from app.analytics.database import ProjectionsDatabase
+    from app.services.insights_service import _analytics_update_from_projection
+
+    fixture = sealed_publications
+    fixture.stores.projections.close()
+    upgraded = ProjectionsDatabase(fixture.directory / "analytics.sqlite3")
+    try:
+        with upgraded.read() as db:
+            for account in (ACCOUNT, OTHER):
+                _check_backfill(db, fixture, account)
+    finally:
+        upgraded.release_wal_anchor()
+    pipeline = builtin_pipeline(fixture)
+    try:
+        pipeline.ensure_projection_storage()
+        store = pipeline.projections._store
+        monkeypatch.setattr(summary_buckets, "_read_metrics", lambda *args: pytest.fail("read all metrics"))
+        for account in (ACCOUNT, OTHER):
+            projection = fixture.artifacts[account].projection
+            end = projection.window.end
+            for bounds in [(None, None), (end - timedelta(days=7), end), (end - timedelta(days=1), end)]:
+                answer = store.published_read(account, lambda p, totals:
+                    _analytics_update_from_projection(p, *bounds, totals), summary=True)
+                assert answer == _analytics_update_from_projection(projection, *bounds)
+    finally:
+        pipeline.projections.close()
+
+
+@pytest.mark.parametrize("sealed_publications", [49, 50, 51], indirect=True)
+def test_detached_restore_upgrades_populated_sealed_totals(sealed_publications, tmp_path):
+    from contextlib import closing
+    from app.persistence import backup
+
+    source, target = tmp_path / "source.backup", tmp_path / "restored" / "analytics.sqlite3"
+    manifest = backup_projections_database(sealed_publications.stores.database, source)
+    assert manifest.schema_version == sealed_publications.version
+    assert backup.restore_backup(source, target, expected_store="projections") == manifest
+    database = backup._destination_database("projections", target)
+    with closing(database.open_detached(target, read_only=True)) as db:
+        for account in (ACCOUNT, OTHER):
+            _check_backfill(db, sealed_publications, account)
+
+
+@pytest.mark.parametrize("sealed_publications", [49, 50, 51], indirect=True)
+def test_detached_backup_refuses_wrong_sealed_totals(sealed_publications, tmp_path, monkeypatch):
+    import json
+    from app.persistence import backup
+
+    fixture = sealed_publications
+    untouched = tmp_path / "untouched.backup"
+    manifest = backup_projections_database(fixture.stores.database, untouched)
+    assert verify_backup(untouched, expected_store="projections") == manifest
+    generation, raw, _ = fixture.sealed[ACCOUNT]
+    totals = json.loads(raw)
+    totals[6] += 1
+    with fixture.stores.database.transaction() as db:
+        guard = db.execute("SELECT sql FROM sqlite_master WHERE name='analysis_results_once'").fetchone()[0]
+        db.execute("DROP TRIGGER analysis_results_once")
+        db.execute("UPDATE analysis_publications SET window_totals=? WHERE generation_id=?",
+                   (json.dumps(totals, sort_keys=True, separators=(",", ":")), generation))
+        db.execute(guard)
+    source = tmp_path / "source.backup"
+    with monkeypatch.context() as unchecked:
+        # Creation recomputes the same rows for its high water and its check. Skip both to back up the change.
+        unchecked.setattr(backup, "_projections_high_water", lambda connection: manifest.high_water)
+        unchecked.setattr(backup, "_verify_database", lambda *args: None)
+        backup_projections_database(fixture.stores.database, source)
+    with pytest.raises(backup.SQLiteBackupError) as refused:
+        verify_backup(source, expected_store="projections")
+    assert str(refused.value.__cause__) == "analysis_publication_results_invalid"
+
+
+def test_invalid_metric_isolates_failed_backfill(sealed_publications):
+    from pydantic import ValidationError
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.sqlite_projection_store import recompute_generation
+
+    fixture = sealed_publications
+    with fixture.stores.database.transaction() as db:
+        guard = db.execute("SELECT sql FROM sqlite_master WHERE name='analysis_metrics_immutable'").fetchone()[0]
+        db.execute("DROP TRIGGER analysis_metrics_immutable")
+        db.execute("UPDATE analysis_metrics SET metrics='{}' WHERE conversation_ref=?",
+                   (bytes.fromhex(conversation_ref(OTHER, "trail")[3:]),))
+        db.execute(guard)
+    fixture.stores.projections.close()
+    upgraded = ProjectionsDatabase(fixture.directory / "analytics.sqlite3")
+    try:
+        with upgraded.read() as db:
+            _check_backfill(db, fixture, ACCOUNT)
+            recompute_generation(db, fixture.sealed[ACCOUNT][0])
+            generation, raw, replies = _sealed_results(db, OTHER)
+            assert raw is None and replies == fixture.sealed[OTHER][2]
+            with pytest.raises(ValidationError):
+                recompute_generation(db, generation)
+    finally:
+        upgraded.release_wal_anchor()
 
 
 def test_summary_backfills_existing_publication(tmp_path, pre_retirement_catalog):

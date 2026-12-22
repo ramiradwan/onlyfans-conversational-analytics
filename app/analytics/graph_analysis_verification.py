@@ -217,7 +217,8 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
         graph.descriptors = descriptors
     legacy = "graph.relationship.v2" not in projection.pipeline_revision
     current = bound is not None
-    split = current and db.execute("PRAGMA user_version").fetchone()[0] >= 50
+    version = db.execute("PRAGMA user_version").fetchone()[0] if current else 0
+    split = version >= 50
     minute_count = 0
     results = None
     if (materialize_projection and current and "window_totals" in bound.keys()
@@ -369,7 +370,13 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
             WHERE generation_id=? AND creator_account_id=?""", (generation_id, account)).fetchone()[0]
             == minute_count, "analysis_summary_invalid")
     if results is not None:
-        _require(results.finish(bound) == (bound["window_totals"], bound["reply_index"]),
+        expected, index = results.finish(bound, metrics_rows)
+        stored = bound["window_totals"]
+        if version < 52 and stored != expected:
+            # Detached backups must pass verification before migration 0052 runs.
+            from app.analytics.summary_buckets import extend_totals
+            stored = extend_totals(stored, metrics_rows)
+        _require((expected, index) == (stored, bound["reply_index"]),
                  "analysis_publication_results_invalid")
     creator = build_creator_metrics_from_bound_values(
         account, graph.by_ref.values() if transition else metrics_rows, ordered_by_ref=bool(transition))

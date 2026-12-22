@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AnalyticsClientError, AnalyticsContractError, type AnalyticsUpdateDocument } from '../src/analytics';
+import {
+  adaptAnalyticsReadModel, AnalyticsClientError, AnalyticsContractError, classifyAnalyticsModel,
+  type AnalyticsUpdateDocument,
+} from '../src/analytics';
 import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 import { identity } from '../src/story-only/findingsFixtures';
@@ -202,14 +205,29 @@ function baseline(document: AnalyticsUpdateDocument): AnalyticsUpdateDocument {
   result.creator_metrics.provenance.calibration_status = 'not_calibrated';
   result.response_time_metrics.provenance.mode = 'baseline';
   result.response_time_metrics.provenance.calibration_status = 'not_calibrated';
-  result.conversation_metrics.forEach((item) => {
-    item.provenance.mode = 'baseline';
-    item.provenance.calibration_status = 'not_calibrated';
-  });
+  result.all_conversations_model = false;
   return result;
 }
 
 describe('analytics session store', () => {
+  it('classifies a calibrated frame and each independent baseline source', () => {
+    const update = analyticsUpdateFixture();
+    // The fixture shares this object with the response metrics.
+    update.creator_metrics.provenance = { ...update.creator_metrics.provenance };
+    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('model');
+    const mixed = { ...update, all_conversations_model: false };
+    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(mixed))).toBe('baseline');
+    for (const source of [update.analyzer_provenance[0], update.creator_metrics.provenance,
+      update.response_time_metrics.provenance]) {
+      source.calibration_status = 'not_calibrated';
+      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('baseline');
+      source.calibration_status = 'calibrated';
+      source.mode = 'baseline';
+      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('baseline');
+      source.mode = 'model';
+    }
+  });
+
   it('fetches once on activate and resets to loading on deactivate', async () => {
     const store = createAnalyticsStore({
       fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()),

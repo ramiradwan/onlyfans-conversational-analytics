@@ -937,12 +937,27 @@ def test_summary_collects_conversation_fields_in_two_passes(fixture):
     assert metrics.passes <= 2
 
 
-def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixture, monkeypatch):
+@pytest.mark.parametrize("baseline", [False, True])
+def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixture, monkeypatch, baseline):
+    from app.analytics import graph_analysis_verification, metrics
     from app.analytics import sqlite_projection_store as storage
     from app.analytics import graph_analysis_facts as facts
+    from app.analytics.opaque_refs import conversation_ref
+    from app.models.analytics import AnalysisMode, CalibrationStatus
     from app.services import insights_service as insights
     from tests.continuous_analytics_fixture import insert_message
     f = fixture
+    original = metrics.build_conversation_metrics_from_bound_values
+
+    def calibrated(*args, **kwargs):
+        metric = original(*args, **kwargs)
+        if baseline and metric.conversation_ref == conversation_ref(ACCOUNT, "chat-1"):
+            return metric
+        return metric.model_copy(update={"provenance": metric.provenance.model_copy(update={
+            "mode": AnalysisMode.MODEL, "calibration_status": CalibrationStatus.CALIBRATED})})
+
+    for module in (metrics, graph_analysis_verification):
+        monkeypatch.setattr(module, "build_conversation_metrics_from_bound_values", calibrated)
     prior = f.pipeline.project_account(ACCOUNT).artifact.projection
     with f.repositories.database.transaction() as db:
         insert_message(db, "chat-0", "new", f.clock.now, 21)
@@ -950,6 +965,9 @@ def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixtu
     staged = f.pipeline.build_candidate(ACCOUNT)
 
     def verify(expected):
+        flags = [m.provenance.mode == "model" and m.provenance.calibration_status == "calibrated"
+                 for m in expected.conversation_metrics]
+        assert len(flags) == 3 and flags.count(False) == int(baseline)
         with monkeypatch.context() as scoped:
             def unexpected(*args, **kwargs):
                 pytest.fail("summary decoded history")
@@ -960,8 +978,11 @@ def test_summary_uses_verified_buckets_during_staging_and_after_activation(fixtu
                                (f.clock.now, None), (None, prior.creator_metrics.active_from + timedelta(minutes=1))]:
                 response = insights._read_published(f, ACCOUNT,
                     lambda p, totals: insights._analytics_update_from_projection(p, start, end, totals), summary=True)
-                assert "message_enrichments" not in response.model_dump()
-                assert response == insights._analytics_update_from_projection(expected, start, end)
+                assert not {"message_enrichments", "conversation_metrics", "priorityScores",
+                            "unreadCounts"}.intersection(response.model_dump())
+                assert response.all_conversations_model is not baseline
+                assert response.model_dump_json() == insights._analytics_update_from_projection(
+                    expected, start, end).model_dump_json()
 
     verify(prior)
     f.pipeline.publish_candidate(staged)

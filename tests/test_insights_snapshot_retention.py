@@ -145,11 +145,16 @@ async def test_snapshot_uses_only_current_projection_membership(
             item.conversation_ref for item in projection.conversation_metrics
         ]
         assert snapshot.analytics.creator_metrics.message_count == len(expected_ids)
-        assert "message_enrichments" not in snapshot.analytics.model_dump()
+        assert not {"message_enrichments", "conversation_metrics", "priorityScores",
+                    "unreadCounts"}.intersection(snapshot.analytics.model_dump())
         stored = runtime.pipeline.projections.get(ACCOUNT)
         assert stored.projection_generation == snapshot.analytics.projection_generation
         assert stored.message_enrichments == projection.message_enrichments
-        assert snapshot.analytics.conversation_metrics == projection.conversation_metrics
+        assert stored.conversation_metrics == projection.conversation_metrics
+        assert snapshot.analytics.all_conversations_model == all(
+            item.provenance.mode == "model" and item.provenance.calibration_status == "calibrated"
+            for item in projection.conversation_metrics
+        )
         assert snapshot.account_ref == snapshot.analytics.account_ref == account_ref(ACCOUNT)
         assert snapshot.conversation_window == projection.window
         assert snapshot.conversation_window.scope is WindowScope.ALL_TIME

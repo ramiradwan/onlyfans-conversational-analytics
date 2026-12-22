@@ -654,7 +654,7 @@ class SQLiteAnalyticsProjectionStore:
             if meta is None:
                 raise ProjectionUnavailable()
             first = utc_instant(meta[0]) if meta[0] else None
-            if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] in (47, 48, 49, 50, 51):
+            if summary and row["graph_layout"] == "analysis" and db.execute("PRAGMA user_version").fetchone()[0] in (47, 48, 49, 50, 51, 52):
                 from app.analytics.summary_buckets import consume_summary
 
                 # The payload stays pinned on db. The other handles take independent
@@ -2033,7 +2033,7 @@ class SQLiteAnalyticsProjectionStore:
                     content_stamp, generation_binding, publication_receipt, stored_reply_proof,
                 )
                 stamp = reused.stamp if reused else None
-                if not reused and connection.execute("PRAGMA user_version").fetchone()[0] in (47, 48, 49, 50, 51):
+                if not reused and connection.execute("PRAGMA user_version").fetchone()[0] in (47, 48, 49, 50, 51, 52):
                     # The activation transaction just performed the full check.
                     stamp = content_stamp(connection)
                 if stamp:

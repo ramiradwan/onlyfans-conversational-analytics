@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { formatCount } from '../src/analytics';
 import type { StateSnapshotPayload } from '../src/protocol';
 import {
-  storyAnalyticsModel,
+  storyConversationInsight,
   storyBaselineState,
   storyWindowSources,
 } from '../src/story-only/analyticsFixtures';
@@ -85,7 +85,7 @@ describe('conversation insights composition', () => {
         <OperatorInboxView
           store={storyStore()}
           analyticsState={storyBaselineState}
-          conversationInsight={storyAnalyticsModel.conversations[0]}
+          conversationInsight={storyConversationInsight}
           analyticsWindowSource={storyWindowSources.conversationInsights}
         />
       </ThemeProvider>,
