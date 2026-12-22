@@ -404,7 +404,7 @@ def test_index_install_preserves_verified_safety_history(tmp_path):
             return digest, revision, identity
 
     prior = history()
-    assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38]
+    assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38, 39]
     assert history() == prior
 
 
@@ -415,7 +415,7 @@ def test_upgrade_expired_deleted_rows_and_missing_membership(tmp_path):
     with db.transaction() as cx:
         cx.execute("UPDATE account_messages SET is_deleted=1")
         _raw(cx, 1, '{"list":[{"message_id":"True"},{"message_id":"False"}]}')
-    assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38]
+    assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38, 39]
     assert set(CreatorVaultRetention(db, clock=lambda: NOW).enforce(ACCOUNT)) == {"True", "False"}
     with db.read() as cx:
         for table in ("account_messages", "raw_ingest_events", "raw_event_references"):
@@ -486,9 +486,8 @@ def test_barrier_predicate_matches_previous_triggers_after_every_step(tmp_path):
 
     def survivors(cx):
         return {table: sorted(tuple(row) for row in cx.execute(f"SELECT * FROM {table}"))
-                for table in ("raw_ingest_events", "stream_message_membership", "stream_chat_membership",
-                              "participant_deletion_chat_scopes", "account_messages", "account_chats",
-                              "deletion_barriers")}
+                for table in ("raw_ingest_events", "participant_deletion_chat_scopes", "account_messages",
+                              "account_chats", "deletion_barriers")}
 
     with old.transaction() as reference, new.transaction() as indexed:
         def both(operation):
@@ -500,11 +499,6 @@ def test_barrier_predicate_matches_previous_triggers_after_every_step(tmp_path):
             for stream in ("a", "b"):
                 both(lambda cx: _raw(cx, seq, event, stream))
         both(lambda cx: _raw(cx, 1, events[0], account="unrelated"))
-        for stream in ("a", "b"):
-            both(lambda cx: cx.execute("INSERT INTO stream_chat_membership VALUES (?,?,?,?,1)",
-                                       (ACCOUNT, "installation", stream, "chat-1")))
-            both(lambda cx: cx.execute("INSERT INTO stream_message_membership VALUES (?,?,?,?,?,1)",
-                                       (ACCOUNT, "installation", stream, "message-1", "chat-1")))
         both(lambda cx: cx.execute("INSERT INTO deletion_barriers VALUES (?,'message','unused',1,?,'test')",
                                    (ACCOUNT, NOW.isoformat())))
         both(lambda cx: cx.execute("UPDATE deletion_barriers SET scope_key='other',deletion_revision=2 "
@@ -788,7 +782,7 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     if upgrade:
         # A pending upload can predate both the first barrier and the migration.
         assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1
-        assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38]
+        assert MigrationRunner(db).run() == [32, 33, 34, 35, 36, 37, 38, 39]
     backup = tmp_path / "pending.db"
     backup_canonical_database(db, backup)
     assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1 + upgrade

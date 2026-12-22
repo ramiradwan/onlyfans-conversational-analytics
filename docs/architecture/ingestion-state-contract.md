@@ -67,7 +67,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "chat.upsert"`, `record_kind == "full"`, `source_seq == checkpoint + 1`.
 - **Precondition:** Stream checkpoint established; `chat_id` not tombstoned in `entity_tombstones`.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted or updated in `account_chats` (`is_deleted=0`, updated `content_hash`, `winning_stream_epoch`, `winning_source_seq`, `upstream_updated_at`); `raw_ingest_events` appended; `stream_chat_membership` recorded; `ingest_checkpoints.checkpoint` advanced to `source_seq`; `account_heads.canonical_revision` incremented; `projection_work` queued (`work_kind='entity'`).
+- **Expected state mutation:** Row inserted or updated in `account_chats` (`is_deleted=0`, updated `content_hash`, `winning_stream_epoch`, `winning_source_seq`, `upstream_updated_at`); `raw_ingest_events` appended; `ingest_checkpoints.checkpoint` advanced to `source_seq`; `account_heads.canonical_revision` incremented; `projection_work` queued (`work_kind='entity'`).
 - **Expected non-mutation:** Unrelated chats and messages untouched; tombstoned entities remain tombstoned.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Changes committed within SQLite transaction; durable across restart.
@@ -122,7 +122,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "message.upsert"`, `source_seq == checkpoint + 1`.
 - **Precondition:** Parent `chat_id` exists in `account_chats` with `is_deleted=0`; `message_id` not in `entity_tombstones`.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `account_messages` (`is_deleted=0`, `content_hash`, text, timestamps); `raw_ingest_events` appended; `stream_message_membership` recorded; checkpoint advanced; canonical revision incremented; `projection_work` queued.
+- **Expected state mutation:** Row inserted in `account_messages` (`is_deleted=0`, `content_hash`, text, timestamps); `raw_ingest_events` appended; checkpoint advanced; canonical revision incremented; `projection_work` queued.
 - **Expected non-mutation:** No modification of other messages or parent chat identity.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Message durably stored and queryable via `HistoryAnalyticsSource`.
@@ -133,7 +133,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "chat.delete"`, `source_seq == checkpoint + 1`.
 - **Precondition:** Valid stream checkpoint.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='chat'`); `account_chats.is_deleted=1`; all messages under `chat_id` in `account_messages` set to `is_deleted=1`; memberships deleted from `stream_chat_membership` and `stream_message_membership`; checkpoint advanced; canonical revision incremented.
+- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='chat'`); `account_chats.is_deleted=1`; all messages under `chat_id` in `account_messages` set to `is_deleted=1`; checkpoint advanced; canonical revision incremented.
 - **Expected non-mutation:** Physical rows retained for audit/tombstone tracking; tombstone is permanent.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Tombstone and deleted flags persist across restart.
@@ -144,7 +144,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "message.delete"`, `source_seq == checkpoint + 1`.
 - **Precondition:** If message exists canonically, `chat_id` matches canonical parent; parent chat exists.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='message'`); `account_messages.is_deleted=1` for `message_id`; stream membership deleted; checkpoint advanced; canonical revision incremented.
+- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='message'`); `account_messages.is_deleted=1` for `message_id`; checkpoint advanced; canonical revision incremented.
 - **Expected non-mutation:** Sibling messages and parent chat remain active (`is_deleted=0`).
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Tombstone persists.
@@ -467,7 +467,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.snapshot` commit with `chunk_count == upload.chunk_count`.
 - **Precondition:** Upload in `staging` state; all expected chunks and record counts match staged totals; `starting_checkpoint == current_checkpoint`.
 - **Expected disposition:** `accepted` with `snapshot_committed = True`.
-- **Expected state mutation:** In single transaction: staged chats merged to `account_chats`; staged messages merged to `account_messages`; coverage applied; `committed_snapshots` recorded; `stream_chat_membership` and `stream_message_membership` replaced for this stream; `ingest_checkpoints.checkpoint` advanced to `through_seq`; `snapshot_uploads.state` set to `'committed'`; staging records purged from `snapshot_chat_records`, `snapshot_message_records`, `snapshot_coverage_records`; canonical revision incremented; `projection_work` queued.
+- **Expected state mutation:** In single transaction: staged chats merged to `account_chats`; staged messages merged to `account_messages`; coverage applied; `committed_snapshots` recorded; `ingest_checkpoints.checkpoint` advanced to `through_seq`; `snapshot_uploads.state` set to `'committed'`; staging records purged from `snapshot_chat_records`, `snapshot_message_records`, `snapshot_coverage_records`; canonical revision incremented; `projection_work` queued.
 - **Expected non-mutation:** Tombstoned entities are NOT resurrected; conflicting records raise invariant violation and rollback.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Full committed state survives restart; staging tables empty.
@@ -479,7 +479,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Precondition:** `upload.state == 'committed'`.
 - **Expected disposition:** `duplicate` with `snapshot_committed = True`.
 - **Expected state mutation:** None.
-- **Expected non-mutation:** Checkpoint, canonical tables, and membership unchanged.
+- **Expected non-mutation:** Checkpoint and canonical tables unchanged.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Idempotent replay.
 - **Protected invariant:** Snapshot commit idempotency.

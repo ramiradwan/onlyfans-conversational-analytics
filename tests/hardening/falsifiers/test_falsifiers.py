@@ -391,12 +391,6 @@ def test_broken_atomic_commit_adapter() -> None:
                          AND agent_stream_id=? AND snapshot_id=?""",
                     (key.creator_account_id, str(key.agent_installation_id), str(key.agent_stream_id), str(snapshot_id)),
                 ).fetchone()[0],
-                "atomic_chat_membership": conn.execute(
-                    """SELECT COUNT(*) FROM stream_chat_membership
-                       WHERE creator_account_id=? AND agent_installation_id=?
-                         AND agent_stream_id=? AND chat_id='atomic'""",
-                    (key.creator_account_id, str(key.agent_installation_id), str(key.agent_stream_id)),
-                ).fetchone()[0],
             }
 
     assert durable_components(normal_repos, normal_key) == {
@@ -406,7 +400,6 @@ def test_broken_atomic_commit_adapter() -> None:
         "committed_snapshot_marker": 1,
         "upload_state": "committed",
         "staged_chat_records": 0,
-        "atomic_chat_membership": 1,
     }
 
     # The faulty adapter uses the same production setup and commands.  Only the
@@ -443,14 +436,12 @@ def test_broken_atomic_commit_adapter() -> None:
         "committed_snapshot_marker": 0,
         "upload_state": "staging",
         "staged_chat_records": 0,
-        "atomic_chat_membership": 0,
     }
     assert BrokenAtomicCommitAdapter.SPLIT_COMMIT_DIVERGENCES == (
         "canonical rows and account-head revision remain committed",
         "ingest checkpoint remains at the snapshot starting checkpoint",
         "committed_snapshots marker is absent",
         "snapshot_upload remains staging after staged-record cleanup",
-        "stream chat membership for the committed snapshot is absent",
     )
     with pytest.raises(OracleMismatchError, match="Stream checkpoint disagreement") as exc_info:
         assert_transition_oracle(

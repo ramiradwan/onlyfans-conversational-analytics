@@ -625,12 +625,9 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
     with database.transaction() as db:
         now = x.f.clock.now.isoformat()
         db.execute("INSERT INTO ingest_streams VALUES (?,'installation','stream',?)", (ACCOUNT, now))
-        db.execute("INSERT INTO stream_message_membership SELECT creator_account_id,'installation','stream',"
-                   "message_id,chat_id,1 FROM account_messages WHERE message_id='a1'")
         db.execute("INSERT INTO raw_ingest_events VALUES (?,'installation','stream','event',1,'passive',?,?,?,?)",
                    (ACCOUNT, now, 'fingerprint', json.dumps({'nested': [{'message_id': 'a1'}]}), now))
         assert db.execute("SELECT 1 FROM raw_ingest_events").fetchone()
-        assert db.execute("SELECT 1 FROM stream_message_membership WHERE message_id='a1'").fetchone()
     with x.f.stores.database.read() as db:
         source = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a1'").fetchone()[0]
         assert db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
@@ -652,7 +649,7 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
     def at_ack(*args):
         with database.read() as db:
             for table, field in (('account_messages', 'message_id'), ('archive_membership', 'message_id'),
-                                 ('stream_message_membership', 'message_id'), ('raw_event_references', 'scope_key')):
+                                 ('raw_event_references', 'scope_key')):
                 assert not db.execute(f"SELECT 1 FROM {table} WHERE {field}='a1'").fetchone()
             assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_id='event'").fetchone()
         with x.f.stores.database.read() as db:

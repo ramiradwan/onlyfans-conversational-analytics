@@ -114,7 +114,8 @@
         "0035_message_change_stamps.sql": "be5df3386c3c553ca65e76e217e222b57c6982cfa822d2a09e6b18f0f7acb900",
         "0036_message_observations.sql": "3a9cbeb6970e0a4d17d4c9f0810f198f6398e836db550babb688f7ecfa0ced93",
         "0037_inbox_coverage_counts.sql": "8e77dbcf9562f25523dbfbef62dc42c3a759d8f98974be3077d40e708ced1272",
-        "0038_storage_heads.sql": "5f1d89c34007dfe2f5560c3584ad07831c12c4907de68dfbbf8ce9719511c855"
+        "0038_storage_heads.sql": "5f1d89c34007dfe2f5560c3584ad07831c12c4907de68dfbbf8ce9719511c855",
+        "0039_stream_membership_removed.sql": "5f06ee9a0bc6c46ee835da3f446a484701f231d2c4e52616feb24eb361031e56"
       }
     },
     {

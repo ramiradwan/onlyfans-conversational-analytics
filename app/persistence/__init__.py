@@ -21,7 +21,6 @@ __all__ = [
     "MigrationRunner",
     "SQLiteAgentConfigRepository",
     "SQLiteCommandRepository",
-    "SQLiteIngestionRepository",
     "SchemaCompatibilityError",
     "create_canonical_repositories",
 ]
@@ -30,7 +29,6 @@ _FACTORY_NAMES = {"CanonicalRepositories", "create_canonical_repositories"}
 _REPOSITORY_NAMES = {
     "SQLiteAgentConfigRepository",
     "SQLiteCommandRepository",
-    "SQLiteIngestionRepository",
 }
 
 
