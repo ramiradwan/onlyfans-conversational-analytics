@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from functools import wraps
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
@@ -267,6 +268,72 @@ def _configure_connection_cipher(
 
 _CONNECTION_COUNTS: dict[Path, int] = {}
 _CONNECTION_COUNTS_LOCK = RLock()
+# Stores this process validated or admitted and has not seen damaged since.
+_SOUND: set[Path] = set()
+
+
+def mark_sound(path: Path) -> None:
+    _SOUND.add(path)
+
+
+def mark_damaged(path: Path) -> None:
+    _SOUND.discard(path)
+
+
+def sound_and_closed(path: Path) -> bool:
+    with _CONNECTION_COUNTS_LOCK:
+        return path in _SOUND and not _CONNECTION_COUNTS.get(path)
+
+
+# SQLITE_IOERR, SQLITE_CORRUPT and SQLITE_NOTADB primary result codes.
+_DAMAGE_CODES = (10, 11, 26)
+
+
+def note_damage(path: Path, error: BaseException | None) -> None:
+    """Withdraw a store from the sound set when an error or its cause reports damage."""
+    for _ in range(8):
+        if error is None:
+            return
+        code = getattr(error, "sqlite_errorcode", None)
+        if isinstance(error, sqlite3.DatabaseError) and code is not None and (code & 0xFF) in _DAMAGE_CODES:
+            mark_damaged(path)
+            return
+        error = error.__cause__ or error.__context__
+
+
+@contextmanager
+def observe_damage(path: Path):
+    """Withdraw a store from the sound set when a statement reports damage."""
+    try:
+        yield
+    except Exception as error:
+        note_damage(path, error)
+        raise
+
+
+def observing_damage(database_of):
+    """Observe damage reported inside a method. `database_of` maps its owner to the store."""
+    def decorate(method):
+        @wraps(method)
+        def observed(self, *args, **kwargs):
+            with observe_damage(database_of(self).path):
+                return method(self, *args, **kwargs)
+        return observed
+    return decorate
+
+
+def observing_damage_within(database_of):
+    """The same for a method that returns a context manager, across its whole block."""
+    def decorate(method):
+        @contextmanager
+        @wraps(method)
+        def observed(self, *args, **kwargs):
+            with observe_damage(database_of(self).path), method(self, *args, **kwargs) as value:
+                yield value
+        return observed
+    return decorate
+
+
 _LIFECYCLE_LOCKS: dict[Path, RLock] = {}
 _CONNECTION_TRANSITION_LOCKS: dict[Path, RLock] = {}
 _DEPENDENCY_AUTHORITY_LOCKS: dict[Path, RLock] = {}
@@ -547,10 +614,12 @@ class ProcessingConnections:
         slot = next((s for s in self._slots if s.database is database), None)
         if slot is None:
             raise SQLiteConfigurationError('Wrong processing store')
-        kept = slot.take()
+        with observe_damage(database.path):
+            kept = slot.take()
         failed = True
         try:
-            with (nullcontext(kept) if kept is not None else closing(slot.open_fresh())) as db:
+            with observe_damage(database.path), (
+                    nullcontext(kept) if kept is not None else closing(slot.open_fresh())) as db:
                 with database._transaction(db, immediate=immediate) if write else nullcontext():
                     slot.observe(db)
                     if database.store_name != 'projections':
@@ -774,16 +843,18 @@ class LocalSQLite:
     @contextmanager
     def _operation_connection(self):
         slot = self._update_slot.get()
-        db = slot.take() if slot is not None and slot.owner is current_thread() else None
+        with observe_damage(self.path):
+            db = slot.take() if slot is not None and slot.owner is current_thread() else None
         if db is None:
-            with closing(self.connect()) as fresh:
+            with observe_damage(self.path), closing(self.connect()) as fresh:
                 yield fresh
             return
         failed = True
         try:
-            yield db
-            if db.in_transaction:
-                db.rollback()
+            with observe_damage(self.path):
+                yield db
+                if db.in_transaction:
+                    db.rollback()
             failed = False
         finally:
             slot.release(failed)
@@ -828,11 +899,13 @@ class LocalSQLite:
     def read_snapshot(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
         dedicated = self.store_name == "auth" and (existing_only or self._update_slot.get() is None)
-        if dedicated:
-            owner = closing(self.connect(existing_only=existing_only, snapshot=True))
-        else:
-            owner = closing(self.connect(existing_only=True)) if existing_only else self._operation_connection()
-        with owner as connection:
+
+        def owner():
+            if dedicated:
+                return closing(self.connect(existing_only=existing_only, snapshot=True))
+            return closing(self.connect(existing_only=True)) if existing_only else self._operation_connection()
+
+        with observe_damage(self.path), owner() as connection:
             if not dedicated:
                 _require_query_only(connection)
             connection.execute("BEGIN")

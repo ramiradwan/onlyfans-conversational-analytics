@@ -16,7 +16,7 @@ from app.analytics.identity import CanonicalIdentity, canonical_identity
 from app.analytics.ownership import BuildOwner
 from app.analytics.opaque_refs import account_ref as analytics_account_ref
 from app.canonical.read_models import AccountReadModel
-from app.persistence.database import CanonicalSQLite
+from app.persistence.database import CanonicalSQLite, observing_damage
 
 
 ActivationState = Literal["reserved", "completed", "cancelled"]
@@ -458,6 +458,7 @@ class SQLiteProjectionActivationRepository:
             ):
                 raise ProjectionActivationConflict("publication epoch unavailable")
 
+    @observing_damage(lambda self: self.database)
     def prepare_publication_epoch_fence(
         self,
         publication_epoch: str,
@@ -505,6 +506,7 @@ class SQLiteProjectionActivationRepository:
             if connection is not None:
                 connection.close()
 
+    @observing_damage(lambda self: self.database)
     def revoke_publication_epoch(
         self,
         publication_epoch: str,

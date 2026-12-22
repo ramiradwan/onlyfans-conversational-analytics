@@ -92,7 +92,27 @@ impl Host {
         self.admitted.store(false, Ordering::SeqCst);
         let _ = self.actions.try_send(Action::Quit);
     }
+
+    /// Stop the service inside the one event a Windows session end delivers.
+    /// Returns whether the supervisor reported the stop within the limit.
+    pub fn quit_and_wait(&self, limit: Duration) -> bool {
+        if self.stopped.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.quit();
+        let deadline = Instant::now() + limit;
+        while !self.stopped.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
 }
+
+/// Windows allows five seconds for the answer to a session end.
+pub const SESSION_END_LIMIT: Duration = Duration::from_secs(4);
 
 fn unavailable(app: &AppHandle, state: &Host, document: &'static str) {
     state.admitted.store(false, Ordering::SeqCst);
@@ -479,6 +499,36 @@ mod tests {
             actions,
         };
         (state, receiver)
+    }
+
+    #[test]
+    fn session_end_waits_for_the_supervisor_and_never_past_its_limit() {
+        let (state, receiver) = startup_owner();
+        let state = Arc::new(state);
+        let supervisor = state.clone();
+        let stopping = std::thread::spawn(move || {
+            assert!(matches!(receiver.recv(), Ok(Action::Quit)));
+            std::thread::sleep(Duration::from_millis(200));
+            supervisor.stopped.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert!(state.quit_and_wait(Duration::from_secs(30)));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        stopping.join().unwrap();
+        assert!(SESSION_END_LIMIT < Duration::from_secs(5));
+
+        // A stopped service is not asked again.
+        state.quitting.store(false, Ordering::SeqCst);
+        assert!(state.quit_and_wait(Duration::ZERO));
+        assert!(!state.quitting.load(Ordering::SeqCst));
+
+        let (unanswered, _receiver) = startup_owner();
+        let started = Instant::now();
+        assert!(!unanswered.quit_and_wait(Duration::from_millis(300)));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(unanswered.quitting.load(Ordering::SeqCst));
     }
 
     #[test]

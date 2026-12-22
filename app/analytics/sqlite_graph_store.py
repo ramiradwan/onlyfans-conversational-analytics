@@ -34,6 +34,7 @@ from app.analytics.networkx_adapter import (
 )
 from app.analytics.ownership import BuildOwner
 from app.analytics.opaque_refs import validated_account_ref
+from app.persistence.database import note_damage, observing_damage, observing_damage_within
 from app.models.analytics import (
     GraphAlgorithmBounds,
     GraphCentralityResult,
@@ -1924,6 +1925,7 @@ class SQLiteGraphGenerationWriter:
             return min(0.25, max(0.01, self._lease_seconds / 2))
         return min(0.25, max(0.01, remaining / 2))
 
+    @observing_damage_within(lambda self: self.database)
     @contextmanager
     def lease_session(self):
         thread_id = threading.get_ident()
@@ -2049,6 +2051,7 @@ class SQLiteGraphGenerationWriter:
                     if stop.wait(retry_interval):
                         break
         except BaseException as error:
+            note_damage(self.database.path, error)
             with self._state_lock:
                 if not self._terminal_transition:
                     self._heartbeat_error = error
@@ -2077,6 +2080,7 @@ class SQLiteGraphGenerationWriter:
                 raise GraphStoreError("graph_generation_ownership_lost")
             raise GraphStoreError("graph_writer_invalid")
 
+    @observing_damage(lambda self: self.database)
     def refresh(self) -> None:
         self._check_heartbeat()
         connection = self.database.connect()
@@ -2277,6 +2281,7 @@ class SQLiteGraphGenerationWriter:
             self._valid = False
             self._lease_deadline_monotonic = None
 
+    @observing_damage_within(lambda self: self.database)
     @contextmanager
     def _owned_transaction(self):
         self._check_heartbeat()

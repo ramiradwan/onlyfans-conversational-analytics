@@ -22,6 +22,7 @@ from app.persistence.database import (
     LocalSQLite,
     ProjectionsSQLite,
     SQLiteFileChangedError,
+    observing_damage,
 )
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
@@ -1957,6 +1958,7 @@ class InboxSearch:
                 self.unread += unread
         return rows[-1][0] if len(rows) == 100 else None
 
+    @observing_damage(lambda self: self.owner.database)
     def page(self, query, unread, after, active):
         _, cut = self.owner._projection_authority(self.account, require_replay=True)
         query = query.strip(INBOX_SPACE).lower()
@@ -2745,6 +2747,7 @@ class ProjectionRepository:
                      AND (message_ids IS NOT NULL OR erase=1)""", (account_id, revision),
             )
 
+    @observing_damage(lambda self: self.canonical.database)
     def catch_up(self, account_id: str) -> dict[str, Any] | None:
         """Replay durable work into the inactive slot, then canonically activate it."""
         canonical_connection = self.canonical.database.connect()

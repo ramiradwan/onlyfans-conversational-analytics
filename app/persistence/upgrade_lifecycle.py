@@ -19,16 +19,18 @@ import shutil
 from typing import Callable
 from uuid import uuid4
 
-from app.persistence.database import CanonicalSQLite, LocalSQLite, canonical_validation_cache, open_encrypted_sqlite
+from app.persistence.database import (CanonicalSQLite, LocalSQLite, canonical_validation_cache,
+                                      open_encrypted_sqlite, sound_and_closed)
 from app.persistence.migrations import (MigrationRunner, SchemaInspection, SchemaCompatibilityError,
                                        admit_history, cancellable_sql, copy_with_progress, retained_files,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
-from app.persistence.private_files import (private_file_identity, reject_path_aliases,
+from app.persistence.private_files import (PrivateFileSecurityError, private_file_identity, reject_path_aliases,
     apply_private_file_security, apply_private_directory_security, file_sha256, sync_file, sync_directory)
-from app.security.local_data_key import (database_key, MASTER_KEY_FILENAME,
+from app.security.local_data_key import (database_key, LocalDataKeyError, MASTER_KEY_FILENAME,
                                         protect_local_secret, unprotect_local_secret)
 
 JOURNAL_FILENAME = ".ofca-upgrade-state.dpapi"
+NORMAL_CLOSE_FILENAME = ".ofca-normal-close.dpapi"
 CHECKPOINT_DIRECTORY = "upgrade-checkpoint"
 _MANIFEST = "checkpoint.dpapi"
 _MATERIAL = "material.dpapi"
@@ -88,6 +90,11 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
     read-only opening and requires the existing WAL index; missing-index
     recovery is explicit rather than creating files during admission. SQLite
     may update its existing scratch WAL index, but cannot mutate authority.
+
+    A read-only connection does not evaluate CHECK constraints, so this
+    inspection covers page authentication, structure, NOT NULL and foreign
+    keys. The read-write validation after a migration evaluates CHECK
+    constraints.
     """
     inspect = MigrationRunner.inspect_lineage if lineage_only else MigrationRunner.inspect
     result: dict[str, SchemaInspection] = {}
@@ -127,10 +134,74 @@ class RetainedHistoryCheck:
         admit_history(self.path, files)
 
 
-def _defer_history_checks(root, stores, inspections, should_cancel, checks):
+_HISTORY = _DATABASES - {"auth.sqlite3"}
+# The session and release each data root was admitted under in this process.
+_SESSION: dict[Path, dict] = {}
+
+
+def record_normal_close(root: Path) -> None:
+    """Record the history stores this session validated and leaves closed.
+
+    The next start of the same release admits a store that still matches its
+    record without the whole-file checks. A store with open connections, a
+    journal or observed damage gets no entry.
+    """
+    root = reject_path_aliases(root)
+    session = _SESSION.get(root)
+    if session is None:
+        return
+    closed = {}
+    for name in sorted(_HISTORY):
+        path = root / name
+        if path.is_file() and sound_and_closed(path):
+            database, journal = retained_files(path)
+            if journal is None:
+                closed[name] = list(database)
+    if closed:
+        _atomic_protected(root / NORMAL_CLOSE_FILENAME,
+                          {"schema": "ofca-normal-close/v1", **session, "stores": closed})
+
+
+def _begin_session(root: Path, release_id: str, writer_lock) -> dict:
+    """Start a session and return the record of the close it follows, if any.
+
+    The writer lock file carries the current session after its lock byte. The
+    new session is durable there before any history store opens, so a record
+    names the current session for one start only, whatever happens to its file.
+    """
+    _SESSION.pop(root, None)
+    handle = writer_lock._handle if writer_lock is not None else None
+    if handle is None:
+        return {}
+    handle.seek(1)
+    previous = handle.read().decode("ascii", "replace")
+    session = {"session": uuid4().hex, "release": hashlib.sha256(release_id.encode("utf-8")).hexdigest()}
+    handle.truncate(1)
+    handle.seek(0, os.SEEK_END)
+    handle.write(session["session"].encode("ascii"))
+    handle.flush()
+    os.fsync(handle.fileno())
+    _SESSION[root] = session
+    path = root / NORMAL_CLOSE_FILENAME
+    reject_path_aliases(path)
+    try:
+        value = _read_protected(path) if path.exists() else None
+    except (OSError, UpgradeRecoveryRequired, PrivateFileSecurityError, LocalDataKeyError):
+        value = None
+    if (not isinstance(value, dict) or value.get("schema") != "ofca-normal-close/v1" or len(previous) != 32
+            or (value.get("session"), value.get("release")) != (previous, session["release"])):
+        return {}
+    stores = value.get("stores")
+    return {name: stamp for name, stamp in stores.items() if name in _HISTORY} if isinstance(stores, dict) else {}
+
+
+def _defer_history_checks(root, stores, inspections, should_cancel, checks, closed):
     def validate(store, *, lineage_only=False):
         path = root / store.filename
         before = retained_files(path)
+        # An unchanged file without a journal is the file the recorded session closed.
+        # The entry counts for one inspection. A repeat after an error checks the whole file.
+        lineage_only = lineage_only or [list(before[0]), before[1]] == [closed.pop(store.filename, None), None]
         authentication = store.filename == "auth.sqlite3" and os.name == "nt"
         if authentication:
             from app.persistence.auth import remember_auth_validation, auth_snapshot_identity
@@ -505,7 +576,8 @@ def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
 
 
 def _remove_journal_temporaries(root: Path) -> None:
-    pattern = re.compile(r"^\." + re.escape(JOURNAL_FILENAME) + r"\.[0-9a-f]{32}\.tmp$")
+    pattern = re.compile(r"^\.(?:" + re.escape(JOURNAL_FILENAME) + "|" + re.escape(NORMAL_CLOSE_FILENAME)
+                         + r")\.[0-9a-f]{32}\.tmp$")
     for entry in root.iterdir():
         if pattern.fullmatch(entry.name):
             reject_path_aliases(entry)
@@ -520,10 +592,13 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
                             release_coordinate: dict | None = None,
                             should_cancel: Callable[[], bool] = lambda: False,
                             on_phase: Callable[[str], None] = lambda _: None,
-                            deferred_checks: dict[str, RetainedHistoryCheck] | None = None) -> bool:
+                            deferred_checks: dict[str, RetainedHistoryCheck] | None = None,
+                            writer_lock=None) -> bool:
     """Checkpoint, migrate forward and complete before the application graph.
 
-    Caller owns the process-lifetime root lease. No restore path is provided.
+    Caller owns the process-lifetime root lease. With that lease as
+    `writer_lock`, the start uses and the close writes the normal-close record.
+    No restore path is provided.
     At most one local checkpoint exists. Completion removes it before normal
     mutations, while an interrupted checkpoint is never subject to age pruning.
     """
@@ -538,6 +613,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
     reject_path_aliases(journal)
     reject_path_aliases(cohort)
     prior = _validate_metadata(_read_protected(journal), checkpoint=False) if journal.exists() else None
+    closed = _begin_session(root, release_id, writer_lock)
     defer = (deferred_checks is not None and not cohort.exists()
              and (prior is None or prior["phase"] == "complete"))
     inspections = inspect_existing_stores(root, stores, should_cancel=should_cancel, lineage_only=defer)
@@ -566,7 +642,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
             _purge_checkpoint(cohort, prior["files"], should_cancel=should_cancel)
             if not any(i.pending_versions for i in inspections.values()):
                 if defer:
-                    _defer_history_checks(root, stores, inspections, should_cancel, deferred_checks)
+                    _defer_history_checks(root, stores, inspections, should_cancel, deferred_checks, closed)
                 return False
             journal.unlink()
             sync_directory(root)
@@ -595,7 +671,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
     if prior is None and not pending_authority and not cohort.exists():
         if not any(i.pending_versions for i in inspections.values()):
             if defer:
-                _defer_history_checks(root, stores, inspections, should_cancel, deferred_checks)
+                _defer_history_checks(root, stores, inspections, should_cancel, deferred_checks, closed)
             return False
         _run_pending(root, stores, inspections, should_cancel, on_phase)
         on_phase("validating")

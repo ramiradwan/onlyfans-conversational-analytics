@@ -25,7 +25,7 @@ from app.analytics.sqlite_projection_store import (
     SQLiteAnalyticsProjectionStore,
     VerifiedProjectionOpenError,
 )
-from app.persistence.database import LocalSQLite, SQLiteConfigurationError, SQLiteFileChangedError
+from app.persistence.database import LocalSQLite, SQLiteConfigurationError, SQLiteFileChangedError, mark_damaged
 from app.persistence.migrations import MigrationFileChangedError, MigrationIntegrityError
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -256,6 +256,8 @@ class LazySQLiteAnalyticsProjectionStore:
                             raise ProjectionStorageUnavailable() from None
                     damaged = _requires_quarantine(error)
                     self._needs_recovery |= damaged
+                    if damaged:
+                        mark_damaged(self.path)
                     if recovering or attempt or not damaged:
                         if recovering or attempt:
                             self._record_recovery_failure_unlocked()
@@ -591,6 +593,8 @@ class LazySQLiteAnalyticsProjectionStore:
         self._store_identity = None
         self._open_failed = True
         self._needs_recovery |= quarantine
+        if quarantine:
+            mark_damaged(self.path)
         readiness_changed()
         if self._failure_notified:
             return None

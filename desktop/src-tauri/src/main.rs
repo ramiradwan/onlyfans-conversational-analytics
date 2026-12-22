@@ -293,6 +293,7 @@ fn main() {
     let Ok(_application_mutex) = windows::application_mutex() else {
         return;
     };
+    windows::end_session_before_children();
     let preparation = (|| {
         let executable = std::env::current_exe().map_err(|_| "invalid_installation")?;
         let image = executable
@@ -532,13 +533,19 @@ fn main() {
         })
         .build(context);
     if let Ok(application) = application {
-        application.run(move |_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        application.run(move |_app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 if !state.stopped.load(Ordering::SeqCst) {
                     api.prevent_exit();
                     state.quit();
                 }
             }
+            // A Windows session end arrives here with the service still running,
+            // and the process exits when this returns.
+            tauri::RunEvent::Exit => {
+                state.quit_and_wait(host::SESSION_END_LIMIT);
+            }
+            _ => {}
         });
     }
 }
