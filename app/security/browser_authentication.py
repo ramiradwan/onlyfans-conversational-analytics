@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import math
 import time
 from dataclasses import dataclass, field
@@ -23,7 +22,7 @@ from app.security.installation_continuation import (
     ExistingInstallationKey, _decode, _document, canonical_request, signing_reference,
 )
 from app.security.installation_key import verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 PROFILE = "urn:bridge-clean:browser-authentication-selection:v2"
 PROOF_PROFILE = "urn:bridge-clean:browser-authentication-selection-proof:v2"
@@ -54,18 +53,16 @@ class BrowserAuthenticationRefused(ValueError):
 
 class _Contract:
     def __init__(self) -> None:
-        root = resource_path("contracts")
-        verify_snapshot_integrity(root)
-        documents = [json.loads(path.read_text(encoding="utf-8"))
-                     for path in (root / "schemas").rglob("*.schema.json")]
+        snapshot = verified_snapshot(resource_path("contracts"))
+        documents = [snapshot.read_json(path)
+                     for path in snapshot.paths("schemas/", ".schema.json")]
         registry = Registry().with_resources(
             (value["$id"], Resource.from_contents(value)) for value in documents)
         self.validators = {
             value["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"):
             Draft202012Validator(value, registry=registry) for value in documents
             if "/schemas/browser-authentication-selection/v2/" in value["$id"]}
-        self.proof = json.loads(
-            (root / "profiles/browser-authentication-selection-proof/v2/profile.json").read_text("utf-8"))
+        self.proof = snapshot.read_json("profiles/browser-authentication-selection-proof/v2/profile.json")
 
     def validate(self, name: str, value: dict) -> dict:
         try:

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -26,7 +25,7 @@ from app.security.installation_continuation import (
     _P256_ORDER, _decode, _document, canonical_request, signing_reference,
 )
 from app.security.installation_key import verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 NAME = "installation-authority-recovery"
 PROFILE = "urn:bridge-clean:" + NAME + ":v1"
@@ -37,14 +36,13 @@ WITHDRAWALS = frozenset({"installation_revoked", "membership_removed", "approval
 
 @lru_cache(maxsize=1)
 def contract():
-    root = resource_path("contracts")
-    verify_snapshot_integrity(root)
-    documents = [json.loads(path.read_text("utf-8")) for path in (root / "schemas").rglob("*.schema.json")]
+    snapshot = verified_snapshot(resource_path("contracts"))
+    documents = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
     registry = Registry().with_resources((doc["$id"], Resource.from_contents(doc)) for doc in documents)
     validators = {doc["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"):
         Draft202012Validator(doc, registry=registry) for doc in documents if f"/schemas/{NAME}/v1/" in doc["$id"]}
-    return (validators, json.loads((root / f"profiles/{NAME}/v1/profile.json").read_text("utf-8")),
-        json.loads((root / f"profiles/{NAME}-proof/v1/profile.json").read_text("utf-8")))
+    return (validators, snapshot.read_json(f"profiles/{NAME}/v1/profile.json"),
+        snapshot.read_json(f"profiles/{NAME}-proof/v1/profile.json"))
 
 
 def validate(schema, value):

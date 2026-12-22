@@ -23,7 +23,7 @@ from app.security.installation_continuation import (
     _decode, _document, canonical_request, signing_reference, _P256_ORDER,
 )
 from app.security.installation_key import verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 INITIAL = "initial-handoff"
 REGISTERED = "registered-continuation"
@@ -40,16 +40,15 @@ class SourceReplacementRefused(ValueError):
 
 class _Contract:
     def __init__(self, kind):
-        root = resource_path("contracts")
-        verify_snapshot_integrity(root)
-        documents = [json.loads(path.read_text("utf-8")) for path in (root / "schemas").rglob("*.schema.json")]
+        snapshot = verified_snapshot(resource_path("contracts"))
+        documents = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
         registry = Registry().with_resources((item["$id"], Resource.from_contents(item)) for item in documents)
         self.validators = {
             item["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"): Draft202012Validator(item, registry=registry)
             for item in documents if f"/schemas/{kind}-replacement/v1/" in item["$id"]
         }
-        self.profile = json.loads((root / f"profiles/{kind}-replacement/v1/profile.json").read_text("utf-8"))
-        self.proof = json.loads((root / f"profiles/{kind}-replacement-proof/v1/profile.json").read_text("utf-8"))
+        self.profile = snapshot.read_json(f"profiles/{kind}-replacement/v1/profile.json")
+        self.proof = snapshot.read_json(f"profiles/{kind}-replacement-proof/v1/profile.json")
 
     def validate(self, name, value):
         try:

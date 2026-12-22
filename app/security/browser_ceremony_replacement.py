@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -17,7 +16,7 @@ from app.security.hosted_grants import HostedGrantUnavailable
 from app.security.initial_handoff import _require_proof_budget, timestamp
 from app.security.installation_continuation import _decode, _document, canonical_request, signing_reference
 from app.security.installation_key import verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 PROFILE = "urn:bridge-clean:browser-ceremony-replacement:v1"
 PROOF_PROFILE = "urn:bridge-clean:browser-ceremony-replacement-proof:v1"
@@ -36,17 +35,15 @@ REFUSAL_STATUS = {
 
 class _Contract:
     def __init__(self):
-        root = resource_path("contracts")
-        verify_snapshot_integrity(root)
-        schemas = [json.loads(path.read_text(encoding="utf-8")) for path in
-                   (root / "schemas").rglob("*.schema.json")]
+        snapshot = verified_snapshot(resource_path("contracts"))
+        schemas = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
         self.validators = {
             schema["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"):
             Draft202012Validator(schema, registry=registry) for schema in schemas
             if "/schemas/browser-ceremony-replacement/v1/" in schema["$id"]
         }
-        self.proof = json.loads((root / "profiles/browser-ceremony-replacement-proof/v1/profile.json").read_text("utf-8"))
+        self.proof = snapshot.read_json("profiles/browser-ceremony-replacement-proof/v1/profile.json")
 
     def validate(self, name, value):
         try:

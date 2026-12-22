@@ -20,7 +20,7 @@ from app.persistence.auth import InstallationKeyReference
 from app.security.hosted_grants import HostedGrantUnavailable, HostedTransport, require_hosted_origin
 from app.security.initial_handoff import _require_proof_budget, timestamp
 from app.security.installation_key import InstallationProof, verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 
 PROFILE = "urn:bridge-clean:installation-setup-continuation:v2"
@@ -129,17 +129,16 @@ def _document(raw: bytes, *, limit: int = MAX_RESPONSE_BYTES) -> dict:
 
 class _Contract:
     def __init__(self) -> None:
-        root = resource_path("contracts")
-        verify_snapshot_integrity(root)
-        directory = root / "schemas/installation-continuation/v2"
-        documents = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(directory.glob("*.schema.json"))]
-        documents.append(json.loads((root / "schemas/common/v1/definitions.schema.json").read_text(encoding="utf-8")))
+        snapshot = verified_snapshot(resource_path("contracts"))
+        documents = [snapshot.read_json(path) for path in
+                     snapshot.paths("schemas/installation-continuation/v2/", ".schema.json")]
+        documents.append(snapshot.read_json("schemas/common/v1/definitions.schema.json"))
         registry = Registry().with_resources((document["$id"], Resource.from_contents(document)) for document in documents)
         self.validators = {
             document["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"): Draft202012Validator(document, registry=registry)
             for document in documents[:-1]
         }
-        self.proof = json.loads((root / "profiles/installation-setup-continuation-proof-v2/profile.json").read_text(encoding="utf-8"))
+        self.proof = snapshot.read_json("profiles/installation-setup-continuation-proof-v2/profile.json")
 
     def validate(self, name: str, value: dict) -> dict:
         try:

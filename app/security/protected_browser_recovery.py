@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import time
 from datetime import datetime, timezone, timedelta
 from functools import lru_cache
@@ -24,7 +23,7 @@ from app.security.initial_handoff import _require_proof_budget, timestamp
 from app.security.installation_authority_recovery import PROFILE as RECOVERY_PROFILE, exact_request, scope_digest
 from app.security.installation_continuation import _P256_ORDER, _decode, _document, canonical_request, signing_reference
 from app.security.installation_key import verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 CEREMONY = "browser-ceremony"
 AUTHENTICATION = "browser-authentication-selection"
@@ -50,14 +49,13 @@ class ProtectedBrowserRefused(ValueError):
 class Contract:
     def __init__(self, family):
         version = CONFIG[family][0]
-        root = resource_path("contracts")
-        verify_snapshot_integrity(root)
-        documents = [json.loads(path.read_text("utf-8")) for path in (root / "schemas").rglob("*.schema.json")]
+        snapshot = verified_snapshot(resource_path("contracts"))
+        documents = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
         registry = Registry().with_resources((doc["$id"], Resource.from_contents(doc)) for doc in documents)
         self.validators = {doc["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"):
             Draft202012Validator(doc, registry=registry) for doc in documents if f"/schemas/{family}/{version}/" in doc["$id"]}
-        self.profile = json.loads((root / f"profiles/{family}/{version}/profile.json").read_text("utf-8"))
-        self.proof = json.loads((root / f"profiles/{family}-proof/{version}/profile.json").read_text("utf-8"))
+        self.profile = snapshot.read_json(f"profiles/{family}/{version}/profile.json")
+        self.proof = snapshot.read_json(f"profiles/{family}-proof/{version}/profile.json")
 
     def validate(self, schema, value):
         try:

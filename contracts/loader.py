@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -396,18 +399,105 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
     return manifest
 
 
+class VerifiedSnapshot:
+    """The contract files as one full check found them.
+
+    A read returns only bytes that match the digest and size that check
+    verified, and reads each file once. Files are named from the verified
+    manifest, never from the folder.
+    """
+
+    def __init__(self, root: Path, manifest: dict[str, Any]) -> None:
+        self.root = root
+        self.manifest = manifest
+        self._entries = {entry["path"]: entry for entry in manifest["files"]}
+        self._verified: dict[str, bytes] = {}
+
+    def paths(self, prefix: str = "", suffix: str = "") -> list[str]:
+        """Return the verified relative paths with this prefix and suffix, sorted."""
+
+        return [path for path in self._entries if path.startswith(prefix) and path.endswith(suffix)]
+
+    def read_bytes(self, relative: str) -> bytes:
+        if relative in self._verified:
+            return self._verified[relative]
+        entry = self._entries.get(relative)
+        if entry is None:
+            raise ContractsIntegrityError(f"not a vendored file: {relative}")
+        try:
+            data = (self.root / relative).read_bytes()
+        except OSError as exc:
+            raise ContractsIntegrityError(f"missing vendored file: {relative}") from exc
+        if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ContractsIntegrityError(f"digest mismatch: {relative}")
+        self._verified[relative] = data
+        return data
+
+    def read_json(self, relative: str) -> Any:
+        return json.loads(self.read_bytes(relative))
+
+
+class _SharedCheck:
+    def __init__(self) -> None:
+        self.open = True
+        self.snapshots: dict[Path, VerifiedSnapshot] = {}
+
+
+_shared_check: ContextVar[_SharedCheck | None] = ContextVar("contract_snapshot_shared_check", default=None)
+
+
+@contextmanager
+def one_snapshot_check() -> Iterator[None]:
+    """Share one full check per contract root among the calls made inside this block.
+
+    The share ends with the block, also for a context copied while it was open.
+    """
+
+    current = _shared_check.get()
+    if current is not None and current.open:
+        yield
+        return
+    shared = _SharedCheck()
+    token = _shared_check.set(shared)
+    try:
+        yield
+    finally:
+        shared.open = False
+        shared.snapshots.clear()
+        _shared_check.reset(token)
+
+
+def verified_snapshot(root: Path | None = None) -> VerifiedSnapshot:
+    """Run the full check and return its files for verified reads.
+
+    Inside one_snapshot_check the first call checks and later calls reuse it.
+    """
+
+    contract_root = _contracts_root(root)
+    shared = _shared_check.get()
+    if shared is None or not shared.open:
+        return VerifiedSnapshot(contract_root, verify_snapshot_integrity(contract_root))
+    snapshot = shared.snapshots.get(contract_root)
+    if snapshot is None:
+        snapshot = VerifiedSnapshot(contract_root, verify_snapshot_integrity(contract_root))
+        shared.snapshots[contract_root] = snapshot
+    return snapshot
+
+
 def load_trust_set(path: str | os.PathLike[str], *, environment: str = "production") -> dict[str, Any]:
     """Load a pinned trust set, refusing non-production material in production."""
 
-    verify_snapshot_integrity()
-    candidate = (manifest_root := _contracts_root()) / Path(path)
+    snapshot = verified_snapshot()
+    candidate = snapshot.root / Path(path)
     try:
-        candidate.relative_to(manifest_root)
+        relative = candidate.relative_to(snapshot.root).as_posix()
     except ValueError as exc:
         raise ContractsIntegrityError(f"trust-set path escapes contracts: {path}") from exc
     if candidate.name != "trust-set.json":
         raise ContractsIntegrityError(f"not a trust set: {path}")
-    trust_set = _read_json(candidate)
+    trust_set = snapshot.read_json(relative)
+    if not isinstance(trust_set, dict):
+        raise ContractsIntegrityError(f"invalid trust set shape: {path}")
     if environment != "development" and trust_set.get("production_usable") is not True:
         raise ContractsIntegrityError(f"trust set is not production usable: {path}")
     if not isinstance(trust_set.get("profile"), str) or not isinstance(trust_set.get("keys"), list):
