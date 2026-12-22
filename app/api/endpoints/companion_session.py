@@ -6,7 +6,6 @@ import asyncio
 import threading
 import re
 from contextlib import suppress
-from importlib import import_module
 from uuid import UUID
 
 from fastapi import WebSocket
@@ -39,6 +38,12 @@ def session_authority():
     return CompanionSessionAuthority(
         SQLiteAuthenticationStore(settings.auth_database_path)
     )
+
+
+def _signing_parameter_owner():
+    import app.services.signing_parameters as owner
+
+    return owner
 
 
 _BACKGROUND = set()
@@ -147,7 +152,7 @@ class SessionRPC:
         owner = None
         if startup is None:
             with suppress(ImportError):
-                owner = await asyncio.to_thread(import_module, "app.services.signing_parameters")
+                owner = await asyncio.to_thread(_signing_parameter_owner)
         elif not startup.cancelled():
             # Leave room for resolution and the authority recheck within dispatch.
             with suppress(TimeoutError):

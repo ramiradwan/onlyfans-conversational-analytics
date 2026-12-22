@@ -341,9 +341,15 @@ async def _check_retained_store(name: str):
         await asyncio.to_thread(check)
 
 
+def _signing_parameter_owner():
+    import app.services.signing_parameters as owner
+
+    return owner
+
+
 async def _start_signing_parameter_service():
     try:
-        owner = await asyncio.to_thread(import_module, "app.services.signing_parameters")
+        owner = await asyncio.to_thread(_signing_parameter_owner)
         await owner.start_signing_parameters(_capability_license_store)
         return owner
     except Exception:
