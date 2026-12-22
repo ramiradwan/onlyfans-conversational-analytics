@@ -15,7 +15,7 @@ from referencing import Registry, Resource
 
 from app.core.resource_paths import resource_path
 from app.security.hosted_grants import TransportResponse
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 PROFILE = "urn:bridge-clean:capability-license-delivery-recovery:v1"
 PROOF_PROFILE = "urn:bridge-clean:capability-license-delivery-recovery-proof:v1"
@@ -80,9 +80,8 @@ def decode(raw: bytes, *, limit: int = 4096) -> dict:
 
 @lru_cache(maxsize=1)
 def _validators():
-    root = resource_path("contracts")
-    verify_snapshot_integrity(root)
-    documents = [json.loads(path.read_text("utf-8")) for path in (root / "schemas").rglob("*.schema.json")]
+    snapshot = verified_snapshot(resource_path("contracts"))
+    documents = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
     registry = Registry().with_resources((item["$id"], Resource.from_contents(item)) for item in documents)
     prefix = "capability-license-delivery-recovery-"
     return {item["$id"].rsplit("/", 1)[-1].removeprefix(prefix).removesuffix(".schema.json"):

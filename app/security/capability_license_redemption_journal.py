@@ -14,7 +14,7 @@ from referencing import Registry, Resource
 from app.core.resource_paths import resource_path
 from app.persistence.database import AuthSQLite
 from app.security.hosted_grants import TransportResponse
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 
 class RedemptionJournalError(RuntimeError):
@@ -52,9 +52,8 @@ class PendingRedemption:
 
 @lru_cache(maxsize=1)
 def _error_validator():
-    root = resource_path("contracts")
-    verify_snapshot_integrity(root)
-    documents = [json.loads((root / "schemas/common/v1" / name).read_text("utf-8"))
+    snapshot = verified_snapshot(resource_path("contracts"))
+    documents = [snapshot.read_json(f"schemas/common/v1/{name}")
         for name in ("definitions.schema.json", "error.schema.json")]
     registry = Registry().with_resources((item["$id"], Resource.from_contents(item)) for item in documents)
     return Draft202012Validator(documents[1], registry=registry)

@@ -364,25 +364,9 @@ def test_composed_fresh_native_admission_keeps_extension_journey(tmp_path, monke
 @pytest.mark.parametrize("stage", ["setup", "runtime"])
 @pytest.mark.parametrize("hosted", [False, True])
 def test_boot_roots_share_owned_setup_services_and_close_once(tmp_path, monkeypatch, stage, hosted):
-    from fastapi import FastAPI
-    from app.core.customer_release import CustomerReleaseConfig
     from app.onboarding.runtime import RuntimeSetupOwner
     from app.provisioning.desktop_onboarding import ProvisioningSetupOwner
-    release = CustomerReleaseConfig(
-        "https://provider.example.test/public/onboarding/setup" if hosted else "",
-        "https://provider.example.test" if hosted else "",
-        ("google", "default"))
-    if stage == "setup":
-        monkeypatch.setenv(packaged_entry.PROVISIONING_HANDOFF_ENVIRONMENT_VARIABLE, "t" * 32)
-        monkeypatch.setattr(packaged_entry, "load_customer_release_config", lambda: release)
-        application = packaged_entry.select_brain_application(tmp_path)
-    else:
-        from app.api.endpoints import desktop_onboarding
-        monkeypatch.setattr(desktop_onboarding, "settings", types.SimpleNamespace(
-            auth_database_path=str(tmp_path / "auth.sqlite3"), extension_id=""))
-        monkeypatch.setattr(desktop_onboarding, "load_customer_release_config", lambda: release)
-        application = FastAPI()
-        desktop_onboarding.configure_desktop_setup(application, launcher_token="t" * 32)
+    application = _start_root(stage, tmp_path, monkeypatch, hosted=hosted)
     core = application.state.desktop_setup_core
     assert core.admissions.stage == stage
     assert core.tasks.admissions is core.admissions
@@ -425,6 +409,214 @@ def test_boot_roots_share_owned_setup_services_and_close_once(tmp_path, monkeypa
     assert all(stop.await_count == 1 for stop in stopped)
     assert core.coordinator._closed and not core.coordinator._workers
     assert core.admissions.authentication.installation_key_reference() is None
+
+
+# The contract families a hosted runtime start builds. Each keeps its documents for the process.
+_HOSTED_START_FAMILIES = (
+    ("activation_reconciliation", "_contract"), ("activation_review_replacement", "contract"),
+    ("browser_authentication", "_contract"), ("browser_ceremony", "_contract"),
+    ("browser_ceremony_replacement", "_contract"), ("desktop_decision", "_contract"),
+    ("initial_handoff", "_validators"), ("installation_continuation", "_contract"),
+    ("source_replacement", "_contract"),
+)
+
+
+def _cold_contract_families():
+    import importlib
+    families = [getattr(importlib.import_module("app.security." + module), name)
+                for module, name in _HOSTED_START_FAMILIES]
+    for family in families:
+        family.cache_clear()
+    return families
+
+
+def _start_root(stage, directory, monkeypatch, *, hosted=True):
+    """Compose one boot root as its process does, with or without a configured Provider."""
+    from fastapi import FastAPI
+    from app.core.customer_release import CustomerReleaseConfig
+    release = CustomerReleaseConfig(
+        "https://provider.example.test/public/onboarding/setup" if hosted else "",
+        "https://provider.example.test" if hosted else "",
+        ("google", "default"))
+    if stage == "setup":
+        monkeypatch.setenv(packaged_entry.PROVISIONING_HANDOFF_ENVIRONMENT_VARIABLE, "t" * 32)
+        monkeypatch.setattr(packaged_entry, "load_customer_release_config", lambda: release)
+        return packaged_entry.select_brain_application(directory)
+    from app.api.endpoints import desktop_onboarding
+    monkeypatch.setattr(desktop_onboarding, "settings", types.SimpleNamespace(
+        auth_database_path=str(directory / "auth.sqlite3"), extension_id=""))
+    monkeypatch.setattr(desktop_onboarding, "load_customer_release_config", lambda: release)
+    application = FastAPI()
+    desktop_onboarding.configure_desktop_setup(application, launcher_token="t" * 32)
+    return application
+
+
+def _close_root(application):
+    core = application.state.desktop_setup_core
+    async def close():
+        core.coordinator.start()
+        await core.close()
+    asyncio.run(close())
+
+
+def _same_length_change(data):
+    """Other bytes of the same size, so that only the digest tells them apart."""
+    return data[:-1] + bytes([data[-1] ^ 1])
+
+
+def _after_each_full_check(monkeypatch, action):
+    from contracts import loader
+    full_check = loader.verify_manifest
+
+    def checked(root=None):
+        manifest = full_check(root)
+        action()
+        return manifest
+    monkeypatch.setattr(loader, "verify_manifest", checked)
+
+
+@pytest.mark.parametrize("stage", ["setup", "runtime"])
+def test_hosted_start_checks_the_contract_snapshot_once(tmp_path, monkeypatch, stage):
+    families = _cold_contract_families()
+    checks = []
+    _after_each_full_check(monkeypatch, lambda: checks.append(True))
+    application = _start_root(stage, tmp_path, monkeypatch)
+    assert len(checks) == 1
+    built = sum(family.cache_info().currsize for family in families)
+    # Source replacement keeps one entry per kind, and only the runtime root builds activation.
+    assert built == (len(families) + 1 if stage == "runtime" else len(families) - 1)
+    _close_root(application)
+
+
+@pytest.fixture(scope="module")
+def contract_copy(tmp_path_factory):
+    """One copy of the contract snapshot for the tests that change its files and restore them."""
+    import shutil
+    snapshot = (tmp_path_factory.mktemp("snapshot") / "contracts").resolve()
+    shutil.copytree(PRODUCT_ROOT / "contracts", snapshot, ignore=shutil.ignore_patterns("__pycache__"))
+    return snapshot
+
+
+def test_hosted_start_stops_on_a_contract_file_that_differs_from_the_pin(tmp_path, monkeypatch, contract_copy):
+    from contracts import loader
+    from contracts.loader import ContractsIntegrityError
+    snapshot = contract_copy
+    monkeypatch.setattr(loader, "_contracts_root", lambda root=None: snapshot)
+    # No client reads these three. The decision proof profile is read by the third client built.
+    changed = snapshot / "grant-profile-v1/creator_account_binding/valid-current/payload.json"
+    missing = snapshot / "permit-consumption/duplicate-reservation.expected.json"
+    added = snapshot / "permit-consumption/added.json"
+    read_later = snapshot / "profiles/desktop-decision-proof/v1/profile.json"
+    original = {path: path.read_bytes() for path in (changed, missing, read_later)}
+
+    def refused(name, refusal):
+        _cold_contract_families()
+        (tmp_path / name).mkdir()
+        try:
+            with pytest.raises(ContractsIntegrityError, match=refusal):
+                _start_root("runtime", tmp_path / name, monkeypatch)
+        finally:
+            for path, data in original.items():
+                path.write_bytes(data)
+            added.unlink(missing_ok=True)
+
+    changed.write_bytes(_same_length_change(original[changed]))
+    refused("changed", "digest mismatch: grant-profile-v1/creator_account_binding/valid-current/payload.json")
+    missing.unlink()
+    refused("missing", "missing vendored file: permit-consumption/duplicate-reservation.expected.json")
+    added.write_bytes(b"{}")
+    refused("added", "selected export does not match manifest: permit-consumption/added.json")
+    # Changed while the start runs, after a check found the file intact.
+    with monkeypatch.context() as patch:
+        _after_each_full_check(patch, lambda: read_later.write_bytes(_same_length_change(original[read_later])))
+        refused("changed-later", "digest mismatch: profiles/desktop-decision-proof/v1/profile.json")
+    # The same process composes again after its refusals, with a full check of its own. The two
+    # families the last refused start built before it stopped are still kept.
+    from app.security import browser_ceremony, browser_ceremony_replacement
+    assert browser_ceremony._contract.cache_info().currsize == 1
+    assert browser_ceremony_replacement._contract.cache_info().currsize == 1
+    checks = []
+    _after_each_full_check(monkeypatch, lambda: checks.append(True))
+    (tmp_path / "repeated").mkdir()
+    _close_root(_start_root("runtime", tmp_path / "repeated", monkeypatch))
+    assert len(checks) == 1
+    _cold_contract_families()
+
+
+# The first two clients have read every schema when the third is built. No client reads the payload.
+_READ_BEFORE = "schemas/common/v1/definitions.schema.json"
+_NEVER_READ = "grant-profile-v1/creator_account_binding/valid-current/payload.json"
+
+
+def _compose_while_changing(stage, snapshot, relative, directory, monkeypatch):
+    """Compose the root on the copy, changing the file between its second and third client."""
+    from app.onboarding import composition
+    from contracts import loader
+    monkeypatch.setattr(loader, "_contracts_root", lambda root=None: snapshot)
+    original = (snapshot / relative).read_bytes()
+    build = composition.DesktopDecisionClient
+
+    def change_then_build(*arguments, **options):
+        (snapshot / relative).write_bytes(_same_length_change(original))
+        return build(*arguments, **options)
+    _cold_contract_families()
+    checks = []
+    with monkeypatch.context() as patch:
+        _after_each_full_check(patch, lambda: checks.append(True))
+        patch.setattr(composition, "DesktopDecisionClient", change_then_build)
+        application = _start_root(stage, directory, monkeypatch)
+    assert len(checks) == 1
+    return application, lambda: (snapshot / relative).write_bytes(original)
+
+
+@pytest.mark.parametrize("relative", [_READ_BEFORE, _NEVER_READ])
+def test_pinned_signing_trust_refuses_after_a_contract_file_changed_during_the_runtime_composition(
+        tmp_path, monkeypatch, contract_copy, relative):
+    """One activation condition, the one that checks the snapshot. No store or key provider is
+    supplied, so the activation as a whole stays refused and only this condition is read."""
+    from datetime import datetime, timezone
+    from app.security.activation_gate import (
+        PINNED_SIGNING_TRUST, ActivationInputs, RuntimeConfiguration, evaluate_activation)
+
+    def pinned_signing_trust():
+        """The condition's outcome as a production runtime start evaluates it after its composition."""
+        decision = evaluate_activation(ActivationInputs(
+            configuration=RuntimeConfiguration(
+                environment="production", deployable=True, websocket_auth_mode="local_session",
+                websocket_bind_host="127.0.0.1", bridge_origin="http://bridge.localhost:17871",
+                identity_binding_source="verified_grants", principal_id="principal-fixture-001"),
+            store=None, key_provider=None, now=datetime.now(timezone.utc)))
+        assert decision.production and not decision.activated
+        return next(outcome for outcome in decision.outcomes if outcome.condition == PINNED_SIGNING_TRUST)
+
+    application, restore = _compose_while_changing("runtime", contract_copy, relative, tmp_path, monkeypatch)
+    try:
+        refusal = pinned_signing_trust()
+        assert not refusal.satisfied
+        assert refusal.detail == f"pinned trust set is unusable: digest mismatch: {relative}"
+    finally:
+        restore()
+    assert pinned_signing_trust().satisfied
+    _close_root(application)
+    _cold_contract_families()
+
+
+def test_grant_client_built_after_a_setup_composition_checks_the_snapshot_again(
+        tmp_path, monkeypatch, contract_copy):
+    from app.security.hosted_grants import HostedGrantClient
+    from contracts.loader import ContractsIntegrityError
+    # The setup root evaluates no activation. Its next full check is the next trust set load.
+    application, restore = _compose_while_changing("setup", contract_copy, _NEVER_READ, tmp_path, monkeypatch)
+    core = application.state.desktop_setup_core
+    parts = (core.ceremonies.client.transport, core.recovery.key, core.admissions.authentication)
+    try:
+        with pytest.raises(ContractsIntegrityError, match=f"digest mismatch: {_NEVER_READ}"):
+            HostedGrantClient(*parts)
+    finally:
+        restore()
+    HostedGrantClient(*parts)
+    _close_root(application)
+    _cold_contract_families()
 
 
 def test_setup_core_shutdown_survives_cancelled_waiter(tmp_path):

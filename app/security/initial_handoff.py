@@ -21,7 +21,7 @@ from referencing import Registry, Resource
 from app.core.resource_paths import resource_path
 from app.onboarding import timing
 from app.security.installation_key import InstallationKeyReference, InstallationKeyUnavailable, verify_installation_proof
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import verified_snapshot
 
 from app.security.hosted_grants import (
     HostedFailureStage, HostedGrantUnavailable, HostedTransport, HostedTransportFailure, InstallationProofAuthority,
@@ -39,10 +39,9 @@ _B64 = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 
 @lru_cache(maxsize=1)
 def _validators():
-    root = resource_path("contracts")
-    verify_snapshot_integrity(root)
-    documents = [json.loads(path.read_text(encoding="utf-8"))
-                 for path in (root / "schemas").rglob("*.schema.json")]
+    snapshot = verified_snapshot(resource_path("contracts"))
+    documents = [snapshot.read_json(path)
+                 for path in snapshot.paths("schemas/", ".schema.json")]
     registry = Registry().with_resources((value["$id"], Resource.from_contents(value)) for value in documents)
     return {value["$id"].rsplit("/", 1)[-1].removesuffix(".schema.json"):
             Draft202012Validator(value, registry=registry) for value in documents

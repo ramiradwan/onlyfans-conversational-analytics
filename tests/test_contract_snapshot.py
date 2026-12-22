@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import shutil
@@ -29,9 +30,12 @@ from tools.regenerate_contract_snapshot import (
     selected_pairing_profile,
     selected_progress_profile,
 )
+from contracts import loader
 from contracts.loader import (
     ContractsIntegrityError,
     load_trust_set,
+    one_snapshot_check,
+    verified_snapshot,
     verify_manifest,
     verify_snapshot_integrity,
 )
@@ -833,3 +837,175 @@ def test_additive_family_trust_pin_tampering_fails_closed(
     pin_path.write_text(json.dumps(pin, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with pytest.raises(ContractsIntegrityError):
         verify_snapshot_integrity(snapshot)
+
+
+def _same_length_change(data: bytes) -> bytes:
+    """Other bytes of the same size, so that only the digest tells them apart."""
+    return data[:-1] + bytes([data[-1] ^ 1])
+
+
+def _count_full_checks(monkeypatch) -> list[Path]:
+    checked: list[Path] = []
+    full_check = loader.verify_manifest
+
+    def counted(root=None):
+        checked.append(root)
+        return full_check(root)
+
+    monkeypatch.setattr(loader, "verify_manifest", counted)
+    return checked
+
+
+@pytest.mark.contract_integrity
+def test_shared_check_runs_once_and_ends_with_its_block(monkeypatch) -> None:
+    checked = _count_full_checks(monkeypatch)
+    relative = "production/grant-profile-v1/trust-set.json"
+
+    with one_snapshot_check():
+        first = verified_snapshot(ROOT)
+        with one_snapshot_check():
+            assert verified_snapshot(ROOT) is first
+        assert verified_snapshot() is first
+        assert load_trust_set(relative) == json.loads((ROOT / relative).read_bytes())
+        copied = contextvars.copy_context()
+        assert len(checked) == 1
+
+    assert verified_snapshot(ROOT) is not first
+    assert len(checked) == 2
+    load_trust_set(relative)
+    assert len(checked) == 3
+    # A context copied inside the block still holds its share. Each call there checks.
+    in_copy = [copied.run(verified_snapshot, ROOT), copied.run(verified_snapshot, ROOT)]
+    assert first is not in_copy[0] and first is not in_copy[1] and in_copy[0] is not in_copy[1]
+    assert len(checked) == 5
+
+
+@pytest.mark.contract_integrity
+def test_shared_check_refuses_changed_missing_and_added_files(tmp_path: Path, monkeypatch) -> None:
+    snapshot = tmp_path / "contracts"
+    shutil.copytree(ROOT, snapshot, ignore=shutil.ignore_patterns("__pycache__"))
+    changed = "schemas/common/v1/definitions.schema.json"
+    missing = "profiles/desktop-decision-proof/v1/profile.json"
+    added = "schemas/common/v1/added.schema.json"
+    original = {name: (snapshot / name).read_bytes() for name in (changed, missing)}
+
+    def change() -> None:
+        (snapshot / changed).write_bytes(_same_length_change(original[changed]))
+
+    def remove() -> None:
+        (snapshot / missing).unlink()
+
+    def add() -> None:
+        (snapshot / added).write_bytes(original[changed])
+
+    def restore() -> None:
+        for name, data in original.items():
+            (snapshot / name).write_bytes(data)
+        (snapshot / added).unlink(missing_ok=True)
+
+    checked = _count_full_checks(monkeypatch)
+    with one_snapshot_check():
+        # Present before the check: the full check refuses each, and a refusal is not kept.
+        for mutate, refusal in (
+            (change, f"digest mismatch: {changed}"),
+            (remove, f"missing vendored file: {missing}"),
+            (add, f"selected export does not match manifest: {added}"),
+        ):
+            mutate()
+            with pytest.raises(ContractsIntegrityError, match=refusal):
+                verified_snapshot(snapshot)
+            restore()
+        assert len(checked) == 3
+        shared = verified_snapshot(snapshot)
+        assert len(checked) == 4
+
+        # Made after the check: the read refuses, and an added file is never named.
+        change()
+        remove()
+        add()
+        assert verified_snapshot(snapshot) is shared and len(checked) == 4
+        with pytest.raises(ContractsIntegrityError, match=f"digest mismatch: {changed}"):
+            shared.read_bytes(changed)
+        with pytest.raises(ContractsIntegrityError, match=f"missing vendored file: {missing}"):
+            shared.read_json(missing)
+        with pytest.raises(ContractsIntegrityError, match=f"not a vendored file: {added}"):
+            shared.read_bytes(added)
+        assert added not in shared.paths("schemas/", ".schema.json")
+        assert len(shared.paths("schemas/", ".schema.json")) == len(list((ROOT / "schemas").rglob("*.schema.json")))
+
+        # A file read while it matched stays the verified bytes.
+        restore()
+        assert shared.read_bytes(changed) == original[changed]
+        change()
+        assert shared.read_bytes(changed) == original[changed]
+
+    with pytest.raises(ContractsIntegrityError, match=f"digest mismatch: {changed}"):
+        verified_snapshot(snapshot)
+
+
+@pytest.mark.contract_integrity
+def test_every_load_outside_a_block_is_a_full_check(monkeypatch) -> None:
+    checked = _count_full_checks(monkeypatch)
+    relative = "production/grant-profile-v1/trust-set.json"
+
+    for expected in (1, 2, 3):
+        load_trust_set(relative)
+        assert len(checked) == expected
+    assert verified_snapshot(ROOT) is not verified_snapshot(ROOT)
+    assert len(checked) == 5
+
+
+@pytest.mark.contract_integrity
+def test_a_block_left_by_an_exception_shares_nothing_with_the_next(monkeypatch) -> None:
+    checked = _count_full_checks(monkeypatch)
+    seen = []
+
+    @one_snapshot_check()
+    def compose(fail: bool) -> None:
+        seen.append(verified_snapshot(ROOT))
+        assert verified_snapshot(ROOT) is seen[-1]
+        if fail:
+            raise RuntimeError("composition failed")
+
+    with pytest.raises(RuntimeError, match="composition failed"):
+        compose(fail=True)
+    assert len(checked) == 1
+    compose(fail=False)
+    assert len(checked) == 2 and seen[0] is not seen[1]
+    assert verified_snapshot(ROOT) not in seen
+    assert len(checked) == 3
+
+
+@pytest.mark.contract_integrity
+def test_shared_check_keeps_roots_apart_and_compares_trust_set_bytes(tmp_path: Path, monkeypatch) -> None:
+    snapshot = (tmp_path / "contracts").resolve()
+    shutil.copytree(ROOT, snapshot, ignore=shutil.ignore_patterns("__pycache__"))
+    checked = _count_full_checks(monkeypatch)
+
+    with one_snapshot_check():
+        bundled, copied = verified_snapshot(ROOT), verified_snapshot(snapshot)
+        assert verified_snapshot(ROOT) is bundled and verified_snapshot(snapshot) is copied
+        assert (bundled.root, copied.root) == (ROOT, snapshot)
+        assert checked == [ROOT, snapshot]
+
+    relative = "production/grant-profile-v1/trust-set.json"
+    original = (snapshot / relative).read_bytes()
+    monkeypatch.setattr(loader, "_contracts_root", lambda root=None: snapshot)
+    with one_snapshot_check():
+        # The shared check finds the trust set intact. It changes before its first read.
+        verified_snapshot()
+        (snapshot / relative).write_bytes(_same_length_change(original))
+        with pytest.raises(ContractsIntegrityError, match=f"digest mismatch: {relative}"):
+            load_trust_set(relative)
+        assert len(checked) == 3
+    with pytest.raises(ContractsIntegrityError, match=f"digest mismatch: {relative}"):
+        load_trust_set(relative)
+    assert len(checked) == 4
+
+
+@pytest.mark.contract_integrity
+def test_trust_set_load_reads_only_verified_bytes() -> None:
+    with pytest.raises(ContractsIntegrityError, match="not a vendored file"):
+        load_trust_set("production/../production/grant-profile-v1/trust-set.json")
+    with pytest.raises(ContractsIntegrityError, match="not a vendored file: trust-set.json"):
+        load_trust_set("trust-set.json")

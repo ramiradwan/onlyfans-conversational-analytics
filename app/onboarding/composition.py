@@ -30,6 +30,7 @@ from app.security.browser_ceremony_replacement import BrowserCeremonyReplacement
 from app.security.browser_ceremony_wait import BrowserCeremonyWaitClient
 from app.security.desktop_decision import DesktopDecisionClient
 from app.security.source_replacement import SourceReplacementClient, INITIAL, REGISTERED
+from contracts.loader import one_snapshot_check
 
 SIGN_IN_KEEPALIVE_SECONDS = 60.0
 
@@ -68,10 +69,14 @@ class DesktopSetupCore:
                     await self.ceremonies.stop()
 
 
+@one_snapshot_check()
 def build_desktop_setup(*, store, stage, extension_id, hosted_origin, authentication_providers,
                         finalize, completion_ready, completed=lambda: None, adapt_owner=None,
                         protected_recovery_enabled=False, account_passkey_release=None):
-    """Construct common services; the runtime root supplies its authority adapter."""
+    """Construct common services; the runtime root supplies its authority adapter.
+
+    The clients built here, also by adapt_owner, share one check of the contract snapshot.
+    """
     if (stage == "runtime") != (adapt_owner is not None):
         raise ValueError("Runtime setup requires its authority adapter")
     if type(protected_recovery_enabled) is not bool or protected_recovery_enabled and not hosted_origin:

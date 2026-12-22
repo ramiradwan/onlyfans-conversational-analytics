@@ -148,12 +148,10 @@ def _bootstrap_v3_validators():
     from jsonschema import Draft202012Validator
     from referencing import Registry, Resource
     from app.core.resource_paths import resource_path
-    from contracts.loader import verify_snapshot_integrity
+    from contracts.loader import verified_snapshot
 
-    root = resource_path("contracts")
-    verify_snapshot_integrity(root)
-    documents = [json.loads(path.read_text(encoding="utf-8")) for path in
-                 (root / "schemas").rglob("*.schema.json")]
+    snapshot = verified_snapshot(resource_path("contracts"))
+    documents = [snapshot.read_json(path) for path in snapshot.paths("schemas/", ".schema.json")]
     registry = Registry().with_resources((document["$id"], Resource.from_contents(document))
                                         for document in documents)
     return {
