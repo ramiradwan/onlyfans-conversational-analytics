@@ -83,11 +83,6 @@ class _TransportReference:
         manager = bridge_store.value
         return manager.bridges if manager is not None else {}
 
-    def notify_companion_changed(self, account_id: str, *, delay_seconds: float = 0.0) -> None:
-        manager = bridge_store.value
-        if manager is not None:
-            manager.notify_companion_changed(account_id, delay_seconds=delay_seconds)
-
     def __getattr__(self, name):
         return getattr(bridge_store.require(), name)
 

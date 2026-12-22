@@ -179,3 +179,100 @@ it.each([401, 403, 404, 409, 503])('preserves a stalled preview HTTP failure %i'
     expect(await read).toMatchObject({ status });
   } finally { vi.useRealTimers(); }
 });
+
+it('follows a new local preview page on return and revalidates the selected output without another action', async () => {
+  const { api, saved } = await fixture();
+  await store.actions.openSaved(saved.output.contribution_id);
+  api.savedList.mockResolvedValue({ items: [], next_after: null });
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(store.getState().savedIds).toEqual([]));
+  expect(store.getState().saved).toEqual(saved);
+  expect(api.saved).toHaveBeenCalledTimes(2);
+  api.saved.mockRejectedValueOnce(new Error('withdrawn'));
+  window.dispatchEvent(new Event('focus'));
+  await vi.waitFor(() => expect(store.getState().saved).toBeNull());
+  expect(api.prepare).not.toHaveBeenCalled();
+  expect(api.confirm).not.toHaveBeenCalled();
+});
+
+it('recovers the exact retained preview after a lost reply outside the first page', async () => {
+  const { api } = await fixture();
+  const original = api.prepare.getMockImplementation()!;
+  api.prepare.mockImplementationOnce(async (...args) => { await original(...args); throw new Error('dropped'); });
+  await store.actions.prepare(outcomeFixture.request.expected_profile_sha256);
+  const key = api.prepare.mock.calls[0][0].external_key;
+  expect(store.getState().observations[0].state).toBe('unknown');
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(store.getState().outcome?.request.external_key).toBe(key));
+  expect(api.prepare).toHaveBeenCalledOnce();
+  expect(api.confirm).not.toHaveBeenCalled();
+});
+
+it('repairs the current saved page and rechecks the open selection separately', async () => {
+  const { api, saved } = await fixture();
+  const id = saved.output.contribution_id;
+  api.savedList.mockImplementation(async after => after ? { items: [{ contribution_id: id }], next_after: null }
+    : { items: [], next_after: id });
+  await store.actions.refresh(undefined, id);
+  await store.actions.openSaved(id);
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(api.saved).toHaveBeenCalledTimes(2));
+  expect(api.savedList.mock.calls.at(-1)?.[0]).toBe(id);
+  expect(store.getState().nextSaved).toBeNull();
+  expect(store.getState().savedIds).toEqual([id]);
+});
+
+it('detects an unresolved insertion before the current preview page', async () => {
+  const { api } = await fixture();
+  const cursor = { kind: 'preview_prepare' as const, key: crypto.randomUUID() };
+  const key = '00000000-0000-4000-8000-000000000001';
+  const item = await api.retain({ kind: cursor.kind, key, schema_version: 'text-analysis-client-intent.v1',
+    body: { ...outcomeFixture.request, schema_version: 'text-analysis-preview-prepare.v1', external_key: key } });
+  await store.actions.refresh(cursor);
+  api.retainedList.mockImplementation(async after => after ? { items: [], next_after: null } : { items: [item], next_after: null });
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(store.getState().observations.some(item => item.locator.key === key)).toBe(true));
+  expect(store.getState().nextIntent).toBeNull();
+  expect(api.prepare).not.toHaveBeenCalled();
+});
+
+it('rechecks the failed saved page and cancels the next read on disposal', async () => {
+  const { api, saved } = await fixture();
+  vi.useFakeTimers();
+  try {
+    const id = saved.output.contribution_id;
+    api.savedList.mockRejectedValueOnce(new Error('unavailable'));
+    await store.actions.refresh(undefined, id);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.savedList).toHaveBeenCalledTimes(3);
+    expect(api.savedList.mock.calls.at(-1)?.[0]).toBe(id);
+    expect(store.getState().savedIds).toEqual([id]);
+    api.savedList.mockRejectedValueOnce(new Error('unavailable'));
+    await store.actions.refresh();
+    store.actions.dispose();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.savedList).toHaveBeenCalledTimes(4);
+  } finally { vi.useRealTimers(); }
+});
+
+it('finishes the preview list recovery when a displayed quote closes during the read', async () => {
+  const { api, saved } = await fixture();
+  await store.actions.openSaved(saved.output.contribution_id);
+  await store.actions.openSource(saved.output.summaries[1].evidence[0].reference);
+  expect(store.getState().source).toBeTruthy();
+  vi.useFakeTimers();
+  try {
+    let finish!: () => void;
+    api.retainedList.mockRejectedValueOnce(new Error('unavailable')).mockImplementationOnce(() =>
+      new Promise(resolve => { finish = () => resolve({ items: [], next_after: null }); }));
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.retainedList).toHaveBeenCalledTimes(3);
+    store.actions.closeSource();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.getState()).toMatchObject({ busy: false, message: null, source: null });
+    await store.actions.prepare(outcomeFixture.request.expected_profile_sha256);
+    expect(api.prepare).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});

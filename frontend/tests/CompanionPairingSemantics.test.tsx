@@ -41,18 +41,18 @@ afterEach(() => {
 });
 
 describe('CompanionPairingControls connection semantics', () => {
-  it('separates a durable linked extension from interrupted current liveness', async () => {
+  it('separates a durable linked extension from unknown liveness', async () => {
     render(
       <ThemeProvider theme={theme} defaultMode="light">
         <CompanionPairingControls api={api} />
       </ThemeProvider>,
     );
 
-    // The durable link keeps its disconnect action while the current connection reads as not connected.
     expect(await screen.findByRole('button', { name: 'Browser extension options' })).toBeTruthy();
     expect(screen.queryByText('Connection interrupted')).toBeNull();
     expect(screen.queryByText('Connected to this app')).toBeNull();
-    expect(screen.getByText('Not connected')).toBeTruthy();
+    expect(screen.queryByText('Not connected')).toBeNull();
+    expect(screen.getByText('Checking…')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Browser extension options' }));
     expect(screen.getByRole('menuitem', { name: 'Disconnect browser extension' })).toBeTruthy();
   });

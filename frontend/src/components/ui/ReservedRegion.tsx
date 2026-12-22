@@ -67,7 +67,8 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const popover = useId();
   const unavailable = status?.endsWith(quitAndOpen);
-  const title = status?.replace(' ' + quitAndOpen, '') || notice?.title;
+  const title = unavailable && id === 'inbox-notice' ? 'Restart the app to open your inbox.'
+    : status?.replace(' ' + quitAndOpen, '') || notice?.title;
   const body = unavailable ? quitAndOpen : notice?.body;
   const { probe, overflow } = useContentFit(title);
   const compact = unavailable || overflow;
@@ -107,7 +108,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
     </Box>
     {/* A narrow band reserves a second line even when empty. */}
     <Box data-region-content ref={fallback} tabIndex={-1} role="group" aria-label={label + ' updates'}
-      sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gridTemplateRows: 'minmax(0, 1fr)',
+      sx={{ display: 'grid', gridTemplateColumns: unavailable && id === 'inbox-notice' ? 'minmax(0, max-content) auto' : 'minmax(0, 1fr) auto', justifyContent: 'start', gridTemplateRows: 'minmax(0, 1fr)',
         alignItems: 'center', columnGap: details ? 1 : 0, height: '1.25rem', '@container (max-width: 15rem)': { height: '2.5rem' } }}>
       <Box role="status" aria-live="polite" aria-atomic="true" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', minWidth: 0, gap: 0.5 }}>
         {status ? <>

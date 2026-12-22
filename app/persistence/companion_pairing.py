@@ -180,12 +180,47 @@ class CompanionSessionSnapshot:
         )
 
 
+PAIRING_RESOURCE = {
+    "owner": "CompanionPairingPersistence", "scope": "creator_account_id",
+    "reads": ("authorized_record", "authorized_pins"), "channel": "companion.state",
+    "version": "pairing_heads.revision", "expiry": "pairing_deadlines", "roles": ("creator", "operator"),
+    "tables": ("companion_pairing_windows", "agent_pairings", "agent_pairing_grants",
+               "authorized_account_bindings", "authorized_account_binding_grants", "verified_grant_references"),
+}
+
+
 class CompanionPairingPersistence:
     """CAS persistence for pre-admission companion pairing state."""
 
     def __init__(self, authentication: SQLiteAuthenticationStore) -> None:
         self.authentication = authentication
         self.database = authentication.database
+
+    def head(self, account: str) -> tuple[int, datetime | None]:
+        """Return the committed account revision and its next time boundary."""
+        def sample(db, *, writing=False):
+            now = self.authentication._now()
+            row = db.execute(
+                "SELECT revision, (SELECT min(expires_at) FROM pairing_deadlines d "
+                "WHERE d.creator_account_id=h.creator_account_id AND expires_at>h.expired_through) "
+                "FROM pairing_heads h WHERE creator_account_id=?", (account,)
+            ).fetchone()
+            if row is None:
+                return 0, None
+            deadline = _optional_time(row[1])
+            if deadline is None or deadline > now:
+                return row[0], deadline
+            if not writing:
+                return None
+            for entry in db.execute("SELECT installation_id FROM companion_pairing_windows WHERE "
+                                    "creator_account_id=? AND state IN ('open','offered','awaiting_confirmation') "
+                                    "AND expires_at<=?", (account, _time_text(now))).fetchall():
+                self._expire_live_window_if_due(db, entry[0], now)
+            db.execute("UPDATE pairing_heads SET revision=revision+1, expired_through=? "
+                       "WHERE creator_account_id=?", (_time_text(now), account))
+            return sample(db, writing=True)
+
+        return self.database.read_or_transaction(sample, lambda db: sample(db, writing=True))
 
     def allocate_generation(self, installation_id: str) -> int:
         _require_text(installation_id, name="installation_id")
@@ -876,9 +911,6 @@ class CompanionPairingPersistence:
             )
             self._require_updated(deleted)
             self.authentication._increment_authorization_epoch(connection)
-            self.authentication._enqueue_companion_progress_in_transaction(
-                connection, "account-bound", now=confirmed_at, pairing_id=identifier
-            )
             return self._pin_in_transaction(connection, pairing_id)
 
     def companion_pin(self, pairing_id: bytes) -> CompanionPin | None:
@@ -925,18 +957,9 @@ class CompanionPairingPersistence:
 
     def authorized_pins(self, session_id: str) -> tuple[CompanionPin, ...]:
         """Return at most sixteen current pins within the Bridge account scope."""
-        with self.database.transaction() as connection:
-            now = self.authentication._now()
-            try:
-                session = self.authentication._require_session_current(
-                    connection, session_id, now
-                )
-            except AuthenticationStateError:
-                raise CompanionPairingStateError(
-                    "Companion pairing requires a current Bridge session"
-                ) from None
-            _, credential = self._require_bridge_authority(
-                connection, session_id, str(session["creator_account_id"]), now
+        with self.database.read_snapshot() as connection:
+            session, credential = self._bridge_session_credential(
+                connection, session_id, self.authentication._now()
             )
             rows = connection.execute(
                 "SELECT pairing_id FROM agent_pairings WHERE creator_account_id = ? AND installation_id = ? "
@@ -1015,19 +1038,18 @@ class CompanionPairingPersistence:
         )
 
     def authorized_record(
-        self, session_id: str, pairing_id: bytes
+        self, session_id: str, pairing_id: bytes | None
     ) -> CompanionPairingWindow | CompanionPin:
-        _require_bytes32(pairing_id, name="pairing_id")
         with self.database.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM companion_pairing_windows WHERE pairing_id = ?",
-                (pairing_id,),
-            ).fetchone()
-            record = (
-                _window(row)
-                if row is not None
-                else self._optional_pin_in_transaction(connection, pairing_id)
-            )
+            if pairing_id is None:
+                row = connection.execute("""SELECT * FROM companion_pairing_windows WHERE opening_session_id=?
+                    AND state IN ('open','offered','awaiting_confirmation')""", (session_id,)).fetchone()
+            else:
+                _require_bytes32(pairing_id, name="pairing_id")
+                row = connection.execute("SELECT * FROM companion_pairing_windows WHERE pairing_id=?", (pairing_id,)).fetchone()
+            record = _window(row) if row is not None else None
+            if record is None and pairing_id is not None:
+                record = self._optional_pin_in_transaction(connection, pairing_id)
             if record is None:
                 raise CompanionPairingStateError("Companion pairing is unavailable")
             now = self.authentication._now()
@@ -1044,7 +1066,7 @@ class CompanionPairingPersistence:
                 and record.expires_at <= now
             ):
                 self._terminate_row(connection, row, CompanionPairingState.EXPIRED, now)
-                return self._window_in_transaction(connection, pairing_id)
+                return self._window_in_transaction(connection, record.pairing_id)
             return record
 
     @capture_authority_change
@@ -1304,6 +1326,14 @@ class CompanionPairingPersistence:
         *,
         installation_id: str | None = None,
     ) -> tuple[sqlite3.Row, sqlite3.Row]:
+        session, credential = self._bridge_session_credential(connection, session_id, now)
+        if session["creator_account_id"] != creator_account_id:
+            raise CompanionPairingStateError("Companion pairing authority does not match")
+        if installation_id is not None and credential["installation_id"] != installation_id:
+            raise CompanionPairingStateError("Companion pairing installation authority does not match")
+        return session, credential
+
+    def _bridge_session_credential(self, connection, session_id, now):
         try:
             session = self.authentication._require_session_current(
                 connection, session_id, now
@@ -1312,9 +1342,7 @@ class CompanionPairingPersistence:
             raise CompanionPairingStateError(
                 "Companion pairing requires a current Bridge session"
             ) from None
-        if session["creator_account_id"] != creator_account_id or session[
-            "role"
-        ] not in {"creator", "operator"}:
+        if session["role"] not in {"creator", "operator"}:
             raise CompanionPairingStateError(
                 "Companion pairing authority does not match"
             )
@@ -1322,10 +1350,7 @@ class CompanionPairingPersistence:
             "SELECT * FROM webauthn_credentials WHERE credential_id = ? AND revoked_at IS NULL",
             (session["credential_id"],),
         ).fetchone()
-        if credential is None or (
-            installation_id is not None
-            and credential["installation_id"] != installation_id
-        ):
+        if credential is None:
             raise CompanionPairingStateError(
                 "Companion pairing installation authority does not match"
             )

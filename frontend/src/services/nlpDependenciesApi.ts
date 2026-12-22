@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { scoped } from './startupReadiness';
 
 const bytes = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -19,8 +20,8 @@ const observation = z.object({
   in_flight: z.boolean(), resume_granularity: resume,
 }).refine(value => (value.saved_bytes == null || value.total_bytes == null || value.saved_bytes <= value.total_bytes)
   && (value.transfer_issue == null || value.state === 'interrupted')
-  && (!value.retry_scheduled || value.transfer_issue === 'connection'));
-const status = z.object({
+  && (!value.retry_scheduled || value.transfer_issue === 'connection' || value.transfer_issue === 'disk_space'));
+export const modelStatus = z.object({
   configured: z.boolean(), profiles: z.array(profile).max(64), available_profiles: z.array(digest),
   failure: z.string().nullable(), resume_granularity: resume,
   acquisitions: z.array(observation).max(32).default([]),
@@ -37,7 +38,7 @@ const plan = z.object({
   required_free_space_bytes: bytes.optional(),
   transition_peak_memory_bytes: bytes, inference_threads: z.number().int().positive(),
 });
-export type NlpDependencyStatus = z.infer<typeof status>;
+export type NlpDependencyStatus = z.infer<typeof modelStatus>;
 export type NlpDependencyProfile = z.infer<typeof profile>;
 export type NlpDependencyObservation = z.infer<typeof observation>;
 export type ReportModelProgress = {
@@ -49,13 +50,12 @@ export function pendingAcquisition(status: NlpDependencyStatus, preferredProfile
   return acquisitions.find(item => item.in_flight || item.state === 'running')
     ?? acquisitions.find(item => ['paused', 'interrupted'].includes(item.state));
 }
-export function reportModelProgress(status: NlpDependencyStatus | null, profileId: string,
-  operation?: NlpDependencyObservation | null): ReportModelProgress {
+export function reportModelProgress(status: NlpDependencyStatus | null, profileId: string): ReportModelProgress {
   if (!status) return { phase: 'checking', operation: null };
   const profile = status.profiles.find(item => item.profile_sha256 === profileId && !item.withdrawn);
   if (!status.configured || !profile) return { phase: 'unavailable', operation: null };
-  const observed = operation === undefined ? pendingAcquisition(status, profileId)
-    : operation?.profile_sha256 === profileId ? operation : null;
+  const observed = pendingAcquisition(status, profileId)
+    ?? status.acquisitions.find(item => item.kind === 'acquire' && item.profile_sha256 === profileId && item.state === 'cancelled');
   const phase = observed?.state === 'running' ? 'acquiring' : observed?.state === 'interrupted' ? 'interrupted'
     : observed?.state === 'paused' ? 'paused' : profile.prepared && profile.installed ? 'ready'
     : profile.installed ? 'installed' : profile.catalogued ? 'missing' : 'unavailable';
@@ -72,7 +72,6 @@ export type NlpDependencyCommand =
 export interface NlpDependencyResult { operation: unknown; status: NlpDependencyStatus }
 export interface NlpDependenciesApi {
   get(signal?: AbortSignal): Promise<NlpDependencyStatus>;
-  observe(id: string, signal?: AbortSignal): Promise<NlpDependencyObservation>;
   command(input: NlpDependencyCommand, signal?: AbortSignal): Promise<NlpDependencyResult>;
 }
 export class NlpDependenciesHttpError extends Error {
@@ -85,7 +84,7 @@ export function parseNlpDependencyPlan(value: unknown): NlpDependencyPlan { retu
 export function createNlpDependenciesApi(options: {
   fetch?: typeof fetch; getCsrfToken?: () => string | null | Promise<string | null>;
 } = {}): NlpDependenciesApi {
-  const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const request = scoped(options.fetch ?? globalThis.fetch.bind(globalThis));
   const endpoint = '/api/v1/nlp/dependencies';
   const token = options.getCsrfToken ?? (() => document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? null);
   async function read(response: Response): Promise<unknown> {
@@ -94,19 +93,13 @@ export function createNlpDependenciesApi(options: {
   }
   return {
     async get(signal) {
-      return status.parse(await read(await request(endpoint, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal })));
-    },
-    async observe(id, signal) {
-      operationId.parse(id);
-      const result = observation.parse(await read(await request(`${endpoint}?operation_id=${encodeURIComponent(id)}`, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal })));
-      if (result.id !== id) throw new Error('Text analysis operation could not be verified.');
-      return result;
+      return modelStatus.parse(await read(await request(endpoint, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal })));
     },
     async command(input, signal) {
       const csrf = await token();
       signal?.throwIfAborted();
       if (!csrf) throw new Error('Sign in again to change text analysis settings.');
-      const result = z.object({ operation: z.unknown(), status }).parse(await read(await request(endpoint, {
+      const result = z.object({ operation: z.unknown(), status: modelStatus }).parse(await read(await request(endpoint, {
         method: 'POST', credentials: 'same-origin', signal,
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
         body: JSON.stringify(input),

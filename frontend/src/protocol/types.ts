@@ -243,16 +243,20 @@ export interface AgentSessionPayload {
   };
 }
 
+export type InboxPosition = { start: string; selected: string | null };
+
 export interface BridgeHelloPayload {
+  window?: InboxPosition;
   auth_ticket: string;
   bridge_session_id: UUID;
   requested_creator_account_id: string;
-  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness')[];
+  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads')[];
   client_version: string;
   last_view_revision: number | null;
 }
 
 export interface BridgeSessionPayload {
+  binding?: string;
   connection_id: UUID;
   bridge_session_id: UUID;
   creator_account_id: string;
@@ -378,6 +382,17 @@ export interface IngestRejectedPayload {
 }
 
 export interface StateSnapshotPayload {
+  window?: {
+    start: string;
+    rank?: string | null;
+    total: number;
+    unread: number;
+    previous: string | null;
+    next: string | null;
+    generation: string | null;
+    revision: number;
+    selected: ConversationSummary | null;
+  };
   catchup_freshness?: CatchupFreshness;
   creator_account_id: string;
   view_revision: number;
@@ -397,11 +412,12 @@ export interface StateDeltaPayload<Catchup extends boolean = false> {
 }
 
 export interface StateResyncPayload {
+  window?: InboxPosition;
   connection_id: UUID;
   bridge_session_id: UUID;
   creator_account_id: string;
   last_applied_view_revision: number;
-  reason: 'revision_gap' | 'invalid_delta' | 'reconnect' | 'manual';
+  reason: 'revision_gap' | 'invalid_delta' | 'reconnect' | 'manual' | 'window';
 }
 
 export interface PresenceObservedPayload {
@@ -468,7 +484,11 @@ export interface BrowserSurfacePayload {
   history_error_code?: 'identity_required' | 'unsupported_revision' | 'history_unavailable' | 'history_dependency_wait' | 'software_update_required' | null;
 }
 
+type StoreAvailability = 'ready' | 'starting' | 'unavailable';
 export interface SystemStatePayload {
+  storage?: { history: string; vault: string | null };
+  publications?: { metrics: string; findings: string };
+  startup?: { binding: string; inbox: StoreAvailability; analytics: StoreAvailability };
   creator_account_id: string;
   processing_mode: 'processing_snapshot' | 'realtime' | 'resyncing';
   readiness: 'ready' | 'degraded' | 'unavailable';
@@ -478,6 +498,7 @@ export interface SystemStatePayload {
 
 /** Change notice only; pairing details are read through the authenticated pairing API. */
 export interface CompanionStatePayload {
+  view_revision?: number;
   creator_account_id: string;
   revision: number;
   changed_at: IsoDateTime;
@@ -573,8 +594,19 @@ export type CommandResultAckMessage = Envelope<'command.result.ack', CommandResu
 
 export type AgentToBrainMessage = AgentHelloMessage | AgentHeartbeatMessage | IngestSnapshotMessage | IngestDeltaMessage | PresenceObservedMessage | ConfigAppliedMessage | CommandResultMessage;
 export type BrainToAgentMessage = AgentSessionMessage | SyncRequiredMessage | IngestAckMessage | IngestRejectedMessage | ProtocolErrorMessage | ConfigAvailableMessage | CommandExecuteMessage | CommandResultAckMessage;
-export type BridgeToBrainMessage = BridgeHelloMessage | StateResyncMessage;
-export type BrainToBridgeMessage<Catchup extends boolean = false> = BridgeSessionMessage | StateSnapshotMessage | StateDeltaMessage<Catchup> | PresenceStateMessage | AgentStateMessage | SystemStateMessage | CompanionStateMessage | ProtocolErrorMessage;
+export type InboxResult = { creator_account_id: string; items: ConversationSummary[]; more: boolean; total: number };
+export interface ReportSample {
+  creator_account_id: string;
+  sequence: number;
+  sampled_at: string;
+  status: 'current' | 'inactive' | 'error' | 'denied' | 'invalidated';
+  value: unknown;
+}
+export type BridgeToBrainMessage = BridgeHelloMessage | StateResyncMessage |
+  Envelope<'report.watch' | 'model.watch', Pick<StateResyncPayload, 'connection_id' | 'bridge_session_id' | 'creator_account_id'> & { active: boolean }> |
+  Envelope<'inbox.search',
+  Pick<StateResyncPayload, 'connection_id' | 'bridge_session_id' | 'creator_account_id'> & { query: string | null; unread: boolean; after: string | null }>;
+export type BrainToBridgeMessage<Catchup extends boolean = false> = Envelope<'report.progress' | 'model.progress', ReportSample> | Envelope<'inbox.result', InboxResult> | BridgeSessionMessage | StateSnapshotMessage | StateDeltaMessage<Catchup> | PresenceStateMessage | AgentStateMessage | SystemStateMessage | CompanionStateMessage | ProtocolErrorMessage;
 
 export interface AgentConfigGetRequest {
   operation: 'agent.config.get';

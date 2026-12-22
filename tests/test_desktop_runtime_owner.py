@@ -116,7 +116,7 @@ async def test_readiness_stream_observes_expiry_without_a_commit(setup, monkeypa
 
     async def send(message):
         if message["type"] == "http.response.body" and message["body"].startswith(b"event: setup"):
-            frames.append(json.loads(message["body"].decode().split("data: ", 1)[1]))
+            frames.append(json.loads(message["body"].decode().split("data: ", 1)[1])["snapshot"])
             if len(frames) == 1:
                 asyncio.get_running_loop().call_later(.005,
                     lambda: clock.__setitem__(0, INSTANT + timedelta(hours=1)))

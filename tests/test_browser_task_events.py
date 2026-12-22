@@ -239,13 +239,15 @@ async def test_the_desktop_stream_shows_a_helper_notice_and_its_clearing(tmp_pat
                                          deadline=lambda: 1800.0, notices=tasks.current_notices)).start()
     try:
         event, _ = await served.frame()
-        assert event == "setup"
+        assert event == SCOPED_SETUP_EVENT
         tasks.helpers.notice(task["task_id"], browser.generation, "profile_mismatch")
         event, value = await served.frame()
-        assert (event, value) == ("browser-notices", {"notices": [{"task_id": task["task_id"], "reason": "profile_mismatch"}]})
+        assert event == SCOPED_SETUP_EVENT
+        assert value["browser_notices"] == [{"task_id": task["task_id"], "reason": "profile_mismatch",
+                                              "operation_id": task["operation_id"], "admission_generation": browser.generation}]
         tasks.complete(task["operation_id"])
         event, value = await served.frame()
-        assert (event, value) == ("browser-notices", {"notices": []})
+        assert event == SCOPED_SETUP_EVENT and value["browser_notices"] == []
     finally:
         await served.close()
 
@@ -629,17 +631,16 @@ async def test_scoped_stream_pairs_current_feedback_with_its_snapshot(tmp_path):
         assert (await client.post(ENDED, json={"reason": "profile_mismatch"}, headers=headers(browser))).status_code == 200
         path = "/api/v1/desktop/setup/events"
         scoped_headers = {**headers(native), SETUP_EVENT_PROFILE: SCOPED_SETUP_EVENT}
-        legacy = await client.get(path, headers=headers(native))
-        assert legacy.text.startswith("event: setup\ndata: ")
-        assert json.loads(legacy.text.split("event: browser-notices\ndata: ")[1].splitlines()[0]) == {
-            "notices": [{"task_id": task["task_id"], "reason": "profile_mismatch"}]}
+        default = await client.get(path, headers=headers(native))
+        assert default.text.startswith(f"event: {SCOPED_SETUP_EVENT}\ndata: ")
+        assert "event: browser-notices" not in default.text
         frame = await client.get(path, headers=scoped_headers)
         assert frame.status_code == 200
         event, data = frame.text.splitlines()[:2]
         assert event == f"event: {SCOPED_SETUP_EVENT}"
         projection = json.loads(data.removeprefix("data: "))
         assert projection == {
-            "snapshot": json.loads(legacy.text.splitlines()[1].removeprefix("data: ")),
+            "snapshot": json.loads(default.text.splitlines()[1].removeprefix("data: "))["snapshot"],
             "browser_notices": [{"task_id": task["task_id"], "reason": "profile_mismatch",
                                  "operation_id": task["operation_id"], "admission_generation": browser.generation}],
         }
@@ -653,3 +654,102 @@ async def test_scoped_stream_pairs_current_feedback_with_its_snapshot(tmp_path):
             "task_id": task["task_id"], "reason": "needs_consent", "operation_id": task["operation_id"],
             "admission_generation": successor.generation,
         }]
+
+@pytest.mark.asyncio
+async def test_quiet_helper_rechecks_with_a_complete_frame(tmp_path, monkeypatch):
+    setup = browser_setup.__wrapped__(tmp_path)
+    coordinator, tasks, _, _ = setup
+    _, _, browser = await browser_access(setup)
+    response = BrowserTaskEventResponse(coordinator, browser, task_row(coordinator, browser), tasks.helpers)
+    served = Served(response).start()
+    try:
+        original = asyncio.wait
+        async def shorter(waits, **kwargs):
+            return await original(waits, timeout=0.05, return_when=kwargs["return_when"])
+        monkeypatch.setattr("app.onboarding.helper_events.asyncio.wait", shorter)
+        first = await served.frame()
+        assert await asyncio.wait_for(served.frame(), 1) == first
+    finally:
+        await served.close()
+
+@pytest.mark.asyncio
+async def test_mixed_watches_yield_only_access_and_promote_after_close(tmp_path):
+    from app.api.endpoints.webauthn import AccessEventResponse, AccessStreams
+
+    setup = browser_setup.__wrapped__(tmp_path)
+    coordinator, tasks, _, _ = setup
+    _, task, browser = await browser_access(setup)
+    watchers = []
+
+    def start(response):
+        watchers.append(Served(response).start())
+        return watchers[-1]
+
+    def access(archive=False):
+        return start(AccessEventResponse(AccessStreams(), lambda: ("available", 1),
+                                         coordinator.store.database, lambda: None, archive=archive))
+
+    def helper():
+        return start(BrowserTaskEventResponse(coordinator, browser, task_row(coordinator, browser), tasks.helpers))
+
+    try:
+        optional, first, second = access(), access(True), access(True)
+        for watch in watchers:
+            await watch.frame()
+        denied = helper()
+        await asyncio.wait_for(asyncio.shield(denied.task), 1)
+        assert denied.status == 429
+        assert not tasks.helpers.live(task["task_id"], browser.generation)
+        third = access(True)
+        assert "revision" in (await third.frame())[1]
+        assert optional.task.done()
+        for request in [access, lambda: access(True)]:
+            extra = request()
+            await asyncio.wait_for(asyncio.shield(extra.task), 1)
+            assert extra.status == 429
+        assert not any(w.task.done() for w in [first, second, third])
+        await second.close()
+        assert (await helper().frame())[0] == "browser-task"
+        extra = access()
+        await asyncio.wait_for(asyncio.shield(extra.task), 1)
+        assert extra.status == 429
+    finally:
+        for watch in watchers:
+            await watch.close()
+
+@pytest.mark.asyncio
+async def test_archive_repair_survives_unchanged_wakes(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import webauthn
+
+    now = 0
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(webauthn, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: clock, to_thread=asyncio.to_thread, timeout=asyncio.timeout))
+    entered = asyncio.Event()
+
+    class Wake(asyncio.Event):
+        async def wait(self):
+            entered.set()
+            return await super().wait()
+
+    wake = Wake()
+    owner = webauthn.AccessEventResponse(SimpleNamespace(closed=False), lambda: ("available", (1,)),
+        None, lambda: None, archive=True)
+    owner.listener = None, wake
+    stream = owner.frames()
+    first = await anext(stream)
+    second = asyncio.create_task(anext(stream))
+    try:
+        for tick in range(1, 13):
+            await asyncio.wait_for(entered.wait(), 1)
+            assert not second.done()
+            entered.clear()
+            now = webauthn._KEEPALIVE_SECONDS * tick / 12
+            wake.set()
+        assert await asyncio.wait_for(second, 1) == first
+    finally:
+        if not second.done():
+            second.cancel()
+            await asyncio.gather(second, return_exceptions=True)
+        await stream.aclose()

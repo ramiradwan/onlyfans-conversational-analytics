@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter, field_validator, model_validator
 
+from app.models.recurring_mentions import RecurringMentionsProgress
+
 from .common import (
     AnalyticsView, CapabilityStatus, CommandAction, CommandError, CommandOutput,
     ConversationSummary, HealthSummary, HistoricalCoverage, LastPresenceObservation,
@@ -23,7 +25,7 @@ AgentCapability = Literal[
 AgentCapabilityToken = Annotated[
     str, Field(strict=True, max_length=64, pattern=r"^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$")
 ]
-BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness"]
+BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness", "companion.checkpoint", "bridge.lifetime", "startup.ready", "inbox.search", "inbox.window", "analytics.heads", "report.progress", "model.progress", "storage.heads"]
 
 
 class AgentHelloPayload(StrictModel):
@@ -66,7 +68,16 @@ class AgentSessionPayload(StrictModel):
     lease: LeaseParameters
 
 
+InboxPlace = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{2})+$")]
+
+
+class InboxPosition(StrictModel):
+    start: InboxPlace
+    selected: NonEmptyString | None
+
+
 class BridgeHelloPayload(StrictModel):
+    window: InboxPosition | None = Field(default=None, exclude_if=lambda value: value is None)
     auth_ticket: NonEmptyString
     bridge_session_id: UUID
     requested_creator_account_id: NonEmptyString
@@ -76,6 +87,7 @@ class BridgeHelloPayload(StrictModel):
 
 
 class BridgeSessionPayload(StrictModel):
+    binding: NonEmptyString | None = Field(default=None, exclude_if=lambda value: value is None)
     connection_id: UUID
     bridge_session_id: UUID
     creator_account_id: NonEmptyString
@@ -223,7 +235,20 @@ class IngestRejectedPayload(StrictModel):
     detail: NonEmptyString
 
 
+class InboxWindow(StrictModel):
+    start: InboxPlace
+    rank: InboxPlace | None = Field(default=None, exclude_if=lambda value: value is None)
+    total: NonNegativeInt
+    unread: NonNegativeInt
+    generation: NonEmptyString | None
+    revision: NonNegativeInt
+    selected: ConversationSummary | None
+    previous: InboxPlace | None
+    next: InboxPlace | None
+
+
 class StateSnapshotPayload(StrictModel):
+    window: InboxWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     creator_account_id: NonEmptyString
     view_revision: NonNegativeInt
     generated_at: Timestamp
@@ -242,12 +267,55 @@ class StateDeltaPayload(StrictModel):
     changes: Annotated[list[StateChange], Field(min_length=1, max_length=100)]
 
 
+class ReportWatchPayload(StrictModel):
+    connection_id: UUID
+    bridge_session_id: UUID
+    creator_account_id: NonEmptyString
+    active: bool
+
+
+class ModelProgressPayload(StrictModel):
+    creator_account_id: NonEmptyString
+    sampled_at: Timestamp
+    sequence: Annotated[int, Field(gt=0)]
+    status: Literal["current", "inactive", "denied", "error"]
+    value: dict | None
+
+    @model_validator(mode="after")
+    def check_progress(self):
+        if (self.status == "current") != (self.value is not None):
+            raise ValueError("Invalid progress")
+        return self
+
+
+class ReportProgressPayload(ModelProgressPayload):
+    status: Literal["current", "inactive", "denied", "error", "invalidated"]
+    value: RecurringMentionsProgress | None
+
+
+class InboxSearchPayload(StrictModel):
+    connection_id: UUID
+    bridge_session_id: UUID
+    creator_account_id: NonEmptyString
+    query: str | None
+    unread: bool
+    after: NonEmptyString | None
+
+
+class InboxResultPayload(StrictModel):
+    creator_account_id: NonEmptyString
+    items: Annotated[list[ConversationSummary], Field(max_length=50)]
+    total: NonNegativeInt
+    more: bool
+
+
 class StateResyncPayload(StrictModel):
+    window: InboxPosition | None = Field(default=None, exclude_if=lambda value: value is None)
     connection_id: UUID
     bridge_session_id: UUID
     creator_account_id: NonEmptyString
     last_applied_view_revision: NonNegativeInt
-    reason: Literal["revision_gap", "invalid_delta", "reconnect", "manual"]
+    reason: Literal["revision_gap", "invalid_delta", "reconnect", "manual", "window"]
 
 
 class PresenceObservedPayload(StrictModel):
@@ -330,10 +398,30 @@ class CompanionStatePayload(StrictModel):
 
     creator_account_id: NonEmptyString
     revision: NonNegativeInt
+    view_revision: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
     changed_at: Timestamp
 
 
+class StartupPayload(StrictModel):
+    binding: NonEmptyString
+    inbox: Literal["ready", "starting", "unavailable"]
+    analytics: Literal["ready", "starting", "unavailable"]
+
+
+class PublicationHeads(StrictModel):
+    metrics: str
+    findings: str
+
+
+class StorageHeads(StrictModel):
+    history: NonEmptyString
+    vault: NonEmptyString | None
+
+
 class SystemStatePayload(StrictModel):
+    storage: StorageHeads | None = Field(default=None, exclude_if=lambda value: value is None)
+    publications: PublicationHeads | None = Field(default=None, exclude_if=lambda value: value is None)
+    startup: StartupPayload | None = Field(default=None, exclude_if=lambda value: value is None)
     creator_account_id: NonEmptyString
     processing_mode: Literal["processing_snapshot", "realtime", "resyncing"]
     readiness: Literal["ready", "degraded", "unavailable"]

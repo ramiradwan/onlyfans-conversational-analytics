@@ -243,6 +243,17 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('reserves the count without claiming zero during an open check', () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    const data = snapshot([]);
+    store.applySnapshot({ ...data, projection: { ...data.projection, canonical_revision: data.projection.projected_revision + 1 },
+      catchup_freshness: { status: 'checking', reason: 'canary', last_closed_at: data.generated_at,
+        gap_epoch: 1, check_id: null, observing_since: data.generated_at, uncertain_since: null, evaluated_at: data.generated_at } });
+    renderInbox(store, apiFor({}));
+    expect(document.querySelector('[data-reserved-region="chat-count"]')?.textContent).toBe('—');
+  });
+
   it('renders the empty state after a bounded snapshot with no conversations', () => {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
@@ -305,7 +316,7 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     );
   });
 
-  it('applies a bounded tail delta without replacing the selected REST page', async () => {
+  it('replaces the window and reloads the selected conversation', async () => {
     const alexPreview = message('alex-preview', 'Alex preview', '2026-07-18T12:00:00Z');
     const blairPreview = message('blair-preview', 'Blair preview', '2026-07-18T11:00:00Z');
     const alex = conversation('alex', 'Alex River', alexPreview.sent_at, alexPreview);
@@ -332,19 +343,8 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     );
     act(() => {
       expect(
-        store.applyDelta({
-          creator_account_id: ACCOUNT_ID,
-          view_revision: 2,
-          committed_at: '2026-07-18T13:00:01Z',
-          changes: [
-            {
-              type: 'conversation.upsert',
-              conversation: conversation('blair', 'Blair Stone', fresh.sent_at, fresh, 1),
-            },
-            { type: 'message.tail.upsert', conversation_id: 'blair', message: fresh },
-          ],
-        }),
-      ).toBe('applied');
+        store.applySnapshot(snapshot([conversation('blair', 'Blair Stone', fresh.sent_at, fresh, 1), alex], 2)),
+      ).toBe(true);
     });
 
     const conversationList = screen.getByRole('list', { name: 'Conversation list' });
@@ -353,8 +353,8 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     );
     expect(within(conversationList).getByText('Fresh bounded tail')).toBeTruthy();
     const stream = screen.getByRole('region', { name: 'Blair Stone' });
-    expect(within(stream).getByText('Before delta')).toBeTruthy();
-    expect(within(stream).getByText('Fresh bounded tail')).toBeTruthy();
+    expect(await within(stream).findByText('Before delta')).toBeTruthy();
+    expect(within(stream).queryByText('Fresh bounded tail')).toBeNull();
   });
 
   it('only claims start of available history when REST coverage proves the boundary', async () => {
@@ -501,8 +501,8 @@ describe('OperatorInboxView projection reason presentation', () => {
       });
       renderInbox(store, apiFor({}));
 
-      expect(screen.getByText('Updates unavailable').closest('[role="status"]')?.textContent).toBe(
-        'Updates unavailable',
+      expect(screen.getByText('Catching up').closest('[role="status"]')?.textContent).toBe(
+        'Catching up',
       );
       expect(screen.getByText('No conversations to show')).toBeTruthy();
     },
@@ -530,8 +530,8 @@ describe('OperatorInboxView projection reason presentation', () => {
         ...ready,
         projection: { ...ready.projection, status, canonical_revision: 8, reason: 'projection_lag' },
       }));
-      const alert = screen.getByText('Updates unavailable').closest('[role="status"]')!;
-      expect(alert.textContent).toContain('Updates unavailable');
+      const alert = screen.getByText('Catching up').closest('[role="status"]')!;
+      expect(alert.textContent).toContain('Catching up');
       expect(alert.textContent).toContain('Showing your last conversations.');
       expect(alert.textContent).not.toMatch(/being added|updating|will/iu);
       expect(screen.getByText('Retained conversation body')).toBeTruthy();
@@ -717,6 +717,8 @@ async function reviewedSubjectsFixture() {
   };
   const store = createBridgeTransportStore();
   store.bindAccount(ACCOUNT_ID);
+  store.acceptSession({ creator_account_id: ACCOUNT_ID, connection_id: 'sample',
+    bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
   store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
   const refresh = vi.spyOn(analyticsStoreActions, 'refreshFindings').mockResolvedValue(undefined);
   const csrf = document.createElement('meta');
@@ -1332,6 +1334,24 @@ describe('inbox workspace hint', () => {
     localStorage.removeItem(otherHint);
   });
 
+  it('uses the remembered width without reading any saved quotes before access resolves', async () => {
+    const fixture = await reviewedSubjectsFixture();
+    localStorage.setItem(hint, 'true');
+    fixture.analyticsStore.setState({ publication: fixture.publication, publicationStatus: 'available' });
+    const { fetcher, answer } = pendingWorkspaceAccess();
+    try {
+      fixture.renderCheckingAccess();
+      const pane = column();
+      expect(pane).toBeTruthy();
+      await act(async () => { await Promise.resolve(); });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
+      await act(async () => answer(false));
+      expect(column()?.parentElement).toBeTruthy();
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally { fixture.dispose(); }
+  });
+
   it('immediately renders the inbox and the remembered subjects column before capability answers', async () => {
     const fixture = await reviewedSubjectsFixture();
     localStorage.setItem(hint, 'true');
@@ -1341,7 +1361,7 @@ describe('inbox workspace hint', () => {
       const listItem = inboxList();
       const pane = column();
       expect(pane).not.toBeNull();
-      expect(within(pane!).getByText('This fills in once your report is ready.')).toBeTruthy();
+      expect(within(pane!).getByText('Checking report access…')).toBeTruthy();
       expect(pane?.closest('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
       expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/paid-insights'), expect.anything());
       await act(async () => answer(true));
@@ -1383,6 +1403,21 @@ describe('inbox workspace hint', () => {
     } finally { fixture.dispose(); }
   });
 
+  it('rechecks the fan report on return after an interrupted access read', async () => {
+    const fixture = await reviewedSubjectsFixture();
+    localStorage.setItem(hint, 'true');
+    const read = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', read);
+    try {
+      fixture.renderCheckingAccess();
+      await waitFor(() => expect(column()?.textContent).toContain('Waiting for report access…'));
+      await act(async () => { fireEvent.focus(window); });
+      await waitFor(() => expect(column()?.textContent).toContain('Reports aren’t enabled'));
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally { fixture.dispose(); }
+  });
+
   it('keeps the previous width on a late no and hides report contents', async () => {
     const fixture = await reviewedSubjectsFixture();
     localStorage.setItem(hint, 'true');
@@ -1395,7 +1430,7 @@ describe('inbox workspace hint', () => {
       await act(async () => answer(false));
       expect(rail.isConnected).toBe(true);
       expect(within(rail).getByRole('heading', { name: 'What this fan raised' })).toBeTruthy();
-      expect(column()?.textContent).toContain('This fan’s report isn’t available right now.');
+      expect(column()?.textContent).toContain('Reports aren’t enabled for this account on this computer.');
       expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
       expect(inboxList()).toBe(listItem);
       expect(localStorage.getItem(hint)).toBe('false');

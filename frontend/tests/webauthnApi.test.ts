@@ -320,6 +320,26 @@ describe('pushed access', () => {
     }));
   });
 
+  it('staggered admission rechecks state and promotes after a slot opens', async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const stop = new AbortController();
+    try {
+      const receive = vi.fn();
+      const request = vi.fn().mockResolvedValueOnce(new Response('', { status: 429 }))
+        .mockResolvedValueOnce(events([frame('removed')]));
+      const watching = createWebAuthnApi({ fetch: request as typeof fetch }).watch!(stop.signal, receive);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).toHaveBeenCalledOnce();
+      expect(receive).toHaveBeenCalledWith('available', true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(receive).toHaveBeenCalledWith('removed', true);
+      stop.abort();
+      await watching;
+    } finally { stop.abort(); random.mockRestore(); vi.useRealTimers(); }
+  });
+
   it('reconnects with a growing delay after invalid or ended streams and stops for a refused origin', async () => {
     vi.useFakeTimers();
     try {
@@ -487,4 +507,53 @@ it('distinguishes an unconfirmed sign-in finish from a definite refusal', async 
 it('recognizes explicitly unavailable access as a recoverable status', async () => {
   const failure = await refused(JSON.stringify({ detail: 'Enrollment state is unavailable', access: 'unavailable' }));
   expect(failure).toMatchObject({ name: 'WebAuthnStatusError', kind: 'unavailable', status: 409, access: 'unavailable' });
+});
+
+it('distinguishes an unreadable saved entry from confirmed absence', async () => {
+  const { savedDataEntry } = await import('../shared-setup/saved-data-entry');
+  expect(await savedDataEntry(undefined, async () => new Response(null, { status: 503 }))).toBe('unknown');
+  expect(await savedDataEntry(undefined, async () => json({ available: false }))).toBe('unavailable');
+});
+
+it('drains a same-category checkpoint after a held status read', () => {
+  const read = vi.fn(), follower = new AccessFollower(read);
+  follower.hold();
+  follower.push('available', true);
+  expect(read).not.toHaveBeenCalled();
+  follower.release('available');
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it('marks a delivered server checkpoint for full session reconciliation', async () => {
+  const receive = vi.fn(), stop = new AbortController();
+  const request = vi.fn(async () => events([frame('available')], false));
+  await createWebAuthnApi({ fetch: request }).watch!(stop.signal, (...args) => { receive(...args); stop.abort(); });
+  expect(receive).toHaveBeenCalledWith('available', true);
+});
+
+it('coalesces saved entry notifications and ignores an expired read', async () => {
+  const { followSavedEntry, invalidateSavedEntry } = await import('../shared-setup/saved-data-entry');
+  vi.useFakeTimers();
+  const reads: Array<(value: Response) => void> = [];
+  const receive = vi.fn();
+  const request = vi.fn(() => new Promise<Response>(resolve => reads.push(resolve)));
+  vi.stubGlobal('fetch', request);
+  const stop = followSavedEntry(receive);
+  try {
+    for (let n = 0; n < 8; n++) {
+      invalidateSavedEntry();
+      invalidateSavedEntry();
+      expect(request).toHaveBeenCalledTimes(n + 1);
+      reads[n](json({ available: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(receive).toHaveBeenCalledTimes(n + 1);
+    }
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(request).toHaveBeenCalledTimes(10);
+    reads[9](json({ available: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    reads[8](json({ available: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(receive).toHaveBeenLastCalledWith('unavailable');
+  } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
 });

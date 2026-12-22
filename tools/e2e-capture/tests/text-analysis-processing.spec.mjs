@@ -2,12 +2,12 @@ import { performance } from 'node:perf_hooks';
 import { expect, test } from '@playwright/test';
 
 import { assertJournalOrder, check, dropNextReply, fixture, prepareProfile, processingCommand, readJson, ready, sameMeaning,
-  selectProfile, stats, withTextAnalysis, observeSavedRead } from '../lib/text-analysis-browser.mjs';
+  stats, withTextAnalysis, observeSavedRead } from '../lib/text-analysis-browser.mjs';
 
 test('first saved finding is visible after explicit processing enablement', async ({}, testInfo) => {
   await withTextAnalysis('joint', async (x) => {
     await prepareProfile(x);
-    await selectProfile(x.page, 'Profile', 'joint');
+    await expect(x.page.getByRole('combobox', { name: 'Analysis', exact: true })).toHaveCount(0);
     const before = await stats(x.page);
     check(before.canonical.sealed_results === 0 && before.engine.analyze_count === 0, 'no_early_processing');
     const started = performance.now();
@@ -17,7 +17,21 @@ test('first saved finding is visible after explicit processing enablement', asyn
 
     // Do not wait for all jobs, request a refresh, or insert new source data.
     const navigationStarted = performance.now();
-    await ready(x.page, x.log, '/analytics', x.conversationCount);
+    const reads = new Set();
+    x.page.on('request', request => {
+      if (request.method() === 'GET') reads.add(new URL(request.url()).pathname);
+    });
+    let releaseAccess;
+    const pendingAccess = new Promise(resolve => { releaseAccess = resolve; });
+    await x.page.route('**/api/v1/nlp/paid-insights', async route => {
+      await pendingAccess;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await ready(x.page, x.log, '/analytics', x.conversationCount);
+      await expect(x.page.locator('[role=tab]').filter({ hasText: 'Recurring mentions' })).toBeDisabled();
+      await expect(x.page.getByRole('region', { name: 'Text analysis previews' })).toHaveCount(0);
+    } finally { releaseAccess(); }
     const results = x.page.locator('[data-journey-state="findings.results"]');
     const firstFinding = results.getByRole('button', { name: /topic[.]synthetic/ });
     await expect(firstFinding).toBeVisible();
@@ -25,6 +39,9 @@ test('first saved finding is visible after explicit processing enablement', asyn
     const visible = performance.now();
 
     const after = await stats(x.page);
+    check(!reads.has('/api/v1/insights/events'), 'no_parallel_publication_stream');
+    check(!reads.has('/api/v1/nlp/dependencies'), 'no_model_poll');
+    check(!reads.has('/api/v1/nlp/recurring-views/progress'), 'no_progress_poll');
     check(after.canonical.sealed_results > 0 && after.source_count === before.source_count
       && after.canonical.preview_spent === 0, 'first_saved_finding');
     check(x.log.projections.every(item => item.canonical_revision === 1), 'unchanged_conversation_data');
@@ -53,22 +70,15 @@ test('processing commands preserve durable enrollment and canonical findings', a
     const before = await stats(x.page);
     check(before.canonical.sealed_results === 0 && before.canonical.client_intents === 0, 'passive_processing');
     await prepareProfile(x);
-    await selectProfile(x.page, 'Profile', 'joint');
+    await expect(x.page.getByRole('combobox', { name: 'Analysis', exact: true })).toHaveCount(0);
     const lostEnable = await dropNextReply(x.page, '/api/v1/nlp/execution');
     await processingCommand(x.page, 'enable', { unknown: true });
     const forwarded = await lostEnable.received; await lostEnable.close();
     check(forwarded.value.receipt.command_key === forwarded.body.command_key && forwarded.value.current.state === 'enabled', 'lost_enable_identity');
     const processing = x.page.getByRole('region', { name: 'Account text processing', exact: true });
-    await expect(processing.getByRole('button', { name: 'Check processing status', exact: true })).toBeEnabled();
-    await processing.locator('[data-reserved-region="processing-feedback"]').getByRole('button', { name: 'Show details', exact: true }).click();
-    const details = x.page.getByRole('dialog', { name: 'Details', exact: true });
-    await expect(details.getByText('The command outcome is unknown. Check the original retained request before continuing.', { exact: true })).toBeVisible();
-    await details.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(details).toHaveCount(0);
-    await expect(x.page.getByRole('button', { name: 'Review enablement', exact: true })).toBeDisabled();
-    const firstRecovery = x.page.locator('[data-journey-state="textanalysis.processing_recovery"]');
-    await expect(firstRecovery).toHaveCount(1);
-    await firstRecovery.getByRole('button', { name: 'Check original command', exact: true }).click();
+    await expect(processing.getByRole('button', { name: 'Pause processing', exact: true })).toBeEnabled();
+    await expect(processing.getByText('Enabled', { exact: true })).toBeVisible();
+    check(x.log.requests.filter(item => item.path === '/api/v1/nlp/execution').length === 1, 'one_enable_after_loss');
     await expect(x.page.getByText('Enabled', { exact: true })).toBeVisible();
     await expect.poll(async () => (await stats(x.page)).canonical.sealed_results,
       { message: 'The licensed worker must seal every frozen source.' }).toBe(fixture.messages.length);
@@ -206,10 +216,10 @@ test('processing commands preserve durable enrollment and canonical findings', a
     await processingCommand(x.page, 'resume');
     await processingCommand(x.page, 'retire');
     const recovery = x.page.locator('[data-journey-state="textanalysis.processing_recovery"]');
-    await expect(recovery).toHaveCount(4);
-    await recovery.last().getByRole('button', { name: 'Check original command', exact: true }).click();
+    await expect(recovery).toHaveCount(0);
+    check((await stats(x.page)).canonical.client_intents === 4, 'four_processing_changes');
     const current = x.page.getByRole('region', { name: 'Account text processing', exact: true });
-    await expect(current.getByText('Not enrolled', { exact: true })).toBeVisible();
+    await expect(current.getByText('Off', { exact: true })).toBeVisible();
     const retainedReceipt = await readJson(x.page, `/api/v1/nlp/execution/commands/${original.body.command_key}`);
     check(retainedReceipt.status === 200 && sameMeaning(retainedReceipt.value.receipt, firstReceipt.value.receipt)
       && retainedReceipt.value.current.state === 'retired' && retainedReceipt.value.current.enrollment_id === null

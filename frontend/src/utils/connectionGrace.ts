@@ -1,5 +1,3 @@
-import { bridgeTransportStore } from '../store/transportStore';
-
 export type ConnectionPhase = 'connected' | 'grace' | 'interrupted';
 export const CONNECTION_GRACE_MS = 3000;
 
@@ -36,14 +34,3 @@ export function createConnectionGrace() {
 
 export const connectionGrace = createConnectionGrace();
 export const connectionNote = (phase: ConnectionPhase) => phase === 'grace' ? 'Reconnecting' : phase === 'interrupted' ? 'Connection interrupted' : null;
-
-let account = bridgeTransportStore.getState().creatorAccountId;
-bridgeTransportStore.subscribe(() => {
-  const state = bridgeTransportStore.getState();
-  if (state.creatorAccountId !== account) { connectionGrace.dispose(); account = state.creatorAccountId; }
-  if (state.viewRevision === null || state.coverage.phase === 'not_started') { connectionGrace.dispose(); return; }
-  if (!state.agent) return;
-  const reason = state.catchupFreshness?.reason;
-  const transient = !reason || reason === 'extension_offline';
-  connectionGrace.observe(state.agent.status === 'connected', transient);
-});

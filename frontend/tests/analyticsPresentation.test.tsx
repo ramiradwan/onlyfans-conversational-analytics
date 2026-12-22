@@ -101,7 +101,14 @@ describe('analytics presentation states', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     expect(screen.getByRole('tabpanel').textContent).toBe('Saved findings');
     fireEvent.click(screen.getByRole('tab', { name: 'Recurring mentions' }));
-    mounted.rerender(view()); expect(screen.getByRole('tab', { name: 'Summary' }).getAttribute('aria-selected')).toBe('true');
+    mounted.rerender(view());
+    expect(screen.getByRole('tab', { name: 'Recurring mentions', selected: true })).toBeTruthy();
+    expect(within(screen.getByRole('tabpanel')).getByRole('status').textContent)
+      .toBe('Reports aren’t enabled for this account on this computer.');
+    expect(screen.queryByText('Recurring report contents')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
+    expect(screen.getByRole('tab', { name: 'Summary', selected: true })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: 'Recurring mentions' })).toBeNull();
   });
   it('renders loading', () => {
     analytics({

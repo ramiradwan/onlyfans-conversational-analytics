@@ -16,9 +16,10 @@ import {
   Typography,
   useMediaQuery,
 } from '@mui/material';
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
+import { useSettingsRead } from '../hooks/useCommittedRead';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { historyRequestRecovery, recoveryClass } from '../../shared-setup/recovery.js';
@@ -184,7 +185,6 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       && browser?.capture === 'active' && browser.site_access === 'granted' && !browser.legal_review_required;
   };
   const reviewAvailable = reviewCurrent();
-  const reviewGeneration = review ? desktop.snapshot?.generation : undefined;
   const reviewJourney = review ? desktop.snapshot?.journey_id : undefined;
   useEffect(() => {
     setBusy(false);
@@ -311,85 +311,38 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   }, [permissionReturn, desktop.connected, desktop.snapshot?.journey_id, desktop.snapshot?.generation,
     transport.creatorAccountId, transport.connection, transport.agent]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setConsentSelection(null);
-    latest.current = null;
-    setSettings(null);
-    let attempts = 0;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const load = () => {
-      void api.get(controller.signal).then(
-        (next) => {
-          if (controller.signal.aborted) return;
-          if (!acceptSnapshot(next)) {
-            setError('Message history settings are unavailable for this account.');
-            setLoading(false);
-            return;
-          }
-          setError(null);
-          setLoading(false);
-        },
-        (cause) => {
-          if (controller.signal.aborted) return;
-          if (historyFailure(cause) === 'transport' && ++attempts < 3) {
-            timer = setTimeout(load, 1000 * 2 ** (attempts - 1));
-            return;
-          }
-          setError('Message history settings couldn’t be loaded.');
-          setLoading(false);
-        },
-      );
-    };
-    load();
-    return () => {
-      controller.abort();
-      if (timer !== null) clearTimeout(timer);
-    };
-  }, [api, transport.creatorAccountId, review, reviewCreatorId, reviewJourney]);
-
-  useEffect(() => {
-    if (busy || settings === null) return;
-    const ownerChanged = Math.max(transport.agent?.required_history_settings_revision ?? 0,
-      transport.agent?.applied_history_settings_revision ?? 0) > settings.settings_revision;
-    if (pendingChange === null && !ownerChanged && (settings.desired_state === 'not_started'
-      || settings.desired_state === settings.effective_state)) return;
-    const controller = new AbortController();
-    let delay = ownerChanged ? 0 : 1000;
-    let attempts = 0;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      let settled = false;
-      try {
-        if (pendingChange !== null) {
-          settled = await reconcileChange(pendingChange, controller.signal);
-          if (settled) return;
-        } else {
-          const next = await api.get(controller.signal);
-          if (controller.signal.aborted || mutation.current || !currentAccount(next)) return;
-          acceptSnapshot(next);
-        }
-      } catch (cause) {
-        // Stop active reads after a definite refusal or invalid response.
-        // A later owner revision or normal wake may still reconcile a change.
-        if (historyFailure(cause) !== 'transport') settled = true;
-      } finally {
-        if (!settled && !controller.signal.aborted && ++attempts < 3) {
-          delay = Math.min(Math.max(delay * 2, 1000), 15_000);
-          timer = setTimeout(() => void refresh(), delay);
-        }
+  const historyScope = useMemo(() => ({ api, accountId, reviewJourney, recoveryWake }),
+    [api, accountId, reviewJourney, recoveryWake]);
+  useSettingsRead(store, 'history', historyScope, true, busy, async signal => {
+    try {
+      if (pendingChange) return await reconcileChange(pendingChange, signal);
+      const next = await api.get(signal);
+      if (signal.aborted || mutation.current) return false;
+      if ((accountId !== null || transport.session) && !currentAccount(next)) {
+        latest.current = null;
+        setSettings(null);
+        setError('Message history settings are unavailable for this account.');
+        setLoading(false);
+        return true;
       }
-    };
-    timer = setTimeout(() => void refresh(), delay);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [api, busy, settings?.settings_revision, settings?.desired_state, settings?.effective_state,
-    transport.agent?.applied_history_settings_revision, transport.agent?.required_history_settings_revision,
-    transport.creatorAccountId, transport.connection, reviewAvailable, reviewCreatorId, reviewGeneration, reviewJourney,
-    pendingChange, recoveryWake]);
+      if (next.desired_state === 'revoked') store.clearMessageCache();
+      if (latest.current?.creator_account_id !== accountId) latest.current = null;
+      if (!acceptSnapshot(next)) return false;
+      setError(null);
+      setLoading(false);
+      return next.desired_state === 'not_started' || next.desired_state === next.effective_state;
+    } catch (cause) {
+      if (signal.aborted) return false;
+      const refused = historyFailure(cause) !== 'transport';
+      if (refused) { latest.current = null; setSettings(null); store.clearMessageCache(); }
+      setError('Message history settings couldn’t be loaded.');
+      setLoading(false);
+      return refused;
+    }
+  }, () => {
+    setError('Waiting for history settings…');
+    setLoading(false);
+  });
 
   const allowBrowserHistory = async (value = settings) => {
     const current = store.getState();
@@ -517,7 +470,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     && settings.desired_state !== 'revoked';
   const paused = hasConsent && settings.desired_state === 'paused';
   const agent = transport.connection === 'connected' ? transport.agent : null;
-  const waitingForExtension = settings !== null && !hasConsent && extensionConnection(agent) === 'offline';
+  const waitingForExtension = settings !== null && !hasConsent && (!agent || extensionConnection(agent) === 'offline');
   const presentation = settings && !pendingChange ? presentHistory(settings, agent, transport.coverage) : null;
   // The Settings index names a history status only when it needs the creator.
   const statusLabel = loading || presentation?.tone !== 'warning' ? null : presentation.label;

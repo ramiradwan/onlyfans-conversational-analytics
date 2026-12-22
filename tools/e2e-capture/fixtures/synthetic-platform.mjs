@@ -262,6 +262,17 @@ export class SyntheticPlatform {
     });
   }
 
+  sendSearchRows() {
+    for (let index = 0; index < 60; index++) {
+      const id = String(73000 + index);
+      this.#sendFrame({ new_message: {
+        id: 'fixture-search-' + index, text: index === 59 ? '<b>Café</b> 東京' : 'Nearby',
+        createdAt: this.activityDay + (index === 59 ? 'T07:01:00Z' : 'T08:07:00Z'),
+        fromUser: { id, isMe: false }, chatUserId: id,
+      } });
+    }
+  }
+
   sendReplayBurst(count = 20) {
     for (let index = 0; index < count; index += 1) {
       this.#sendFrame({

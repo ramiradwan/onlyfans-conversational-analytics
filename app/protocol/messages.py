@@ -36,6 +36,12 @@ IngestAckMessage = _message("IngestAckMessage", "ingest.ack", IngestAckPayload)
 IngestRejectedMessage = _message("IngestRejectedMessage", "ingest.rejected", IngestRejectedPayload)
 StateSnapshotMessage = _message("StateSnapshotMessage", "state.snapshot", StateSnapshotPayload)
 StateDeltaMessage = _message("StateDeltaMessage", "state.delta", StateDeltaPayload)
+ModelWatchMessage = _message("ModelWatchMessage", "model.watch", ReportWatchPayload)
+ModelProgressMessage = _message("ModelProgressMessage", "model.progress", ModelProgressPayload)
+ReportWatchMessage = _message("ReportWatchMessage", "report.watch", ReportWatchPayload)
+ReportProgressMessage = _message("ReportProgressMessage", "report.progress", ReportProgressPayload)
+InboxSearchMessage = _message("InboxSearchMessage", "inbox.search", InboxSearchPayload)
+InboxResultMessage = _message("InboxResultMessage", "inbox.result", InboxResultPayload)
 StateResyncMessage = _message("StateResyncMessage", "state.resync", StateResyncPayload)
 PresenceObservedMessage = _message("PresenceObservedMessage", "presence.observed", PresenceObservedPayload)
 PresenceStateMessage = _message("PresenceStateMessage", "presence.state", PresenceStatePayload)
@@ -57,9 +63,9 @@ BrainToAgentMessage: TypeAlias = Annotated[Union[
     AgentSessionMessage, SyncRequiredMessage, IngestAckMessage, IngestRejectedMessage,
     ProtocolErrorMessage, ConfigAvailableMessage, CommandExecuteMessage, CommandResultAckMessage,
 ], Field(discriminator="type")]
-BridgeToBrainMessage: TypeAlias = Annotated[Union[BridgeHelloMessage, StateResyncMessage], Field(discriminator="type")]
+BridgeToBrainMessage: TypeAlias = Annotated[Union[BridgeHelloMessage, StateResyncMessage, InboxSearchMessage, ReportWatchMessage, ModelWatchMessage], Field(discriminator="type")]
 BrainToBridgeMessage: TypeAlias = Annotated[Union[
-    BridgeSessionMessage, StateSnapshotMessage, StateDeltaMessage, PresenceStateMessage,
+    BridgeSessionMessage, ModelProgressMessage, ReportProgressMessage, InboxResultMessage, StateSnapshotMessage, StateDeltaMessage, PresenceStateMessage,
     AgentStateMessage, SystemStateMessage, CompanionStateMessage, ProtocolErrorMessage,
 ], Field(discriminator="type")]
 

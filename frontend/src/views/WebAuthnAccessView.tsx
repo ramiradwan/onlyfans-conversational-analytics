@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { DesktopState } from '../../onboarding/client.js';
 import { authorityRecoveryView, type RecoveryAction } from '../../shared-setup/authority-recovery.js';
 import { nativePasskeyPresentation, passkeyPermissionMessage, passkeyWindow } from '../../shared-setup/passkey-window.js';
+import { invalidateSavedEntry } from '../../shared-setup/saved-data-entry';
 import {
   AccessFollower, EnrollmentOutcomeError, lapsedAccess, LoginOutcomeError, PASSKEY_STATUS_RETRY_DELAYS, WebAuthnStatusError, webauthnApi,
   type AccessState, type PushedAccess, type WebAuthnApi,
@@ -76,9 +77,46 @@ export function WebAuthnAccessView({
     quiet.current = true;
     setCheckAttempt(value => value + 1);
   }));
+  const task = useRef<HTMLDivElement>(null);
+  const statusRead = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (!api.state) return;
+    const controller = new AbortController();
+    let away = false;
+    const leave = () => { away = task.current?.hidden === false; };
+    const retire = () => {
+      away = true;
+      if (statusRead.current) statusRead.current.abort();
+      ceremony.current?.abort();
+      setBusy(false);
+    };
+    const resume = (event: Event) => {
+      if (completed.current || (!away && (event.type === 'focus'
+        || event instanceof PageTransitionEvent && !event.persisted))) return;
+      away = false;
+      if (statusRead.current?.signal.aborted) setCheckAttempt(value => value + 1);
+      else follower.reconcile();
+    };
+    window.addEventListener('blur', leave);
+    window.addEventListener('pagehide', retire);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('focus', resume);
+    void api.watch?.(controller.signal, (value, checkpoint) => {
+      invalidateSavedEntry();
+      follower.push(value, checkpoint);
+    });
+    return () => {
+      controller.abort();
+      window.removeEventListener('blur', leave);
+      window.removeEventListener('pagehide', retire);
+      window.removeEventListener('pageshow', resume);
+      window.removeEventListener('focus', resume);
+    };
+  }, [api, follower]);
   useEffect(() => {
     if (!api.state || completed.current) return;
     const controller = new AbortController();
+    statusRead.current = controller;
     const silent = quiet.current;
     quiet.current = false;
     let mounted = true;
@@ -112,7 +150,7 @@ export function WebAuthnAccessView({
       setRecoveringStatus(false);
       // Reconcile a possibly committed ceremony without starting a new one.
       const reconciledCeremony = recovery.current;
-      const canRebootstrap = state.authenticated && (!sessionNotice || reconciledCeremony && !sessionWasAuthenticated.current);
+      const canRebootstrap = state.authenticated && (!sessionNotice || (silent || reconciledCeremony) && !sessionWasAuthenticated.current);
       sessionWasAuthenticated.current = state.authenticated;
       setNativeRequired(state.nativeRequired === true);
       if (state.authenticated) void passkeyWindow('discard_passkey_unlock');
@@ -158,12 +196,6 @@ export function WebAuthnAccessView({
       if (!settled) follower.abandon();
     };
   }, [api, checkAttempt, follower, sessionNotice]);
-  useEffect(() => {
-    if (!api.state || !api.watch) return;
-    const controller = new AbortController();
-    void api.watch(controller.signal, value => follower.push(value));
-    return () => controller.abort();
-  }, [api, follower]);
   useEffect(() => () => {
     ceremony.current?.abort();
     ceremony.current = null;
@@ -251,7 +283,7 @@ export function WebAuthnAccessView({
   // while the admitted native owner is still establishing whether it can help.
   const checkingStatus = checking || recoveringStatus || Boolean(hadProtected.current && desktop.connected && desktop.snapshot)
     || Boolean(recoveryApi && access === 'expired' && !desktop.connected && !desktop.error);
-  return <OnboardingPasskeyTask statusUnavailable={Boolean(api.state) && enrolled === null && !checkingStatus && access === null}
+  return <OnboardingPasskeyTask taskRef={task} statusUnavailable={Boolean(api.state) && enrolled === null && !checkingStatus && access === null}
     busy={busy} checking={checkingStatus} readingStatus={readingStatus} enrolled={enrolled}
     error={error} access={access} sessionNotice={sessionNotice} authenticate={authenticate}
     nativeRequired={nativeRequired} nativePresentation={nativePresentation} passkeyPermission={passkeyPermission}

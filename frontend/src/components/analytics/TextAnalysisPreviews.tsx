@@ -1,4 +1,4 @@
-import { Alert, Button, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { Alert, Button, Link, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
@@ -6,6 +6,7 @@ import { MentionEvidenceDialog } from './MentionEvidenceDialog';
 import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalytics';
 import type { PreviewSummary, RecurringPreviewSummary, SavedPreview } from '../../analytics/textAnalysisContract';
 import { previewEngineAcquisitionApi, type EngineAcquisitionApi } from '../../api/engineAcquisition';
+import { watchModel } from '../../hooks/watchModel';
 import { nlpDependenciesApi, type NlpDependencyProfile } from '../../services/nlpDependenciesApi';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
 import { createTextAnalysisPreviewStore } from '../../store/textAnalysisPreviewStore';
@@ -105,7 +106,13 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
   const [profiles, setProfiles] = useState<NlpDependencyProfile[]>([]), [selected, setSelected] = useState('');
   const [offsets, setOffsets] = useState<Record<string, number>>({});
   useEffect(() => {
-    const sync = () => store.actions.setContext(transport.getState(), useUserStore.getState().role, creatorAccountId);
+    const binding = textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId);
+    const sync = () => {
+      const context = transport.getState(), role = useUserStore.getState().role;
+      // The next keyed session owns the reconnect read.
+      if (textAnalysisScopeKey(context, role, creatorAccountId) !== binding) store.actions.dispose();
+      else store.actions.setContext(context, role, creatorAccountId);
+    };
     const unsubscribe = transport.subscribe(sync), unsubscribeRole = useUserStore.subscribe(sync); sync();
     return () => { unsubscribe(); unsubscribeRole(); store.actions.dispose(); };
   }, [creatorAccountId, store, transport]);
@@ -113,6 +120,11 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
     const controller = new AbortController(), binding = textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId);
     const active = () => !controller.signal.aborted && binding === textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId)
       && textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId);
+    if (active() && creatorAccountId && dependenciesApi === nlpDependenciesApi) {
+      return watchModel(creatorAccountId, value => {
+        if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []);
+      }, () => setProfiles([]));
+    }
     if (active()) void dependenciesApi.get(controller.signal).then((value) => { if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []); })
       .catch(() => { if (active()) setProfiles([]); });
     return () => controller.abort();
@@ -120,6 +132,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
   useEffect(() => { setOffsets({}); }, [state.saved?.output.contribution_id]);
   const profile = profiles.find((entry) => entry.profile_sha256 === (recurringProfile ?? selected)
     && (!recurringProfile || (entry.tasks?.length === 1 && entry.tasks[0] === 'concept_mentions')));
+  const blocked = state.busy || Boolean(state.readStatus || state.message);
   const unresolved = state.observations.some((item) => item.state !== 'resolved');
   const outcome = state.outcome;
   const shown = state.saved?.schema_version === 'text-analysis-preview-saved.v2' && outcome?.receipt.state === 'committed'
@@ -137,10 +150,13 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
         summary={recurringProfile ? 'See a phrase that at least two fans used.' : 'See a preview from your recent messages.'}
       />
       <Stack spacing={1.75} sx={{ minWidth: 0, overflowWrap: 'anywhere' }} data-journey-state="textanalysis.preview_controls">
-        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.refresh()}>Check retained previews</Button>
-        </Stack>
-        <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', color: 'text.secondary' }}>{state.busy && 'Checking…'}</Typography>
+        <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', lineHeight: '1.25rem', color: 'text.secondary' }}>
+          {state.readStatus === 'offline' ? 'Waiting for connection…'
+            : state.readStatus === 'waiting' ? 'Waiting for previews…'
+            : state.readStatus === 'signedOut' ? <>Session ended. <Link href="/">Sign in again</Link></>
+            : state.readStatus === 'creator' ? <Link href="/">Sign in as the creator</Link>
+            : state.busy && 'Checking…'}
+        </Typography>
         {state.message && <Alert severity="info">{state.message}</Alert>}
         {state.recoveryOverflow && <Alert severity="warning">Earlier previews still need checking. You can’t start a new one yet.</Alert>}
         {state.recoveryConflict && <Alert severity="warning">We couldn’t check an earlier preview. You can’t start a new one yet.</Alert>}
@@ -149,7 +165,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
             <MenuItem value="">Choose a profile</MenuItem>
             {profiles.map((entry) => <MenuItem key={entry.profile_sha256} value={entry.profile_sha256}>{entry.profile_id} · {entry.revision}</MenuItem>)}
           </TextField>}
-          <Button size="small" variant="outlined" disabled={!canPrepare || state.busy || unresolved || Boolean(state.message) || Boolean(inProgress) || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !profile?.installed || !profile.prepared}
+          <Button size="small" variant="outlined" disabled={!canPrepare || blocked || unresolved || Boolean(inProgress) || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !profile?.installed || !profile.prepared}
             onClick={() => { if (profile) void store.actions.prepare(profile.profile_sha256, recurringProfile ? 'text-analysis-preview-prepare.v2' : 'text-analysis-preview-prepare.v1'); }}>
             {recurringProfile ? 'Review preview sample' : 'Prepare preview scope'}
           </Button>
@@ -162,7 +178,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
           {outcome.receipt.state === 'prepared' && <>
             <Typography variant="body2" sx={{ color: 'text.secondary' }}>Confirm to start the preview with these messages.</Typography>
             <Stack direction="row" spacing={1}>
-              <Button size="small" variant="contained" disabled={state.busy || unresolved || Boolean(state.message) || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !outcome.confirmation} onClick={() => void store.actions.confirm()}>Confirm original preview</Button>
+              <Button size="small" variant="contained" disabled={blocked || unresolved || state.nextIntent !== null || state.recoveryOverflow || state.recoveryConflict || !outcome.confirmation} onClick={() => void store.actions.confirm()}>Confirm original preview</Button>
             </Stack>
           </>}
           {['pending', 'running'].includes(outcome.receipt.state) && <Typography variant="body2" sx={{ color: 'text.secondary' }} data-journey-state="textanalysis.preview_pending">The original request is pending or running. Check its status before trying again.</Typography>}
@@ -188,7 +204,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
             {state.savedIds.map((id, index) => <Button key={id} size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.openSaved(id)}>Open saved preview {index + 1}</Button>)}
           </Stack>
         )}
-        {state.savedIds.length === 0 && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No saved previews on this page.</Typography>}
+        {state.savedIds.length === 0 && <Typography variant="body2" sx={{ color: 'text.secondary', visibility: state.readStatus ? 'hidden' : 'visible' }}>No saved previews on this page.</Typography>}
         {state.nextSaved && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(undefined, state.nextSaved!)}>Next saved preview IDs</Button>}
         {state.saved && <Stack spacing={1.5} aria-label="Verified shown preview" data-journey-state="textanalysis.preview_results">
           <Scope scope={state.saved.scope} disclosure={state.saved.disclosure} />

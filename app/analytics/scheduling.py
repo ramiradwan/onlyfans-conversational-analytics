@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import anyio
 
+from app.core.readiness import publish_readiness
 from app.analytics.errors import (
     AnalyticsError,
     ProjectionBackpressure,
@@ -363,9 +364,6 @@ class _ReportQueue:
             entry.due = completed + (REPORT_SPACING_SECONDS if coalesce else 1.)
             entry.state = 'waiting' if entry.again or result.more else 'cooling'
             entry.again = False
-        if published:
-            from app.analytics.publication_events import publication_events
-            publication_events.publish(key, report=True)
 
 
 class InProcessProjectionScheduler:
@@ -611,9 +609,6 @@ class InProcessProjectionScheduler:
             try:
                 candidate = replace(candidate, publication_cancelled=self._publication_closed.is_set)
                 result = self.pipeline.publish_candidate(candidate)
-                if result.changed:
-                    from app.analytics.publication_events import publication_events
-                    publication_events.publish(candidate.creator_account_id)
             finally:
                 with self._state_lock:
                     self._active_publications -= 1
@@ -663,7 +658,7 @@ class InProcessProjectionScheduler:
     ) -> None:
         """Queue one coalesced scheduler-owned repair/rebuild and return."""
 
-        with self._state_lock:
+        with publish_readiness(), self._state_lock:
             if self._publication_closed.is_set():
                 return
             self._available.pop(creator_account_id, None)
@@ -702,13 +697,13 @@ class InProcessProjectionScheduler:
                 return
             except Exception:
                 LOGGER.warning("analytics_scheduler_event reason_code=analytics_projection_recovery_failed")
-                with self._state_lock:
+                with publish_readiness(), self._state_lock:
                     for account_id, revision in self._recovery_requests.items():
                         self._record_failure_locked(account_id, revision, revision, "analytics_projection_failed")
                     self._recovery_requests.clear()
                 return
             for account_id, revision in requests.items():
-                with self._state_lock:
+                with publish_readiness(), self._state_lock:
                     self._checking_recovery = account_id
                     if self._recovery_requests.get(account_id) == revision:
                         self._recovery_requests.pop(account_id, None)
@@ -734,7 +729,7 @@ class InProcessProjectionScheduler:
                         )
                     await asyncio.sleep(delay)
                 finally:
-                    with self._state_lock:
+                    with publish_readiness(), self._state_lock:
                         self._checking_recovery = None
             delay = 0.05
 
@@ -765,7 +760,7 @@ class InProcessProjectionScheduler:
             self._reconciliation_task is None or self._reconciliation_task.done()
         ):
             if defer_rebuild:
-                with self._state_lock:
+                with publish_readiness(), self._state_lock:
                     self._discovery_pending = True
             self._reconciliation_task = asyncio.create_task(self._reconcile_periodically(immediate=defer_rebuild),
                 name="analytics-canonical-reconciliation")
@@ -797,7 +792,7 @@ class InProcessProjectionScheduler:
 
         if self.closed:
             return
-        with self._state_lock:
+        with publish_readiness(), self._state_lock:
             self._active_reconciliations += 1
         try:
             await self._reconcile_accounts()
@@ -812,7 +807,7 @@ class InProcessProjectionScheduler:
             with self._state_lock:
                 self._reconciliation_failed = False
         finally:
-            with self._state_lock:
+            with publish_readiness(), self._state_lock:
                 self._active_reconciliations -= 1
                 self._discovery_pending = False
 
@@ -899,7 +894,7 @@ class InProcessProjectionScheduler:
             if not force and available is not None and available >= canonical_revision:
                 return
         loop = asyncio.get_running_loop()
-        with self._state_lock:
+        with publish_readiness(), self._state_lock:
             if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
             existing = self._work.get(creator_account_id)
@@ -1044,7 +1039,7 @@ class InProcessProjectionScheduler:
             await self._drain_account(creator_account_id, work)
 
     def _remove_work(self, creator_account_id: str, work: _AccountWork) -> None:
-        with self._state_lock:
+        with publish_readiness(), self._state_lock:
             if self._work.get(creator_account_id) is work:
                 self._work.pop(creator_account_id, None)
 
@@ -1090,7 +1085,7 @@ class InProcessProjectionScheduler:
         retried_cut = False
         while True:
             cut_changed = False
-            with self._state_lock:
+            with publish_readiness(), self._state_lock:
                 if self._publication_closed.is_set() or self._work.get(creator_account_id) is not work:
                     self._work.pop(creator_account_id, None)
                     return
@@ -1159,7 +1154,7 @@ class InProcessProjectionScheduler:
                     # the next startup; it is never externally visible.
                     pass
 
-            with self._state_lock:
+            with publish_readiness(), self._state_lock:
                 work.cancellation = None
                 if self._publication_closed.is_set() or self._work.get(creator_account_id) is not work:
                     self._work.pop(creator_account_id, None)
@@ -1271,7 +1266,7 @@ class InProcessProjectionScheduler:
             loop.call_soon_threadsafe(task.cancel)
 
     def _seal(self):
-        with self._state_lock:
+        with publish_readiness(), self._state_lock:
             if self._publication_closed.is_set():
                 return
             self._publication_closed.set()

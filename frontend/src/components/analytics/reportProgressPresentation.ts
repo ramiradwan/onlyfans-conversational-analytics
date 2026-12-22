@@ -33,12 +33,12 @@ export function reportProgressPresentation(files: ReportModelProgress, observati
     const states: Record<Exclude<ReportModelProgress['phase'], 'ready'>, ReportProgressStep> = {
       checking: step('current', 'Checking the analysis files'),
       acquiring: step('current', 'Downloading the analysis files', 'Needed before reading starts'),
-      interrupted: step('waiting', 'Download interrupted', op?.retry_scheduled ? 'The app keeps trying by itself'
-        : op?.transfer_issue === 'disk_space' ? 'Free some space, then select Resume download.' : 'Select Resume download to try again.'),
-      paused: step('waiting', paused ? 'Download paused' : 'Analysis files', 'Select Resume download below.'),
+      interrupted: step('waiting', 'Download interrupted', op?.transfer_issue === 'disk_space' ? 'Free some space to continue.'
+        : op?.retry_scheduled ? 'Waiting for a connection…' : 'The download couldn’t finish.'),
+      paused: step('waiting', paused ? 'Download paused' : 'Analysis files', 'Select Resume below.'),
       missing: step('waiting', 'Get the analysis files', 'Review the download below.'),
-      installed: step('waiting', 'Prepare the analysis files', 'Select Prepare files to continue.'),
-      unavailable: step('waiting', 'Analysis files unavailable', 'Check the file status below.'),
+      installed: step('waiting', 'Set up your report', 'Select Set up report to continue.'),
+      unavailable: step('waiting', 'Waiting for download details'),
     };
     steps.files = states[files.phase];
     if (uncertain) {

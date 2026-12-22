@@ -200,7 +200,7 @@ describe('protocol-v2 transport store', () => {
     const store = createBridgeTransportStore();
     store.bindAccount('creator-1');
     store.applySnapshot(snapshot());
-    const requestEpoch = store.beginMessagePage('conversation-1', true);
+    const requestEpoch = store.beginMessagePage('conversation-1');
 
     const nextSnapshot = snapshot();
     nextSnapshot.view_revision = 13;

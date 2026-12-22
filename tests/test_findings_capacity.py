@@ -400,7 +400,7 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 50
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 51
         plan = db.execute("""EXPLAIN QUERY PLAN SELECT coverage,unrepresentable FROM nlp_report_sources
             INDEXED BY nlp_report_sources_fan_coverage WHERE account_ref=? AND speaker_ref=? AND participant=1
             ORDER BY coverage DESC,unrepresentable DESC LIMIT 1""", ('fixture', 'fan')).fetchone()[-1]
@@ -433,7 +433,7 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
         assert restore_backup(backup, path, expected_store='projections') == manifest
     prior.release_wal_anchor()
     with ProjectionsDatabase(path).transaction() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 50
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 51
         assert 'read_metadata' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_sources)')}
         assert 'record_digest' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_jobs)')}
         indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
@@ -451,4 +451,31 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
         db.execute("DELETE FROM nlp_accounts WHERE account_ref='b'")
         assert equal(db)['source_rows'] == 1
         db.execute('DROP TRIGGER nlp_jobs_attach_source')
+        assert content_stamp(db) is None
+
+@pytest.mark.parametrize("size", [1000, 100000])
+def test_progress_sample_cost_is_independent_of_queue_size(tmp_path, size):
+    from app.analytics.recurring_mentions_progress import progress_counts
+    from app.analytics.validation_receipt import content_stamp
+
+    database = ProjectionsDatabase(tmp_path / 'progress.sqlite3')
+    with database.transaction() as db:
+        db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode,progress_epoch) "
+                   "VALUES('a','{}',1,'paused',1)")
+        db.execute("""WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?)
+            INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,conversation_id,
+                                    message_id,lane,queue_valid_until,progress_epoch)
+            SELECT 'a','s'||i,'v','s','c','m'||i,'live',500,1 FROM seq""", (size,))
+        row = db.execute("SELECT * FROM nlp_accounts WHERE account_ref='a'").fetchone()
+        calls, visits = [], []
+        db.set_trace_callback(lambda _: calls.append(1))
+        db.set_progress_handler(lambda: visits.append(1) or 0, 100)
+        try:
+            assert progress_counts(db, row, 0)['pending'] == size
+        finally:
+            db.set_trace_callback(None)
+            db.set_progress_handler(None, 0)
+        assert len(calls) == 2 and len(visits) < 3
+        assert content_stamp(db)
+        db.execute('DROP TRIGGER nlp_progress_job_insert')
         assert content_stamp(db) is None

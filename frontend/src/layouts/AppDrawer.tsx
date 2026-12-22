@@ -242,7 +242,7 @@ export function AppDrawer({
   );
   const closeMobileDrawer = onDrawerClose ?? onDrawerToggle;
 
-  const unreadConversations = transport.conversations.filter(
+  const unreadConversations = transport.window?.unread ?? transport.conversations.filter(
     (conversation) => conversation.unread_count > 0,
   ).length;
 

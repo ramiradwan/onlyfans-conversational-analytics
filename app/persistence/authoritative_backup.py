@@ -75,6 +75,8 @@ SECURITY_TABLES = (
 _NON_SECURITY_COLUMNS = {
     'authoritative_pair':('singleton','auth_store_id','canonical_store_id','installation_id','incarnation','valid'),
     'authorization_epoch':('singleton','value'),
+    'pending_pairing_progress':('creator_account_id','configuration_pin'),
+    'pairing_heads':('creator_account_id','revision','expired_through'),
     'schema_migrations':('version','name','checksum','applied_at'),
     '__backup_metadata':('metadata_key','metadata_value'),
     'nlp_dependency_profiles':('digest','document','closure_digest','state'),

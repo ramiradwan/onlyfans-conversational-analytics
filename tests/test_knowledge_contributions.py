@@ -2246,3 +2246,27 @@ def test_caught_promotion_failure_poisons_the_writer(compact, monkeypatch):
     with repo.database.read() as db:
         assert db.execute('SELECT state FROM knowledge_jobs WHERE job_id=?', (spec.job_id,)).fetchone()[0] == 'running'
         assert not db.execute('SELECT 1 FROM knowledge_results LIMIT 1').fetchone()
+
+def test_saved_marker_follows_sealed_result_and_metrics(data, monkeypatch):
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from app.api.endpoints import saved_data
+
+    _, repo, spec, *_ = data
+    owner = SimpleNamespace(creator_account_id=spec.creator_account_id, installation_id=spec.installation_id,
+                            organization_id=spec.organization_id)
+    monkeypatch.setattr(saved_data, "transport_manager", SimpleNamespace(canonical_database=repo.database))
+    monkeypatch.setattr(saved_data, "_access_owner", lambda *_: owner)
+    monkeypatch.setattr(saved_data, "_sessions", SimpleNamespace(is_open=lambda *_: True))
+    store = SimpleNamespace(database=SimpleNamespace(transaction=lambda **_: nullcontext(None)))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()), cookies={})
+    watch = saved_data.saved_session_events(request, store)
+    before = watch.read()
+    seal(data)
+    after = watch.read()
+    assert after != before
+    with repo.database.transaction() as db:
+        db.execute("""INSERT INTO analytics_projection_witness_sequences VALUES(?,1)
+                      ON CONFLICT(creator_account_id) DO UPDATE SET last_witness_sequence=last_witness_sequence+1""",
+                   (owner.creator_account_id,))
+    assert watch.read() != after

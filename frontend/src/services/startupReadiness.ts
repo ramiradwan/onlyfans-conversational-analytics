@@ -8,12 +8,14 @@ type Store = keyof z.infer<typeof responseSchema>;
 type Readiness = Record<Store, z.infer<typeof state> | 'checking'>;
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
-let session: { onUnauthorized: () => void } | null = null;
+let session: { onUnauthorized: () => void; binding?: string; verifying?: boolean; recoveringInbox?: boolean } | null = null;
 let poll: AbortController | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
-// Leave room for the browser to dispatch the timer within a second.
 export const CHECK_INTERVAL_MS = 800;
-let lastSocketCheck = -Infinity;
+let attempt = 0;
+let lastClose = -Infinity;
+let bound = false;
+let retryAt = 0;
 
 export function subscribeReadiness(listener: () => void) {
   listeners.add(listener);
@@ -32,60 +34,99 @@ function cancelPoll() {
   poll = null;
   if (timer !== null) clearTimeout(timer);
   timer = null;
-  lastSocketCheck = -Infinity;
 }
 
-// Count from the start of each check, including a stalled connection or body.
-function schedule(delay = CHECK_INTERVAL_MS) {
-  timer = setTimeout(() => {
-    poll?.abort();
-    void check();
-  }, delay);
+function schedule() {
+  const ms = attempt >= 32 ? 10000 : session?.recoveringInbox ? CHECK_INTERVAL_MS
+    : [100, 250, 500, 1000][attempt] ?? 2000;
+  attempt++;
+  timer = setTimeout(check, Math.max(retryAt - Date.now(), Math.min(ms, ms * (0.95 + Math.random() / 10))));
 }
 
 async function check() {
-  timer = null;
   const owner = session;
-  if (!owner) return;
+  if (!owner || poll || bound) return;
+  cancelPoll();
   const controller = new AbortController();
   const ownsPoll = () => session === owner && poll === controller && !controller.signal.aborted;
   poll = controller;
-  schedule();
+  let retry = true;
+  timer = setTimeout(() => { cancelPoll(); schedule(); }, 2000);
   try {
     const response = await fetch('/api/v1/startup/readiness', {
       cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
     });
     if (!ownsPoll()) return;
-    if (response.status === 401) {
+    if (response.status === 401 || (response.ok && owner.binding && response.headers.get('X-Bridge-Binding') !== owner.binding)) {
       cancelPoll();
       owner.onUnauthorized();
       return;
     }
+    const delay = response.headers.get('Retry-After');
+    if (delay) retryAt = (isNaN(+delay) ? Date.parse(delay) : Date.now() + +delay * 1000) || 0;
     if (response.ok) {
       const result = responseSchema.safeParse(await response.json());
       if (ownsPoll() && result.success) {
-        if (result.data.inbox === 'ready' && result.data.analytics === 'ready' && timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
+        retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready');
+        if (result.data.inbox === 'ready') owner.recoveringInbox = false;
         publish(result.data);
       }
     }
   } catch {
     // A missed check says nothing about either store.
   } finally {
-    if (poll === controller) poll = null;
+    if (ownsPoll()) {
+      if (timer !== null) clearTimeout(timer);
+      timer = poll = null;
+      if (retry) schedule();
+    }
   }
 }
 
-export function startReadiness(onUnauthorized: () => void) {
+export const currentBinding = () => session?.binding;
+
+export function scoped(request: typeof fetch): typeof fetch {
+  return async (url, init) => {
+    const owner = session;
+    if (!owner?.binding) return request(url, init);
+    const headers = new Headers(init?.headers);
+    headers.set('X-Bridge-Binding', owner.binding);
+    const response = await request(url, { ...init, headers });
+    if (owner !== session) throw new DOMException('Cancelled', 'AbortError');
+    if (response.status === 401) owner.onUnauthorized();
+    return response;
+  };
+}
+
+export async function verifyBinding() {
+  const owner = session;
+  if (!owner?.binding || owner.verifying) return;
+  owner.verifying = true;
+  try {
+    await scoped(fetch)('/api/v1/startup/readiness', { method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(3000) });
+  } catch { /* Retry on the next checkpoint. */ }
+  finally { owner.verifying = false; }
+}
+
+export function startReadiness(onUnauthorized: () => void, binding?: string) {
   cancelPoll();
   if (session) publish(null);
-  const owner = { onUnauthorized };
+  const owner = { onUnauthorized, binding };
   session = owner;
+  bound = false;
+  retryAt = attempt = 0;
+  lastClose = -Infinity;
+  const events = new AbortController();
+  const wake = () => {
+    if (owner === session && !document.hidden && timer !== null && Date.now() >= retryAt) void check();
+  };
+  for (const name of ['online', 'visibilitychange', 'native-ready']) {
+    (name === 'visibilitychange' ? document : window).addEventListener(name, wake, { signal: events.signal });
+  }
   publish({ inbox: 'checking', analytics: 'checking' });
   void check();
   return () => {
+    events.abort();
     if (session !== owner) return;
     session = null;
     cancelPoll();
@@ -93,17 +134,23 @@ export function startReadiness(onUnauthorized: () => void) {
   };
 }
 
-// An opaque socket close is a reason to check, not a change in store state.
+export function acceptReadiness({ binding, ...stores }: Readiness & { binding: string }) {
+  if (binding !== session?.binding) return false;
+  bound = true;
+  cancelPoll();
+  attempt = 0;
+  publish(stores);
+  return true;
+}
+
 export function checkConnectionReadiness() {
-  if (current?.inbox !== 'ready' || poll) return;
-  // A fast sequence of refused upgrades must not create a tight request loop.
-  const now = performance.now();
-  const remaining = lastSocketCheck + CHECK_INTERVAL_MS - now;
-  if (remaining > 0 && timer !== null) return;
-  if (timer !== null) clearTimeout(timer);
-  lastSocketCheck = now + Math.max(remaining, 0);
-  if (remaining > 0) schedule(remaining);
-  else void check();
+  bound = false;
+  if (poll || timer !== null) return;
+  const since = Date.now() - lastClose;
+  lastClose = Date.now();
+  if (since > 10000) attempt = 0;
+  if (since > 10000 && retryAt <= Date.now()) void check();
+  else schedule();
 }
 
 // A route can be newer than a readiness check already in flight.
@@ -111,7 +158,13 @@ export function recheck(store: Store, status: 'starting' | 'unavailable') {
   if (!current || current[store] === status) return;
   cancelPoll();
   publish({ ...current, [store]: status });
-  schedule();
+  if (!bound) {
+    if (session && store === 'inbox') {
+      session.recoveringInbox = true;
+      attempt = 0;
+    }
+    schedule();
+  }
 }
 
 function waitForReady(store: Store, signal?: AbortSignal | null, command = false) {
@@ -192,7 +245,7 @@ export async function inboxCommand<T>(request: typeof fetch, attempt: (send: typ
       await waitForReady('inbox', init?.signal, true);
       checkOwner();
     }
-    const response = await request(url, init);
+    const response = await scoped(request)(url, init);
     if (response.status !== 503) return response;
     const failure = await storeFailure(response, 'command', init?.signal);
     checkOwner();
@@ -224,7 +277,7 @@ export async function readStoreData(store: Store, request: typeof fetch, url: st
     if (!checkAccess && current?.[store] !== 'ready') await waitForReady(store, init.signal);
     checkAccess = false;
     if (session !== owner || init.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-    const response = await request(url, init);
+    const response = await scoped(request)(url, init);
     const failure = response.status === 503 && !init.signal?.aborted && await storeFailure(response, 'read', init.signal);
     if (session !== owner) throw new DOMException('Cancelled', 'AbortError');
     if (!failure || init.signal?.aborted) return response;

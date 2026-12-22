@@ -354,7 +354,7 @@ class DesktopOnboardingCoordinator:
             if updated.rowcount != 1:
                 raise CommandRefused("setup_changed")
             self._current(connection, session)
-        events.publish()
+        events.publish(journey_id=snapshot["journey_id"])
         return "paused" if paused else "resumed"
 
     async def create_account_passkey(self, session, expected, *, actor=None):
@@ -424,7 +424,7 @@ class DesktopOnboardingCoordinator:
                 raise CommandRefused("authority_unavailable") from None
             self._current(connection,session)
             connection.execute("UPDATE desktop_setup_journeys SET revision=revision+1 WHERE journey_id=?",(current.journey_id,))
-        events.publish()
+        events.publish(journey_id=current.journey_id)
         return code
 
     def receipt(self, session, operation_id):
@@ -638,7 +638,7 @@ class DesktopOnboardingCoordinator:
     def _continue_finalization(self):
         operation = self._admit_automatic_finalization()
         if operation is not None:
-            events.publish()
+            events.publish(journey_id=operation["journey_id"])
             self._start(operation, reconcile=False, actor=None)
 
     async def command(self, session, command, *, actor=None):
@@ -649,7 +649,7 @@ class DesktopOnboardingCoordinator:
             # The accept is durable before this returns. Its transaction runs off the event loop.
             operation, fresh = await asyncio.to_thread(self._accept, session, command, actor=actor)
             if fresh:
-                events.publish()
+                events.publish(journey_id=operation["journey_id"])
                 if self.accepted is not None:
                     try:
                         self.accepted(operation)
@@ -693,7 +693,8 @@ class DesktopOnboardingCoordinator:
                 current = next((row for row in self._pending() if row["operation_id"] == operation_id), None)
                 if current is not None:
                     self._start(current, reconcile=True, actor=None, hint=dirty_hint)
-        events.publish()
+        if self._wake:
+            self._wake.set()
 
     def _start(self, operation, *, reconcile, actor, hint=False):
         operation_id = operation["operation_id"]
@@ -808,7 +809,7 @@ class DesktopOnboardingCoordinator:
                 connection.execute("UPDATE desktop_setup_journeys SET revision=revision+1 WHERE journey_id=?", (operation["journey_id"],))
         if changed:
             timing.mark(operation["operation_id"], "reconciled")
-            events.publish()
+            events.publish(journey_id=operation["journey_id"])
             settled = getattr(self.owner, "settled", None)
             if settled is not None:
                 settled(operation, result)
@@ -863,7 +864,7 @@ class DesktopOnboardingCoordinator:
                 # Finalization admission and pass reads run off the event loop. A commit during the read wakes the next pass.
                 finalized = await asyncio.to_thread(self._admit_automatic_finalization)
                 if finalized is not None and not self._closed:
-                    events.publish()
+                    events.publish(journey_id=finalized["journey_id"])
                     self._start(finalized, reconcile=False, actor=None)
                 facts = await asyncio.to_thread(self._pass_facts)
                 passkey_deadline = (None if self.account_passkeys is None else

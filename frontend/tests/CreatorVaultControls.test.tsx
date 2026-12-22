@@ -1,9 +1,7 @@
-import { readRecurringProgress } from '../src/analytics/recurringProgress';
 import { createTextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
-import { createBridgeTransportStore } from '../src/store/transportStore';
-import { identity } from '../src/story-only/findingsFixtures';
-import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
+import { readStoreData, recheck, startReadiness } from '../src/services/startupReadiness';
 import { MessageHistoryControls } from '../src/components/MessageHistoryControls';
 import { createHistorySettingsApi } from '../src/services/historySettingsApi';
 import { createCreatorVaultApi } from '../src/services/creatorVaultApi';
@@ -88,7 +86,7 @@ function result(
   };
 }
 
-const ARCHIVE_OFF = 'Choose how long this computer keeps your messages.';
+const ARCHIVE_OFF = 'Turn on to keep older messages here.';
 // An open dialog hides the page behind it from assistive technology, so checks made then look past that.
 const archiveSwitch = (behindDialog = false) => screen.getByRole<HTMLInputElement>('switch', { name: 'Archive', hidden: behindDialog });
 
@@ -167,7 +165,7 @@ describe('CreatorVaultControls', () => {
     expect(archiveSwitch().checked).toBe(false);
   });
 
-  it('surfaces incomplete managed deletion and retries dependent cleanup', async () => {
+  it('shows deletion progress and blocks downloads during automatic cleanup', async () => {
     const incompleteStatus: CreatorVaultStatus = {
       ...enabled,
       deletion_operation: {
@@ -208,12 +206,11 @@ describe('CreatorVaultControls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete all messages' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete all' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(await screen.findByText(/Deleting isn’t finished/)).toBeTruthy();
+    expect(await screen.findByText('Deleting messages…')).toBeTruthy();
     expect(screen.queryByText('Messages deleted.')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Finish deleting' }));
-    await waitFor(() => expect(retryDeletion).toHaveBeenCalledWith('operation-1'));
-    expect(await screen.findByText('Messages deleted.')).toBeTruthy();
-    expect(screen.queryByText(/Deleting isn’t finished/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Finish deleting' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Download messages' }).hasAttribute('disabled')).toBe(true);
+    expect(retryDeletion).not.toHaveBeenCalled();
   });
 
   it('shows the indefinite option only when the backend capability permits it', async () => {
@@ -331,7 +328,7 @@ it('replaces a pending processing check with unavailable analytics in settings',
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
 });
 
-it.each(['history', 'stored messages', 'export', 'progress'])('bounds a stalled 503 body for %s', async kind => {
+it.each(['history', 'stored messages', 'export', 'publication'])('bounds a stalled 503 body for %s', async kind => {
   vi.useFakeTimers();
   const cancel = vi.fn();
   const request = vi.fn<typeof fetch>(async url => {
@@ -346,14 +343,14 @@ it.each(['history', 'stored messages', 'export', 'progress'])('bounds a stalled 
   try {
     await vi.advanceTimersByTimeAsync(0);
     const vault = createCreatorVaultApi({ fetch: request });
-    const read = kind === 'progress'
-      ? readRecurringProgress(identity.account_ref, identity.profile_sha256.slice(7), new AbortController().signal)
+    const read = kind === 'publication'
+      ? readStoreData('analytics', fetch, '/api/v1/insights/findings/publication', { signal: new AbortController().signal })
       : kind === 'history' ? createHistorySettingsApi({ fetch: request }).get()
         : kind === 'export' ? vault.exportDocument() : vault.get();
     const outcome = vi.fn();
     void read.then(outcome, error => outcome({ status: error.status, name: error.constructor.name }));
     await vi.advanceTimersByTimeAsync(5000);
-    if (kind === 'progress') expect(outcome).toHaveBeenCalledWith({ kind: 'error' });
+    if (kind === 'publication') expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ status: 503 }));
     else expect(outcome).toHaveBeenCalledWith({ status: 503, name: kind === 'history' ? 'HistorySettingsApiError' : 'CreatorVaultApiError' });
     expect(request).toHaveBeenCalledTimes(2);
     expect(cancel).toHaveBeenCalledOnce();
@@ -374,4 +371,59 @@ it('shows unavailable in the open archive dialog instead of a generic save failu
     expect(await dialog.findByText(/couldn’t open your inbox/)).toBeTruthy();
     expect(dialog.queryByText(/couldn’t be saved/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }
+});
+
+function bindStorage() {
+  bridgeTransportStore.bindAccount('creator-1');
+  bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1', binding: 'boot.scope',
+    connection_id: crypto.randomUUID(), bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'test' });
+}
+function storage(history: string, vault: string) {
+  bridgeTransportStore.setSystem({ creator_account_id: 'creator-1', processing_mode: 'realtime', readiness: 'ready',
+    updated_at: new Date().toISOString(), detail: null, storage: { history, vault } });
+}
+
+it('recovers the initial vault read and follows policy and maintenance without replay', async () => {
+  bindStorage();
+  storage('a', 'one');
+  const api = { get: vi.fn().mockRejectedValueOnce(new Error('interrupted')).mockResolvedValue(disabled),
+    command: vi.fn(), exportDocument: vi.fn(), retryDeletion: vi.fn() };
+  try {
+    render(<ThemeProvider theme={theme}><CreatorVaultControls api={api} /></ThemeProvider>);
+    await act(async () => {});
+    expect(screen.queryByText(/Reload the page|unavailable|couldn’t check stored messages/i)).toBeNull();
+    expect(screen.getByText('Waiting for storage details…')).toBeTruthy();
+    await act(async () => { storage('a', 'one'); });
+    expect(archiveSwitch().checked).toBe(false);
+    expect(api.get).toHaveBeenCalledTimes(2);
+    await act(async () => { storage('changed', 'one'); });
+    expect(api.get).toHaveBeenCalledTimes(2);
+    api.get.mockResolvedValueOnce({ ...enabled, deletion_operation: { operation_id: 'job', status: 'pending', deletion_revision: 1 } });
+    await act(async () => { storage('a', 'two'); });
+    expect(archiveSwitch().checked).toBe(true);
+    expect(screen.getByText('Deleting messages…')).toBeTruthy();
+    api.get.mockResolvedValue(enabled);
+    await act(async () => { storage('a', 'three'); });
+    expect(screen.queryByText('Deleting messages…')).toBeNull();
+    await act(async () => { bindStorage(); });
+    expect(api.get).toHaveBeenCalledTimes(5);
+    expect(api.command).not.toHaveBeenCalled();
+    expect(api.retryDeletion).not.toHaveBeenCalled();
+  } finally { cleanup(); bridgeTransportStore.reset(); }
+});
+
+it('replaces a hung vault read at repair and drops its late policy', async () => {
+  vi.useFakeTimers();
+  bindStorage();
+  storage('a', 'one');
+  const late = Promise.withResolvers<typeof enabled>();
+  const api = { get: vi.fn().mockReturnValueOnce(late.promise).mockResolvedValue(disabled),
+    command: vi.fn(), exportDocument: vi.fn(), retryDeletion: vi.fn() };
+  try {
+    render(<ThemeProvider theme={theme}><CreatorVaultControls api={api} /></ThemeProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); storage('a', 'one'); });
+    expect(api.get).toHaveBeenCalledTimes(2);
+    await act(async () => late.resolve(enabled));
+    expect(archiveSwitch().checked).toBe(false);
+  } finally { cleanup(); bridgeTransportStore.reset(); vi.useRealTimers(); }
 });

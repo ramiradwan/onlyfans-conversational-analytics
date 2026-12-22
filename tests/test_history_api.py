@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.core.customer_release import CustomerReleaseConfig, CustomerReleaseConfigurationError
 from app.main import app
 from inner_protocol_harness import inner_protocol_app
-from app.persistence.history import StreamKey
+from app.persistence.history import ProjectionRepository, StreamKey
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from app.security.account_bindings import AccountResolutionRefused, EligibleAccount
@@ -584,7 +584,7 @@ def test_history_config_ack_is_reconciled_after_bind_and_on_heartbeat(
 
 
 def test_unavailable_projection_metrics_are_null_and_legacy_sample_routes_are_absent() -> None:
-    snapshot = transport_manager.projection.snapshot(DEV_ACCOUNT_ID)
+    snapshot = transport_manager.projection.window_snapshot(DEV_ACCOUNT_ID)
     assert snapshot["projection"]["status"] == "unavailable"
     assert all(metric["value"] is None for metric in snapshot["analytics"].values())
     with TestClient(app) as client:
@@ -800,3 +800,20 @@ console.log(JSON.stringify(await outbox.entries()));
         assert len(recovered) == 1
         assert recovered[0]["text"] == "Synthetic recovered history"
         assert response.json()["projection"]["status"] == "current"
+
+def test_visible_message_seek_checks_the_generation_and_centres_tied_rows(monkeypatch):
+    def unexpected_retry_check(*args):
+        pytest.fail("A generation-bound message page cannot restart as an unbound first page")
+
+    seed_projection()
+    path = "/api/v1/conversations/chat-1/messages"
+    with TestClient(app) as client:
+        generation = client.get(path).json()["projection_generation"]
+        monkeypatch.setattr(ProjectionRepository, "page_retry_check", unexpected_retry_check)
+        query = {"around": "message-2", "generation": generation, "limit": 3}
+        response = client.get(path, params=query)
+        assert response.status_code == 200
+        assert [row["message_id"] for row in response.json()["items"]] == ["message-1", "message-2", "message-3"]
+        assert client.get(path, params={**query, "generation": "other"}).status_code == 409
+        assert client.get(path, params={"around": "message-2"}).status_code == 400
+        assert client.get(path, params={"generation": generation}).status_code == 400

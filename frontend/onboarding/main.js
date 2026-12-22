@@ -5,30 +5,23 @@ import { DesktopSetupClient } from './client.js';
 import { canCancelOrdinarySignIn, renderSetup } from './view.js';
 import { openBrowserTask, openSetupCode, presentationGuard } from './browser-task.js';
 import { DesktopEnrollment } from './enrollment.js';
-import { savedDataEntry, savedDataLinkText, savedDataUrl } from '../shared-setup/saved-data-entry.js';
+import { followSavedEntry, savedDataLinkText, savedDataUrl } from '../shared-setup/saved-data-entry.js';
 import { authorityRecoveryView, authorityRecoveryOptions } from '../shared-setup/authority-recovery.js';
 import { followPasskeyOpen, nativePasskeyPresentation, openPasskeySettings, passkeyPermissionMessage,
   passkeyWindow } from '../shared-setup/passkey-window.js';
 
 applyTheme(document);
 const savedDataLink = document.getElementById('saved-data-open');
-let entry = 'unavailable';
+let entry = 'unknown';
 let updateEntryView = () => {};
-let entryRead;
-function checkSavedData() {
-  entryRead?.abort();
-  const controller = new AbortController();
-  entryRead = controller;
-  void savedDataEntry(controller.signal).then(result => {
-    if (controller.signal.aborted || result === entry) return;
-    entry = result;
-    savedDataLink.href = savedDataUrl;
-    savedDataLink.textContent = savedDataLinkText;
-    savedDataLink.hidden = result === 'unavailable';
-    updateEntryView();
-  });
-}
-checkSavedData();
+const stopEntry = followSavedEntry(result => {
+  if (result === entry) return;
+  entry = result;
+  savedDataLink.href = savedDataUrl;
+  savedDataLink.textContent = savedDataLinkText;
+  savedDataLink.hidden = result === 'unknown' || result === 'unavailable';
+  updateEntryView();
+});
 const fields = new URLSearchParams(location.hash.slice(1));
 let client;
 try {
@@ -39,7 +32,7 @@ try {
   let replacingCeremony = false;
   let provider = null;
   let finished = false;
-  let runtimeObserved = false, setupGeneration = null;
+  let setupGeneration = null;
   let chromeAvailable = false, chromeScope = null, chromeCheck = 0;
   const actionScope = state => {
     const value = state.snapshot;
@@ -64,7 +57,9 @@ try {
     || current.snapshot?.pending_operations.some(item => item.reason === 'chrome_unavailable');
   const scope = () => current.connected && missingChrome() && current.snapshot
     ? JSON.stringify([actionScope(current), current.pending, current.snapshot.pending_operations.map(item => item.operation_id)]) : null;
+  let browserRepair;
   const checkChrome = async () => {
+    clearTimeout(browserRepair);
     const owner = scope();
     if (finished || !owner) return;
     const generation = ++chromeCheck;
@@ -75,6 +70,9 @@ try {
         render();
       }
     } catch { /* A failed read cannot admit a browser launch. */ }
+    if (!finished && generation === chromeCheck && scope() === owner && !chromeAvailable) {
+      browserRepair = setTimeout(checkChrome, 15000);
+    }
   };
   const render = () => {
     const owner = scope();
@@ -132,10 +130,6 @@ try {
     if (client.session?.stage === 'setup' && state.connected && setupGeneration !== client.generation) {
       setupGeneration = client.generation;
       void passkeyWindow('discard_passkey_unlock');
-    }
-    if (client.session?.stage === 'runtime' && state.connected && !runtimeObserved) {
-      runtimeObserved = true;
-      checkSavedData();
     }
     if (restored && client.session?.stage === 'runtime') { void enrollment.check(); render(); return; }
     render();
@@ -340,16 +334,18 @@ try {
   }
   const onWake = () => {
     if (finished) return;
-    checkSavedData();
+    if (client.session?.stage === 'runtime' && enrollment.state.checked) void enrollment.check({ quiet: true });
     void checkChrome();
     client.wake?.();
   };
   const onVisibility = () => { if (!document.hidden) onWake(); };
   window.addEventListener('focus', onWake);
   document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   window.addEventListener('pagehide', () => {
     finished = true;
-    entryRead?.abort();
+    clearTimeout(browserRepair);
+    stopEntry();
     chromeCheck++;
     window.removeEventListener('focus', onWake);
     document.removeEventListener('visibilitychange', onVisibility);

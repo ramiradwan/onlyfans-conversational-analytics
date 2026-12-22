@@ -378,6 +378,36 @@ def test_slow_native_close_blocks_replacement_until_the_handle_is_gone(store, mo
     assert not worker.is_alive() and not store.open_connection_count(store.path)
 
 
+def test_a_new_handle_waits_for_a_closing_one_before_it_checks_the_files(store, monkeypatch):
+    closing_now, finish, checked = Event(), Event(), Event()
+    other, counts = store.connect(), []
+    close, identity = database_module._TrackedConnection._close_native, database_module.private_file_identity
+    def delayed(db):
+        if db is other:
+            closing_now.set()
+            assert finish.wait(10)
+        close(db)
+    def observed(*args, **options):
+        checked.set()
+        return identity(*args, **options)
+    def use():
+        with residence(store) as owner, store.read(connections=owner) as db:
+            counts.append(count(db))
+    monkeypatch.setattr(database_module._TrackedConnection, '_close_native', delayed)
+    workers = [Thread(target=other.close), Thread(target=use)]
+    workers[0].start()
+    try:
+        assert closing_now.wait(5)
+        monkeypatch.setattr(database_module, 'private_file_identity', observed)
+        workers[1].start()
+        assert not checked.wait(.5)
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(10)
+    assert counts == [3]
+
+
 @pytest.mark.parametrize('change', ['incarnation', 'pair', 'invalid'])
 def test_history_and_pair_changes_invalidate_an_open_handle(store, change):
     with residence(store) as owner:

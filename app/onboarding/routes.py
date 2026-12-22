@@ -62,10 +62,10 @@ def _refused(error):
 
 class DesktopEventResponse(StreamingResponse):
     """The response owns its subscription, even if no body is ever consumed."""
-    def __init__(self, coordinator, session, *, actor, active, deadline, notices=None, warm=None, scoped=False):
+    def __init__(self, coordinator, session, *, actor, active, deadline, notices=None, warm=None):
         self.coordinator, self.session = coordinator, session
         self.actor, self.active, self.deadline = actor, active, deadline
-        self.notices, self.warm, self.scoped = notices, warm, scoped
+        self.notices, self.warm = notices, warm
         super().__init__(self.frames(), media_type="text/event-stream", headers=HEADERS | {"X-Accel-Buffering": "no"})
         self.listener = None
 
@@ -76,14 +76,14 @@ class DesktopEventResponse(StreamingResponse):
         self.active.add(self.session.generation)
         self.listener = events.subscribe(self.session.journey_id)
         try:
-            await super().__call__(scope, receive, send)
+            loop, signal, *_ = self.listener
+            with self.coordinator.store.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set)):
+                await super().__call__(scope, receive, send)
         finally:
             events.unsubscribe(self.listener)
             self.active.discard(self.session.generation)
 
     def _projection(self, actor):
-        if not self.scoped:
-            return self.coordinator.read(self.session, actor=actor), None
         # The same read connection resolves the snapshot and its current
         # notice scopes. A change while reading keeps the stream invalidated.
         with self.coordinator.store.database.shared_reads():
@@ -94,8 +94,9 @@ class DesktopEventResponse(StreamingResponse):
 
     async def frames(self):
         signal = self.listener[1]
+        loop = asyncio.get_running_loop()
+        repair = loop.time() + 15
         previous = None
-        shown = json.dumps({"notices": []}, separators=(",", ":"))
         try:
             while not self.coordinator._closed:
                 # Clear before the authoritative read. A commit while reading or
@@ -108,27 +109,21 @@ class DesktopEventResponse(StreamingResponse):
                 if self.warm is not None and SIGN_IN_ACTIONS.intersection(snapshot.get("allowed_actions", ())):
                     # Only a connection is opened. Every sign-in write still starts from its click.
                     self.warm()
-                event = SCOPED_SETUP_EVENT if self.scoped else "setup"
-                projection = {"snapshot": snapshot, "browser_notices": scoped_notices} if self.scoped else snapshot
+                projection = {"snapshot": snapshot, "browser_notices": scoped_notices}
                 encoded = json.dumps(projection, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-                if self.scoped and len(encoded.encode("utf-8")) > SETUP_FRAME_UTF8_BYTES:
+                if len(encoded.encode("utf-8")) > SETUP_FRAME_UTF8_BYTES:
                     return
-                if encoded != previous:
-                    yield f"event: {event}\ndata: {encoded}\n\n"
+                if encoded != previous or loop.time() >= repair:
+                    repair = loop.time() + 15
+                    yield f"event: {SCOPED_SETUP_EVENT}\ndata: {encoded}\n\n"
                     previous = encoded
-                if self.notices is not None and not self.scoped:
-                    # Display-only helper notices. Older pages ignore this event.
-                    notices = json.dumps({"notices": self.notices(self.session)}, separators=(",", ":"))
-                    if notices != shown:
-                        yield "event: browser-notices\ndata: " + notices + "\n\n"
-                        shown = notices
                 remaining = min(self.session.expires_at - self.coordinator.admissions._now(), self.deadline())
                 if remaining <= 0:
                     yield "event: setup-end\ndata: {}\n\n"
                     return
                 timed_out = False
                 try:
-                    await asyncio.wait_for(signal.wait(), min(15, remaining))
+                    await asyncio.wait_for(signal.wait(), min(max(0, repair - loop.time()), remaining))
                 except TimeoutError:
                     timed_out = True
                 remaining = min(self.session.expires_at - self.coordinator.admissions._now(), self.deadline())
@@ -136,7 +131,7 @@ class DesktopEventResponse(StreamingResponse):
                     yield "event: setup-end\ndata: {}\n\n"
                     return
                 if timed_out:
-                    yield ": keepalive\n\n"
+                    previous = None
         except (AdmissionRefused, CommandRefused, HTTPException):
             return
 
@@ -231,7 +226,6 @@ def desktop_router(coordinator: DesktopOnboardingCoordinator, *, actor=lambda re
         if profiles and profiles != [SCOPED_SETUP_EVENT]:
             raise HTTPException(400, "Invalid setup event profile")
         return DesktopEventResponse(coordinator, session, actor=lambda: actor(request, False),
-                                    active=active_streams, deadline=next_expiry, notices=notices, warm=warm,
-                                    scoped=bool(profiles))
+                                    active=active_streams, deadline=next_expiry, notices=notices, warm=warm)
 
     return router

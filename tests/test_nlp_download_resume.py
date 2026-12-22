@@ -96,7 +96,8 @@ def test_approved_transfer_retries_only_the_same_connection_failure(tmp_path, mo
         state.mode = 'always'
     if action == 'hash':
         state.mode = 'bad_hash'
-    assert nlp_dependencies.TRANSFER_RETRY_DELAYS == (2, 8, 30)
+    assert nlp_dependencies.TRANSFER_RETRY_DELAYS[:3] == (2, 8, 30)
+    assert set(nlp_dependencies.TRANSFER_RETRY_DELAYS[3:]) == {60}
     delays = (.05, .08, .1) if action == 'exhaust' else (.7, 1, 2)
     monkeypatch.setattr(nlp_dependencies, 'TRANSFER_RETRY_DELAYS', delays)
     try:
@@ -151,6 +152,7 @@ def test_reopen_rehashes_prefix_and_handles_range_or_full_restart(interrupted, m
     env.service = env.construct()
     env.service.start()
     assert state.requests == [None]
+    assert env.service.observation(operation_id)['state'] == 'interrupted'
     state.mode = mode
     # A tail not included in the durable checkpoint is never reused.
     with path.open('ab') as stream:
@@ -413,3 +415,80 @@ def test_state_change_at_eof_prevents_verification_and_staging(interrupted, monk
     else:
         assert path.read_bytes() == raw
         assert op['partials'][asset.artifact_id]['bytes'] == len(raw)
+
+def test_download_continues_when_space_returns(tmp_path, monkeypatch):
+    env, state, _, _ = arrange_interruption(tmp_path)
+    monkeypatch.setattr(nlp_dependencies, 'TRANSFER_RETRY_DELAYS', (.01, .01, .01))
+    try:
+        plan = env.service.plan(env.profile.profile_id, env.profile.revision)
+        original = nlp_dependencies.shutil.disk_usage
+        checks = []
+
+        def space(path):
+            if path == env.service.spool and not checks:
+                checks.append(path)
+                return SimpleNamespace(free=0)
+            return original(path)
+
+        monkeypatch.setattr('shutil.disk_usage', space)
+        operation = env.service.acquire(env.profile.profile_id, env.profile.revision, plan_id=plan['operation_id'])
+        env.service.thread.join(10)
+        assert env.service.observation(operation)['state'] == 'complete'
+        assert state.requests == [None, f'bytes={BLOCK_BYTES}-']
+    finally:
+        assert env.service.close()
+        cleanup(env.fixture)
+
+@pytest.mark.parametrize("clears", [True, False])
+def test_interrupted_transfer_reconciles_until_approval_expires(tmp_path, monkeypatch, clears):
+    env, state, _, _ = arrange_interruption(tmp_path)
+    service = env.service
+    tick = [0]
+    state.mode = 'always'
+
+    def wait(seconds):
+        tick[0] = tick[0] + seconds if tick[0] else nlp_dependencies.ACQUISITION_SECONDS - 6
+        if clears and tick[0] > nlp_dependencies.ACQUISITION_SECONDS - 6:
+            state.mode = 'range'
+
+    origin = time.monotonic()
+    monkeypatch.setattr(service, 'monotonic', lambda: origin + tick[0])
+    monkeypatch.setattr(service._retry_wakeup, 'wait', wait)
+    try:
+        operation = env.acquire()
+        result = service.observation(operation)
+        if clears:
+            assert result['state'] == 'complete'
+            assert tick[0] < nlp_dependencies.ACQUISITION_SECONDS
+        else:
+            assert tick[0] == nlp_dependencies.ACQUISITION_SECONDS
+            assert not result['in_flight'] and not result['retry_scheduled']
+            assert result['state'] == 'interrupted'
+            state.mode = 'range'
+            assert resume(env, operation)['state'] == 'complete'
+        assert state.requests[1:] == [f'bytes={BLOCK_BYTES}-'] * (len(state.requests) - 1)
+    finally:
+        assert service.close()
+        cleanup(env.fixture)
+
+def test_download_continues_after_space_returns_during_staging(tmp_path, monkeypatch):
+    env, state, _, _ = arrange_interruption(tmp_path)
+    monkeypatch.setattr(nlp_dependencies, 'TRANSFER_RETRY_DELAYS', (.01, .01, .01))
+    try:
+        poll = env.artifacts._poll
+        checks = []
+
+        def space(check, root_id, *, writing=0):
+            if writing and not checks:
+                checks.append(writing)
+                raise nlp_dependencies.ArtifactStoreError('artifact_store_disk_reserve')
+            return poll(check, root_id, writing=writing)
+
+        monkeypatch.setattr(env.artifacts, '_poll', space)
+        operation = env.acquire()
+        assert len(checks) == 1
+        assert env.service.observation(operation)['state'] == 'complete'
+        assert state.requests == [None, f'bytes={BLOCK_BYTES}-']
+    finally:
+        assert env.service.close()
+        cleanup(env.fixture)

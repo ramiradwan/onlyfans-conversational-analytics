@@ -102,7 +102,10 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
   const close = vi.fn();
   vi.stubGlobal('EventSource', class {
     constructor(path: string) { expect(path).toBe('/api/v1/saved-data/session/events'); }
-    addEventListener = events.addEventListener.bind(events);
+    addEventListener(name: string, receive: EventListener) {
+      events.addEventListener(name, receive);
+      queueMicrotask(() => events.dispatchEvent(archiveFrame('a')));
+    }
     close = close;
   });
   let opening = action === 'startup';
@@ -148,7 +151,7 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
   }
   expect(await screen.findByRole('button', { name: 'Unlock saved data' })).toBeTruthy();
   expect(screen.queryByText('A saved message')).toBeNull();
-  expect(close).toHaveBeenCalled();
+  await waitFor(() => expect(close).toHaveBeenCalled());
   await act(async () => { window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('dipsy-passkey-open')); });
   expect(request.mock.calls.filter(([path]) => path.endsWith('/login/windows-hello'))).toHaveLength(1);
   cleanup();
@@ -202,8 +205,8 @@ describe('WebAuthn access view', () => {
     const api = { state: vi.fn(async () => ({ enrolled: false, authenticated: false })), enroll: vi.fn(async () => {}), login: vi.fn(async () => {}) };
     const view = renderView(api);
     const create = await screen.findByRole('button', { name: 'Create passkey' });
-    expect(screen.getByRole('heading', { name: 'Protect your analytics on this computer' })).toBeTruthy();
-    expect(screen.getByText('Create a passkey. Your computer will ask you to confirm it’s you, so only you can open your analytics here.')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Set up a passkey' })).toBeTruthy();
+    expect(screen.getByText('Your computer will ask you to confirm it’s you.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Sign in with passkey' })).toBeNull();
     fireEvent.click(create);
     await waitFor(() => expect(view.onAuthenticated).toHaveBeenCalledTimes(1));
@@ -813,7 +816,10 @@ it('shows the blocked protected recovery result while the original command is pe
 
 it.each(['single', 'complete', 'incomplete'])('removes confirmed saved data before the next view read for %s deletion', async kind => {
   nativeOpen(true);
-  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  vi.stubGlobal('EventSource', class {
+    addEventListener(_name: string, receive: EventListener) { queueMicrotask(() => receive(archiveFrame('a'))); }
+    close() {}
+  });
   let deleted = false;
   let writes = 0;
   vi.stubGlobal('fetch', vi.fn(async (path: string) => {
@@ -867,7 +873,10 @@ it.each(['second', 'unavailable', 'denied', 'lock'] as const)('ends a saved dele
 
 async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 'second' | 'unavailable' | 'denied' | 'lock') {
   nativeOpen(true);
-  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  vi.stubGlobal('EventSource', class {
+    addEventListener(_name: string, receive: EventListener) { queueMicrotask(() => receive(archiveFrame('a'))); }
+    close() {}
+  });
   let state = 'ready';
   const writes: string[] = [];
   const failure = (detail: string) => Response.json({ detail }, { status: 503 });
@@ -928,3 +937,153 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   expect(new Set(writes).size).toBe(1);
   expect(request.mock.calls.every(([path]) => !path.endsWith('/startup/readiness'))).toBe(true);
 }
+
+it('rechecks the same access category when returning to a newly unlocked session', async () => {
+  const state = vi.fn().mockResolvedValueOnce({ enrolled: true, authenticated: false })
+    .mockResolvedValue({ enrolled: true, authenticated: true });
+  const api = { state, watch: pushedStream().watch, enroll: vi.fn(), login: vi.fn() };
+  const view = renderView(api);
+  await screen.findByRole('button', { name: 'Sign in with passkey' });
+  fireEvent(window, new Event('pageshow'));
+  await waitFor(() => expect(view.onAuthenticated).toHaveBeenCalledOnce());
+  expect(api.login).not.toHaveBeenCalled();
+});
+
+it('discards a late status from before pagehide', async () => {
+  const gate = deferred();
+  const state = vi.fn().mockImplementationOnce(async () => {
+    await gate.promise;
+    return { enrolled: true, authenticated: true };
+  }).mockResolvedValue({ enrolled: true, authenticated: false });
+  const view = renderView({ state, enroll: vi.fn(), login: vi.fn() });
+  fireEvent(window, new Event('pagehide'));
+  await act(async () => gate.resolve());
+  expect(view.onAuthenticated).not.toHaveBeenCalled();
+  fireEvent(window, new Event('pageshow'));
+  await waitFor(() => expect(view.signIn().disabled).toBe(false));
+});
+
+function archiveFrame(version: string) {
+  return new MessageEvent('access', { data: JSON.stringify({ access: 'available', revision: version.repeat(64) }) });
+}
+
+it.each([true, false])('tracks committed archive changes only under current access with watcher %s', async watched => {
+  nativeOpen(true);
+  let dispatch!: (data: string) => void, disconnect!: () => void;
+  vi.stubGlobal('EventSource', class {
+    constructor() { disconnect = () => this.onerror(); }
+    onerror = () => {};
+    addEventListener(_name: string, receive: (event: MessageEvent) => void) {
+      dispatch = data => receive(new MessageEvent('access', { data }));
+    }
+    close() {}
+  });
+  let present = true;
+  const fetcher = vi.fn(async (path: string) => {
+    if (path.endsWith('/available')) return Response.json({ available: true });
+    if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
+      generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
+    if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
+    if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
+    if (path.endsWith('/view')) return Response.json({ messages: present ? [{ id: 'one', text: 'Example row', sent_at: '' }] : [], next: null });
+    throw new Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<ThemeProvider theme={theme}>
+    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: watched })}</script>
+    <SavedDataView />
+  </ThemeProvider>);
+  if (watched) {
+    await waitFor(() => expect(dispatch).toBeTypeOf('function'));
+    expect(screen.getByText('Opening your saved data…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Lock saved data' })).toBeNull();
+    expect(screen.queryByText(/Use your passkey to open/)).toBeNull();
+    expect(screen.queryByText('Example row')).toBeNull();
+    act(() => dispatch(archiveFrame('a').data));
+  }
+  await screen.findByText('Example row');
+  present = false;
+  if (watched) act(() => dispatch(archiveFrame('b').data));
+  else fireEvent.focus(window);
+  await waitFor(() => expect(screen.queryByText('Example row')).toBeNull());
+  expect(screen.getByRole('button', { name: 'Lock saved data' })).toBeTruthy();
+  if (watched) act(() => disconnect());
+  else fireEvent(window, new Event('pagehide'));
+  await screen.findByRole('button', { name: 'Unlock saved data' });
+  expect(fetcher.mock.calls.filter(([p]) => p.endsWith('/login/begin'))).toHaveLength(1);
+  expect(fetcher.mock.calls.filter(([p]) => p.endsWith('/view'))).toHaveLength(2);
+});
+
+it('counts one initial read and a separate read after leaving the window', async () => {
+  const state = vi.fn(async () => ({ enrolled: true, authenticated: false }));
+  renderView({ state, enroll: vi.fn(), login: vi.fn() });
+  await screen.findByRole('button', { name: 'Sign in with passkey' });
+  await act(async () => {
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }));
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(state).toHaveBeenCalledOnce();
+  await act(async () => {
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(state).toHaveBeenCalledTimes(2);
+});
+
+it('does not refresh the sign-in behind hidden controls while fonts load', async () => {
+  const fonts = deferred();
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { load: () => fonts.promise.then(() => []) } });
+  const state = vi.fn(async () => ({ enrolled: true, authenticated: false }));
+  try {
+    renderView({ state, enroll: vi.fn(), login: vi.fn() });
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    await act(async () => { fonts.resolve(); });
+    await screen.findByRole('button', { name: 'Sign in with passkey' });
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(state).toHaveBeenCalledOnce();
+  } finally { Reflect.deleteProperty(document, 'fonts'); }
+});
+
+it('keeps archive pages on an equal repair and clears results before showing a deleted archive', async () => {
+  nativeOpen(true);
+  let present = true;
+  const fetcher = vi.fn(async (path: string) => {
+    if (path.endsWith('/available')) return Response.json({ available: true });
+    if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
+      generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
+    if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
+    if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
+    const revision = (present ? 'a' : 'b').repeat(64);
+    if (path.includes('/view?')) return Response.json({ revision, messages: [{ id: 'two', text: 'Older row', sent_at: '' }], next: null });
+    if (path.endsWith('/view')) return Response.json({ revision, deletion_pending: !present,
+      messages: present ? [{ id: 'one', text: 'First row', sent_at: '' }] : [], next: present ? 'one' : null });
+    if (path.endsWith('/results')) return Response.json({ items: [{ kind: 'Full', contribution_id: 'sample' }], next: null });
+    if (path.endsWith('/Full/sample')) return Response.json({ members: [{ record_utf8: '{}' }] });
+    if (path.endsWith('/metrics')) return Response.json({ creator_metrics: { message_count: 2 } });
+    throw new Error('Unexpected request');
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<ThemeProvider theme={theme}>
+    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: false })}</script>
+    <SavedDataView />
+  </ThemeProvider>);
+  fireEvent.click(await screen.findByText('Show more messages'));
+  await screen.findByText('Older row');
+  fireEvent.click(screen.getByText('Show saved results'));
+  fireEvent.click(await screen.findByText('View result'));
+  await screen.findByLabelText('Saved analysis result');
+  fireEvent.click(screen.getByText('View saved metrics'));
+  await screen.findByRole('region', { name: 'Saved metrics' });
+  await act(async () => { fireEvent.focus(window); });
+  expect.soft(screen.queryByText('Older row')).toBeTruthy();
+  present = false;
+  fireEvent.focus(window);
+  await screen.findByText('Deleting saved data…');
+  for (const name of ['Finish deletion', 'Export saved data', 'View saved metrics', 'Export saved metrics', 'Show saved results']) {
+    expect(screen.queryByRole('button', { name })).toBeNull();
+  }
+  expect(screen.queryByText('Older row')).toBeNull();
+  expect(screen.queryByText('View result')).toBeNull();
+  expect(screen.queryByLabelText('Saved analysis result')).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Saved metrics' })).toBeNull();
+});

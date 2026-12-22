@@ -93,6 +93,26 @@ def _filename(artifact: Artifact, profile: AnalysisProfile | None = None) -> str
     return hashlib.sha256(artifact.artifact_id.encode("utf-8")).hexdigest() + ".data"
 
 
+def inventory_stamp(root, profile, closure):
+    """Observe membership and file metadata without opening model data."""
+    try:
+        directory = root / closure
+        expected = {_filename(a, profile): a.size_bytes for a in profile.artifacts if a.role in DATA_ROLES}
+        expected["artifacts.json"] = None
+        identity = _identity(_directory(directory))
+        if _names(directory) != set(expected):
+            return None
+        entries = []
+        for name, size in expected.items():
+            value = _regular(directory / name)
+            if size is not None and value.st_size != size:
+                return None
+            entries.append((_identity(value), value.st_mtime_ns, value.st_size))
+        return identity, entries
+    except (OSError, ValueError):
+        return None
+
+
 def _expected(profile: AnalysisProfile):
     from app.nlp.foundry_profile import FoundryQualificationProfile, read_foundry_profile
 

@@ -195,7 +195,7 @@ def test_http_routes_use_current_policy_csrf_versions_and_no_store(application):
 
 
 @pytest.mark.parametrize("bridge_ready", [False, True])
-def test_pairing_opens_before_bridge_and_notifies_an_active_bridge(application, monkeypatch, bridge_ready):
+def test_pairing_opens_without_announcing_an_uncommitted_result(application, monkeypatch, bridge_ready):
     from app.bootstrap import _TransportReference, bridge_store, canonical_store
 
     app, service = application
@@ -212,12 +212,7 @@ def test_pairing_opens_before_bridge_and_notifies_an_active_bridge(application, 
     assert reply.status_code == 201
     assert reply.json() == service.public()
     assert service.calls == [("open", POLICY, "account")]
-    if bridge_ready:
-        assert len(notices) == 2
-        assert notices[0] == ("account", 0.0)
-        assert notices[1][0] == "account" and notices[1][1] > 0.0
-    else:
-        assert notices == []
+    assert notices == []
 
 
 @pytest.mark.parametrize(
@@ -798,16 +793,13 @@ async def test_disconnect_during_result_delivery_aborts_pending_pin(monkeypatch)
     assert socket.closed == [{"code": 1008, "reason": "pairing_state_refused"}]
 
 
-def test_confirm_forwards_a_browser_verified_code_and_announces_changes(
+def test_confirm_forwards_a_browser_verified_code_without_adapter_notices(
     application, monkeypatch
 ):
     app, service = application
     notices = []
-    monkeypatch.setattr(
-        routes.transport_manager,
-        "notify_companion_changed",
-        lambda account, **options: notices.append((account, options)),
-    )
+    monkeypatch.setattr(routes, "transport_manager", SimpleNamespace(
+        notify_companion_changed=lambda account, **options: notices.append((account, options))))
     with client_for(app) as client:
         opened = client.post(
             "/api/v1/companion/pairings",
@@ -822,9 +814,7 @@ def test_confirm_forwards_a_browser_verified_code_and_announces_changes(
     assert opened.status_code == 201
     assert confirmed.status_code == 200
     assert service.calls[-1] == ("confirm", POLICY, PAIRING_ID, 3, "042917")
-    # The open schedules an expiry notice after its immediate change notice.
-    assert [account for account, _ in notices] == ["account", "account", "account"]
-    assert notices[1][1]["delay_seconds"] >= 0
+    assert notices == []
 
 
 @pytest.mark.parametrize(
@@ -895,3 +885,10 @@ def test_revocation_notifies_the_pin_sessions_before_it_commits(application, mon
         ("notice", "account", "companion.revoked", {"pairing_id": PAIRING_ID}),
         ("revoke", PAIRING_ID, 4),
     ]
+
+def test_current_window_read_uses_the_same_session_policy(application):
+    app, service = application
+    with client_for(app) as client:
+        response = client.get("/api/v1/companion/pairings/current")
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert service.calls == [("status", POLICY, None)]

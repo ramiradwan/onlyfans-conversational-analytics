@@ -55,7 +55,9 @@ describe('Question client', () => {
   });
   it('does not submit requests without a session CSRF token', async () => {
     const fetcher = vi.fn();
-    await expect(createQuestionApi({ fetcher, csrf: () => null }).answer(plan)).rejects.toThrow('sign in');
+    await expect(createQuestionApi({ fetcher, csrf: () => null }).answer(plan)).rejects.toMatchObject({
+      state: 'unavailable', message: 'Your session ended.',
+    });
     expect(fetcher).not.toHaveBeenCalled();
   });
   it.each([401, 403, 404, 422, 503])('does not echo server text for status %i', async (status) => {

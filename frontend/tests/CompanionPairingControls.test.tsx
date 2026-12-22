@@ -74,6 +74,89 @@ afterEach(() => {
 });
 
 describe('companion pairing controls', () => {
+  it('drains a newer revision after a held attempt and pin read without showing the late answer', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const pin = { ...awaiting, version: 4, state: 'admitted' as const, comparison_code: null };
+    const get = vi.fn().mockImplementationOnce(async () => { await held; return awaiting; }).mockResolvedValue(pin);
+    const pins = vi.fn().mockResolvedValueOnce([]).mockImplementationOnce(async () => { await held; return []; }).mockResolvedValue([pin]);
+    const api = makeApi({ get, pins });
+    mount(api);
+    await click('Pair manually in another browser profile');
+    await brainNotice();
+    expect(get).toHaveBeenCalledTimes(1);
+    const before = pins.mock.calls.length;
+    await brainNotice();
+    await brainNotice();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(pins).toHaveBeenCalledTimes(before);
+    await act(async () => release());
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(pins).toHaveBeenCalledTimes(before + 1);
+    expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    expect(screen.getByRole('button', { name: 'Browser extension options' })).toBeTruthy();
+    expect(api.change).not.toHaveBeenCalled();
+    pins.mockResolvedValue([]);
+    await brainNotice();
+    expect(screen.queryByText(/Connection approved/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Connection options' })).toBeTruthy();
+  });
+
+  it('rereads both pairing resources on resync even when the head has not advanced', async () => {
+    const api = makeApi();
+    mount(api);
+    await click('Pair manually in another browser profile');
+    await act(async () => bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1',
+      bridge_session_id: 'first', connection_id: 'first', negotiated_protocol_version: '2', server_version: 'test', binding: 'boot.scope' }));
+    await brainNotice();
+    const reads = vi.mocked(api.pins).mock.calls.length;
+    await act(async () => bridgeTransportStore.beginResync());
+    await act(async () => bridgeTransportStore.setCompanion({
+      creator_account_id: 'creator-1', revision, changed_at: now.toISOString(),
+    }));
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.pins).toHaveBeenCalledTimes(reads + 1);
+    expect(api.change).not.toHaveBeenCalled();
+  });
+
+  it('drains a notice delivered during open without repeating the command', async () => {
+    let resolve!: (value: CompanionPairingStatus) => void;
+    const api = makeApi({ open: vi.fn(() => new Promise<CompanionPairingStatus>(done => { resolve = done; })) });
+    mount(api);
+    await click('Pair manually in another browser profile');
+    await brainNotice();
+    expect(api.get).not.toHaveBeenCalled();
+    await act(async () => resolve(open));
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(api.open).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('Connection comparison code')).toBeTruthy();
+  });
+
+  it('compares checkpoints to applied reads and revalidates equal revisions on a new binding', async () => {
+    const api = makeApi();
+    mount(api);
+    await click('Pair manually in another browser profile');
+    await brainNotice();
+    const checkpoint = async (version: number) => act(async () => bridgeTransportStore.setCompanion({
+      creator_account_id: 'creator-1', revision: version, changed_at: new Date().toISOString(),
+    }));
+    const reads = vi.mocked(api.pins).mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await checkpoint(revision);
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(api.pins).toHaveBeenCalledTimes(reads);
+    await checkpoint(revision + 1);
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.pins).toHaveBeenCalledTimes(reads + 1);
+    await act(async () => bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1',
+      bridge_session_id: 'second', connection_id: 'second', negotiated_protocol_version: '2', server_version: 'test' }));
+    await checkpoint(revision + 1);
+    expect(api.get).toHaveBeenCalledTimes(3);
+    expect(api.pins).toHaveBeenCalledTimes(reads + 2);
+    expect(api.open).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the current pairing helper notice in Settings until the operation leaves', async () => {
     const source = desktopFixture(false);
     const pairing = { operation_id: '22222222-2222-4222-8222-222222222222', action: 'browser.pair', state: 'waiting', reason: 'none' };
@@ -93,18 +176,19 @@ describe('companion pairing controls', () => {
     expect(source.api.begin).not.toHaveBeenCalled();
   });
 
-  it('removes the connected badge when the bridge is lost and restores it on recovery', async () => {
+  it('shows catch-up while connected without verified messages and clears it on a drop', async () => {
     bridgeTransportStore.setConnection('connected');
     bridgeTransportStore.setAgent({ creator_account_id: 'creator-1', status: 'connected', agent_installation_id: null, connection_id: null,
       required_config_revision: 'r1', applied_config_revision: 'r1', required_history_settings_revision: 1,
-      applied_history_settings_revision: 1, last_heartbeat_at: null, degraded_reason: null, browser: null });
+      applied_history_settings_revision: 1, last_heartbeat_at: null, degraded_reason: null, browser: { capture: 'active', site_access: 'granted',
+        history_permission: 'granted', legal_review_required: false, reported_at: now.toISOString() } });
     mount(makeApi({ pins: vi.fn(async () => [{ ...awaiting, state: 'admitted', version: 4, comparison_code: null }]) }));
     await act(async () => {});
-    expect(screen.getByText('Connected', { exact: true })).toBeTruthy();
+    expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
     await act(async () => bridgeTransportStore.setConnection('disconnected'));
-    expect(screen.queryByText('Connected', { exact: true })).toBeNull();
+    expect(screen.queryByText('Catching up', { exact: true })).toBeNull();
     await act(async () => bridgeTransportStore.setConnection('connected'));
-    expect(screen.getByText('Connected', { exact: true })).toBeTruthy();
+    expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
   });
   it('restores connected extensions and disconnects only the displayed account connection', async () => {
     const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };
@@ -164,10 +248,10 @@ describe('companion pairing controls', () => {
     await act(async () => {});
     expect(screen.queryByRole('button', { name: 'Browser extension options' })).toBeNull();
     await click('Browser alert');
-    expect(screen.getByRole('alert').textContent).toBe('Connected extensions couldn’t be checked.');
+    expect(screen.getByRole('alert').textContent).toBe('Checking connected extensions…');
   });
 
-  it('keeps simultaneous browser and connection-list errors in one feedback region with an explicit scoped retry', async () => {
+  it('keeps simultaneous browser and connection-list errors in one feedback region until the next connection update', async () => {
     useUserStore.getState().actions.setUserRole('creator-ceo');
     bridgeTransportStore.setConnection('connected');
     bridgeTransportStore.setAgent({ creator_account_id: 'creator-1', status: 'connected', agent_installation_id: null, connection_id: null,
@@ -189,14 +273,11 @@ describe('companion pairing controls', () => {
     await click('Browser alert');
     const feedback = screen.getByRole('alert');
     expect(feedback.textContent).toContain('The browser extension is not connected right now.');
-    expect(feedback.textContent).toContain('Connected extensions couldn’t be checked.');
+    expect(feedback.textContent).toContain('Checking connected extensions…');
     expect(feedback.textContent).not.toContain('private response');
-    const retry = screen.getByRole('button', { name: 'Retry checking connected extensions' });
-    retry.focus();
-    await click('Retry checking connected extensions');
+    expect(screen.queryByRole('button', { name: 'Retry checking connected extensions' })).toBeNull();
+    await brainNotice();
     expect(pins).toHaveBeenCalledTimes(3);
-    expect(retry).toHaveProperty('disabled', true);
-    expect(screen.getByRole('button', { name: 'Retry checking connected extensions' })).toBe(retry);
     expect(api.open).not.toHaveBeenCalled();
     expect(api.change).not.toHaveBeenCalled();
     expect(browserApi.setCapture).toHaveBeenCalledTimes(1);
@@ -214,9 +295,9 @@ describe('companion pairing controls', () => {
     await click('Pair manually in another browser profile');
     expect(api.open).toHaveBeenCalledWith('creator-1', expect.any(AbortSignal));
     expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
-    expect(screen.getByText('This attempt expires in 5:00.')).toBeTruthy();
+    expect(screen.getByText('Time left: 5:00.')).toBeTruthy();
     expect(screen.getByText('Waiting for the extension…')).toBeTruthy();
-    expect(screen.getByText(/choose Connection details, then Open code comparison/)).toBeTruthy();
+    expect(screen.getByText(/Open Connection details in your extension settings/)).toBeTruthy();
     await act(async () => vi.advanceTimersByTimeAsync(1000));
     expect(api.get).not.toHaveBeenCalled();
     await brainNotice();
@@ -233,7 +314,9 @@ describe('companion pairing controls', () => {
     expect(api.change).not.toHaveBeenCalled();
     expect(screen.getByRole('heading', { name: 'Confirm the connection' })).toBeTruthy();
     fireEvent.click(screen.getByRole('checkbox'));
+    vi.mocked(api.pins).mockResolvedValue([{ ...awaiting, state: 'admitted', comparison_code: null, version: 4 }]);
     await click('Confirm connection');
+    await brainNotice();
     expect(api.change).toHaveBeenCalledWith(open.pairing_id, 'confirm', 3, expect.any(AbortSignal));
     expect(screen.getByText(/Connection approved. Waiting for the extension./)).toBeTruthy();
     await act(async () => vi.advanceTimersByTimeAsync(300_000));
@@ -245,17 +328,22 @@ describe('companion pairing controls', () => {
   it('does not restart the original countdown when the comparison becomes available', async () => {
     const api = makeApi({
       open: vi.fn(async () => ({ ...open, expires_at: '2026-09-12T12:00:02Z' })),
-      get: vi.fn(async () => awaiting),
+      get: vi.fn().mockResolvedValueOnce(awaiting).mockResolvedValue({ ...awaiting, state: 'expired', version: 4 }),
     });
     mount(api);
     await click('Pair manually in another browser profile');
-    expect(screen.getByText('This attempt expires in 0:02.')).toBeTruthy();
+    expect(screen.getByText('Time left: 0:02.')).toBeTruthy();
     await brainNotice();
     expect(screen.getByLabelText('Connection comparison code').textContent).toBe('012 345');
     await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(api.get).toHaveBeenCalledTimes(2);
     expect(screen.getByText('Time ran out before the connection finished.')).toBeTruthy();
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    expect(screen.getByRole('button', { name: 'Connect again' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Confirm connection' })).toBeNull();
     expect(api.change).not.toHaveBeenCalled();
+    await click('Connect again');
+    expect(screen.getByRole('button', { name: 'Compare connection codes' })).toHaveProperty('disabled', false);
   });
 
   it('declines mismatched codes without requiring acceptance', async () => {
@@ -295,10 +383,12 @@ describe('companion pairing controls', () => {
 
   it('stops at the window deadline even while a status request is pending', async () => {
     let resolve!: (value: CompanionPairingStatus) => void;
+    let finish!: (value: CompanionPairingStatus) => void;
     let signal: AbortSignal | undefined;
     const api = makeApi({
       open: vi.fn(async () => ({ ...open, expires_at: '2026-09-12T12:00:02Z' })),
       get: vi.fn((_id, nextSignal) => {
+        if (signal) return new Promise<CompanionPairingStatus>(done => { finish = done; });
         signal = nextSignal;
         return new Promise((done) => { resolve = done; });
       }),
@@ -307,10 +397,17 @@ describe('companion pairing controls', () => {
     await click('Pair manually in another browser profile');
     await brainNotice();
     await act(async () => vi.advanceTimersByTimeAsync(2000));
-    expect(screen.getByText('Time ran out before the connection finished.')).toBeTruthy();
+    expect(screen.queryByText('Time ran out before the connection finished.')).toBeNull();
+    expect(screen.getByText('Checking the connection…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', true);
     expect(signal?.aborted).toBe(true);
     await act(async () => resolve(awaiting));
     expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
+    vi.mocked(api.pins).mockResolvedValue([{ ...awaiting, state: 'admitted', comparison_code: null, version: 4 }]);
+    await act(async () => finish({ ...awaiting, state: 'admitted', version: 4, comparison_code: null }));
+    await brainNotice();
+    expect(screen.getByText('Connection approved. Waiting for the extension.')).toBeTruthy();
+    expect(api.change).not.toHaveBeenCalled();
   });
 
   it('aborts a pending read and cancels the known window when the account changes without exposing raw account IDs', async () => {
@@ -347,19 +444,19 @@ describe('companion pairing controls', () => {
     expect(api.get).not.toHaveBeenCalled();
   });
 
-  it('fails closed on status errors and hides comparison details until a checked retry', async () => {
+  it('fails closed on status errors and recovers on a notice without a retry click', async () => {
     const get = vi.fn().mockRejectedValueOnce(new Error('untrusted error body')).mockResolvedValue(awaiting);
     const api = makeApi({ open: vi.fn(async () => awaiting), get });
     mount(api);
     await click('Pair manually in another browser profile');
     fireEvent.click(screen.getByRole('checkbox'));
     await brainNotice();
-    expect(screen.getByRole('alert').textContent).toContain('The app can’t check the connection right now.');
+    expect(screen.getByText('Checking the connection…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Check connection' })).toBeNull();
     expect(screen.queryByText('untrusted error body')).toBeNull();
     expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
     await brainNotice();
-    expect(get).toHaveBeenCalledTimes(1);
-    await click('Check connection');
+    expect(get).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText('Connection comparison code')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Confirm connection' }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -370,7 +467,7 @@ describe('companion pairing controls', () => {
     await click('Pair manually in another browser profile');
     await brainNotice();
     expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
-    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByText('Checking the connection…')).toBeTruthy();
   });
 
   it('requires an authenticated presentation role before opening', () => {
@@ -440,4 +537,114 @@ it('shows inbox unavailability when disconnect cannot be admitted', async () => 
     expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
     expect(request).toHaveBeenCalledOnce();
   } finally { stop(); vi.unstubAllGlobals(); }
+});
+
+function bindTestWindow(id: string) {
+  bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1',
+    bridge_session_id: 'doc', connection_id: id, negotiated_protocol_version: '2', server_version: 'test', binding: 'boot.scope' });
+}
+it('recovers a committed open across a connection replacement', async () => {
+  bindTestWindow('first');
+  let done!: (value: CompanionPairingStatus) => void;
+  const api=makeApi({ open:vi.fn(() => new Promise<CompanionPairingStatus>(resolve => { done=resolve; })) });
+  mount(api);
+  await click('Pair manually in another browser profile');
+  await brainNotice();
+  await act(async () => { bridgeTransportStore.markDisconnected(); bindTestWindow('second'); });
+  await brainNotice();
+  await act(async () => done(open));
+  await brainNotice();
+  expect(api.open).toHaveBeenCalledTimes(1);
+  expect(!!screen.queryByLabelText('Connection comparison code')).toBe(true);
+});
+it('late confirmation cannot win over a subsequent revocation', async () => {
+  bindTestWindow('first');
+  let done!: (value: CompanionPairingStatus) => void;
+  const other = { ...awaiting, pairing_id: 'C'.repeat(43), state: 'admitted' as const, comparison_code: null };
+  const api = makeApi({ change: vi.fn(() => new Promise<CompanionPairingStatus>(resolve => { done = resolve; })) });
+  mount(api);
+  await click('Pair manually in another browser profile');
+  await brainNotice();
+  await act(async () => fireEvent.click(screen.getByRole('checkbox',{name:'The codes match'})));
+  await click('Confirm connection');
+  await brainNotice();
+  vi.mocked(api.pins).mockResolvedValue([other]);
+  await brainNotice();
+  await act(async () => done({...awaiting,state:'admitted',version:4,comparison_code:null}));
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  await act(async () => bridgeTransportStore.setCompanion({ creator_account_id:'creator-1',revision,changed_at:new Date().toISOString() }));
+  expect(!!screen.queryByText(/Connection approved/)).toBe(false);
+});
+
+it('hides comparison instructions until the app checks an elapsed code', async () => {
+  const api = makeApi({ get: vi.fn().mockResolvedValueOnce(awaiting).mockImplementation(() => new Promise(() => {})) });
+  mount(api);
+  await click('Pair manually in another browser profile');
+  await brainNotice();
+  expect(screen.getByLabelText('Connection comparison code')).toBeTruthy();
+  await act(async () => vi.advanceTimersByTimeAsync(300000));
+  expect(screen.queryByText(/Compare this with/)).toBeNull();
+  expect(screen.queryByLabelText('Connection comparison code')).toBeNull();
+  expect(screen.getByText('Checking the connection…')).toBeTruthy();
+});
+
+it('recovers the open window even when the response is lost', async () => {
+  bindTestWindow('first');
+  const api = makeApi({ open: vi.fn().mockRejectedValue(new Error('offline')) });
+  mount(api);
+  await click('Pair manually in another browser profile');
+  await act(async () => { bridgeTransportStore.markDisconnected(); bindTestWindow('second'); });
+  await brainNotice();
+  expect(api.open).toHaveBeenCalledTimes(1);
+  expect(api.get).toHaveBeenCalledWith(null, expect.any(AbortSignal));
+  expect(screen.getByLabelText('Connection comparison code')).toBeTruthy();
+});
+
+it('resync during a held attempt at equal revision rejects the old read', async () => {
+  bindTestWindow('first');
+  let done!: (value: CompanionPairingStatus) => void;
+  const get=vi.fn().mockImplementationOnce(() => new Promise(resolve=>{done=resolve;})).mockResolvedValue({...awaiting,state:'cancelled',version:4});
+  const api=makeApi({get});
+  mount(api);
+  await click('Pair manually in another browser profile');
+  await brainNotice();
+  const head={creator_account_id:'creator-1', revision,changed_at:now.toISOString()};
+  await act(async () => {bridgeTransportStore.beginResync(); bridgeTransportStore.setCompanion(head);});
+  await act(async () => done(awaiting));
+  await act(async () => bridgeTransportStore.setCompanion({...head}));
+  expect(get.mock.calls.length).toBe(2);
+});
+
+it('applies slow capability replies across equal checkpoints and drains once', async () => {
+  const { createCommittedRead } = await import('../src/hooks/useCommittedRead');
+  let notify = () => {};
+  let companion = { revision: 1 };
+  const applied = vi.fn();
+  let resolve!: () => void;
+  const read = vi.fn(() => new Promise<() => void>(done => { resolve = () => done(applied); }));
+  const entry = createCommittedRead(read, vi.fn(), {
+    subscribe(callback) { notify = callback; return () => {}; },
+    getState: () => ({ session: null, connection: 'connected', bindingRevision: 1, companion } as ReturnType<typeof bridgeTransportStore.getState>),
+  });
+  const stop = entry.subscribe();
+  try {
+    for (let i = 1; i <= 6; i++) {
+      companion = { revision: 1 }; notify();
+      companion = { revision: 1 }; notify();
+      resolve(); await Promise.resolve();
+      expect(applied).toHaveBeenCalledTimes(i);
+      expect(read).toHaveBeenCalledTimes(i + 1);
+    }
+    companion = { revision: 2 }; notify();
+    resolve(); await Promise.resolve();
+    expect(applied).toHaveBeenCalledTimes(6);
+  } finally { stop(); }
+});
+
+it('finishes the initial pin inventory when admission overtakes its read before the first checkpoint', async () => {
+  const pins = vi.fn().mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue([]);
+  mount(makeApi({ pins }));
+  await act(async () => bindTestWindow('first'));
+  expect(pins).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('button', { name: 'Connection options' })).toBeTruthy();
 });

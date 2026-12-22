@@ -55,7 +55,7 @@ describe('Licence recovery controls', () => {
     await act(async () => reject(new Error('aborted prior request')));
     const item = await openRecoveryItem();
     await waitFor(() => expect(enabled(item())).toBe(true));
-    expect(screen.queryByText('Recovery could not be verified. Check the saved status before continuing.')).toBeNull();
+    expect(screen.queryByText('Looking for your request…')).toBeNull();
     expect(x.api.begin).not.toHaveBeenCalled();
   });
 
@@ -65,7 +65,7 @@ describe('Licence recovery controls', () => {
     await waitFor(() => expect(enabled(item())).toBe(true));
     expect(recoveryShown()).toBe(false);
     expect(screen.queryByRole('region', { name: 'Recover text analysis access' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Check saved recovery status' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
     expect(x.api.begin).not.toHaveBeenCalled();
   });
 
@@ -78,7 +78,7 @@ describe('Licence recovery controls', () => {
     const item = await openRecoveryItem();
     expect(enabled(item())).toBe(false);
     expect(recoveryShown()).toBe(false);
-    expect(screen.queryByText('Recovery could not be verified. Check the saved status before continuing.')).toBeNull();
+    expect(screen.queryByText('Looking for your request…')).toBeNull();
     expect(x.statuses.some(status => status !== null)).toBe(false);
     fireEvent.click(item());
     expect(x.api.begin).not.toHaveBeenCalled();
@@ -91,13 +91,13 @@ describe('Licence recovery controls', () => {
     expect(x.api.status).toHaveBeenCalledOnce();
     expect(x.api.begin).not.toHaveBeenCalled(); expect(x.api.resume).not.toHaveBeenCalled();
     fireEvent.click(begin());
-    const browser = await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    const browser = await screen.findByRole('button', { name: 'Continue' });
     expect(x.api.openBrowser).not.toHaveBeenCalled();
     fireEvent.click(browser);
     await waitFor(() => expect(x.api.openBrowser).toHaveBeenCalledExactlyOnceWith(FLOW, expect.any(AbortSignal)));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Check original recovery request' }).hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Finish recovery' }).hasAttribute('disabled')).toBe(false));
     expect(x.api.resume).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Check original recovery request' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Finish recovery' }));
     await screen.findByText('Access is saved on this computer.');
     expect(x.api.resume).toHaveBeenCalledExactlyOnceWith(FLOW, expect.any(AbortSignal));
     expect(document.body.textContent).not.toContain(FLOW);
@@ -107,9 +107,9 @@ describe('Licence recovery controls', () => {
   it('discovers the original request after remount without starting a replacement', async () => {
     const x = fixture(); x.api.status.mockResolvedValue(awaiting);
     const first = render(x.view());
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByRole('button', { name: 'Continue' });
     first.unmount(); render(x.view());
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByRole('button', { name: 'Continue' });
     expect(x.api.status).toHaveBeenCalledTimes(2);
     expect(x.api.begin).not.toHaveBeenCalled(); expect(x.api.resume).not.toHaveBeenCalled();
   });
@@ -120,7 +120,7 @@ describe('Licence recovery controls', () => {
     const begin = await openRecoveryItem();
     await waitFor(() => expect(enabled(begin())).toBe(true));
     fireEvent.click(begin());
-    await screen.findByText('Recovery could not be verified. Check the saved status before continuing.');
+    await screen.findByText('Looking for your request…');
     const retry = await openRecoveryItem();
     expect(enabled(retry())).toBe(false);
     // A disabled item ignores a click.
@@ -129,8 +129,8 @@ describe('Licence recovery controls', () => {
     fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     x.api.status.mockResolvedValueOnce(awaiting);
-    fireEvent.click(screen.getByRole('button', { name: 'Check saved recovery status' }));
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    fireEvent(window, new Event('pageshow'));
+    await screen.findByRole('button', { name: 'Continue' });
     expect(x.api.begin).toHaveBeenCalledOnce(); expect(x.api.resume).not.toHaveBeenCalled();
   });
 
@@ -139,11 +139,11 @@ describe('Licence recovery controls', () => {
     const expired: ReissueStatusView = { current: { flow_id: FLOW, state: 'expired', navigation_available: false } };
     x.api.status.mockResolvedValue(expired); x.api.resume.mockResolvedValue(expired);
     render(x.view());
-    const check = await screen.findByRole('button', { name: 'Check original recovery request' });
-    expect(screen.queryByRole('button', { name: 'Start a new recovery request' })).toBeNull();
-    fireEvent.click(check);
-    fireEvent.click(await screen.findByRole('button', { name: 'Start a new recovery request' }));
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByText('Your request ran out.');
+    expect(x.api.resume).not.toHaveBeenCalled();
+    expect(x.api.begin).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start again' }));
+    await screen.findByRole('button', { name: 'Continue' });
     expect(x.api.resume).toHaveBeenCalledExactlyOnceWith(FLOW, expect.any(AbortSignal));
     expect(x.api.begin).toHaveBeenCalledOnce();
   });
@@ -164,21 +164,21 @@ describe('Licence recovery controls', () => {
     });
     if (change === 'account') mounted.rerender(x.view('account-2'));
     await act(async () => resolve(awaiting));
-    expect(screen.queryByRole('button', { name: 'Continue recovery in browser' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
     expect(x.api.openBrowser).not.toHaveBeenCalled(); expect(x.api.resume).not.toHaveBeenCalled();
   });
 
   it('keeps a recovery under way in place through a reconnect', async () => {
     const x = fixture(); x.api.status.mockResolvedValue(awaiting);
     render(x.view());
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByRole('button', { name: 'Continue' });
     act(() => x.transport.markDisconnected());
     // The new session can't read yet, but the section stays and says why.
     expect(recoveryShown()).toBe(true);
-    expect(screen.getByText('Connect with an authorized creator session to recover access.')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Check saved recovery status' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Reconnecting…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
     act(() => connect(x.transport, 'account-1', '2'));
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByRole('button', { name: 'Continue' });
     expect(recoveryShown()).toBe(true);
     expect(x.api.begin).not.toHaveBeenCalled();
   });
@@ -186,7 +186,7 @@ describe('Licence recovery controls', () => {
   it.each(['account', 'role'] as const)('forgets a shown recovery when the %s changes, also on the way back', async change => {
     const x = fixture(); x.api.status.mockResolvedValueOnce(awaiting).mockResolvedValue({ current: null });
     const mounted = render(x.view());
-    await screen.findByRole('button', { name: 'Continue recovery in browser' });
+    await screen.findByRole('button', { name: 'Continue' });
     if (change === 'account') {
       act(() => connect(x.transport, 'account-2', '2'));
       mounted.rerender(x.view('account-2'));
@@ -206,4 +206,28 @@ describe('Licence recovery controls', () => {
     expect(recoveryShown()).toBe(false);
     expect(x.api.begin).not.toHaveBeenCalled();
   });
+});
+
+it('follows a local recovery receipt on return without hosted recovery', async () => {
+  const x = fixture();
+  x.api.status.mockResolvedValueOnce(awaiting).mockResolvedValue(adopted);
+  render(x.view());
+  await screen.findByRole('button', { name: 'Continue' });
+  const actions = () => document.querySelectorAll('[data-journey-state="textanalysis.licence_recovery"] button');
+  expect(actions()).toHaveLength(1);
+  fireEvent(window, new Event('pageshow'));
+  expect(await screen.findByText('Access is saved on this computer.')).toBeTruthy();
+  expect(actions()).toHaveLength(0);
+  expect(x.api.resume).not.toHaveBeenCalled();
+  expect(x.api.openBrowser).not.toHaveBeenCalled();
+});
+
+it('keeps the original outcome if a late recovery completes before starting again', async () => {
+  const x = fixture();
+  x.api.status.mockResolvedValue({ current: { flow_id: FLOW, state: 'expired', navigation_available: false } });
+  render(x.view());
+  fireEvent.click(await screen.findByRole('button', { name: 'Start again' }));
+  await screen.findByText('Access is saved on this computer.');
+  expect(x.api.resume).toHaveBeenCalledOnce();
+  expect(x.api.begin).not.toHaveBeenCalled();
 });

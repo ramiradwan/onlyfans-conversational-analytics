@@ -9,12 +9,14 @@ export function openAccessDocument(ticket, generation) {
   const socket = new WebSocket('ws://bridge.localhost:17871/api/v1/browser-tasks/access-document', 'ofca.browser-access.v1');
   let payload, extension, closing = false, completed = false, reporting = false, missing = false;
   const show = state => renderBrowserTask(document, { state, payload });
+  const deadline = setTimeout(stop, 10000);
   function stop() {
+    clearTimeout(deadline);
     if (closing) return;
     closing = true;
     extension?.close();
     socket.close();
-    if (!completed) show('task_changed');
+    if (!completed) show('service_unavailable');
   }
   function attach() {
     if (closing || reporting || !payload) return;
@@ -38,7 +40,7 @@ export function openAccessDocument(ticket, generation) {
     if (missing && document.visibilityState === 'visible') attach();
   });
   window.addEventListener('pagehide', stop, { once: true });
-  socket.addEventListener('open', () => { socket.send(ticket); ticket = null; });
+  socket.addEventListener('open', () => { if (!closing) socket.send(ticket); ticket = null; }, { once: true });
   socket.addEventListener('close', stop, { once: true });
   socket.addEventListener('error', stop, { once: true });
   socket.addEventListener('message', event => {
@@ -52,6 +54,7 @@ export function openAccessDocument(ticket, generation) {
       }
       if (payload || !isPayload(value) || value.task.purpose !== 'browser.access'
         || value.task.admission_generation !== generation || value.task.expires_at * 1000 <= Date.now()) throw Error('invalid_task');
+      clearTimeout(deadline);
       payload = value;
       document.documentElement.dataset.accessDocument = 'true';
       attach();

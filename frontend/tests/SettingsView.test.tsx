@@ -103,7 +103,7 @@ describe('SettingsView history consent', () => {
     vi.useFakeTimers();
     await act(async () => { fireEvent.click(historySwitch()); });
     expect(screen.getByText('Waiting for the extension to confirm the pause.')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => { storage('paused', 'same'); });
     expect(screen.queryByText('Waiting for the extension to confirm the pause.')).toBeNull();
     expect(historySwitch().checked).toBe(false);
     expect(historySwitch()).toHaveProperty('disabled', false);
@@ -133,7 +133,7 @@ describe('SettingsView history consent', () => {
     await screen.findByRole('switch', { name: 'Add older messages' });
     vi.useFakeTimers();
     await act(async () => { fireEvent.click(historySwitch()); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => { storage('paused', 'same'); });
     expect(api.get).toHaveBeenCalledTimes(2);
     expect(historySwitch().checked).toBe(false);
     await act(async () => { fireEvent.click(historySwitch()); });
@@ -308,6 +308,8 @@ describe('SettingsView history consent', () => {
     const starting = 'Waiting for the extension to apply message history settings.';
     expect(screen.getByText(starting)).toBeTruthy();
     for (let attempt = 0; attempt < 4; attempt++) await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(api.get).toHaveBeenCalledOnce();
+    for (let n = 0; n < 3; n++) await act(async () => storage('starting', String(n)));
     expect(api.get).toHaveBeenCalledTimes(4);
     expect(screen.getByText(starting)).toBeTruthy();
     expect(screen.queryByText(/^History saved/)).toBeNull();
@@ -471,6 +473,8 @@ it('keeps an unconfirmed write disabled until a later authoritative revision is 
   expect(consentDialog().getByText('Your change hasn’t been confirmed.')).toBeTruthy();
   expect(consentDialog().getByRole('button', { name: 'Turn on message history' })).toHaveProperty('disabled', true);
   for (let i = 0; i < 4; i++) await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(api.get).toHaveBeenCalledTimes(2);
+  for (let n = 0; n < 3; n++) await act(async () => storage('pending', String(n)));
   expect(api.get).toHaveBeenCalledTimes(5);
   expect(api.update).toHaveBeenCalledOnce();
   api.get.mockResolvedValue(saved);
@@ -611,6 +615,8 @@ describe('history recovery after renderer restart', () => {
     nextApi.get.mockResolvedValue(authorized);
     await act(async () => bridgeTransportStore.setAgent({ ...bridgeTransportStore.getState().agent!,
       required_history_settings_revision: 2, applied_history_settings_revision: 2 }));
+    await act(async () => bridgeTransportStore.setSystem({ creator_account_id: 'creator-1', processing_mode: 'realtime',
+      readiness: 'ready', updated_at: new Date().toISOString(), detail: null, storage: { history: 'applied', vault: 'same' } }));
     expect(await screen.findByRole('button', { name: 'Allow browser access' })).toHaveProperty('disabled', false);
     expect(restarted.getState()).toBeNull();
     expect(createHistoryRecoveryJournal(() => storage).getState()).toBeNull();
@@ -734,4 +740,40 @@ it('shows inbox unavailability on a refused history change without uncertain rec
     expect(get).toHaveBeenCalledOnce();
     expect(screen.queryByText(/change hasn’t been confirmed/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }
+});
+
+function bindStorage() {
+  bridgeTransportStore.bindAccount('creator-1');
+  bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1', binding: 'boot.scope',
+    connection_id: crypto.randomUUID(), bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'test' });
+}
+function storage(history: string, vault: string) {
+  bridgeTransportStore.setSystem({ creator_account_id: 'creator-1', processing_mode: 'realtime', readiness: 'ready',
+    updated_at: new Date().toISOString(), detail: null, storage: { history, vault } });
+}
+
+it.each([true, false])('observes a late history echo without exhausting checks or repeating a pause, bound %s', async bound => {
+  vi.useFakeTimers();
+  if (bound) bindStorage();
+  else bridgeTransportStore.bindAccount('creator-1');
+  connectExtension();
+  storage('a', 'one');
+  const running = { ...initial, consent_revision: 'given', desired_state: 'running', effective_state: 'running' };
+  const pending = { ...running, settings_revision: 2, desired_state: 'paused' };
+  const api = { get: vi.fn().mockResolvedValueOnce(running).mockResolvedValue(pending),
+    update: vi.fn().mockResolvedValue(pending), revoke: vi.fn() };
+  render(<ThemeProvider theme={theme}><SettingsView api={api} /></ThemeProvider>);
+  await act(async () => {});
+  await act(async () => { fireEvent.click(historySwitch()); });
+  for (let i = 0; i < 6; i++) await act(async () => { await vi.advanceTimersByTimeAsync(5000); storage('b', String(i)); });
+  expect(screen.getByText('Waiting for the extension to confirm the pause.')).toBeTruthy();
+  api.get.mockResolvedValue({ ...pending, effective_state: 'paused' });
+  await act(async () => { storage('c', 'same'); });
+  expect(screen.queryByText('Waiting for the extension to confirm the pause.')).toBeNull();
+  expect(api.update).toHaveBeenCalledOnce();
+  const reads = api.get.mock.calls.length;
+  await act(async () => { storage('c', 'other'); });
+  expect(api.get).toHaveBeenCalledTimes(reads);
+  await act(async () => { bindStorage(); });
+  expect(api.get).toHaveBeenCalledTimes(reads + 1);
 });

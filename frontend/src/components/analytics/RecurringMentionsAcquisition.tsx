@@ -1,6 +1,7 @@
 import { Alert, Button, Stack, Typography } from '@mui/material';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { followAnalysis } from '../../services/localAnalysis';
 import {
   textAnalysisAcquisitionApi, type AcquisitionFlow, type AcquisitionKind,
   type AcquisitionStatus, type TextAnalysisAcquisitionApi,
@@ -25,30 +26,28 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
   const [failed, setFailed] = useState(false);
   const life = useRef<AbortController | null>(null);
   const running = useRef(false);
+  const observer = useRef<ReturnType<typeof followAnalysis> | null>(null);
   const sequence = useRef(0);
   const active = useCallback(() => {
     const role = useUserStore.getState().role, state = transport.getState();
+    const binding = textAnalysisScopeKey(state, role, account);
     return Boolean(life.current && !life.current.signal.aborted && textAnalysisScopeReady(state, role, account)
-      && textAnalysisScopeKey(state, role, account) === scope);
+      && (binding === scope || JSON.stringify([binding, state.bindingRevision]) === scope));
   }, [account, scope, transport]);
   useEffect(() => {
     const controller = new AbortController(); life.current = controller;
-    let pending = false;
     const observe = async () => {
-      if (pending || running.current || !active()) return;
-      pending = true;
+      if (!active()) return;
       const request = ++sequence.current;
       try {
         const saved = await api.status(kind, controller.signal);
         if (!controller.signal.aborted && active() && sequence.current === request) { setStatus(saved); setFailed(false); }
       } catch { if (!controller.signal.aborted && active() && sequence.current === request) setFailed(true); }
-      finally { pending = false; }
     };
-    void observe();
-    // A browser return only rereads the local journal. Settlement and adoption require the original operation.
-    window.addEventListener('focus', observe);
-    return () => { controller.abort(); window.removeEventListener('focus', observe); };
-  }, [active, api, kind]);
+    const watcher = observer.current = followAnalysis(observe, () => running.current, transport);
+    watcher.refresh();
+    return () => { controller.abort(); watcher.stop(); };
+  }, [active, api, kind, transport]);
   const flow = status?.current;
   const terminal = flow?.state === 'expired' || flow?.state === 'cancelled';
   async function act(action: Action) {
@@ -85,7 +84,10 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
         }
       }
     } catch { if (valid()) setFailed(true); }
-    finally { running.current = false; if (valid()) setBusy(false); }
+    finally {
+      running.current = false;
+      if (valid()) { setBusy(false); observer.current?.notify(); void observer.current?.drain(); }
+    }
   }
   const visible = Boolean(canAcquire || flow || acquired);
   useEffect(() => {

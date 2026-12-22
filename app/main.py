@@ -382,6 +382,7 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
             return "starting"
 
         analytics_source.storage_state = storage_state
+        app.state.report_clock = lambda: runtime.questions.report_clock()
         app.state.analytics_scheduler = runtime.scheduler
         while not cancel.is_set():
             try:
@@ -398,6 +399,9 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
     except Exception:
         analytics_source.failed = True
         logger.error("startup_store_event store=analytics status=error")
+    finally:
+        from app.core.readiness import readiness_changed
+        readiness_changed()
 
 
 async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
@@ -505,6 +509,7 @@ async def startup_event():
         analytics_source.storage_state = None
         analytics_source.account_fenced = None
         app.state.analytics_scheduler = None
+        app.state.report_clock = None
         bridge_store.account_fenced = None
         app.state.history_transport = None
         app.state.history_cancel = Event()
@@ -550,8 +555,12 @@ async def shutdown_event():
     if not await shutdown_default_retention_maintenance():
         logger.warning("retention_maintenance_event reason_code=shutdown_drain_timeout")
         return
-    deadline = time.monotonic() + 5.0
-    drained = await _analytics_runtime().shutdown_default_analytics_runtime(timeout=max(0, deadline-time.monotonic()))
+    started = time.monotonic()
+
+    def remaining():
+        return max(0, 5.0 - (time.monotonic() - started))
+
+    drained = await _analytics_runtime().shutdown_default_analytics_runtime(timeout=remaining())
     from app.services.nlp_dependencies import dependency_service
     dependencies = dependency_service()
     dependency_drained = dependencies is None
@@ -559,13 +568,13 @@ async def shutdown_event():
         dependency_drained = drained and dependencies is None
     elif dependencies is not None and drained:
         try:
-            dependency_drained = await asyncio.to_thread(dependencies.close, max(0, deadline-time.monotonic()))
+            dependency_drained = await asyncio.to_thread(dependencies.close, remaining())
         except Exception:
             logger.warning('nlp_dependency_event reason_code=shutdown_drain_failed')
     signing_startup = getattr(app.state, "signing_parameters_startup", None)
     signing_drained = True
     if signing_startup is not None:
-        done, _ = await asyncio.wait((signing_startup,), timeout=max(0, deadline - time.monotonic()))
+        done, _ = await asyncio.wait((signing_startup,), timeout=remaining())
         if not done:
             logger.warning("startup_store_event store=signing_parameters status=shutdown_timeout")
             signing_startup.cancel()
@@ -611,18 +620,30 @@ async def health_check():
     }
 
 
+@app.head("/api/v1/startup/readiness", dependencies=[Depends(require_activated_runtime)], include_in_schema=False)
 @app.get("/api/v1/startup/readiness", dependencies=[Depends(require_activated_runtime)], tags=["Health"])
 async def startup_readiness(
+    request: Request,
     response: Response,
     policy: RuntimePolicy = Depends(get_authenticated_account_session),
 ) -> dict[Literal["inbox", "analytics"], StartupStoreState]:
+    from app.api.security import bridge_binding
     account = account_bound_to_session(policy, None)
+    if request.method == "HEAD":
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
+    return store_readiness(account)
+
+
+def store_readiness(account):
     analytics = analytics_source.readiness(account)
     if analytics == "ready" and (scheduler := getattr(app.state, "analytics_scheduler", None)) is not None:
         analytics = scheduler.startup_readiness(account)
     return {"inbox": bridge_store.readiness(account), "analytics": analytics}
 
+
+app.state.store_readiness = store_readiness
 
 # Keep the SPA catch-all last so explicit health/API routes always win.
 app.include_router(frontend.router, tags=["Frontend"])

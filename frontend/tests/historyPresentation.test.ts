@@ -43,7 +43,7 @@ describe('owner-scoped acquisition and saved history', () => {
 
   it('does not infer permission refusal or a signing failure from missing observations', () => {
     expect(presentHistory(settings, { ...agent, browser: null }, coverage).label).toBe('Waiting');
-    expect(presentHistory(settings, null, coverage).label).toBe('Not connected');
+    expect(presentHistory(settings, null, coverage).label).toBe('Not checked');
     expect(presentHistory(settings, null, { ...coverage, status: 'complete' }).label).toBe('Saved');
   });
 });

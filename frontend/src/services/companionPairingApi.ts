@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { inboxCommand, InboxCommandRefused } from './startupReadiness';
+import { inboxCommand, InboxCommandRefused, scoped } from './startupReadiness';
 
 const pairingId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const statusSchema = z.strictObject({
@@ -26,7 +26,7 @@ export interface CompanionPairingApi {
   pins(signal?: AbortSignal): Promise<CompanionPairingStatus[]>;
   revoke(pairingId: string, version: number, signal?: AbortSignal): Promise<CompanionPairingStatus>;
   open(creatorAccountId: string, signal?: AbortSignal): Promise<CompanionPairingStatus>;
-  get(pairingId: string, signal?: AbortSignal): Promise<CompanionPairingStatus>;
+  get(pairingId: string | null, signal?: AbortSignal): Promise<CompanionPairingStatus>;
   change(
     pairingId: string,
     action: CompanionPairingAction,
@@ -101,7 +101,7 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
     path: string,
     body: object | undefined,
     signal?: AbortSignal,
-    send = request,
+    send = scoped(request),
   ): Promise<unknown> => {
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -181,7 +181,7 @@ export function createCompanionPairingApi(options: ApiOptions = {}): CompanionPa
       }
       return value;
     },
-    get: (id, signal) => forPairing(id, undefined, undefined, signal),
+    get: (id, signal) => id === null ? invoke(ENDPOINT + '/current', undefined, signal).then(parseStatus) : forPairing(id, undefined, undefined, signal),
     change: (id, action, version, signal) => forPairing(id, action, version, signal),
     async confirmVerified(id, version, agentComparisonCode, signal) {
       if (!pairingId.safeParse(id).success || !/^\d{6}$/.test(agentComparisonCode)) {

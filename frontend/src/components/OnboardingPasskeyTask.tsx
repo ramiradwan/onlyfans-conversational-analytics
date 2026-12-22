@@ -17,8 +17,9 @@ const accessCopy = {
 export function OnboardingPasskeyTask({
   busy, checking, enrolled, error, authenticate, statusUnavailable = false,
   readingStatus = false, access = null, sessionNotice, nativeRequired = false, nativePresentation = false, passkeyPermission = false,
-  savedDataAvailable,
+  savedDataAvailable, taskRef,
 }: {
+  taskRef?: React.Ref<HTMLDivElement>;
   savedDataAvailable?: boolean;
   nativeRequired?: boolean; nativePresentation?: boolean; passkeyPermission?: boolean;
   statusUnavailable?: boolean; readingStatus?: boolean; access?: AccessState | null;
@@ -32,12 +33,11 @@ export function OnboardingPasskeyTask({
   const family = checking ? 'checking' : access ?? (statusUnavailable ? 'unavailable' : create ? 'create' : 'sign-in');
   const title = lapsed?.title ?? (checking ? 'Checking this computer…' : statusUnavailable ? 'Can’t check your passkey right now'
     : needsDesktop ? (nativePresentation ? 'Finish passkey setup' : 'Open the app')
-      : create ? 'Protect your analytics on this computer' : 'Confirm it’s you');
+      : create ? 'Set up a passkey' : 'Confirm it’s you');
   const body = lapsed?.body ?? (checking || statusUnavailable ? undefined : needsDesktop
     ? enrolled === false ? 'Finish setting up your passkey in the desktop app.' : 'Open the desktop app to unlock it.'
-    : create ? 'Create a passkey. Your computer will ask you to confirm it’s you, so only you can open your analytics here.'
-      : 'Your computer will ask you to confirm it’s you.');
-  const status = lapsed ? lapsed.status : error ?? (statusUnavailable ? 'This page updates by itself.' : sessionNotice);
+    : (!create && sessionNotice) || 'Your computer will ask you to confirm it’s you.');
+  const status = lapsed ? lapsed.status : error ?? (statusUnavailable ? 'This page updates by itself.' : body === sessionNotice ? null : sessionNotice);
   const success = status === 'Passkey created. Sign in to continue.';
   const failed = Boolean(error && !lapsed && !success);
   const statusTone = success ? 'done' : statusUnavailable ? (failed ? 'error' : 'attention') : failed ? 'attention' : 'neutral';
@@ -74,7 +74,7 @@ export function OnboardingPasskeyTask({
   }, []);
   return <>
     {fontState === 'loading' && <Typography role="status" data-surface-loading sx={{ position: 'fixed', top: 16, left: 16, fontFamily: 'Arial, sans-serif' }}>Loading…</Typography>}
-    <Box data-passkey-font={fontState} data-passkey-task={fontState === 'loading' ? undefined : `passkey:${family}${status ? ':feedback' : ''}`}
+    <Box ref={taskRef} data-passkey-font={fontState} data-passkey-task={fontState === 'loading' ? undefined : `passkey:${family}${status ? ':feedback' : ''}`}
       hidden={fontState === 'loading'}
       sx={fontState === 'fallback' ? { '& *': { fontFamily: 'Arial, sans-serif !important' } } : undefined}>
       {fontState !== 'loading' && <OnboardingWorkspace trust>
@@ -89,7 +89,7 @@ export function OnboardingPasskeyTask({
                 <OnboardingStatus tone="pending" live={false}>Waiting for your passkey…</OnboardingStatus>
               </Box>
               : <Button ref={action} disabled={readingStatus} size="large" variant="contained" sx={{
-                minHeight: componentTokens.staticUi.largeControlHeight, maxWidth: '100%', overflowWrap: 'anywhere',
+                minHeight: componentTokens.staticUi.largeControlHeight, minWidth: 'min(100%, 12rem)', maxWidth: '100%', overflowWrap: 'anywhere',
               }} onClick={() => {
                 returnFocus.current = document.activeElement === action.current;
                 begin(create);

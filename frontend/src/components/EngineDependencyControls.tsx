@@ -6,14 +6,26 @@ import { Panel, SectionHeader, quietNoteSx, useReportedStatus, type SectionStatu
 import { formatFileSize } from '../analytics/formatAnalytics';
 
 import { engineAcquisitionApi, EngineAcquisitionError, type EngineAcquisitionApi, type EngineReview, type EngineSelection, type EngineStatus } from '../api/engineAcquisition';
+import { watchEngine } from '../hooks/watchEngine';
 
 const ENGINE_STATUS_LABELS = ['Unavailable', 'Needs attention', 'Installed', 'Installing…', 'Checking…', 'Cancelling…', 'Not installed'] as const;
 const states: Record<EngineStatus['state'], string> = {
   not_requested: 'Installation hasn’t started.', checking: 'Checking installation…',
-  acquiring: 'Windows is installing text analysis.', cancelling: 'Cancellation requested. Waiting for Windows.',
+  acquiring: 'Windows is installing text analysis.', cancelling: 'Cancelling. This can take a moment.',
   installed: 'Installation complete.', failed: 'Installation didn’t finish.',
-  recovery_pending: 'Setup needs attention.',
+  recovery_pending: 'Waiting for Windows to finish setup.',
 };
+function installationFailure({ reason, hresult }: EngineStatus) {
+  if (reason === 'optional_cancelled') return 'You cancelled the installation.';
+  if (reason === 'optional_quote_stale') return 'The download size changed.';
+  if (reason === 'optional_broker_timeout') return 'The installer took too long to respond.';
+  if (reason === 'optional_broker_create_access_denied') return 'Windows blocked the installer.';
+  if (reason?.startsWith('optional_broker_')) return 'The installer couldn’t start.';
+  if (reason === 'optional_identity_mismatch' || reason === 'optional_not_registered') return 'Windows couldn’t find the installed files.';
+  if (hresult === -2147024784) return 'There isn’t enough disk space.';
+  return 'Windows couldn’t install the files.';
+}
+
 type ControlContext = { account: string | null; api: EngineAcquisitionApi; selection: EngineSelection };
 type Fence = { kind: 'ownership'; recovery: { context: ControlContext; operationId: string } | null }
   | { kind: 'uncertain' } | null;
@@ -30,7 +42,7 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
   const [error, setError] = useState(false);
   const [fence, setFence] = useState<Fence>(null);
   const uncertainAfter = useRef<string | null>(null);
-  const [revision, setRevision] = useState(0);
+  const watch = useRef<ReturnType<typeof watchEngine> | null>(null);
   const lifetime = useRef<AbortController | null>(null);
   const currentContext = useRef(context); currentContext.current = context;
   const matches = (selection === 'module' || selection === 'preview') && api.selection === selection;
@@ -63,34 +75,14 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller;
     setStatus(null); setQuote(null); setError(false); setBusy(false);
-    if (account && supported) void api.status(controller.signal).then((value) => {
-      if (current(controller.signal)) observe(value);
-    }).catch(() => { if (current(controller.signal)) setError(true); });
-    return () => controller.abort();
+    if (account && supported) watch.current = watchEngine(api, value => {
+      if (!current(controller.signal)) return;
+      setError(!value);
+      if (value) observe(value);
+    });
+    return () => { controller.abort(); watch.current?.stop(); watch.current = null; };
   }, [account, api, selection, supported]);
-  useEffect(() => {
-    if (!account || !status?.in_flight || !supported) return;
-    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const value = await api.status(controller.signal);
-        if (!current(controller.signal)) return;
-        observe(value);
-        if (value.in_flight) timer = setTimeout(() => { void poll(); }, 1000);
-      } catch { if (current(controller.signal)) setError(true); }
-    };
-    timer = setTimeout(() => { void poll(); }, 1000);
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [account, api, selection, status?.in_flight, supported, revision]);
-  const check = async () => {
-    if (!active() || busy) return;
-    const signal = lifetime.current!.signal;
-    setBusy(true); setError(false); setQuote(null);
-    try { const value = await api.status(signal); if (current(signal)) { observe(value); setRevision((n) => n + 1); } }
-    catch { if (current(signal)) setError(true); }
-    finally { if (current(signal)) setBusy(false); }
-  };
-  const blocked = fence !== null || status?.in_flight || status?.state === 'recovery_pending';
+  const blocked = fence !== null || status?.in_flight || status?.state === 'recovery_pending' || status?.state === 'checking';
   const review = async () => {
     if (!active() || busy || blocked || !status) return;
     const signal = lifetime.current!.signal;
@@ -111,20 +103,26 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
     setBusy(true); setError(false); setQuote(null);
     uncertainAfter.current = status?.operation_id ?? null;
     setFence({ kind: 'uncertain' });
-    try { const value = await api.start(digest, signal); if (current(signal)) { observe(value); setRevision((n) => n + 1); } }
+    const owner = watch.current;
+    owner?.begin();
+    let result: EngineStatus | undefined;
+    try { result = await api.start(digest, signal); }
     catch (cause) { if (current(signal)) { setError(true); if (cause instanceof EngineAcquisitionError && cause.kind === 'stale_review') setFence(null);
     else {
       setFence(cause instanceof EngineAcquisitionError && cause.kind === 'ownership' ? { kind: 'ownership', recovery: null } : { kind: 'uncertain' });
     } } }
-    finally { if (current(signal)) setBusy(false); }
+    finally { owner?.settle(result); if (current(signal)) setBusy(false); }
   };
   const cancel = async () => {
     if (!active() || busy || !status?.operation_id || !status.in_flight || status.cancel_requested) return;
     const signal = lifetime.current!.signal; const id = status.operation_id;
     setBusy(true); setError(false); setQuote(null);
-    try { const value = await api.cancel(id, signal); if (current(signal)) { observe(value); setRevision((n) => n + 1); } }
+    const owner = watch.current;
+    owner?.begin();
+    let result: EngineStatus | undefined;
+    try { result = await api.cancel(id, signal); }
     catch { if (current(signal)) { setError(true); setFence({ kind: 'ownership', recovery: null }); } }
-    finally { if (current(signal)) setBusy(false); }
+    finally { owner?.settle(result); if (current(signal)) setBusy(false); }
   };
   const phase = status?.cancel_requested && status.in_flight ? 'cancelling' : status?.state;
   const headerStatus: SectionStatus<(typeof ENGINE_STATUS_LABELS)[number]> = !matches
@@ -132,7 +130,7 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
     : !supported || !account
       ? { label: 'Unavailable', tone: 'default' }
       : error
-        ? { label: 'Needs attention', tone: 'warning' }
+        ? { label: 'Unavailable', tone: 'default' }
         : phase === 'cancelling' ? { label: 'Cancelling…', tone: 'info' }
           : phase === 'acquiring' ? { label: 'Installing…', tone: 'info' }
             : phase === 'checking' || busy ? { label: 'Checking…', tone: 'info' }
@@ -149,23 +147,20 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
       status={headerStatus}
       statusLabels={ENGINE_STATUS_LABELS}
     />
-    {!matches ? <Alert severity="error">Setup couldn’t start.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Use the Windows desktop app to set up text analysis.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review the installation.</Alert> : <Stack spacing={1.5}>
-      {error && <Alert severity="error">We couldn’t confirm setup. Check installation status before trying again.</Alert>}
-      {fence !== null && <Alert severity="warning">{status?.in_flight ? 'An earlier setup hasn’t finished. You can’t start another one yet.'
-        : 'You can’t start another installation until the current setup is resolved.'}</Alert>}
-      <Stack spacing={0.5}>
-        <Typography variant="body2" sx={{ lineHeight: '1.25rem', minHeight: { xs: '2.5rem', sm: '1.25rem' } }}>
-          {phase && ['acquiring', 'cancelling'].includes(phase) ? states[phase] : busy ? 'Checking setup…' : phase && states[phase]}
-        </Typography>
-        {status?.deadline_reached && <Typography variant="body2" sx={{ color: 'text.secondary' }}>The app stopped waiting. Windows may still be finishing setup.</Typography>}
-      </Stack>
-      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', '& > :last-child': { minWidth: '9rem' } }}>
-        <Button size="small" variant="outlined" disabled={busy} onClick={() => { void check(); }}>Check installation status</Button>
-        {status?.in_flight && !fence
+    {!matches ? <Alert severity="error">Setup couldn’t start.</Alert> : !supported ? <Alert severity="info" sx={quietNoteSx}>Use the Windows desktop app to set up text analysis.</Alert> : !account ? <Alert severity="info" sx={quietNoteSx}>Choose an account to review the installation.</Alert> : <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minHeight: '2.5rem' }}>
+      <Typography variant="body2" sx={{ lineHeight: '1.25rem', flex: 1 }}>
+        {!error && phase === 'acquiring' ? states.acquiring : fence || phase === 'recovery_pending' ? states.recovery_pending
+          : error ? 'Waiting for setup details…' : quote?.availability === 'unavailable'
+            ? 'Installation isn’t available right now.' : status?.state === 'failed' ? installationFailure(status)
+              : status?.deadline_reached
+              ? 'Windows may still be finishing setup.' : busy || !phase ? 'Checking setup…' : states[phase]}
+      </Typography>
+      <Stack direction="row">
+        {status?.in_flight && !fence && phase !== 'checking'
           ? <Button size="small" color="error" disabled={busy || status.cancel_requested || !status.operation_id} onClick={() => { void cancel(); }}>Cancel installation</Button>
-          : <Button size="small" variant="outlined" disabled={busy || !status || Boolean(blocked) || status.state === 'installed'} onClick={() => { void review(); }}>Review installation</Button>}
+          : status && !blocked && !error && phase !== 'installed' &&
+            <Button size="small" variant="contained" disabled={busy} onClick={() => { void review(); }}>{phase === 'failed' ? 'Install again' : 'Install'}</Button>}
       </Stack>
-      {quote?.availability === 'unavailable' && <Alert severity="info" sx={quietNoteSx}>Installation isn’t available right now.</Alert>}
     </Stack>}
     <Dialog open={matches && quote?.availability === 'available' && quote.explicit_selection === selection} onClose={() => setQuote(null)} aria-labelledby="engine-install-review-title">
       <DialogTitle id="engine-install-review-title">Review installation</DialogTitle>

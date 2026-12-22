@@ -68,20 +68,30 @@ it('refreshes after reconnect even when the canonical revision is unchanged', as
   store.getState().actions.deactivate();
 });
 
+function publications(source: ReturnType<typeof createBridgeTransportStore>) {
+  const account = source.getState().creatorAccountId!;
+  let graph = 0, report = 0;
+  function publish() {
+    if (source.getState().creatorAccountId !== account) return;
+    source.setSystem({ creator_account_id: account, processing_mode: 'realtime', readiness: 'ready',
+      updated_at: new Date().toISOString(), detail: null, publications: { metrics: String(graph), findings: String(report) } });
+  }
+  publish();
+  return { metrics: () => { graph++; publish(); }, findings: () => { report++; publish(); } };
+}
+
 it('reloads saved analytics on publication with no conversation revision change and coalesces overlapping notices', async () => {
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
   source.bindAccount('creator-1'); source.setConnection('connected');
-  const close = vi.fn();
-  let changed!: () => void;
-  const subscribePublications = vi.fn((listener: () => void) => { changed = listener; return close; });
+  const changed = publications(source).metrics;
   const pending = deferred<AnalyticsUpdateDocument>();
   const original = analyticsUpdateFixture();
   const newer = JSON.parse(JSON.stringify(original), (key, value) =>
     key === 'projection_generation' ? value + 1 : value) as AnalyticsUpdateDocument;
   const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture()).mockReturnValueOnce(pending.promise)
     .mockResolvedValue(newer);
-  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications });
+  const store = createAnalyticsStore({ source, fetchUpdate });
   await store.getState().actions.activate();
   const revision = source.getState().projection.canonical_revision;
   changed(); changed(); changed();
@@ -98,7 +108,6 @@ it('reloads saved analytics on publication with no conversation revision change 
   store.getState().actions.deactivate();
   changed();
   await vi.advanceTimersByTimeAsync(60000);
-  expect(close).toHaveBeenCalledOnce();
   expect(fetchUpdate).toHaveBeenCalledTimes(3);
 });
 
@@ -106,57 +115,50 @@ it('retires old publication callbacks and reads on disconnect before reopening f
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
   source.bindAccount('creator-1'); source.setConnection('connected');
-  const listeners: (() => void)[] = [], closes: ReturnType<typeof vi.fn>[] = [];
-  const subscribePublications = (listener: () => void) => { listeners.push(listener); const close = vi.fn(); closes.push(close); return close; };
+  const old = publications(source).metrics;
   const pending = deferred<AnalyticsUpdateDocument>();
   const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture()).mockReturnValueOnce(pending.promise)
     .mockResolvedValue(analyticsUpdateFixture());
-  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications });
+  const store = createAnalyticsStore({ source, fetchUpdate });
   await store.getState().actions.activate();
-  listeners[0](); await vi.advanceTimersByTimeAsync(0);
+  old(); await vi.advanceTimersByTimeAsync(0);
   expect(fetchUpdate).toHaveBeenCalledTimes(2);
   source.setConnection('disconnected');
-  expect(closes[0]).toHaveBeenCalledOnce();
   expect(fetchUpdate.mock.calls[1][0].signal.aborted).toBe(true);
   source.bindAccount('creator-2'); source.setConnection('connected');
-  listeners[0](); pending.resolve(analyticsUpdateFixture());
+  old(); pending.resolve(analyticsUpdateFixture());
   await vi.advanceTimersByTimeAsync(10);
   expect(fetchUpdate).toHaveBeenCalledTimes(2);
-  expect(listeners).toHaveLength(2);
-  listeners[1](); await vi.advanceTimersByTimeAsync(0);
+  publications(source).metrics(); await vi.advanceTimersByTimeAsync(0);
   expect(fetchUpdate).toHaveBeenCalledTimes(3);
   store.getState().actions.deactivate();
-  expect(closes[1]).toHaveBeenCalledOnce();
 });
 
 it('coalesces report notices independently and rejects a late response from a closed session', async () => {
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
   source.bindAccount('creator-1'); source.setConnection('connected');
-  const reports: (() => void)[] = [];
-  const subscribePublications = (_graph: () => void, _reconnect?: () => void, report?: () => void) => {
-    reports.push(report!); return vi.fn();
-  };
+  const report = publications(source).findings;
   const pending = deferred<typeof identity>();
   const late = deferred<typeof identity>();
   const readPublication = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(identity)
     .mockReturnValueOnce(late.promise).mockRejectedValue(new Error('denied'));
   const fetchUpdate = vi.fn().mockResolvedValue(analyticsUpdateFixture());
-  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications, readPublication });
+  const store = createAnalyticsStore({ source, fetchUpdate, readPublication });
   await store.getState().actions.activate();
-  reports[0](); reports[0](); reports[0]();
+  report(); report(); report();
   expect(readPublication).toHaveBeenCalledOnce();
   expect(readPublication.mock.calls[0][1].aborted).toBe(false);
   pending.resolve(identity); await vi.advanceTimersByTimeAsync(0);
   expect(readPublication).toHaveBeenCalledTimes(2);
   expect(fetchUpdate).toHaveBeenCalledOnce();
   expect(store.getState().publication).toEqual(identity);
-  reports[0]();
+  report();
   source.setConnection('disconnected');
   expect(readPublication.mock.calls[2][1].aborted).toBe(true);
   expect(store.getState().publication).toBeNull();
   source.bindAccount('creator-2'); source.setConnection('connected');
-  late.resolve(identity); reports[0]();
+  late.resolve(identity); report();
   await vi.advanceTimersByTimeAsync(0);
   expect(readPublication).toHaveBeenCalledTimes(4);
   expect(readPublication.mock.calls[3][0]).toBe('creator-2');
@@ -168,16 +170,12 @@ it.each([false, true])('accepts a not-prepared lookup without a metrics-triggere
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
   source.bindAccount('creator-1'); source.setConnection('connected');
-  let reportChanged: (() => void) | undefined;
-  const subscribePublications = (_graph: () => void, _reconnect?: () => void, report?: () => void) => {
-    reportChanged = report;
-    return () => undefined;
-  };
+  const reportChanged = publications(source).findings;
   const metrics = deferred<AnalyticsUpdateDocument>();
   const fetchUpdate = vi.fn().mockReturnValue(metrics.promise);
   const readPublication = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('notice read failed'))
     .mockResolvedValue(identity);
-  const store = createAnalyticsStore({ source, fetchUpdate, subscribePublications, readPublication });
+  const store = createAnalyticsStore({ source, fetchUpdate, readPublication });
   try {
     const activated = store.getState().actions.activate();
     await vi.advanceTimersByTimeAsync(0);
@@ -326,7 +324,7 @@ it('distinguishes pending findings readiness from unavailable and ready', async 
   const readPublication = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(identity)
     .mockRejectedValueOnce(new FindingsClientError('building', 'Your topics aren’t ready yet.'));
   const store = createAnalyticsStore({ source, fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()),
-    subscribePublications: () => vi.fn(), readPublication });
+    readPublication });
   await store.getState().actions.activate();
   try {
     expect(store.getState().publicationStatus).toBe('pending');
@@ -358,7 +356,7 @@ it('backs off pending publication reads until ready and stops when inactive', as
   source.bindAccount('synthetic'); source.setConnection('connected');
   const readPublication = vi.fn().mockRejectedValue(new FindingsClientError('building', 'Pending'));
   const store = createAnalyticsStore({ source, fetchUpdate: async () => analyticsUpdateFixture(),
-    subscribePublications: () => vi.fn(), readPublication });
+    readPublication });
   const actions = store.getState().actions;
   try {
     await actions.activate();
@@ -381,4 +379,77 @@ it('backs off pending publication reads until ready and stops when inactive', as
     await vi.advanceTimersByTimeAsync(60000);
     expect(readPublication).toHaveBeenCalledTimes(count + 1);
   } finally { actions.deactivate(); }
+});
+
+it('reads each changed Bridge head once and keeps two independent publication reads', async () => {
+  vi.useFakeTimers();
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1');
+  source.acceptSession({ creator_account_id: 'creator-1', binding: 'scope', connection_id: 'one',
+    bridge_session_id: 'reader', negotiated_protocol_version: '2', server_version: '1' });
+  const hints = (metrics: string, findings: string) => source.setSystem({
+    creator_account_id: 'creator-1', processing_mode: 'realtime', readiness: 'ready',
+    updated_at: new Date().toISOString(), detail: null, publications: { metrics, findings },
+  });
+  const fetchUpdate = vi.fn().mockResolvedValue(analyticsUpdateFixture());
+  const readPublication = vi.fn().mockResolvedValue(identity);
+  const store = createAnalyticsStore({ source, fetchUpdate, readPublication });
+  hints('a', 'f');
+  await store.getState().actions.activate();
+  try {
+    expect(fetchUpdate).toHaveBeenCalledOnce();
+    expect(readPublication).toHaveBeenCalledOnce();
+    hints('b', 'f');
+    hints('b', 'f');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchUpdate).toHaveBeenCalledTimes(2);
+    expect(readPublication).toHaveBeenCalledOnce();
+    const held = deferred<typeof identity>();
+    readPublication.mockReturnValueOnce(held.promise);
+    hints('b', 'g');
+    expect(store.getState().publication).toBeNull();
+    for (let n = 0; n < 100; n++) hints('b', 'g' + n);
+    expect(readPublication).toHaveBeenCalledTimes(2);
+    held.resolve(identity);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPublication).toHaveBeenCalledTimes(3);
+    expect(fetchUpdate).toHaveBeenCalledTimes(2);
+    hints('b', 'g99');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPublication).toHaveBeenCalledTimes(3);
+    readPublication.mockRejectedValueOnce(new Error('missed'));
+    hints('b', 'g100');
+    await vi.advanceTimersByTimeAsync(1);
+    hints('b', 'g100');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPublication).toHaveBeenCalledTimes(5);
+    expect(store.getState().publication).toEqual(identity);
+    const old = deferred<typeof identity>();
+    readPublication.mockReturnValueOnce(old.promise).mockResolvedValueOnce(null);
+    hints('b', 'g101');
+    source.acceptSession({ ...source.getState().session!, binding: 'replacement' });
+    old.resolve(identity);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(store.getState().publication).toBeNull();
+    expect(fetchUpdate).toHaveBeenCalledTimes(3);
+    expect(readPublication).toHaveBeenCalledTimes(7);
+  } finally { store.getState().actions.deactivate(); }
+});
+
+it('uses only committed heads even when the binding has not arrived', async () => {
+  vi.useFakeTimers();
+  const open = vi.fn();
+  vi.stubGlobal('EventSource', open);
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1'); source.setConnection('connected');
+  const fetchUpdate = vi.fn().mockResolvedValue(analyticsUpdateFixture());
+  const store = createAnalyticsStore({ source, fetchUpdate, readPublication: async () => identity });
+  try {
+    await store.getState().actions.activate();
+    expect(open).not.toHaveBeenCalled();
+    source.setSystem({ creator_account_id: 'creator-1', processing_mode: 'realtime', readiness: 'ready',
+      updated_at: new Date().toISOString(), detail: null, publications: { metrics: 'next', findings: 'new' } });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchUpdate).toHaveBeenCalledTimes(2);
+  } finally { store.getState().actions.deactivate(); vi.unstubAllGlobals(); }
 });

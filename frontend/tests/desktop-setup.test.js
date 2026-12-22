@@ -9,7 +9,7 @@ import setupThemeInitializer from '../public/setup-theme-init.js?raw';
 import markup from '../onboarding/index.html?raw';
 import { DesktopSetupClient } from '../onboarding/client.js';
 import { DesktopEnrollment } from '../onboarding/enrollment.js';
-import { snapshot } from '../onboarding/contract.js';
+import { setupFrame, snapshot } from '../onboarding/contract.js';
 import { SCOPED_SETUP_EVENT, setupEvents } from '../onboarding/events.js';
 import { openProtectedBrowser } from '../onboarding/browser-task.js';
 import { authorityRecoveryView, authorityRecoveryOptions } from '../shared-setup/authority-recovery.js';
@@ -26,6 +26,7 @@ const initial = () => ({ profile: 'desktop-onboarding.v2', kind: 'snapshot', jou
   facts: Object.fromEntries(['browser_access', 'installation', 'account', 'configuration', 'enrollment', 'pairing', 'activation', 'analysis'].map(name => [name, 'missing'])),
   next_task: 'browser-access', local_ready: false, full_ready: false, pending_operations: [], allowed_actions: ['browser.access'], reason: 'none',
   analysis_readiness: { availability: 'unauthorized', creator_account_id: null, value: null } });
+const frameText = snapshot => JSON.stringify({ snapshot, browser_notices: [] });
 const response = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const session = { role: 'desktop', stage: 'setup', generation, csrf_token: 'A'.repeat(43) };
 const storage = () => { const values = new Map(); return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) }; };
@@ -176,7 +177,7 @@ describe('desktop setup projection', () => {
     const client = new DesktopSetupClient({ generation, storage: saved, receive, request, refreshPresentation, openBrowser,
       stream: async (_request, headers, _signal, publish) => {
         expect(headers['X-Desktop-Generation']).toBe(nextGeneration);
-        publish(JSON.stringify({ ...initial(), generation: nextGeneration, pending_operations: [{ ...record, state: 'outcome_unknown' }] }));
+        publish(frameText({ ...initial(), generation: nextGeneration, pending_operations: [{ ...record, state: 'outcome_unknown' }] }));
       } });
     client.remember(operationId);
     await client.connect();
@@ -195,9 +196,9 @@ describe('desktop setup projection', () => {
       : { ...record, action: 'activation.review', state: 'refused', reason: 'activation_unavailable' }));
     const receive = vi.fn();
     const client = new DesktopSetupClient({ generation, request, receive, storage: storage(),
-      stream: async (_request, _headers, _signal, listener) => { publish = listener; listener(JSON.stringify(initial())); } });
+      stream: async (_request, _headers, _signal, listener) => { publish = listener; listener(frameText(initial())); } });
     await client.connect(); client.remember(operationId); await client.receipt();
-    publish(JSON.stringify({ ...initial(), revision: 1 }));
+    publish(frameText({ ...initial(), revision: 1 }));
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'activation_unavailable', connected: true }));
     client.stop();
   });
@@ -207,7 +208,7 @@ describe('desktop setup projection', () => {
     const receive = vi.fn(), request = async path => response(path.endsWith('/session') ? session
       : { ...record, action: 'browser.pair', state: 'refused', reason: 'operation_expired' });
     const client = new DesktopSetupClient({ generation, request, receive, storage: storage(),
-      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
     await client.connect(); client.remember(operationId); await client.receipt();
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'operation_expired', failedAction: 'browser.pair' }));
     publish({ ...value, revision: 1, local_ready: true, next_task: 'complete', allowed_actions: [],
@@ -225,7 +226,7 @@ describe('desktop setup projection', () => {
     const receive = vi.fn(), request = vi.fn(async path => response(path.endsWith('/session') ? session
       : { ...record, action: 'auth.select', state: 'refused', reason: 'operation_unconfirmed' }));
     const client = new DesktopSetupClient({ generation, request, receive, storage: storage(),
-      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
     await client.connect(); client.remember(operationId); await client.receipt();
     publish({ ...value, revision: 1 });
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'operation_unconfirmed' }));
@@ -245,7 +246,7 @@ describe('desktop setup projection', () => {
       .mockResolvedValue(true);
     const client = new DesktopSetupClient({ generation, request: async () => response(session), openBrowser,
       receive: vi.fn(), storage: storage(), stream: async (_request, _headers, _signal, listener) => {
-        publish = next => listener(JSON.stringify(next)); publish(value);
+        publish = next => listener(frameText(next)); publish(value);
       } });
     await client.connect(); client.remember(operationId); client.launchOperation = operationId;
     const reading = client.launchBrowser();
@@ -272,7 +273,7 @@ describe('desktop setup projection', () => {
         const focusWindow = vi.fn(async () => {});
         const client = new DesktopSetupClient({ generation, focusWindow, now: () => 1000, receive: vi.fn(), storage: storage(),
           request: async path => response(path.endsWith('/session') ? session : { ...record, action: 'auth.select', state: 'completed' }),
-          openBrowser: async () => true, stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+          openBrowser: async () => true, stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
         await client.connect(); client.remember(operationId); client.launchOperation = operationId; await client.launchBrowser();
         publish({ ...value, revision: 1, authentication: { ...authentication,
           operation_id: outcome === 'new-parent' ? successor : parent,
@@ -299,7 +300,7 @@ describe('desktop setup projection', () => {
           openBrowser: async owner => { await gate; owner.browserTaskPrepared({ operation_id: operationId,
             journey_id: outcome === 'foreign-task' ? foreign : journey, expires_at: 2000000000 }); return true; },
           request: async path => response(path.endsWith('/session') ? session : { ...record, state: 'completed' }),
-          stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+          stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
         await client.connect(); client.remember(operationId); client.launchOperation = operationId;
         const opening = client.launchBrowser();
         publish({ ...value, revision: 1, journey_id: journey });
@@ -321,7 +322,7 @@ describe('desktop setup projection', () => {
         const client = new DesktopSetupClient({ generation, focusWindow, now: () => now,
           request: async path => response(path.endsWith('/session') ? session : { ...record, action: 'auth.select', state: 'completed' }),
           openBrowser: async () => outcome !== 'not-opened', receive: vi.fn(), storage: storage(),
-          stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+          stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
         await client.connect(); client.remember(operationId); client.launchOperation = operationId;
         await client.launchBrowser();
         expect(focusWindow).not.toHaveBeenCalled();
@@ -352,7 +353,7 @@ describe('desktop setup projection', () => {
         const client = new DesktopSetupClient({ generation, focusWindow, now: () => 1000, receive, storage: storage(),
           request: async path => response(path.endsWith('/session') ? session : { ...record, action: 'auth.select', state: 'refused',
             reason: outcome === 'retired-receipt' ? 'none' : outcome === 'expired-receipt' ? 'operation_expired' : 'operation_unconfirmed' }),
-          openBrowser: async () => true, stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+          openBrowser: async () => true, stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
         await client.connect(); client.remember(operationId); client.launchOperation = operationId; await client.launchBrowser();
         if (outcome.endsWith('receipt')) await client.receipt();
         else publish({ ...value, revision: 1, authentication: { ...authentication,
@@ -374,7 +375,7 @@ describe('desktop setup projection', () => {
     const value = { ...initial(), authentication, pending_operations: [{ ...record, action: 'auth.select', state: 'waiting' }] };
     const receive = vi.fn(), openBrowser = vi.fn().mockRejectedValueOnce(Error('browser_unavailable')).mockResolvedValue(true);
     const client = new DesktopSetupClient({ generation, request: async () => response(session), openBrowser, receive, storage: storage(),
-      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+      stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
     await client.connect(); client.remember(operationId); client.launchOperation = operationId; await client.launchBrowser();
     publish({ ...value, revision: 1 });
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'browser_unavailable',
@@ -413,7 +414,7 @@ describe('desktop setup projection', () => {
       });
       const client = new DesktopSetupClient({ generation, storage: storage(), receive: vi.fn(),
         openBrowser, request: async () => response(session),
-        stream: async (_request, _headers, _signal, listener) => { publish = next => listener(JSON.stringify(next)); publish(value); } });
+        stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
       await client.connect();
       const opening = client.launchBrowser(true, operationId);
       expect(openBrowser).toHaveBeenCalledOnce();
@@ -439,7 +440,7 @@ describe('desktop setup projection', () => {
     const request = vi.fn(async path => path.endsWith('/session') ? response(session)
       : path.endsWith('/commands') ? new Promise(resolve => { release = () => resolve(response(accepted)); }) : response(accepted));
     const client = new DesktopSetupClient({ generation, request, storage: storage(), uuid: () => operationId, openBrowser, receive: vi.fn(),
-      stream: async (_request, _headers, _signal, receive) => { publish = next => receive(JSON.stringify(next)); publish(value); } });
+      stream: async (_request, _headers, _signal, receive) => { publish = next => receive(frameText(next)); publish(value); } });
     await client.connect();
     const pending = client.act('account.connect', { provider });
     const preparing = { ...value, revision: 1, pending_operations: [accepted],
@@ -466,7 +467,7 @@ describe('desktop setup projection', () => {
     const request = vi.fn(async path => response(path.endsWith('/session') ? session
       : { ...record, state: reason === 'unknown' ? 'outcome_unknown' : 'refused' }));
     const client = new DesktopSetupClient({ generation, request, storage: storage(), receive: vi.fn(), openBrowser,
-      stream: async (_request, _headers, _signal, publish) => publish(JSON.stringify(initial())) });
+      stream: async (_request, _headers, _signal, publish) => publish(frameText(initial())) });
     await client.connect(); client.remember(operationId); client.launchOperation = operationId;
     if (reason === 'stop') client.stop();
     else if (reason === 'reconnect') await client.connect();
@@ -515,7 +516,7 @@ describe('desktop setup projection', () => {
     const request = vi.fn().mockRejectedValueOnce(new TypeError('unavailable')).mockResolvedValue(response(session));
     const openBrowser = vi.fn(), receive = vi.fn();
     const client = new DesktopSetupClient({ generation, request, storage: storage(), openBrowser, receive,
-      stream: async (_request, _headers, _signal, publish) => publish(JSON.stringify(initial())) });
+      stream: async (_request, _headers, _signal, publish) => publish(frameText(initial())) });
     try {
       await client.connect();
       expect(client.connected).toBe(false);
@@ -572,7 +573,7 @@ describe('desktop setup projection', () => {
     const client = new DesktopSetupClient({ generation, request, refreshPresentation, storage: storage(),
       receive: state => received.push(state),
       stream: async (_request, _headers, _signal, publish) => {
-        publish(JSON.stringify({ ...initial(), generation: nextGeneration }));
+        publish(frameText({ ...initial(), generation: nextGeneration }));
         await new Promise((_resolve, reject) => { dropStream = reject; });
       } });
     try {
@@ -657,7 +658,7 @@ describe('desktop setup projection', () => {
     const received = [];
     const client = new DesktopSetupClient({ generation, request, refreshPresentation, storage: storage(),
       receive: state => received.push(state),
-      stream: async (_request, _headers, _signal, publish) => publish(JSON.stringify({ ...initial(), generation: nextGeneration })) });
+      stream: async (_request, _headers, _signal, publish) => publish(frameText({ ...initial(), generation: nextGeneration })) });
     try {
       await client.connect();
       expect(received.at(-1)).toMatchObject({ connected: false, error: 'status_unavailable' });
@@ -718,7 +719,7 @@ describe('desktop setup projection', () => {
     const request = vi.fn(async path => response(path.endsWith('/session') ? { ...session, stage: 'runtime' } : record));
     const value = { ...initial(), pending_operations: [record, { ...record, operation_id: other, action: 'activation.review' }] };
     const client = new DesktopSetupClient({ generation, request, storage: storage(), receive: vi.fn(), operatorCsrf: () => 'operator-csrf',
-      stream: async (_request, _headers, _signal, receive) => receive(JSON.stringify(value)) });
+      stream: async (_request, _headers, _signal, receive) => receive(frameText(value)) });
     await client.connect();
     await client.reconcile(other);
     expect(request).toHaveBeenNthCalledWith(2, '/api/v1/desktop/setup/operations/' + other + '/reconcile', expect.objectContaining({
@@ -738,7 +739,7 @@ describe('desktop setup projection', () => {
     });
     const receive = vi.fn();
     const client = new DesktopSetupClient({ generation, storage: storage(), receive,
-      stream: async (_request, _headers, _signal, receive) => receive(JSON.stringify(initial())) });
+      stream: async (_request, _headers, _signal, receive) => receive(frameText(initial())) });
     await client.connect();
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ connected: true, error: null }));
   });
@@ -793,7 +794,7 @@ describe('desktop setup projection', () => {
       return response(record);
     });
     const client = new DesktopSetupClient({ generation, request, storage: storage(), uuid: () => operationId,
-      receive: vi.fn(), stream: async (_request, _headers, _signal, receive) => receive(JSON.stringify(initial())) });
+      receive: vi.fn(), stream: async (_request, _headers, _signal, receive) => receive(frameText(initial())) });
     await client.connect();
     expect(request.mock.calls).toHaveLength(1);
     const first = client.act('browser.access');
@@ -815,7 +816,7 @@ describe('desktop setup projection', () => {
       return response({ ...record, state: committed ? 'completed' : 'outcome_unknown' });
     });
     const options = { generation, request, storage: saved, uuid: () => operationId, receive: vi.fn(),
-      stream: async (_request, _headers, _signal, receive) => receive(JSON.stringify(initial())) };
+      stream: async (_request, _headers, _signal, receive) => receive(frameText(initial())) };
     const first = new DesktopSetupClient(options);
     await first.connect();
     await first.act('browser.access');
@@ -832,7 +833,7 @@ describe('desktop setup projection', () => {
   it('a closed admission refusal does not leave a nonexistent operation pending', async () => {
     const request = vi.fn(async path => path.endsWith('/session') ? response(session) : response({ reason: 'setup_changed' }, 409));
     const client = new DesktopSetupClient({ generation, request, storage: storage(), uuid: () => operationId, receive: vi.fn(),
-      stream: async (_request, _headers, _signal, receive) => receive(JSON.stringify(initial())) });
+      stream: async (_request, _headers, _signal, receive) => receive(frameText(initial())) });
     await client.connect();
     await client.act('browser.access');
     expect(client.pending).toBeNull();
@@ -958,7 +959,7 @@ describe('desktop setup presentation', () => {
     const snapshot = { ...initial(), next_task: 'finish-setup', allowed_actions: ['browser.pair'] };
     const authentication = { checked: true, authenticated: false, enrolled: false, busy: false, error: 'passkey_unconfirmed' };
     renderSetup(document, { snapshot, connected: true, authentication: { ...authentication, attempt: 'create' } });
-    expect(get('task-title').textContent).toBe('Protect your analytics on this computer');
+    expect(get('task-title').textContent).toBe('Create your passkey');
     expect(get('local-auth-status').textContent).toBe('Passkey setup didn’t finish.');
     expect(get('local-authenticate').textContent).toBe('Create passkey');
     renderSetup(document, { snapshot, connected: true, authentication: { ...authentication, enrolled: true, attempt: 'sign-in' } });
@@ -1502,7 +1503,7 @@ describe('desktop setup presentation', () => {
       expect(document.getElementById('local-authenticate').textContent).toBe(enrolled ? 'Sign in with passkey' : 'Create passkey');
       expect(document.getElementById('task-action').hidden).toBe(true);
       expect(document.getElementById('task-action').dataset.action).toBe('');
-      expect(document.getElementById('task-title').textContent).toBe(enrolled ? 'Confirm it’s you' : 'Protect your analytics on this computer');
+      expect(document.getElementById('task-title').textContent).toBe(enrolled ? 'Confirm it’s you' : 'Create your passkey');
       expect(document.getElementById('task-action').disabled).toBe(true);
       expect(document.getElementById('open-dashboard')).toBeNull();
     }
@@ -1593,12 +1594,12 @@ describe('desktop setup presentation', () => {
 });
 
 it('reads pushed frames across chunk boundaries and reports disconnection', async () => {
-  const text = 'event: setup\ndata: ' + JSON.stringify(initial()) + '\n\n';
+  const text = 'event: setup-frame.v1\ndata: ' + frameText(initial()) + '\n\n';
   const data = new TextEncoder().encode(text);
   const stream = new ReadableStream({ start(controller) { controller.enqueue(data.slice(0, 14)); controller.enqueue(data.slice(14)); controller.close(); } });
   const receive = vi.fn();
   await expect(setupEvents(async () => new Response(stream, { headers: { 'content-type': 'text/event-stream' } }), {}, new AbortController().signal, receive)).rejects.toThrow('stream_unavailable');
-  expect(receive).toHaveBeenCalledWith(JSON.stringify(initial()));
+  expect(receive).toHaveBeenCalledWith(frameText(initial()), SCOPED_SETUP_EVENT);
 });
 
 it('recognizes the planned setup stream end', async () => {
@@ -1617,7 +1618,7 @@ it('reconnects after a planned setup stream end without an interruption message'
     request: async () => response(session),
     stream: async (_request, _headers, _signal, publish) => {
       opened();
-      publish(JSON.stringify(initial()));
+      publish(frameText(initial()));
       throw Error('stream_expired');
     } });
   try {
@@ -1808,7 +1809,7 @@ describe('scoped helper notices in the desktop', () => {
     const request = vi.fn(fragmentedEvent(bytes));
     await expect(setupEvents(request, {}, new AbortController().signal, receive)).rejects.toThrow('stream_unavailable');
     expect(request.mock.calls[0][1].headers['X-Desktop-Setup-Events']).toBe(SCOPED_SETUP_EVENT);
-    expect(receive.mock.calls).toEqual([[first], [scoped, SCOPED_SETUP_EVENT]]);
+    expect(receive.mock.calls).toEqual([[scoped, SCOPED_SETUP_EVENT]]);
   });
 });
 
@@ -2158,8 +2159,8 @@ describe('one explicit protected sign-in', () => {
     const ids = [operationId, child], commands = [], opens = [], states = [];
     const subject = new DesktopSetupClient({ generation, storage: storage(), receive: state => states.push(state), uuid: () => ids.shift(), now: clock,
       stream: async (_request, _headers, _signal, listener) => {
-        publish = next => { latest = next; listener(JSON.stringify(next)); };
-        listener(JSON.stringify(latest));
+        publish = next => { latest = next; listener(frameText(next)); };
+        listener(frameText(latest));
       },
       request: async (url, options) => {
         const body = options?.body && JSON.parse(options.body);
@@ -2282,8 +2283,8 @@ describe('one-click provider sign-in across ceremony and source replacement', ()
     const subject = new DesktopSetupClient({ generation, storage: saved, receive: state => states.push(state),
       uuid: () => ids.shift(), now: clock, openBrowser,
       stream: async (_request, _headers, _signal, listener) => {
-        publish = next => { latest = next; listener(JSON.stringify(next)); };
-        listener(JSON.stringify(latest));
+        publish = next => { latest = next; listener(frameText(next)); };
+        listener(frameText(latest));
       },
       request: async (url, options) => {
         const body = options?.body && JSON.parse(options.body);
@@ -2451,7 +2452,7 @@ describe('one-click provider sign-in across ceremony and source replacement', ()
       const reopened = new DesktopSetupClient({ generation, storage: saved, receive: state => reloadedStates.push(state),
         uuid: () => selectOp, openBrowser: reloadedOpen,
         stream: async (_request, _headers, _signal, listener) => {
-          publishReloaded = next => listener(JSON.stringify(next));
+          publishReloaded = next => listener(frameText(next));
           publishReloaded(first.successor(2));
         },
         request: async (url, options) => {
@@ -2516,22 +2517,22 @@ it.each(wireVectors.descriptions)('decodes the backend UTF-8 snapshot vector for
   const bytes = new TextEncoder().encode(payload);
   expect(bytes.byteLength).toBe(variant.utf8_bytes);
   expect(createHash('sha256').update(bytes).digest('hex')).toBe(variant.sha256);
-  const receive = vi.fn(raw => snapshot(raw, reference.generation));
-  const event = new TextEncoder().encode('event: setup\r\ndata: ' + payload + '\r\n\r\n');
+  const receive = vi.fn(raw => setupFrame(raw, reference.generation).snapshot);
+  const event = new TextEncoder().encode('event: setup-frame.v1\r\ndata: ' + frameText(reference) + '\r\n\r\n');
   await expect(setupEvents(fragmentedEvent(event), {}, new AbortController().signal, receive))
     .rejects.toThrow('stream_unavailable');
-  expect(receive).toHaveBeenCalledExactlyOnceWith(payload);
+  expect(receive).toHaveBeenCalledExactlyOnceWith(frameText(reference), SCOPED_SETUP_EVENT);
   expect(receive.mock.results[0].value).toEqual(reference);
 });
 
 it('bounds a desktop snapshot by UTF-8 bytes across multiple data lines', async () => {
-  const content = JSON.stringify(initial());
-  const data = content + '\n' + ' '.repeat(wireLimits.document_utf8_bytes - content.length - 1);
-  const event = payload => new TextEncoder().encode('event: setup\ndata: ' + payload.replace('\n', '\ndata: ') + '\n\n');
-  const receive = vi.fn(raw => snapshot(raw, generation));
+  const content = frameText(initial());
+  const data = content + '\n' + ' '.repeat(wireLimits.setup_frame_utf8_bytes - content.length - 1);
+  const event = payload => new TextEncoder().encode('event: setup-frame.v1\ndata: ' + payload.replace('\n', '\ndata: ') + '\n\n');
+  const receive = vi.fn(raw => setupFrame(raw, generation));
   const signal = new AbortController().signal;
   await expect(setupEvents(fragmentedEvent(event(data)), {}, signal, receive)).rejects.toThrow('stream_unavailable');
-  expect(receive).toHaveBeenCalledExactlyOnceWith(data);
+  expect(receive).toHaveBeenCalledExactlyOnceWith(data, SCOPED_SETUP_EVENT);
   await expect(setupEvents(fragmentedEvent(event(data + ' ')), {}, signal, receive)).rejects.toThrow('invalid_stream');
   expect(receive).toHaveBeenCalledTimes(1);
   expect(() => snapshot(data + ' ', generation)).toThrow('Invalid onboarding document');
@@ -2558,7 +2559,7 @@ describe('correlated desktop interaction outcomes', () => {
     const client = new DesktopSetupClient({ generation, receive: state => states.push(state), storage: storage(),
       request: async (path, options) => path.endsWith('/session') ? response(session) : transport(path, options),
       stream: async (_request, _headers, _signal, snapshotFrame) => {
-        publish = value => snapshotFrame(JSON.stringify(value));
+        publish = value => snapshotFrame(frameText(value));
         publish(first);
       } });
     return { client, states, publish: value => publish(value),
@@ -2654,7 +2655,7 @@ it.each(['allowed', 'no-intent', 'background', 'expired', 'replaced', 'missing-a
         return response(authRecord);
       },
       stream: async (_request, _headers, _signal, receive) => {
-        publish = value => receive(JSON.stringify(value)); publish(original);
+        publish = value => receive(frameText(value)); publish(original);
       } });
     try {
       await client.connect();
@@ -2751,4 +2752,60 @@ it('keeps account connection separate from the account passkey prompt', () => {
   render('created');
   expect(document.getElementById('account-passkey-status').textContent).toBe('Passkey created.');
   expect(document.getElementById('task-action').dataset.action).toBe('account.confirm');
+});
+
+it('recovers the exact setup receipt after a missed reply on an equal checkpoint without another launch', async () => {
+  let publish, reads = 0;
+  const openBrowser = vi.fn();
+  const request = vi.fn(async path => {
+    if (path.endsWith('/session')) return response(session);
+    expect(path).toBe('/api/v1/desktop/setup/operations/' + operationId);
+    if (++reads === 1) throw Error('lost');
+    return response({ ...record, state: 'completed' });
+  });
+  const client = new DesktopSetupClient({ generation, request, receive: vi.fn(), storage: storage(), openBrowser,
+    stream: async (_request, _headers, _signal, listener) => {
+      publish = () => listener(JSON.stringify({ snapshot: initial(), browser_notices: [] }), SCOPED_SETUP_EVENT);
+      publish();
+    } });
+  try {
+    await client.connect(); client.remember(operationId);
+    await client.receipt();
+    expect(client.pending).toBe(operationId);
+    publish(); publish();
+    await vi.waitFor(() => expect(client.pending).toBeNull());
+    expect(reads).toBe(2);
+    expect(openBrowser).not.toHaveBeenCalled();
+  } finally { client.stop(); }
+});
+
+it('bounds the wait for setup stream headers', async () => {
+  vi.useFakeTimers();
+  try {
+    const signal = new AbortController().signal;
+    const stalled = setupEvents(() => new Promise(() => {}), {}, signal, vi.fn()).catch(() => 'closed');
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(await Promise.race([stalled, Promise.resolve('stalled')])).toBe('closed');
+  } finally { vi.useRealTimers(); }
+});
+
+it('withdraws saved entry on an equal native enrollment checkpoint', async () => {
+  const { followSavedEntry } = await import('../shared-setup/saved-data-entry.js');
+  const receive = vi.fn(), refresh = vi.fn();
+  let push;
+  const api = { state: vi.fn(async () => ({ enrolled: true, authenticated: false })),
+    watch: async (_signal, listener) => { push = listener; } };
+  const enrollment = new DesktopEnrollment({ api, receive: vi.fn(), refresh });
+  let available = true;
+  vi.stubGlobal('fetch', vi.fn(async () => response({ available })));
+  const stop = followSavedEntry(receive);
+  try {
+    await enrollment.check();
+    await vi.waitFor(() => expect(receive).toHaveBeenLastCalledWith('available'));
+    available = false;
+    push('available', true);
+    await vi.waitFor(() => expect(receive).toHaveBeenLastCalledWith('unavailable'));
+    expect(api.state).toHaveBeenCalledTimes(2);
+    expect(refresh).not.toHaveBeenCalled();
+  } finally { stop(); enrollment.stop(); vi.unstubAllGlobals(); }
 });

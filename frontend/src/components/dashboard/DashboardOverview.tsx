@@ -33,7 +33,10 @@ function CountValue({ value, step }: { value?: string; step: number }) {
   const [arrived, setArrived] = useState(false);
   const hasNumber = value !== undefined && /^\d/u.test(value);
   if (!arrived && hasNumber) setArrived(true);
-  return <Box component="span" data-region-content sx={arrived ? surfaceArrival(step, true) : { color: 'text.secondary' }}>
+  return <Box component="span" data-region-content sx={{
+    ...(arrived ? surfaceArrival(step, true) : { color: 'text.secondary' }),
+    ...(value?.startsWith('1') && { '&::first-letter': { fontFamily: '"Inter Variable", sans-serif', lineHeight: 1 } }),
+  }}>
     {value ?? '—'}
   </Box>;
 }

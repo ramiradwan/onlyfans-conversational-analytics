@@ -1,5 +1,5 @@
 import { QuoteTimeoutError } from './questionApi';
-import { analyticsDeadline, readStoreData } from './startupReadiness';
+import { analyticsDeadline, readStoreData, scoped } from './startupReadiness';
 import { parseSourceEvidence, questionEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import {
   clientIntent, enrollmentCommand, parseClientIntentPage, parseClientIntentRecord, parseEnrollmentCommandResult,
@@ -63,7 +63,7 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
         headers['X-CSRF-Token'] = token; headers['Content-Type'] = 'application/json';
       }
       controller.signal.throwIfAborted();
-      const read = dataRead ? readStoreData.bind(null, 'analytics', fetcher) : fetcher;
+      const read = dataRead ? readStoreData.bind(null, 'analytics', fetcher) : scoped(fetcher);
       const response = await read(`/api/v1/nlp/${path}`, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers, signal: controller.signal, body: method === 'POST' ? JSON.stringify(body) : undefined });
       const value = await boundedJson(response).catch(error => {

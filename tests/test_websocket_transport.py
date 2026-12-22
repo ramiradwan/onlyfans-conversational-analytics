@@ -538,7 +538,7 @@ def test_new_agent_connection_fences_old_writer() -> None:
                 assert rejected["payload"]["code"] == "stale_fence"
 
 
-def test_lease_and_presence_expiry_derive_stale_disconnected_and_unknown() -> None:
+def test_lease_and_presence_expiry_derive_stale_disconnected_and_unknown(monkeypatch) -> None:
     with TestClient(app) as client:
         with client.websocket_connect("/__test__/agent-protocol") as agent:
             hello, session = agent_handshake(agent)
@@ -553,9 +553,13 @@ def test_lease_and_presence_expiry_derive_stale_disconnected_and_unknown() -> No
             record = transport_manager.presence[DEV_ACCOUNT_ID]
             assert transport_manager.presence_state_payload(DEV_ACCOUNT_ID)["freshness"] == "current"
             assert transport_manager.presence_state_payload(DEV_ACCOUNT_ID)["online_platform_user_ids"] == []
-            asyncio.run(transport_manager.expire(lease.last_heartbeat_at + timedelta(seconds=60)))
+            # Keep the sweeper and the explicit expiry on the same simulated clock.
+            instant = lease.last_heartbeat_at + timedelta(seconds=60)
+            monkeypatch.setattr("app.transport.manager.utc_now", lambda: instant)
+            asyncio.run(transport_manager.expire(instant))
             assert transport_manager.agent_state_payload(DEV_ACCOUNT_ID)["status"] == "stale"
-            asyncio.run(transport_manager.expire(lease.last_heartbeat_at + timedelta(seconds=120)))
+            instant = lease.last_heartbeat_at + timedelta(seconds=120)
+            asyncio.run(transport_manager.expire(instant))
             assert transport_manager.agent_state_payload(DEV_ACCOUNT_ID)["status"] == "disconnected"
             assert DEV_ACCOUNT_ID not in transport_manager.active_agents
             assert lease.connection_id not in transport_manager.agent_connections
@@ -710,6 +714,304 @@ def test_agent_lease_timing_rejects_heartbeat_at_or_after_timeout(
         )
 
 
+def test_startup_sends_only_one_system_baseline():
+    with TestClient(app) as client, client.websocket_connect("/ws/bridge") as socket:
+        hello = fixture("bridge.hello")
+        hello["payload"]["capabilities"].extend(["bridge.lifetime", "companion.checkpoint", "startup.ready"])
+        socket.send_json(hello)
+        assert [socket.receive_json()["type"] for _ in range(6)] == [
+            "bridge.session", "system.state", "state.snapshot", "presence.state", "agent.state", "companion.state",
+        ]
+
+
+def test_inbox_query_is_negotiated_and_scoped_to_the_current_bridge(monkeypatch):
+    from tests.test_projection_v2 import chat, commit_seed
+    from app.persistence.history import InboxSearch
+    page = InboxSearch.page
+    readers = []
+
+    def observe(reader, *args):
+        readers.append(reader)
+        return page(reader, *args)
+
+    monkeypatch.setattr(InboxSearch, "page", observe)
+    with TestClient(app) as client:
+        from types import SimpleNamespace
+        commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
+                    chats=[chat(f"row-{i}") for i in range(109)])
+        transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
+        with client.websocket_connect("/ws/bridge") as socket:
+            hello = fixture("bridge.hello")
+            hello["payload"]["capabilities"].extend(["bridge.lifetime", "inbox.search"])
+            socket.send_json(hello)
+            session = socket.receive_json()
+            assert session["type"] == "bridge.session"
+            while socket.receive_json()["type"] != "companion.state":
+                pass
+            payload = dict(connection_id=session["payload"]["connection_id"],
+                           bridge_session_id=hello["payload"]["bridge_session_id"], creator_account_id=DEV_ACCOUNT_ID,
+                           query="row-99", unread=False, after=None)
+            message = dict(protocol_version="2", type="inbox.search", message_id=str(uuid4()), payload=payload)
+            socket.send_json(message)
+            result = socket.receive_json()
+            assert result["type"] == "inbox.result" and result["correlation_id"] == message["message_id"]
+            assert [row["conversation_id"] for row in result["payload"]["items"]] == ["row-99"]
+            # A late availability callback must leave the active search intact.
+            reader = readers[0]
+            reader.wake()
+            client.portal.call(asyncio.sleep, 0)
+            assert reader.db is not None
+            payload["connection_id"] = str(uuid4())
+            socket.send_json(message)
+            assert socket.receive_json()["payload"]["code"] == "identity_conflict"
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_pending_deletion_withholds_the_search_answer_until_it_ends(monkeypatch, completed):
+    from collections import Counter
+    from types import SimpleNamespace
+    from tests.test_projection_v2 import chat, commit_seed
+    from app.api.endpoints import transport_ws
+    from app.persistence.history import InboxSearch
+    page, reads = InboxSearch.page, []
+    guard, checks = transport_ws._guard_pairing_reader, []
+
+    def watch(websocket, binding):
+        guard(websocket, binding)
+        current = websocket.state.pairing_reader
+
+        def check():
+            checks.append(database.projection_deletion_fenced(DEV_ACCOUNT_ID))
+            return current()
+
+        websocket.state.pairing_reader = check
+
+    def read(reader, *args):
+        result = page(reader, *args)
+        if not reads:
+            database._projection_deletion_fences.add(DEV_ACCOUNT_ID)
+        reads.append(result)
+        return result
+
+    monkeypatch.setattr(InboxSearch, "page", read)
+    monkeypatch.setattr(transport_ws, "_guard_pairing_reader", watch)
+    with TestClient(app) as client:
+        database = transport_manager.canonical_database
+        monkeypatch.setattr(database, "_projection_deletion_fences", set())
+        monkeypatch.setattr(database, "_projection_deletions", Counter())
+        commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID, chats=[chat("row-1")])
+        transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
+
+        def settle(count):
+            for _ in range(300):
+                if len(reads) < count:
+                    client.portal.call(asyncio.sleep, 0.01)
+            client.portal.call(asyncio.sleep, 0.3)
+
+        with client.websocket_connect("/ws/bridge") as socket:
+            hello = fixture("bridge.hello")
+            hello["payload"]["capabilities"].extend(["bridge.lifetime", "inbox.search"])
+            socket.send_json(hello)
+            session = socket.receive_json()
+            while socket.receive_json()["type"] != "companion.state":
+                pass
+            ids = dict(connection_id=session["payload"]["connection_id"],
+                       bridge_session_id=hello["payload"]["bridge_session_id"], creator_account_id=DEV_ACCOUNT_ID)
+            message = dict(protocol_version="2", type="inbox.search", message_id=str(uuid4()),
+                           payload=dict(ids, query="row-1", unread=False, after=None))
+            socket.send_json(message)
+            settle(1)
+            # Only a periodic checkpoint may check the session during the wait.
+            assert len(reads) == 1 and sum(checks) <= 1
+            database._projection_deletions[DEV_ACCOUNT_ID] += completed
+            database._projection_deletion_fences.discard(DEV_ACCOUNT_ID)
+            settle(2)
+            resync = fixture("state.resync")
+            resync["payload"].update(ids)
+            socket.send_json(resync)
+            frames = [socket.receive_json() for _ in range(2)]
+            assert [frame["type"] for frame in frames] == ["inbox.result", "state.snapshot"]
+            assert frames[0]["correlation_id"] == message["message_id"] and len(reads) == 2
+
+
+def test_lifetime_negotiation_and_full_resync_recheck_the_current_binding():
+    with TestClient(app) as client:
+        marker = client.get("/api/v1/startup/readiness").headers["X-Bridge-Binding"]
+        assert marker and client.get("/api/v1/startup/readiness", headers={"X-Bridge-Binding": "old"}).status_code == 401
+        with client.websocket_connect("/ws/bridge") as socket:
+            hello = fixture("bridge.hello")
+            hello["payload"]["capabilities"].extend(["bridge.lifetime", "companion.checkpoint"])
+            socket.send_json(hello)
+            session = socket.receive_json()
+            assert session["type"] == "bridge.session"
+            assert session["payload"]["binding"] == marker
+            expected = ["state.snapshot", "presence.state", "agent.state", "system.state", "companion.state"]
+            assert [socket.receive_json()["type"] for _ in expected] == expected
+            resync = fixture("state.resync")
+            resync["payload"].update(
+                connection_id=session["payload"]["connection_id"],
+                bridge_session_id=hello["payload"]["bridge_session_id"],
+                creator_account_id=DEV_ACCOUNT_ID,
+            )
+            socket.send_json(resync)
+            frames = [socket.receive_json() for _ in expected]
+            assert [frame["type"] for frame in frames] == expected
+            assert frames[0]["correlation_id"] == resync["message_id"]
+            assert frames[-1]["payload"]["view_revision"] == frames[0]["payload"]["view_revision"]
+        with client.websocket_connect("/ws/bridge") as socket:
+            _, old, _ = bridge_handshake(socket)
+            assert "binding" not in old["payload"]
+
+
+def test_binding_equality_changes_with_boot_role_and_same_account_session(monkeypatch):
+    from app.api import security
+    from app.security.runtime_policy import AuthContext
+    from dataclasses import replace
+    identity = AuthContext("reader", "creator", "creator", session_id="first")
+    marker = security.bridge_binding(identity)
+    assert marker == security.bridge_binding(identity)
+    for other in (replace(identity, role="operator"), replace(identity, principal_id="reader2"),
+                  replace(identity, session_id="next"), replace(identity, creator_account_id="second")):
+        assert security.bridge_binding(other) != marker
+    monkeypatch.setattr(security, "_BOOT", uuid4().hex)
+    assert security.bridge_binding(identity) != marker
+
+
+@pytest.mark.asyncio
+async def test_startup_transitions_push_before_checkpoint_and_recover_missing_snapshot(monkeypatch):
+    from app.core.readiness import readiness_changed
+    from app import main
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events = []
+    socket = RecordingWebSocket("ready", events)
+    binding = await manager.bind_bridge(
+        socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready"])
+    binding.marker = "boot.scope"
+    fenced = True
+    monkeypatch.setattr(main.bridge_store, "account_fenced", lambda account: fenced)
+    monkeypatch.setattr(main.analytics_source, "failed", False)
+    monkeypatch.setattr(manager, "schedule_projection", lambda account: None)
+    async def next_frame(kind):
+        async with asyncio.timeout(1):
+            while not events:
+                await asyncio.sleep(0)
+            frame = events.pop(0)[2]
+            assert frame["type"] == kind
+            return frame["payload"]
+    try:
+        await manager.watch_startup(binding, main.store_readiness)
+        async def expect(inbox, analytics):
+            state = await next_frame("system.state")
+            assert state["startup"] == dict(binding=binding.marker, inbox=inbox, analytics=analytics)
+        await expect("starting", "ready")
+        fenced = False
+        readiness_changed()
+        await expect("ready", "ready")
+        await next_frame("state.snapshot")
+        main.analytics_source.failed = True
+        readiness_changed()
+        await expect("ready", "unavailable")
+        main.analytics_source.failed = False
+        readiness_changed()
+        await expect("ready", "ready")
+        fenced = True
+        readiness_changed()
+        await expect("starting", "ready")
+        fenced = False
+        readiness_changed()
+        await expect("ready", "ready")
+        await next_frame("state.snapshot")
+        await manager.send_bridge(socket, "system.state", manager.system_state_payload(DEV_ACCOUNT_ID))
+        await expect("ready", "ready")
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_slow_bridge_cannot_delay_another_and_overflow_closes_it():
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events = []
+    hold = asyncio.Event()
+    entered = asyncio.Event()
+
+    class Held(RecordingWebSocket):
+        async def send_text(self, text):
+            entered.set()
+            await hold.wait()
+
+    slow = Held("slow", events)
+    fast = RecordingWebSocket("fast", events)
+    bindings = [await manager.bind_bridge(
+        socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"]
+    ) for socket in (slow, fast)]
+    sample = manager.agent_state_payload(DEV_ACCOUNT_ID)
+    try:
+        async with asyncio.timeout(1):
+            await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
+            await entered.wait()
+            while not events:
+                await asyncio.sleep(0)
+            assert events[0][:2] == ("fast", "send")
+            for _ in range(40):
+                if bindings[0].connection_id not in manager.bridges:
+                    break
+                await manager.send_bridge(slow, "agent.state", sample)
+                await asyncio.sleep(0)
+            while not any(e[:2] == ("slow", "close") for e in events):
+                await asyncio.sleep(0)
+            assert list(manager.bridges) == [bindings[1].connection_id]
+    finally:
+        hold.set()
+        for binding in bindings:
+            await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_one_session_check_covers_the_frames_queued_while_it_runs():
+    from threading import Event
+    from types import SimpleNamespace
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events, checks = [], []
+    started, answer = Event(), Event()
+    allowed = True
+
+    def reader():
+        checks.append(len(events))
+        started.set()
+        return answer.wait(2) and allowed
+
+    socket = RecordingWebSocket("page", events)
+    socket.state = SimpleNamespace(pairing_reader=reader)
+    binding = await manager.bind_bridge(
+        socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"]
+    )
+    sample = manager.agent_state_payload(DEV_ACCOUNT_ID)
+    try:
+        async with asyncio.timeout(5):
+            await manager.send_bridge(socket, "agent.state", sample)
+            await asyncio.to_thread(started.wait, 2)
+            for _ in range(15):
+                await manager.send_bridge(socket, "agent.state", sample)
+            assert not events
+            answer.set()
+            while len(events) < 16:
+                await asyncio.sleep(.001)
+            assert checks == [0]
+            allowed = False
+            await manager.send_bridge(socket, "agent.state", sample)
+            while events[-1][1] != "close":
+                await asyncio.sleep(.001)
+            assert checks == [0, 16] and len(events) == 17
+    finally:
+        answer.set()
+        await manager.disconnect_bridge(binding.connection_id)
+
+
 def test_bridge_resync_returns_correlated_snapshot() -> None:
     with TestClient(app) as client:
         with client.websocket_connect("/ws/bridge") as bridge:
@@ -741,37 +1043,707 @@ def test_development_stub_fails_closed_for_production_or_non_local_exposure(monk
         transport_manager.validate_auth_configuration()
 
 
-def test_companion_change_notices_reach_only_the_account_bridges_in_order() -> None:
-    from uuid import uuid4
+def test_companion_change_notices_reach_only_the_account_bridges_in_order(tmp_path, monkeypatch) -> None:
+    from app.persistence.companion_pairing import CompanionPairingPersistence
 
-    from app.transport.manager import BridgeBinding
+    path = tmp_path / "pairing.sqlite3"
+    monkeypatch.setattr(settings, "auth_database_path", path)
+    store = SQLiteAuthenticationStore(path)
+    pairing = CompanionPairingPersistence(store)
 
     class Recorder:
         def __init__(self) -> None:
             self.sent: list[dict] = []
-            self.completed = asyncio.Event()
+            self.completed = asyncio.Queue()
 
         async def send_text(self, text: str) -> None:
             self.sent.append(json.loads(text))
-            if len(self.sent) == 3:
-                self.completed.set()
+            self.completed.put_nowait(self.sent[-1]["payload"]["revision"])
 
-    mine, other = Recorder(), Recorder()
-    for socket, account in ((mine, DEV_ACCOUNT_ID), (other, "other-account")):
-        connection_id = uuid4()
-        transport_manager.bridges[connection_id] = BridgeBinding(
-            socket, "principal", account, connection_id, uuid4()
-        )
+        async def next_revision(self):
+            return await asyncio.wait_for(self.completed.get(), 4)
+
+    mine, second, other = Recorder(), Recorder(), Recorder()
+
+    def open_attempt():
+        now = utc_now()
+        pairing.open_window(pairing_id=b"p" * 32, installation_id="installation",
+                            creator_account_id=DEV_ACCOUNT_ID, opened_at=now,
+                            expires_at=now + timedelta(minutes=2), brain_nonce=b"n" * 32,
+                            brain_noise_public_key=b"b" * 32, wrapped_brain_noise_private_key=b"wrapped")
 
     async def exercise() -> None:
-        assert transport_manager.companion_state_payload(DEV_ACCOUNT_ID)["revision"] == 0
-        transport_manager.notify_companion_changed(DEV_ACCOUNT_ID)
-        transport_manager.notify_companion_changed(DEV_ACCOUNT_ID)
-        transport_manager.notify_companion_changed(DEV_ACCOUNT_ID, delay_seconds=0.1)
-        await asyncio.wait_for(mine.completed.wait(), timeout=10)
+        bindings = []
+        for socket, account in ((mine, DEV_ACCOUNT_ID), (second, DEV_ACCOUNT_ID), (other, "other-account")):
+            binding = await transport_manager.bind_bridge(
+                socket, principal_id="principal", creator_account_id=account, bridge_session_id=uuid4()
+            )
+            bindings.append(binding)
+            await transport_manager.watch_companion(binding)
+            assert await socket.next_revision() == 0
+        await asyncio.to_thread(open_attempt)
+        for socket in (mine, second):
+            assert await socket.next_revision() == pairing.head(DEV_ACCOUNT_ID)[0] == 1
+        with pytest.raises(ValueError), store.database.transaction() as db:
+            db.execute("DELETE FROM companion_pairing_windows")
+            raise ValueError("rollback")
+        with store.database.transaction() as db:
+            db.execute("DELETE FROM companion_pairing_windows")
+        for socket in (mine, second):
+            assert await socket.next_revision() == 2
+        now = utc_now()
+        pairing.open_window(pairing_id=b"q" * 32, installation_id="installation",
+                            creator_account_id=DEV_ACCOUNT_ID, opened_at=now,
+                            expires_at=now + timedelta(seconds=1), brain_nonce=b"n" * 32,
+                            brain_noise_public_key=b"b" * 32, wrapped_brain_noise_private_key=b"wrapped")
+        for socket in (mine, second):
+            revision = await socket.next_revision()
+            assert revision >= 3
+            while revision == 3:
+                revision = await socket.next_revision()
+            assert revision == pairing.head(DEV_ACCOUNT_ID)[0]
+        assert pairing.window(b"q" * 32).state.value == "expired"
+        for binding in bindings:
+            await transport_manager.disconnect_bridge(binding.connection_id)
 
     asyncio.run(exercise())
-    assert other.sent == []
-    assert [message["type"] for message in mine.sent] == ["companion.state"] * 3
-    assert [message["payload"]["revision"] for message in mine.sent] == [1, 2, 3]
+    assert len(other.sent) == 1
+    for socket in (mine, second):
+        assert all(message["type"] == "companion.state" for message in socket.sent)
+        revisions = [message["payload"]["revision"] for message in socket.sent]
+        assert revisions[:3] == [0, 1, 2]
+        assert all(a < b for a, b in zip(revisions, revisions[1:]))
+        assert revisions[-1] > 3
     assert set(mine.sent[0]["payload"]) == {"creator_account_id", "revision", "changed_at"}
+
+
+def test_companion_rechecks_the_current_reader_before_publishing(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import transport_ws
+    from app.transport.manager import AuthorizationError
+
+    identity = SimpleNamespace(creator_account_id=DEV_ACCOUNT_ID, principal_id="reader", role="operator")
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=identity))
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={settings.bridge_session_cookie_name: "synthetic"})
+
+    async def exercise():
+        binding = await transport_manager.bind_bridge(
+            socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID, bridge_session_id=uuid4()
+        )
+        transport_ws._guard_pairing_reader(socket, binding)
+        assert socket.state.pairing_reader()
+        for field, value in (("role", "agent"), ("creator_account_id", "another"), ("principal_id", "another")):
+            previous = getattr(identity, field)
+            setattr(identity, field, value)
+            with pytest.raises(AuthorizationError):
+                await transport_manager._send_pairing_head(binding, 1)
+            setattr(identity, field, previous)
+        assert binding.pairing_revision is None
+
+    asyncio.run(exercise())
+
+
+def test_companion_checkpoint_samples_committed_state_after_lost_wake(tmp_path, monkeypatch):
+    from app.persistence.database import AuthSQLite
+    from app.persistence.companion_pairing import CompanionPairingPersistence
+
+    path = tmp_path / "checkpoint.sqlite3"
+    monkeypatch.setattr(settings, "auth_database_path", path)
+    owner = CompanionPairingPersistence(SQLiteAuthenticationStore(path))
+    monkeypatch.setattr(AuthSQLite, "_wake_observers", lambda _db: None)
+
+    class Socket:
+        def __init__(self):
+            self.received = asyncio.Queue()
+
+        async def send_text(self, text):
+            frame = json.loads(text)
+            assert frame["type"] == "companion.state"
+            self.received.put_nowait(frame["payload"]["revision"])
+
+    async def exercise():
+        old, current = Socket(), Socket()
+        for socket, capabilities in ((old, []), (current, ["companion.checkpoint"])):
+            binding = await transport_manager.bind_bridge(
+                socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                bridge_session_id=uuid4(), capabilities=capabilities)
+            await transport_manager.watch_companion(binding)
+            assert await asyncio.wait_for(socket.received.get(), 3) == 0
+        assert len(transport_manager._companion_tasks) == 1
+        assert await asyncio.wait_for(current.received.get(), 8) == 0
+        assert old.received.empty()
+        now = utc_now()
+        owner.open_window(pairing_id=b"p" * 32, installation_id="installation",
+                          creator_account_id=DEV_ACCOUNT_ID, opened_at=now,
+                          expires_at=now + timedelta(minutes=2), brain_nonce=b"n" * 32,
+                          brain_noise_public_key=b"b" * 32, wrapped_brain_noise_private_key=b"wrapped")
+        assert await asyncio.wait_for(current.received.get(), 8) == owner.head(DEV_ACCOUNT_ID)[0] == 1
+        assert old.received.empty()
+
+    asyncio.run(exercise())
+
+@pytest.mark.asyncio
+async def test_overflow_detaches_before_slow_close():
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    entered, release, delivered = (asyncio.Event() for _ in range(3))
+
+    class Slow(RecordingWebSocket):
+        async def close(self, code, reason):
+            entered.set()
+            await release.wait()
+
+    class Fast(RecordingWebSocket):
+        async def send_text(self, text):
+            delivered.set()
+
+    bindings = [await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+                for socket in (Slow("slow", []), Fast("fast", []))]
+    slow = bindings[0]
+    try:
+        for _ in range(slow.queue.maxsize):
+            slow.queue.put_nowait(("{}", None))
+        async with asyncio.timeout(2):
+            await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
+            await entered.wait()
+            assert slow.connection_id not in manager.bridges
+            assert slow.ended
+            await delivered.wait()
+    finally:
+        release.set()
+        for binding in bindings:
+            await manager.disconnect_bridge(binding.connection_id)
+
+
+def test_one_queue_per_bridge():
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    assert not hasattr(manager, "_state_delta_queues")
+    assert not hasattr(manager, "broadcast_state_delta")
+
+def test_window_bind_resync_and_deep_link_never_send_a_full_snapshot():
+    from types import SimpleNamespace
+    from tests.test_projection_v2 import chat, commit_seed
+    with TestClient(app) as client:
+        commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
+                    chats=[chat(f"row-{i:03}") for i in range(120)])
+        transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
+        with client.websocket_connect("/ws/bridge") as socket:
+            hello = fixture("bridge.hello")
+            hello["payload"]["capabilities"].extend(["bridge.lifetime", "inbox.window", "companion.checkpoint"])
+            hello["payload"]["window"] = dict(start="00", selected="row-119")
+            socket.send_json(hello)
+            session = socket.receive_json()
+            assert session["type"] == "bridge.session"
+            def read():
+                frame = socket.receive_json()
+                assert frame["type"] == "state.snapshot"
+                payload = frame["payload"]
+                assert len(payload["conversations"]) == 50
+                assert payload["window"]["total"] == 120
+                assert payload["window"]["selected"]["conversation_id"] == "row-119"
+                while socket.receive_json()["type"] != "companion.state":
+                    pass
+                return payload
+            first = read()
+            assert "row-119" not in [row["conversation_id"] for row in first["conversations"]]
+            request = fixture("state.resync")
+            request["payload"].update(connection_id=session["payload"]["connection_id"],
+                bridge_session_id=hello["payload"]["bridge_session_id"], creator_account_id=DEV_ACCOUNT_ID,
+                window=dict(start=first["window"]["next"], selected="row-119"))
+            socket.send_json(request)
+            second = read()
+            assert second["window"]["start"] == second["window"]["rank"] == first["window"]["next"]
+            assert first["window"]["start"] == second["window"]["previous"] == "00"
+            assert second["window"]["generation"] == first["window"]["generation"]
+
+@pytest.mark.asyncio
+async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    db = ProjectionsDatabase(tmp_path / "analytics.sqlite3")
+    frames = asyncio.Queue()
+    heads = {"metrics": "m1", "findings": "f1"}
+
+    class Socket:
+        state = SimpleNamespace()
+        async def send_text(self, raw):
+            frame = json.loads(raw)
+            if frame["type"] == "system.state":
+                await frames.put(frame["payload"].get("publications"))
+
+    socket = Socket()
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads"])
+    binding.marker = "boot.scope"
+    baseline = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    samples, delivered = [], []
+
+    def sample(known):
+        delivered.append(known)
+        samples.append(dict(heads))
+        if len(samples) == 2:
+            loop.call_soon_threadsafe(baseline.set)
+        return samples[-1]
+
+    socket.state.publication_reader = sample
+    socket.state.publication_path = db.path
+    try:
+        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        await asyncio.wait_for(baseline.wait(), 2)
+        assert delivered[:2] == [None, heads]
+        heads["findings"] = "f2"
+        with db.transaction() as conn:
+            conn.execute("UPDATE projection_store_identity SET schema_identity=schema_identity")
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        heads["metrics"] = "m2"
+        await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        # A repair always takes a complete, checked sample.
+        assert delivered[-1] is None
+        assert frames.empty()
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+def test_publication_reader_refuses_a_replaced_actor(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    replacement = AuthContext("reader", "creator", "operator", session_id="other")
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
+        principal_id="reader", capabilities=["analytics.heads"])
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=replacement))
+    transport_ws._guard_pairing_reader(socket, binding)
+    assert not socket.state.pairing_reader()
+    assert socket.state.publication_reader() is None
+
+@pytest.mark.asyncio
+async def test_progress_stream_collapses_a_burst_and_repairs_a_lost_terminal():
+    from app.transport.manager import ProgressStream
+
+    tick, count = 0, 0
+    frames = []
+    async def deliver(frame):
+        frames.append(frame)
+
+    def sample():
+        nonlocal count
+        count += 1
+        return {"status": "current", "value": {"assessed": min(2, round(tick * 1.5))}}
+
+    stream = ProgressStream(sample, deliver, clock=lambda: tick)
+    await stream.publish("running")
+    for _ in range(1000):
+        assert await stream.publish("running") == 1
+    assert count == len(frames) == 1
+    tick = 1
+    await stream.publish("running")
+    assert count == len(frames) == 2
+    tick = 1.1
+    await stream.publish("complete")
+    lost = frames.pop()
+    tick = 3
+    await stream.publish("complete", repair=True)
+    assert count == 4 and [f["sequence"] for f in frames] == [1, 2, 4]
+    assert lost["sequence"] == 3 and frames[-1]["sampled_at"]
+    await stream.publish("erasure")
+    assert len(frames) == 4
+
+
+def test_progress_socket_rechecks_creator_before_reading(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import transport_ws, paid_insights
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
+        principal_id="reader", capabilities=["analytics.heads", "report.progress"])
+    other = AuthContext("reader", "creator", "operator", session_id="replacement")
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=other))
+    monkeypatch.setattr(paid_insights, "read_progress", lambda *args: pytest.fail("read outside scope"), raising=False)
+    transport_ws._guard_pairing_reader(socket, binding)
+    assert socket.state.progress_reader() == {"status": "denied", "value": None}
+
+def test_model_socket_rechecks_creator_before_reading(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import transport_ws, nlp_dependencies
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
+        principal_id="reader", capabilities=["analytics.heads", "model.progress"])
+    other = AuthContext("reader", "creator", "operator", session_id="replacement")
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=other))
+    monkeypatch.setattr(nlp_dependencies, "status", lambda *args: pytest.fail("read outside scope"), raising=False)
+    transport_ws._guard_pairing_reader(socket, binding)
+    assert socket.state.model_reader() == {"status": "denied", "value": None}
+
+@pytest.mark.asyncio
+async def test_model_progress_follows_stage_and_repairs_without_a_second_command(tmp_path):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+    from app.transport.manager import ProgressStream
+    from app.core.readiness import readiness_changed
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    frames = asyncio.Queue()
+    class Socket:
+        state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "store.db").path)
+        async def send_text(self, raw):
+            pass
+    socket = Socket()
+    socket.state.publication_reader = lambda known: None
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads", "model.progress"])
+    binding.marker = "boot.scope"
+    stage, tick = "running", 0
+    socket.state.model_stage = lambda: (stage, 0)
+    reads = []
+    def read():
+        reads.append(stage)
+        return dict(status="current", value=dict(state=stage))
+    try:
+        binding.model = ProgressStream(read, frames.put, clock=lambda: tick)
+        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
+        assert (await asyncio.wait_for(frames.get(), 1))["value"]["state"] == "running"
+        for _ in range(1000):
+            readiness_changed()
+        await asyncio.sleep(0)
+        stage = "paused"
+        readiness_changed()
+        assert (await asyncio.wait_for(frames.get(), 1))["value"]["state"] == "paused"
+        tick = 2
+        await binding.refresh_system(True)
+        assert (await asyncio.wait_for(frames.get(), 1))["sequence"] == 3
+        assert reads == ["running", "paused", "paused"]
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+@pytest.mark.asyncio
+async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    db = ProjectionsDatabase(tmp_path / "analytics.sqlite3")
+    frames = asyncio.Queue()
+    from app.persistence.companion_pairing import PAIRING_RESOURCE
+    heads = {"history": "m1", "vault": "f1"}
+    repaired = asyncio.Event()
+
+    class Socket:
+        state = SimpleNamespace()
+        async def send_text(self, raw):
+            frame = json.loads(raw)
+            if frame["type"] == "system.state":
+                await frames.put(frame["payload"].get("storage"))
+            if frame["type"] == PAIRING_RESOURCE["channel"]:
+                repaired.set()
+
+    socket = Socket()
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads", "storage.heads"])
+    binding.marker = "boot.scope"
+    baseline = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    samples, delivered = [], []
+
+    def sample(known):
+        delivered.append(known)
+        samples.append(dict(heads))
+        if len(samples) == 2:
+            loop.call_soon_threadsafe(baseline.set)
+        return samples[-1]
+
+    socket.state.publication_reader = lambda known: None
+    socket.state.storage_reader = sample
+    socket.state.publication_path = db.path
+    try:
+        await manager.watch_startup(binding, lambda _: dict(inbox="ready", analytics="ready"))
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        await asyncio.wait_for(baseline.wait(), 2)
+        assert delivered[:2] == [None, heads]
+        heads["vault"] = "f2"
+        with manager.canonical_database.transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO account_heads(creator_account_id,updated_at) VALUES(?,?)", ("scope", "now"))
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        # A repair repeats the latest state even if the previous update arrived.
+        heads["history"] = "m2"
+        with manager.canonical_database.transaction() as conn:
+            conn.execute("UPDATE account_heads SET updated_at='later' WHERE creator_account_id='scope'")
+        assert await asyncio.wait_for(frames.get(), 2) == heads
+        await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
+        await asyncio.wait_for(repaired.wait(), 2)
+        assert frames.get_nowait() == heads
+        assert delivered[-1] is None
+        assert frames.empty()
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+@pytest.mark.asyncio
+async def test_checkpoint_samples_permission_after_admission(monkeypatch):
+    from types import SimpleNamespace
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events = []
+    socket = RecordingWebSocket("history", events)
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
+    permission = "missing"
+
+    def admit():
+        nonlocal permission
+        permission = "granted"
+        return True
+
+    socket.state = SimpleNamespace(pairing_reader=admit)
+    monkeypatch.setattr(manager, "browser_surface", lambda _: dict(capture="active", site_access="granted",
+        history_permission=permission, legal_review_required=False, reported_at=utc_now().isoformat()))
+    try:
+        await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
+        agent, = [frame["payload"] for _, _, frame in events if frame["type"] == "agent.state"]
+        assert agent["browser"]["history_permission"] == "granted"
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+@pytest.mark.asyncio
+async def test_disconnect_during_report_expiry_wake(tmp_path):
+    from types import SimpleNamespace
+    from app.transport.manager import readiness_listeners
+
+    async def discard(*args):
+        pass
+
+    state = SimpleNamespace(publication_path=tmp_path / "reports.sqlite3",
+                            publication_delay=60, publication_reader=lambda known: None)
+    binding = SimpleNamespace(websocket=SimpleNamespace(state=state), creator_account_id=DEV_ACCOUNT_ID,
+                              marker="boot.scope", model=None, report=None)
+    manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda _: {})
+    before = set(readiness_listeners)
+    await InMemoryTransportManager.watch_startup(manager, binding, lambda _: dict(analytics="ready", inbox="pending"))
+    # Cancel as the initial wake completes, before the next expiry.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    watcher = binding.watching
+    watcher.cancel()
+    try:
+        done, _ = await asyncio.wait({watcher}, timeout=2)
+        assert watcher in done and watcher.cancelled()
+        assert readiness_listeners == before
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+
+def test_reconnect_status_uses_one_read_while_another_writer_is_active(tmp_path, monkeypatch):
+    repositories = create_canonical_repositories(
+        "sqlite", canonical_path=tmp_path / "canonical.db", projection_path=tmp_path / "projection.db",
+    )
+    manager = InMemoryTransportManager(repositories)
+    manager.agent_state_payload(DEV_ACCOUNT_ID)
+    db = repositories.database
+    opens = []
+    connect = db.connect
+
+    def counted(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.execute("PRAGMA busy_timeout=0")
+        opens.append(True)
+        return connection
+
+    with db.transaction() as writer:
+        writer.execute("UPDATE history_settings SET settings_revision=settings_revision+1")
+        monkeypatch.setattr(db, "connect", counted)
+        status = manager.agent_state_payload(DEV_ACCOUNT_ID)
+        assert status["required_history_settings_revision"] == 0
+        assert len(opens) == 1
+    assert manager.agent_state_payload(DEV_ACCOUNT_ID)["required_history_settings_revision"] == 1
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous", [3, 4], ids=["changed", "missed"])
+async def test_pairing_checkpoint_precedes_slow_system_repair(previous):
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events = []
+    binding = await manager.bind_bridge(RecordingWebSocket("settings", events), principal_id="reader",
+        creator_account_id=DEV_ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
+    binding.marker = "boot.scope"
+    binding.pairing_revision = previous
+    repaired = []
+
+    async def refresh(force):
+        repaired.append(force)
+        assert [frame["type"] for _, _, frame in events].count("companion.state") == 1
+
+    binding.refresh_system = refresh
+    try:
+        await manager._send_pairing_head(binding, 4, 1, manager._side_frames(DEV_ACCOUNT_ID), checkpoint=True)
+        updates = [frame["payload"] for _, _, frame in events if frame["type"] == "companion.state"]
+        assert [(head["revision"], head["view_revision"]) for head in updates] == [(4, 1)]
+        assert repaired == [True]
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+@pytest.mark.asyncio
+async def test_pairing_commit_does_not_queue_behind_another_settings_repair(tmp_path):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    db = ProjectionsDatabase(tmp_path / "analytics.sqlite3")
+    events = []
+    socket = RecordingWebSocket("settings", events)
+    socket.state = SimpleNamespace(publication_path=db.path, publication_reader=lambda known: None)
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
+    binding.marker = "boot.scope"
+    held = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="starting"))
+        publish = binding.refresh_system
+
+        async def slow(force):
+            held.set()
+            await release.wait()
+            await publish(force)
+
+        binding.refresh_system = slow
+
+        async def deliver():
+            await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID), checkpoint=True)
+            await manager._send_pairing_head(binding, 2)
+
+        task = asyncio.create_task(deliver())
+        await asyncio.wait_for(held.wait(), 2)
+        assert [f["payload"]["revision"] for _, _, f in events if f["type"] == "companion.state"] == [1, 2]
+    finally:
+        release.set()
+        await task
+        await manager.disconnect_bridge(binding.connection_id)
+
+def test_storage_samples_one_policy_before_reading_and_rechecks_after(monkeypatch):
+    from types import SimpleNamespace
+    from app.api import activation
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    other = AuthContext("reader", "creator", "creator", session_id="replacement")
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
+        principal_id="reader", capabilities=["analytics.heads", "storage.heads"])
+    calls = []
+
+    def policy(_):
+        calls.append("policy")
+        return SimpleNamespace(identity=other if "read" in calls else actor)
+
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", policy)
+    monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
+    monkeypatch.setattr("app.persistence.retention.storage_heads", lambda *args, **kwargs: calls.append("read") or {})
+    transport_ws._guard_pairing_reader(socket, binding)
+    assert socket.state.storage_reader() is None
+    assert calls == ["policy", "read", "policy"]
+
+
+@pytest.mark.parametrize(("reader", "source"), [
+    ("storage_reader", "app.persistence.retention.storage_heads"),
+    ("publication_reader", "app.analytics.publication_events.publication_heads"),
+])
+def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from app.api import activation, dependencies
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object())))
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
+        state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
+        capabilities=["analytics.heads", "storage.heads"], report=None)
+    calls, heads = [], {"first": "1", "vault": "1"}
+
+    def policy(_):
+        calls.append("policy")
+        return SimpleNamespace(identity=actor)
+
+    monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=SimpleNamespace(
+        read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", policy)
+    monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
+    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _: None)
+    monkeypatch.setattr(source, lambda *args, **kwargs: calls.append("read") or dict(heads))
+    transport_ws._guard_pairing_reader(socket, binding)
+    read = getattr(socket.state, reader)
+    known = read()
+    assert known == heads and calls == ["policy", "read", "policy"]
+    calls.clear()
+    assert read(known) == known and calls == ["read"]
+    calls.clear()
+    heads["first"] = "2"
+    assert read(known) == heads and calls == ["read", "policy", "read", "policy"]
+    # A changed value never leaves without its checks.
+    actor = AuthContext("reader", "creator", "creator", session_id="replacement")
+    assert read(known) is None
+
+
+@pytest.mark.asyncio
+async def test_a_projected_record_reaches_the_page_as_one_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from app.api.endpoints import transport_ws
+    from app.persistence.history import IngestResult
+
+    calls = []
+
+    def record(name):
+        async def call(*args, **kwargs):
+            calls.append(name)
+        return call
+
+    outcomes = [IngestResult("accepted", 1, canonical_revision=4), IngestResult("accepted", 2)]
+    monkeypatch.setattr(transport_ws, "_schedule_analytics_rebuild", record("analytics"))
+    monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(
+        is_current_fence=lambda _: True, ingest_delta=lambda *_: outcomes.pop(0), send_agent=record("ack"),
+        schedule_projection=lambda _: calls.append("projection"), broadcast_catchup=record("freshness")))
+    lease = SimpleNamespace(connection_id=uuid4(), creator_account_id=DEV_ACCOUNT_ID, agent_stream_id=uuid4(),
+        agent_installation_id=uuid4(), fencing_token=1, principal_id="agent")
+    message = SimpleNamespace(type="ingest.delta", message_id=uuid4(), payload=lease)
+    assert await transport_ws._handle_agent_message(None, lease, message)
+    assert calls == ["ack", "projection", "analytics"]
+    calls.clear()
+    assert await transport_ws._handle_agent_message(None, lease, message)
+    assert calls == ["ack", "freshness"]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_samples_view_after_concurrent_freshness_update():
+    from types import SimpleNamespace
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events = []
+    socket = RecordingWebSocket("inbox", events)
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
+    binding.marker = "boot.scope"
+    binding.view_revision = 11
+
+    def admit():
+        binding.view_revision = 12
+        return True
+
+    socket.state = SimpleNamespace(pairing_reader=admit)
+    try:
+        await manager._send_pairing_head(binding, 1, 11, checkpoint=True)
+        assert events[-1][2]["payload"]["view_revision"] == 12
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)

@@ -141,3 +141,12 @@ describe('companion pairing public API', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+it('recovers the current attempt with a read on the existing status route', async () => {
+  const fetch = vi.fn().mockResolvedValue(response(status));
+  const api = createCompanionPairingApi({ fetch });
+  expect(await api.get(null)).toEqual(status);
+  expect(fetch).toHaveBeenCalledWith('/api/v1/companion/pairings/current', expect.objectContaining({
+    method: 'GET', credentials: 'same-origin', cache: 'no-store',
+  }));
+});

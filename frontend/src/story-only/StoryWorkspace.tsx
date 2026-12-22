@@ -1,5 +1,5 @@
 /** STORY ONLY: production shell and views composed with deterministic journey fixtures. */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import { storyAnalyticsState, storyDateRange, type StoryAnalyticsStateKey } from './analyticsFixtures';
@@ -32,6 +32,7 @@ import { createTextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { bridgeTransportStore } from '../store/transportStore';
 import { useUserStore } from '../store/userStore';
+import { protocolErrorText } from '../utils/statusCopy';
 import CreatorDashboardView from '../views/CreatorDashboardView';
 import GraphExplorerView from '../views/GraphExplorerView';
 import OperatorInboxView from '../views/OperatorInboxView';
@@ -363,6 +364,17 @@ function continuationDesktop(state: DashboardContinuationState): DesktopSnapshot
   }
 }
 
+function publishSystem(history?: string) {
+  bridgeTransportStore.setSystem({
+    creator_account_id: ACCOUNT,
+    processing_mode: 'realtime',
+    readiness: 'ready',
+    updated_at: AS_OF,
+    detail: null,
+    ...(history && { storage: { history, vault: bridgeTransportStore.getState().storage?.vault ?? null } }),
+  });
+}
+
 function seedContinuationStores(state: DashboardContinuationState) {
   useUserStore.getState().actions.setUserRole('creator-ceo');
   bridgeTransportStore.reset();
@@ -375,13 +387,7 @@ function seedContinuationStores(state: DashboardContinuationState) {
     server_version: 'story',
   });
   bridgeTransportStore.applySnapshot(continuationSnapshot(state));
-  bridgeTransportStore.setSystem({
-    creator_account_id: ACCOUNT,
-    processing_mode: 'realtime',
-    readiness: 'ready',
-    updated_at: AS_OF,
-    detail: null,
-  });
+  publishSystem();
   const baseBrowser = {
     capture: 'active' as const,
     site_access: 'granted' as const,
@@ -414,13 +420,7 @@ function seedStores(journey: StoryJourneyName) {
     server_version: 'story',
   });
   bridgeTransportStore.applySnapshot(snapshot(journey));
-  bridgeTransportStore.setSystem({
-    creator_account_id: ACCOUNT,
-    processing_mode: 'realtime',
-    readiness: 'ready',
-    updated_at: AS_OF,
-    detail: null,
-  });
+  publishSystem();
   if (journey !== 'fresh') bridgeTransportStore.setAgent(connectedAgent);
 }
 
@@ -589,6 +589,10 @@ const storyPasskeyApi: WebAuthnApi = {
   },
 };
 
+const signedOutApi: WebAuthnApi = {
+  ...storyPasskeyApi, state: async () => ({ enrolled: true, authenticated: false, csrf_token: null }),
+};
+
 const WORKSPACE_PATHS: Record<Exclude<StoryWorkspaceName, 'passkey'>, string> = {
   home: '/',
   'dashboard-continuation': '/',
@@ -604,7 +608,6 @@ function textAnalysisApi(journey: StoryJourneyName, configured: boolean): NlpDep
       configured, profiles: [], available_profiles: [], failure: null,
       resume_granularity: 'verified_files_current_file_restarts', acquisitions: [], selected: null,
     }),
-    observe: async () => { throw new Error('No text analysis operation is active.'); },
     command: async () => { throw new Error('Text analysis is unavailable.'); },
   };
 }
@@ -693,7 +696,12 @@ function createDriver(journey: StoryJourneyName, continuation?: DashboardContinu
   const nlp = wrap('nlp', () => textAnalysisApi(currentJourney, textAnalysis));
   let nlpStatus: ReturnType<NlpDependenciesApi['get']> | undefined;
   const apis = {
-    nlp: { ...nlp, get: (signal?: AbortSignal) => nlpStatus ??= nlp.get(signal) },
+    nlp: { ...nlp, get: (signal?: AbortSignal) => nlpStatus ??= nlp.get(signal),
+      watch: (_account: string, receive: (status: Awaited<ReturnType<NlpDependenciesApi['get']>>) => void, fail: (cause: unknown) => void) => {
+        let active = true;
+        void (nlpStatus ??= nlp.get()).then(value => { if (active) receive(value); }, cause => { if (active) fail(cause); });
+        return () => { active = false; };
+      } },
     // An installation that offers text analysis also answers its processing and recovery reads.
     processing: textAnalysis ? createTextAnalysisClient(processingApi()) : undefined,
     reissue: textAnalysis ? reissueApi() : undefined,
@@ -716,6 +724,10 @@ function createDriver(journey: StoryJourneyName, continuation?: DashboardContinu
     messageSample: (conversationId: string) => storyMessageApi.getPage({ conversationId, limit: 50 }),
     messagePage: bridgeTransportStore.applyMessagePage,
     beginMessagePage: bridgeTransportStore.beginMessagePage,
+    resetMessagePage: (conversationId: string) => {
+      bridgeTransportStore.clearMessagePage(conversationId);
+      bridgeTransportStore.beginMessagePage(conversationId);
+    },
     failMessagePage: bridgeTransportStore.failMessagePage,
     apiSample: async (key: 'history' | 'vault' | 'pairing' | 'activation') => key === 'history' ? historySettings('populated')
       : key === 'vault' ? vaultApi('populated').get() : key === 'pairing' ? pin() : activationReadiness('populated'),
@@ -756,6 +768,7 @@ function createDriver(journey: StoryJourneyName, continuation?: DashboardContinu
       bridgeTransportStore.setConnection(state); publishDesktop(state === 'connected');
     },
     agent: bridgeTransportStore.setAgent,
+    historyCommit: (revision: number) => publishSystem(String(revision)),
     projection(status: 'current' | 'pending' | 'unavailable' | 'degraded', reason: string | null = null) {
       bridgeTransportStore.applySnapshot({ ...snapshot('populated'), projection: { ...snapshot('populated').projection, status, reason } });
     },
@@ -810,6 +823,10 @@ export function StoryWorkspace({
     void revision;
     return { activation: { ...driver.apis.activation }, history: { ...driver.apis.history }, pairing: { ...driver.apis.pairing }, vault: { ...driver.apis.vault } };
   }, [driver, revision]);
+  const error = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().protocolError);
+  if (error?.fatal && error.code === 'unauthorized') {
+    return <WebAuthnAccessView api={signedOutApi} sessionNotice={protocolErrorText(error)} onAuthenticated={() => undefined} />;
+  }
   if (workspace === 'passkey') {
     return <WebAuthnAccessView api={driver.apis.passkey} onAuthenticated={() => undefined} />;
   }

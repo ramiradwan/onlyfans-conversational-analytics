@@ -128,3 +128,79 @@ describe('durable account processing state', () => {
     expect(store.getState().observations[0].state).toBe('resolved');
   });
 });
+
+it('drains a local notice during a read and repairs a lost notice on the next checkpoint', async () => {
+  const channels: BroadcastChannel[] = [];
+  vi.stubGlobal('BroadcastChannel', class {
+    constructor() { channels.push(this as unknown as BroadcastChannel); }
+    close() {}
+  });
+  const { api, setView } = fixture();
+  const view = parseEnrollmentView(viewFixture);
+  setView({ ...view, current: { ...view.current, state: 'paused', mode_version: 2 } });
+  channels[0]?.onmessage?.(new MessageEvent('message', { data: null }));
+  await vi.waitFor(() => expect(store.getState().view?.current.mode_version).toBe(2));
+  expect(api.current).toHaveBeenCalledTimes(2);
+  setView(view);
+  store.actions.setContext({ ...context(), companion: { creator_account_id: 'example-account', revision: 1,
+    changed_at: '2026-10-25T00:00:00Z' } }, 'creator-ceo', 'example-account');
+  await vi.waitFor(() => expect(store.getState().view?.current.mode_version).toBe(1));
+  expect(api.command).not.toHaveBeenCalled();
+  store.actions.dispose();
+  window.dispatchEvent(new Event('pageshow'));
+  expect(api.current).toHaveBeenCalledTimes(3);
+});
+
+it('reads a missing original receipt after loss without repeating the command', async () => {
+  const { api } = fixture(); await ready();
+  const original = api.command.getMockImplementation()!;
+  api.retainedList.mockImplementation(async () => ({ items: [await api.retain.mock.results[0].value], next_after: null }));
+  api.command.mockImplementationOnce(async (...args) => {
+    const result = await original(...args);
+    api.commandReceipt.mockResolvedValue(result);
+    throw new Error('dropped');
+  });
+  const command = store.actions.buildCommand('pause')!;
+  await store.actions.submit(command);
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(store.getState().observations[0]?.state).toEqual('resolved'));
+  expect(api.commandReceipt).toHaveBeenLastCalledWith(command.command_key, expect.any(AbortSignal));
+  expect(api.command).toHaveBeenCalledOnce();
+});
+
+it('keeps Pause enabled after Check next and an unchanged checkpoint', async () => {
+  const { api } = fixture(); await ready();
+  const first = structuredClone(retainedFixture) as ClientIntentRecord;
+  const cursor = { kind: first.kind, key: first.key };
+  api.commandReceipt.mockResolvedValue(resultFixture as Awaited<ReturnType<TextAnalysisApi['commandReceipt']>>);
+  api.retainedList.mockImplementation(async after => after ? { items: [], next_after: null } : { items: [first], next_after: cursor });
+  await store.actions.refresh();
+  await store.actions.refresh(cursor);
+  expect(store.actions.buildCommand('pause')).toBeTruthy();
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(api.retainedList).toHaveBeenCalledTimes(5));
+  expect(api.retainedList.mock.calls.at(-1)?.[0]).toEqual(cursor);
+  expect(store.getState().nextAfter).toBeNull();
+  expect(store.actions.buildCommand('pause')).toBeTruthy();
+});
+
+it('detects an unresolved insertion before the current command page', async () => {
+  const { api } = fixture(); await ready();
+  const first = structuredClone(retainedFixture) as ClientIntentRecord;
+  const cursor = { kind: first.kind, key: first.key };
+  const page = [first];
+  api.commandReceipt.mockImplementation(async key => key === first.key
+    ? resultFixture as Awaited<ReturnType<TextAnalysisApi['commandReceipt']>> : null);
+  api.retainedList.mockImplementation(async after => after ? { items: [], next_after: null } : { items: page, next_after: cursor });
+  await store.actions.refresh();
+  await store.actions.refresh(cursor);
+  expect(store.actions.buildCommand('pause')).toBeTruthy();
+  const key = '00000000-0000-4000-8000-000000000000';
+  const body = { ...first.body, command_key: key };
+  page.unshift({ ...first, key, body, body_sha256: await textAnalysisDigest(body) } as ClientIntentRecord);
+  window.dispatchEvent(new Event('pageshow'));
+  await vi.waitFor(() => expect(store.getState().observations.some(item => item.locator.key === key)).toBe(true));
+  expect(store.getState().nextAfter).toBeNull();
+  expect(store.actions.buildCommand('pause')).toBeNull();
+  expect(api.command).not.toHaveBeenCalled();
+});

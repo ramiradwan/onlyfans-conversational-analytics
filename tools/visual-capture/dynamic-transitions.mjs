@@ -45,7 +45,8 @@ const stable = (page) => page.evaluate(() => new Promise((resolve) => requestAni
 async function prepare(page, { fontScale, mode, view, nativeTimeline }) {
   const taskTransitions = ['passkey', 'production-boot'].includes(view) ? 'passkey'
     : view === 'home' ? 'dashboard' : view === 'setup';
-  await installWatcher(page, { requiredRegions: REQUIRED_REGIONS[view], taskTransitions, nativeTimeline });
+  // The native observer precedes the app clock, including the first Settings read.
+  await installWatcher(view === 'settings' ? page.context() : page, { requiredRegions: REQUIRED_REGIONS[view], taskTransitions, nativeTimeline });
   await page.addInitScript(({ fontScale, mode }) => {
     localStorage.setItem('mui-mode', mode);
     new MutationObserver(() => {
@@ -55,9 +56,11 @@ async function prepare(page, { fontScale, mode, view, nativeTimeline }) {
 }
 
 async function driveWorkspace(page, view, base, step, mode) {
+  const installClock = () => page.clock.install({ time: new Date('2026-06-30T12:05:00Z') });
+  if (view === 'settings') await installClock();
   await page.goto(`${base}?workspace=${view}&state=loading&transitions=1&mode=${mode}`);
   await page.waitForFunction(() => window.__workspaceFixture);
-  await page.clock.install({ time: new Date('2026-06-30T12:05:00Z') });
+  if (view !== 'settings') await installClock();
   const push = (method, ...args) => page.evaluate(({ method, args }) => window.__workspaceFixture[method](...args), { method, args });
   await step('loading', async () => {
     if (view === 'settings') await push('release', 'nlp.get', 'populated');
@@ -216,7 +219,7 @@ async function driveProduction(page, step) {
   await step('request-error:Create passkey', async () => {
     enrolled = false;
     await page.reload();
-    await page.getByRole('heading', { name: 'Protect your analytics on this computer' }).waitFor();
+    await page.getByRole('heading', { name: 'Set up a passkey' }).waitFor();
     await page.getByRole('button', { name: 'Create passkey', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: 'Passkey setup didn’t finish.' }).waitFor();
   });

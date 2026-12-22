@@ -86,7 +86,7 @@ class BrowserAccessDocuments:
 
     async def review(self, socket, session):
         admissions = self.coordinator.admissions
-        listener = events.subscribe()
+        listener = events.subscribe(session.journey_id)
         signal = listener[1]
         incoming = asyncio.create_task(socket.receive_text())
         try:
@@ -125,5 +125,6 @@ class BrowserAccessDocuments:
                 return
         finally:
             events.unsubscribe(listener)
+            events.publish(journey_id=session.journey_id)
             incoming.cancel()
             await asyncio.gather(incoming, return_exceptions=True)

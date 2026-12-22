@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import threading
 from itertools import islice
@@ -73,6 +74,13 @@ def _e2e_pairing_service() -> CompanionPairingService:
 
 companion_pairing.companion_pairing_service = _e2e_pairing_service
 install_session_diagnostics(companion_session)
+if os.environ.get("E2E_HOLD_PROGRESS") == "1":
+    from app.provisioning.progress_reporting import configured_runtime_onboarding_progress
+    async def hold_progress():
+        return None
+
+    configured_runtime_onboarding_progress().start = hold_progress
+    configured_runtime_onboarding_progress().flush = lambda: None
 _startup_phase("helpers_installed")
 
 

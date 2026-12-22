@@ -63,7 +63,7 @@ function state(overrides: Partial<BridgeTransportState> = {}): BridgeTransportSt
       status: 'current',
       last_observed_at: AS_OF,
       last_committed_at: AS_OF,
-      expires_at: '2026-07-19T12:02:00Z',
+      expires_at: new Date(Date.now() + 60000).toISOString(),
       pending_count: 0,
       reason: null,
     },
@@ -123,11 +123,11 @@ describe('AppBar freshness authority', () => {
   });
   it('does not manufacture freshness from metrics, history, configuration or liveness', () => {
     for (const input of [state(), partialState('paused'), partialState('backfilling'), state({ projection: { ...state().projection, status: 'unavailable' } }), state({ agent: { ...state().agent!, applied_config_revision: null } })]) {
-      expect(getStatusPresentation(input).label).toBe('History not verified');
+      expect(getStatusPresentation(input).label).toBe('Catching up');
     }
   });
   it('does not show a settled result while current same-account collection is restricted', () => {
-    const catchupFreshness = { status: 'current' as const, reason: null, uncertain_since: null, last_closed_at: AS_OF, observing_since: AS_OF };
+    const catchupFreshness = { status: 'current' as const, gap_epoch: 1, check_id: null, evaluated_at: AS_OF, reason: null, uncertain_since: null, last_closed_at: AS_OF, observing_since: AS_OF };
     const browser = { capture: 'active' as const, site_access: 'granted' as const, history_permission: 'granted' as const,
       legal_review_required: false, history_error_code: null, schema: 'ofca-browser-surface/v2' as const };
     const cases = [
@@ -142,13 +142,24 @@ describe('AppBar freshness authority', () => {
       expect(getStatusPresentation(current).label).toBe(label);
     }
     const other = state({ catchupFreshness, agent: { ...state().agent!, creator_account_id: 'other', browser: { ...browser, capture: 'off' } } });
-    expect(getStatusPresentation(other).label).toBe('Up to date');
+    expect(getStatusPresentation(other).label).toBe('Catching up');
   });
-  it('follows catch-up state independently of the live arrival indicator', () => {
-    const catchupFreshness = { status: 'current' as const, reason: null, uncertain_since: null, last_closed_at: AS_OF, observing_since: AS_OF };
-    expect(getStatusPresentation(state({ catchupFreshness, liveFreshness: { ...state().liveFreshness, status: 'unknown' } })).label).toBe('Up to date');
+  it('requires a matching projection, observation, lease and configuration', () => {
+    const catchupFreshness = { status: 'current' as const, gap_epoch: 1, check_id: null, evaluated_at: AS_OF, reason: null, uncertain_since: null, last_closed_at: AS_OF, observing_since: AS_OF };
+    const base = state({ catchupFreshness });
+    base.agent!.browser = { capture: 'active', site_access: 'granted', history_permission: 'granted', legal_review_required: false, reported_at: AS_OF };
+    expect(getStatusPresentation(base).label).toBe('Up to date');
+    for (const patch of [
+      { projection: { ...base.projection, canonical_revision: 9 } },
+      { liveFreshness: { ...base.liveFreshness, status: 'unknown' as const } },
+      { liveFreshness: { ...base.liveFreshness, expires_at: AS_OF } },
+      { agent: null }, { agent: { ...base.agent!, applied_config_revision: null } },
+      { catchupFreshness: { ...catchupFreshness, uncertain_since: AS_OF } },
+      { catchupFreshness: { ...catchupFreshness, observing_since: null } },
+      { catchupFreshness: { ...catchupFreshness, last_closed_at: null } },
+    ]) expect(getStatusPresentation({ ...base, ...patch }).label).toBe('Catching up');
     expect(getStatusPresentation(state({ catchupFreshness: { ...catchupFreshness, status: 'paused', reason: 'applying_settings' } })).label).toBe('Applying collection settings');
-    expect(getStatusPresentation(state({ catchupFreshness, viewRevision: null })).label).toBe('History not verified');
-    expect(getStatusPresentation(state({ catchupFreshness, connection: 'disconnected' })).label).toBe('Status connection interrupted');
+    expect(getStatusPresentation(state({ catchupFreshness, viewRevision: null })).label).toBe('Catching up');
+    expect(getStatusPresentation(state({ catchupFreshness, connection: 'disconnected' })).label).toBe('Reconnecting…');
   });
 });

@@ -11,12 +11,14 @@ const execFileAsync = promisify(execFile);
 const PROOF_SCRIPT = String.raw`
 import json
 import sys
+from pathlib import Path
 
 from app.persistence.database import (
     PROJECTION_KEY_SCOPE,
     CanonicalSQLite,
     open_encrypted_sqlite,
 )
+from app.persistence.private_files import create_private_windows_wal_files
 from app.security.local_data_key import database_key
 
 def change_type(raw_event):
@@ -43,16 +45,15 @@ def slot_document(row):
         "readRevision": row[4],
     }
 
-canonical = open_encrypted_sqlite(
-    sys.argv[1],
-    database_key(sys.argv[1], CanonicalSQLite.store_name),
-    read_only=True,
-)
-projection = open_encrypted_sqlite(
-    sys.argv[2],
-    database_key(sys.argv[2], PROJECTION_KEY_SCOPE),
-    read_only=True,
-)
+def open_store(filename, scope):
+    key = database_key(filename, scope)
+    # Even a read-only open can create shared memory for a closed WAL database.
+    if sys.platform == "win32":
+        create_private_windows_wal_files(Path(filename))
+    return open_encrypted_sqlite(filename, key, read_only=True)
+
+canonical = open_store(sys.argv[1], CanonicalSQLite.store_name)
+projection = open_store(sys.argv[2], PROJECTION_KEY_SCOPE)
 try:
     event_rows = canonical.execute(
         "SELECT event_id, source_seq, event_json FROM raw_ingest_events ORDER BY source_seq"
@@ -130,6 +131,9 @@ try:
         "canonicalMessageCount": canonical.execute(
             "SELECT COUNT(*) FROM account_messages WHERE is_deleted=0"
         ).fetchone()[0],
+        "indexedChatCount": sum(projection.execute(
+            "SELECT total FROM inbox_counts WHERE account=? AND slot=?", (row[0], row[1])
+        ).fetchone()[0] for row in active_slots),
         "readModelChatCount": count_slot_rows(
             projection, "conversation_summaries", active_slots
         ),

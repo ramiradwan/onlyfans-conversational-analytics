@@ -15,21 +15,23 @@ import {
   Switch,
   TextField,
 } from '@mui/material';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useLayoutEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { VaultRowsSkeleton } from './ui/Skeletons';
 import { StartupStatus } from './ui/StartupStatus';
+import { useSettingsRead } from '../hooks/useCommittedRead';
 import { usePermissions } from '../hooks/usePermissions';
 import {
-  creatorVaultApi as defaultCreatorVaultApi,
+  CreatorVaultApiError, creatorVaultApi as defaultCreatorVaultApi,
   type CreatorVaultApi,
   type CreatorVaultCommand,
   type CreatorVaultExportDocument,
   type CreatorVaultStatus,
 } from '../services/creatorVaultApi';
+import { bridgeTransportStore } from '../store/transportStore';
 
 export type CreatorVaultDownload = (document: CreatorVaultExportDocument) => void;
 
@@ -51,7 +53,7 @@ function defaultDownload(document: CreatorVaultExportDocument): void {
   URL.revokeObjectURL(url);
 }
 
-const ARCHIVE_PURPOSE = 'Choose how long this computer keeps your messages.';
+const ARCHIVE_PURPOSE = 'Turn on to keep older messages here.';
 
 function archiveLabel(policy: CreatorVaultStatus['policy']): string {
   if (!policy.enabled) return ARCHIVE_PURPOSE;
@@ -81,72 +83,67 @@ export function CreatorVaultControls({
   const archiveChoiceId = useId();
   const startup = useStartupMessage('inbox');
   const download = useRef<AbortController | null>(null);
-  useEffect(() => () => download.current?.abort(), [api, isCreator]);
   useRevealHold(loading && !startup);
 
-  useEffect(() => {
-    if (!isCreator) {
-      setLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    setLoading(true);
-    void api.get(controller.signal).then(
-      (next) => {
-        setStatus(next);
-        setError(null);
-        setLoading(false);
-      },
-      () => {
-        if (controller.signal.aborted) return;
-        setError('Stored message settings couldn’t be loaded. Reload the page to try again.');
-        setLoading(false);
-      },
-    );
-    return () => controller.abort();
-  }, [api, isCreator]);
+  const transport = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
+  const live = Boolean(transport.session?.binding);
+  const scope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = scope.current = new AbortController();
+    setStatus(null); setBusy(false); setNotice(null); setError(null);
+    if (!isCreator) setLoading(false);
+    setConfirmOpen(false); setEditingArchive(false);
+    return () => { controller.abort(); download.current?.abort(); };
+  }, [api, isCreator, transport.session, transport.creatorAccountId]);
+  useSettingsRead(bridgeTransportStore, 'vault', api, isCreator, live && busy, async signal => {
+    try {
+      const next = await api.get(signal);
+      if (signal.aborted) return false;
+      if (live && next.creator_account_id !== bridgeTransportStore.getState().creatorAccountId) throw new Error();
+      if (next.deletion_operation) {
+        bridgeTransportStore.clearMessageCache();
+        setConfirmOpen(false); setEditingArchive(false);
+        setNotice(null);
+      }
+      setStatus(next);
+      setError(null);
+      return true;
+    } catch (cause) {
+      if (signal.aborted) return false;
+      setStatus(null); setConfirmOpen(false); setEditingArchive(false);
+      setError(null);
+      return cause instanceof CreatorVaultApiError && [401, 403].includes(cause.status ?? 0);
+    } finally { if (!signal.aborted) setLoading(false); }
+  }, () => {
+    setStatus(null); setConfirmOpen(false); setEditingArchive(false); setLoading(false);
+  });
 
   const run = async (command: CreatorVaultCommand) => {
+    const signal = scope.current!.signal;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const result = await api.command(command);
+      if (signal.aborted) return;
       setStatus(result.status);
+      if (result.status.deletion_operation) bridgeTransportStore.clearMessageCache();
       if (command.action.startsWith('enable_')) setEditingArchive(false);
-      if (command.action.startsWith('delete_') && result.deletion_operation?.status !== 'incomplete') {
+      if (command.action.startsWith('delete_') && (!result.deletion_operation || result.deletion_operation.status === 'complete')) {
         setNotice('Messages deleted.');
       }
     } catch {
+      if (signal.aborted) return;
       setError(command.action.startsWith('delete_')
-        ? 'Messages couldn’t be deleted. Try again.'
+        ? 'Messages couldn’t be deleted.'
         : 'Your change couldn’t be saved. Try again.');
     } finally {
-      setBusy(false);
-    }
-  };
-
-  const retryDeletion = async () => {
-    const operation = status?.deletion_operation;
-    if (!operation || !api.retryDeletion) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await api.retryDeletion(operation.operation_id);
-      setStatus((current) => current === null ? null : {
-        ...current,
-        deletion_operation: result.status === 'complete' ? null : result,
-      });
-      setNotice(result.status === 'complete' ? 'Messages deleted.' : null);
-    } catch {
-      setError('Deleting couldn’t be finished. Try again.');
-    } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   };
 
   const exportVault = async () => {
+    const signal = scope.current!.signal;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -166,8 +163,8 @@ export function CreatorVaultControls({
       if (controller.signal.aborted) return;
       setError('Your messages couldn’t be downloaded. Try again.');
     } finally {
-      download.current = null;
-      setBusy(false);
+      if (controller === download.current) download.current = null;
+      if (!signal.aborted) setBusy(false);
     }
   };
 
@@ -214,33 +211,34 @@ export function CreatorVaultControls({
       '& .MuiButton-outlined:not(.Mui-disabled)': { color: 'action.selectedForeground' },
     }}>
       <Stack data-journey-state="desktop.stored_messages" spacing={0}>
-        <SectionHeader icon={<Inventory2Outlined />} sx={{ pb: 1.5 }} summary="Saved only on this computer." title="Stored messages" />
+        <SectionHeader icon={<Inventory2Outlined />} sx={{ pb: 1.5 }} title="Stored messages" />
 
         {loading && (startup ? <StartupStatus message={startup} /> : <VaultRowsSkeleton />)}
 
-        {!loading && status !== null && (
+        {!loading && (
           <>
             <SettingRow
               action={(
                 // Either change asks first, so the switch moves only once the dialog is confirmed.
                 <Switch
-                  checked={status.policy.enabled}
-                  disabled={busy}
+                  checked={Boolean(status?.policy.enabled)}
+                  disabled={busy || !status || Boolean(status.deletion_operation)}
                   onChange={() => {
-                    if (status.policy.enabled) { setPending({ kind: 'disable' }); setConfirmOpen(true); }
+                    if (status?.policy.enabled) { setPending({ kind: 'disable' }); setConfirmOpen(true); }
                     else setEditingArchive(true);
                   }}
                   slotProps={{ input: { 'aria-label': 'Archive', 'aria-haspopup': 'dialog' } }}
                 />
               )}
-              description={archiveLabel(status.policy)}
+              description={status ? archiveLabel(status.policy) : 'Waiting for storage details…'}
+              reserveDescriptions={[ARCHIVE_PURPOSE, 'Keeping messages until you delete them.']}
               title="Archive"
             />
 
             <SettingRow
               action={(
                 <Button
-                  disabled={busy || !status.capabilities.export}
+                  disabled={busy || !status?.capabilities.export || Boolean(status.deletion_operation)}
                   onClick={() => void exportVault()}
                   size="small"
                   variant="outlined"
@@ -257,7 +255,7 @@ export function CreatorVaultControls({
                 <Button
                   aria-haspopup="dialog"
                   color="error"
-                  disabled={busy}
+                  disabled={busy || !status || Boolean(status.deletion_operation)}
                   onClick={() => { setPending({ kind: 'delete_all' }); setConfirmOpen(true); }}
                   size="small"
                 >
@@ -273,16 +271,11 @@ export function CreatorVaultControls({
           <Box sx={{ display: 'flex', gap: 1 }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
               {startup ? <StartupStatus message={startup} /> : <StatusLine
-                id="vault-feedback"
+                id="vault-feedback" size={{ xs: 20, sm: 20 }}
                 tone={error ? 'error' : 'secondary'}
-                text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? 'Deleting isn’t finished. The messages are gone, but some of your numbers still include them.' : null)}
+                text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? 'Deleting messages…' : null)}
               />}
             </Box>
-            {api.retryDeletion && status?.deletion_operation && (
-              <Button sx={{ alignSelf: 'flex-start' }} color="inherit" disabled={busy} onClick={() => void retryDeletion()} size="small" variant="outlined">
-                Finish deleting
-              </Button>
-            )}
           </Box>
         )}
       </Stack>

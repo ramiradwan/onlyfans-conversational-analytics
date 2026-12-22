@@ -283,3 +283,21 @@ it('retires a failed ceremony only after verified current authentication', async
     expect(subject.state).toMatchObject({ authenticated: true, error: null });
   } finally { subject.stop(); }
 });
+
+it('retires the old setup projection on a same-category lock or enrollment change', async () => {
+  const h = setup(true);
+  const stream = pushed(h);
+  try {
+    h.api.state.mockResolvedValueOnce({ enrolled: true, authenticated: true });
+    await h.owner.check();
+    stream.opened[0].receive('available', true);
+    await settle();
+    expect(h.refresh).toHaveBeenCalledOnce();
+    expect(h.owner.state.authenticated).toBe(false);
+    h.api.state.mockResolvedValue({ enrolled: false, authenticated: false });
+    stream.opened[0].receive('available', true);
+    await settle();
+    expect(h.refresh).toHaveBeenCalledTimes(2);
+    expect(h.api.login).not.toHaveBeenCalled();
+  } finally { h.owner.stop(); }
+});

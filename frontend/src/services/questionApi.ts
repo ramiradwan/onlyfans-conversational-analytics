@@ -1,4 +1,4 @@
-import { analyticsDeadline, readStoreData } from './startupReadiness';
+import { analyticsDeadline, readStoreData, scoped } from './startupReadiness';
 import {
   evidenceContextRequest, parseEvidenceContext, type EvidenceContextRequest, type EvidenceContext,
   parseQuestionResult, parseSourceEvidence, questionCatalog, evidenceReference, questionPlan,
@@ -74,7 +74,7 @@ function httpError(status: number, value: unknown, method: string, path: string)
   const detail = value && typeof value === 'object' && 'detail' in value ? value.detail : null;
   const code = detail && typeof detail === 'object' && 'code' in detail ? detail.code : null;
   const availability = detail && typeof detail === 'object' && 'availability' in detail ? detail.availability : null;
-  if (status === 401 || status === 403) return new QuestionApiError('unavailable', 'Your session changed. Reload the app to sign in again.', true);
+  if (status === 401 || status === 403) return new QuestionApiError('unavailable', 'Your session ended.', true);
   if (code === 'analytics_pricing_not_qualified') return new QuestionApiError('unavailable', 'Pricing discussions are not available yet.');
   const invalidated = code === 'report_expired' || code === 'report_publication_changed'
     || code === 'report_evidence_changed' || code === 'report_selection_changed'
@@ -105,7 +105,7 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (method !== 'GET') {
       const token = csrf();
-      if (!token) throw new QuestionApiError('unavailable', 'Reload the app to sign in again.');
+      if (!token) throw new QuestionApiError('unavailable', 'Your session ended.');
       headers['X-CSRF-Token'] = token;
     }
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -115,7 +115,7 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
     signal?.addEventListener('abort', abort, { once: true });
     const cancelDeadline = analyticsDeadline(abort, method !== 'DELETE');
     try {
-      const read = method === 'DELETE' ? fetcher : readStoreData.bind(null, 'analytics', fetcher);
+      const read = method === 'DELETE' ? scoped(fetcher) : readStoreData.bind(null, 'analytics', fetcher);
       const response = await read(`/api/v1/insights/questions${path}`, {
         method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal,

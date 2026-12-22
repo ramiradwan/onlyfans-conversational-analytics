@@ -2443,3 +2443,23 @@ def test_protected_reader_still_rejects_cache_and_snapshot_mutation(
     assert observed["handoffs"] == [(readers[0], 800, True, 1)]
     assert observed["closing_cache"] == [800]
     assert database.open_connection_count(database.path) == 0
+
+def test_publication_heads_follow_committed_metrics_only(tmp_path):
+    from app.analytics.publication_events import publication_heads
+
+    repositories = prepare_empty_canonical(tmp_path / "canonical.sqlite3")
+    store = make_store(tmp_path / "analytics-projections.sqlite3", repositories)
+    pipeline = pipeline_for(repositories, store)
+    pipeline._uses_analysis_facts = False
+    changes = []
+    before = publication_heads(store.database, "account-a", now=0)
+    other = publication_heads(store.database, "other", now=0)
+    with store.database.observe_commits(lambda: changes.append(publication_heads(store.database, "account-a", now=0))):
+        pipeline.project_account("account-a")
+    after = publication_heads(store.database, "account-a", now=0)
+    assert before["metrics"] != after["metrics"]
+    assert before["findings"] == after["findings"]
+    assert other == publication_heads(store.database, "other", now=0)
+    assert changes and changes[-1] == after
+    assert len({row["metrics"] for row in changes}) <= 2
+    assert not any("account-a" in item for item in after.values())

@@ -6,7 +6,7 @@ const unavailable = { configured: false, profiles: [], acquisitions: [], availab
 describe('nlpDependenciesApi', () => {
   it.each([401, 403, 503])('retains HTTP status %s without exposing response details', async (status) => {
     const api = createNlpDependenciesApi({ fetch: vi.fn().mockResolvedValue(new Response('private response', { status })) });
-    const error = await api.observe('a'.repeat(32)).catch((cause: unknown) => cause);
+    const error = await api.get().catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(NlpDependenciesHttpError);
     expect(error).toMatchObject({ status, message: 'Text analysis settings could not be updated.' });
   });
@@ -38,11 +38,11 @@ describe('nlpDependenciesApi', () => {
     await expect(api.command({ action: 'refresh' }, controller.signal)).rejects.toThrow();
     expect(request).not.toHaveBeenCalled();
   });
-  it('rejects malformed status and mismatched operation observations', async () => {
-    const request = vi.fn().mockResolvedValueOnce(new Response('{}')).mockResolvedValueOnce(new Response(JSON.stringify({ id: 'b'.repeat(32), kind: 'acquire', profile_sha256: null, profile_id: null, revision: null, state: 'running', verified_files: 0, in_flight: true, resume_granularity: unavailable.resume_granularity })));
+  it('rejects malformed status and malformed nested operations', async () => {
+    const request = vi.fn().mockResolvedValueOnce(new Response('{}')).mockResolvedValueOnce(new Response(JSON.stringify({ ...unavailable, acquisitions: [{ id: 'invalid' }] })));
     const api = createNlpDependenciesApi({ fetch: request });
     await expect(api.get()).rejects.toThrow();
-    await expect(api.observe('a'.repeat(32))).rejects.toThrow('Text analysis operation could not be verified.');
+    await expect(api.get()).rejects.toThrow();
   });
   it('refuses malformed costs and never exposes server exception details', async () => {
     const costs = { operation_id: 'a'.repeat(32), profile_sha256: 'a'.repeat(64), declared_full_artifact_download_bytes: 1, data_download_bytes: 1, incremental_data_download_bytes: 1, profile_metadata_bytes: 1, installed_bytes: -1, rollback_bytes: 1, acquisition_temporary_bytes: 1, transition_peak_memory_bytes: 1, inference_threads: 1 };
@@ -51,4 +51,8 @@ describe('nlpDependenciesApi', () => {
     await expect(api.command({ action: 'plan', profile_id: 'topics', revision: 'one' })).rejects.toThrow();
     await expect(api.command({ action: 'refresh' })).rejects.not.toThrow('private exception details');
   });
+});
+
+it('exposes no separate operation reader alongside the subscription', () => {
+  expect(createNlpDependenciesApi({})).not.toHaveProperty('observe');
 });

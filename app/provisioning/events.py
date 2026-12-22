@@ -17,6 +17,7 @@ class OnboardingEvents:
         self._lock = RLock()
         self._listeners = set()
         self._states = {}
+        self._watches = {}
         self._commit_serial = 0
         self._focus = {}
         subscribe_authority_changes(self._authority_committed)
@@ -25,10 +26,40 @@ class OnboardingEvents:
         del path, committed_at
         self.publish()
 
-    def publish(self) -> None:
+    async def watch(self, owner, *, archive=False, optional=False):
+        """Share three HTTP slots. An archive can wait for an optional reader to finish."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if len(self._watches) >= 3:
+                victim = next((w for w, (thread, can_yield, _) in self._watches.items()
+                               if can_yield and thread is loop and not w.retired), None)
+                if not archive or victim is None:
+                    return False
+                victim.retired = True
+                victim.listener[1].set()
+                closed = self._watches[victim][2]
+            else:
+                closed = None
+        if closed:
+            try:
+                await asyncio.wait_for(closed.wait(), 1)
+            except TimeoutError:
+                return False
+        with self._lock:
+            if len(self._watches) >= 3:
+                return False
+            self._watches[owner] = loop, optional, asyncio.Event()
+            return True
+
+    def unwatch(self, owner):
+        with self._lock:
+            self._watches.pop(owner)[2].set()
+
+    def publish(self, *, journey_id=None) -> None:
         with self._lock:
             self._commit_serial += 1
-            listeners = tuple(self._listeners)
+            listeners = tuple(entry for entry in self._listeners
+                              if journey_id is None or entry[2] in (None, journey_id))
         for loop, signal, *_ in listeners:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(signal.set)

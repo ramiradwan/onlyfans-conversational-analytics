@@ -163,6 +163,19 @@ async def test_configuration_immutability_monotonic_digest_etag_and_drift_contra
         repositories.configuration.add_document(bad_digest)
 
 
+def test_a_repeated_agent_echo_is_saved_once(repositories, monkeypatch):
+    authority = AgentConfigurationAuthority(repositories.configuration)
+    installation_id, saved = uuid4(), []
+    save = repositories.configuration.save_installation
+    monkeypatch.setattr(repositories.configuration, "save_installation", lambda record: (saved.append(record), save(record)))
+    first = authority.record_echo(ACCOUNT_ID, installation_id, BOOTSTRAP_CONFIG_REVISION)
+    assert authority.record_echo(ACCOUNT_ID, installation_id, BOOTSTRAP_CONFIG_REVISION) == first
+    assert saved == [first]
+    cleared = authority.record_echo(ACCOUNT_ID, installation_id, None)
+    assert saved == [first, cleared]
+    assert authority.installation(ACCOUNT_ID, installation_id) == cleared
+
+
 @pytest.mark.asyncio
 async def test_command_identity_deadline_result_dedup_and_receipt_contract(
     repositories: CanonicalRepositories,

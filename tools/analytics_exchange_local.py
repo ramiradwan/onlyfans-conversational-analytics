@@ -178,18 +178,19 @@ class SQLiteExchangeTarget:
         budget.check()
         if account != account_ref(self.source.account):
             raise ExchangeInvalid("analytics_exchange_account")
-        row = self.sidecar.execute("SELECT digest,generation FROM exchanges WHERE state='ready' AND generation=?",
-                                  (self.active_generation(budget),)).fetchone()
-        if row is None:
-            raise ExchangeInvalid("analytics_exchange_not_published")
-        prepared = self.prepared.get(row[0])
-        if prepared is None:
-            raise ExchangeInvalid("analytics_exchange_not_prepared")
-        receipt, bundle, token = prepared
-        self.assert_current(receipt, bundle, token, budget)
-        session = ExchangeFactsSession(bundle, lambda: self.assert_current(receipt, bundle, token, budget))
-        yield session
-        session.assert_current(session.snapshot, budget)
+        with self.repositories.database.update_connections(), self.stores.projections.database.update_connections():
+            row = self.sidecar.execute("SELECT digest,generation FROM exchanges WHERE state='ready' AND generation=?",
+                                      (self.active_generation(budget),)).fetchone()
+            if row is None:
+                raise ExchangeInvalid("analytics_exchange_not_published")
+            prepared = self.prepared.get(row[0])
+            if prepared is None:
+                raise ExchangeInvalid("analytics_exchange_not_prepared")
+            receipt, bundle, token = prepared
+            self.assert_current(receipt, bundle, token, budget)
+            session = ExchangeFactsSession(bundle, lambda: self.assert_current(receipt, bundle, token, budget))
+            yield session
+            session.assert_current(session.snapshot, budget)
 
     def close(self):
         for generation in self.pending:

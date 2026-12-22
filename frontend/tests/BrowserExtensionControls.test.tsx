@@ -13,7 +13,7 @@ const active: BrowserSurfacePayload = {
   capture: 'active', site_access: 'granted', history_permission: 'granted',
   legal_review_required: false, reported_at: '2026-09-29T10:00:00Z',
 };
-const COLLECTING = 'New messages are saved as they arrive.';
+const COLLECTING = 'Message collection is on.';
 const PAUSED = 'Paused.';
 
 function makeApi(result: 'delivered' | 'unreachable' = 'delivered'): BrowserControlApi {
@@ -140,8 +140,8 @@ describe('browser extension controls', () => {
 
   it('waits for a connected extension to report its settings', () => {
     mount({ browser: null });
-    expect(screen.getByText('Waiting for extension settings.')).toBeTruthy();
-    expect(screen.getByText('Site access hasn’t been checked.')).toBeTruthy();
+    expect(screen.getByText('Checking extension settings…')).toBeTruthy();
+    expect(screen.getByText('Checking site access…')).toBeTruthy();
     expect(screen.queryByText('Waiting for browser permissions.')).toBeNull();
     expect(screen.queryAllByRole('button')).toHaveLength(0);
     expect(screen.queryAllByRole('switch')).toHaveLength(0);

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 
 import { Panel, SectionHeader, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
 import { StatusLine } from './ui/ReservedRegion';
+import { followAnalysis } from '../services/localAnalysis';
 import { textAnalysisReissueApi, type ReissueStatusView, type TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../store/transportStore';
@@ -44,8 +45,9 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   // A failed automatic read can't tell whether a recovery is under way. It blocks starting one, but it doesn't
   // show recovery to someone who may never have started one.
   const [readFailed, setReadFailed] = useState(false);
-  const [expiredChecked, setExpiredChecked] = useState(false);
+  const [opened, setOpened] = useState<string | null>(null);
   const running = useRef<number | null>(null);
+  const observer = useRef<ReturnType<typeof followAnalysis> | null>(null);
   const sequence = useRef(0);
   const lifetime = useRef<AbortController | null>(null);
   const binding = useMemo(() => textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId), [creatorAccountId, transport]);
@@ -54,36 +56,46 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
     && textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId), [binding, creatorAccountId, transport]);
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller;
-    const request = ++sequence.current;
-    const current = () => active() && lifetime.current === controller && !controller.signal.aborted && sequence.current === request;
     running.current = null;
-    setView(null); setError(false); setReadFailed(false); setBusy(true); setExpiredChecked(false);
-    if (active()) void api.status(controller.signal).then(value => { if (current()) setView(value); })
-      .catch(() => { if (current()) setReadFailed(true); })
-      .finally(() => { if (current()) setBusy(false); });
-    else setBusy(false);
-    return () => controller.abort();
-  }, [api, active]);
-  async function action(kind: 'status' | 'begin' | 'resume' | 'browser') {
+    setView(null); setError(false); setReadFailed(false); setBusy(active()); setOpened(null);
+    const watcher = observer.current = followAnalysis(async () => {
+      if (!active()) return;
+      const request = ++sequence.current;
+      const current = () => active() && !controller.signal.aborted && sequence.current === request;
+      try {
+        const next = await api.status(controller.signal);
+        if (current()) { setView(next); setReadFailed(false); setError(false); }
+      } catch { if (current()) setReadFailed(true); }
+      finally { if (current()) setBusy(false); }
+    }, () => running.current !== null, transport);
+    watcher.refresh();
+    return () => { controller.abort(); watcher.stop(); };
+  }, [api, active, transport]);
+  async function action(kind: 'restart' | 'begin' | 'resume' | 'browser') {
     if (!active() || running.current !== null) return;
     const request = ++sequence.current, controller = lifetime.current!;
     const currentRequest = () => active() && lifetime.current === controller && !controller.signal.aborted && sequence.current === request;
     running.current = request; setBusy(true); setError(false); setReadFailed(false);
     try {
       const signal = controller.signal, current = view?.current;
-      if (kind === 'browser' && current) await api.openBrowser(current.flow_id, signal);
-      else {
-        const next = kind === 'begin' ? await api.begin(signal)
-          : kind === 'resume' && current ? await api.resume(current.flow_id, signal) : await api.status(signal);
-        if (currentRequest()) {
-          setView(next);
-          setExpiredChecked(kind === 'resume' && next.current?.state === 'expired');
-        }
+      if (kind === 'browser' && current) {
+        await api.openBrowser(current.flow_id, signal);
+        if (currentRequest()) setOpened(current.flow_id);
+      } else {
+        if (kind !== 'begin' && !current) return;
+        let next = kind === 'begin' ? await api.begin(signal) : await api.resume(current!.flow_id, signal);
+        if (kind === 'restart' && currentRequest() && next.current?.state === 'expired'
+          && next.current.flow_id === current?.flow_id) next = await api.begin(signal);
+        if (currentRequest()) { setView(next); setOpened(null); }
       }
     } catch { if (currentRequest()) setError(true); }
     finally {
       if (running.current === request) running.current = null;
-      if (currentRequest()) setBusy(false);
+      if (currentRequest()) {
+        setBusy(false);
+        if (kind !== 'browser') observer.current?.notify();
+        void observer.current?.drain();
+      }
     }
   }
   const ready = active(), current = ready ? view?.current : null;
@@ -102,12 +114,13 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
     onMenu?.([{ label: RECOVER_LICENCE, disabled: !canBegin, onSelect: () => { void latestAction.current('begin'); } }]);
   }, [canBegin, onMenu]);
 
-  const message = !ready ? 'Connect with an authorized creator session to recover access.'
-    : failed ? 'Recovery could not be verified. Check the saved status before continuing.'
+  const navigate = current?.navigation_available && opened !== current.flow_id;
+  const message = !ready ? 'Reconnecting…'
+    : failed && !current ? 'Looking for your request…'
       : current?.state === 'adopted' ? 'Access is saved on this computer.'
-        : current?.state === 'expired' ? 'The original request has expired. Check its recorded outcome before starting another request.'
-          : current ? 'Continue the original request in your account, then check its outcome here.'
-            : view ? 'No recovery is under way.' : 'Checking saved recovery status…';
+        : current?.state === 'expired' ? 'Your request ran out.'
+          : current ? navigate ? 'Continue in your account.' : 'Finish here after approving in your account.'
+            : view ? 'No recovery is under way.' : 'Looking for your request…';
   const headerStatus: SectionStatus<(typeof RECOVERY_STATUS_LABELS)[number]> | null = !visible ? null
     : failed ? { label: 'Needs attention', tone: 'warning' }
       : busy ? { label: 'Checking…', tone: 'default' }
@@ -124,18 +137,18 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
       <SectionHeader
         icon={<SettingsBackupRestoreOutlined />}
         title="Recover text analysis access"
-        summary="Use your account to restore an existing licence on a replacement computer."
+        summary="Get your text analysis back on this computer."
         status={headerStatus}
         statusLabels={RECOVERY_STATUS_LABELS}
       />
-      <Stack spacing={1.5} data-journey-state="textanalysis.licence_recovery">
-        <StatusLine id="reissue-feedback" text={message} summary={failed ? 'Needs attention' : 'Status'}
+      <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minHeight: '2.5rem' }} data-journey-state="textanalysis.licence_recovery">
+        <StatusLine id="reissue-feedback" essential size={{ xs: 20, sm: 20 }} text={message} summary={failed ? 'Needs attention' : 'Status'}
           quietSummary tone={failed ? 'error' : 'secondary'} />
-        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={!ready || busy} onClick={() => void action('status')}>Check saved recovery status</Button>
-          {current?.state === 'expired' && expiredChecked && <Button size="small" variant="outlined" disabled={busy || error} onClick={() => void action('begin')}>Start a new recovery request</Button>}
-          {current && current.state !== 'adopted' && <Button size="small" variant="outlined" disabled={busy} onClick={() => void action('resume')}>Check original recovery request</Button>}
-          {current?.navigation_available && <Button size="small" variant="outlined" disabled={busy} onClick={() => void action('browser')}>Continue recovery in browser</Button>}
+        <Stack direction="row" sx={{ flexShrink: 0 }}>
+          {current && current.state !== 'adopted' && <Button size="small" variant="contained" disabled={busy}
+            onClick={() => void action(current.state === 'expired' ? 'restart' : navigate ? 'browser' : 'resume')}>
+            {current.state === 'expired' ? 'Start again' : navigate ? 'Continue' : 'Finish recovery'}
+          </Button>}
         </Stack>
       </Stack>
     </Panel>

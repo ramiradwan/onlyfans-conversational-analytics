@@ -1661,7 +1661,7 @@ NO_INPUT = {
     'command_transitions', 'commands', 'committed_snapshots', 'config_documents',
     'config_installations', 'config_required', 'coverage_generations', 'coverage_members',
     'derived_deletion_acknowledgements', 'derived_deletion_work', 'entity_conflicts',
-    'history_settings', 'ingest_checkpoints', 'ingest_streams', 'knowledge_retired_intents',
+    'history_settings', 'inbox_coverage_counts', 'ingest_checkpoints', 'ingest_streams', 'knowledge_retired_intents',
     'knowledge_retirement_epochs', 'launcher_bootstrap_consumptions', 'launcher_session_handoffs',
     'live_ingest_state', 'managed_deletion_operations', 'message_catchup', 'message_check_chats',
     'message_observations',
@@ -3453,3 +3453,44 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
             small, large = (measured[size, limit] for size in sizes)
             print(f'Fan subjects {label} limit={limit}: {small} vs {large} VM steps')
             assert max(small, large) <= 1.25 * min(small, large)
+
+def test_publication_heads_follow_alternate_report_writes_and_rollback(env):
+    from app.analytics.publication_events import publication_heads
+    x = env()
+    db = x.f.stores.database
+    before = publication_heads(db, ACCOUNT, now=x.cut)
+    calls = []
+    with db.observe_commits(lambda: calls.append(publication_heads(db, ACCOUNT, now=x.cut))):
+        maintained(x, x.cut)
+        current = publication_heads(db, ACCOUNT, now=x.cut)
+        assert current["findings"] != before["findings"]
+        assert current["metrics"] == before["metrics"]
+        assert current in calls
+        calls.clear()
+        with pytest.raises(RuntimeError):
+            with db.transaction() as writer:
+                writer.execute('DELETE FROM nlp_report_state WHERE account_ref=?', (account_ref(ACCOUNT),))
+                raise RuntimeError()
+        assert not calls and publication_heads(db, ACCOUNT, now=x.cut) == current
+        with db.transaction() as writer:
+            writer.execute('UPDATE nlp_report_state SET complete=0 WHERE account_ref=?', (account_ref(ACCOUNT),))
+        assert calls[-1]["findings"] != current["findings"]
+        assert calls[-1]["metrics"] == current["metrics"]
+        with db.transaction() as writer:
+            writer.execute('DELETE FROM nlp_report_state WHERE account_ref=?', (account_ref(ACCOUNT),))
+        assert calls[-1] == before
+
+def test_publication_heads_expire_a_finding_without_another_write(env):
+    from app.analytics.publication_events import publication_heads
+
+    x = env()
+    maintained(x, x.cut)
+    db = x.f.stores.database
+    with db.transaction() as writer:
+        writer.execute("UPDATE nlp_report_state SET earliest_expiry=?", (x.cut,))
+    dues = []
+    before = publication_heads(db, ACCOUNT, now=x.cut - 1, schedule=dues.append)
+    after = publication_heads(db, ACCOUNT, now=x.cut, schedule=dues.append)
+    assert dues == [1]
+    assert before["metrics"] == after["metrics"]
+    assert before["findings"] != after["findings"]

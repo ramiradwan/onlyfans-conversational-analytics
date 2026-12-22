@@ -23,20 +23,20 @@ type Notice = 'unavailable' | 'unreachable' | 'failed' | null;
 
 // Each row reserves room for every description it can show, so these lists are the only copy source.
 const captureCopy = {
-  active: 'New messages are saved as they arrive.',
+  active: 'Message collection is on.',
   pausing: 'Pausing…',
   resuming: 'Resuming…',
   review: 'Paused until you review the terms.',
   paused: 'Paused.',
-  off: 'Turned off in the extension.',
-  waiting: 'Waiting for extension settings.',
+  off: 'Turn it on in the extension.',
+  waiting: 'Checking extension settings…',
   disconnected: 'The browser extension is not connected.',
 } as const;
 const accessCopy = {
   granted: 'Allowed for OnlyFans.',
   reload: 'Site access needs attention.',
   approval: 'Needs your approval.',
-  unchecked: 'Site access hasn’t been checked.',
+  unchecked: 'Checking site access…',
 } as const;
 const captureDescriptions = Object.values(captureCopy);
 const accessDescriptions = Object.values(accessCopy);
@@ -52,7 +52,7 @@ const captureLabels = [reviewLabel];
  * changes it locally. Permission prompts open the extension's own page, because
  * the browser requires the click there.
  */
-export function BrowserExtensionControls({ api, browser, canManage, connection, onboarding = desktopOnboardingApi, onFeedback, continuationCreatorId, creatorAccountId }: {
+export function BrowserExtensionControls({ api, browser, canManage, connection, onboarding = desktopOnboardingApi, onFeedback, continuationCreatorId, creatorAccountId, compact }: {
   api: BrowserControlApi;
   browser: BrowserSurfacePayload | null;
   canManage: boolean;
@@ -63,6 +63,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   onFeedback?: (text: string | null) => void;
   /** A dashboard continuation, scoped to the current authenticated creator. */
   continuationCreatorId?: string;
+  compact?: boolean;
   creatorAccountId?: string;
 }) {
   const desktop = useSyncExternalStore(onboarding.subscribe, onboarding.getState, onboarding.getState);
@@ -159,6 +160,9 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
         ? 'The browser review has not been confirmed.'
         : reviewOperation ? 'Complete the review in your browser.'
           : localReviewPending ? 'Preparing browser review.' : null;
+    if (compact) return feedbackText || progress || !canReview
+      ? <Box role="status" sx={{ py: 0.75 }}>{feedbackText ?? progress ?? 'Turn it on in the extension.'}</Box>
+      : <Button size="small" onClick={() => void open('setup')}>Review in browser</Button>;
     return <Box sx={{ maxWidth: 760 }} data-journey-state="desktop.message_collection_review">
       <OnboardingCard title={title} body={description} spot={<OnboardingSpot icon="extension" />}
         actions={<OnboardingAction>
@@ -175,7 +179,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   if (browser === null) {
     return <Stack spacing={0} useFlexGap sx={{ minWidth: 0 }} data-browser-controls="waiting">
       <SettingRow title="Collect new messages" reserveActions={captureLabels} reserveDescriptions={captureDescriptions}
-        description={connection === 'connected' ? captureCopy.waiting : captureCopy.disconnected} action={emptyAction} />
+        description={connection === 'connected' || connection === 'unknown' ? captureCopy.waiting : captureCopy.disconnected} action={emptyAction} />
       <SettingRow title="Site access" reserveActions={accessLabels} reserveDescriptions={accessDescriptions}
         description={accessCopy.unchecked} action={emptyAction} />
       {feedback}

@@ -1,5 +1,6 @@
-import { command, operation, setupFrame, snapshot, UUID } from './contract.js';
-import { SCOPED_SETUP_EVENT, setupEvents } from './events.js';
+import { invalidateSavedEntry } from '../shared-setup/saved-data-entry.js';
+import { command, operation, setupFrame, UUID } from './contract.js';
+import { setupEvents } from './events.js';
 import { browserRecoveryTarget, openProtectedBrowser, presentationGuard } from './browser-task.js';
 
 // A helper tab reports why it ended. The desktop shows it where retry lives.
@@ -347,18 +348,21 @@ export class DesktopSetupClient {
       this.browserNotices = [];
       let lastProjection;
       // The server subscribes before its first complete authoritative snapshot.
-      await this.stream(this.request, this.headers(), controller.signal, (text, event) => {
+      await this.stream(this.request, this.headers(), controller.signal, text => {
         if (controller.signal.aborted) return;
-        const frame = event === SCOPED_SETUP_EVENT ? setupFrame(text, this.generation) : null;
-        const value = frame?.snapshot ?? snapshot(text, this.generation);
+        const frame = setupFrame(text, this.generation);
+        const value = frame.snapshot;
         if (this.value && value.revision < this.value.revision) throw new Error('invalid_snapshot');
-        this.browserNotices = currentBrowserNotices(value, frame?.browser_notices);
-        if (frame) {
-          // A feedback-only update must not drive a launch or continuation.
-          const projection = JSON.stringify(value);
-          if (lastProjection === projection) { this.notify(); return; }
-          lastProjection = projection;
+        invalidateSavedEntry();
+        this.browserNotices = currentBrowserNotices(value, frame.browser_notices);
+        // A feedback-only update must not drive a launch or continuation.
+        const projection = JSON.stringify(value);
+        if (lastProjection === projection) {
+          this.notify();
+          this.checkReceipt(value);
+          return;
         }
+        lastProjection = projection;
         const deliberate = this.intent?.confirmed === true && this.intent.task !== value.next_task;
         if (deliberate) this.intent = null;
         const oldAuth = this.value?.authentication, nextAuth = value.authentication;
@@ -390,8 +394,7 @@ export class DesktopSetupClient {
         const pendingBefore = this.pending;
         this.continueRecoverySignIn();
         this.continueProviderSelection();
-        if (this.pending && this.pending === pendingBefore
-          && !value.pending_operations.some(item => item.operation_id === this.pending)) void this.receipt();
+        if (this.pending === pendingBefore) this.checkReceipt(value);
       });
     } catch (error) {
       if (!controller.signal.aborted && !this.stopped) {
@@ -724,7 +727,25 @@ export class DesktopSetupClient {
     return outcome('unconfirmed', operationId, 'operation_unconfirmed');
   }
 
-  async receipt(operationId = this.pending, current = presentationGuard(this)) {
+  checkReceipt(value) {
+    if (this.pending && !value.pending_operations.some(item => item.operation_id === this.pending)) void this.receipt();
+  }
+
+  receipt(operationId = this.pending, current = presentationGuard(this)) {
+    const prior = this.reading;
+    if (prior?.id === operationId && prior.controller === this.controller) {
+      prior.trailing ??= prior.promise.then(result => current() && this.pending === operationId
+        ? this.receipt(operationId, current) : result);
+      return prior.trailing;
+    }
+    const entry = this.reading = { id: operationId, controller: this.controller };
+    entry.promise = this.readReceipt(operationId, current).finally(() => {
+      if (this.reading === entry) this.reading = null;
+    });
+    return entry.promise;
+  }
+
+  async readReceipt(operationId, current) {
     if (!operationId) return outcome('not-dispatched', null, 'operation_unavailable');
     let result;
     try { result = operation(await this.json('/api/v1/desktop/setup/operations/' + operationId)); }

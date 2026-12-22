@@ -188,6 +188,44 @@ def test_epoch_during_check_stays_open_at_pending_boundary(rig):
     assert row(r)["last_closed_at"] == START.isoformat()
 
 
+@pytest.mark.parametrize("reason", ["page_socket_closed", "hook_not_armed"])
+def test_worker_handoff_uses_one_inventory_when_observation_resumes(rig, reason):
+    r = rig
+    current(r)
+    advance(r, r.l.policy.catchup_grant_min_interval_minutes * 60 + 1)
+    worker = str(uuid4())
+    r.l.report(ACCOUNT_ID, report(r.clock.now, worker_instance_id=worker, observing=False,
+                                  page_socket_open=False, reason=reason), now=r.clock.now)
+    checks = []
+    first = r.l.begin(ACCOUNT_ID, request(worker_instance_id=worker), now=r.clock.now)
+    if first["result"] == "granted":
+        checks.append(first)
+        finish(r, first)
+    assert state(r)["status"] == "behind"
+    r.clock.now += timedelta(seconds=1)
+    r.l.report(ACCOUNT_ID, report(r.clock.now, 2, worker_instance_id=worker), now=r.clock.now)
+    if checks:
+        r.clock.now += timedelta(minutes=r.l.policy.catchup_grant_min_interval_minutes)
+        r.l.heartbeat(ACCOUNT_ID, now=r.clock.now)
+        r.l.report(ACCOUNT_ID, report(r.clock.now, 3, worker_instance_id=worker), now=r.clock.now)
+    checks.append(grant(r, worker_instance_id=worker))
+    finish(r, checks[-1])
+    assert state(r)["status"] == "current"
+    assert [check["blind"] for check in checks] == [False]
+
+
+def test_worker_handoff_still_allows_blind_recovery_after_observation_expires(rig):
+    current(rig)
+    advance(rig, rig.l.policy.catchup_grant_min_interval_minutes * 60 + 1)
+    rig.clock.now += timedelta(seconds=rig.l.policy.capture_report_max_age_seconds + 1)
+    rig.l.heartbeat(ACCOUNT_ID, now=rig.clock.now)
+    rig.l.report(ACCOUNT_ID, report(rig.clock.now, 3, observing=False, reason="page_socket_closed"), now=rig.clock.now)
+    check = grant(rig)
+    assert check["blind"]
+    finish(rig, check)
+    assert state(rig)["status"] == "behind"
+
+
 def test_blind_completion_never_closes_or_moves_boundary(rig):
     r = rig
     r.l.report(ACCOUNT_ID, report(START, 2, observing=False, reason="hook_not_armed"), now=START)
@@ -496,8 +534,8 @@ def test_read_or_transaction_enforces_snapshot_and_reloads_after_concurrent_writ
         assert connection.execute("SELECT value FROM catchup_snapshot_probe").fetchone()[0] == 3
 
 
-@pytest.mark.parametrize("supported, expected_connections", [(False, 1), (True, 2)])
-def test_live_freshness_reuses_the_supported_and_ingest_reads(rig, monkeypatch, supported, expected_connections):
+@pytest.mark.parametrize("supported", [False, True])
+def test_live_freshness_reuses_the_supported_and_ingest_reads(rig, monkeypatch, supported):
     r = rig
     current(r)
     r.l.admit(ACCOUNT_ID, installation=str(INSTALLATION_ID), stream=str(STREAM_ID),
@@ -517,7 +555,45 @@ def test_live_freshness_reuses_the_supported_and_ingest_reads(rig, monkeypatch, 
         assert value["status"] == "current"
     else:
         assert value["status"] in ("unknown", "current", "delayed")
-    assert len(opened) == expected_connections
+    assert len(opened) == 1
+
+
+def test_a_sweep_writes_only_a_due_transition(rig):
+    r = rig
+    current(r)
+    wakes = []
+    with r.h.database.observe_commits(lambda: wakes.append(1)):
+        r.l.expire(now=r.clock.now)
+        assert not wakes
+        r.clock.now += timedelta(seconds=61)
+        r.l.expire(now=r.clock.now)
+        assert len(wakes) == 1 and row(r)["gap_open"] == 1
+        r.l.expire(now=r.clock.now)
+        assert len(wakes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_heartbeat_and_an_idle_sweep_write_only_the_lease(rig, monkeypatch):
+    from app.services.agent_configuration import BOOTSTRAP_CONFIG_REVISION, AgentConfigurationAuthority
+    from app.transport.manager import InMemoryTransportManager
+
+    r = rig
+    current(r)
+    manager = InMemoryTransportManager(r.repos)
+    manager.config_authority = AgentConfigurationAuthority(r.repos.configuration)
+    lease = await manager.bind_agent(
+        SimpleNamespace(), principal_id="test", creator_account_id=ACCOUNT_ID,
+        agent_installation_id=INSTALLATION_ID, agent_stream_id=STREAM_ID,
+        applied_config_revision=BOOTSTRAP_CONFIG_REVISION, capabilities=["history.catchup.v1"], now=r.clock.now)
+    await manager.heartbeat(lease, BOOTSTRAP_CONFIG_REVISION, now=r.clock.now)
+    database, opened, wakes = r.h.database, [], []
+    connect = database.connect
+    monkeypatch.setattr(database, "connect", lambda: opened.append(1) or connect())
+    with database.observe_commits(lambda: wakes.append(1)):
+        await manager.heartbeat(lease, BOOTSTRAP_CONFIG_REVISION, now=r.clock.now)
+        assert (len(opened), len(wakes)) == (2, 1)
+        await manager.expire(r.clock.now)
+        assert (len(opened), len(wakes)) == (3, 1)
 
 
 def test_old_delta_shape_stays_valid_and_check_id_is_accepted():
@@ -592,17 +668,22 @@ async def _noop(*args, **kwargs):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("projected", [False, True])
 async def test_freshness_delta_reads_only_active_revision_and_live_state(rig, monkeypatch, projected):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
     from app.transport.manager import InMemoryTransportManager
 
     manager = InMemoryTransportManager(rig.repos)
     if projected:
         manager.projection.catch_up(ACCOUNT_ID)
-    expected = manager.state_snapshot_payload(ACCOUNT_ID)
+    expected = manager.projection.window_snapshot(ACCOUNT_ID)
+    await manager.bind_bridge(SimpleNamespace(send_text=AsyncMock()), principal_id="reader",
+        creator_account_id=ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    live = Mock(wraps=manager.history.live_freshness)
+    monkeypatch.setattr(manager.history, "live_freshness", live)
     broadcast = AsyncMock()
     monkeypatch.setattr(manager, "_broadcast_bridge", broadcast)
-    monkeypatch.setattr(manager.projection, "snapshot", lambda _: pytest.fail("unneeded conversation list"))
+    monkeypatch.setattr(manager.projection, "window_snapshot", lambda *_a, **_kw: pytest.fail("unneeded window"))
     await manager.broadcast_catchup(ACCOUNT_ID)
+    live.assert_called_once()
     account, kind, delta = broadcast.await_args_list[0].args
     assert (account, kind) == (ACCOUNT_ID, "state.delta")
     assert delta["view_revision"] == max(1, expected["view_revision"])
@@ -611,8 +692,54 @@ async def test_freshness_delta_reads_only_active_revision_and_live_state(rig, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["none", "fence", "authority"])
+async def test_catchup_tick_never_decodes_summaries_or_crosses_a_fence(rig, monkeypatch, race):
+    from app.transport.manager import InMemoryTransportManager
+    manager = InMemoryTransportManager(rig.repos)
+    manager.projection.catch_up(ACCOUNT_ID)
+    with manager.projection.database.transaction() as connection:
+        slot, doc = connection.execute("SELECT projection_slot,document_json FROM conversation_summaries LIMIT 1").fetchone()
+        connection.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?)", (
+            (ACCOUNT_ID, slot, str(n), doc) for n in range(10000, 11000)))
+    frames = []
+    async def send_text(raw):
+        frames.append(json.loads(raw))
+    binding = await manager.bind_bridge(SimpleNamespace(send_text=send_text), principal_id="reader",
+        creator_account_id=ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    decoded = []
+    loads = json.loads
+    def count(raw, *args, **kwargs):
+        if raw == doc:
+            decoded.append(1)
+        return loads(raw, *args, **kwargs)
+    monkeypatch.setattr(json, "loads", count)
+    authority = manager.projection._projection_authority
+    checks = []
+    def read(account, **options):
+        checks.append(1)
+        if race == "authority" and len(checks) > 1:
+            return 999, None
+        return authority(account, **options)
+    monkeypatch.setattr(manager.projection, "_projection_authority", read)
+    monkeypatch.setattr(manager.canonical_database, "projection_deletion_fenced", lambda _: race == "fence")
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    assert len(decoded) == 0
+    if race != "none":
+        assert not frames and binding.view_revision is None
+        return
+    assert len(checks) >= 2
+    assert frames[0]["type"] == "state.delta"
+    previous = binding.view_revision
+    current(rig)
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    assert binding.view_revision == previous + 1
+    assert len(decoded) == 0
+    assert frames[-2]["payload"]["changes"][-1]["catchup_freshness"]["status"] == "current"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("negotiated", [False, True])
-async def test_old_strict_parser_and_negotiated_snapshot(rig, negotiated):
+async def test_window_snapshot_and_negotiated_freshness(rig, negotiated):
     from app.transport.manager import InMemoryTransportManager
     r = rig
     manager = InMemoryTransportManager(r.repos)
@@ -622,11 +749,11 @@ async def test_old_strict_parser_and_negotiated_snapshot(rig, negotiated):
     socket = SimpleNamespace(send_text=send_text)
     await manager.bind_bridge(socket, principal_id="test", creator_account_id=ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"] if negotiated else [])
-    await manager.send_bridge(socket, "state.snapshot", manager.state_snapshot_payload(ACCOUNT_ID))
+    await manager.send_bridge(socket, "state.snapshot", manager.projection.window_snapshot(ACCOUNT_ID))
     assert "correlation_id" in documents[-1] and documents[-1]["correlation_id"] is None
     payload = documents[-1]["payload"]
-    old_fields = {"creator_account_id", "view_revision", "generated_at", "conversations", "analytics", "coverage", "projection", "live_freshness"}
-    assert set(payload) == old_fields | ({"catchup_freshness"} if negotiated else set())
+    fields = {"window", "creator_account_id", "view_revision", "generated_at", "conversations", "analytics", "coverage", "projection", "live_freshness"}
+    assert set(payload) == fields | ({"catchup_freshness"} if negotiated else set())
     assert payload["live_freshness"]["status"] != "current"
     await manager.send_bridge(socket, "state.delta", {
         "creator_account_id": ACCOUNT_ID, "view_revision": 1, "committed_at": START.isoformat(),
@@ -646,7 +773,7 @@ def test_legacy_freshness_mapping(rig, monkeypatch, supported):
     if not supported:
         assert state(r)["reason"] == "extension_outdated"
     manager = InMemoryTransportManager(r.repos)
-    monkeypatch.setattr(manager.history, "coverage", lambda account: {"status": "complete"})
+    monkeypatch.setattr(manager.history, "coverage", lambda account, **kwargs: {"status": "complete"})
     monkeypatch.setattr(manager.projection, "state", lambda account: {
         "status": "current", "projected_revision": 1, "canonical_revision": 1,
     })
@@ -719,6 +846,23 @@ def test_no_completed_generation_remains_never_checked(rig):
     assert state(r)["status"] == "never_checked"
 
 
+def test_an_unfinished_history_is_read_without_a_write(rig):
+    r = rig
+    with r.h.database.transaction() as c:
+        c.execute("UPDATE message_catchup SET last_closed_at=NULL")
+        c.execute("UPDATE account_coverage_heads SET last_complete_generation_id=NULL")
+        c.execute("UPDATE coverage_generations SET state='partial'")
+    wakes = []
+    with r.h.database.observe_commits(lambda: wakes.append(1)):
+        assert state(r)["status"] == "never_checked"
+        assert r.l.begin(ACCOUNT_ID, request(), now=START)["reason"] == "history_incomplete"
+        r.l.expire(now=START)
+        assert not wakes
+    with r.h.database.transaction() as c:
+        c.execute("UPDATE coverage_generations SET state='complete'")
+    assert state(r)["status"] == "behind" and row(r)["last_closed_at"] == START.isoformat()
+
+
 @pytest.mark.windows_compat
 def test_migration_seeds_latest_completed_generation(tmp_path):
     from pathlib import Path
@@ -744,3 +888,124 @@ def test_migration_seeds_latest_completed_generation(tmp_path):
         rows = c.execute("SELECT creator_account_id,gap_open,uncertain_since,last_closed_at FROM message_catchup ORDER BY creator_account_id").fetchall()
     assert tuple(rows[0]) == ("empty", 1, None, None)
     assert tuple(rows[1]) == ("seeded", 1, (START - timedelta(days=2)).isoformat(), (START - timedelta(days=2)).isoformat())
+
+@pytest.mark.asyncio
+async def test_live_check_wire_reaches_selector_and_expires(rig):
+    import subprocess
+    from app.transport.manager import InMemoryTransportManager
+    r = rig
+    change = dict(identity(), event_id=str(uuid4()), source_seq=r.h.checkpoint(r.key)+1, acquisition_origin="passive",
+                  change={"type": "message.upsert", "message": raw_message(str(uuid4()), sent_at="2026-09-28T00:00:00Z")})
+    assert r.h.commit_delta(r.key, message("ingest.delta", change).payload).status == "accepted"
+    manager = InMemoryTransportManager(r.repos)
+    manager.projection.catch_up(ACCOUNT_ID)
+    frames = []
+    async def send_text(raw):
+        frames.append(json.loads(raw))
+    await manager.bind_bridge(SimpleNamespace(send_text=send_text), principal_id="reader",
+        creator_account_id=ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    current(r)
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    changes = frames[0]["payload"]["changes"]
+    subprocess.run(["node", "--input-type=module", "-e", """
+            import {stripTypeScriptTypes} from 'node:module';
+            import {readFileSync} from 'node:fs';
+            const code=readFileSync('frontend/src/utils/dataReadiness.ts','utf8');
+            const source=stripTypeScriptTypes(code.slice(code.indexOf('export interface DataReadiness'),code.indexOf('export function isFullyCurrent')));
+            const {messagesCurrent}=await import('data:text/javascript,'+encodeURIComponent(source));
+            const [{live_freshness:liveFreshness},{catchup_freshness:catchupFreshness}]=JSON.parse(readFileSync(0,'utf8'));
+            const state={creatorAccountId:'a',connection:'connected',readModelState:'realtime',viewRevision:1,
+              agent:{connection_id:'b',status:'connected',creator_account_id:'a',required_config_revision:'r',applied_config_revision:'r',
+                applied_history_settings_revision:1,required_history_settings_revision:1,browser:{capture:'active',site_access:'granted',legal_review_required:false}},
+              projection:{status:'current',canonical_revision:1,projected_revision:1},catchupFreshness,liveFreshness};
+            const start = Date.parse(liveFreshness.last_observed_at);
+            Date.now = () => start;
+            if (!messagesCurrent(state)) throw Error('closed check never current');
+            Date.now = () => Date.parse(liveFreshness.expires_at);
+            if (messagesCurrent(state)) throw Error('expired observation still current');
+        """], input=json.dumps(changes), text=True, check=True)
+    assert datetime.fromisoformat(changes[0]["live_freshness"]["expires_at"]) == START + timedelta(seconds=120)
+
+@pytest.mark.asyncio
+async def test_check_publishes_live_only_changes(rig):
+    from app.transport.manager import InMemoryTransportManager
+    manager = InMemoryTransportManager(rig.repos)
+    frames = []
+    async def send_text(raw):
+        frames.append(json.loads(raw))
+    await manager.bind_bridge(SimpleNamespace(send_text=send_text), principal_id="reader",
+        creator_account_id=ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    rig.h.commit_delta(rig.key, delta(1, {"type": "message.upsert", "message": raw_message("passive")}, origin="passive"))
+    current(rig)
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    frames.clear()
+    with rig.h.database.transaction() as db:
+        db.execute("UPDATE live_ingest_state SET pending_event_count=1 WHERE creator_account_id=?", (ACCOUNT_ID,))
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    assert frames and frames[0]["payload"]["changes"][0]["live_freshness"]["pending_count"] == 1
+
+
+def test_checkpoint_uses_generation_without_scanning_coverage(rig, monkeypatch):
+    from app.persistence.database import _TrackedConnection
+    from app.transport.manager import InMemoryTransportManager
+    manager = InMemoryTransportManager(rig.repos)
+    manager.projection.catch_up(ACCOUNT_ID)
+    execute = _TrackedConnection.execute
+    def trace(db, sql, *params):
+        assert "FROM coverage_members" not in sql
+        return execute(db, sql, *params)
+    monkeypatch.setattr(_TrackedConnection, "execute", trace)
+    assert manager._side_frames(ACCOUNT_ID)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("watching", [False, True])
+async def test_replay_opens_only_the_stores_needed_for_delivery(rig, monkeypatch, watching):
+    from unittest.mock import AsyncMock, Mock
+    from app.transport.manager import InMemoryTransportManager
+    manager = InMemoryTransportManager(rig.repos)
+    rig.h.commit_delta(rig.key, delta(1, {"type": "message.upsert", "message": raw_message("passive")}, origin="passive"))
+    manager.projection.catch_up(ACCOUNT_ID)
+    socket = SimpleNamespace(send_text=AsyncMock())
+    if watching:
+        await manager.bind_bridge(socket, principal_id="reader", creator_account_id=ACCOUNT_ID,
+                                  bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    database = manager.canonical_database
+    canonical = Mock(wraps=database.connect)
+    projection = Mock(wraps=manager.projection.database.connect)
+    monkeypatch.setattr(database, 'connect', canonical)
+    monkeypatch.setattr(manager.projection.database, 'connect', projection)
+    for count in range(3):
+        with database.transaction() as db:
+            db.execute("UPDATE live_ingest_state SET pending_event_count=? WHERE creator_account_id=?", (count, ACCOUNT_ID))
+        await manager.broadcast_catchup(ACCOUNT_ID)
+        await manager.broadcast_system_state(ACCOUNT_ID)
+    assert socket.send_text.await_count == (9 if watching else 0)
+    # Exclude the three writes and count only work to publish the changes.
+    opens = canonical.call_count - 3, projection.call_count
+    if watching:
+        assert opens[0] <= 27 and opens[1] <= 9, opens
+    else:
+        assert opens == (0, 0)
+
+@pytest.mark.asyncio
+async def test_ingest_freshness_uses_one_canonical_handle_per_cut(rig, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.transport.manager import InMemoryTransportManager
+
+    manager = InMemoryTransportManager(rig.repos)
+    await manager.bind_bridge(SimpleNamespace(send_text=AsyncMock()), principal_id="reader",
+        creator_account_id=ACCOUNT_ID, bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    opens = []
+    connect = manager.canonical_database.connect
+
+    def counted(*args, **kwargs):
+        opens.append(True)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(manager.canonical_database, "connect", counted)
+    monkeypatch.setattr(manager, "broadcast_system_state", AsyncMock())
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    assert len(opens) == 1
+    opens.clear()
+    await manager.broadcast_catchup(ACCOUNT_ID)
+    assert len(opens) == 1

@@ -4,9 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
-import { BrainProcess } from '../lib/brain.mjs';
-import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture,
-  readServedRuntimeConfig } from '../lib/brain-probe.mjs';
+import { BRAIN_ORIGIN, BrainProcess, fetchBridgeRoute } from '../lib/brain.mjs';
+import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture } from '../lib/brain-probe.mjs';
 import {
   acceptNativeHostPermissionPrompt,
   connectFullAnalytics,
@@ -84,23 +83,21 @@ async function enableHistory(page) {
   });
 }
 
-async function observeFreshness(page, config) {
-  await page.evaluate(config => {
-    globalThis.catchupStates = [];
-    const socket = new WebSocket(config.FASTAPI_WS_URL);
-    globalThis.catchupObserver = socket;
-    socket.onopen = () => socket.send(JSON.stringify({ type: 'bridge.hello', protocol_version: '2',
-      message_id: crypto.randomUUID(), payload: { auth_ticket: config.BRIDGE_AUTH_TICKET,
-        requested_creator_account_id: config.CREATOR_ID, bridge_session_id: crypto.randomUUID(),
-        capabilities: ['state.snapshot', 'state.delta', 'state.catchup_freshness'],
-        client_version: 'catchup-e2e', last_view_revision: null } }));
-    socket.onmessage = event => {
-      const value = JSON.parse(event.data);
+function observeFreshness(page) {
+  const states = [], windows = [];
+  page.on('websocket', socket => {
+    if (socket.url() !== BRAIN_ORIGIN.replace('http:', 'ws:') + '/ws/bridge') return;
+    socket.on('framereceived', ({ payload }) => {
+      const value = JSON.parse(String(payload));
+      if (value.type === 'state.snapshot') {
+        windows.push({ total: value.payload.window?.total, rows: value.payload.conversations.length });
+      }
       const freshness = value.payload?.catchup_freshness
         ?? value.payload?.changes?.find(change => change.type === 'catchup_freshness.replace')?.catchup_freshness;
-      if (freshness) globalThis.catchupStates.push(freshness.status);
-    };
-  }, config);
+      if (freshness) states.push(freshness.status);
+    });
+  });
+  return { states, windows };
 }
 
 test.describe.configure({ retries: 0 });
@@ -125,7 +122,12 @@ for (const enabled of [true, false]) {
       platform.seedCatchup('101', 'initial101', old);
       platform.seedCatchup('102', 'initial102', old);
       await platform.install(context);
-      await context.exposeBinding('syntheticCatchupRead', (source, request, category) => platform.readCatchupPage(request, category));
+      let hold;
+      await context.exposeBinding('syntheticCatchupRead', async (source, request, category) => {
+        // Keep the freshness transition separate from any new conversation or message.
+        if (category !== 'identity') await hold;
+        return platform.readCatchupPage(request, category);
+      });
       const auth = path.join(root, 'auth.sqlite3');
       brain = new BrainProcess({ authDatabasePath: auth, canonicalDatabasePath: path.join(root, 'canonical.sqlite3'),
         projectionDatabasePath: path.join(root, 'projections.sqlite3'), extensionId: id,
@@ -153,15 +155,45 @@ for (const enabled of [true, false]) {
       };
       let page = await reopen();
       await withCatchupDiagnostics(async () => {
+        const historyView = await context.newPage();
+        await historyView.goto(BRAIN_ORIGIN + '/settings');
+        const history = historyView.getByRole('switch', { name: 'Add older messages' });
+        await expect(history).toBeVisible();
+        await expect(history).not.toBeChecked();
         expect(await enableHistory(bridge)).toBe(200);
+        const running = historyView.getByRole('switch', { name: 'Add older messages', checked: true });
+        const permission = historyView.getByRole('button', { name: 'Allow browser access', exact: true });
+        await expect(running.or(permission)).toBeVisible();
         const historySetup = await openSetup(context, id, []);
         await grantHistoryPermission(context, historySetup, worker);
+        await expect(history).toBeChecked();
+        await historyView.close();
         await historySetup.close();
       }, { summary, platform, context, brain, failureContext: 'capture' });
       await poll(async () => (await summary()).coverage.status, 'complete', 60_000, 'initial_history');
       if (enabled) await poll(async () => (await summary()).catchupFreshness?.status, 'current');
-      await observeFreshness(bridge, await readServedRuntimeConfig(context));
-      await poll(() => bridge.evaluate(() => globalThis.catchupStates.length > 0), true, 12_000);
+      const paging = await context.newPage();
+      const { states, windows } = observeFreshness(paging);
+      let reads = 0;
+      if (enabled) {
+        await paging.route('**/api/v1/conversations/*/messages?*', async route => {
+          reads++;
+          if (reads === 1) {
+            const response = await fetchBridgeRoute(route);
+            await new Promise(resolve => setTimeout(resolve, 12500));
+            return route.fulfill({ response }).catch(() => {});
+          }
+          if (reads <= 3) return route.fulfill({ status: 409 });
+          return route.continue();
+        });
+      }
+      await paging.goto(BRAIN_ORIGIN + '/inbox');
+      await poll(() => states.length > 0, true, 12_000);
+      if (enabled) {
+        await expect(paging.getByRole('article').first()).toBeVisible({ timeout: 25000 });
+        // A stale page may need another replacement before the first article appears.
+        expect(reads).toBeGreaterThan(3);
+      }
       const before = structuredClone(platform.requestCounts);
       await page.close();
       await terminateExtensionWorker(context, worker);
@@ -169,17 +201,46 @@ for (const enabled of [true, false]) {
       platform.seedCatchup('101', 'missing101', now);
       platform.seedCatchup('102', 'missing102', now);
       platform.seedCatchup('103', 'missing103', now);
+      const readsBeforeHold = reads;
+      let release;
+      if (enabled) hold = new Promise(resolve => { release = resolve; });
       page = await reopen();
       if (enabled) {
+        const view = await context.newPage();
+        try {
+          await poll(async () => (await summary()).catchupFreshness?.status, 'checking');
+          expect((await summary()).catchupFreshness.last_closed_at).toBeTruthy();
+          await expect(paging.locator('[data-reserved-region="freshness-status"]:visible')).toHaveText('Checking messages');
+          expect(reads).toBe(readsBeforeHold);
+          await view.goto(BRAIN_ORIGIN + '/');
+          const status = view.locator('[data-reserved-region="freshness-status"]:visible');
+          await expect(status).toHaveText('Checking messages');
+          for (const name of ['Inbox', 'Dashboard', 'Settings']) {
+            await view.getByRole('link', { name, exact: true }).click();
+            await expect(view.getByRole('heading', { name, level: 1 })).toBeVisible();
+            await expect(status).toHaveText('Checking messages');
+            await expect(view.getByText('No messages to show yet')).toHaveCount(0);
+            await expect(view.locator('[data-reserved-region="chat-count"], [data-reserved-region^="metric-"]').filter({ hasText: /^0$/ })).toHaveCount(0);
+          }
+          expect(reads).toBe(readsBeforeHold);
+        } finally { release(); await view.close(); }
         await poll(async () => (await summary()).messageCount, 5, 240_000);
-        await poll(async () => bridge.evaluate(() => {
-          const states = globalThis.catchupStates;
+        await poll(() => {
           const behind = states.indexOf('behind');
           const checking = states.indexOf('checking', behind + 1);
           return behind >= 0 && checking > behind && states.indexOf('current', checking + 1) > checking;
-        }), true);
+        }, true);
         expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(Math.max(1, Math.ceil((3 - 1) / 99)));
         expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(3);
+        // Discovery of the third conversation supersedes the first history inventory.
+        await poll(async () => {
+          const state = await summary();
+          return state.coverage.status === 'complete' && state.projection.status === 'current'
+            && state.conversationCount === 3 && state.messageCount === 5;
+        }, true, 60_000);
+        expect(windows.length).toBeGreaterThan(1);
+        for (const sample of windows) expect(sample.rows).toBe(Math.min(50, sample.total));
+        await expect(paging.getByRole('article').first()).toBeVisible();
         for (const chat of ['101', '102', '103']) {
           const ids = await bridge.evaluate(readCatchupMessageIds, chat);
           expect(ids).toContain('missing' + chat);
@@ -192,6 +253,7 @@ for (const enabled of [true, false]) {
         expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(0);
         expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(0);
       }
+      await paging.close();
       expect(page.url()).toBe('https://onlyfans.com/');
       platform.assertFailClosed();
     } finally {

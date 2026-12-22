@@ -820,6 +820,30 @@ for (const mode of ['light', 'dark']) for (const [width, scale] of [[1440, 1], [
   });
 }
 
+test('Dashboard status labels stay centered beside a fixed dot', async () => {
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  try {
+    await page.goto(harness.base + '?workspace=home&state=populated');
+    const pill = page.locator('.onboarding-pill').last();
+    const dot = pill.locator('.onboarding-tone-dot');
+    await dot.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const before = await dot.boundingBox();
+    await page.evaluate(() => window.__workspaceFixture.browser({ capture: 'off' }));
+    const label = pill.getByText('Off', { exact: true });
+    await label.waitFor();
+    const offset = await label.evaluate(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const text = range.getBoundingClientRect();
+      const column = node.parentElement.firstElementChild.getBoundingClientRect();
+      return (text.left + text.right - column.left - column.right) / 2;
+    });
+    assert(Math.abs(offset) <= 0.5, 'Off must be centered in the label column');
+    assert.equal((await dot.boundingBox()).x, before.x);
+  } finally { await page.close(); }
+});
+
 test('activation Dashboard prompt uses Guided task geometry at 1440', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
   try {
@@ -1099,7 +1123,7 @@ for (const width of [320, 390]) for (const mode of ['light', 'dark']) for (const
       const start = await title.boundingBox();
       assert.equal(await page.getByRole('button').count(), 0, 'Unknown status cannot expose a passkey ceremony');
       release();
-      await page.getByRole('heading', { name: outcome === false ? 'Protect your analytics on this computer'
+      await page.getByRole('heading', { name: outcome === false ? 'Set up a passkey'
         : outcome === true ? 'Confirm it’s you' : 'Can’t check your passkey right now', exact: true }).waitFor();
       if (outcome === 'unavailable') {
         await page.waitForTimeout(1000);
@@ -1218,5 +1242,91 @@ for (const width of [320, 390]) for (const mode of ['light', 'dark']) for (const
       assert(firstTaskFrame?.regions.some(region => region.id === 'passkey-heading'), 'The heading must be visible on the first task frame');
       assert.deepEqual(observation.failures, []);
     } finally { release(); await page.close(); }
+  });
+}
+
+for (const workspace of ['home', 'inbox', 'settings']) {
+  test('signed out workspace opens sign-in on ' + workspace, async () => {
+    const page = await browser.newPage();
+    try {
+      await page.goto(harness.base + '?workspace=' + workspace + '&state=populated');
+      await page.waitForFunction(() => window.__workspaceFixture);
+      await page.evaluate(() => window.__workspaceFixture.protocolError({
+        code: 'unauthorized', fatal: true, retryable: false, related_message_id: null, detail: 'Session ended',
+      }));
+      await settle(page);
+      await page.getByRole('button', { name: 'Sign in with passkey' }).waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText('You were signed out.', { exact: true }).count(), 1);
+      assert.deepEqual(await page.getByRole('button').allTextContents(), ['Sign in with passkey']);
+      assert.equal(await page.locator('#main-content').count(), 0);
+    } finally { await page.close(); }
+  });
+}
+
+for (const workspace of ['inbox', 'settings', 'home']) {
+  for (const width of [390, 1200]) test('inline interruption on ' + workspace + ' at ' + width, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    try {
+      await page.goto(harness.base + '?workspace=' + workspace + '&state=populated');
+      await page.waitForFunction(() => window.__workspaceFixture);
+      await page.waitForLoadState('networkidle');
+      await page.evaluate(() => document.fonts.ready);
+      await page.clock.install();
+      const next = page.locator(workspace === 'settings' ? 'nav[aria-label="Settings sections"]:visible, [data-reserved-region="settings-browser"]'
+        : workspace === 'home' ? '[data-reserved-region="dashboard-overview"]' : '[data-reserved-region="inbox-content"]').first();
+      const start = await next.boundingBox();
+      await page.evaluate(() => window.__workspaceFixture.disconnected());
+      await page.clock.fastForward(3100);
+      await settle(page);
+      const note = await page.getByText('Connection interrupted', { exact: true }).boundingBox();
+      const title = await page.locator('main h1').boundingBox();
+      assert(note.y >= title.y + title.height - 1 && note.y + note.height <= start.y + 1);
+      assert.deepEqual(await next.boundingBox(), start);
+    } finally { await page.close(); }
+  });
+}
+for (const workspace of ['inbox', 'settings', 'home']) test('unverified collection on ' + workspace, async () => {
+  const page = await browser.newPage();
+  try {
+    await page.goto(harness.base + '?workspace=' + workspace + '&state=populated');
+    await page.waitForFunction(() => window.__workspaceFixture);
+    await page.evaluate(() => {
+      const fixture = window.__workspaceFixture;
+      const snapshot = fixture.sample();
+      snapshot.projection.canonical_revision++;
+      fixture.snapshot('populated', snapshot);
+      fixture.browser({ capture: 'active' });
+    });
+    await settle(page);
+    assert.equal(await page.locator('[data-reserved-region="freshness-status"]:visible').innerText(), 'Catching up');
+    assert.equal(await page.getByText(/New messages are saved as they arrive|Updates unavailable/).count(), 0);
+    if (workspace !== 'inbox') assert(await page.locator('main').getByText('Catching up').count() > 0);
+    await page.evaluate(() => window.__workspaceFixture.browser(null));
+    await settle(page);
+    assert.equal(await page.getByText(/Not checked|hasn’t been checked|Waiting for extension settings/).count(), 0);
+  } finally { await page.close(); }
+});
+
+for (const width of [390, 1200]) {
+  test('visible home next step and clear digits at ' + width, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    try {
+      await page.goto(harness.base + '?workspace=home&state=populated');
+      await page.waitForFunction(() => window.__workspaceFixture);
+      await page.waitForLoadState('networkidle');
+      await page.evaluate(() => document.fonts.ready);
+      const overview = page.locator('[data-reserved-region="dashboard-overview"]');
+      const start = await overview.boundingBox();
+      for (const capture of ['off', 'paused', 'active']) {
+        await page.evaluate(capture => window.__workspaceFixture.browser({ capture }), capture);
+        await settle(page);
+        const box = await page.locator('[data-reserved-region="dashboard-connection"]').boundingBox();
+        assert(box.height > 0 && box.y + box.height <= start.y + 1 && box.y + box.height <= 844);
+        assert.deepEqual(await overview.boundingBox(), start);
+      }
+      const total = page.locator('[data-visual="message-total"]');
+      assert.equal(await total.innerText(), '18,406');
+      assert.match(await total.locator('span').evaluate(el => getComputedStyle(el, '::first-letter').fontFamily), /^.Inter Variable/);
+    } finally { await page.close(); }
   });
 }

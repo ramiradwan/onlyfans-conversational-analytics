@@ -1,3 +1,4 @@
+import { openStream } from '../shared-setup/open-stream.js';
 import limits from '../../shared/desktop-onboarding/wire-limits.json' with { type: 'json' };
 import { ONBOARDING_JSON_BYTES } from '../../shared/onboarding/json.mjs';
 
@@ -8,7 +9,7 @@ const OTHER_LINE_BYTES = 8192;
 
 /** Header-authenticated, bounded stream. Every setup event contains the entire projection. */
 export async function setupEvents(request, headers, signal, receive) {
-  const response = await request('/api/v1/desktop/setup/events', { credentials: 'same-origin', redirect: 'error',
+  const response = await openStream(request, '/api/v1/desktop/setup/events', { credentials: 'same-origin', redirect: 'error',
     cache: 'no-store', headers: { Accept: 'text/event-stream', 'X-Desktop-Setup-Events': SCOPED_SETUP_EVENT, ...headers }, signal });
   if (!response.ok || !response.body || response.headers.get('content-type')?.split(';')[0] !== 'text/event-stream') {
     throw new Error(response.status === 403 ? 'authorization_unavailable' : 'stream_unavailable');
@@ -26,11 +27,9 @@ export async function setupEvents(request, headers, signal, receive) {
       firstLine = false;
     }
     if (!line) {
-      const budget = event === SCOPED_SETUP_EVENT ? limits.setup_frame_utf8_bytes
-        : event === 'setup' ? limits.document_utf8_bytes : ONBOARDING_JSON_BYTES;
+      const budget = event === SCOPED_SETUP_EVENT ? limits.setup_frame_utf8_bytes : ONBOARDING_JSON_BYTES;
       if (dataBytes > budget) throw new Error('invalid_stream');
-      if (event === 'setup' && data) receive(data);
-      else if (event === SCOPED_SETUP_EVENT && data) receive(data, event);
+      if (event === SCOPED_SETUP_EVENT && data) receive(data, event);
       else if (event === 'setup-end' && data === '{}') throw new Error('stream_expired');
       data = ''; dataBytes = 0; event = '';
     } else if (line.startsWith('data:')) {
@@ -48,7 +47,7 @@ export async function setupEvents(request, headers, signal, receive) {
   const arm = () => { clearTimeout(timeout); timeout = setTimeout(cancel, 45_000); };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    arm();
+    timeout = setTimeout(cancel, 10000);
     while (!signal.aborted) {
       const { done, value } = await reader.read();
       if (done) break;

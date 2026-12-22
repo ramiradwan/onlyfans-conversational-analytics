@@ -690,6 +690,7 @@ def test_publication_connection_timeout_does_not_quarantine_valid_store(lazy_rea
 
 def test_final_publication_still_rechecks_witness_on_the_request_connection(lazy_ready, monkeypatch):
     ready, store=lazy_ready
+    _question_clock(monkeypatch)
     original=store.activation.get;seen=[]
     def changed(generation_id):
         seen.append(generation_id)
@@ -697,7 +698,9 @@ def test_final_publication_still_rechecks_witness_on_the_request_connection(lazy
     monkeypatch.setattr(store.activation,'get',changed)
     result=ready.client.post('/api/v1/insights/questions',json=plan())
     assert result.status_code==503 and 'rows' not in result.json()
-    assert len(seen)==2 and not ready.resources.evidence._entries
+    assert result.json()['detail']['code'] == 'analytics_projection_unavailable'
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert not ready.resources.evidence._entries
 
 
 def test_final_publication_refuses_replaced_physical_file(lazy_ready, monkeypatch):

@@ -25,7 +25,7 @@ async function until(predicate, limit = 5000) {
 }
 
 // Real helper, extension port and sign-in popup owner. Only Chrome and Brain's HTTP replies are simulated.
-function harness(t, { preparingReads, outcome = 'ready', nativeLaunch = true, prepared = false, stages, changeSources = [], onCreate = () => {},
+function harness(t, { preparingReads, streaming = false, outcome = 'ready', nativeLaunch = true, prepared = false, stages, changeSources = [], onCreate = () => {},
   extensionState = 'ready', creatorNavigation = false }) {
   const ready = payload();
   Object.assign(ready.task, { purpose: 'browser.authentication', state: 'pending', expires_at: Math.floor(Date.now() / 1000) + 1790 });
@@ -72,12 +72,15 @@ function harness(t, { preparingReads, outcome = 'ready', nativeLaunch = true, pr
     chromeApi.runtime.onConnectExternal.emit(extensionPort);
     return helperPort;
   } };
-  let reads = 0, connects = 0;
+  let reads = 0, connects = 0, stream;
   const presentations = [], timings = [], ended = [], frames = [];
   const helper = new BrowserTaskClient({ generation: ready.task.admission_generation, nativeLaunch,
     receive: value => presentations.push(value.state), connect: options => connectExtension({ ...options, runtime }),
     wait: options => openWaiting({ ...options, runtime }),
-    events: async () => new Promise(() => {}),
+    events: async ({ open, frame, signal }) => new Promise(resolve => {
+      if (streaming) { stream = frame; open(); }
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    }),
     request: async (path, options = {}) => {
       let response;
       if (path.endsWith('/timing')) timings.push(JSON.parse(options.body));
@@ -90,6 +93,7 @@ function harness(t, { preparingReads, outcome = 'ready', nativeLaunch = true, pr
     } });
   t.after(async () => { helper.stop(); ports.unregister?.(); navigation?.identity.unregister(); await tick(); });
   return { helper, created, updated, removed, presentations, timings, ended, ready, calls, ports, chromeApi, navigation, owner, frames,
+    notify() { stream({ type: 'task', task_id: ready.task.task_id, admission_generation: ready.task.admission_generation, state: 'pending' }); },
     get reads() { return reads; }, get connects() { return connects; } };
 }
 
@@ -174,10 +178,12 @@ test('a prepared sign-in attaches on the port it prepared with and uses its read
 });
 
 test('a change after the read ahead makes attach read in full', async t => {
-  const h = harness(t, { preparingReads: 30, prepared: true });
+  const h = harness(t, { preparingReads: 1, streaming: true, prepared: true });
   void h.helper.start();
   assert.equal(await until(() => h.calls.includes('read')), true);
+  assert.equal(h.reads, 1);
   h.ports.changed();
+  h.notify();
   assert.equal(await until(() => h.created.length > 0 && h.updated.length > 0, 8000), true);
   assert.deepEqual(h.calls.filter(call => call !== 'read').slice(0, 3), ['prepare', 'forget', 'attach']);
 });

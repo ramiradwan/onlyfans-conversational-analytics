@@ -192,3 +192,16 @@ it('does not replace unavailability with an older refusal or dispatch after reco
   expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ reason: 'unavailable' }));
   expect(send).toHaveBeenCalledOnce();
 });
+
+it('does not miss a held command at the earliest discovery jitter', async () => {
+  const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+  try {
+    const x = command('retry');
+    await advance(15000);
+    expect(x.send).not.toHaveBeenCalled();
+    state = 'ready';
+    await advance(1000);
+    expect(x.send).toHaveBeenCalledOnce();
+    expect(x.ok).toHaveBeenCalledOnce();
+  } finally { random.mockRestore(); }
+});

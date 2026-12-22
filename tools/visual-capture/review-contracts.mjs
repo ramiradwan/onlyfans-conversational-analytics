@@ -368,6 +368,17 @@ export async function measureDashboardMismatch(page, open, width, scale) {
   return metrics;
 }
 
+function publishCounts(page, counts = {}) {
+  return page.evaluate(values => {
+    const fixture = window.__workspaceFixture;
+    const { analytics } = fixture.sample();
+    for (const [name, value] of Object.entries(values)) analytics[name].value = value;
+    const { inbound_messages, outbound_messages } = analytics;
+    inbound_messages.sample_size = outbound_messages.sample_size = inbound_messages.value + outbound_messages.value;
+    fixture.snapshot('populated', { analytics, view_revision: fixture.state().viewRevision + 1 });
+  }, counts);
+}
+
 export async function measureDashboardOnboarding(page, open) {
   const layouts = [];
   for (const [width, scale] of [[1440, 1], [390, 1], [320, 2]]) {
@@ -390,14 +401,7 @@ export async function measureDashboardOnboarding(page, open) {
 
     await open('home');
     await page.evaluate(value => { document.documentElement.style.fontSize = `${value * 100}%`; }, scale);
-    await page.evaluate(() => {
-      const fixture = window.__workspaceFixture;
-      const snapshot = fixture.sample();
-      const { inbound_messages, outbound_messages } = snapshot.analytics;
-      inbound_messages.sample_size = outbound_messages.sample_size = inbound_messages.value + outbound_messages.value;
-      fixture.delta({ creator_account_id: snapshot.creator_account_id, view_revision: snapshot.view_revision + 1,
-        committed_at: snapshot.generated_at, changes: [{ type: 'analytics.replace', analytics: snapshot.analytics }] });
-    });
+    await publishCounts(page);
     const basis = page.locator('[data-dashboard-saved-basis]');
     await basis.waitFor();
     assert.match(await basis.innerText(), /^Based on [\d,]+ messages saved on this computer so far\.$/u);
@@ -450,14 +454,7 @@ export async function measureDashboardOnboarding(page, open) {
     if (width === 1440) assert.equal(basisLines.count, 1);
 
     if (scale === 2) {
-      await page.evaluate(() => {
-        const fixture = window.__workspaceFixture;
-        const snapshot = fixture.sample();
-        snapshot.analytics.total_conversations.value = 1_234_567;
-        snapshot.analytics.total_messages.value = 9_999_999;
-        fixture.delta({ creator_account_id: snapshot.creator_account_id, view_revision: fixture.state().viewRevision + 1,
-          committed_at: snapshot.generated_at, changes: [{ type: 'analytics.replace', analytics: snapshot.analytics }] });
-      });
+      await publishCounts(page, { total_conversations: 1_234_567, total_messages: 9_999_999 });
       for (const [name, value] of [['conversation-total', '1,234,567'], ['message-total', '9,999,999']]) {
         const numeral = page.locator(`[data-visual="${name}"]`);
         await numeral.getByText(value, { exact: true }).waitFor();
@@ -479,12 +476,28 @@ export async function measureDashboardOnboarding(page, open) {
         if (width === 1440) assert.equal((await textLines(label)).count, 1);
         if (tone === 'pending') assert.equal(mark.animation, 'none');
       };
+      const band = page.locator('[data-reserved-region="issue-band"]');
+      const bandBefore = await appearance(band);
+      const saved = await count.innerText();
       await page.evaluate(() => { window.__workspaceFixture.disconnected(); window.__workspaceFixture.connection('reconnecting'); });
-      await verifyStatus('Reconnecting to the app…', 'pending');
+      await page.getByRole('button', { name: /^Status: Reconnecting/ }).waitFor();
+      assert.equal(await band.innerText(), '');
+      assert.equal(await count.innerText(), saved);
       await page.evaluate(() => window.__workspaceFixture.connection('disconnected'));
-      await verifyStatus('Can’t connect right now. Showing your saved counts.', 'attention');
+      await band.getByText('Connection interrupted', { exact: true }).waitFor();
+      near((await appearance(band)).height, bandBefore.height, 'Reserved interruption line');
+      near((await appearance(overview)).y, beforePause.y, 'Overview y during interruption');
+      assert.equal(await status.count(), 0);
+      assert.equal(await count.innerText(), saved);
+      assert.match(await basis.innerText(), / Last updated .+\.$/u);
       await page.evaluate(() => window.__workspaceFixture.connection('connected'));
+      await band.getByText('Connection interrupted').waitFor({ state: 'hidden' });
+      assert.equal(await band.innerText(), '');
+      near((await appearance(overview)).y, beforePause.y, 'Overview y while rechecking');
       await verifyStatus('Couldn’t check the latest update. Showing your saved counts.', 'attention');
+      await publishCounts(page);
+      await band.getByText('Connection interrupted').waitFor({ state: 'hidden' });
+      assert.equal(await band.innerText(), '');
       await page.evaluate(() => window.__workspaceFixture.browser({ history_error_code: 'software_update_required' }));
       await verifyStatus('Update Conversation Analytics to continue.', 'attention');
     }
@@ -499,9 +512,12 @@ export async function measureDashboardOnboarding(page, open) {
     const overview = page.getByRole('region', { name: 'Overview', exact: true });
     await page.getByRole('region', { name: 'Overview', busy: true }).waitFor();
     const loadingOverview = await appearance(overview);
+    const connection = page.locator('[data-reserved-region="dashboard-connection"]');
+    const loadingConnection = await appearance(connection);
     await page.evaluate(() => window.__workspaceFixture.snapshot('populated'));
     await page.getByRole('region', { name: 'Overview', busy: false }).waitFor();
     const count = page.locator('[data-visual="message-total"] [data-region-content]');
+    const populatedOverview = await appearance(overview);
     const motion = await appearance(count);
     assert.notEqual(motion.animation, 'none');
     assert.equal(motion.duration, '0.2s');
@@ -518,13 +534,8 @@ export async function measureDashboardOnboarding(page, open) {
       return animation.startTime;
     });
     const start = await animationStart();
-    await page.evaluate(() => {
-      const fixture = window.__workspaceFixture;
-      const snapshot = fixture.sample();
-      snapshot.analytics.total_messages.value += 1;
-      fixture.delta({ creator_account_id: snapshot.creator_account_id, view_revision: snapshot.view_revision + 1,
-        committed_at: snapshot.generated_at, changes: [{ type: 'analytics.replace', analytics: snapshot.analytics }] });
-    });
+    await publishCounts(page, { total_messages: 18_407 });
+    await page.locator('[data-visual="message-total"]').getByText('18,407', { exact: true }).waitFor();
     assert.equal(await animationStart(), start, 'An updated count must not replay its arrival');
     await page.evaluate(() => {
       const fixture = window.__workspaceFixture;
@@ -534,7 +545,10 @@ export async function measureDashboardOnboarding(page, open) {
         commercial_authority: 'active', analysis_admission: 'admitted' });
     });
     await page.getByRole('region', { name: 'Connection', exact: true }).waitFor();
-    near((await appearance(overview)).y, loadingOverview.y, 'Overview y after snapshot and readiness');
+    near((await appearance(overview)).y, populatedOverview.y, 'Overview y after readiness');
+    const loadedConnection = await appearance(connection);
+    near((await appearance(overview)).y, loadingOverview.y + loadedConnection.height - loadingConnection.height,
+      'Overview follows the connection summary after the first snapshot');
     return { layouts, motion: { duration: motion.duration, delay: motion.delay, iterations: motion.iterations } };
   } finally {
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -566,7 +580,8 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
   for (const mode of ['light', 'dark']) {
     const context = await browser.newContext({ colorScheme: mode, locale: 'en-US', reducedMotion: 'reduce', timezoneId: 'UTC', viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
-    await page.clock.setFixedTime('2026-06-30T12:05:00.000Z');
+    // Review the settled status between the sample observation and its expiry.
+    await page.clock.setFixedTime('2026-06-30T12:01:00.000Z');
     const open = async (workspace, state = 'populated') => {
       await page.goto(`${base}?workspace=${workspace}&state=${state}&mode=${mode}`, { waitUntil: 'networkidle' });
       await page.evaluate(() => document.fonts.ready);
@@ -682,7 +697,8 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
         const timestamp = await appearance(page.locator('time').first()); assert(timestamp.font.includes('Space Grotesk')); near(timestamp.fontSize, 12, 'timestamp size');
         const status = await appearance(page.getByRole('button', { name: /^Status:/ }));
         near(status.width, 280, 'status width'); near(status.height, 24, 'status height'); near(status.fontSize, 14, 'status size');
-        assert.equal((await appearance(page.locator('[data-freshness-glyph="dot"]').filter({ visible: true }))).animation, 'none');
+        const current = page.getByRole('button', { name: 'Status: Up to date. Show details' });
+        assert.equal((await appearance(current.locator('[data-freshness-glyph="dot"]'))).animation, 'none');
         const passkeyLayouts = await measureTrustPasskeys(page, open, mode, screenshot);
         const dashboardLayouts = await measureDashboardOnboarding(page, open);
         const offerPrices = [];

@@ -327,14 +327,14 @@ class ProtectedCompanionSession:
             return self.binding.principal_id, account, reconnect, config
 
     @_boundary
-    def record_initial_configuration(self) -> bool:
+    def record_initial_configuration(self, current=None) -> bool:
         with self._lock:
             self._require_open()
-            if not self._needs_initial_configuration:
+            if not self._needs_initial_configuration and current is None:
                 return False
-            if not self._hello_accepted:
+            if not self._hello_accepted or current is None:
                 raise CompanionSessionError()
-            changed = self.authentication.record_companion_configuration(self.binding)
+            changed = self.authentication.record_companion_configuration(self.binding, current=current)
             self._needs_initial_configuration = False
             return changed
 

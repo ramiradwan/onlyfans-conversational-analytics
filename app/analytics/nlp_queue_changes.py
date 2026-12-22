@@ -1,10 +1,10 @@
 """Reconcile licensed queue locators from canonical source changes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 
-from app.analytics.canonical_source import read_transaction_evidence
+from app.analytics.canonical_source import incoming_participant_times, read_transaction_evidence
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.nlp_findings_store import PAGE_SIZE, encoded, mention_outcome, require_erasure_idle, source_binding
@@ -59,6 +59,7 @@ class QueuePage:
     applied: bool = False
     covered: int | None = None
     settlement: tuple[Settlement, ...] = ()
+    incoming: frozenset = frozenset()
 
 
 class QueueChanges:
@@ -74,7 +75,7 @@ class QueueChanges:
         with self.findings.database.read(connections=connections) as db:
             owner = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
             row = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
-            state = db.execute('SELECT selection_epoch,admission_epoch,mode,queue_epoch '
+            state = db.execute('SELECT selection_epoch,admission_epoch,mode,queue_epoch,progress_epoch '
                                'FROM nlp_accounts WHERE account_ref=?', (ref,)).fetchone()
             if state is None:
                 raise ValueError('nlp_account_missing')
@@ -107,7 +108,7 @@ class QueueChanges:
     def _encode(value):
         return encoded(value).decode()
 
-    def _capture(self, scope, account, owner, position, sweep, old, due, limit, now, enrollment, budget):
+    def _capture(self, scope, account, owner, position, sweep, old, due, limit, now, enrollment, budget, rebuild):
         db = scope.connection
         pair = ReportMaintenance._pair(db)
         floor = self._tracking if self._tracking and self._tracking[0] == pair else None
@@ -149,7 +150,7 @@ class QueueChanges:
                 return QueuePage(pair, selection, position['applied_revision'], token, sweep, False, initialized,
                                  receipts, {}, (), applied=True)
 
-        if not same or (account_revision and (sweep is None or
+        if not same or rebuild or (account_revision and (sweep is None or
                 (sweep.kind,sweep.revision) != ('account',account_revision))):
             restart = Sweep('account', '*', account_revision, '', not same or bool(sweep and sweep.reset), revision)
             return QueuePage(pair, selection, revision, token, restart, False, False, (), {}, (), covered=0)
@@ -286,10 +287,15 @@ class QueueChanges:
             state = db.execute('SELECT * FROM nlp_accounts WHERE account_ref=? AND '
                                '(SELECT store_id FROM projection_store_identity WHERE singleton=1)=?', (ref, owner)).fetchone()
             current = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?',(ref,)).fetchone()
-            if (state is None or tuple(state[k] for k in ('selection_epoch','admission_epoch','mode','queue_epoch'))
+            if (state is None or tuple(state[k] for k in ('selection_epoch','admission_epoch','mode','queue_epoch','progress_epoch'))
                     != tuple(expected_state) or (dict(current) if current is not None else None) != position):
                 raise ProjectionUnavailable(availability='building')
+            if page.sweep and page.sweep.kind == 'account' and not page.sweep.cursor:
+                db.execute("UPDATE nlp_accounts SET progress_epoch=max(abs(progress_epoch),queue_epoch)+1,progress_total=0,"
+                           "progress_assessed=0,progress_partial=0,progress_unreadable=0,progress_unknown=0 "
+                           "WHERE account_ref=?", (ref,))
             changed = self.findings.apply_queue_page(db, state, page.sources, page.expired, now,
+                incoming=page.incoming,
                 conversation=previous_sweep.key if previous_sweep and previous_sweep.kind=='conversation' else None,
                 reset=bool(previous_sweep and previous_sweep.reset))
             changed |= self._mark_page(db, state, page)
@@ -394,7 +400,14 @@ class QueueChanges:
                 limit = min(PAGE_SIZE,maximum-count)
                 owner, position, state, sweep, old, due, expiry = self._local(ref,cut,limit,connections=connections)
                 with scope.read():
-                    page = self._capture(scope,account,owner,position,sweep,old,due,limit,cut,enrollment,budget)
+                    page = self._capture(scope,account,owner,position,sweep,old,due,limit,cut,enrollment,budget,
+                                         state['progress_epoch'] <= 0)
+                    if page and page.sources:
+                        locations = [(m.location.conversation_id, key) for key, m in page.sources.items() if m]
+                        if locations:
+                            budget.consume(len(locations))
+                            incoming = incoming_participant_times(scope.connection, account, locations)
+                            page = replace(page, incoming=frozenset(key for _, key in incoming))
                 self.next_expiry = expiry
                 if page is None:
                     return bool(position and position['initialized'])

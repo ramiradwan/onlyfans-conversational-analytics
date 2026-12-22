@@ -332,3 +332,51 @@ describe('Text analysis recovery and caller lifetime', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' }); expect(api.outcome).not.toHaveBeenCalled();
   });
 });
+
+it('reads 64 committed receipts once and rechecks only changed records', async () => {
+  const api = apiFixture();
+  const records = await Promise.all(Array.from({ length: 64 }, () => {
+    const key = crypto.randomUUID();
+    return record({ ...commandIntent(), kind: 'enrollment_command', key, body: { ...command(), command_key: key } });
+  }));
+  api.retainedList.mockResolvedValue({ items: records, next_after: null });
+  api.commandReceipt.mockImplementation(async key => {
+    const result = commandResult();
+    result.receipt.command_key = key;
+    result.receipt.meaning_sha256 = records.find(item => item.key === key)!.body_sha256;
+    return result;
+  });
+  const client = createTextAnalysisClient(api);
+  expect((await client.restore(undefined, lifetime)).items.every(item => item.state === 'resolved')).toBe(true);
+  expect(api.commandReceipt).toHaveBeenCalledTimes(64);
+  await client.restore(undefined, lifetime);
+  expect(api.commandReceipt).toHaveBeenCalledTimes(64);
+  records[1] = { ...records[1], retained_at: '2026-10-27T10:00:00.000Z' };
+  await client.restore(undefined, lifetime);
+  expect(api.commandReceipt).toHaveBeenCalledTimes(65);
+});
+
+it('rechecks only changed or unfinished preview receipts on a full page', async () => {
+  const api = apiFixture();
+  const records = await Promise.all(Array.from({ length: 64 }, () => {
+    const key = crypto.randomUUID();
+    return record({ ...prepareIntent(), kind: 'preview_prepare', key, body: { ...prepare(), external_key: key } });
+  }));
+  api.retainedList.mockResolvedValue({ items: records, next_after: null });
+  api.outcome.mockImplementation(async key => {
+    const result = previewResult();
+    result.request.external_key = key;
+    if (key !== records[0].key) result.receipt.state = 'committed';
+    return result;
+  });
+  const client = createTextAnalysisClient(api);
+  expect((await client.restore(undefined, lifetime)).items.every(item => item.state === 'resolved')).toBe(true);
+  expect(api.outcome).toHaveBeenCalledTimes(64);
+  await client.restore(undefined, lifetime);
+  expect(api.outcome).toHaveBeenCalledTimes(65);
+  records[1] = { ...records[1], retained_at: '2026-10-27T10:00:00.000Z' };
+  await client.restore(undefined, lifetime);
+  expect(api.outcome).toHaveBeenCalledTimes(67);
+  await client.restore(undefined, { ...lifetime, binding: 'other' });
+  expect(api.outcome).toHaveBeenCalledTimes(131);
+});

@@ -875,6 +875,9 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     monkeypatch.setattr(main, "prepare_optional_analytics", lambda: None)
     monkeypatch.setattr(main, "start_optional_dependencies", AsyncMock())
     monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    from app.security.runtime_policy import AuthContext
+    request = SimpleNamespace(method="GET")
+    policy = SimpleNamespace(identity=AuthContext("reader", "fixture", "creator"))
     monkeypatch.setattr(main, "account_bound_to_session", lambda *args: "fixture")
     owner = SimpleNamespace(start_default_analytics_runtime=AsyncMock(), startup_services_bound=lambda runtime: True)
     projections = LazySQLiteAnalyticsProjectionStore(
@@ -899,18 +902,18 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
             assert [event for event in events if event[0] == path] == sequence
             if fault:
                 inbox = "unavailable" if restored is canonical else "ready"
-                assert await main.startup_readiness(Response(), None) == {"inbox": inbox, "analytics": "unavailable"}
+                assert await main.startup_readiness(request, Response(), policy) == {"inbox": inbox, "analytics": "unavailable"}
                 with pytest.raises(StoreUnavailable):
                     main.analytics_source.require("fixture")
                 assert not list(tmp_path.glob(".*.quarantine*"))
                 return
         expected = "unavailable" if case == "broken_edit" else "ready"
-        assert await main.startup_readiness(Response(), None) == {"inbox": "ready", "analytics": expected}
+        assert await main.startup_readiness(request, Response(), policy) == {"inbox": "ready", "analytics": expected}
         assert analytics.path.stat().st_ino == original
         assert not list(tmp_path.glob(".*.quarantine*"))
         if case.endswith("_edit"):
             assert [e for e in events if e[0] == analytics.path] == _pair(analytics.path) * 2
-        main.bridge_store.require("fixture").projection.snapshot("fixture")
+        main.bridge_store.require("fixture").projection.window_snapshot("fixture")
         if expected == "ready":
             main.analytics_source.require("fixture")
             assert projections.database.store_identity()

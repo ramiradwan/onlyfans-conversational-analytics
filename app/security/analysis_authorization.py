@@ -345,7 +345,8 @@ def build_current_analysis_policy(
     and major version. Ambiguity fails closed; no recency rule is used.
     """
 
-    policy = _compose_current_analysis_policy(store, identity)
+    with store.database.shared_reads():
+        policy = _compose_current_analysis_policy(store, identity)
     _cache_analysis_policy(policy)
     return policy
 

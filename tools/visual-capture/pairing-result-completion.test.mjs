@@ -96,3 +96,16 @@ for (const location of ['gap', 'tail']) test(`a later ${location} shift still fa
     assert.deepEqual(raw.frames.flatMap(frame => frame.shifts), raw.rawShifts);
   } finally { await page.close(); }
 });
+
+test('admission replaces comparison with the collection switch', async () => {
+  const page = await fixture();
+  try {
+    await terminal(page, 'Extension connected.');
+    await page.locator('section').evaluate(section => section.insertAdjacentHTML('beforeend',
+      '<input type="checkbox" role="switch" aria-label="Collect new messages">'));
+    await waitForPairingResultPresentation(page, 'confirmed');
+    await page.locator('section').evaluate(section => section.insertAdjacentHTML('beforeend',
+      '<input type="checkbox" aria-label="The codes match">'));
+    await assert.rejects(waitForPairingResultPresentation(page, 'confirmed', 120), /did not complete/);
+  } finally { await page.close(); }
+});

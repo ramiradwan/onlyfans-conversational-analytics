@@ -20,7 +20,7 @@ import httpx
 from app.analytics.nlp_execution import require_findings_execution
 from app.nlp import adapter
 from app.nlp.contracts import NlpBoundaryError
-from app.nlp.artifact_store import DATA_ROLES, ArtifactStoreError
+from app.nlp.artifact_store import DATA_ROLES, ArtifactStoreError, inventory_stamp
 from app.nlp.profile_authentication import authenticate_profile, MAX_ENVELOPE_BYTES
 from app.nlp.profiles import MAX_SAFE_INTEGER, ResourcePolicy, canonical_bytes, validate_resource_policy, read_profile
 from app.nlp.release_catalog import (verify_catalog, canonical, require, DependencyRejected,
@@ -30,7 +30,7 @@ from app.persistence.private_files import (reject_path_aliases, apply_private_di
 from app.services.nlp_distribution import ACQUISITION_SECONDS, BLOCK_BYTES
 
 PARTIAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
-TRANSFER_RETRY_DELAYS = (2, 8, 30)
+TRANSFER_RETRY_DELAYS = (2, 8, 30) + (60,) * (ACQUISITION_SECONDS // 60 + 8)
 RECHECK_SECONDS = 1
 
 
@@ -139,6 +139,7 @@ class DependencyService:
         self._started = False
         self.blocked = False
         self.cached_profiles = []
+        self.prepared_stamps = {}
         self.withdrawals = set()
         self.active = threading.Condition(self.gate)
         self.pins = {}
@@ -195,8 +196,8 @@ class DependencyService:
                     if directory.exists():
                         self._clean_spool(directory, operation)
                     operation.update(state='cancelled', files={}, verified={}, partials={})
-                else:
-                    operation['state'] = 'paused'
+                elif operation['state'] != 'paused':
+                    operation['state'] = 'interrupted'
                 operation['in_flight'] = False
                 self.persistence.operation(operation)
         self.reconcile()
@@ -528,7 +529,16 @@ class DependencyService:
                     'available_profiles': [], 'failure': 'nlp_dependency_unavailable',
                     'profiles': [], 'selected': None, 'acquisitions': [],
                     'resume_granularity': self.resume_granularity}
-            known = {p.identity_digest(): (p, state) for p, _, state in self.cached_profiles}
+            known, prepared = {}, []
+            for p, closure, state in self.cached_profiles:
+                digest = p.identity_digest()
+                if state == 'available':
+                    stamp = inventory_stamp(self.artifacts.root, p, closure)
+                    if stamp is None or digest in self.available and self.prepared_stamps.get(digest) != stamp:
+                        state = 'absent'
+                    elif digest in self.available:
+                        prepared.append(digest)
+                known[digest] = p, state
             entries = list(self.catalog.profiles) if self.catalog is not None else []
             summaries = []
             # At most 32 stored and 32 catalog entries; keep their full union.
@@ -539,7 +549,7 @@ class DependencyService:
                     'profile_id': entry.profile_id if entry else profile.profile_id,
                     'revision': entry.revision if entry else profile.revision,
                     'profile_sha256': digest, 'catalogued': entry is not None,
-                    'installed': state == 'available', 'prepared': digest in self.available and not self.blocked,
+                    'installed': state == 'available', 'prepared': digest in prepared,
                     'withdrawn': digest in self.withdrawals,
                     'storage_state': state or 'absent',
                     'languages': sorted({c.language for c in profile.components}) if profile else None,
@@ -557,7 +567,7 @@ class DependencyService:
                         'profile_sha256': p.identity_digest(), 'mode': row['mode'],
                         'selection_epoch': row['selection_epoch'], 'admission_epoch': row['admission_epoch']}
             return {'configured': self.approvals is not None and self.engine is not None,
-                    'available_profiles': sorted(self.available), 'failure': self.failure,
+                    'available_profiles': sorted(prepared), 'failure': self.failure,
                     'profiles': summaries, 'selected': selected,
                     'acquisitions': [self._observation(op) for op in self.persistence.operations()
                                      if op['kind'] == 'acquire'],
@@ -677,6 +687,18 @@ class DependencyService:
                     op.update(files={}, verified={}, partials={})
                     self.persistence.operation(op)
 
+    def _storage_released(self, op):
+        journal = op.get('storage')
+        if not journal:
+            return True
+        require(list(self._directory_identity(self.artifacts.root)) == journal['root_id'], 'nlp_store_changed')
+        lock = reject_path_aliases(self.artifacts.root / '.write.lock')
+        stage = journal.get('stage')
+        if lock.exists() or (stage and reject_path_aliases(self.artifacts.root / stage['name']).exists()):
+            return False
+        op['storage'] = None
+        return True
+
     def resume(self, operation_id):
         with self.gate:
             self._running()
@@ -685,14 +707,7 @@ class DependencyService:
             require(op['kind'] == 'acquire' and op['state'] in ('paused', 'interrupted'))
             entry = self._entry(op['entry']['profile_id'], op['entry']['revision'])
             require(entry.model_dump(mode='json') == op['entry'], 'nlp_operation_stale')
-            if op.get('storage'):
-                journal = op['storage']
-                require(list(self._directory_identity(self.artifacts.root)) == journal['root_id'], 'nlp_store_changed')
-                lock = reject_path_aliases(self.artifacts.root / '.write.lock')
-                stage = journal.get('stage')
-                require(not lock.exists() and (not stage or not reject_path_aliases(self.artifacts.root / stage['name']).exists()),
-                        'nlp_storage_recovery_required')
-                op['storage'] = None
+            require(self._storage_released(op), 'nlp_storage_recovery_required')
             op.update(state='running', owner=self.owner, in_flight=True)
             self.persistence.operation(op)
             self._launch(op)
@@ -710,16 +725,21 @@ class DependencyService:
                 self._download_attempt(op, deadline)
                 with self.gate:
                     op = self._operation(operation_id)
-                    if (delay is None or self.stopping.is_set() or self.monotonic() + delay >= deadline
-                            or op['state'] != 'interrupted' or op.get('transfer_issue') != 'connection'
-                            or op.get('storage')):
+                    remaining = deadline - self.monotonic()
+                    if (delay is None or self.stopping.is_set() or remaining <= 0
+                            or op['state'] != 'interrupted' or op.get('transfer_issue') not in ('connection', 'disk_space')
+                            or not self._storage_released(op)):
                         return
+                    # Leave a final opportunity to continue within the original approval.
+                    delay = min(delay, remaining, max(1, remaining // 2))
                     self._scheduled_retry = operation_id
                 self._retry_wakeup.wait(delay)
                 with self.gate:
                     self._scheduled_retry = None
                     op = self._operation(operation_id)
-                    if self.stopping.is_set() or self._retry_wakeup.is_set() or op['state'] != 'interrupted':
+                    if self.stopping.is_set() or self._retry_wakeup.is_set() or self.monotonic() >= deadline or op['state'] != 'interrupted':
+                        return
+                    if not self._storage_released(op):
                         return
                     op['state'] = 'running'
                     self.persistence.operation(op)
@@ -845,6 +865,7 @@ class DependencyService:
                 check()
                 self.persistence.install(profile, available.data_closure_sha256)
                 self.cached_profiles = self.persistence.profiles()
+                self.prepared_stamps[digest] = inventory_stamp(self.artifacts.root, profile, available.data_closure_sha256)
                 self.available[digest] = available
                 op['state'], op['storage'] = 'complete', None
                 self.persistence.operation(op)
@@ -1135,6 +1156,7 @@ class DependencyService:
                     check()
                     self._admit(profile)
                     require(self.monotonic() < deadline, 'nlp_deadline')
+                    self.prepared_stamps[digest] = inventory_stamp(self.artifacts.root, profile, available.data_closure_sha256)
                     self.available[digest] = available
         except BaseException:
             with self.gate:

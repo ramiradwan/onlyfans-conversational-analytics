@@ -10,6 +10,7 @@ import {
 export interface TextAnalysisLifetime {
   active: () => boolean;
   signal?: AbortSignal;
+  binding?: string;
 }
 
 type RetainedObservation = {
@@ -35,7 +36,7 @@ export interface TextAnalysisClient {
   command(body: EnrollmentCommand, lifetime: TextAnalysisLifetime): Promise<TextAnalysisObservation>;
   prepare(body: PreviewPrepareRequest, lifetime: TextAnalysisLifetime): Promise<TextAnalysisObservation>;
   confirm(externalKey: string, confirmation: PreviewConfirmation, lifetime: TextAnalysisLifetime): Promise<TextAnalysisObservation>;
-  restore(cursor: ClientIntentCursor | undefined, lifetime: TextAnalysisLifetime): Promise<TextAnalysisRestorePage>;
+  restore(cursor: ClientIntentCursor | undefined, lifetime: TextAnalysisLifetime, original?: TextAnalysisObservation, reconcile?: boolean): Promise<TextAnalysisRestorePage>;
   read(locator: ClientIntentCursor, lifetime: TextAnalysisLifetime): Promise<TextAnalysisObservation>;
   retry(intent: ClientIntent, lifetime: TextAnalysisLifetime): Promise<TextAnalysisObservation>;
 }
@@ -98,6 +99,8 @@ async function observedResult(intent: ClientIntent, record: ClientIntentRecord, 
 }
 
 export function createTextAnalysisClient(api: TextAnalysisApi): TextAnalysisClient {
+  let receipts = new Map<string, TextAnalysisObservation>();
+  let binding: string | undefined;
   async function verifiedRecord(value: ClientIntentRecord, expected: ClientIntent | ClientIntentCursor, lifetime: TextAnalysisLifetime) {
     const record = await guarded(lifetime, () => parseClientIntentRecord(value, expected)); active(lifetime);
     if ('body' in expected) sameMeaning(expected, record);
@@ -198,15 +201,49 @@ export function createTextAnalysisClient(api: TextAnalysisApi): TextAnalysisClie
       const result = await dispatch(intent, observation.record, lifetime); active(lifetime);
       return result;
     },
-    async restore(cursor, lifetime) {
-      const page = await guarded(lifetime, () => api.retainedList(cursor, lifetime.signal)); active(lifetime);
+    async restore(cursor, lifetime, original, reconcile = false) {
+      const list = (after?: ClientIntentCursor) => guarded(lifetime, () => api.retainedList(after, lifetime.signal));
+      const journal = new Map<string, ClientIntentRecord>();
+      const id = (record: ClientIntentCursor) => record.kind + ':' + record.key;
+      if (reconcile && cursor) {
+        let start: ClientIntentCursor | undefined;
+        do {
+          const prefix = await list(start);
+          for (const record of prefix.items) {
+            if (id(record) <= id(cursor)) journal.set(id(record), record);
+          }
+          if (!prefix.next_after || id(prefix.next_after) >= id(cursor)) break;
+          if (journal.size >= 4096 || start && id(start) >= id(prefix.next_after)) throw new TextAnalysisContractError();
+          start = prefix.next_after;
+        } while (start);
+      }
+      const page = await list(cursor);
+      const visible = new Set(page.items.map(id));
+      for (const record of page.items) journal.set(id(record), record);
       const items: TextAnalysisObservation[] = [];
-      for (const value of page.items) {
-        const record = await verifiedRecord(value, value, lifetime); active(lifetime);
-        const observation = await domainRead(intentFor(record), record, lifetime); active(lifetime);
-        items.push(observation);
+      const resolved = lifetime.binding === binding ? new Map(receipts) : new Map<string, TextAnalysisObservation>();
+      for (const value of journal.values()) {
+        const key = textAnalysisCanonicalJson(value);
+        let observation = resolved.get(key);
+        if (!observation) {
+          const record = await verifiedRecord(value, value, lifetime);
+          observation = await domainRead(intentFor(record), record, lifetime);
+          active(lifetime);
+          if (observation.state === 'resolved' && (!('request' in observation.result)
+            || !['prepared', 'pending', 'running'].includes(observation.result.receipt.state))) {
+            if (resolved.size >= 4096) resolved.delete(resolved.keys().next().value!);
+            resolved.set(key, observation);
+          }
+        }
+        if (visible.has(id(value)) || !resolved.has(key) || original && id(original.locator) === id(value)) items.push(observation);
       }
       active(lifetime);
+      if (original && !items.some(({ locator }) => locator.kind === original.locator.kind && locator.key === original.locator.key)) {
+        items.push(await read(original.locator, lifetime, original.intent ?? undefined));
+      }
+      active(lifetime);
+      binding = lifetime.binding;
+      receipts = resolved;
       return { items, next_after: page.next_after };
     },
   };

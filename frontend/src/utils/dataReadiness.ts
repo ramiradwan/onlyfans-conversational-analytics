@@ -6,12 +6,14 @@ import type {
   LiveFreshness,
   ProjectionState,
 } from '../protocol';
+import type { BridgeTransportState } from '../store/transportStore';
 
 export interface DataReadiness {
   coverage: HistoricalCoverage;
   projection: ProjectionState;
   liveFreshness: LiveFreshness;
   configurationAligned: boolean;
+  verified?: boolean;
 }
 
 type ConfigurationRevisions = Pick<
@@ -32,9 +34,24 @@ export function isConfigurationAligned(agent: ConfigurationRevisions | null): bo
   );
 }
 
+export function messagesCurrent(state: Pick<BridgeTransportState, 'projection' | 'liveFreshness' | 'readModelState'
+  | 'connection' | 'viewRevision'> & Partial<Pick<BridgeTransportState, 'catchupFreshness' | 'creatorAccountId'>>
+  & { agent: (ConfigurationRevisions & Partial<AgentStatePayload>) | null }) {
+  const { agent, catchupFreshness: check, liveFreshness: live, projection } = state;
+  const browser = agent?.browser;
+  return state.viewRevision !== null && state.connection === 'connected' && state.readModelState === 'realtime'
+    && check?.status === 'current' && check.reason === null && check.check_id === null && check.uncertain_since === null
+    && Boolean(check.last_closed_at && check.observing_since) && live.status === 'current' && live.pending_count === 0
+    && Boolean(live.last_observed_at && live.expires_at && Date.parse(live.expires_at) > Date.now())
+    && projection.status === 'current' && projection.projected_revision >= projection.canonical_revision
+    && agent?.status === 'connected' && Boolean(agent.connection_id) && agent.creator_account_id === state.creatorAccountId
+    && !agent.degraded_reason && isConfigurationAligned(agent) && browser?.capture === 'active'
+    && browser.site_access === 'granted' && !browser.legal_review_required;
+}
+
 export function isFullyCurrent(readiness: DataReadiness): boolean {
   return (
-    readiness.coverage.status === 'complete' &&
+    readiness.verified === true && readiness.coverage.status === 'complete' &&
     readiness.projection.status === 'current' &&
     readiness.projection.projected_revision >= readiness.projection.canonical_revision &&
     readiness.liveFreshness.status === 'current' &&
@@ -60,6 +77,7 @@ export function formatAdditiveMetric(
     return '—';
   }
   if (metric.basis === 'synced_subset' && metric.value === 0) return 'None yet';
+  if (metric.value === 0 && !isFullyCurrent(readiness)) return '—';
   return `${formatter(metric.value)}${metric.basis === 'synced_subset' ? '+' : ''}`;
 }
 

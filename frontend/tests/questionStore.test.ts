@@ -418,3 +418,19 @@ describe('source rechecks', () => {
     expect(controller.getState().source).toEqual(evidence());
   });
 });
+
+it('closes a quote when the metrics change without rerunning the pinned question', async () => {
+  const { api } = await setup();
+  const next = { ...context(), publications: { metrics: 'one', findings: 'one' } };
+  controller.actions.setContext(next);
+  await controller.actions.run(plan);
+  await controller.actions.openSource(answer().page.rows[0].evidence[0]);
+  const result = controller.getState().result;
+  controller.actions.setContext({ ...next, publications: { metrics: 'one', findings: 'two' } });
+  expect(controller.getState().source).toBeTruthy();
+  controller.actions.setContext({ ...next, publications: { metrics: 'two', findings: 'two' } });
+  expect(controller.getState().source).toBeNull();
+  expect(controller.getState().result).toBe(result);
+  expect(api.answer).toHaveBeenCalledOnce();
+  expect(api.evidence).toHaveBeenCalledOnce();
+});

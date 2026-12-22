@@ -7,10 +7,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
-from threading import Barrier, Event
+from threading import Barrier, Event, Semaphore
 
 import pytest
 
+from app.persistence import auth
 from app.persistence.auth import (
     AgentChallengeBinding,
     AgentPairing,
@@ -893,6 +894,74 @@ def test_revocation_wins_over_a_contending_consume_and_cached_authority(
     reopened = SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=clock)
     assert reopened.revocation_version(key) == 1
     assert reopened.runtime_policy_is_current(session.policy) is False
+
+
+@pytest.fixture
+def session_checks(tmp_path, auth_schema, monkeypatch):
+    """Hold the first session check after its read, and report every call that has joined a check."""
+    path = tmp_path / "auth.sqlite3"
+    copyfile(auth_schema, path)
+    store = SQLiteAuthenticationStore(path)
+    session = issue_session(store, datetime.now(timezone.utc))
+    joined, checked, release, results = Semaphore(0), Event(), Event(), []
+    check = SQLiteAuthenticationStore._check_bridge_session
+
+    class Checks(dict):
+        def setdefault(self, key, value):
+            shared = super().setdefault(key, value)
+            joined.release()
+            return shared
+
+    def held(*arguments):
+        results.append(check(*arguments))
+        if len(results) == 1:
+            checked.set()
+            assert release.wait(10)
+        return results[-1]
+
+    monkeypatch.setattr(auth, "_bridge_checks", Checks())
+    monkeypatch.setattr(SQLiteAuthenticationStore, "_check_bridge_session", held)
+
+    def ask(pool, count=1):
+        answers = [pool.submit(SQLiteAuthenticationStore.read_current_bridge_session, path, session.session_value)
+                   for _ in range(count)]
+        assert all(joined.acquire(timeout=10) for _ in answers)
+        return answers
+
+    with ThreadPoolExecutor(6) as pool:
+        first, = ask(pool)
+        assert checked.wait(10)
+        yield store, lambda count: ask(pool, count), first, release, results
+        release.set()
+
+
+def test_waiting_session_reads_share_one_check_that_starts_after_them(session_checks):
+    store, ask, first, release, results = session_checks
+    with store.database.transaction() as connection:
+        connection.execute("UPDATE bridge_sessions SET revoked_at=?", (datetime.now(timezone.utc).isoformat(),))
+    waiting = ask(5)
+    release.set()
+    assert first.result(10) is not None
+    assert [answer.result(10) for answer in waiting] == [None] * 5
+    assert len(results) == 2
+
+
+def test_a_failed_session_check_answers_its_own_group_only(session_checks, monkeypatch):
+    _, ask, first, release, _ = session_checks
+    held = SQLiteAuthenticationStore._check_bridge_session
+
+    def refuse(*arguments):
+        monkeypatch.setattr(SQLiteAuthenticationStore, "_check_bridge_session", held)
+        raise AuthenticationStateError("The store refused")
+
+    monkeypatch.setattr(SQLiteAuthenticationStore, "_check_bridge_session", refuse)
+    waiting = ask(4)
+    release.set()
+    assert first.result(10) is not None
+    for answer in waiting:
+        with pytest.raises(AuthenticationStateError, match="refused"):
+            answer.result(10)
+    assert ask(1)[0].result(10) is not None
 
 
 def test_authorization_input_change_rejects_stale_policy_at_transition(

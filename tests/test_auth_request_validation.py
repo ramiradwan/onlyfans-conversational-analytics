@@ -168,3 +168,56 @@ def test_auth_in_place_restore_requires_revalidation(request_store):
     assert len(checks) == 2
     assert client.get("/protected").status_code == 401
     assert len(checks) == 2
+
+@pytest.mark.parametrize("concurrent_write", [False, True])
+def test_runtime_authentication_uses_current_schema_without_the_migration_lock(request_store, monkeypatch, concurrent_write):
+    from app.api.endpoints.webauthn import authentication_store
+    from app.persistence.migrations import InstallationMigrationLock
+
+    client, database, _, _, _ = request_store
+    if concurrent_write:
+        monkeypatch.setattr(auth.SQLiteAuthenticationStore, "_finish_validation", lambda *args: False)
+    with InstallationMigrationLock(database.path.parent / ".auth-migration.lock"):
+        assert authentication_store().database.path == database.path
+        assert client.get("/protected").status_code == 200
+
+def test_idle_progress_reconciliation_preserves_startup_validation(request_store):
+    client, database, _, _, checks = request_store
+    store = auth.SQLiteAuthenticationStore(database.path)
+    for _ in range(2):
+        store.reconcile_onboarding_progress(observed_at=datetime.now(timezone.utc))
+        assert client.get("/protected").status_code == 200
+    assert len(checks) == 1
+
+
+def test_pairing_probe_reuses_admission_connection(request_store, monkeypatch):
+    _, database, _, _, _ = request_store
+    connections = []
+    connect = auth.AuthSQLite.connect
+
+    def counted(self, **kwargs):
+        connections.append(True)
+        return connect(self, **kwargs)
+
+    monkeypatch.setattr(auth.AuthSQLite, "connect", counted)
+    auth.SQLiteAuthenticationStore(database.path)
+    assert len(connections) == 1
+
+
+def test_session_snapshots_skip_writer_trigger_setup(request_store, monkeypatch):
+    from app.persistence.database import _TrackedConnection
+
+    client, database, _, _, _ = request_store
+    statements = []
+    execute = _TrackedConnection.execute
+
+    def counted(self, sql, *args):
+        if "recursive_triggers" in sql:
+            statements.append(sql)
+        return execute(self, sql, *args)
+
+    monkeypatch.setattr(_TrackedConnection, "execute", counted)
+    assert client.get("/protected").status_code == 200
+    assert statements == []
+    with database.transaction() as connection:
+        assert connection.execute("PRAGMA recursive_triggers").fetchone()[0] == 1

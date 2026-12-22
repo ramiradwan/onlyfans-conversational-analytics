@@ -1,9 +1,9 @@
 import { Box } from '@mui/material';
-import { useCallback, useState, useSyncExternalStore } from 'react';
-import { Outlet } from 'react-router-dom';
+import { useCallback, useState } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
 
+import { ConnectionLine } from '@/components/ui/ConnectionLine';
 import { componentTokens } from '@/theme';
-import { connectionGrace } from '@/utils/connectionGrace';
 
 import { AppAppBar } from './AppAppBar';
 import { AppDrawer } from './AppDrawer';
@@ -13,7 +13,7 @@ const { desktopRailWidth, headerHeight, mobileDrawerWidth } = componentTokens.sh
 
 export function AppShell() {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
-  const phase = useSyncExternalStore(connectionGrace.subscribe, connectionGrace.getSnapshot);
+  const { pathname } = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleDrawerToggle = useCallback(() => {
@@ -49,8 +49,7 @@ export function AppShell() {
           minWidth: 0,
           overflow: 'hidden',
           pt: 'var(--shell-header-height)',
-          '--issue-band-height': phase === 'interrupted' ? { xs: '104px', sm: '64px' } : '0px',
-          '& [data-scroll-container], & [data-reading-viewport]': { scrollPaddingTop: 'calc(var(--issue-band-height) + 16px)' },
+          '& [data-scroll-container], & [data-reading-viewport]': { scrollPaddingTop: '16px' },
           width: { sm: `calc(100% - ${desktopRailWidth}px)` },
         }}
       >
@@ -67,6 +66,7 @@ export function AppShell() {
             px: { xs: 2, sm: 3, lg: 4 },
           }}
         >
+          {['/analytics', '/graph-explorer'].includes(pathname) && <ConnectionLine />}
           <Outlet />
         </Box>
       </Box>

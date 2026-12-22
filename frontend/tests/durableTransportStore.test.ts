@@ -36,13 +36,16 @@ describe('durable protocol-v2 Bridge read model', () => {
     expect(store.getState().messagePages).toEqual({});
 
     const delta = payload<StateDeltaPayload>('state.delta');
-    expect(store.applyDelta(delta)).toBe('applied');
-    expect(store.getState().viewRevision).toBe(43);
+    expect(store.applyDelta(delta)).toBe('gap');
+    expect(store.getState().viewRevision).toBe(42);
+    const next = payload<StateSnapshotPayload>('state.snapshot');
+    next.view_revision = 43;
+    const metrics = delta.changes.find(change => change.type === 'analytics.replace')!;
+    if (metrics.type !== 'analytics.replace') throw new Error();
+    next.analytics = metrics.analytics;
+    expect(store.applySnapshot(next)).toBe(true);
     expect(store.getState().analytics?.total_messages).toMatchObject({
-      value: 2,
-      basis: 'synced_subset',
-      sample_size: 2,
-      projection_revision: 12,
+      value: 2, basis: 'synced_subset', sample_size: 2, projection_revision: 12,
     });
     expect(store.applyDelta(delta)).toBe('duplicate');
     expect(store.getState().viewRevision).toBe(43);
@@ -54,7 +57,8 @@ describe('durable protocol-v2 Bridge read model', () => {
     store.applySnapshot(payload<StateSnapshotPayload>('state.snapshot'));
     const before = structuredClone(store.getState());
     const invalid = payload<StateDeltaPayload>('state.delta');
-    invalid.changes.push({ ...invalid.changes[0] });
+    const live = { type: 'live_freshness.replace' as const, live_freshness: before.liveFreshness };
+    invalid.changes = [live, live];
 
     expect(store.applyDelta(invalid)).toBe('invalid');
     expect(store.getState()).toEqual(before);
@@ -117,4 +121,14 @@ describe('durable protocol-v2 Bridge read model', () => {
     expect(state.liveFreshness.status).toBe('unknown');
     expect(state.viewRevision).toBeNull();
   });
+});
+
+it('requests a replacement for every non-freshness change', () => {
+  const store = createBridgeTransportStore();
+  const snapshot = payload<StateSnapshotPayload>('state.snapshot');
+  store.bindAccount(snapshot.creator_account_id);
+  store.applySnapshot(snapshot);
+  const before = store.getState();
+  expect(store.applyDelta(payload<StateDeltaPayload>('state.delta'))).toBe('gap');
+  expect(store.getState()).toBe(before);
 });

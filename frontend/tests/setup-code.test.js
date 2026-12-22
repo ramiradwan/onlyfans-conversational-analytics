@@ -30,7 +30,7 @@ function mount({ setupCode = async () => {}, receiving = async () => 'none', fet
     'URLSearchParams', 'parseOnboardingJson', 'applyTheme', 'continueReceivingTransfer', 'startReceivingCode',
     `${source}\n//# sourceURL=setup-code-main.js`);
   run(window.document, window, window.location, window.history, AbortSignal, URLSearchParams,
-    value => JSON.parse(value), () => {}, options => { receivingOptions.push(options); return receiving(); },
+    value => JSON.parse(value), () => {}, options => { receivingOptions.push(options); return receiving(options); },
     options => { setupCodeCalls.push(options); return setupCode(options); });
   return { dom, window, requests, receivingOptions, setupCodeCalls };
 }
@@ -139,4 +139,45 @@ describe('setup code entry states', () => {
     expect(page.requests.filter(([path]) => path === '/api/v1/setup-code/session')).toHaveLength(2);
     window.close();
   });
+});
+
+it('checks a pending transfer read only on return without submitting the code again', async () => {
+  const page = mount({ receiving: async () => 'recovery' });
+  try {
+    await settle();
+    page.window.dispatchEvent(new page.window.Event('focus'));
+    await settle();
+    expect(page.receivingOptions.map(options => options.readOnly)).toEqual([false, true]);
+    expect(page.setupCodeCalls).toHaveLength(0);
+  } finally { page.window.dispatchEvent(new page.window.Event('pagehide')); page.dom.window.close(); }
+});
+
+it('names the transfer failure above the only available action without asking for another code', async () => {
+  const page = mount({ receiving: async () => 'recovery' });
+  try {
+    await settle();
+    const { document } = page.window;
+    const recovery = page.receivingOptions[0];
+    recovery.onStatus('Setup could not be confirmed.');
+    recovery.onRecovery('Return to setup', () => {});
+    expect(document.querySelector('h1').textContent).toBe('Setup could not be confirmed.');
+    expect(document.querySelector('#receiving-guidance').textContent).toBe('Go back to finish setup.');
+    expect(document.querySelector('#receiving-form').hidden).toBe(true);
+    expect(document.querySelector('#receiving-actions button').textContent).toBe('Return to setup');
+    expect(document.querySelector('#receiving-status').textContent).toBe('');
+  } finally { page.window.dispatchEvent(new page.window.Event('pagehide')); page.dom.window.close(); }
+});
+
+it('opens code entry when an unavailable transfer becomes empty and stops watching', async () => {
+  const page = mount({ receiving: async ({ readOnly }) => readOnly ? 'none' : 'unavailable' });
+  try {
+    await settle();
+    for (let i = 0; i < 2; i++) {
+      page.window.dispatchEvent(new page.window.Event('focus'));
+      await settle();
+    }
+    expect(page.window.document.querySelector('#receiving-form').hidden).toBe(false);
+    expect(page.receivingOptions.map(item => item.readOnly)).toEqual([false, true]);
+    expect(page.setupCodeCalls).toHaveLength(0);
+  } finally { page.window.dispatchEvent(new page.window.Event('pagehide')); page.dom.window.close(); }
 });

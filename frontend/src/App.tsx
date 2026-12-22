@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useState } from 'react';
 import { BrowserRouter } from 'react-router-dom';
 
 import { getConfig } from '@/config/fastapiConfig';
-import { startReadiness } from '@services/startupReadiness';
+import { startReadiness, verifyBinding } from '@services/startupReadiness';
 import { websocketService } from '@services/websocketService';
 import { analyticsStoreActions } from '@store/analyticsStore';
 import { bridgeTransportStore } from '@store/transportStore';
@@ -12,13 +12,13 @@ import { useUserStore } from '@store/userStore';
 
 import type { ProtocolErrorPayload } from './protocol';
 import { AppRouter } from './routing/AppRouter';
-import { authorityRecoveryApi } from './services/desktopOnboarding';
+import { authorityRecoveryApi, desktopOnboardingState, reconnectDesktopOnboarding } from './services/desktopOnboarding';
 import { colorSchemeProps, theme } from './theme';
 import { protocolErrorText } from './utils/statusCopy';
 import { SavedDataView } from './views/SavedDataView';
 import { WebAuthnAccessView } from './views/WebAuthnAccessView';
 import { passkeyWindow } from '../shared-setup/passkey-window.js';
-import { savedDataEntry } from '../shared-setup/saved-data-entry';
+import { followSavedEntry } from '../shared-setup/saved-data-entry';
 
 const globalStyles = (
   <GlobalStyles
@@ -40,6 +40,13 @@ const globalStyles = (
   />
 );
 
+export function returnPath({ pathname, searchParams }: URL) {
+  const values = searchParams.getAll('conversation');
+  const id = values.length === 1 && values[0];
+  return id && /^\P{Cc}{1,256}$/u.test(id) && id.trim()
+    ? pathname + '?' + new URLSearchParams({ conversation: id }) : pathname;
+}
+
 export function App() {
   const saved = new URLSearchParams(window.location.search).get('view') === 'saved-data';
   return <ThemeProvider theme={theme} {...colorSchemeProps} disableTransitionOnChange>
@@ -49,20 +56,15 @@ export function App() {
 }
 
 function LockedAccess({ nativePresentation, sessionNotice }: { nativePresentation: boolean; sessionNotice?: string }) {
-  const [available, setAvailable] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void savedDataEntry(controller.signal).then(value => {
-      if (!controller.signal.aborted) setAvailable(value !== 'unavailable');
-    });
-    return () => controller.abort();
-  }, []);
+  const [available, setAvailable] = useState<boolean>();
+  useEffect(() => followSavedEntry(value => setAvailable(value === 'unknown' ? undefined : value !== 'unavailable')), []);
   return <WebAuthnAccessView recoveryApi={nativePresentation ? authorityRecoveryApi : undefined}
     sessionNotice={sessionNotice} savedDataAvailable={available} />;
 }
 
 function RuntimeApp() {
   const config = getConfig();
+  const [departed, setDeparted] = useState(false);
   const [endedSession, setEndedSession] = useState<ProtocolErrorPayload | null>(null);
   const userRole = config.BRIDGE_ROLE === 'creator'
     ? 'creator-ceo'
@@ -87,17 +89,32 @@ function RuntimeApp() {
       return;
     }
     const creatorAccountId = CREATOR_ID;
+    const restore = () => window.location.replace(returnPath(new URL(window.location.href)));
+    const lifetime = new AbortController();
     let active = true;
+    let previous: number | undefined;
     const unsubscribe = bridgeTransportStore.subscribe(() => {
-      const error = bridgeTransportStore.getState().protocolError;
+      const { protocolError: error, bindingRevision } = bridgeTransportStore.getState();
+      if (bindingRevision && bindingRevision !== previous) {
+        if (previous && desktopOnboardingState().connected) reconnectDesktopOnboarding();
+        previous = bindingRevision;
+        sessionStorage.removeItem('bridge-replaced');
+      }
       if (error?.fatal && error.code === 'unauthorized') {
         stopSession();
         setEndedSession(error);
+        const marker = config.BRIDGE_BINDING;
+        if (marker && sessionStorage.getItem('bridge-replaced') !== marker) {
+          sessionStorage.setItem('bridge-replaced', marker);
+          void fetch('/api/v1/startup/readiness', { method: 'HEAD', cache: 'no-store' }).then(response => {
+            if (response.ok && !lifetime.signal.aborted) restore();
+          }).catch(() => undefined);
+        }
       }
     });
     const stopReadiness = startReadiness(() => bridgeTransportStore.setProtocolError({
       code: 'unauthorized', fatal: true, retryable: false, related_message_id: null, detail: 'Session ended',
-    }));
+    }), config.BRIDGE_BINDING);
     function stopSession() {
       if (!active) return;
       active = false;
@@ -110,9 +127,15 @@ function RuntimeApp() {
     websocketService.connect(FASTAPI_WS_URL, creatorAccountId, BRIDGE_AUTH_TICKET);
     if (active) void analyticsStoreActions.activate();
 
-    return stopSession;
+    function depart() { stopSession(); bridgeTransportStore.reset(); setDeparted(true); }
+    const options = { signal: lifetime.signal };
+    window.addEventListener('pagehide', depart, options);
+    window.addEventListener('pageshow', event => { if (event.persisted) restore(); }, options);
+    window.addEventListener('focus', verifyBinding, options);
+    return () => { lifetime.abort(); stopSession(); };
   }, []);
 
+  if (departed) return null;
   let nativePresentation = false;
   try { nativePresentation = Boolean(sessionStorage.getItem('desktop-presentation')); } catch { /* No native presentation. */ }
 

@@ -1294,8 +1294,8 @@ class Meter:
         self.local = threading.local()
         meter, connect = self, LocalSQLite.connect
 
-        def counted(database):
-            connection = connect(database)
+        def counted(database, **options):
+            connection = connect(database, **options)
             meter.connections.append((connection, threading.get_ident()))
             meter.note('open')
             connection.set_trace_callback(lambda statement: meter.note('statement'))
@@ -2016,9 +2016,9 @@ def test_preparation_chunks_read_memory_and_a_revocation_stops_within_the_bound(
     callback, opens, cheap, revoked_at = Revocable(e, clock), [0], [], []
     connect = LocalSQLite.connect
 
-    def counted(database):
+    def counted(database, **options):
         opens[0] += 1
-        return connect(database)
+        return connect(database, **options)
     monkeypatch.setattr(LocalSQLite, 'connect', counted)
     reopen = e.service.artifacts.reopen
 

@@ -63,7 +63,7 @@ function fixture() {
     storage_state: 'not_installed', languages: ['en'], tasks: ['message_topics', 'concept_mentions'], resources: null }],
   available_profiles: [], failure: null, resume_granularity: 'verified_files_current_file_restarts', acquisitions: [], selected: null };
   const dependencies = { get: vi.fn<NlpDependenciesApi['get']>().mockResolvedValue(status),
-    command: vi.fn<NlpDependenciesApi['command']>(), observe: vi.fn<NlpDependenciesApi['observe']>() } satisfies NlpDependenciesApi;
+    command: vi.fn<NlpDependenciesApi['command']>() } satisfies NlpDependenciesApi;
   const transport = createBridgeTransportStore(); connect(transport);
   const client = createTextAnalysisClient(api);
   const view = (account = ACCOUNT, report = false) => <ThemeProvider theme={theme}><TextAnalysisExecutionControls creatorAccountId={account}
@@ -71,10 +71,8 @@ function fixture() {
   return { api, dependencies, transport, view, journal };
 }
 async function review() {
-  await screen.findByText('Not enrolled');
-  fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Profile' }));
-  fireEvent.click(await screen.findByRole('option', { name: 'profile.synthetic · 1' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Review enablement' }));
+  await screen.findByText('Off');
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on analysis' }));
   return within(await screen.findByRole('dialog', { name: 'Review processing change' }));
 }
 function feedbackRegion() {
@@ -98,7 +96,7 @@ afterEach(() => { cleanup(); useUserStore.setState({ role: null, roleResolved: f
 describe('Account processing controls', () => {
   it('keeps the invitation before enabling the report', async () => {
     render(fixture().view(ACCOUNT, true));
-    await screen.findByText('Not enrolled');
+    await screen.findByText('Off');
     expect(screen.getByText('Keep your report up to date as new messages arrive.')).toBeTruthy();
   });
   it('explains missing files once and keeps Resume disabled', async () => {
@@ -117,7 +115,7 @@ describe('Account processing controls', () => {
     const x = fixture(), acknowledgement = deferred<ClientIntentRecord>();
     x.api.retain.mockReturnValue(acknowledgement.promise);
     render(x.view());
-    await screen.findByText('Not enrolled');
+    await screen.findByText('Off');
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
     expect(x.dependencies.command).not.toHaveBeenCalled();
     const dialog = await review();
@@ -143,16 +141,17 @@ describe('Account processing controls', () => {
     const x = fixture(); x.api.retain.mockRejectedValueOnce(new TextAnalysisApiError('unknown'));
     render(x.view()); const dialog = await review();
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm processing change' }));
-    await screen.findByRole('button', { name: 'Retry exact command' });
+    await screen.findByRole('button', { name: 'Review change' });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Review processing change' })).toBeNull());
-    await readFeedback(/The command outcome is unknown/);
+    expect(screen.getByText('Your last change still needs your approval.')).toBeTruthy();
     const original = clone(x.api.retain.mock.calls[0][0]);
     expect(x.api.command).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Check processing status' }));
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Retry exact command' }) as HTMLButtonElement).disabled).toBe(false));
-    expect((screen.getByRole('button', { name: 'Review enablement' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.focus(window);
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Review change' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByRole('button', { name: 'Turn on analysis' })).toBeNull();
     expect(document.querySelector('[data-journey-state="textanalysis.processing_recovery"]')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry exact command' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Review change' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm processing change' }));
     await screen.findByText('Enabled');
     expect(x.api.retain.mock.calls.map(([intent]) => intent)).toEqual([original, original]);
     expect(x.api.command).toHaveBeenCalledOnce();
@@ -202,14 +201,14 @@ describe('Account processing controls', () => {
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().className).toBe(classes);
     x.api.current.mockRejectedValueOnce(new TextAnalysisApiError('unavailable'));
-    fireEvent.click(screen.getByRole('button', { name: 'Check processing status' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Check processing status' }).hasAttribute('disabled')).toBe(false));
-    await readFeedback(/Processing management is unavailable for this session/);
+    fireEvent.focus(window);
+    await screen.findAllByText('Needs attention');
+    await readFeedback(/Analysis settings aren’t available right now/);
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().className).toBe(classes);
     x.api.current.mockReturnValueOnce(next.promise);
-    fireEvent.click(screen.getByRole('button', { name: 'Check processing status' }));
-    await readFeedback('Checking account processing…');
+    fireEvent.focus(window);
+    await waitFor(() => expect(x.api.current).toHaveBeenCalledTimes(3));
     expect(feedbackRegion()).toBe(region);
     await act(async () => next.resolve(parseEnrollmentView(viewExample, ACCOUNT)));
     await screen.findByText('Enabled');
@@ -222,34 +221,47 @@ describe('Account processing controls', () => {
     const x = fixture(); x.api.retain.mockRejectedValueOnce(new TextAnalysisApiError('unknown'));
     render(x.view()); const dialog = await review();
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm processing change' }));
-    await screen.findByRole('button', { name: 'Retry exact command' });
+    await screen.findByRole('button', { name: 'Review change' });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Review processing change' })).toBeNull());
-    await readFeedback(/The command outcome is unknown/);
+    expect(screen.getByText('Your last change still needs your approval.')).toBeTruthy();
     const original = x.api.retain.mock.calls[0][0];
     if (original.kind !== 'enrollment_command') throw new Error('Unexpected retained request');
     const changed = await retained({ ...original, body: { ...original.body, expected_mode_version: 1 } });
     x.journal.set(`${changed.kind}:${changed.key}`, changed);
     x.api.retainedList.mockResolvedValueOnce({ items: [changed], next_after: null });
     x.api.current.mockRejectedValueOnce(new TextAnalysisApiError('unavailable'));
-    fireEvent.click(screen.getByRole('button', { name: 'Check processing status' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Check processing status' }).hasAttribute('disabled')).toBe(false));
+    fireEvent.focus(window);
+    await screen.findAllByText('Needs attention');
     fireEvent.click(await screen.findByRole('button', { name: 'Show details' }));
     const details = await screen.findByRole('dialog', { name: 'Details' });
-    expect(details.textContent).toContain('Processing management is unavailable for this session. Saved results have separate read access.');
-    expect(details.textContent).toContain('The original request meaning could not be verified. New processing changes are unavailable.');
+    expect(details.textContent).toContain('Analysis settings aren’t available right now.');
+    expect(details.textContent).toContain('An earlier change doesn’t match. Analysis can’t change yet.');
     expect(x.api.command).not.toHaveBeenCalled();
     act(() => x.transport.markDisconnected());
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull());
-    expect(feedbackRegion().textContent).not.toContain('The original request meaning could not be verified');
+    expect(feedbackRegion().textContent).not.toContain('An earlier change doesn’t match');
     expect(screen.queryByText('Enabled')).toBeNull();
   });
 
   it('keeps management unavailable when the original-owner view cannot be read', async () => {
     const x = fixture(); x.api.current.mockRejectedValue(new TextAnalysisApiError('conflict'));
     render(x.view());
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Check processing status' }).hasAttribute('disabled')).toBe(false));
-    await readFeedback(/Processing management is unavailable for this session/);
-    expect(screen.queryByText('Not enrolled')).toBeNull();
+    await screen.findAllByText('Needs attention');
+    await readFeedback(/Analysis settings aren’t available right now/);
+    expect(screen.queryByText('Off')).toBeNull();
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
   });
+});
+
+it('chooses the only analysis option and offers one action without system details', async () => {
+  const x = fixture();
+  render(x.view());
+  await screen.findByText('Off');
+  const card = within(screen.getByRole('region', { name: 'Account text processing' }));
+  expect(card.queryByRole('combobox')).toBeNull();
+  expect(card.queryByText(/profile|language & tasks/i)).toBeNull();
+  expect(card.getAllByRole('button')).toHaveLength(1);
+  fireEvent.click(card.getByRole('button', { name: 'Turn on analysis' }));
+  await screen.findByRole('dialog', { name: 'Review processing change' });
+  expect(x.api.command).not.toHaveBeenCalled();
 });

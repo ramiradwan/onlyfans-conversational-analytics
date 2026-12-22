@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import sys
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from fastapi import FastAPI, Response
@@ -19,6 +19,7 @@ from app.analytics.errors import ProjectionBackpressure
 from app.analytics.scheduling import InProcessProjectionScheduler
 from app.api.endpoints import companion_session, text_analysis_native_acquisition, text_analysis_preview, transport_ws
 from app.bootstrap import StartupStore
+from app.core.readiness import listeners
 from app import services
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.ci_tier("integration")]
@@ -65,7 +66,7 @@ async def scheduler(monkeypatch):
     monkeypatch.setattr(main.app, "state", State())
     main.app.state.analytics_scheduler = scheduler
     monkeypatch.setattr(main, "analytics_source", store)
-    monkeypatch.setattr(main, "account_bound_to_session", lambda account, _: account)
+    monkeypatch.setattr(main, "account_bound_to_session", lambda policy, _: policy.identity.creator_account_id)
     try:
         yield scheduler
     finally:
@@ -73,8 +74,13 @@ async def scheduler(monkeypatch):
 
 
 async def readiness():
+    from app.security.runtime_policy import AuthContext
+    from types import SimpleNamespace
+    request = SimpleNamespace(method="GET")
     return [
-        (await main.startup_readiness(Response(), account))["analytics"]
+        (await main.startup_readiness(request, Response(), SimpleNamespace(
+            identity=AuthContext("reader", account, "creator")
+        )))["analytics"]
         for account in ("first", "other", "empty")
     ]
 
@@ -174,11 +180,23 @@ async def test_older_verification_preserves_a_newer_rebuild_failure(monkeypatch)
 
 
 async def test_storage_error_completes_recovery_with_failure_and_rescan_recovers(monkeypatch):
+    async def storage_failed():
+        await asyncio.sleep(0)
+        raise OSError("fixture")
+
     async with scheduler(monkeypatch) as owner:
-        with monkeypatch.context() as fault:
-            fault.setattr(owner, "_ensure_projection_storage", AsyncMock(side_effect=OSError("fixture")))
-            await owner.request_recovery("other", 1)
-            await owner._recovery_task
+        heard = []
+        page = Mock(set=lambda: heard.append(owner.startup_readiness("other")))
+        listener = asyncio.get_running_loop(), page
+        listeners.add(listener)
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(owner, "_ensure_projection_storage", storage_failed)
+                await owner.request_recovery("other", 1)
+                await owner._recovery_task
+        finally:
+            listeners.discard(listener)
+        assert heard == ["starting", "unavailable"]
         assert not owner._recovery_requests
         assert await readiness() == ["ready", "unavailable", "ready"]
         await owner.reconcile_once()
@@ -251,32 +269,28 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
         cancel.set()
 
     monkeypatch.setattr(main, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=stop_polling))
+    heard = asyncio.Event()
+    listener = asyncio.get_running_loop(), heard
+    listeners.add(listener)
     try:
         with monkeypatch.context() as fault:
             fault.setitem(sys.modules, "app.services.text_analysis_preview", None)
             with pytest.raises(ImportError):
                 await asyncio.to_thread(findings._bind)
+        assert heard.is_set()
         assert findings._store is projections.store
         await main._start_durable_analytics(cancel, asyncio.Event())
         assert store.readiness() == "unavailable"
         assert not cancel.is_set()
 
-        completed_turn = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        original_turn = findings._turn
-
-        def turn():
-            try:
-                original_turn()
-            finally:
-                loop.call_soon_threadsafe(completed_turn.set)
-
-        monkeypatch.setattr(findings, "_turn", turn)
+        await asyncio.sleep(0)
+        heard.clear()
         findings.start(runtime_instance.scheduler)
         findings.wake()
-        await asyncio.wait_for(completed_turn.wait(), 5)
+        await asyncio.wait_for(heard.wait(), 5)
         assert store.readiness() == "ready"
     finally:
+        listeners.discard(listener)
         assert await findings.close(2)
 
 

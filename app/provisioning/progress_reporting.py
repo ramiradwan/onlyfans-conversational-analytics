@@ -19,7 +19,6 @@ from app.core.customer_release import (
 )
 from app.persistence.auth import (
     AuthenticationStore,
-    CompanionSessionBinding,
     OnboardingMilestone,
     SQLiteAuthenticationStore,
 )
@@ -83,16 +82,10 @@ class OnboardingProgressCoordinator:
         except Exception:
             return
 
-    def reconcile(
-        self, *, session: CompanionSessionBinding | None = None,
-        current_configuration: bool = False,
-    ) -> None:
+    def reconcile(self) -> None:
         """Observe missing companion facts without changing existing outbox rows."""
         try:
-            self._open_store().reconcile_onboarding_progress(
-                observed_at=self._now(), session=session,
-                current_configuration=current_configuration,
-            )
+            self._open_store().reconcile_onboarding_progress(observed_at=self._now())
         except Exception:
             return
 
@@ -167,6 +160,7 @@ class OnboardingProgressCoordinator:
 
     async def _retry_loop(self) -> None:
         while True:
+            await asyncio.to_thread(self.reconcile)
             await asyncio.to_thread(self.flush)
             await asyncio.sleep(_RETRY_INTERVAL_SECONDS)
 

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from app.persistence import sqlite_api as sqlite3
 from dataclasses import dataclass, field, replace
@@ -733,8 +734,6 @@ class AuthenticationStore(Protocol):
 
     def reconcile_onboarding_progress(
         self, *, observed_at: datetime,
-        session: CompanionSessionBinding | None = None,
-        current_configuration: bool = False,
     ) -> None: ...
 
     def due_onboarding_progress(
@@ -815,6 +814,8 @@ def auth_snapshot_identity(path: Path, catalog: Path) -> _AuthSnapshot | None:
 
 _bridge_validation_lock = Lock()
 _bridge_validation: tuple[_AuthSnapshot, ...] = ()
+_bridge_check_turn = Lock()
+_bridge_checks: dict[tuple[str, str], Future] = {}
 
 
 def remember_auth_validation(identity: _AuthSnapshot):
@@ -836,7 +837,18 @@ class SQLiteAuthenticationStore:
     ) -> None:
         self._initialize(path, busy_timeout_ms=busy_timeout_ms, clock=clock, migrations_dir=migrations_dir)
         validate = self._validate_current if os.name == "nt" and migrations_dir is None else None
-        self._migration_runner.run(validate_current=validate)
+        with self._admitted_schema(validate) as db:
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='pending_pairing_progress'").fetchone():
+                return
+            pending = db.execute(
+                "SELECT 1 FROM pending_pairing_progress UNION ALL SELECT 1 FROM agent_pairings "
+                "WHERE confirmed_at IS NOT NULL AND revoked_at IS NULL "
+                "AND EXISTS (SELECT 1 FROM provisioning_claim_submissions WHERE state='consumed') AND NOT EXISTS "
+                "(SELECT 1 FROM onboarding_progress_outbox WHERE milestone='account-bound') LIMIT 1"
+            ).fetchone()
+        self.database.finalize_evidence = self._finalize_evidence
+        if pending:
+            self.reconcile_onboarding_progress(observed_at=self._now())
 
     def _initialize(self, path, *, busy_timeout_ms=5000, clock=None, migrations_dir=None):
         self.database = AuthSQLite(path, busy_timeout_ms=busy_timeout_ms)
@@ -853,6 +865,22 @@ class SQLiteAuthenticationStore:
 
     @classmethod
     def read_current_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
+        """Read a live session with a check that starts after this call. Calls that wait together share it."""
+        key = str(path), session_value
+        own = Future()
+        check = _bridge_checks.setdefault(key, own)
+        if check is own:
+            with _bridge_check_turn:
+                # Later calls wait for the next check, so every answer is read after its call.
+                del _bridge_checks[key]
+                try:
+                    own.set_result(cls._check_bridge_session(path, session_value))
+                except BaseException as error:
+                    own.set_exception(error)
+        return check.result()
+
+    @classmethod
+    def _check_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
         """Read a live session after admitting its exact database snapshot."""
         # Closing a raw descriptor can release this process's SQLite locks on POSIX.
         if os.name != "nt" or not Path(path).is_file():
@@ -866,8 +894,34 @@ class SQLiteAuthenticationStore:
                 session = store._read_bridge_session(connection, session_value)
                 if store._finish_validation(connection, version, identity):
                     return session
+        # A concurrent commit can invalidate the cached witness. Admit and read a fresh snapshot together.
+        with store.database.read_snapshot() as connection:
+            if store._inspect_current(connection):
+                return store._read_bridge_session(connection, session_value)
         store._migration_runner.run()
         return store.read_bridge_session(session_value)
+
+    @contextmanager
+    def _admitted_schema(self, validate):
+        if self.database.path.is_file():
+            if validate is not None:
+                with self.database.read_snapshot() as connection:
+                    if validate(connection):
+                        yield connection
+                        return
+            with self.database.read_snapshot() as connection:
+                if self._inspect_current(connection):
+                    yield connection
+                    return
+        self._migration_runner.run(validate_current=validate)
+        with self.database.read() as connection:
+            yield connection
+
+    def _inspect_current(self, connection) -> bool:
+        if not connection.execute("PRAGMA user_version").fetchone()[0]:
+            return False
+        inspection = MigrationRunner.inspect(connection, migrations_dir=self._migration_runner.migrations_dir)
+        return not inspection.pending_versions
 
     def _validate_current(self, connection) -> bool:
         with _bridge_validation_lock:
@@ -1238,6 +1292,11 @@ class SQLiteAuthenticationStore:
             ).fetchone()
             return bool(row is not None and row["csrf_digest"] == _secret_digest(value)
                         and self._policy_is_current(connection, policy, self._now()))
+
+    def latest_session_change(self, principal: str):
+        with self.database.read() as db:
+            row = db.execute("SELECT rowid,principal_id,revoked_at FROM bridge_sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+            return (row[0], row[2]) if row and row[1] == principal else None
 
     def bridge_session_is_current(self, policy: RuntimePolicy) -> bool:
         """Read a durable session without minting or replaying any credential."""
@@ -2686,11 +2745,24 @@ class SQLiteAuthenticationStore:
                 )
             self._increment_authorization_epoch(connection)
 
-    def record_companion_configuration(self, session: CompanionSessionBinding) -> bool:
+    def record_companion_configuration(self, session: CompanionSessionBinding, *, current: Callable[[], bool]) -> bool:
         """Record a current configuration echo once for the exact authenticated pairing."""
         with self.database.transaction() as connection:
             now = self._now()
-            self._require_companion_session_current(connection, session, now)
+            pairing, _ = self._require_companion_session_current(connection, session, now)
+            recorded = pairing["first_configuration_at"] or pairing["companion_confirmation_method"] != "browser_verified"
+            if recorded and connection.execute(
+                "SELECT 1 FROM onboarding_progress_outbox WHERE milestone='first-capture-ready'"
+            ).fetchone():
+                return False
+            connection._configuration_proof = (session, current)
+            if recorded:
+                return False
+            connection.execute(
+                "INSERT INTO pending_pairing_progress VALUES (?, ?) ON CONFLICT(creator_account_id) "
+                "DO UPDATE SET configuration_pin=excluded.configuration_pin",
+                (session.creator_account_id, session.pairing_id),
+            )
             return connection.execute(
                 "UPDATE agent_pairings SET first_configuration_at=? WHERE pairing_id=? "
                 "AND companion_confirmation_method='browser_verified' AND first_configuration_at IS NULL",
@@ -4369,6 +4441,8 @@ class SQLiteAuthenticationStore:
         self, connection: sqlite3.Connection, milestone: OnboardingMilestone,
         *, now: datetime, pairing_id: str | None = None,
     ) -> None:
+        if connection.execute("SELECT 1 FROM onboarding_progress_outbox WHERE milestone=?", (milestone,)).fetchone():
+            return
         claims = connection.execute(
             "SELECT * FROM provisioning_claim_submissions WHERE state = 'consumed'"
         ).fetchall()
@@ -4385,30 +4459,27 @@ class SQLiteAuthenticationStore:
 
     def reconcile_onboarding_progress(
         self, *, observed_at: datetime,
-        session: CompanionSessionBinding | None = None,
-        current_configuration: bool = False,
     ) -> None:
-        """Insert absent facts observed now; existing outbox rows remain immutable.
-
-        The extension independently enforces consent, capture context and capture
-        enablement on each capture. This readiness report does not evaluate them.
-        """
         with self.database.transaction() as connection:
+            self._finalize_evidence(connection, observed_at)
+
+    def _finalize_evidence(self, connection, observed_at=None):
+        proof = connection._configuration_proof
+        pending = connection.execute("SELECT 1 FROM pending_pairing_progress LIMIT 1").fetchone()
+        if not (proof or observed_at or pending):
+            return
+        now = observed_at or self._now()
+        self._enqueue_companion_progress_in_transaction(connection, "account-bound", now=now)
+        if proof:
+            session, current = proof
+            self._require_companion_session_current(connection, session, now)
             self._enqueue_companion_progress_in_transaction(
-                connection, "account-bound", now=observed_at
+                connection, "first-capture-ready", now=now, pairing_id=session.pairing_id,
             )
-            if session is None or not current_configuration:
-                return
-            try:
-                pairing, _ = self._require_companion_session_current(
-                    connection, session, observed_at
-                )
-            except AuthenticationStateError:
-                return
-            self._enqueue_companion_progress_in_transaction(
-                connection, "first-capture-ready", now=observed_at,
-                pairing_id=str(pairing["pairing_id"]),
-            )
+            if not current():
+                raise AuthenticationStateError("Configuration is no longer current")
+        if pending:
+            connection.execute("DELETE FROM pending_pairing_progress")
 
     def due_onboarding_progress(
         self, *, now: datetime

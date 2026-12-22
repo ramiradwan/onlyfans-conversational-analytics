@@ -284,7 +284,8 @@ def test_matched_restore_preserves_upstream_tombstone(tmp_path, monkeypatch):
     repo = create_canonical_repositories("sqlite", canonical_path=path)
     with pytest.raises(LookupError):
         repo.projection.message_rows(ACCOUNT, "chat-1", before=None, limit=1)
-    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 0
+    assert repo.projection.catch_up(ACCOUNT) is not None
+    assert repo.projection.window_snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 0
     with repo.projection_database.read() as db:
         assert not db.execute("SELECT 1 FROM projection_messages").fetchone()
 

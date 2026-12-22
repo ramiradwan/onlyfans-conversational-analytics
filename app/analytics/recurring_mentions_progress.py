@@ -1,17 +1,38 @@
 """Observe processing and identify a matching report without reading its contents."""
-from collections import Counter
+import hashlib
 import json
 
-from app.analytics.canonical_source import incoming_participant_times
 from app.analytics.nlp_findings_store import encoded, require_erasure_idle
 from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
 from app.analytics.nlp_report_read import ReportReadUnavailable, progress_publication
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.query_sql import bounded_sql
-from app.analytics.historical_derivation import historical_retention_cutoff
 from app.models.recurring_mentions import RecurringMentionsProgress
 from app.nlp.profiles import read_profile
+
+
+def progress_counts(db, row, now):
+    ref = row["account_ref"]
+    if row["progress_epoch"] <= 0 or db.execute(
+        "SELECT 1 FROM nlp_sources INDEXED BY nlp_queue_expiry WHERE account_ref=? AND queue_valid_until<=? LIMIT 1",
+        (ref, now),
+    ).fetchone():
+        raise ValueError("recurring_mentions_scan_unavailable")
+    if row["progress_unknown"]:
+        raise ValueError("recurring_mentions_outcome_unavailable")
+    running = db.execute("""
+        SELECT 1 FROM nlp_jobs j INDEXED BY nlp_one_running_job
+        CROSS JOIN nlp_sources s ON s.account_ref=j.account_ref AND s.source_ref=j.source_ref
+        WHERE j.state='running' AND j.expires_at>? AND j.account_ref=? AND j.selection_epoch=?
+          AND j.source_version=s.source_version AND s.seen_epoch=? AND s.progress_epoch=? LIMIT 1
+        """, (now, ref, row["selection_epoch"], row["scan_epoch"], row["progress_epoch"])).fetchone()
+    counts = dict(assessed=row["progress_assessed"], partly_read=row["progress_partial"],
+                  unreadable=row["progress_unreadable"], running=int(bool(running)))
+    counts["pending"] = row["progress_total"] - sum(counts.values())
+    if min(counts.values()) < 0:
+        raise ValueError("recurring_mentions_scan_unavailable")
+    return counts
 
 
 def observe(findings, canonical_db, account, token, enrollment, profile_sha256, store_id, cutoff):
@@ -19,9 +40,7 @@ def observe(findings, canonical_db, account, token, enrollment, profile_sha256, 
     if token is None:
         raise ValueError("recurring_mentions_scan_unavailable")
     budget = QuestionBudget(QuestionLimits(max_records=100_000, wall_clock_ms=2_000))
-    start = historical_retention_cutoff(cutoff)
     now = cutoff.timestamp()
-    counts = Counter()
     with findings.database.read_snapshot() as db, bounded_sql(db, budget), bounded_sql(canonical_db, budget):
         require_erasure_idle(db, ref)
         try:
@@ -50,32 +69,13 @@ def observe(findings, canonical_db, account, token, enrollment, profile_sha256, 
         through = sweep[3] if sweep and sweep[0] == 'account' else None
         if not complete and through is None:
             raise ValueError("recurring_mentions_scan_unavailable")
-        cursor = db.execute("""
-            SELECT s.conversation_id,s.message_id,j.state,j.expires_at,j.mention_outcome
-            FROM nlp_sources s
-            LEFT JOIN nlp_jobs j ON j.account_ref=s.account_ref AND j.source_ref=s.source_ref
-                 AND j.source_version=s.source_version AND j.selection_epoch=?
-            WHERE s.account_ref=? AND s.seen_epoch=? AND (? IS NULL OR s.message_id<=?)
-            """, (row["selection_epoch"], ref, row["scan_epoch"], through, through))
-        while batch := cursor.fetchmany(64):
-            budget.consume(len(batch))
-            times = incoming_participant_times(canonical_db, account,
-                tuple((item["conversation_id"], item["message_id"]) for item in batch))
-            for item in batch:
-                date = times.get((item["conversation_id"], item["message_id"]))
-                if date is None or date <= start:
-                    continue
-                state = item["state"]
-                if state == "done":
-                    if item["mention_outcome"] is None:
-                        raise ValueError("recurring_mentions_outcome_unavailable")
-                    counts[item["mention_outcome"]] += 1
-                elif state == "abandoned":
-                    counts["unreadable"] += 1
-                elif state == "running" and item["expires_at"] is not None and item["expires_at"] > now:
-                    counts["running"] += 1
-                else:
-                    counts["pending"] += 1
+        signatures = {name: hashlib.sha256(sql.encode()).hexdigest() for name, sql in db.execute(
+            "SELECT name,sql FROM sqlite_master WHERE name GLOB 'nlp_progress_*'")}
+        digest = hashlib.sha256(json.dumps(signatures, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if (digest != '2f9f994b505548cd098dc50b3fdc8502f93658eee6e73094b9fe2b96e765e90f'
+                or (through is not None and sweep[5] != head[0])):
+            raise ValueError("recurring_mentions_scan_unavailable")
+        counts = progress_counts(db, row, now)
     return RecurringMentionsProgress(account_ref=ref, enrollment_id=enrollment.enrollment_id,
         profile_sha256=profile_sha256, source_revision=token.revision, mode=enrollment.state,
         scan_complete=complete, discovered=sum(counts.values()), pending=counts["pending"],

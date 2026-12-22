@@ -825,7 +825,8 @@ def test_source_seed_queues_real_projection_work_without_opening_engine(tmp_path
         assert not db.execute('SELECT 1 FROM projection_activation_intents').fetchone()
     assert repositories.projection.pending_accounts() == [owner.account]
     assert repositories.projection.state(owner.account)['reason'] == 'projection_missing'
-    snapshot = repositories.projection.catch_up(owner.account)
+    assert repositories.projection.catch_up(owner.account) is not None
+    snapshot = repositories.projection.window_snapshot(owner.account)
     assert snapshot is not None and snapshot['creator_account_id'] == owner.account
     assert snapshot['view_revision'] > 0 and len(snapshot['conversations']) == 2
     assert snapshot['projection']['status'] == 'current'

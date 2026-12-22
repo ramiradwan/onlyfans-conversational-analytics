@@ -362,3 +362,7 @@ def test_malformed_browser_code_is_refused_without_ending_the_attempt(local, cod
             agent_comparison_code=code,
         )
     assert local.service.outcome(pairing_id) is None
+
+def test_current_window_read_is_owned_by_the_opener(local):
+    opened = local.service.open(local.policy, local.account)
+    assert local.service.status(local.policy, None) == opened

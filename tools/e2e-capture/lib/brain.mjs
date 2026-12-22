@@ -14,6 +14,20 @@ export const BRAIN_PORT = 17_871;
 export const BRAIN_ORIGIN = `http://bridge.localhost:${BRAIN_PORT}`;
 export const BRAIN_LOOPBACK_URL = `http://${BRAIN_HOST}:${BRAIN_PORT}`;
 export const BRAIN_HTTP_URL = BRAIN_ORIGIN;
+
+// Node forwards intercepted requests outside the browser's resolver.
+export async function fetchBridgeRoute(route) {
+  const request = route.request();
+  const url = new URL(request.url());
+  if (url.origin !== BRAIN_ORIGIN) throw new Error('Unexpected app route');
+  const headers = await request.allHeaders();
+  return route.fetch({
+    url: BRAIN_LOOPBACK_URL + url.pathname + url.search,
+    headers: { origin: BRAIN_ORIGIN, ...headers, host: url.host },
+    maxRedirects: 0, maxRetries: 0, timeout: 12_000,
+  });
+}
+
 const E2E_BRAIN_ENTRY = path.join(
   PRODUCT_ROOT,
   'tools',

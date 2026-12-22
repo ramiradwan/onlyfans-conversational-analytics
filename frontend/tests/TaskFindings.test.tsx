@@ -177,6 +177,27 @@ describe('TaskFindings', () => {
     expect(await screen.findByRole('button', { name: 'Show phrases' })).toBeTruthy();
   });
 
+  it.each(['report_publication_changed', 'report_selection_changed', 'report_canonical_changed'])(
+    'keeps Both for the next topic when %s overtakes the direction read', async code => {
+      const changed = createFindingsClient({ fetcher: async () => Response.json({
+        detail: { code, availability: code === 'report_publication_changed' ? 'unavailable' : 'building' },
+      }, { status: 503 }) });
+      const read = vi.fn<FindingsClient['read']>(async (request, signal) => {
+        if (request.baseline.publication_id === baseline.publication_id && request.direction === 'all') return changed.read(request, signal);
+        return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
+      });
+      const h = setup({ read });
+      await screen.findByRole('button', { name: /^Example topic/ });
+      fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
+      await waitFor(() => expect(store.getState().status).toBe('building'));
+      expect(store.getState().result).toBeNull();
+      h.rerender({ ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 });
+      fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+      await waitFor(() => expect(store.getState().result?.category_filter).toBeTruthy());
+      expect(store.getState().result?.direction).toBe('all');
+      expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'all', 'all', 'all']);
+    });
+
   it('restores the displayed direction after a failed choice and retries only on request', async () => {
     let fail = true;
     const read = vi.fn<FindingsClient['read']>(async request => {
@@ -797,7 +818,7 @@ describe('TaskFindings', () => {
     const fetchUpdate = vi.fn().mockRejectedValueOnce(new AnalyticsClientError({
       status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building', retryable: true,
     })).mockResolvedValue(analyticsUpdateFixture());
-    const analytics = createAnalyticsStore({ source: transport, fetchUpdate, readPublication, subscribePublications: () => () => undefined });
+    const analytics = createAnalyticsStore({ source: transport, fetchUpdate, readPublication });
     const read = vi.fn(async (request: FindingsRequest) => parseFindings(findingsResponse(request), request));
     store = createFindingsStore({ read, evidence: vi.fn(async (reference) => findingsSource(reference)) });
     const dateRange = { startDate: '2026-09-18', endDate: '2026-09-19' };
@@ -1135,7 +1156,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
   const { transport, handshake, snapshot } = realtimeInbox();
   const readPublication = vi.fn().mockResolvedValueOnce(identity).mockImplementation(() => new Promise(() => {}));
   const analytics = createAnalyticsStore({ source: transport, fetchUpdate: async () => analyticsUpdateFixture(),
-    readPublication, subscribePublications: () => () => undefined });
+    readPublication });
   store = createFindingsStore({ read: async request => parseFindings(findingsResponse(request), request),
     evidence: async reference => findingsSource(reference) });
   literalStore = createLiteralsStore({ read: async request => parseLiterals(literalsResponse(request), request),
@@ -1156,6 +1177,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
     await act(async () => { await literalStore.actions.openSource(reference); });
     expect(literalStore.getState().source).toBeTruthy();
     expect(screen.getByRole('dialog')).toBeTruthy();
+    vi.useFakeTimers();
     act(handshake);
     expect(table.isConnected).toBe(true);
     expect(literalStore.getState().source).toBeTruthy();
@@ -1171,7 +1193,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
       expect(readPublication).toHaveBeenCalledTimes(1);
     }
     const expired = mode === 'expired' || mode === 'delta';
-    act(() => { if (expired) transport.endReconnectGrace(); else snapshot(mode === 'changed' ? 8 : 7); });
+    act(() => { if (expired) vi.advanceTimersByTime(3000); else snapshot(mode === 'changed' ? 8 : 7); });
     if (mode === 'matching') {
       expect(table.isConnected).toBe(true);
       expect(literalStore.getState().source).toBeTruthy();
@@ -1184,7 +1206,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
       expect(literalStore.getState().source).toBeNull();
     }
     expect(readPublication).toHaveBeenCalledTimes(expired ? 1 : 2);
-  } finally { act(() => analytics.getState().actions.deactivate()); }
+  } finally { vi.useRealTimers(); act(() => analytics.getState().actions.deactivate()); }
 });
 
 it('replaces an interrupted metrics refresh once after the matching realtime snapshot', async () => {
@@ -1193,7 +1215,7 @@ it('replaces an interrupted metrics refresh once after the matching realtime sna
   const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture())
     .mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(analyticsUpdateFixture());
   const analytics = createAnalyticsStore({ source: transport, fetchUpdate,
-    readPublication: async () => identity, subscribePublications: () => () => undefined });
+    readPublication: async () => identity });
   try {
     await analytics.getState().actions.activate();
     void analytics.getState().actions.refresh();
@@ -1204,7 +1226,7 @@ it('replaces an interrupted metrics refresh once after the matching realtime sna
     expect(analytics.getState().state.isRefreshing).toBe(false);
     expect(fetchUpdate).toHaveBeenCalledTimes(3);
     transport.markDisconnected(true);
-    transport.endReconnectGrace();
+    vi.advanceTimersByTime(3000);
     transport.bindAccount('another-synthetic-account');
     expect(analytics.getState().state.data).toBeNull();
   } finally { analytics.getState().actions.deactivate(); vi.useRealTimers(); }
@@ -1221,7 +1243,7 @@ it('keeps visible findings through reconnect grace and clears them on expiry', a
   } };
   const publish = (next: typeof state) => act(() => { state = next; listeners.forEach(listener => listener()); });
   const analytics = createAnalyticsStore({ source: transport, fetchUpdate: async () => analyticsUpdateFixture(),
-    readPublication: async () => identity, subscribePublications: () => () => undefined });
+    readPublication: async () => identity });
   const read = vi.fn(async (request: FindingsRequest) => parseFindings(findingsResponse(request), request));
   store = createFindingsStore({ read, evidence: vi.fn(async reference => findingsSource(reference)) });
   function Findings() {
@@ -1347,4 +1369,8 @@ it.each([true, false])('keeps the findings frame on restart with pending=%s', as
     expect(frame.isConnected).toBe(true);
     if (!pending) expect(document.activeElement).toBe(screen.getByText('Getting your analytics ready…'));
   } finally { cleanup(); stop(); }
+});
+
+it('uses only the shared clock to end a reconnect grace period', () => {
+  expect(createBridgeTransportStore()).not.toHaveProperty('endReconnectGrace');
 });

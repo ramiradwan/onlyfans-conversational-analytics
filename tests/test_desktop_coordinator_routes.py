@@ -113,7 +113,7 @@ async def test_event_subscribes_before_read_and_retains_changes_while_sending(se
 
     async def send(message):
         if message["type"] == "http.response.body" and message["body"].startswith(b"event: setup"):
-            frames.append(json.loads(message["body"].decode().split("data: ", 1)[1]))
+            frames.append(json.loads(message["body"].decode().split("data: ", 1)[1])["snapshot"])
             if len(frames) == 1:
                 owner.facts["browser_access"] = "verified"
                 events.publish()
@@ -166,7 +166,7 @@ async def test_a_view_that_can_start_a_sign_in_warms_the_hosted_connection(setup
     calls = []
     response = DesktopEventResponse(coordinator, session, actor=lambda: None, active=set(), deadline=lambda: 1000,
                                     warm=lambda: calls.append(1))
-    coordinator.read = lambda *args, **kwargs: {"allowed_actions": actions}
+    coordinator.read = lambda *args, **kwargs: {"allowed_actions": actions, "pending_operations": []}
 
     async def send(message):
         if message["type"] == "http.response.body" and message["body"].startswith(b"event: setup"):
@@ -224,7 +224,7 @@ async def test_planned_stream_end_rechecks_deadlines_before_another_read(setup, 
     response.listener = events.subscribe()
     frames = response.frames()
     try:
-        assert (await anext(frames)).startswith("event: setup\n")
+        assert (await anext(frames)).startswith(f"event: {SCOPED_SETUP_EVENT}\n")
         monkeypatch.setattr("app.onboarding.routes.asyncio.wait_for", wait)
         assert await anext(frames) == "event: setup-end\ndata: {}\n\n"
         with pytest.raises(StopAsyncIteration):
@@ -253,12 +253,39 @@ def test_snapshot_sse_matches_browser_wire_vectors(setup, monkeypatch, scoped):
             assert response.status_code == 200
             event, data = response.content.splitlines()[:2]
             payload = data.removeprefix(b"data: ")
-            if scoped:
-                assert event == f"event: {SCOPED_SETUP_EVENT}".encode()
-                assert payload.startswith(b'{"snapshot":') and payload.endswith(b',"browser_notices":[]}')
-                payload = payload.removeprefix(b'{"snapshot":').removesuffix(b',"browser_notices":[]}')
-            else:
-                assert event == b"event: setup"
+            assert event == f"event: {SCOPED_SETUP_EVENT}".encode()
+            assert payload.startswith(b'{"snapshot":') and payload.endswith(b',"browser_notices":[]}')
+            payload = payload.removeprefix(b'{"snapshot":').removesuffix(b',"browser_notices":[]}')
             assert len(payload) == variant["utf8_bytes"]
             assert hashlib.sha256(payload).hexdigest() == variant["sha256"]
             assert json.loads(payload) == value
+
+@pytest.mark.asyncio
+async def test_scoped_setup_follows_committed_owner_without_step_publish(setup):
+    coordinator, owner, session, _ = setup
+    response = DesktopEventResponse(coordinator, session, actor=lambda: None, active=set(), deadline=lambda: 1000)
+    frames = []
+    async def send(message):
+        if message["type"] != "http.response.body":
+            return
+        frames.append(json.loads(message["body"].decode().split("data: ", 1)[1])["snapshot"])
+        if len(frames) == 1:
+            coordinator._accept(session, command(frames[0]))
+        else:
+            raise OSError("closed")
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send), 2)
+    assert len(frames) == 2 and frames[1]["pending_operations"][0]["state"] == "accepted"
+    assert not owner.calls and not response.active
+
+
+@pytest.mark.asyncio
+async def test_setup_notice_omits_other_journeys():
+    selected, other = events.subscribe("selected"), events.subscribe("other")
+    try:
+        events.publish(journey_id="selected")
+        await asyncio.sleep(0)
+        assert selected[1].is_set() and not other[1].is_set()
+    finally:
+        events.unsubscribe(selected)
+        events.unsubscribe(other)

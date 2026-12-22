@@ -194,7 +194,9 @@ def test_first_download_recovers_after_owned_process_death_without_automatic_req
         service.start()
         status = service.status()
         row = next(p for p in status['profiles'] if p['profile_sha256'] == profile.identity_digest())
-        assert service.observation(operation_id)['state'] == 'paused'
+        recovered = service.observation(operation_id)
+        assert recovered['state'] == 'interrupted'
+        assert not recovered['in_flight'] and not recovered['retry_scheduled']
         assert not row['installed'] and not row['prepared'] and row['storage_state'] == 'planned'
         assert not status['available_profiles'] and not service.ready(profile)
         assert not list(environment.artifacts.root.iterdir())

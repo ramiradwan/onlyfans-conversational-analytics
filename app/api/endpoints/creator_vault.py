@@ -25,6 +25,7 @@ from app.persistence.retention import (
     CreatorVaultRetention,
     RetentionPolicyError,
     production_indefinite_gate_open,
+    storage_heads,
 )
 from app.security.runtime_policy import RuntimePolicy
 
@@ -110,8 +111,17 @@ def _operation_response(operation: ManagedDeletionOperation) -> VaultDeletionOpe
 
 
 def _status(account_id: str) -> VaultStatusResponse:
-    policy = _retention().policy(account_id)
-    outstanding = _deletions().outstanding(account_id)
+    database = transport_manager.canonical_database
+    before = storage_heads(database, account_id)["vault"]
+    for _ in range(3):
+        policy = _retention().policy(account_id)
+        outstanding = _deletions().outstanding(account_id)
+        after = storage_heads(database, account_id)["vault"]
+        if before == after:
+            break
+        before = after
+    else:
+        raise HTTPException(503, detail="Stored messages are changing")
     return VaultStatusResponse(
         creator_account_id=account_id,
         policy=VaultPolicyResponse(

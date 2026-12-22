@@ -45,7 +45,14 @@ def test_companion_progress_has_admission_and_observation_callers() -> None:
     pairing = (ROOT / "app/persistence/companion_pairing.py").read_text("utf-8")
     manager = (ROOT / "app/transport/manager.py").read_text("utf-8")
     coordinator = (ROOT / "app/provisioning/progress_reporting.py").read_text("utf-8")
-    assert 'connection, "account-bound", now=confirmed_at, pairing_id=identifier' in pairing
+    auth = (ROOT / "app/persistence/auth.py").read_text("utf-8")
+    database = (ROOT / "app/persistence/database.py").read_text("utf-8")
+    assert "_enqueue_companion_progress_in_transaction" not in pairing
+    assert "self.database.finalize_evidence = self._finalize_evidence" in auth
+    transaction = database[database.index("def _transaction("):]
+    assert transaction.index("self.finalize_evidence(connection)") < transaction.index("connection.commit()")
+    assert "record_initial_configuration" in manager
+    assert "current_configuration=current" not in manager
     assert "await self._observe_companion_progress(" in manager
     assert "await asyncio.to_thread(self.reconcile)" in coordinator
 

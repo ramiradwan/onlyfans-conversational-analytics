@@ -1,15 +1,18 @@
 import { exact, UUID } from '../../shared/browser-tasks/wire.mts';
 import { parseOnboardingJson } from '../../shared/onboarding/json.mjs';
 
+import { openStream } from '../shared-setup/open-stream.js';
+
 export const EVENTS_PATH = '/api/v1/browser-tasks/events';
 const STATES = ['pending', 'accepted', 'outcome_unknown', 'completed', 'cancelled', 'expired'];
 
 /** One helper stream. Frames only say that this task changed; the payload read decides. */
 export async function readBrowserTaskEvents({ request, generation, signal, open, frame, idleTimeoutMs = 45_000 }) {
-  const response = await request(EVENTS_PATH, {
+  const response = await openStream(request, EVENTS_PATH, {
     credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
     headers: { Accept: 'text/event-stream', 'X-Desktop-Generation': generation },
   });
+  if (response?.status === 429) throw new Error('stream_busy');
   if (!response?.ok || !response.body
     || response.headers?.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') {
     throw new Error('stream_unavailable');
@@ -37,7 +40,7 @@ export async function readBrowserTaskEvents({ request, generation, signal, open,
     }
   };
   try {
-    arm();
+    idle = setTimeout(cancel, Math.min(10000, idleTimeoutMs));
     open?.();
     while (!signal?.aborted) {
       const chunk = await reader.read();

@@ -1,65 +1,41 @@
-"""Bounded, account-scoped hints about committed analytics publications."""
-
-from __future__ import annotations
-
-import asyncio
-from threading import RLock
+"""Committed markers for active analytics readers."""
 
 
-class _PublicationSignal(asyncio.Event):
-    """Coalesce each kind separately on the subscriber's loop."""
+def publication_heads(database, account, *, now, schedule=None, stage=None, deleting=False):
+    """Read both activation markers from one committed snapshot."""
+    from hashlib import sha256
+    from app.analytics.opaque_refs import account_ref
 
-    def __init__(self):
-        super().__init__()
-        self.pending = {'analytics-changed', 'findings-changed'}
+    ref = account_ref(account)
+    with database.read_snapshot(existing_only=True) as db:
+        row = db.execute("""
+            SELECT s.store_id, g.generation_id, g.witness_sequence,
+                   r.publication_id, r.publication_revision, r.complete, r.availability,
+                   EXISTS(SELECT 1 FROM nlp_erasure_state WHERE account_ref=? AND phase!='complete'),
+                   r.earliest_expiry
+            FROM projection_store_identity s
+            LEFT JOIN projection_generations g ON g.creator_account_id=? AND g.status='active'
+            LEFT JOIN nlp_report_state r ON r.account_ref=?
+            WHERE s.singleton=1
+        """, (ref, ref, ref)).fetchone()
+        if stage:
+            state = db.execute("""
+                SELECT a.mode,a.selection_epoch,a.scan_complete,a.progress_unknown>0,
+                       a.progress_total=a.progress_assessed+a.progress_partial+a.progress_unreadable,
+                       e.phase
+                FROM nlp_accounts a LEFT JOIN nlp_erasure_state e USING(account_ref)
+                WHERE a.account_ref=?
+            """, (ref,)).fetchone()
+            stage((deleting or bool(row and row[-2]), *state, row[3] if state[4] and row else None)
+                  if state else (deleting or bool(row and row[-2]),))
+    if not row:
+        return None
 
-    def notify(self, event):
-        self.pending.add(event)
-        self.set()
+    def marker(values):
+        return sha256(repr((row[0], ref, *values)).encode()).hexdigest()
 
-    def take(self):
-        events = sorted(self.pending)
-        self.pending.clear()
-        self.clear()
-        return events
-
-
-class PublicationEvents:
-    def __init__(self, maximum=8):
-        self._maximum = maximum
-        self._lock = RLock()
-        self._listeners = set()
-
-    def subscribe(self, account):
-        listener = (account, asyncio.get_running_loop(), _PublicationSignal())
-        with self._lock:
-            if len(self._listeners) >= self._maximum:
-                return None
-            self._listeners.add(listener)
-        return listener
-
-    def unsubscribe(self, listener):
-        with self._lock:
-            self._listeners.discard(listener)
-
-    def publish(self, account, *, report=False):
-        with self._lock:
-            listeners = tuple(item for item in self._listeners if item[0] == account)
-        self._signal(listeners, 'findings-changed' if report else 'analytics-changed')
-
-    def recheck_sessions(self):
-        with self._lock:
-            listeners = tuple(self._listeners)
-        self._signal(listeners)
-
-    @staticmethod
-    def _signal(listeners, event='analytics-changed'):
-        for _, loop, signal in listeners:
-            try:
-                loop.call_soon_threadsafe(signal.notify, event)
-            except RuntimeError:
-                # A closed listener cannot undo an already committed publication.
-                continue
-
-
-publication_events = PublicationEvents()
+    due = row[-1]
+    remaining = None if due is None else due - now
+    if schedule and remaining is not None and remaining > 0:
+        schedule(remaining)
+    return dict(metrics=marker(row[1:3]), findings=marker((deleting, *row[3:], remaining is not None and remaining <= 0)))

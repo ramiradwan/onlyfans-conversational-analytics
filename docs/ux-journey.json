@@ -690,13 +690,13 @@
         },
         {
           "kind": "unit",
-          "file": "tests/test_report_scheduling.py",
-          "name": "test_only_a_complete_report_commit_notifies_its_account"
+          "file": "tests/test_report_maintenance.py",
+          "name": "test_publication_heads_follow_alternate_report_writes_and_rollback"
         },
         {
           "kind": "unit",
-          "file": "tests/test_analytics_publication_events.py",
-          "name": "test_publication_stream_is_account_scoped_and_reconciles_on_connect"
+          "file": "tests/test_sqlite_projection_store.py",
+          "name": "test_publication_heads_follow_committed_metrics_only"
         },
         {
           "kind": "browser",
