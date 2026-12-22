@@ -337,7 +337,9 @@ def test_companion_config_report_reconciles_only_valid_current_revision(monkeypa
     monkeypatch.setattr(transport_manager, "broadcast_agent_state", broadcast)
     monkeypatch.setattr(transport_manager, "broadcast_system_state", broadcast)
     lease = SimpleNamespace(
-        websocket=SimpleNamespace(authority=SimpleNamespace(binding=binding)),
+        websocket=SimpleNamespace(authority=SimpleNamespace(
+            binding=binding, record_initial_configuration=lambda current: calls.append(current())
+        )),
         creator_account_id=account,
         principal_id="agent",
         agent_installation_id=installation,
@@ -348,14 +350,14 @@ def test_companion_config_report_reconciles_only_valid_current_revision(monkeypa
         outcome="applied", capabilities=(),
     )
     asyncio.run(transport_manager.record_config_applied(lease, valid))
-    assert calls == [{"session": binding, "current_configuration": True}]
+    assert calls == [True]
     calls.clear()
     invalid = SimpleNamespace(
         config_revision=document.config_revision, digest="wrong-digest",
         outcome="applied", capabilities=(),
     )
     asyncio.run(transport_manager.record_config_applied(lease, invalid))
-    assert calls == [{"session": binding, "current_configuration": False}]
+    assert calls == []
 
 
 def test_companion_echo_requires_current_validated_revision(monkeypatch) -> None:
@@ -373,7 +375,9 @@ def test_companion_echo_requires_current_validated_revision(monkeypatch) -> None
     monkeypatch.setattr(transport_manager, "_onboarding_progress", Progress())
     monkeypatch.setattr(transport_manager, "is_current_fence", lambda lease: True)
     lease = SimpleNamespace(
-        websocket=SimpleNamespace(authority=SimpleNamespace(binding=binding)),
+        websocket=SimpleNamespace(authority=SimpleNamespace(
+            binding=binding, record_initial_configuration=lambda current: calls.append(current())
+        )),
         principal_id="agent", creator_account_id=DEV_ACCOUNT_ID,
         agent_installation_id=installation,
     )
@@ -381,13 +385,14 @@ def test_companion_echo_requires_current_validated_revision(monkeypatch) -> None
         required_config_revision="current", applied_config_revision="current",
         last_failure=None,
     )
+    monkeypatch.setattr(transport_manager.config_authority.repository, "installation", lambda *args: record)
     observe = getattr(transport_manager, "_observe_companion_progress", None)
     if observe is not None:
         asyncio.run(observe(lease, record, echoed_revision="current"))
-    assert calls == [{"session": binding, "current_configuration": True}]
+    assert calls == [True]
     calls.clear()
     asyncio.run(observe(lease, record, echoed_revision="old"))
-    assert calls == [{"session": binding, "current_configuration": False}]
+    assert calls == []
     calls.clear()
     lease.agent_installation_id = uuid4()
     asyncio.run(observe(lease, record, echoed_revision="current"))

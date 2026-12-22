@@ -391,12 +391,17 @@ async def test_discovery_cannot_hide_a_timed_out_owner(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_only_a_complete_report_commit_notifies_its_account():
-    from app.analytics.publication_events import publication_events
+async def test_report_work_observes_spacing_only_after_publication(monkeypatch):
     work = Work()
     scheduler, clock = owned(work)
-    hints = publication_events.subscribe('account')
-    other = publication_events.subscribe('other')
+    delays = []
+    complete = scheduler._reports._complete
+
+    def observe(key, result, completed):
+        complete(key, result, completed)
+        delays.append(scheduler._reports.entries[key].due - completed)
+
+    monkeypatch.setattr(scheduler._reports, "_complete", observe)
     try:
         for index, result in enumerate((MaintenanceResult('idle'),
                 MaintenanceResult('applied', reconstructed=True, complete=False),
@@ -406,11 +411,8 @@ async def test_only_a_complete_report_commit_notifies_its_account():
             clock.advance(scheduler, 1)
             await _eventually(lambda: len(work.runs) == index+1 and scheduler._reports.future is None)
             await asyncio.sleep(0)
-            assert hints[2].is_set() == result.acknowledged
-            assert not other[2].is_set()
+            assert delays[-1] == (scheduling.REPORT_SPACING_SECONDS if result.acknowledged else 1)
         assert not hasattr(scheduler, 'request_findings')
         assert not hasattr(scheduler, 'generation_pipeline')
     finally:
-        publication_events.unsubscribe(hints)
-        publication_events.unsubscribe(other)
         assert await scheduler.close()

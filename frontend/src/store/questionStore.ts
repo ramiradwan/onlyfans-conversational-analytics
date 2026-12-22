@@ -9,8 +9,8 @@ import type { BridgeTransportState } from './transportStore';
 import { createMessageApi, type MessageApi } from '../services/messageApi';
 import { createQuestionApi, QuestionApiError, quoteFailure, type QuestionApi } from '../services/questionApi';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'viewRevision' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
-const sourceRevision = (context: Context) => [context.viewRevision, context.projection.canonical_revision].join('/');
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'dataRevision' | 'viewRevision' | 'publications' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
+const sourceRevision = (context: Context) => [context.dataRevision ?? context.viewRevision, context.projection.canonical_revision].join('/');
 type Selection = { reference: QuestionEvidence; before?: string | null };
 type SelectedSource = Selection & { checkedRevision: string | null; checking: boolean; due: boolean };
 
@@ -85,6 +85,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
       invalidate('');
       store.setState({ catalog: null });
     }
+    if (selectedSource && previous?.publications && previous.publications.metrics !== next.publications?.metrics) closeSource();
     const state = store.getState();
     const reconnecting = offline || next.readModelState !== 'realtime';
     const finished = next.projection.projected_revision > 0 || next.projection.projected_at !== null || state.catalog !== null;

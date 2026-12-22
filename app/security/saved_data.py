@@ -56,10 +56,10 @@ class SavedDataSessions:
         with self._lock:
             self._sessions.clear()
 
-    def is_open(self, token: str) -> bool:
+    def is_open(self, token: str, owner: SavedDataOwner | None = None) -> bool:
         with self._lock:
             session = self._sessions.get(_digest(token))
-            return session is not None and self._clock() < session.deadline
+            return session is not None and (owner is None or session.owner == owner) and self._clock() < session.deadline
 
     def invalidate(self, owner: SavedDataOwner) -> None:
         with self._lock:

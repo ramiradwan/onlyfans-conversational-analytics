@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from pathlib import Path
 from threading import RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
+from app.core.readiness import publish_readiness
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -41,12 +43,12 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32, 33, 34, 35, 36), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50, 51), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -63,6 +65,8 @@ _DURABLE_CATALOG_SHA256 = {
     34: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     35: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     36: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
+    37: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
+    38: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -199,14 +203,46 @@ def retention_utc_us(timestamp: str) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
-def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:
+INBOX_SPACE = " \t\n\r\f\v\u00a0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def inbox_title(row):
+    return (row["display_name"] or "").strip(INBOX_SPACE) or (
+        f"Fan {row['platform_user_id']}" if row["platform_user_id"] else "Unknown fan")
+
+
+def inbox_rank(document: str) -> bytes:
+    """Match the inbox's millisecond order and UTF-16 title and identifier ties."""
+    import json
+    row = json.loads(document)
+    stamp = row["last_message_at"] or (row["latest_message"] or {}).get("sent_at")
+    if not stamp:
+        # Undated pairs retain the snapshot's identifier order.
+        return b"\xff" * 8 + row["conversation_id"].encode()
+    time = (1 << 63) - retention_utc_us(stamp) // 1000
+    title = inbox_title(row)
+    prefix = title.lower().encode("utf-16-be").hex().encode("ascii")
+    return time.to_bytes(8, "big") + prefix + b"!" + row["conversation_id"].encode("utf-16-be")
+
+
+def _require_query_only(connection):
+    connection.execute("PRAGMA query_only=ON")
+    if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+        raise SQLiteConfigurationError("SQLite query-only mode was refused")
+
+
+def _configure_constraints(connection: sqlite3.Connection, store_name: str, *, snapshot=False) -> None:
+    if store_name == "projections":
+        connection.create_function("inbox_rank", 1, inbox_rank, deterministic=True)
     connection.execute("PRAGMA foreign_keys = ON")
     if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise SQLiteConfigurationError(f"{store_name} SQLite foreign keys are disabled")
-    if store_name == "canonical":
+    if snapshot:
+        _require_query_only(connection)
+    elif store_name in {"canonical", "auth"}:
         connection.execute("PRAGMA recursive_triggers = ON")
         if connection.execute("PRAGMA recursive_triggers").fetchone()[0] != 1:
-            raise SQLiteConfigurationError("canonical SQLite recursive triggers are disabled")
+            raise SQLiteConfigurationError(f"{store_name} SQLite recursive triggers are disabled")
 
 
 def _configure_connection_cipher(
@@ -254,6 +290,7 @@ class _TrackedConnection(sqlite3.Connection):
     _tracking_closed: bool = False
     _immediate_writer: bool = False
     _rollback_only: bool = False
+    _configuration_proof = None
     _secured_file_identity: tuple[int, int] | None = None
     _secured_file_identities: tuple | None = None
 
@@ -400,9 +437,11 @@ class _ProcessingSlot:
             raise SQLiteConfigurationError('Unsafe processing files') from error
 
     def open_fresh(self):
-        lifecycle, _ = _connection_locks(self.path)
+        lifecycle, transition = _connection_locks(self.path)
         with lifecycle:
-            self._checked_files()
+            # The last connection removes both sidecars while it closes.
+            with transition:
+                self._checked_files()
             return self.database.connect()
 
     def take(self):
@@ -537,6 +576,33 @@ class LocalSQLite:
     """Open independently scoped connections with the accepted SQLite profile."""
 
     store_name = "local"
+    _observers = set()
+    _observer_lock = RLock()
+
+    def observe_commits(self, wake):
+        return self.observe_path(self.path, wake)
+
+    @classmethod
+    @contextmanager
+    def observe_path(cls, path, wake):
+        entry = (Path(path).absolute(), wake)
+        with cls._observer_lock:
+            cls._observers.add(entry)
+        try:
+            yield
+        finally:
+            with cls._observer_lock:
+                cls._observers.discard(entry)
+
+    def _wake_observers(self):
+        with self._observer_lock:
+            listeners = tuple(self._observers)
+        for path, wake in listeners:
+            if self.path == path:
+                try:
+                    wake()
+                except Exception:
+                    continue
 
     def __init__(
         self,
@@ -572,7 +638,7 @@ class LocalSQLite:
         if len(self._encryption_key) != 32:
             raise SQLiteConfigurationError("SQLite encryption key must contain 32 bytes")
 
-    def connect(self, *, existing_only: bool = False) -> sqlite3.Connection:
+    def connect(self, *, existing_only: bool = False, snapshot: bool = False) -> sqlite3.Connection:
         location = f"{self.path.as_uri()}?mode=rw" if existing_only else self.path
         lifecycle, transition = _connection_locks(self.path)
         with lifecycle:
@@ -619,7 +685,7 @@ class LocalSQLite:
                     f"{self.store_name} SQLite did not enter WAL mode: {journal_mode!r}"
                 )
             connection.execute("PRAGMA synchronous = FULL")
-            _configure_constraints(connection, self.store_name)
+            _configure_constraints(connection, self.store_name, snapshot=snapshot)
             if connection.execute("PRAGMA synchronous").fetchone()[0] != 2:
                 raise SQLiteConfigurationError(
                     f"{self.store_name} SQLite is not synchronous=FULL"
@@ -731,14 +797,18 @@ class LocalSQLite:
         if self._shared_read.get() is not None:
             yield
             return
-        holder = [self.connect(), get_ident()]
-        token = self._shared_read.set(holder)
-        try:
-            yield
-        finally:
-            self._shared_read.reset(token)
-            connection, holder[0] = holder[0], None
-            connection.close()
+        with self._operation_connection() as connection:
+            holder = [connection, get_ident()]
+            token = self._shared_read.set(holder)
+            try:
+                yield
+            finally:
+                self._shared_read.reset(token)
+                holder[0] = None
+
+    def _shared_connection(self) -> sqlite3.Connection | None:
+        holder = self._shared_read.get()
+        return holder[0] if holder is not None and holder[1] == get_ident() else None
 
     @contextmanager
     def read(self, *, connections=None) -> Iterator[sqlite3.Connection]:
@@ -746,9 +816,9 @@ class LocalSQLite:
             with connections.operation(self) as operation:
                 yield operation
             return
-        holder = self._shared_read.get()
-        if holder is not None and holder[0] is not None and holder[1] == get_ident():
-            yield holder[0]
+        shared = self._shared_connection()
+        if shared is not None:
+            yield shared
             return
         with self._operation_connection() as connection:
             yield connection
@@ -756,13 +826,17 @@ class LocalSQLite:
     @contextmanager
     def read_snapshot(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
-        with closing(self.connect(existing_only=True)) if existing_only else self._operation_connection() as connection:
-            connection.execute("PRAGMA query_only=ON")
-            if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
-                raise SQLiteConfigurationError("SQLite query-only mode was refused")
+        dedicated = self.store_name == "auth" and (existing_only or self._update_slot.get() is None)
+        if dedicated:
+            owner = closing(self.connect(existing_only=existing_only, snapshot=True))
+        else:
+            owner = closing(self.connect(existing_only=True)) if existing_only else self._operation_connection()
+        with owner as connection:
+            if not dedicated:
+                _require_query_only(connection)
             connection.execute("BEGIN")
             yield connection
-            if not existing_only and self._update_slot.get() is not None:
+            if not dedicated and not existing_only and self._update_slot.get() is not None:
                 connection.rollback()
                 connection.execute("PRAGMA query_only=OFF")
 
@@ -789,7 +863,12 @@ class LocalSQLite:
                 raise SQLiteConfigurationError('Canonical transaction requires rollback')
             if self.store_name == "canonical":
                 finish_canonical_change_record(connection)
+            if self.store_name == "auth" and self.finalize_evidence and (connection.total_changes or connection._configuration_proof):
+                self.finalize_evidence(connection)
+            changed = (self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection") and connection.total_changes
             connection.commit()
+            if changed:
+                self._wake_observers()
             from app.core.lifecycle_receipts import committed
             committed(connection)
             self._restrict_permissions()
@@ -799,6 +878,7 @@ class LocalSQLite:
         finally:
             connection._immediate_writer = False
             connection._rollback_only = False
+            connection._configuration_proof = None
 
     def read_or_transaction(
         self, read: Callable[[sqlite3.Connection], _T | None], write: Callable[[sqlite3.Connection], _T],
@@ -806,25 +886,30 @@ class LocalSQLite:
         """Evaluate on a consistent, enforced read-only snapshot first.
 
         A read result of None requires a durable transaction. Discard the
-        snapshot and re-evaluate under the ordinary write transaction on the
-        same native connection; never promote a stale snapshot to a writer.
+        snapshot and re-evaluate under the ordinary write transaction; never
+        promote a stale snapshot to a writer. A shared read connection serves
+        only the snapshot.
         """
-        with closing(self.connect()) as connection:
-            connection.execute("PRAGMA query_only = ON")
-            if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
-                raise SQLiteConfigurationError("SQLite query-only mode was refused")
+        shared = self._shared_connection()
+        if shared is not None and shared.in_transaction:
+            shared = None
+        with self._operation_connection() if shared is None else nullcontext(shared) as connection:
+            _require_query_only(connection)
             connection.execute("BEGIN")
             try:
                 result = read(connection)
             finally:
                 connection.rollback()
-            if result is not None:
-                return result
-            connection.execute("PRAGMA query_only = OFF")
+                connection.execute("PRAGMA query_only = OFF")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 0:
                 raise SQLiteConfigurationError("SQLite query-only mode could not be cleared")
-            with self._transaction(connection, immediate=True):
-                return write(connection)
+            if result is not None:
+                return result
+            if shared is None:
+                with self._transaction(connection, immediate=True):
+                    return write(connection)
+        with self.transaction() as connection:
+            return write(connection)
 
     def validate_integrity(self) -> None:
         with self.read() as connection:
@@ -992,6 +1077,7 @@ class CanonicalSQLite(LocalSQLite):
     store_name = "canonical"
     _deletion_fences: set[str] | None = None
     _projection_deletion_fences: set[str] | None = None
+    _projection_deletions: Counter[str] | None = None
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:
@@ -1004,6 +1090,7 @@ class CanonicalSQLite(LocalSQLite):
                 row[0] for row in deleted if self.projection_deletion_pending_in(connection, row[0])
             }
         self._deletion_fence_lock = RLock()
+        self._projection_deletions = self._projection_deletions or Counter()
         self._deletion_fences = set(accounts)
 
     def deletion_fenced(self, account: str) -> bool:
@@ -1013,6 +1100,12 @@ class CanonicalSQLite(LocalSQLite):
     def projection_deletion_fenced(self, account: str) -> bool:
         fences = self._projection_deletion_fences
         return fences is not None and account in fences
+
+    def projection_deletion_mark(self, account: str) -> int | None:
+        """Return a value that each deletion changes, or None while one is pending."""
+        # A deletion raises its fence before the count, so read them in the opposite order.
+        count = self._projection_deletions[account] if self._projection_deletions is not None else 0
+        return None if self.projection_deletion_fenced(account) else count
 
     @staticmethod
     def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
@@ -1049,7 +1142,7 @@ class CanonicalSQLite(LocalSQLite):
                 yield connection
             return
 
-        with self._deletion_fence_lock:
+        with publish_readiness(), self._deletion_fence_lock:
             checks = (
                 (fences, self.deletion_pending_in),
                 (projection_fences, self.projection_deletion_pending_in),
@@ -1064,6 +1157,8 @@ class CanonicalSQLite(LocalSQLite):
                     for (tracked, _), blocked in zip(checks, pending):
                         if blocked:
                             tracked.add(account)
+                    if pending[1]:
+                        self._projection_deletions[account] += 1
             except BaseException:
                 if pending is not None and pending != previous:
                     # A post-commit error can leave the transaction durable.
@@ -1090,6 +1185,7 @@ class AuthSQLite(LocalSQLite):
             return _DEPENDENCY_AUTHORITY_LOCKS.setdefault(self.path, RLock())
 
     store_name = "auth"
+    finalize_evidence = None
 
 
 class ProjectionsSQLite(LocalSQLite):

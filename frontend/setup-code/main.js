@@ -9,18 +9,28 @@ const form = document.getElementById('receiving-form'), code = document.getEleme
 const card = document.querySelector('.setup-code-card'), submit = document.getElementById('receiving-submit');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 let active = true, session, timer, busy = false;
+let repair, checking = false, pending = false, epoch = 0;
 const current = () => active && session && Date.now() < session.expires_at * 1000;
 const onStatus = text => { if (active) { status.textContent = text; status.dataset.tone = 'neutral'; } };
+const title = document.getElementById('receiving-title'), guidance = document.getElementById('receiving-guidance');
+const entryTitle = title.textContent, entryGuidance = guidance.textContent;
 const onRecovery = (text, action) => {
   if (!current()) return;
+  form.hidden = true;
+  card.removeAttribute('aria-busy');
+  title.textContent = status.textContent;
+  guidance.textContent = text === 'Return to setup' ? 'Go back to finish setup.' : 'Continue on this computer.';
+  status.textContent = '';
+  actions.replaceChildren();
   const button = document.createElement('button'); button.type = 'button'; button.textContent = text;
   button.addEventListener('click', async () => {
-    if (!current() || busy) return;
+    if (!current() || busy || checking) return;
     busy = true; button.disabled = true;
-    try { await action(); } finally { busy = false; }
+    try { await action(); } finally { busy = false; schedule(); }
   }); actions.append(button);
 };
 const expire = () => {
+  clearTimeout(repair);
   active = false; card.dataset.state = 'expired'; card.removeAttribute('aria-busy');
   form.hidden = true; code.value = ''; actions.replaceChildren();
   status.dataset.tone = 'neutral';
@@ -33,8 +43,40 @@ async function json(path, body) {
   if (!response.ok || !active || !/^application\/json(?:;|$)/iu.test(response.headers.get('content-type') ?? '')) throw Error('unavailable');
   return parseOnboardingJson(await response.text());
 }
-const options = () => ({ fetch: globalThis.fetch.bind(globalThis), document, journeyId: session.journey_id,
-  registeredHostedUrl: session.hosted_url, current, onStatus, onRecovery });
+const options = (version = epoch) => ({ fetch: globalThis.fetch.bind(globalThis), document, journeyId: session.journey_id,
+  registeredHostedUrl: session.hosted_url, current: () => version === epoch && current(), onStatus, onRecovery });
+function schedule() {
+  clearTimeout(repair);
+  if (pending && current()) repair = setTimeout(check, 15000);
+}
+function applyContext(result) {
+  pending = result === 'recovery' || result === 'unavailable';
+  if (result === 'none' && current()) {
+    title.textContent = entryTitle;
+    guidance.textContent = entryGuidance;
+    form.hidden = false;
+    submit.disabled = false;
+    submit.hidden = false;
+    submit.textContent = 'Continue';
+    card.dataset.state = 'ready';
+    status.textContent = '';
+    status.dataset.tone = 'none';
+  }
+}
+async function check() {
+  if (busy || checking || !pending || !current()) return;
+  checking = true;
+  const version = ++epoch;
+  try {
+    const result = await continueReceivingTransfer({ ...options(), readOnly: true });
+    if (version !== epoch || !current()) return;
+    if (result !== 'recovery') actions.replaceChildren();
+    applyContext(result);
+  } finally {
+    if (version === epoch) { checking = false; schedule(); }
+  }
+}
+window.addEventListener('focus', check);
 async function start(readOnly = false) {
   card.dataset.state = 'opening';
   card.removeAttribute('aria-busy');
@@ -58,15 +100,8 @@ async function start(readOnly = false) {
     clearTimeout(timer); timer = setTimeout(expire, session.expires_at*1000-Date.now());
     actions.replaceChildren();
     const result = await continueReceivingTransfer({ ...options(), readOnly });
-    if (result === 'none' && current()) {
-      form.hidden = false;
-      submit.disabled = false;
-      submit.hidden = false;
-      submit.textContent = 'Continue';
-      card.dataset.state = 'ready';
-      status.textContent = '';
-      status.dataset.tone = 'none';
-    }
+    applyContext(result);
+    schedule();
   } catch {
     card.dataset.state = 'unavailable';
     onStatus('Receiving setup is unavailable. Open a fresh link in the desktop app.');
@@ -97,11 +132,13 @@ form.addEventListener('submit', async event => {
     card.dataset.state = 'unavailable';
     card.removeAttribute('aria-busy');
     form.hidden = true;
+    pending = true;
+    schedule();
     onStatus('Receiving could not be confirmed. Open a fresh link in the desktop app to check its status.');
     status.dataset.tone = 'error';
   }
   finally { busy = false; }
 });
-window.addEventListener('pagehide', () => {active = false; clearTimeout(timer); code.value = '';});
+window.addEventListener('pagehide', () => {active = false; epoch++; checking = false; clearTimeout(repair); clearTimeout(timer); code.value = '';});
 window.addEventListener('pageshow', event => {if (event.persisted) {active = true; void start(true);}});
 void start();

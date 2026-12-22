@@ -91,6 +91,18 @@ afterEach(() => {
 });
 
 describe('signed Bridge role bootstrap', () => {
+  it('retires protected views on page departure before cached restoration', async () => {
+    injectConfig('creator');
+    const { socket } = mockTransport();
+    render(<App />);
+    await waitFor(() => expect(socket.onmessage).toBeTruthy());
+    act(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Application routes')).toBeNull();
+    expect(bridgeTransportStore.getState().session).toBeNull();
+    expect(useUserStore.getState().role).toBeNull();
+  });
+
   it('maps the authenticated operator role before enabling the Bridge connection', async () => {
     injectConfig('operator');
     const transport = mockTransport();
@@ -156,7 +168,7 @@ describe('signed Bridge role bootstrap', () => {
   });
 
   it('uses the session-ended copy without a manual reload instruction', () => {
-    expect(protocolErrorText(endedSession)).toBe('Your session ended. Sign in to continue.');
+    expect(protocolErrorText(endedSession)).toBe('You were signed out.');
   });
 
   it('reports a version mismatch without restarting the application or prompting to reload', async () => {
@@ -200,7 +212,7 @@ describe('signed Bridge role bootstrap', () => {
     expect(bridgeTransportStore.getState().protocolError?.code).toBe('unauthorized');
 
     await screen.findByRole('button', { name: 'Sign in with passkey' });
-    expect(screen.getByText('Your session ended. Sign in to continue.')).toBeTruthy();
+    expect(screen.getByText('You were signed out.')).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText('Application routes')).toBeNull();
     expect(socket.close).toHaveBeenCalledOnce();
@@ -311,4 +323,27 @@ describe('signed Bridge role bootstrap', () => {
     expect(screen.queryByText('Application routes')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Allow browser access' })).toBeNull();
   });
+});
+
+it('restores only a validated conversation on both returns', async () => {
+  const { returnPath } = await import('../src/App');
+  expect(returnPath(new URL('https://example.test/inbox?conversation=chat-7&extra=no'))).toBe('/inbox?conversation=chat-7');
+  expect(returnPath(new URL('https://example.test/inbox?conversation=%0A'))).toBe('/inbox');
+  expect(returnPath(new URL('https://example.test/inbox?conversation=a%C2%85b'))).toBe('/inbox');
+  expect(returnPath(new URL('https://example.test/inbox?conversation=a&conversation=b'))).toBe('/inbox');
+});
+
+it('withdraws the archive link on a same-category access frame before repair', async () => {
+  injectUnauthenticatedConfig();
+  let available = true;
+  let wake!: () => void;
+  vi.spyOn(webauthnApi, 'watch').mockImplementationOnce(async (_signal, receive) => {
+    wake = () => receive('available', true);
+  });
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ available })));
+  render(<App />);
+  const link = await screen.findByRole('link', { name: 'Open saved data with your passkey' });
+  available = false;
+  wake();
+  await waitFor(() => expect(link.isConnected).toBe(false));
 });

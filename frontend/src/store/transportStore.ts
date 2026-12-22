@@ -19,6 +19,7 @@ import type {
   StateSnapshotPayload,
   SystemStatePayload,
 } from '../protocol';
+import { connectionGrace, createConnectionGrace } from '../utils/connectionGrace';
 import { coverageProgressPercent } from '../utils/dataReadiness';
 
 export type BridgeConnectionState =
@@ -40,6 +41,7 @@ export const MAX_INACTIVE_CACHED_CONVERSATIONS = 5;
 export const MAX_CACHED_CONVERSATIONS = MAX_INACTIVE_CACHED_CONVERSATIONS + 1;
 export const MAX_CACHED_MESSAGES_PER_CONVERSATION =
   DEFAULT_MESSAGE_PAGE_SIZE * MAX_ACTIVE_MESSAGE_PAGES;
+export const KEPT_MESSAGES_LIMIT_MS = 3000;
 
 export interface SnapshotProgress {
   phase: HistoricalCoverage['phase'];
@@ -52,6 +54,7 @@ export interface SnapshotProgress {
 export interface ConversationMessageState {
   items: MessageView[];
   olderCursor: string | null;
+  reading?: { messageId: string; pixelOffset: number };
   hasOlderStoredItems: boolean;
   hasNewerUncachedItems: boolean;
   conversationCoverage: ConversationCoverage;
@@ -68,8 +71,12 @@ export interface BridgeTransportState {
   reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'>;
   creatorAccountId: string | null;
   session: BridgeSessionPayload | null;
+  bindingRevision?: number;
+  sessionRevision?: number;
   readModelState: ReadModelState;
   viewRevision: number | null;
+  dataRevision?: number;
+  window?: StateSnapshotPayload['window'];
   conversations: ConversationSummary[];
   analytics: AnalyticsView | null;
   coverage: HistoricalCoverage;
@@ -81,6 +88,8 @@ export interface BridgeTransportState {
   presence: PresenceStatePayload | null;
   agent: AgentStatePayload | null;
   system: SystemStatePayload | null;
+  storage?: SystemStatePayload['storage'];
+  publications?: SystemStatePayload['publications'];
   companion: CompanionStatePayload | null;
   protocolError: ProtocolErrorPayload | null;
 }
@@ -95,9 +104,10 @@ export interface BridgeTransportStore {
   acceptSession(session: BridgeSessionPayload): void;
   applySnapshot(snapshot: StateSnapshotPayload): boolean;
   applyDelta(delta: StateDeltaPayload<true>): 'applied' | 'duplicate' | 'gap' | 'invalid';
-  beginResync(): void;
+  beginResync(companion?: CompanionStatePayload): void;
   setActiveConversation(conversationId: string | null): void;
-  beginMessagePage(conversationId: string, reset?: boolean): number;
+  rememberMessage(conversationId: string, messageId?: string, pixelOffset?: number): void;
+  beginMessagePage(conversationId: string): number;
   applyMessagePage(
     page: MessagePageResponse,
     mode?: 'replace' | 'prepend',
@@ -113,7 +123,6 @@ export interface BridgeTransportStore {
   setCompanion(companion: CompanionStatePayload): void;
   setProtocolError(error: ProtocolErrorPayload): void;
   markDisconnected(holdStatus?: boolean): void;
-  endReconnectGrace(): void;
   reset(): void;
 }
 
@@ -144,13 +153,6 @@ export const UNKNOWN_LIVE_FRESHNESS: LiveFreshness = {
   pending_count: null,
   reason: null,
 };
-
-export function isConversationSummary(
-  conversation: ConversationRecord,
-): conversation is ConversationSummary {
-  void conversation;
-  return true;
-}
 
 export function conversationLatestMessage(
   conversation: ConversationRecord,
@@ -266,23 +268,53 @@ function sortMessages(messages: MessageView[]): MessageView[] {
   );
 }
 
-export function createBridgeTransportStore(): BridgeTransportStore {
+export function createBridgeTransportStore(grace = createConnectionGrace()): BridgeTransportStore {
   let state = initialState();
   let messageCacheOrder: string[] = [];
+  let previousSession: BridgeSessionPayload | null = null;
+  let reading: { conversationId: string; messageId: string; pixelOffset: number } | undefined;
   let activeConversationId: string | null = null;
   let messageProjectionEpoch = 0;
   const listeners = new Set<TransportListener>();
 
+  let established = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   const publish = (patch: Partial<BridgeTransportState>, changes?: readonly StateChange[]) => {
     state = { ...state, ...patch };
+    if (patch.liveFreshness) {
+      clearTimeout(expiry);
+      const live = patch.liveFreshness;
+      if (live.status === 'current' && live.expires_at) {
+        expiry = setTimeout(() => {
+          if (state.liveFreshness === live) publish({ liveFreshness: { ...live, status: 'delayed' } });
+        }, Math.min(2147483647, Math.max(0, Date.parse(live.expires_at) - Date.now())));
+      }
+    }
+    if (state.viewRevision === null || state.protocolError?.fatal) { established = false; grace.dispose(); }
+    else if (state.connection !== 'connected') grace.observe(false, true);
+    else if (state.readModelState === 'realtime' && state.agent) {
+      const lost = state.agent.status !== 'connected' || state.catchupFreshness?.reason === 'extension_offline';
+      if (!lost) established = true;
+      grace.observe(!lost, established || grace.getSnapshot() !== 'connected');
+    } else if (!state.reconnectGrace) grace.dispose();
     listeners.forEach((listener) => listener(changes));
   };
+
+  grace.subscribe(() => {
+    if (grace.getSnapshot() === 'interrupted' && state.reconnectGrace) publish({ reconnectGrace: undefined });
+  });
 
   const assertAccount = (accountId: string) => {
     if (state.creatorAccountId !== accountId) {
       throw new Error('Message account conflicts with the active Bridge binding');
     }
   };
+
+  const conversationOf = (conversationId: string) => state.window?.selected?.conversation_id === conversationId
+    ? state.window.selected : state.conversations.find(item => item.conversation_id === conversationId);
+
+  const placeIn = (conversationId: string) => reading?.conversationId === conversationId
+    ? { messageId: reading.messageId, pixelOffset: reading.pixelOffset } : undefined;
 
   const messageLimit = (conversationId: string) =>
     DEFAULT_MESSAGE_PAGE_SIZE *
@@ -317,7 +349,7 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     publish({ messagePages: pages });
   };
 
-  return {
+  const store: BridgeTransportStore = {
     getState: () => state,
     subscribe(listener) {
       listeners.add(listener);
@@ -325,8 +357,11 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     bindAccount(accountId) {
       if (state.creatorAccountId !== accountId) {
+        clearTimeout(expiry);
         state = initialState();
+        previousSession = null;
         messageCacheOrder = [];
+        reading = undefined;
         activeConversationId = null;
         messageProjectionEpoch += 1;
       }
@@ -341,8 +376,22 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     acceptSession(session) {
       assertAccount(session.creator_account_id);
+      // The same page and sign-in keeps what it shows until the next snapshot.
+      const returning = session.binding === previousSession?.binding
+        && session.bridge_session_id === previousSession?.bridge_session_id;
+      previousSession = session;
+      if (session.binding) {
+        messageProjectionEpoch += 1;
+        if (!returning) messageCacheOrder = [];
+      }
       publish({
+        ...(session.binding && !returning && { ...initialState(), creatorAccountId: session.creator_account_id,
+          dataRevision: undefined, window: undefined, reconnectGrace: undefined,
+          storage: undefined, publications: undefined }),
+        ...(session.binding && { bindingRevision: (state.bindingRevision ?? 0) + 1 }),
         session,
+        sessionRevision: (state.sessionRevision ?? 0) + 1,
+        companion: null,
         catchupFreshness: null,
         agent: null,
         connection: 'connected',
@@ -352,6 +401,9 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     applySnapshot(snapshot) {
       assertAccount(snapshot.creator_account_id);
+      const window = snapshot.window;
+      if (snapshot.conversations.length > 50 || window && (window.total < snapshot.conversations.length
+        || window.unread > window.total)) return false;
       if (!validConversations(snapshot.conversations)) return false;
 
       const coverage = { ...snapshot.coverage };
@@ -361,20 +413,35 @@ export function createBridgeTransportStore(): BridgeTransportStore {
       const conversations = snapshot.conversations.map(cloneConversation);
       const conversationIds = new Set(conversations.map(({ conversation_id }) => conversation_id));
       const messagePages: Record<string, ConversationMessageState> = {};
-      const sameProjectionActivation =
-        state.viewRevision === snapshot.view_revision &&
-        state.projection.projected_revision === projection.projected_revision;
+      if (window?.selected) conversationIds.add(window.selected.conversation_id);
+      const sameProjectionActivation = window
+        ? window.generation !== null && window.generation === state.window?.generation
+        : state.viewRevision === snapshot.view_revision && state.projection.projected_revision === projection.projected_revision;
 
       if (!sameProjectionActivation) messageProjectionEpoch += 1;
 
       for (const [conversationId, page] of Object.entries(state.messagePages)) {
+        if (!conversationIds.has(conversationId)) continue;
         if (
           sameProjectionActivation &&
-          conversationIds.has(conversationId) &&
-          page.projection?.projected_revision === projection.projected_revision
+          (page.projection?.projected_revision === projection.projected_revision ||
+            (page.status === 'loading' && page.projection === null &&
+              state.projection.projected_revision === projection.projected_revision))
         ) {
           messagePages[conversationId] = page;
+        } else if (conversationId === activeConversationId) {
+          // The open conversation stays on screen, marked by a null projection, until its replacement or the limit.
+          const { items } = page;
+          messagePages[conversationId] = { ...page, projection: null, projectionGeneration: null, status: 'idle', error: null,
+            reading: placeIn(conversationId) };
+          if (page.projection && items.length) setTimeout(() => {
+            const kept = state.messagePages[conversationId];
+            if (kept?.items === items && !kept.projection) publishMessagePage(conversationId, { ...kept, items: [] });
+          }, KEPT_MESSAGES_LIMIT_MS);
         }
+      }
+      if (reading && window?.generation && conversationIds.has(reading.conversationId) && !messagePages[reading.conversationId]) {
+        messagePages[reading.conversationId] = { ...emptyMessagePage(), reading: placeIn(reading.conversationId) };
       }
       messageCacheOrder = messageCacheOrder.filter((id) => id in messagePages);
 
@@ -389,6 +456,8 @@ export function createBridgeTransportStore(): BridgeTransportStore {
         snapshotProgress: progress(coverage),
         messagePages,
         viewRevision: snapshot.view_revision,
+        window,
+        dataRevision: window?.revision ?? snapshot.view_revision,
         readModelState: 'realtime',
       });
       return true;
@@ -404,180 +473,59 @@ export function createBridgeTransportStore(): BridgeTransportStore {
         delta.view_revision !== currentRevision + 1
       ) return 'gap';
 
-      const conversations = state.conversations.map(cloneConversation);
-      let analytics = state.analytics ? cloneAnalytics(state.analytics) : null;
-      let coverage = { ...state.coverage };
-      let projection = { ...state.projection };
-      let liveFreshness = { ...state.liveFreshness };
-      let catchupFreshness = state.catchupFreshness;
-      const messagePages = { ...state.messagePages };
-      const changedKeys = new Set<string>();
-      let projectionActivationChanged = false;
-
-      for (const change of delta.changes) {
-        if (change.type === 'analytics.replace') {
-          if (changedKeys.has('analytics')) return 'invalid';
-          changedKeys.add('analytics');
-          analytics = cloneAnalytics(change.analytics);
-          continue;
-        }
-        if (change.type === 'coverage.replace') {
-          if (changedKeys.has('coverage')) return 'invalid';
-          changedKeys.add('coverage');
-          coverage = { ...change.coverage };
-          continue;
-        }
-        if (change.type === 'projection.replace') {
-          if (changedKeys.has('projection')) return 'invalid';
-          changedKeys.add('projection');
-          projectionActivationChanged =
-            projection.projected_revision !== change.projection.projected_revision ||
-            projection.projected_at !== change.projection.projected_at;
-          projection = { ...change.projection };
-          continue;
-        }
-        if (change.type === 'catchup_freshness.replace') {
-          if (changedKeys.has('catchup_freshness')) return 'invalid';
-          changedKeys.add('catchup_freshness');
-          catchupFreshness = { ...change.catchup_freshness };
-          continue;
-        }
-        if (change.type === 'live_freshness.replace') {
-          if (changedKeys.has('live_freshness')) return 'invalid';
-          changedKeys.add('live_freshness');
-          liveFreshness = { ...change.live_freshness };
-          continue;
-        }
-
-        const conversationId =
-          change.type === 'conversation.upsert'
-            ? change.conversation.conversation_id
-            : change.conversation_id;
-
-        const index = conversations.findIndex(
-          (conversation) => conversation.conversation_id === conversationId,
-        );
-        if (change.type === 'conversation.delete') {
-          const key = `conversation:${conversationId}`;
-          if (changedKeys.has(key) || index === -1) return 'invalid';
-          changedKeys.add(key);
-          conversations.splice(index, 1);
-          delete messagePages[conversationId];
-          messageCacheOrder = messageCacheOrder.filter((id) => id !== conversationId);
-          continue;
-        }
-
-        if (change.type === 'conversation.upsert') {
-          const key = `conversation:${conversationId}`;
-          if (changedKeys.has(key) || !validConversations([change.conversation])) {
-            return 'invalid';
-          }
-          changedKeys.add(key);
-          const replacement = cloneConversation(change.conversation);
-          if (index === -1) conversations.push(replacement);
-          else conversations[index] = replacement;
-          continue;
-        }
-
-        if (change.type === 'conversation.coverage.replace') {
-          const key = `conversation-coverage:${conversationId}`;
-          if (changedKeys.has(key) || index === -1) return 'invalid';
-          changedKeys.add(key);
-          conversations[index] = {
-            ...conversations[index],
-            coverage: cloneCoverage(change.coverage),
-          };
-          const page = messagePages[conversationId];
-          if (page) {
-            messagePages[conversationId] = {
-              ...page,
-              conversationCoverage: cloneCoverage(change.coverage),
-            };
-          }
-          continue;
-        }
-
-        const messageId =
-          change.type === 'message.tail.delete' ? change.message_id : change.message.message_id;
-        const key = `message-tail:${conversationId}:${messageId}`;
-        if (changedKeys.has(key)) return 'invalid';
-        changedKeys.add(key);
-        const page = messagePages[conversationId];
-        if (!page) continue;
-        if (change.type === 'message.tail.delete') {
-          messagePages[conversationId] = {
-            ...page,
-            items: page.items.filter(({ message_id }) => message_id !== change.message_id),
-          };
-          continue;
-        }
-
-        const prior = page.items.find(({ message_id }) => message_id === change.message.message_id);
-        if (prior && JSON.stringify(prior) !== JSON.stringify(change.message)) return 'invalid';
-        const tail = sortMessages([
-          ...page.items.filter(({ message_id }) => message_id !== change.message.message_id),
-          { ...change.message },
-        ]);
-        const limit = messageLimit(conversationId);
-        messagePages[conversationId] = {
-          ...page,
-          items: tail.slice(-limit),
-          hasOlderStoredItems: page.hasOlderStoredItems || tail.length > limit,
-        };
+      if (delta.changes.every(change => change.type === 'live_freshness.replace' || change.type === 'catchup_freshness.replace')) {
+        if (new Set(delta.changes.map(change => change.type)).size !== delta.changes.length) return 'invalid';
+        const live = delta.changes.find(change => change.type === 'live_freshness.replace');
+        const check = delta.changes.find(change => change.type === 'catchup_freshness.replace');
+        publish({
+          viewRevision: delta.view_revision,
+          liveFreshness: live ? { ...live.live_freshness } : state.liveFreshness,
+          catchupFreshness: check ? { ...check.catchup_freshness } : state.catchupFreshness,
+        }, delta.changes);
+        return 'applied';
       }
-      if (!validConversations(conversations)) return 'invalid';
-      if (projectionActivationChanged) {
-        messageProjectionEpoch += 1;
-        for (const conversationId of Object.keys(messagePages)) delete messagePages[conversationId];
-        messageCacheOrder = [];
-      }
-      publish({
-        conversations,
-        analytics,
-        coverage,
-        projection,
-        liveFreshness,
-        catchupFreshness,
-        snapshotProgress: progress(coverage),
-        messagePages,
-        viewRevision: delta.view_revision,
-        readModelState: 'realtime',
-      }, delta.changes);
-      return 'applied';
+      return 'gap';
     },
-    beginResync() {
+    beginResync(companion) {
+      if (companion) assertAccount(companion.creator_account_id);
       messageProjectionEpoch += 1;
-      publish({ readModelState: 'resyncing' });
+      publish({
+        readModelState: 'resyncing', bindingRevision: state.bindingRevision && state.bindingRevision + 1,
+        ...(companion && { companion: { ...companion } }),
+      });
+    },
+    rememberMessage(conversationId, messageId, pixelOffset = 0) {
+      if (conversationId === activeConversationId) reading = messageId === undefined ? undefined : { conversationId, messageId, pixelOffset };
     },
     setActiveConversation(conversationId) {
+      if (conversationId && conversationId !== reading?.conversationId) reading = undefined;
       activeConversationId = conversationId;
       const pages = { ...state.messagePages };
-      for (const [id, page] of Object.entries(pages)) pages[id] = trimPage(id, page);
+      // A reading place belongs to the open conversation. Any other one opens at its newest message.
+      for (const [id, page] of Object.entries(pages)) {
+        const other = conversationId !== null && id !== conversationId;
+        if (other && page.hasNewerUncachedItems) delete pages[id];
+        else pages[id] = { ...(id === conversationId || page.projection ? trimPage(id, page) : { ...page, items: [] }),
+          ...(other && { reading: undefined }) };
+      }
+      messageCacheOrder = messageCacheOrder.filter(id => id in pages);
       publish({ messagePages: pages });
     },
-    beginMessagePage(conversationId, reset = false) {
-      const conversation = state.conversations.find(
-        (item) => item.conversation_id === conversationId,
-      );
-      const current = reset
-        ? emptyMessagePage(
-            conversation?.coverage,
-          )
-        : state.messagePages[conversationId] ??
-          emptyMessagePage(
-            conversation?.coverage,
-          );
-      publishMessagePage(conversationId, { ...current, status: 'loading', error: null });
+    beginMessagePage(conversationId) {
+      publishMessagePage(conversationId, { ...(state.messagePages[conversationId] ?? emptyMessagePage(conversationOf(conversationId)?.coverage)),
+        status: 'loading', error: null });
       return messageProjectionEpoch;
     },
     applyMessagePage(page, mode = 'replace', expectedProjectionEpoch = undefined) {
       assertAccount(page.creator_account_id);
-      if (!state.conversations.some(({ conversation_id }) => conversation_id === page.conversation_id)) {
+      if (state.window?.selected?.conversation_id !== page.conversation_id &&
+        !state.conversations.some(({ conversation_id }) => conversation_id === page.conversation_id)) {
         return 'invalid';
       }
       if (
         (expectedProjectionEpoch !== undefined &&
           expectedProjectionEpoch !== messageProjectionEpoch) ||
+        (state.window && state.window.generation !== page.projection_generation) ||
         page.projection.projected_revision !== state.projection.projected_revision
       ) {
         return 'stale';
@@ -605,7 +553,10 @@ export function createBridgeTransportStore(): BridgeTransportStore {
       }
       for (const item of page.items) merged.set(item.message_id, { ...item });
       let items = sortMessages([...merged.values()]);
-      let hasNewerUncachedItems = current?.hasNewerUncachedItems ?? false;
+      const place = mode === 'replace' ? placeIn(page.conversation_id) : undefined;
+      const newest = conversationOf(page.conversation_id)?.latest_message?.message_id;
+      let hasNewerUncachedItems = mode === 'prepend' ? Boolean(current?.hasNewerUncachedItems)
+        : Boolean(place) && !(newest && merged.has(newest));
       const limit = messageLimit(page.conversation_id);
       if (items.length > limit) {
         if (mode === 'prepend') {
@@ -619,6 +570,7 @@ export function createBridgeTransportStore(): BridgeTransportStore {
       publishMessagePage(page.conversation_id, {
         items,
         olderCursor: page.older_cursor,
+        reading: place,
         hasOlderStoredItems: page.has_older_stored_items,
         hasNewerUncachedItems,
         conversationCoverage: { ...page.conversation_coverage },
@@ -633,15 +585,18 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     failMessagePage(conversationId, detail) {
       const current = state.messagePages[conversationId] ?? emptyMessagePage();
-      publishMessagePage(conversationId, { ...current, status: 'error', error: detail });
+      publishMessagePage(conversationId, { ...current, items: current.projection ? current.items : [], status: 'error', error: detail });
     },
     clearMessagePage(conversationId) {
+      if (reading?.conversationId === conversationId) reading = undefined;
       messageCacheOrder = messageCacheOrder.filter((id) => id !== conversationId);
       const pages = { ...state.messagePages };
       delete pages[conversationId];
       publish({ messagePages: pages });
     },
     clearMessageCache() {
+      reading = undefined;
+      messageProjectionEpoch += 1;
       messageCacheOrder = [];
       publish({ messagePages: {} });
     },
@@ -669,24 +624,22 @@ export function createBridgeTransportStore(): BridgeTransportStore {
     },
     setSystem(system) {
       assertAccount(system.creator_account_id);
-      publish({ system: { ...system } });
+      publish({ system: { ...system }, ...(system.storage && { storage: system.storage }), ...(system.publications && { publications: system.publications }) });
     },
     setCompanion(companion) {
       assertAccount(companion.creator_account_id);
       publish({ companion: { ...companion } });
     },
     setProtocolError(error) {
+      if (error.fatal && ['unauthorized', 'wrong_role', 'identity_conflict'].includes(error.code)) store.reset();
       publish({
         protocolError: { ...error },
         connection: error.fatal ? 'error' : state.connection,
       });
     },
-    endReconnectGrace() {
-      if (state.reconnectGrace) publish({ reconnectGrace: undefined });
-    },
     markDisconnected(holdStatus = false) {
       publish({
-        reconnectGrace: holdStatus ? state.reconnectGrace ?? {
+        reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? state.reconnectGrace ?? {
           agent: state.agent, catchupFreshness: state.catchupFreshness,
         } : undefined,
         connection: 'disconnected',
@@ -707,13 +660,19 @@ export function createBridgeTransportStore(): BridgeTransportStore {
       });
     },
     reset() {
+      previousSession = null;
+      clearTimeout(expiry);
+      established = false;
+      grace.dispose();
       state = initialState();
       messageCacheOrder = [];
+      reading = undefined;
       activeConversationId = null;
       messageProjectionEpoch += 1;
       listeners.forEach((listener) => listener());
     },
   };
+  return store;
 }
 
-export const bridgeTransportStore = createBridgeTransportStore();
+export const bridgeTransportStore = createBridgeTransportStore(connectionGrace);

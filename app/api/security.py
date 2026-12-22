@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request
 from starlette.requests import HTTPConnection
@@ -87,8 +89,20 @@ def _invalid_session_policy(request: HTTPConnection, detail: str) -> RuntimePoli
     raise HTTPException(status_code=401, detail=detail)
 
 
+_BOOT = uuid4().hex
+
+
+def bridge_binding(identity: AuthContext) -> str:
+    fields = (_BOOT, identity.session_id, identity.principal_id, identity.role, identity.creator_account_id)
+    return _BOOT + "." + hashlib.sha256(repr(fields).encode()).hexdigest()
+
+
 def get_runtime_policy(request: Request) -> RuntimePolicy:
-    return connection_runtime_policy(request)
+    policy = connection_runtime_policy(request)
+    marker = request.headers.get("X-Bridge-Binding")
+    if marker is not None and (not policy.identity or marker != bridge_binding(policy.identity)):
+        raise HTTPException(401, "Session changed")
+    return policy
 
 
 def connection_runtime_policy(request: HTTPConnection) -> RuntimePolicy:

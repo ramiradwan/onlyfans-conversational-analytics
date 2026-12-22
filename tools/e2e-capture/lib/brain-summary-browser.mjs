@@ -8,7 +8,8 @@ function normalizeSummary(snapshot, agent) {
   const totalMessages = snapshot.analytics.total_messages;
   return {
     viewRevision: snapshot.view_revision,
-    conversationCount: snapshot.conversations.length,
+    readRevision: snapshot.window.revision,
+    conversationCount: snapshot.window.total,
     messageCount: totalMessages.value,
     analyticsBasis: totalMessages.basis,
     analytics: snapshot.analytics,

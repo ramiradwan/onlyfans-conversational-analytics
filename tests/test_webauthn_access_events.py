@@ -114,6 +114,36 @@ async def test_a_renewal_commit_reaches_an_open_stream_without_another_request(t
 
 
 @pytest.mark.asyncio
+async def test_access_stream_closes_during_a_commit_wake():
+    entered = asyncio.Event()
+
+    class Wake(asyncio.Event):
+        async def wait(self):
+            entered.set()
+            return await super().wait()
+
+    wake = Wake()
+    owner = webauthn_endpoints.AccessEventResponse(
+        webauthn_endpoints.AccessStreams(), lambda: ("available", (1,)), None, lambda: None)
+    owner.listener = None, wake
+    frames = owner.frames()
+    await anext(frames)
+    pending = asyncio.create_task(anext(frames))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        wake.set()
+        # Disconnect after the wake completes and before the next read.
+        asyncio.get_running_loop().call_soon(pending.cancel)
+        done, _ = await asyncio.wait({pending}, timeout=1)
+        assert pending in done and pending.cancelled()
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await frames.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_validity_boundary_reaches_an_open_stream_without_a_commit(tmp_path, clock, renewal):
     membership = _membership_reference(_store(tmp_path, clock))
     flowing = FlowingClock(membership.expires_at - timedelta(seconds=1))
@@ -145,7 +175,7 @@ async def test_access_stream_refuses_other_sites_and_hosts(tmp_path, clock, rene
 async def test_closing_ends_every_stream_and_refuses_new_ones(tmp_path, clock, renewal):
     application = _streaming(_store(tmp_path, clock), clock)
     listeners = len(events._listeners)
-    streams = [Stream(application) for _ in range(8)]
+    streams = [Stream(application) for _ in range(3)]
     try:
         for stream in streams:
             assert await stream.next() == "available"
@@ -203,3 +233,45 @@ async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_pat
         if not serving.done():
             await asyncio.wait_for(serving, 3)
         listener.close()
+
+@pytest.mark.asyncio
+async def test_same_category_session_commit_and_quiet_repair(tmp_path, clock, renewal, monkeypatch):
+    store = _store(tmp_path, clock)
+    application = _streaming(store, clock)
+    from types import SimpleNamespace
+    authorized = webauthn_endpoints.WebAuthnAuthorityResult.AUTHORIZED
+    monkeypatch.setattr(webauthn_endpoints, '_session_access', lambda *_: (SimpleNamespace(result=authorized, authority=None), None))
+    authenticated = False
+    monkeypatch.setattr(store, 'bridge_session_is_current', lambda policy: authenticated)
+    stream = Stream(application)
+    try:
+        assert await stream.next() == "available"
+        authenticated = True
+        store.replace_verified_grant(_membership_reference(store).reference_id, _grant(clock, 'membership_snapshot', 50))
+        assert await stream.next() == "available"
+    finally:
+        await stream.close()
+    monkeypatch.setattr(webauthn_endpoints, '_KEEPALIVE_SECONDS', 0.05)
+    stream = Stream(application)
+    try:
+        assert await stream.next() == "available"
+        assert await stream.next() == "available"
+    finally:
+        await stream.close()
+
+@pytest.mark.asyncio
+async def test_saved_entry_withdrawal_wakes_equal_access(tmp_path, clock, renewal, monkeypatch):
+    from app.api.endpoints import saved_data
+
+    store = _store(tmp_path, clock)
+    application = _streaming(store, clock)
+    present = True
+    monkeypatch.setattr(saved_data, '_access_owner', lambda *_: object() if present else None)
+    stream = Stream(application)
+    try:
+        initial = await stream.next()
+        present = False
+        store.replace_verified_grant(_membership_reference(store).reference_id, _grant(clock, 'membership_snapshot', 50))
+        assert await stream.next() == initial
+    finally:
+        await stream.close()

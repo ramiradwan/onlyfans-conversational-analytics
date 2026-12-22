@@ -54,7 +54,7 @@ const browserTaskCases = [
   ['task_completed', 'Continue in the desktop app', 'This step is done.', desktop],
   ['task_expired', 'Continue in the desktop app', 'This step expired.', desktop],
   ['task_changed', 'Continue in the desktop app', 'Setup moved on.', desktop],
-  ['service_unavailable', 'Browser access', 'The app can’t confirm this step. Continue setup in the desktop app.', desktop],
+  ['service_unavailable', 'Browser access', 'Check setup in the desktop app.', desktop],
   ['service_unavailable', 'Continue in the desktop app', 'This step couldn’t finish.', desktop, payload, 'invariant_failed'],
   ['service_unavailable', 'Continue in the desktop app', 'This page can’t continue setup.', desktop, payload, 'authorization_refused'],
 ];
@@ -373,7 +373,7 @@ describe('scoped browser helper', () => {
     }
     renderBrowserTask(document, { state: 'service_unavailable' });
     expect(document.getElementById('desktop-return').hidden).toBe(true);
-    expect(document.getElementById('task-status').textContent).toBe('The app can’t connect right now. Open the desktop app to continue setup.');
+    expect(document.getElementById('task-status').textContent).toBe('Can’t connect. Reopen setup in the desktop app.');
   });
   it.each(['session', 'payload'])('recovers an initial %s read before attaching to the browser', async stage => {
     vi.useFakeTimers();

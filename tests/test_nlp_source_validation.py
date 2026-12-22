@@ -191,14 +191,16 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
         before_epoch = db.execute('SELECT value FROM generation_content_epoch').fetchone()[0]
     upgraded = ProjectionsDatabase(path)
     jobs = {row[:2] for row in before['nlp_jobs']}
+    progress = dict(progress_epoch=0, progress_total=0, progress_assessed=0,
+                    progress_partial=0, progress_unreadable=0, progress_unknown=0)
     assert content(upgraded) == {
-        'nlp_accounts': before['nlp_accounts'],
-        'nlp_sources': [(*row, int(row[:2] in jobs), None) for row in before['nlp_sources']],
+        'nlp_accounts': [{**row, **progress} for row in before['nlp_accounts']],
+        'nlp_sources': [(*row, int(row[:2] in jobs), None, None) for row in before['nlp_sources']],
         'nlp_jobs': [(*row, None, None) for row in before['nlp_jobs']],
     }
     with upgraded.read() as db:
         names = {row[1] for row in db.execute('PRAGMA table_info(nlp_accounts)')}
-        assert names == set(before['nlp_accounts'][0])
+        assert names == set(before['nlp_accounts'][0]) | progress.keys()
         after_stamp = content_stamp(db)
     assert after_stamp is not None and after_stamp[:2] == before_identity
     assert after_stamp[3] == before_epoch

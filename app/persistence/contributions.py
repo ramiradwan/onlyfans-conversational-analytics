@@ -802,9 +802,9 @@ class ContributionRepository:
 
 def retire_scope(connection, account_id, scope_kind, scope_key):
     """Erase content in the source-deletion transaction, including stale locators."""
-    if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
+    if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
-    durable = connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone()
+    durable = connection.execute("PRAGMA main.table_info(knowledge_seals)").fetchone()
     if scope_kind == 'account':
         if connection.execute("SELECT 1 FROM sqlite_master WHERE name='findings_selections'").fetchone():
             remove_in(connection, account_id)

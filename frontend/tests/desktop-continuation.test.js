@@ -477,3 +477,15 @@ it('opens the dashboard after current readiness supersedes an old action refusal
   publish(ready(), { error: 'operation_expired', failedAction: 'browser.pair' });
   expect(replace).toHaveBeenCalledExactlyOnceWith('/');
 });
+
+it('checks for a missing browser again without another click', async () => {
+  vi.useFakeTimers();
+  try {
+    const invoke = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.stubGlobal('__TAURI__', { core: { invoke } });
+    publish({ ...ready(), reason: 'chrome_unavailable', local_ready: false, next_task: 'browser-access' });
+    await vi.advanceTimersByTimeAsync(15001);
+    expect(invoke.mock.calls.filter(([name]) => name === 'desktop_chrome_available')).toHaveLength(2);
+    expect(owners.client.launchBrowser).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});

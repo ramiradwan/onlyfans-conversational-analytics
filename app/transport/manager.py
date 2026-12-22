@@ -20,6 +20,7 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import settings
+from app.core.readiness import listeners as readiness_listeners
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import BRAIN_TO_AGENT_ADAPTER, BRAIN_TO_BRIDGE_ADAPTER
 from app.services.agent_configuration import (
@@ -31,8 +32,10 @@ from app.services.command_execution import (
     CommandRecord,
     CommandService,
 )
+from app.persistence.database import LocalSQLite
 from app.persistence.auth import SQLiteAuthenticationStore
-from app.persistence.history import IngestResult, InvariantViolation, StreamKey
+from app.persistence.companion_pairing import CompanionPairingPersistence, PAIRING_RESOURCE
+from app.persistence.history import IngestResult, InvariantViolation, ProjectionCursorStale, ProjectionReplayPending, StreamKey
 from app.persistence.catchup import CatchupPolicy
 from app.persistence.catchup_events import subscribe_authority_changes
 from app.provisioning.events import events
@@ -58,7 +61,6 @@ HEARTBEAT_INTERVAL_SECONDS = settings.agent_heartbeat_interval_seconds
 LEASE_TIMEOUT_SECONDS = settings.agent_lease_timeout_seconds
 LEASE_EXPIRED_CLOSE_CODE = 4001
 PRESENCE_TTL_SECONDS = 120
-STATE_DELTA_FLUSH_SECONDS = 0.1
 
 
 def utc_now() -> datetime:
@@ -84,7 +86,7 @@ def _guard_agent_write(operation):
 
 @lru_cache(maxsize=4)
 def _authentication_store(path: str) -> SQLiteAuthenticationStore:
-    """Open one authentication store per path; opening it runs its migrations."""
+    """Open one validated authentication store per path."""
 
     return SQLiteAuthenticationStore(Path(path))
 
@@ -94,7 +96,8 @@ def authorized_account_ids() -> frozenset[str]:
 
     try:
         store = _authentication_store(str(settings.auth_database_path))
-        accounts = eligible_accounts(store, now=utc_now())
+        with store.database.shared_reads():
+            accounts = eligible_accounts(store, now=utc_now())
     except (OSError, ValueError, sqlite3.Error):
         return frozenset()
     return frozenset(account.creator_account_id for account in accounts)
@@ -116,6 +119,30 @@ class AgentLease:
     status: Literal["connected", "stale", "disconnected"] = "connected"
 
 
+class ProgressStream:
+    """Keep the latest authorized sample and flush stage changes immediately."""
+
+    def __init__(self, read, deliver, *, clock=None):
+        self.read, self.deliver = read, deliver
+        self.clock = clock or asyncio.get_running_loop().time
+        self.sequence, self.due, self.stage, self.last = 0, 0, None, None
+        self.repair = False
+
+    async def publish(self, stage, *, repair=False):
+        self.repair |= repair
+        remaining = self.due - self.clock()
+        if self.sequence and stage == self.stage and remaining > 0:
+            return remaining
+        sample = await asyncio.to_thread(self.read)
+        changed = stage != self.stage and sample["status"] == "current"
+        self.stage, self.due = stage, self.clock() + 1
+        if self.repair or sample != self.last or changed:
+            self.sequence += 1
+            self.last, self.repair = sample, False
+            await self.deliver(dict(sample, sequence=self.sequence, sampled_at=utc_now().isoformat()))
+        return None
+
+
 @dataclass(slots=True)
 class BridgeBinding:
     websocket: WebSocket
@@ -125,8 +152,20 @@ class BridgeBinding:
     bridge_session_id: UUID
     capabilities: tuple[str, ...] = ()
     view_revision: int | None = None
+    data_revision: int | None = None
+    window: dict = field(default_factory=dict)
     parent_session_id: str | None = None
     ended: bool = False
+    pairing_revision: int | None = None
+    marker: str | None = None
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=16))
+    sender: asyncio.Task | None = None
+    startup: Any = None
+    refresh_system: Any = None
+    queue_system_repair: Any = None
+    report: ProgressStream | None = None
+    model: ProgressStream | None = None
+    watching: asyncio.Task | None = None
 
 
 ADVERTISED_TASK_PURPOSES = frozenset({"browser.access", "browser.identity", "browser.history-permission"})
@@ -218,14 +257,12 @@ class InMemoryTransportManager:
         self.projection_database = repositories.projection_database
         self._agent_command_lock = asyncio.Lock()
         self._sweeper_task: asyncio.Task[None] | None = None
-        self._state_delta_queues: dict[str, list[dict[str, Any]]] = {}
-        self._state_delta_tasks: dict[str, asyncio.Task[None]] = {}
         self._projection_tasks: dict[
             str, asyncio.Task[dict[str, Any] | None]
         ] = {}
         self._projection_pending_accounts: set[str] = set()
         self._onboarding_progress = onboarding_progress
-        self._companion_revisions: dict[str, tuple[int, datetime]] = {}
+        self._pairing_wake = asyncio.Event()
         self._companion_tasks: set[asyncio.Task[None]] = set()
         # Authenticated extension sessions that accept session controls, by account.
         self._browser_sessions: dict[str, dict[int, BrowserSession]] = {}
@@ -631,10 +668,16 @@ class InMemoryTransportManager:
         if self._sweeper_task is None or self._sweeper_task.done():
             self._sweeper_task = asyncio.create_task(self._sweep(), name="agent-transport-expiry")
         pending_accounts = await asyncio.to_thread(self.projection.pending_accounts)
-        for account_id in pending_accounts:
+        indexing = await asyncio.to_thread(self.projection.pending_inbox_accounts)
+        for account_id in dict.fromkeys(pending_accounts + indexing):
             self.schedule_projection(account_id)
 
     async def stop(self) -> None:
+        for connection_id in tuple(self.bridges):
+            await self.disconnect_bridge(connection_id)
+        for watcher in self._companion_tasks:
+            watcher.cancel()
+        await asyncio.gather(*self._companion_tasks, return_exceptions=True)
         if self._onboarding_progress is not None:
             try:
                 await self._onboarding_progress.stop()
@@ -666,7 +709,7 @@ class InMemoryTransportManager:
         self._catchup_states.clear()
         self._agent_pairing_grants.clear()
         self._agent_config_grants.clear()
-        self._companion_revisions.clear()
+        self._pairing_wake = asyncio.Event()
         for sessions in self._browser_sessions.values():
             for session in sessions.values():
                 for entry in session.tasks.values():
@@ -682,15 +725,6 @@ class InMemoryTransportManager:
         self.history.reset()
         self.commands.reset()
         self.config_authority.reset()
-        for task in self._state_delta_tasks.values():
-            if not task.done():
-                if task.get_loop().is_closed():
-                    task._log_destroy_pending = False
-                    task.get_coro().close()
-                else:
-                    task.cancel()
-        self._state_delta_tasks.clear()
-        self._state_delta_queues.clear()
         for task in self._projection_tasks.values():
             if not task.done():
                 task.cancel()
@@ -795,11 +829,8 @@ class InMemoryTransportManager:
         self, lease: AgentLease, record, *, echoed_revision: str | None,
     ) -> None:
         """Report validated configuration evidence for the current companion session."""
-        coordinator = self._onboarding_progress
         authority = getattr(lease.websocket, "authority", None)
-        reconcile = getattr(coordinator, "reconcile", None)
-        record_initial = getattr(authority, "record_initial_configuration", None)
-        if authority is None or (record_initial is None and reconcile is None):
+        if not hasattr(authority, "record_initial_configuration"):
             return
         session = authority.binding
         if (
@@ -815,22 +846,18 @@ class InMemoryTransportManager:
             and record.last_failure is None
             and self.is_current_fence(lease)
         )
-        # Local setup can finish as soon as this specific companion confirms
-        # its configuration, including when hosted progress reporting is off.
-        if current and record_initial is not None:
-            try:
-                if await asyncio.to_thread(record_initial):
-                    events.publish()
-            except CompanionSessionError:
-                return
-        if reconcile is None:
+        if not current:
             return
+
+        def still_current():
+            latest = self.config_authority.repository.installation(lease.creator_account_id, lease.agent_installation_id)
+            return latest == record and self.is_current_fence(lease)
+
         try:
-            await asyncio.to_thread(
-                reconcile, session=authority.binding, current_configuration=current
-            )
-        except Exception:
-            pass
+            if await asyncio.to_thread(authority.record_initial_configuration, still_current):
+                events.publish()
+        except CompanionSessionError:
+            return
 
     async def bind_bridge(
         self,
@@ -852,7 +879,31 @@ class InMemoryTransportManager:
             parent_session_id=parent_session_id,
         )
         self.bridges[binding.connection_id] = binding
+        if "bridge.lifetime" in capabilities:
+            binding.sender = asyncio.create_task(self._send_frames(binding))
         return binding
+
+    async def _send_frames(self, binding):
+        socket = binding.websocket
+        try:
+            while True:
+                frames = [await binding.queue.get()]
+                async with asyncio.timeout(3):
+                    guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
+                    if guard and not await asyncio.to_thread(guard):
+                        raise AuthorizationError("Session changed")
+                    # One session check covers the frames queued while it ran.
+                    frames += [binding.queue.get_nowait() for _ in range(binding.queue.qsize())]
+                    for frame, cut in frames:
+                        if callable(cut):
+                            if not await asyncio.to_thread(cut):
+                                continue
+                        elif cut and (cut[0] is None or cut[0] != self.canonical_database.projection_deletion_mark(
+                                binding.creator_account_id)):
+                            return await self.end_desktop_session(binding, 1012)
+                        await socket.send_text(frame)
+        except Exception:
+            await self.end_desktop_session(binding, 1013)
 
     async def disconnect_agent(self, connection_id: UUID) -> None:
         should_broadcast = False
@@ -869,12 +920,15 @@ class InMemoryTransportManager:
             await self.broadcast_agent_state(lease.creator_account_id)
             await self.broadcast_catchup(lease.creator_account_id)
 
-    async def end_desktop_session(self, binding: BridgeBinding) -> None:
+    async def end_desktop_session(self, binding: BridgeBinding, code: int = 1008) -> None:
         if binding.ended:
             return
         binding.ended = True
+        await self.disconnect_bridge(binding.connection_id)
         try:
             async with asyncio.timeout(2):
+                if code != 1008:
+                    return await binding.websocket.close(code=code, reason="Rebind")
                 try:
                     await self.send_bridge(binding.websocket, "protocol.error", {
                         "code": "unauthorized", "related_message_id": None, "retryable": False,
@@ -884,30 +938,21 @@ class InMemoryTransportManager:
                     await binding.websocket.close(code=1008, reason="unauthorized")
         except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
             pass
-        finally:
-            await self.disconnect_bridge(binding.connection_id)
 
     async def disconnect_bridge(self, connection_id: UUID) -> None:
         binding = self.bridges.pop(connection_id, None)
         if binding is None:
             return
+        if binding.watching and binding.watching is not asyncio.current_task():
+            binding.watching.cancel()
+        if binding.sender and binding.sender is not asyncio.current_task():
+            binding.sender.cancel()
         has_account_bridge = any(
             candidate.creator_account_id == binding.creator_account_id
             for candidate in self.bridges.values()
         )
         if not has_account_bridge:
-            self._state_delta_queues.pop(binding.creator_account_id, None)
-            task = self._state_delta_tasks.pop(binding.creator_account_id, None)
-            if task is not None and not task.done():
-                if task.get_loop().is_closed():
-                    task._log_destroy_pending = False
-                    task.get_coro().close()
-                else:
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+            self._pairing_wake.set()
 
     def is_current_fence(self, lease: AgentLease) -> bool:
         return self.active_agents.get(lease.creator_account_id) is lease and lease.status != "disconnected"
@@ -940,21 +985,47 @@ class InMemoryTransportManager:
         return self.history.commit_delta(self.stream_key(lease), payload)
 
     async def _run_projection_worker(self, account_id: str) -> dict[str, Any] | None:
-        latest: dict[str, Any] | None = None
+        latest = None
         while True:
             self._projection_pending_accounts.discard(account_id)
-            snapshot = await asyncio.to_thread(self.projection.catch_up, account_id)
-            if snapshot is None:
+            activation = await asyncio.to_thread(self.projection.catch_up, account_id)
+            indexed = False
+            while await asyncio.to_thread(self.projection.inbox_index_pending, account_id):
+                await asyncio.to_thread(self.projection.index_inbox_slice, account_id)
+                indexed = True
                 if account_id in self._projection_pending_accounts:
-                    continue
+                    break
+            if activation or indexed:
+                latest = activation or latest
+                for binding in tuple(self.bridges.values()):
+                    if binding.creator_account_id != account_id:
+                        continue
+                    try:
+                        await self.send_snapshot(binding)
+                    except AuthorizationError:
+                        await self.end_desktop_session(binding)
+                    except Exception:
+                        await self.end_desktop_session(binding, 1013)
+                await self.broadcast_system_state(account_id)
+            if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
-            latest = snapshot
-            await self._broadcast_bridge(account_id, "state.snapshot", snapshot)
-            # The newly activated generation makes readiness recover; system.state
-            # is otherwise a bind-only one-shot, so without this the Bridge keeps
-            # rendering the freshly delivered data under a stale "unavailable" /
-            # "degraded" readiness that never corrects itself.
-            await self.broadcast_system_state(account_id)
+
+    async def send_snapshot(self, binding, correlation_id=None):
+        account = binding.creator_account_id
+        position = binding.window
+        mark = self.canonical_database.projection_deletion_mark(account)
+        try:
+            payload = await asyncio.to_thread(self.projection.window_snapshot, account, **position)
+        except (ProjectionCursorStale, ProjectionReplayPending):
+            payload = None
+        if mark is None or payload is None:
+            self.schedule_projection(account)
+            return
+        if binding.window is not position or self.bridges.get(binding.connection_id) is not binding:
+            return
+        if binding.data_revision is not None and payload["view_revision"] < binding.data_revision:
+            return
+        await self.send_bridge(binding.websocket, "state.snapshot", payload, correlation_id=correlation_id, mark=mark)
 
     def schedule_projection(
         self, account_id: str
@@ -1083,7 +1154,7 @@ class InMemoryTransportManager:
         applied_revision: str | None,
         now: datetime | None = None,
     ) -> None:
-        with agent_authorization(lease.websocket):
+        with agent_authorization(lease.websocket), self.canonical_database.shared_reads():
             if not self.is_current_fence(lease):
                 raise AuthorizationError("Agent connection is no longer current")
             lease.last_heartbeat_at = now or utc_now()
@@ -1159,8 +1230,9 @@ class InMemoryTransportManager:
         return True
 
     async def expire(self, now: datetime) -> None:
-        self.commands.expire(now)
-        self.catchup.expire(now=now)
+        with self.canonical_database.shared_reads():
+            self.commands.expire(now)
+            self.catchup.expire(now=now)
         expired_leases: list[tuple[str, AgentLease]] = []
         for account_id, lease in list(self.active_agents.items()):
             age = (now - lease.last_heartbeat_at).total_seconds()
@@ -1216,8 +1288,11 @@ class InMemoryTransportManager:
         """Return Agent state for one bound account."""
 
         lease = self.active_agents.get(account_id)
-        history_settings = self.history.history_settings(account_id)
-        required_config_revision = self.optional_required_config_revision(account_id)
+        with self.canonical_database.shared_reads():
+            history_settings = self.history.history_settings(account_id)
+            required_config_revision = self.optional_required_config_revision(account_id)
+            if lease is not None and required_config_revision is not None:
+                config_record = self.config_authority.installation(account_id, lease.agent_installation_id)
         if lease is None or required_config_revision is None:
             return {
                 "creator_account_id": account_id,
@@ -1236,9 +1311,6 @@ class InMemoryTransportManager:
                 ),
                 "browser": self.browser_surface(account_id),
             }
-        config_record = self.config_authority.installation(
-            account_id, lease.agent_installation_id
-        )
         connected = lease.status != "disconnected"
         config_drift = (
             config_record.applied_config_revision
@@ -1298,9 +1370,6 @@ class InMemoryTransportManager:
             },
         }
 
-    def state_snapshot_payload(self, account_id: str) -> dict[str, Any]:
-        return self.projection.snapshot(account_id)
-
     def capture_state_report(self, request):
         lease = self._catchup_rpc_lease(request)
         with agent_authorization(lease.websocket):
@@ -1325,18 +1394,27 @@ class InMemoryTransportManager:
         return lease
 
     async def broadcast_catchup(self, account_id, *, now=None):
-        interested = any(b.creator_account_id == account_id and "state.catchup_freshness" in b.capabilities
-                         for b in self.bridges.values())
-        if not interested and not self.catchup.supported(account_id):
+        readers = [b for b in self.bridges.values() if b.creator_account_id == account_id]
+        if not readers:
+            self._catchup_states.pop(account_id, None)
             return
-        value = self.catchup.state(account_id, now=now or utc_now())
-        signature = json.dumps({k: v for k, v in value.items() if k != "evaluated_at"}, sort_keys=True)
-        previous = self._catchup_states.get(account_id)
+        if not any("state.catchup_freshness" in b.capabilities for b in readers) and not self.catchup.supported(account_id):
+            return
+        now = now or utc_now()
+        with self.canonical_database.update_connections():
+            authority = self.projection._projection_authority(account_id)
+            value = self.catchup.state(account_id, now=now)
+            live = self.history.live_freshness(account_id, now, catchup=value)
+            signature = json.dumps([live, {k: v for k, v in value.items() if k != "evaluated_at"}], sort_keys=True)
+            previous = self._catchup_states.get(account_id)
+            if previous == signature:
+                return
+            generation = self.projection._active_generation(account_id, authority[1])
+            if (self.projection._projection_authority(account_id) != authority
+                    or self.canonical_database.projection_deletion_fenced(account_id)
+                    or self.catchup.state(account_id, now=now) != value):
+                return
         self._catchup_states[account_id] = signature
-        if previous == signature:
-            return
-        live = self.history.live_freshness(account_id)
-        generation = self.projection.active_generation(account_id)
         revision = generation["read_revision"] if generation else 0
         await self._broadcast_bridge(account_id, "state.delta", {
             "creator_account_id": account_id, "view_revision": max(1, revision),
@@ -1345,13 +1423,16 @@ class InMemoryTransportManager:
                 {"type": "catchup_freshness.replace", "catchup_freshness": value},
             ],
         })
-        await self.broadcast_system_state(account_id)
+        await self.broadcast_system_state(account_id, freshness=live)
 
-    def system_state_payload(self, account_id: str) -> dict[str, Any]:
-        coverage = self.history.coverage(account_id)
-        projection = self.projection.state(account_id)
-        freshness = self.history.live_freshness(account_id)
-        history_settings = self.history.history_settings(account_id)
+    def system_state_payload(self, account_id: str, *, freshness=None) -> dict[str, Any]:
+        with self.canonical_database.update_connections():
+            coverage = self.history.coverage(account_id, status_only=True)
+            projection = self.projection.state(account_id)
+            if freshness is None:
+                freshness = self.history.live_freshness(account_id)
+            history_settings = self.history.history_settings(account_id)
+            pending = self.history.account_has_pending_snapshot(account_id)
         configuration_aligned = (
             history_settings["desired_state"] == history_settings["effective_state"]
             and history_settings["required_config_revision"] is not None
@@ -1361,7 +1442,7 @@ class InMemoryTransportManager:
             and int(history_settings["settings_revision"])
             == int(history_settings["effective_settings_revision"])
         )
-        if self.history.account_has_pending_snapshot(account_id):
+        if pending:
             processing_mode = "processing_snapshot"
         elif projection["status"] == "pending":
             processing_mode = "resyncing"
@@ -1416,16 +1497,19 @@ class InMemoryTransportManager:
         payload: dict[str, Any],
         *,
         correlation_id: UUID | str | None = None,
+        mark: int | None = None,
     ) -> dict[str, Any]:
         session_open = getattr(getattr(websocket, "state", None), "desktop_session_is_open", None)
         if message_type != "protocol.error" and session_open is not None and not session_open():
             raise AuthorizationError("The desktop session has ended")
         binding = next((b for b in self.bridges.values() if b.websocket is websocket), None)
-        if (message_type in {"state.snapshot", "state.delta"}
+        if (message_type in {"state.snapshot", "state.delta", "inbox.result"}
                 and self.canonical_database.projection_deletion_fenced(payload["creator_account_id"])):
             return {}
         negotiated = binding is not None and "state.catchup_freshness" in binding.capabilities
         payload = dict(payload)
+        if message_type == "system.state" and binding and binding.startup and "startup" not in payload:
+            payload["startup"] = binding.startup()
         if message_type == "state.snapshot":
             payload.pop("catchup_freshness", None)
             if negotiated:
@@ -1435,13 +1519,16 @@ class InMemoryTransportManager:
                 if negotiated or change["type"] != "catchup_freshness.replace"]
             if not payload["changes"]:
                 return {}
-        if (binding is not None and (negotiated or self.catchup.supported(binding.creator_account_id))
-            and message_type in {"state.snapshot", "state.delta"}):
+        if (binding is not None and message_type in {"state.snapshot", "state.delta"}
+                and (binding.marker or negotiated or self.catchup.supported(binding.creator_account_id))):
+            if message_type == "state.snapshot":
+                binding.data_revision = payload["view_revision"]
             if binding.view_revision is not None:
                 payload["view_revision"] = max(payload["view_revision"], binding.view_revision + 1)
             binding.view_revision = payload["view_revision"]
         return await self._send(
-            websocket, BRAIN_TO_BRIDGE_ADAPTER, message_type, payload, correlation_id=correlation_id
+            websocket, BRAIN_TO_BRIDGE_ADAPTER, message_type, payload, correlation_id=correlation_id, binding=binding,
+            mark=mark,
         )
 
     async def _send(
@@ -1452,6 +1539,8 @@ class InMemoryTransportManager:
         payload: dict[str, Any],
         *,
         correlation_id: UUID | str | None,
+        binding=None,
+        mark: int | None = None,
     ) -> dict[str, Any]:
         document: dict[str, Any] = {
             "type": message_type,
@@ -1465,7 +1554,21 @@ class InMemoryTransportManager:
         exclude = ({"payload": {"catchup_freshness"}}
                    if message_type == "state.snapshot" and "catchup_freshness" not in payload else None)
         serialized = model.model_dump_json(exclude=exclude)
-        await websocket.send_text(serialized)
+        if binding and binding.sender and message_type != "protocol.error":
+            try:
+                cut = None
+                if message_type in {"state.snapshot", "state.delta", "inbox.result"}:
+                    if mark is None:
+                        mark = self.canonical_database.projection_deletion_mark(binding.creator_account_id)
+                    cut = (mark,)
+                if message_type in ("report.progress", "model.progress"):
+                    cut = getattr(websocket.state, message_type.split(".")[0] + "_current")
+                binding.queue.put_nowait((serialized, cut))
+            except asyncio.QueueFull:
+                await self.disconnect_bridge(binding.connection_id)
+                binding.sender = asyncio.create_task(self.end_desktop_session(binding, 1013))
+        else:
+            await websocket.send_text(serialized)
         return json.loads(serialized)
 
     async def broadcast_agent_state(self, account_id: str) -> None:
@@ -1759,79 +1862,209 @@ class InMemoryTransportManager:
         if not entry["ack"].done():
             entry["ack"].set_result("unconfirmed" if notification is not None and notification["notification"] != "changed" else "dispatched")
 
-    def companion_state_payload(self, account_id: str) -> dict[str, Any]:
-        """Return the current companion change notice for one bound account."""
-        revision, changed_at = self._companion_revisions.get(
-            account_id, (0, utc_now())
-        )
-        return {
-            "creator_account_id": account_id,
-            "revision": revision,
-            "changed_at": changed_at.isoformat(),
-        }
+    async def watch_startup(self, binding, read):
+        account, socket = binding.creator_account_id, binding.websocket
+        binding.startup = lambda: dict(binding=binding.marker, **read(account))
+        entry = asyncio.get_running_loop(), asyncio.Event()
 
-    def notify_companion_changed(
-        self, account_id: str, *, delay_seconds: float = 0.0
-    ) -> None:
-        """Announce a pairing change to the account's Bridge sockets.
+        reader = getattr(getattr(socket, "state", None), "publication_reader", None)
+        storage = getattr(getattr(socket, "state", None), "storage_reader", None)
+        previous, last_heads, trailing, model_cut = {}, (None, None), None, None
+        lock = asyncio.Lock()
 
-        Callers are the pairing adapters. This is fire-and-forget: a failed send
-        drops only that socket, and Bridge re-reads state on its next bind.
-        """
-        if not isinstance(account_id, str) or not account_id:
+        async def publish(force=False):
+            nonlocal previous, last_heads, trailing, model_cut
+            async with lock:
+                current = binding.startup()
+                known = (None, None) if force else last_heads
+                heads = await asyncio.to_thread(reader, known[0]) if reader and current["analytics"] == "ready" else None
+                if trailing:
+                    trailing.cancel()
+                    trailing = None
+                delays = []
+                if binding.model:
+                    model = binding.model
+                    stage, revision = socket.state.model_stage()
+                    if force or model.repair or model_cut != (model, stage, revision):
+                        delay = await model.publish(stage, repair=force)
+                        if delay:
+                            delays.append(delay)
+                        else:
+                            model_cut = model, stage, revision
+                if binding.report:
+                    stage = (current["analytics"], getattr(socket.state, "progress_stage", None))
+                    delay = await binding.report.publish(stage, repair=force)
+                    if delay:
+                        delays.append(delay)
+                if delays:
+                    trailing = entry[0].call_later(min(delays), entry[1].set)
+                settings_cut = await asyncio.to_thread(storage, known[1]) if storage and current["inbox"] == "ready" else None
+                if not force and (current, (heads, settings_cut)) == (previous, last_heads):
+                    return
+                payload = dict(self.system_state_payload(account), startup=current)
+                if settings_cut:
+                    payload["storage"] = settings_cut
+                if heads:
+                    payload["publications"] = heads
+                await self.send_bridge(socket, "system.state", payload)
+                if current["inbox"] == "ready" and previous.get("inbox") != "ready":
+                    await self.send_snapshot(binding)
+                    if previous:
+                        self.schedule_projection(account)
+                previous, last_heads = current, (heads, settings_cut)
+
+        repair = False
+
+        def queue_repair():
+            nonlocal repair
+            repair = True
+            entry[1].set()
+
+        async def watch():
+            nonlocal repair
+            observer = LocalSQLite.observe_path(socket.state.publication_path,
+                lambda: entry[0].call_soon_threadsafe(entry[1].set)) if reader else nullcontext()
+            try:
+                with observer, self.canonical_database.observe_commits(
+                        lambda: entry[0].call_soon_threadsafe(entry[1].set)) if storage else nullcontext():
+                    entry[1].set()
+                    while True:
+                        delay = getattr(getattr(socket, "state", None), "publication_delay", None)
+                        try:
+                            async with asyncio.timeout(delay):
+                                await entry[1].wait()
+                        except TimeoutError:
+                            socket.state.publication_delay = None
+                        entry[1].clear()
+                        if repair:
+                            repair = False
+                            await binding.refresh_system(True)
+                        else:
+                            await publish()
+            except Exception:
+                await self.end_desktop_session(binding, 1013)
+            finally:
+                if trailing:
+                    trailing.cancel()
+
+        await publish()
+        if reader:
+            binding.refresh_system = publish
+            binding.queue_system_repair = queue_repair
+        readiness_listeners.add(entry)
+        binding.watching = asyncio.create_task(watch())
+        binding.watching.add_done_callback(lambda _: readiness_listeners.discard(entry))
+
+    def _side_frames(self, account, *, system=True):
+        # Sample after the asynchronous admission check, including a newly granted permission.
+        yield "presence.state", self.presence_state_payload(account)
+        yield "agent.state", self.agent_state_payload(account)
+        if system:
+            yield "system.state", None
+
+    async def watch_companion(self, binding: BridgeBinding, *, baseline=False) -> None:
+        auth = await asyncio.to_thread(_authentication_store, str(settings.auth_database_path))
+        owner = CompanionPairingPersistence(auth)
+        if not self._companion_tasks:
+            task = asyncio.create_task(self._watch_pairing_heads(owner))
+            self._companion_tasks.add(task)
+            task.add_done_callback(self._companion_tasks.discard)
+        revision, _ = await asyncio.to_thread(owner.head, binding.creator_account_id)
+        system = not binding.startup or binding.pairing_revision is not None
+        frames = self._side_frames(binding.creator_account_id, system=system) if baseline else ()
+        await self._send_pairing_head(binding, revision, binding.view_revision, frames)
+        self._pairing_wake.set()
+
+    async def _send_pairing_head(self, binding, revision, view=None, frames=(), *, checkpoint=False, head=None):
+        guard = getattr(getattr(binding.websocket, "state", None), "pairing_reader", None)
+        if guard and not await asyncio.to_thread(guard):
+            raise AuthorizationError("The pairing session has ended")
+        if (self.bridges.get(binding.connection_id) is not binding
+                or binding.pairing_revision is not None and revision < binding.pairing_revision):
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
 
-        async def announce() -> None:
-            if delay_seconds > 0:
-                await asyncio.sleep(delay_seconds)
-            previous, _ = self._companion_revisions.get(account_id, (0, utc_now()))
-            self._companion_revisions[account_id] = (previous + 1, utc_now())
-            await self._broadcast_bridge(
-                account_id, "companion.state", self.companion_state_payload(account_id)
-            )
+        async def send_revision():
+            delivered = binding.view_revision if view is not None and binding.view_revision is not None else view
+            if head is not None and head > (binding.data_revision or 0):
+                delivered = (delivered or 0) + 1
+            await self.send_bridge(binding.websocket, PAIRING_RESOURCE["channel"], {
+                **({"view_revision": delivered} if binding.marker and delivered is not None else {}),
+                "creator_account_id": binding.creator_account_id, "revision": revision,
+                "changed_at": utc_now().isoformat(),
+            })
+            binding.pairing_revision = revision
 
-        task = loop.create_task(announce(), name=f"companion-state-{account_id}")
-        self._companion_tasks.add(task)
-        task.add_done_callback(self._companion_tasks.discard)
+        if checkpoint:
+            await send_revision()
+        for name, payload in frames:
+            if name == "system.state":
+                if checkpoint and binding.queue_system_repair:
+                    binding.queue_system_repair()
+                    continue
+                if binding.refresh_system:
+                    await binding.refresh_system(True)
+                    continue
+                payload = self.system_state_payload(binding.creator_account_id)
+            await self.send_bridge(binding.websocket, name, payload)
+        if not checkpoint:
+            await send_revision()
+
+    async def _watch_pairing_heads(self, owner):
+        loop, wake = asyncio.get_running_loop(), self._pairing_wake
+        with owner.database.observe_commits(lambda: loop.call_soon_threadsafe(wake.set)):
+            checkpoint, expiry = loop.time() + 5, float("inf")
+            while True:
+                try:
+                    async with asyncio.timeout_at(min(checkpoint, expiry)):
+                        await wake.wait()
+                except TimeoutError:
+                    pass
+                changed = wake.is_set() or loop.time() >= expiry
+                repair = loop.time() >= checkpoint
+                if repair:
+                    checkpoint = loop.time() + 5
+                wake.clear()
+                deadline = None
+                accounts = {b.creator_account_id for b in self.bridges.values() if b.pairing_revision is not None}
+                for account in accounts:
+                    try:
+                        revision, due = await asyncio.to_thread(owner.head, account)
+                    except Exception:
+                        due = utc_now() + timedelta(seconds=1)
+                        revision = None
+                    if due and (deadline is None or due < deadline):
+                        deadline = due
+                    head = None
+                    for binding in tuple(self.bridges.values()):
+                        if (binding.creator_account_id != account or binding.pairing_revision is None
+                                or revision is None):
+                            continue
+                        check = repair and "companion.checkpoint" in binding.capabilities
+                        if not check and (not changed or binding.pairing_revision >= revision):
+                            continue
+                        try:
+                            view, frames = None, ()
+                            if check and binding.marker:
+                                if head is None:
+                                    head = getattr(self.history, "account_revision", lambda _: (0, 0))(account)[1]
+                                view, frames = binding.view_revision, self._side_frames(account)
+                            await self._send_pairing_head(binding, revision, view, frames, checkpoint=check,
+                                                          head=head if check else None)
+                        except AuthorizationError:
+                            await self.end_desktop_session(binding)
+                        except Exception:
+                            await self.disconnect_bridge(binding.connection_id)
+                expiry = loop.time() + (deadline - utc_now()).total_seconds() if deadline else float("inf")
 
     async def broadcast_presence_state(self, account_id: str) -> None:
         await self._broadcast_bridge(account_id, "presence.state", self.presence_state_payload(account_id))
 
-    async def broadcast_system_state(self, account_id: str) -> None:
+    async def broadcast_system_state(self, account_id: str, *, freshness=None) -> None:
         """Re-emit the replaceable readiness signal after any input to it changes."""
-        await self._broadcast_bridge(account_id, "system.state", self.system_state_payload(account_id))
-
-    async def broadcast_state_delta(self, account_id: str, payload: dict[str, Any]) -> None:
-        """Queue ordered deltas without blocking independent presence delivery."""
-        if not any(
-            binding.creator_account_id == account_id for binding in self.bridges.values()
-        ):
+        if not any(b.creator_account_id == account_id for b in self.bridges.values()):
             return
-        self._state_delta_queues.setdefault(account_id, []).append(payload)
-        task = self._state_delta_tasks.get(account_id)
-        if task is None or task.done():
-            self._state_delta_tasks[account_id] = asyncio.create_task(
-                self._flush_state_deltas(account_id),
-                name=f"state-delta-{account_id}",
-            )
-
-    async def _flush_state_deltas(self, account_id: str) -> None:
-        try:
-            await asyncio.sleep(STATE_DELTA_FLUSH_SECONDS)
-            queue = self._state_delta_queues.setdefault(account_id, [])
-            while queue:
-                await self._broadcast_bridge(account_id, "state.delta", queue.pop(0))
-        finally:
-            self._state_delta_tasks.pop(account_id, None)
-            if self._state_delta_queues.get(account_id):
-                self._state_delta_tasks[account_id] = asyncio.create_task(
-                    self._flush_state_deltas(account_id),
-                    name=f"state-delta-{account_id}",
-                )
+        payload = self.system_state_payload(account_id, freshness=freshness)
+        await self._broadcast_bridge(account_id, "system.state", payload)
 
     async def _broadcast_bridge(
         self,
@@ -1850,7 +2083,7 @@ class InMemoryTransportManager:
             except Exception:
                 stale.append(connection_id)
         for connection_id in stale:
-            self.bridges.pop(connection_id, None)
+            await self.disconnect_bridge(connection_id)
 
     async def record_config_applied(self, lease: AgentLease, payload: Any) -> None:
         with agent_authorization(lease.websocket):

@@ -249,8 +249,11 @@ class AccessEventResponse(StreamingResponse):
     The response owns its subscription, even if no body is ever consumed.
     """
 
-    def __init__(self, streams: AccessStreams, read: Callable[[], str],
-                 next_boundary: Callable[[], float | None]) -> None:
+    def __init__(self, streams: AccessStreams, read: Callable[[], tuple], database,
+                 next_boundary: Callable[[], float | None], *, archive=False) -> None:
+        self.archive = archive
+        self.retired = False
+        self.database = database
         self.streams, self.read, self.next_boundary = streams, read, next_boundary
         super().__init__(self.frames(), media_type="text/event-stream",
                          headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
@@ -259,23 +262,29 @@ class AccessEventResponse(StreamingResponse):
     async def __call__(self, scope, receive, send) -> None:
         from app.provisioning.events import events
 
-        if self.streams.closed or len(self.streams.active) >= _ACCESS_STREAM_LIMIT:
+        if (self.streams.closed or len(self.streams.active) >= _ACCESS_STREAM_LIMIT
+                or not await events.watch(self, archive=self.archive, optional=not self.archive)):
             await JSONResponse({"detail": "Access updates are unavailable"},
                                status_code=503 if self.streams.closed else 429,
-                               headers={"Cache-Control": "no-store"})(scope, receive, send)
+                               headers={"Cache-Control": "no-store", "Retry-After": "1"})(scope, receive, send)
             return
         self.streams.active.add(self)
         self.listener = events.subscribe()
         try:
-            await super().__call__(scope, receive, send)
+            loop, signal, *_ = self.listener
+            with self.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set)):
+                await super().__call__(scope, receive, send)
         finally:
             events.unsubscribe(self.listener)
             self.streams.active.discard(self)
+            events.unwatch(self)
 
     async def frames(self):
         signal = self.listener[1]
+        loop = asyncio.get_running_loop()
+        repair = loop.time() + _KEEPALIVE_SECONDS
         previous = None
-        while not self.streams.closed:
+        while not self.streams.closed and not self.retired:
             # Clear before the read. A commit during the read or the send stays
             # set for the next iteration.
             signal.clear()
@@ -284,15 +293,23 @@ class AccessEventResponse(StreamingResponse):
                 boundary = await asyncio.to_thread(self.next_boundary)
             except HTTPException:
                 return
-            if value != previous:
-                yield "event: access\ndata: " + json.dumps({"access": value}, separators=(",", ":")) + "\n\n"
+            if value != previous or loop.time() >= repair:
+                repair = loop.time() + _KEEPALIVE_SECONDS
+                payload = {"access": value[0]}
+                if self.archive and value[0] == "available":
+                    from hashlib import sha256
+                    payload["revision"] = sha256(repr(value[1]).encode()).hexdigest()
+                yield "event: access\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n"
+                if value[0] == "locked":
+                    return
                 previous = value
             wait = _KEEPALIVE_SECONDS if boundary is None else min(
                 _KEEPALIVE_SECONDS, boundary + _BOUNDARY_MARGIN_SECONDS)
             try:
-                await asyncio.wait_for(signal.wait(), wait)
+                async with asyncio.timeout(min(wait, max(0, repair - loop.time()))):
+                    await signal.wait()
             except TimeoutError:
-                yield ": keepalive\n\n"
+                previous = None
 
 
 @router.get("/session-state/events", response_class=StreamingResponse)
@@ -307,11 +324,19 @@ async def session_state_events(
     _require_same_origin_read(request)
     from app.provisioning.state import next_authority_expiry
 
-    def read() -> str:
-        access = _session_access(policy(), authority_port)[1]
-        return "available" if access is None else access.value
+    def read():
+        from app.api.endpoints.saved_data import available
 
-    return AccessEventResponse(access_streams(request.app), read, lambda: next_authority_expiry(store))
+        entry = available(request, store)
+        current = policy()
+        decision, access = _session_access(current, authority_port)
+        if access is not None:
+            return access.value, entry
+        actor = decision.authority
+        change = store.latest_session_change(actor.principal_id) if isinstance(actor, SessionAuthority) else None
+        return 'available', _session_fields(request, current, store, decision), actor, change, entry
+
+    return AccessEventResponse(access_streams(request.app), read, store.database, lambda: next_authority_expiry(store))
 
 
 @router.get("/session-state", response_model=dict[str, bool | str | None])
@@ -329,16 +354,20 @@ def session_state(request: Request, response: Response,
             content={"detail": "Enrollment state is unavailable", "access": access.value},
             headers={"Cache-Control": "no-store"},
         )
+    _no_store(response)
+    enrolled, authenticated, native = _session_fields(request, policy, store, decision)
+    return {"authenticated": authenticated, "enrolled": enrolled,
+            "csrf_token": csrf_token(policy) if authenticated else None,
+            **({"native_required": True} if native is not None else {})}
+
+
+def _session_fields(request, policy, store, decision):
     enrolled = decision.result is WebAuthnAuthorityResult.AUTHORIZED
     native = getattr(request.app.state, "account_passkey_authority", None)
     if native is not None:
         enrolled = (enrolled and isinstance(decision.authority, SessionAuthority)
                     and native.requires_native(decision.authority.credential_id))
-    _no_store(response)
-    authenticated = bool(enrolled and store.bridge_session_is_current(policy))
-    return {"authenticated": authenticated, "enrolled": enrolled,
-            "csrf_token": csrf_token(policy) if authenticated else None,
-            **({"native_required": True} if native is not None else {})}
+    return enrolled, bool(enrolled and store.bridge_session_is_current(policy)), native
 
 
 def _require_legacy_passkeys(request: Request) -> None:
@@ -354,7 +383,6 @@ async def lock_desktop(
 ) -> dict[str, bool]:
     from app.api.endpoints.saved_data import COOKIE, PREFIX, lock_saved_views
     from app.api.endpoints.transport_ws import close_locked_desktop_views
-    from app.analytics.publication_events import publication_events
     _prepare_request(request)
     verify_csrf_token(policy, csrf)
     native = getattr(request.app.state, "account_passkey_authority", None)
@@ -369,7 +397,6 @@ async def lock_desktop(
         await asyncio.to_thread(native.store.lock_desktop, policy, retire_access)
     except AuthenticationStateError:
         raise HTTPException(403, "The desktop session has ended") from None
-    publication_events.recheck_sessions()
     await close_locked_desktop_views(native.store)
     response.delete_cookie(settings.bridge_session_cookie_name, path="/", secure=True, httponly=True, samesite="strict")
     response.delete_cookie(COOKIE, path=PREFIX, secure=True, httponly=True, samesite="strict")

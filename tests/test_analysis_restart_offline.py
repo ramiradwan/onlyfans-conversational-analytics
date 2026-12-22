@@ -222,3 +222,30 @@ def test_unrelated_session_change_revalidates_existing_analysis_admission(tmp_pa
             require_cached_analysis_run(store, ACCOUNT)
     finally:
         clear_analysis_policies()
+
+
+def test_a_policy_composes_on_one_connection_and_notices_a_change_meanwhile(tmp_path, monkeypatch):
+    from app.security.analysis_authorization import build_current_analysis_policy
+
+    auth_path = tmp_path / "auth.sqlite3"
+    _seed_durable_authority(auth_path)
+    store = SQLiteAuthenticationStore(auth_path)
+    identity = AuthContext(PRINCIPAL, ACCOUNT, "agent")
+    connect, opened = store.database.connect, []
+    monkeypatch.setattr(store.database, "connect", lambda: opened.append(1) or connect())
+    clear_analysis_policies()
+    try:
+        assert build_current_analysis_policy(store, identity).commercial_authority is not None
+        assert len(opened) == 1
+        build = store.build_runtime_policy_with_capability
+
+        def revoked_meanwhile(*args):
+            policy = build(*args)
+            SQLiteAuthenticationStore(auth_path).revoke_authorized_account_binding(ACCOUNT)
+            return policy
+
+        monkeypatch.setattr(store, "build_runtime_policy_with_capability", revoked_meanwhile)
+        with pytest.raises(RuntimeAuthorizationDenied, match="changed during composition"):
+            build_current_analysis_policy(store, identity)
+    finally:
+        clear_analysis_policies()

@@ -128,11 +128,13 @@ function snapshot({
     analytics: analyticsView,
     coverage,
     projection,
+    catchup_freshness: { status: 'current', reason: null, observing_since: AS_OF, last_closed_at: AS_OF,
+      evaluated_at: AS_OF, check_id: null, gap_epoch: 1, uncertain_since: null },
     live_freshness: {
       status: 'current',
       last_observed_at: AS_OF,
       last_committed_at: AS_OF,
-      expires_at: '2026-07-19T12:02:00Z',
+      expires_at: new Date(Date.now() + 60000).toISOString(),
       pending_count: 0,
       reason: null,
     },
@@ -273,6 +275,20 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
+  it.each(['canary', 'later source', 'missing proof', 'expired'])('withholds a complete zero during %s', async reason => {
+    const data = snapshot({ analyticsView: analytics([0, 0, 0, 0]) });
+    data.conversations = [];
+    if (reason === 'canary') data.catchup_freshness = { ...data.catchup_freshness!, status: 'checking', reason: 'canary' };
+    if (reason === 'later source') data.projection = { ...data.projection, canonical_revision: 5 };
+    if (reason === 'missing proof') delete data.catchup_freshness;
+    if (reason === 'expired') data.live_freshness.expires_at = AS_OF;
+    const store = readyStore(data);
+    store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
+    await renderDashboard(store);
+    expect(screen.queryByText('No messages to show yet')).toBeNull();
+    expect(screen.queryByText('0')).toBeNull();
+  });
+
   it('uses the reference empty card for confirmed zero activity, then renders arriving data', async () => {
     window.location.hash = '#journey=11111111-1111-4111-8111-111111111111';
     const store = readyStore({ ...snapshot({ analyticsView: analytics([0, 0, 0, 0]) }), conversations: [] });
@@ -304,7 +320,8 @@ describe('CreatorDashboardView', () => {
     store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
     await renderDashboard(store);
     expect(screen.queryByRole('heading', { name: 'No messages to show yet' })).toBeNull();
-    expect(overview().getByRole('group', { name: 'Messages' }).textContent).not.toContain('0');
+    expect(screen.getByRole('heading', { name: 'Checking for messages' })).toBeTruthy();
+    expect(screen.queryByText('0')).toBeNull();
   });
   it('does not treat unavailable counts as an empty received snapshot', async () => {
     window.location.hash = '#journey=11111111-1111-4111-8111-111111111111';
@@ -401,10 +418,10 @@ describe('CreatorDashboardView', () => {
       expect(screen.queryByText('Reconnecting to the app…')).toBeNull();
       expectStat('Messages', '19');
       act(() => vi.advanceTimersByTime(1));
-      expect(screen.getByText('Reconnecting to the app…')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.queryByText(/Last updated/)).toBeNull();
       act(() => store.setConnection('disconnected'));
-      expect(screen.getByText('Can’t connect right now. Showing your saved counts.')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.getByText(`${SAVED_BASIS} ${LAST_UPDATED}`, { exact: true })).toBeTruthy();
       act(() => { store.setConnection('connected'); store.applySnapshot(snapshot({ viewRevision: 2 })); });
       expect(screen.queryByText('Reconnecting to the app…')).toBeNull();
@@ -704,7 +721,7 @@ describe('CreatorDashboardView', () => {
   });
 
   it('keeps a dismissed optional history offer quiet across session renewal', async () => {
-    const { api, source } = historyReviewFixture();
+    const { api, source, store } = historyReviewFixture();
     fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
     expect(screen.getByRole('heading', { name: 'Waiting for messages' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Message history' })).toBeTruthy();
@@ -713,6 +730,10 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Message history' })).toBeTruthy();
     expect(api.get).toHaveBeenCalledOnce();
+    await act(async () => store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'realtime',
+      readiness: 'ready', updated_at: AS_OF, detail: null, storage: { history: 'changed', vault: 'same' } }));
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
     expect(api.update).not.toHaveBeenCalled();
   });
 
@@ -967,27 +988,11 @@ describe('CreatorDashboardView', () => {
 
     act(() => {
       expect(
-        store.applyDelta({
-          creator_account_id: ACCOUNT_ID,
-          view_revision: 2,
-          committed_at: '2026-07-19T12:01:00Z',
-          changes: [
-            {
-              type: 'analytics.replace',
-              analytics: analytics([1, 20, 11, 9], 'complete', 5),
-            },
-            {
-              type: 'projection.replace',
-              projection: {
-                ...CURRENT_PROJECTION,
-                canonical_revision: 5,
-                projected_revision: 5,
-                projected_at: '2026-07-19T12:01:00Z',
-              },
-            },
-          ],
-        }),
-      ).toBe('applied');
+        store.applySnapshot(snapshot({
+          viewRevision: 2, analyticsView: analytics([1, 20, 11, 9], 'complete', 5),
+          projection: { ...CURRENT_PROJECTION, canonical_revision: 5, projected_revision: 5, projected_at: '2026-07-19T12:01:00Z' },
+        })),
+      ).toBe(true);
     });
 
     expectStat('Messages', '20');
@@ -1035,9 +1040,9 @@ describe('CreatorDashboardView', () => {
     expect(screen.getByRole('alert').textContent).not.toMatch(/will appear|in a moment/iu);
 
     act(() => store.markDisconnected());
-    expect(screen.getByRole('alert').textContent).toContain('Dashboard connection interrupted');
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(store.getState().viewRevision).toBeNull();
-    expect(screen.getByRole('alert').textContent).not.toMatch(/will appear|once the connection/iu);
+    expect(screen.queryByText(/will appear|once the connection/iu)).toBeNull();
   });
 
   it('keeps the last counts through resync and disconnect', async () => {

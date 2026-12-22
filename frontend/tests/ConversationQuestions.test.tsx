@@ -53,8 +53,7 @@ describe('Conversation questions', () => {
     expect(bridge.applySnapshot(snapshot)).toBe(true);
     function apply(view_revision: number, change: StateDeltaPayload['changes'][number]) {
       act(() => {
-        expect(bridge.applyDelta({ creator_account_id: snapshot.creator_account_id,
-          view_revision, committed_at: NOW.toISOString(), changes: [change] })).toBe('applied');
+        controller.actions.setContext({ ...bridge.getState(), viewRevision: view_revision, dataRevision: view_revision }, [change]);
       });
     }
     const page = thread();

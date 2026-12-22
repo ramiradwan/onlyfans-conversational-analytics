@@ -883,6 +883,8 @@ async def test_optional_undrained_worker_does_not_skip_core_shutdown(env, monkey
             raise RuntimeError('private diagnostic')
         return False
 
+    # Two equal clock ticks can straddle a floating point precision boundary after addition.
+    monkeypatch.setattr(main, 'time', SimpleNamespace(monotonic=lambda: 59.001))
     monkeypatch.setattr(module, '_service', SimpleNamespace(close=close))
     monkeypatch.setattr(maintenance, 'shutdown_default_retention_maintenance', maintenance_stop)
     monkeypatch.setattr(main.transport_manager, 'stop', stop)
@@ -1127,3 +1129,53 @@ def test_reselect_first_profile_does_not_create_self_rollback(env):
     assert selected['previous_profile_json'] is None
     with pytest.raises(ValueError):
         e.service.select(ACCOUNT, None, None, rollback=True)
+
+@pytest.mark.parametrize('change', ['missing', 'replaced'])
+def test_model_inventory_notices_external_change_without_opening_data(env, monkeypatch, change):
+    from pathlib import Path
+    env.selected()
+    digest = env.profile.identity_digest()
+    path = env.service.available[digest].artifacts[0].path
+    def inspect():
+        return env.service.status(ACCOUNT)
+    with monkeypatch.context() as patch:
+        original = Path.open
+        def checked(self, *args, **kwargs):
+            assert self != path
+            return original(self, *args, **kwargs)
+        patch.setattr(Path, 'open', checked)
+        assert inspect()['profiles'][0]['prepared']
+        size = path.stat().st_size
+        path.rename(path.parent.parent / 'old-member')
+        if change == 'replaced':
+            with original(path, 'wb') as out:
+                out.write(bytes(size))
+        after = inspect()
+        assert digest not in after['available_profiles']
+        assert not after['profiles'][0]['prepared']
+        assert not after['profiles'][0]['installed']
+
+
+@pytest.mark.asyncio
+async def test_model_operation_wakes_after_commit_and_bytes_do_not_change_stage(env):
+    import asyncio
+    from app.core.readiness import listeners
+    event = asyncio.Event()
+    entry = asyncio.get_running_loop(), event
+    listeners.add(entry)
+    try:
+        op = dict(kind='acquire', id='1'*32, state='running', in_flight=True)
+        for state in ('running', 'running', 'paused', 'running', 'complete'):
+            event.clear()
+            op.update(state=state, saved_bytes=op.get('saved_bytes', 0) + 1)
+            env.persistence.operation(op)
+            await asyncio.wait_for(event.wait(), 1)
+            assert op in env.persistence.operations()
+            assert env.persistence.model_stage == (op['id'], state, True)
+        event.clear()
+        with pytest.raises(ValueError):
+            env.persistence.operation({**op, 'state': 'refused', 'payload': 'x' * 1100000})
+        await asyncio.sleep(0)
+        assert not event.is_set()
+    finally:
+        listeners.discard(entry)

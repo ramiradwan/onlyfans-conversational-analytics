@@ -17,7 +17,7 @@ export async function waitForPairingOpenPresentation(page) {
   // A resolved API promise and animation frames do not imply that React has
   // committed its task and countdown. Keep that render inside the open action.
   await page.getByText('Waiting for the extension…', { exact: true }).waitFor();
-  await page.getByText(/^This attempt expires in /).waitFor();
+  await page.getByText(/^Time left: /).waitFor();
 }
 
 export async function drivePairingExpiry(page, pin, push, step, openedAt) {
@@ -38,6 +38,9 @@ export async function drivePairingExpiry(page, pin, push, step, openedAt) {
   await step('pairing:expired', async () => {
     const remaining = await page.evaluate(expiry => Date.parse(expiry) - Date.now(), initialExpiry);
     await page.clock.fastForward(Math.max(0, remaining));
+    await page.getByRole('dialog').getByText('Checking the connection…', { exact: true }).waitFor();
+    await page.waitForFunction(() => window.__workspaceFixture.pending().includes('pairing.get'));
+    await push('resolve', 'pairing.get', { ...pin, state: 'expired', version: 1, expires_at: initialExpiry });
     await page.getByText('Time ran out before the connection finished.', { exact: true }).waitFor();
     await page.clock.resume();
   });
@@ -98,11 +101,11 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
     const conversationId = sample.conversations[0].conversation_id;
     const message = await push('messageSample', conversationId);
     for (const prior of ['empty', 'populated']) for (const state of ['pending', 'empty', 'success', 'error', 'long', 'attachment', 'prepend']) {
-      await push('beginMessagePage', conversationId, true); await settle(page);
+      await push('resetMessagePage', conversationId); await settle(page);
       await push('messagePage', { ...message, items: prior === 'empty' ? [] : message.items }, 'replace');
       await settle(page);
       await step(`message:${prior}:${state}`, async () => {
-        await push('beginMessagePage', conversationId, true); await settle(page);
+        await push('resetMessagePage', conversationId); await settle(page);
         if (state === 'pending') await push('beginMessagePage', conversationId);
         else if (state === 'error') await push('failMessagePage', conversationId, unseen);
         else await push('messagePage', { ...message, items: state === 'empty' ? [] : message.items.map((item, index) => ({ ...item,
@@ -132,6 +135,7 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
   for (const effective_state of ['not_applied', 'running']) await step(`history:acknowledgement:${effective_state}`, async () => {
     const settings_revision = ++settingsRevision;
     await push('agent', { ...agent, required_history_settings_revision: settings_revision, applied_history_settings_revision: settings_revision });
+    await push('historyCommit', settings_revision);
     await page.clock.runFor(1);
     await page.waitForFunction(() => window.__workspaceFixture.pending().includes('history.get'));
     await push('resolve', 'history.get', { ...history, settings_revision, effective_state });
@@ -232,6 +236,7 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
     });
     await step.fixture('fixture:pairing-companion-notice', async () => {
       await push('companion', { creator_account_id: pin.creator_account_id, revision: ++noticeRevision, changed_at: expires_at });
+      await push('resolve', 'pairing.pins', []);
       await settle(page);
     });
     await step(`pairing:${outcome}:comparison`, () => push('resolve', 'pairing.get', { ...pin, expires_at, state: 'awaiting_confirmation', version: 1, comparison_code: '482731' }));
@@ -241,7 +246,10 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
       await step(`pairing:${outcome}:result`, async () => {
         if (outcome === 'refused') await push('reject', 'pairing.change', 'Error');
         else {
-          await push('resolve', 'pairing.change', { ...pin, expires_at, state: 'confirmed', version: 2 });
+          await push('resolve', 'pairing.change', { ...pin, expires_at });
+          await push('companion', { creator_account_id: pin.creator_account_id, revision: ++noticeRevision, changed_at: expires_at });
+          await page.waitForFunction(() => window.__workspaceFixture.pending().includes('pairing.pins'));
+          await push('resolve', 'pairing.pins', [{ ...pin, expires_at }]);
           await waitForPairingResultPresentation(page, outcome);
         }
       });

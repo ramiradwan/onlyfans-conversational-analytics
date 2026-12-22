@@ -388,3 +388,22 @@ test('a late response is error-safe and closed without replacing the original ti
   assert.equal(stops, 1);
   assert.deepEqual(result, { outcome: 'timeout', status: null });
 });
+
+test('intercepted browser reads reach only the local app and keep their original headers and query', async () => {
+  const { BRAIN_ORIGIN, BRAIN_LOOPBACK_URL, fetchBridgeRoute } = await import('../../lib/brain.mjs');
+  const path = '/api/v1/startup/readiness?after=one%2Ftwo';
+  let address = BRAIN_ORIGIN + path;
+  const calls = [];
+  const route = {
+    request: () => ({ url: () => address, allHeaders: async () => ({ accept: 'application/json' }) }),
+    fetch: options => calls.push(options),
+  };
+  await fetchBridgeRoute(route);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, BRAIN_LOOPBACK_URL + path);
+  assert.deepEqual(calls[0].headers, { accept: 'application/json', host: new URL(BRAIN_ORIGIN).host, origin: BRAIN_ORIGIN });
+  assert.equal(calls[0].maxRedirects, 0);
+  address = BRAIN_LOOPBACK_URL + path;
+  await assert.rejects(fetchBridgeRoute(route));
+  assert.equal(calls.length, 1);
+});

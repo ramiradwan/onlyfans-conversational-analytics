@@ -65,3 +65,37 @@ async def test_threads_and_tasks_started_in_a_shared_block_open_their_own_connec
     await task
     assert seen["thread"] is not shared and seen["task"] is not shared
     assert len(opened) == 3
+
+
+def test_a_read_first_operation_shares_the_snapshot_and_writes_on_its_own_connection(tmp_path):
+    database, opened = counted(tmp_path)
+    with database.transaction() as connection:
+        connection.execute("CREATE TABLE shared_probe (value INTEGER)")
+    opened.clear()
+    with database.shared_reads():
+        with database.read() as shared:
+            pass
+
+        def read(connection):
+            assert connection is shared and connection.in_transaction
+            assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            return connection.execute("SELECT value FROM shared_probe").fetchone()
+
+        def write(connection):
+            assert connection is not shared
+            connection.execute("INSERT INTO shared_probe VALUES (1)")
+            return "written"
+
+        def writable():
+            return not shared.in_transaction and shared.execute("PRAGMA query_only").fetchone()[0] == 0
+
+        assert database.read_or_transaction(read, write) == "written"
+        assert database.read_or_transaction(read, write)[0] == 1
+        assert len(opened) == 2 and writable()
+        with pytest.raises(KeyError):
+            database.read_or_transaction(lambda _: {}["missing"], write)
+        assert writable()
+        # A snapshot inside a snapshot needs its own connection.
+        assert database.read_or_transaction(
+            lambda outer: database.read_or_transaction(lambda inner: inner is not outer or None, lambda _: False),
+            write) is True

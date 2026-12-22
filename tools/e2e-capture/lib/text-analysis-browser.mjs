@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { chromium, expect } from '@playwright/test';
 
-import { BrainProcess, BRAIN_ORIGIN, BRAIN_LOOPBACK_URL } from './brain.mjs';
+import { BrainProcess, BRAIN_ORIGIN, fetchBridgeRoute } from './brain.mjs';
 import { completeBrowserWebAuthnCeremony } from './brain-probe.mjs';
 import { assertBuiltSpa, PRODUCT_ROOT } from './paths.mjs';
 
@@ -100,7 +100,7 @@ function observe(page) {
               && ['pending', 'current', 'degraded', 'unavailable'].includes(projection.status)
               && count(projection.canonical_revision) && count(projection.projected_revision)
               && [null, 'projection_missing', 'projection_activation_pending', 'projection_degraded', 'projection_lag'].includes(projection.reason), 'projection_invalid');
-            const conversations = message.type === 'state.snapshot' ? body.conversations.length : prior?.conversation_count;
+            const conversations = message.type === 'state.snapshot' ? body.window.total : prior?.conversation_count;
             check(count(conversations) && projections.length < 128, 'projection_observation_limit');
             projections.push({ ...bound, view_revision: body.view_revision, conversation_count: conversations,
               status: projection.status, canonical_revision: projection.canonical_revision,
@@ -138,12 +138,15 @@ function observe(page) {
 async function bridgeCurrent(log, bound, conversationCount = fixture.messages.length) {
   await expect.poll(() => {
     const current = log.projections.filter((item) => item.connection_id === bound.connection_id).at(-1);
-    return Boolean(current && log.sessions.at(-1)?.connection_id === bound.connection_id && !log.closedConnections.has(bound.connection_id)
-      && current.bridge_session_id === bound.bridge_session_id && current.creator_account_id === fixture.account_id
-      && current.status === 'current' && current.reason === null && current.canonical_revision === 1
-      && current.projected_revision === current.canonical_revision && current.view_revision > 0
-      && current.conversation_count === conversationCount);
-  }, { message: 'The authenticated Bridge conversation projection must be current.' }).toBe(true);
+    if (log.sessions.at(-1)?.connection_id !== bound.connection_id) return 'superseded';
+    if (log.closedConnections.has(bound.connection_id)) return 'closed';
+    if (!current) return log.errors.includes('websocket_frame') ? 'invalid frame' : 'no projection';
+    if (current.bridge_session_id !== bound.bridge_session_id || current.creator_account_id !== fixture.account_id) return 'wrong binding';
+    if (current.status !== 'current' || current.reason !== null) return 'not current';
+    if (current.canonical_revision !== 1 || current.projected_revision !== current.canonical_revision || !(current.view_revision > 0)) return 'wrong revision';
+    if (current.conversation_count !== conversationCount) return 'wrong count';
+    return 'current';
+  }, { message: 'The authenticated Bridge conversation projection must be current.' }).toBe('current');
 }
 export function assertJournalOrder(log) {
   const commands = log.requests.filter((item) => item.path === '/api/v1/nlp/execution' || item.path === '/api/v1/nlp/previews'
@@ -172,9 +175,7 @@ export async function dropNextReply(page, pathname) {
     entered = true;
     let status = null;
     try {
-      const response = await route.fetch({ url: BRAIN_LOOPBACK_URL + pathname,
-        headers: { ...await route.request().allHeaders(), host: new URL(BRAIN_ORIGIN).host },
-        maxRedirects: 0, timeout: 12_000 });
+      const response = await fetchBridgeRoute(route);
       status = response.status();
       check(status === 200, 'forwarded_request_failed');
       const value = await response.json(), body = route.request().postDataJSON();
@@ -207,12 +208,10 @@ export async function observeSavedRead(page, pathname, action, accept = () => tr
     entered = true;
     let response;
     try {
-      const url = new URL(request.url()), post = request.method() === 'POST';
+      const post = request.method() === 'POST';
       check(request.method() === (pathname.includes('/questions/') ? 'POST' : 'GET'), 'saved_read_method');
-      const headers = await request.allHeaders();
-      if (post) check(Boolean(headers['x-csrf-token']), 'saved_read_csrf');
-      response = await route.fetch({ url: BRAIN_LOOPBACK_URL + url.pathname + url.search,
-        headers: { ...headers, host: new URL(BRAIN_ORIGIN).host }, maxRedirects: 0, maxRetries: 0, timeout: 12_000 });
+      if (post) check(Boolean((await request.allHeaders())['x-csrf-token']), 'saved_read_csrf');
+      response = await fetchBridgeRoute(route);
       check(response.status() === 200 && /no-store/.test(response.headers()['cache-control'] ?? ''), 'saved_read_response');
       const raw = await response.body();
       check(raw.length <= 2 * 1024 * 1024, 'saved_read_response_limit');
@@ -279,10 +278,18 @@ export async function prepareProfile(x) {
   await ready(x.page, x.log, '/settings', x.conversationCount);
   const before = await stats(x.page);
   check(before.engine.prepare_count === 0 && before.engine.analyze_count === 0, 'startup_analysis');
-  const button = x.page.getByRole('button', { name: `Prepare ${before.profile_id}`, exact: true });
+  const engine = x.page.locator('[data-journey-state="textanalysis.engine_controls"]');
+  await expect(engine.getByRole('button')).toHaveCount(0);
+  await expect(engine.getByText('Use the Windows desktop app to set up text analysis.')).toBeVisible();
+  const downloads = x.page.locator('[data-journey-state="textanalysis.controls"]');
+  const button = downloads.getByRole('button', { name: 'Set up analysis', exact: true });
   await expect(button).toBeEnabled(); await button.click();
   await expect.poll(async () => (await stats(x.page)).engine.prepare_count).toBeGreaterThan(0);
-  await expect(button).toBeDisabled();
+  await expect(downloads.getByText('Ready.', { exact: true })).toBeVisible();
+  await expect(button).toHaveCount(0);
+  const installed = await readJson(x.page, '/api/v1/nlp/dependencies');
+  check(installed.status === 200 && installed.value.profiles.some(profile =>
+    profile.profile_sha256 === before.profile_sha256 && profile.prepared && profile.installed), 'prepared_profile');
   check((await stats(x.page)).engine.analyze_count === 0, 'prepare_analysis');
 }
 export async function selectProfile(page, label, scenario) {
@@ -293,8 +300,11 @@ export async function selectProfile(page, label, scenario) {
 export async function processingCommand(page, action, { unknown = false, beforeConfirm = () => {} } = {}) {
   const panel = page.getByRole('region', { name: 'Account text processing', exact: true });
   await expect(panel.locator('[data-journey-state="textanalysis.processing_controls"]')).toBeVisible();
-  const labels = { enable: 'Review enablement', pause: 'Pause processing', resume: 'Resume processing', retire: 'Retire processing' };
-  await panel.getByRole('button', { name: labels[action], exact: true }).click();
+  const labels = { enable: 'Turn on analysis', pause: 'Pause processing', resume: 'Resume processing', retire: 'Turn off analysis' };
+  if (action === 'retire') {
+    await panel.getByRole('button', { name: 'Account text processing options', exact: true }).click();
+    await page.getByRole('menuitem', { name: labels[action], exact: true }).click();
+  } else await panel.getByRole('button', { name: labels[action], exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Review processing change', exact: true });
   await expect(dialog.locator('[data-journey-state="textanalysis.processing_review"]')).toBeVisible();
   beforeConfirm();
@@ -306,13 +316,13 @@ export async function processingCommand(page, action, { unknown = false, beforeC
     const ready = panel.getByText('Processing is paused. Select Resume processing to continue.', { exact: true });
     const missing = panel.getByText('To continue, the report needs the files it started with.', { exact: true });
     const blocked = panel.getByText('Resume processing is unavailable right now.', { exact: true })
-      .or(panel.getByText('Earlier changes still need checking. Select Check next.', { exact: true }));
+      .or(panel.getByText('Earlier changes are still pending.', { exact: true }));
     await expect(ready.or(missing).or(blocked)).toBeVisible();
     if (await ready.isVisible()) await expect(resume).toBeEnabled();
     else await expect(resume).toBeDisabled();
     return;
   }
-  await expect(panel.getByText(action === 'retire' ? 'Not enrolled' : 'Enabled', { exact: true })).toBeVisible();
+  await expect(panel.getByText(action === 'retire' ? 'Off' : 'Enabled', { exact: true })).toBeVisible();
 }
 export async function preparePreview(x, scenario = x.scenario) {
   await ready(x.page, x.log, '/analytics');
@@ -342,7 +352,6 @@ export async function confirmPreview(x, original) {
     { message: 'The original preview must reach its saved terminal state.' }).toBe('committed');
   const outcome = (await readJson(x.page, `/api/v1/nlp/previews/${original.request.external_key}`)).value;
   check(outcome.receipt.job_id === original.receipt.job_id && outcome.receipt.contribution_id === original.receipt.contribution_id, 'preview_identity');
-  await x.page.getByRole('button', { name: 'Check retained previews', exact: true }).click();
   await openSaved(x.page);
   return saved(x.page, original.receipt.contribution_id);
 }
@@ -434,7 +443,10 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
         return marker.phase === 'ready';
       } catch { return false; }
     }, { timeout: startupDeadline, message: 'Fixture authentication must be seeded before WebAuthn registration.' }).toBe(true);
-    await completeBrowserWebAuthnCeremony(page);
+    const registration = await context.newPage();
+    try { await completeBrowserWebAuthnCeremony(registration); }
+    finally { await registration.close(); }
+    await page.goto(BRAIN_ORIGIN + '/api/v1/startup/readiness', { waitUntil: 'domcontentloaded' });
     await ready(page, log, '/settings', conversationCount);
     const initial = await stats(page);
     check(initial.scenario === scenario && initial.source_count === fixture.messages.length
@@ -442,6 +454,9 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
       && Object.values(initial.canonical).every((value) => value === 0), 'initial_state');
     const x = { page, log, scenario, root, conversationCount, async restart(next = scenario) {
       check(kinds.includes(next), 'scenario_invalid');
+      const binding = () => page.evaluate(() =>
+        JSON.parse(document.getElementById('fastapi-config').textContent).BRIDGE_BINDING);
+      const oldBinding = await binding();
       const prior = log.sessions.at(-1), sessionCount = log.sessions.length;
       await brain.stop();
       brain = new BrainProcess({ ...paths, textAnalysisFixture: next }); await brain.start();
@@ -451,7 +466,9 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
         message: 'The real Bridge connection must recover within five seconds of startup readiness.',
       }).toBeGreaterThan(sessionCount);
       const current = log.sessions.at(-1);
-      check(current.creator_account_id === prior.creator_account_id && current.bridge_session_id === prior.bridge_session_id
+      const newBinding = await binding();
+      check(oldBinding && newBinding && newBinding !== oldBinding && log.closedConnections.has(prior.connection_id)
+        && current.creator_account_id === prior.creator_account_id && current.bridge_session_id !== prior.bridge_session_id
         && current.connection_id !== prior.connection_id, 'reconnection_binding');
       await bridgeCurrent(log, current, conversationCount);
       check((await stats(page)).scenario === next, 'restart_scenario');

@@ -1,48 +1,87 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { findingsScope } from '../analytics';
+import { createCommittedRead, type Checkpoints } from './useCommittedRead';
 import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
-import { readRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
+import { parseRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
 import { ReadingRate } from '../analytics/recurringReadingRate';
 import { analyticsDeadline } from '../services/startupReadiness';
+import { websocketService } from '../services/websocketService';
 import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore } from '../store/transportStore';
 import { useUserRole } from '../store/userStore';
 
-export function useRecurringAccess() {
-  const account = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().creatorAccountId);
+type Access = { access: PaidInsightsCapability | null; pending?: boolean; uncertain?: boolean };
+const waiting: Access = { access: null, pending: true };
+const entries = new WeakMap<Checkpoints, ReturnType<typeof reportAccess>>();
+
+function reportAccess(store: Checkpoints, scope: string) {
+  const client = createRecurringMentionsClient((...args) => globalThis.fetch(...args));
+  const listeners = new Set<() => void>();
+  let snapshot = waiting;
+  const set = (next: Access) => {
+    snapshot = next;
+    listeners.forEach(listener => listener());
+  };
+  const entry = createCommittedRead(async signal => {
+    const access = await client.capability(signal);
+    return () => set({ access });
+  }, () => set({ access: snapshot.access, uncertain: true }), store);
+  const onReturn = () => { if (!document.hidden) entry.refresh(); };
+  let stop: () => void;
+  let channel: BroadcastChannel | undefined;
+  return {
+    scope, client, read: () => snapshot,
+    checkAccess: entry.refresh,
+    notify() { entry.refresh(); channel?.postMessage(null); },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      if (listeners.size === 1) {
+        window.addEventListener('focus', onReturn);
+        document.addEventListener('visibilitychange', onReturn);
+        if (window.BroadcastChannel) {
+          channel = new window.BroadcastChannel('report-access');
+          channel.onmessage = entry.refresh;
+        }
+        stop = entry.subscribe();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size) return;
+        stop();
+        snapshot = waiting;
+        channel?.close();
+        channel = undefined;
+        window.removeEventListener('focus', onReturn);
+        document.removeEventListener('visibilitychange', onReturn);
+      };
+    },
+  };
+}
+
+const inactive = () => () => {};
+export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, enabled = true): Access & {
+  account: string | null; scope: string; client: RecurringMentionsClient; checkAccess(): void; notifyAccess?(): void;
+} {
   const role = useUserRole();
-  const currentScope = () => textAnalysisScopeKey(bridgeTransportStore.getState(), role, account);
-  const scope = useSyncExternalStore(bridgeTransportStore.subscribe, currentScope, currentScope);
-  const client = useMemo(() => createRecurringMentionsClient(), []);
-  const [revision, setRevision] = useState(0);
-  const checkAccess = useCallback(() => setRevision(value => value + 1), []);
-  useEffect(() => {
-    const onReturn = () => { if (!document.hidden) checkAccess(); };
-    window.addEventListener('focus', onReturn);
-    document.addEventListener('visibilitychange', onReturn);
-    return () => {
-      window.removeEventListener('focus', onReturn);
-      document.removeEventListener('visibilitychange', onReturn);
-    };
-  }, [checkAccess]);
-  const [pilot, setPilot] = useState<{ scope: string; value: PaidInsightsCapability | null; uncertain?: boolean } | null>(null);
-  useEffect(() => {
-    if (!textAnalysisScopeReady(bridgeTransportStore.getState(), role, account)) return;
-    const controller = new AbortController();
-    void client.capability(controller.signal).then(value => {
-      if (!controller.signal.aborted) setPilot({ scope, value });
-    }).catch(() => {
-      if (!controller.signal.aborted) setPilot(previous => ({
-        scope, value: previous?.scope === scope ? previous.value : null, uncertain: true,
-      }));
-    });
-    return () => controller.abort();
-  }, [account, client, revision, role, scope]);
-  const current = pilot?.scope === scope ? pilot : null;
-  return { account, scope, client, access: current?.value ?? null, checkAccess, uncertain: current?.uncertain };
+  const current = () => {
+    const state = store.getState();
+    const account = enabled ? state.creatorAccountId ?? null : null;
+    return JSON.stringify([textAnalysisScopeKey({ ...state, creatorAccountId: account }, role, account), state.bindingRevision]);
+  };
+  const scope = useSyncExternalStore(store.subscribe, current, current);
+  const state = store.getState();
+  const account = enabled ? state.creatorAccountId ?? null : null;
+  let entry = entries.get(store);
+  if (entry?.scope !== scope) {
+    entry = reportAccess(store, scope);
+    if (enabled) entries.set(store, entry);
+  }
+  const ready = textAnalysisScopeReady({ ...state, creatorAccountId: account }, role, account);
+  const result = useSyncExternalStore(ready ? entry.subscribe : inactive, entry.read, entry.read);
+  return { account, scope, client: entry.client, checkAccess: entry.checkAccess, notifyAccess: entry.notify, ...result };
 }
 
 export function useFindingsScope() {
@@ -60,52 +99,34 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   const key = JSON.stringify([scope, profile]);
   const [observed, setObserved] = useState<Observation | null>(null);
   const latest = useRef<Observation | null>(null);
-  const wake = useRef<(() => void) | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     const ref = expectedAccountRef(account);
     if (activeRate?.scope !== key) activeRate = { scope: key, rate: new ReadingRate() };
     const rate = activeRate.rate;
-    let timer: ReturnType<typeof setTimeout>;
-    let fetching = false;
-    let again = false;
-    let failures = 0;
-    async function poll() {
-      if (fetching || controller.signal.aborted) return;
-      fetching = true;
+    let newest = 0;
+    const stop = websocketService.watchReport(async sample => {
+      if (sample.creator_account_id !== account) return;
+      const arrival = ++newest;
       let read: ProgressRead;
       try {
-        read = await readRecurringProgress(await ref, profile, controller.signal);
-      } catch {
-        read = { kind: 'error' };
-      }
-      if (controller.signal.aborted) return;
-      failures = read.kind === 'error' ? failures + 1 : 0;
+        read = sample.status === 'current'
+          ? { kind: 'current', value: parseRecurringProgress(sample.value, await ref, profile) }
+          : { kind: sample.status };
+      } catch { read = { kind: 'error' }; }
+      if (controller.signal.aborted || newest !== arrival) return;
+      if (read.kind === 'error' && latest.current?.key === key && latest.current.read.kind === 'current') return;
       const current = read.kind === 'current' ? read.value : null;
-      const prior = latest.current?.key === key && latest.current.read.kind === 'current' ? latest.current : null;
-      // A failed read keeps the last verified progress for this scope. Without it, a failure shows from the
-      // third in a row, so a routine unavailable read is retried before it is reported.
-      if (read.kind !== 'error' || (!prior && failures >= 3)) {
-        latest.current = { key, read, ...rate.observe(current, Date.now()) };
-        setObserved(latest.current);
-      }
-      fetching = false;
-      if (read.kind === 'denied') { onDenied(); return; }
-      timer = setTimeout(() => { void poll(); }, again ? 0 : failures > 0 && failures < 3 ? 1000 : current?.running ? 3000 : 8000);
-      again = false;
-    }
-    wake.current = () => {
-      if (fetching) { again = true; return; }
-      clearTimeout(timer);
-      void poll();
-    };
-    void poll();
-    return () => { controller.abort(); clearTimeout(timer); wake.current = null; };
+      latest.current = { key, read, ...rate.observe(current, Date.now()) };
+      setObserved(latest.current);
+      if (read.kind === 'denied') onDenied();
+    });
+    return () => { controller.abort(); stop(); };
   }, [account, key, profile, onDenied]);
   const publicationId = baseline?.publication_id;
   const previousPublication = useRef(publicationId);
   useEffect(() => {
-    if (publicationId && publicationId !== previousPublication.current) wake.current?.();
+    if (publicationId && publicationId !== previousPublication.current) websocketService.refreshReport();
     previousPublication.current = publicationId;
   }, [publicationId]);
   const value = observed?.key === key ? observed : null;
@@ -162,13 +183,13 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   useEffect(() => {
     if (value?.read.kind === 'current') retryPage.current?.();
   }, [value]);
-  const visible = first && first.owner === owner && (includeEarlyRows || first.key === pageKey) ? first : null;
+  const visible = source && first && first.owner === owner && (includeEarlyRows || first.key === pageKey) ? first : null;
   const page = visible?.page ?? null;
   const coverage = page?.coverage;
   const complete = Boolean(current && settled && visible?.key === pageKey && coverage?.scan_complete
     && coverage.eligible_messages === current.discovered && coverage.complete_messages === current.assessed
     && coverage.partial_messages === current.partly_read && coverage.pending_messages === 0);
-  return { baseline: visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
+  return { baseline: value?.read.kind === 'invalidated' ? null : visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
     kind: value?.read.kind, minutes: value?.minutes ?? null,
-    lostEstimate: value?.lostEstimate ?? false, retry: () => wake.current?.() };
+    lostEstimate: value?.lostEstimate ?? false, retry: () => websocketService.refreshReport() };
 }

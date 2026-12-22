@@ -2,10 +2,11 @@ import { createStore } from 'zustand';
 
 import type { BridgeTransportState } from './transportStore';
 import { parseEnrollmentView, textAnalysisCanonicalJson, type ClientIntentCursor, type EnrollmentCommand, type EnrollmentView } from '../analytics/textAnalysisContract';
+import { followAnalysis } from '../services/localAnalysis';
 import { textAnalysisApi } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
 
-export type TextAnalysisContext = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection'>;
+export type TextAnalysisContext = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection'> & Partial<Pick<BridgeTransportState, 'companion'>>;
 export type TextAnalysisRole = 'creator-ceo' | 'operator' | null;
 export function textAnalysisScopeKey(context: TextAnalysisContext, role: TextAnalysisRole, account: string | null) {
   return JSON.stringify([account, context.creatorAccountId, role, context.connection, context.session?.connection_id, context.session?.bridge_session_id]);
@@ -30,12 +31,15 @@ const initial: TextAnalysisExecutionState = { binding: '', status: 'unavailable'
 export function createTextAnalysisExecutionStore(client: TextAnalysisClient = createTextAnalysisClient(textAnalysisApi)) {
   const store = createStore<TextAnalysisExecutionState>(() => ({ ...initial }));
   let key = '', account: string | null = null, enabled = false, sequence = 0;
+  let page: ClientIntentCursor | undefined;
+  let watcher: ReturnType<typeof followAnalysis> | undefined;
+  let checkpoint: TextAnalysisContext['companion'];
   let controller: AbortController | null = null;
   function invalidate() { sequence += 1; controller?.abort(); controller = null; }
   function begin() {
     invalidate(); controller = new AbortController(); const id = sequence, binding = key, signal = controller.signal;
     const active = () => enabled && id === sequence && binding === key && !signal.aborted;
-    return { active, signal } satisfies TextAnalysisLifetime;
+    return { active, signal, binding } satisfies TextAnalysisLifetime;
   }
   function setObservation(value: TextAnalysisObservation) {
     const prior = store.getState().observations.find((item) => item.locator.kind === value.locator.kind && item.locator.key === value.locator.key);
@@ -52,12 +56,15 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     if (prior?.intent && value.intent === null) return { ...value, intent: prior.intent };
     return value;
   }
-  async function refresh(after?: ClientIntentCursor) {
+  async function refresh(after?: ClientIntentCursor, passive = false) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, status: 'loading', view: null, message: null });
-    const results = await Promise.allSettled([client.api.current(lifetime.signal), client.restore(after, lifetime)]);
+    const lifetime = begin();
+    if (!passive) store.setState({ busy: true, status: 'loading', view: null, message: null });
+    const results = await Promise.allSettled([client.api.current(lifetime.signal), client.restore(after, lifetime,
+      passive ? store.getState().observations.find(item => item.state !== 'resolved') : undefined, passive)]);
     if (!lifetime.active()) return;
     const [current, recovered] = results;
+    if (recovered.status === 'fulfilled') page = after;
     let view: EnrollmentView | null = null;
     if (current.status === 'fulfilled') {
       try { view = parseEnrollmentView(current.value, account!); } catch { /* Refuse a mismatched view. */ }
@@ -65,8 +72,9 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     store.setState({ view, status: view ? 'ready' : 'error', busy: false,
       observations: recovered.status === 'fulfilled' ? mergeObservations(recovered.value.items.filter((item) => item.locator.kind === 'enrollment_command')) : store.getState().observations,
       nextAfter: recovered.status === 'fulfilled' ? recovered.value.next_after : store.getState().nextAfter,
-      message: !view ? 'Processing management is unavailable for this session. Saved results have separate read access.'
-        : recovered.status === 'rejected' ? 'Retained requests could not be checked. Check status before changing processing.' : null });
+      message: !view ? 'Analysis settings aren’t available right now.'
+        : recovered.status === 'rejected' ? 'Waiting for earlier changes.' : null });
+    void watcher?.drain();
   }
   function mergeObservations(items: TextAnalysisObservation[]) {
     const fresh = new Set(items.map((item) => `${item.locator.kind}:${item.locator.key}`));
@@ -77,9 +85,21 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     return merged;
   }
   function setContext(context: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
-    const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) return;
+    const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) {
+      if (context.companion && context.companion !== checkpoint) {
+        checkpoint = context.companion;
+        watcher?.refresh();
+      }
+      return;
+    }
+    watcher?.stop();
+    page = undefined;
+    checkpoint = context.companion;
     invalidate(); key = next; account = expectedAccount; enabled = textAnalysisScopeReady(context, role, expectedAccount);
-    store.setState({ ...initial, binding: key }); if (enabled) void refresh();
+    store.setState({ ...initial, binding: key }); if (enabled) {
+      watcher = followAnalysis(() => refresh(page, true), () => store.getState().busy);
+      void refresh();
+    }
   }
   function buildCommand(action: EnrollmentCommand['action'], profile?: string): EnrollmentCommand | null {
     const state = store.getState(), current = state.view?.current;
@@ -104,11 +124,18 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
         store.setState({ view, status: 'ready' });
       }
       if (lifetime.active()) store.setState({ message: value.state === 'resolved' ? null
-        : value.state === 'absent' ? 'The retained command has no recorded outcome. You may explicitly retry that exact command.'
-          : 'The command outcome is unknown. Check the original retained request before continuing.' });
+        : value.state === 'absent' ? 'Your last change hasn’t been applied.'
+          : 'Waiting for your last change.' });
     } catch {
-      if (lifetime.active()) store.setState({ view: null, status: 'error', message: 'The command could not be verified. Check its original status before continuing.' });
-    } finally { if (lifetime.active()) store.setState({ busy: false }); }
+      if (lifetime.active()) store.setState({ view: null, status: 'error', message: 'Waiting for your last change.' });
+    } finally {
+      if (lifetime.active()) {
+        store.setState({ busy: false });
+        watcher?.notify();
+        if (store.getState().observations.some(item => item.state === 'unknown')) watcher?.refresh();
+        else void watcher?.drain();
+      }
+    }
   }
   function submit(command: EnrollmentCommand) {
     const state = store.getState();
@@ -124,7 +151,7 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     const intent = observation.intent;
     return observe((lifetime) => client.retry(intent, lifetime));
   }
-  function dispose() { invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
+  function dispose() { watcher?.stop(); invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, buildCommand, submit, recover, retry, dispose } };
 }
 export type TextAnalysisExecutionStore = ReturnType<typeof createTextAnalysisExecutionStore>;

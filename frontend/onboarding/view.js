@@ -266,10 +266,9 @@ export function renderSetup(document, state) {
     taskTitle = 'Setup couldn’t continue';
   } else if (securing) {
     if (passkeyKnown) {
-      taskTitle = needsNativeSetup ? 'Finish passkey setup' : authentication.enrolled ? 'Confirm it’s you' : 'Protect your analytics on this computer';
+      taskTitle = needsNativeSetup ? 'Finish passkey setup' : authentication.enrolled ? 'Confirm it’s you' : 'Create your passkey';
       taskDescription = needsNativeSetup ? 'Finish setting up your passkey in the app.'
-        : authentication.enrolled ? 'Your computer will ask you to confirm it’s you.'
-          : 'Create a passkey. Your computer will ask you to confirm it’s you, so only you can open your analytics here.';
+        : 'Your computer will ask you to confirm it’s you.';
     } else if (lapsed) [taskTitle, taskDescription] = lapsed;
     else if (checkingPasskey) taskTitle = 'Checking this computer…';
     else taskTitle = 'Can’t check your passkey right now';

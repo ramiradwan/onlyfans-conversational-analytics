@@ -208,7 +208,7 @@ async function assertSameDocumentFull(pairingPage, identityPage, worker, account
  * The browser test supplies the explicit operator actions through the retained
  * comparison-recovery API; installed qualification covers native task dispatch.
  */
-export async function pairCompanionForCapture(context) {
+export async function pairCompanionForCapture(context, { beforeConfirm, onAdmitted } = {}) {
   const bridge = bridgePage(context);
   await bridge.reload({ waitUntil: 'domcontentloaded' });
   const config = await servedRuntimeConfig(bridge);
@@ -235,6 +235,10 @@ export async function pairCompanionForCapture(context) {
     });
     await expect.poll(() => setup.evaluate(() => globalThis.__capturePairingStatus?.state),
       { timeout: 20_000 }).toBe('compare');
+    expect(await setup.evaluate(() => globalThis.__capturePairingStatus.owns_attempt)).toBe(true);
+    const comparison = setup.locator('#desktop-comparison-code');
+    await expect(comparison).toHaveCount(1);
+    await expect(comparison).toBeHidden();
     const code = await setup.evaluate(() => globalThis.__capturePairingStatus.comparison_code);
     expect(code).toMatch(/^[0-9]{6}$/u);
     let current;
@@ -245,12 +249,14 @@ export async function pairCompanionForCapture(context) {
     expect(current.pairing_id).toBe(opened.pairing_id);
     expect(current.creator_account_id).toBe(config.CREATOR_ID);
     expect(current.comparison_code).toBe(code);
+    await beforeConfirm?.();
     const confirmed = await confirmCompanionPairing(context, opened.pairing_id, current.version, code);
     // Confirmation returns the admitted durable pin, not the window that it
     // consumed. The Agent must still finish its independent storage commit.
     expect(confirmed.state).toBe('admitted');
     expect(confirmed.pairing_id).toBe(opened.pairing_id);
     expect(confirmed.creator_account_id).toBe(config.CREATOR_ID);
+    await onAdmitted?.();
     await expect.poll(() => setup.evaluate(() => globalThis.__capturePairingStatus?.state),
       { timeout: 20_000 }).toBe('paired');
     await waitForBoundFullSession(worker);

@@ -8,6 +8,7 @@ import { CommercialActivationControls } from '../components/CommercialActivation
 import { CompanionPairingControls } from '../components/CompanionPairingControls';
 import { CreatorVaultControls } from '../components/CreatorVaultControls';
 import { NlpDependencyControls } from '../components/NlpDependencyControls';
+import { ConnectionLine } from '../components/ui/ConnectionLine';
 import { ReservedSection } from '../components/ui/ReservedRegion';
 import { SETTINGS_SECTION_INDENT } from '../components/ui/SettingsSection';
 import type { CompanionPairingApi } from '../services/companionPairingApi';
@@ -18,7 +19,7 @@ import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens } from '../theme';
-import { extensionConnection, extensionLabel } from '../utils/statusCopy';
+import { browserSummary, extensionConnection } from '../utils/statusCopy';
 
 const SettingsSurface = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.paper,
@@ -195,16 +196,7 @@ export default function SettingsWithVaultView({
 
   const agent = transport.connection === 'connected' && transport.agent?.creator_account_id === transport.creatorAccountId
     ? transport.agent : null;
-  const extConnection = extensionConnection(agent);
-  const browserSurface = agent?.browser;
-  const extensionSummary = extConnection !== 'connected'
-    ? extensionLabel(extConnection)
-    : !browserSurface ? 'Not checked'
-      : browserSurface.legal_review_required || browserSurface.site_access !== 'granted'
-      ? 'Needs attention'
-      : browserSurface.capture === 'paused'
-        ? 'Paused'
-        : browserSurface.capture === 'off' ? 'Off' : 'Connected';
+  const extensionSummary = browserSummary(extensionConnection(agent), agent?.browser ?? null);
 
   const sectionHint = (id: SettingsSectionId): string | null => {
     if (id === 'browser-extension') return attentionHint(extensionSummary);
@@ -228,9 +220,7 @@ export default function SettingsWithVaultView({
       >
         <Box>
           <Typography component="h1" variant="h4">Settings</Typography>
-          <Typography variant="body2" sx={{ color: 'text.secondary', mt: 0.5 }}>
-            Manage collection, analytics, and stored messages.
-          </Typography>
+          <Box sx={{ mt: 0.5 }}><ConnectionLine subtitle="Manage collection, analytics, and stored messages." /></Box>
         </Box>
 
         {/* A horizontal jump strip on narrow viewports (< md). It scrolls with the page, so nothing above the
@@ -397,7 +387,7 @@ export default function SettingsWithVaultView({
                 </Box>
                 <Box id="message-history" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-history" size={{ xs: 0, sm: 0 }} title="Message history" label="Loading…">
-                    <SettingsView
+                    <SettingsView key={transport.sessionRevision}
                       api={historyApi}
                       browserApi={browserApi}
                       desktopApi={onboardingApi}
@@ -415,7 +405,7 @@ export default function SettingsWithVaultView({
               <SettingsSurface elevation={0}>
                 <Box id="full-analytics" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-activation" size={{ xs: 0, sm: 0 }} title="Full analytics" label="Loading…">
-                    <CommercialActivationControls
+                    <CommercialActivationControls key={transport.bindingRevision}
                       api={activationApi}
                       onboarding={onboardingApi}
                       creatorAccountId={transport.creatorAccountId}
@@ -427,7 +417,7 @@ export default function SettingsWithVaultView({
                 <Box id="text-analysis" data-settings-section tabIndex={-1}
                   sx={{ ...sectionAnchorSx, ...(textAnalysisAvailable ? {} : { display: 'none' }) }}>
                   <ReservedSection grow id="settings-text-analysis" size={{ xs: 0, sm: 0 }} title="Text analysis" label="Loading…">
-                    <NlpDependencyControls
+                    <NlpDependencyControls key={transport.bindingRevision}
                       api={nlpApi}
                       client={textAnalysisClient}
                       reissueApi={textAnalysisReissueApi}
@@ -447,7 +437,7 @@ export default function SettingsWithVaultView({
               <SettingsSurface elevation={0}>
                 <Box id="creator-vault" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-vault" size={{ xs: 0, sm: 0 }} title="Stored messages" label="Loading…">
-                    <CreatorVaultControls api={vaultApi} />
+                    <CreatorVaultControls key={transport.sessionRevision} api={vaultApi} />
                   </ReservedSection>
                 </Box>
               </SettingsSurface>

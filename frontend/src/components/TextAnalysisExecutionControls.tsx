@@ -1,10 +1,11 @@
 import AutoModeOutlined from '@mui/icons-material/AutoModeOutlined';
-import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
 import { Panel, ReservedText, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
 import { useStartupMessage } from '../hooks/useStartupMessage';
+import { watchModel } from '../hooks/watchModel';
 import { StatusLine } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
 import type { EnrollmentCommand } from '../analytics/textAnalysisContract';
@@ -27,7 +28,7 @@ export interface TextAnalysisControlProps {
 }
 const pauseCopy = {
   files: 'To continue, the report needs the files it started with.',
-  earlier: 'Earlier changes still need checking. Select Check next.',
+  earlier: 'Earlier changes are still pending.',
   blocked: 'Resume processing is unavailable right now.',
   resume: 'Processing is paused. Select Resume processing to continue.',
 };
@@ -37,8 +38,9 @@ const reportCopy = {
   setup: 'Keep your report up to date as new messages arrive.',
 };
 const accountSummary = 'Analyze this account’s new messages automatically.';
-const reviewLabels = ['Review enablement', 'Review profile replacement'] as const;
-const PROCESSING_STATUS_LABELS = ['Needs attention', 'Checking…', 'Not enrolled', 'Enabled', 'Paused', 'Retired'] as const;
+const analysisName = (profile: NlpDependencyProfile) => profile.tasks?.map(task =>
+  task === 'message_topics' ? 'Topics' : 'Exact mentions').join(' and ');
+const PROCESSING_STATUS_LABELS = ['Waiting', 'Needs attention', 'Checking…', 'Off', 'Enabled', 'Paused'] as const;
 export const approvedTextAnalysisProfile =(profile: NlpDependencyProfile) => profile.catalogued && !profile.withdrawn
   && profile.languages?.includes('en') && profile.tasks !== null && profile.tasks.length > 0
   && profile.tasks.every((task) => ['message_topics', 'concept_mentions'].includes(task));
@@ -78,6 +80,11 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
     const binding = textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId);
     const active = () => !controller.signal.aborted && binding === textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId)
       && textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId);
+    if (active() && creatorAccountId && dependenciesApi === nlpDependenciesApi) {
+      return watchModel(creatorAccountId, value => {
+        if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []);
+      }, () => setProfiles([]));
+    }
     if (active()) void dependenciesApi.get(controller.signal).then((value) => {
       if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []);
     }).catch(() => { if (active()) setProfiles([]); });
@@ -91,15 +98,16 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
     if (seen.current !== null && seen.current !== enrollment) onEnrollmentChange?.();
     seen.current = enrollment;
   }, [enrollment, onEnrollmentChange]);
-  const selected = profiles.find((entry) => entry.profile_sha256 === (preferredProfile ?? profile)
+  const selection = preferredProfile ?? (profiles.length === 1 ? profiles[0].profile_sha256 : profile);
+  const selected = profiles.find((entry) => entry.profile_sha256 === selection
     && (!preferredProfile || entry.installed && entry.prepared && entry.tasks?.length === 1 && entry.tasks[0] === 'concept_mentions'));
   const blocked = state.busy || !current || Boolean(state.message) || state.nextAfter !== null || state.recoveryOverflow || state.recoveryConflict
     || state.observations.some((item) => item.state !== 'resolved');
   const feedback = [
     state.busy ? 'Checking account processing…' : null,
     state.message,
-    state.recoveryOverflow ? 'Retained request recovery reached its limit. New processing changes are unavailable.' : null,
-    state.recoveryConflict ? 'The original request meaning could not be verified. New processing changes are unavailable.' : null,
+    state.recoveryOverflow ? 'Too many changes are waiting. Analysis can’t change yet.' : null,
+    state.recoveryConflict ? 'An earlier change doesn’t match. Analysis can’t change yet.' : null,
   ].filter(Boolean).join(' ');
   const headerStatus: SectionStatus<(typeof PROCESSING_STATUS_LABELS)[number]> | null = startup ? null : state.status === 'error' || state.recoveryOverflow || state.recoveryConflict
     ? { label: 'Needs attention', tone: 'warning' }
@@ -108,121 +116,84 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
       : !current
         ? null
         : current.enrollment_id === null
-          ? { label: 'Not enrolled', tone: 'default' }
+          ? { label: 'Off', tone: 'default' }
           : current.state === 'enabled'
             ? { label: 'Enabled', tone: 'success' }
             : current.state === 'paused'
               ? { label: current.capsule_available && !blocked ? 'Paused' : 'Needs attention', tone: 'default' }
-              : { label: 'Retired', tone: 'default' };
+              : { label: 'Off', tone: 'default' };
   useReportedStatus(onStatus, headerStatus);
-  function open(action: EnrollmentCommand['action']) { setReview(store.actions.buildCommand(action, selected?.profile_sha256)); }
-  const summary = current?.state === 'paused'
-    ? !current.capsule_available ? pauseCopy.files : state.nextAfter ? pauseCopy.earlier : blocked ? pauseCopy.blocked : pauseCopy.resume
-    : !preferredProfile ? accountSummary
-      : current?.state === 'enabled' ? reportCopy.enabled
-        : current?.enrollment_id === null && !selected && !modelPrepared ? reportCopy.download : reportCopy.setup;
-  const summaries = [...Object.values(pauseCopy), ...preferredProfile ? Object.values(reportCopy) : [accountSummary]];
+  const pending = state.observations.find(item => item.state !== 'resolved');
+  useEffect(() => {
+    if (state.nextAfter && !state.busy && !state.message) void store.actions.refresh(state.nextAfter);
+  }, [store, state.nextAfter, state.busy, state.message]);
+  function open(action: EnrollmentCommand['action'], choice = selected) {
+    setReview(store.actions.buildCommand(action, choice?.profile_sha256));
+  }
+  const enrolled = Boolean(current?.enrollment_id);
+  const choices = preferredProfile ? profiles.filter(item => item === selected) : profiles;
+  const name = (item: NlpDependencyProfile) => {
+    const matches = choices.filter(entry => analysisName(entry) === analysisName(item));
+    return analysisName(item) + (matches.length > 1 ? ' ' + (matches.indexOf(item) + 1) : '');
+  };
+  const options = enrolled && !blocked ? [
+    ...choices.filter(item => item.profile_sha256 !== state.view?.profile?.profile_sha256)
+      .map(item => ({ label: 'Switch to ' + name(item), onSelect: () => open('replace', item) })),
+    { label: 'Turn off analysis', destructive: true, onSelect: () => open('retire') },
+  ] : [];
+  const reviewPending = pending && (pending.state === 'absent' || pending.state === 'unretained')
+    && pending.intent?.kind === 'enrollment_command' && !state.recoveryConflict && !state.recoveryOverflow && current;
+  const summary = reviewPending ? 'Your last change still needs your approval.'
+    : current?.state === 'paused'
+      ? !current.capsule_available ? pauseCopy.files : state.nextAfter ? pauseCopy.earlier : blocked ? pauseCopy.blocked : pauseCopy.resume
+      : current?.state === 'enabled' ? preferredProfile ? reportCopy.enabled : 'New messages are analyzed automatically.'
+        : !preferredProfile ? accountSummary
+          : reportCopy.setup;
+  const summaries = [...Object.values(pauseCopy), ...Object.values(reportCopy), accountSummary];
   return <Panel component="section" aria-label="Account text processing">
     <SectionHeader
       icon={<AutoModeOutlined />}
       title={preferredProfile ? 'Full report processing' : 'Account text processing'}
       summary={<ReservedText reserve={summaries} text={summary} />}
-      status={headerStatus}
+      status={headerStatus ?? { label: 'Waiting', tone: 'default' }}
+      menu={options} reserveMenu
       statusLabels={PROCESSING_STATUS_LABELS}
     />
     <Stack spacing={1.75} data-journey-state="textanalysis.processing_controls">
-      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-        <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.refresh()}>Check processing status</Button>
+      {startup ? <StartupStatus message={startup} /> : <StatusLine id="processing-feedback" size={{ xs: 20, sm: 20 }} text={feedback || null}
+        summary={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'Needs attention' : state.busy ? 'Checking…' : 'Status'} detailsOnly quietSummary
+        tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />}
+      <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minHeight: '2.5rem' }}>
+        {pending ? <Typography component="span" variant="body2" data-journey-state="textanalysis.processing_recovery">
+          {reviewPending ? <Button size="small" variant="outlined" disabled={state.busy} onClick={() => {
+              if (pending.intent?.kind === 'enrollment_command') setReview(pending.intent.body);
+            }}>Review change</Button> : 'Waiting for your last change.'}
+        </Typography> : !current ? <Typography variant="body2">Waiting for account details.</Typography> : (enrolled
+          ? current.state === 'paused'
+            ? <Button size="small" variant="outlined" disabled={blocked || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
+            : <Button size="small" variant="outlined" disabled={blocked} onClick={() => open('pause')}>Pause processing</Button>
+          : <>
+            {!preferredProfile && profiles.length > 1 && <TextField select size="small" label="Analysis" value={selected?.profile_sha256 ?? ''}
+              onChange={event => { setProfile(event.target.value); setReview(null); }} sx={{ minWidth: 150 }}>
+              {profiles.map(item => <MenuItem key={item.profile_sha256} value={item.profile_sha256}>{name(item)}</MenuItem>)}
+            </TextField>}
+            {choices.length > 0
+              ? <Button size="small" variant="outlined" disabled={blocked || !selected} onClick={() => open('enable')}>Turn on analysis</Button>
+              : <Typography variant="body2">{preferredProfile ? modelPrepared ? 'Waiting for setup details…' : reportCopy.download : 'Analysis needs a download first.'}</Typography>}
+          </>)}
       </Stack>
-        {startup ? <StartupStatus message={startup} /> : <StatusLine id="processing-feedback" text={feedback || null}
-          summary={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'Needs attention' : state.busy ? 'Checking…' : 'Status'} detailsOnly quietSummary
-          tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />}
-      {current && <>
-        <Box
-          sx={{
-            bgcolor: 'surface.subtle',
-            border: '1px solid',
-            borderColor: 'divider',
-            borderRadius: 1.5,
-            display: 'grid',
-            gap: 1.5,
-            gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))' },
-            p: 2,
-          }}
-        >
-          <Box>
-            <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>Retained profile</Typography>
-            <Typography variant="body2" sx={{ fontWeight: 500 }}>
-              {state.view?.profile ? `${state.view.profile.profile_id} · ${state.view.profile.revision}` : 'Unavailable'}
-            </Typography>
-          </Box>
-          {state.view?.profile && <Box>
-            <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>Supported language & tasks</Typography>
-            <Typography variant="body2">
-              {`English · ${state.view.profile.tasks.map((task) => task.task === 'message_topics' ? 'Topics' : 'Exact mentions').join(', ')}`}
-            </Typography>
-          </Box>}
-        </Box>
-        {!preferredProfile && <TextField
-          select
-          size="small"
-          label="Profile"
-          value={profile}
-          sx={{ maxWidth: 360 }}
-          onChange={(event) => { setProfile(event.target.value); setReview(null); }}
-        >
-          <MenuItem value="">Choose a profile</MenuItem>
-          {profiles.map((entry) => <MenuItem key={entry.profile_sha256} value={entry.profile_sha256}>{entry.profile_id} · {entry.revision}</MenuItem>)}
-        </TextField>}
-        {!preferredProfile && profiles.length === 0 && (
-          <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-            No approved profiles are available.
-          </Typography>
-        )}
-        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={blocked || !selected} onClick={() => open(current.enrollment_id === null ? 'enable' : 'replace')}>
-            <ReservedText reserve={reviewLabels} text={current.enrollment_id === null ? reviewLabels[0] : reviewLabels[1]} />
-          </Button>
-          <Button size="small" variant="outlined" disabled={blocked || !current.enrollment_id || current.state !== 'enabled'} onClick={() => open('pause')}>Pause processing</Button>
-          <Button size="small" variant="outlined" disabled={blocked || current.state !== 'paused' || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
-          <Button size="small" color="error" disabled={blocked || !current.enrollment_id || current.state === 'retired'} onClick={() => open('retire')}>Retire processing</Button>
-        </Stack>
-      </>}
-      {state.observations.map((item, index) => (
-        <Stack
-          key={`${item.locator.kind}:${item.locator.key}`}
-          spacing={1}
-          data-journey-state="textanalysis.processing_recovery"
-          sx={{
-            bgcolor: 'surface.subtle',
-            border: '1px solid',
-            borderColor: 'divider',
-            borderRadius: 1.5,
-            p: 2,
-          }}
-        >
-          <Typography variant="body2">Earlier change {index + 1} · {item.state === 'resolved' ? 'checked' : item.state === 'absent' ? 'no result' : 'needs checking'}</Typography>
-          <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-            <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.recover(item.locator)}>Check original command</Button>
-            {item.state !== 'resolved' && item.intent && <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.retry(item)}>Retry exact command</Button>}
-          </Stack>
-        </Stack>
-      ))}
-      {state.nextAfter && (
-        <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(state.nextAfter!)}>
-          Check next
-        </Button>
-      )}
     </Stack>
     <Dialog open={review !== null} onClose={() => setReview(null)} aria-labelledby="processing-command-title">
       <DialogTitle id="processing-command-title">Review processing change</DialogTitle>
       <DialogContent data-journey-state="textanalysis.processing_review">{review && <Stack spacing={1}>
-        <Typography variant="body2">{({ enable: 'Enable processing', replace: 'Replace the processing profile', pause: 'Pause processing', resume: 'Resume processing', retire: 'Retire processing' })[review.action]}.</Typography>
-        {review.expected_profile_sha256 && <Typography variant="body2">Approved profile: {profiles.find((entry) => entry.profile_sha256 === review.expected_profile_sha256)?.profile_id} · {profiles.find((entry) => entry.profile_sha256 === review.expected_profile_sha256)?.revision}.</Typography>}
+        <Typography variant="body2">{({ enable: 'Turn on analysis', replace: 'Change analysis', pause: 'Pause processing', resume: 'Resume processing', retire: 'Turn off analysis' })[review.action]}.</Typography>
+        {choices.filter(item => item.profile_sha256 === review.expected_profile_sha256).map(item =>
+          <Typography key={item.profile_sha256} variant="body2">{name(item)}</Typography>)}
         {review.action === 'retire' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Processing stops for this account. Saved results stay.</Typography>}
       </Stack>}</DialogContent>
       <DialogActions><Button size="small" onClick={() => setReview(null)}>Back</Button><Button size="small" variant="contained" disabled={state.busy || !review} onClick={() => {
-        if (review) { const command = review; setReview(null); void store.actions.submit(command); }
+        if (review) { const command = review; setReview(null); if (pending?.locator.key === command.command_key) void store.actions.retry(pending);
+          else void store.actions.submit(command); }
       }}>Confirm processing change</Button></DialogActions>
     </Dialog>
   </Panel>;

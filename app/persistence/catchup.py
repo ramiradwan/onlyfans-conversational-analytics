@@ -88,7 +88,7 @@ class CatchupLedger:
     def _stable_row(self, c, account, now):
         """A snapshot can answer only when no durable transition is needed."""
         r = self._existing(c, account)
-        if r is None or r["last_closed_at"] is None:
+        if r is None or (r["last_closed_at"] is None and self._baseline(c, account) is not None):
             return None  # Initialization/baseline seeding uses the writer.
         original = r.copy()
         if not self._tick(c, r, now, persist=False) or r != original:
@@ -199,11 +199,20 @@ class CatchupLedger:
                 self._save(c, r)
 
     def expire(self, *, now):
-        with self.database.transaction() as c:
-            for account, in c.execute("SELECT creator_account_id FROM message_catchup").fetchall():
+        accounts = "SELECT creator_account_id FROM message_catchup"
+
+        def read(c):
+            return all(self._stable_row(c, account, now) is not None
+                       for account, in c.execute(accounts).fetchall()) or None
+
+        def write(c):
+            for account, in c.execute(accounts).fetchall():
                 r = self._load(c, account)
                 self._tick(c, r, now)
                 self._save(c, r)
+            return True
+
+        self.database.read_or_transaction(read, write)
 
     def report(self, account, value, *, now):
         with self.database.transaction() as c:
@@ -321,6 +330,12 @@ class CatchupLedger:
                     return deferred("history_incomplete")
                 if not r["observing"] and r["blind_catchup_done"]:
                     return done({"result": "not_needed"})
+                # A replacement worker can report before the page starts observing.
+                # A blind inventory cannot close this gap and would spend the next grant.
+                if (not r["observing"] and r["last_grant_at"] and r["last_observing_report_at"]
+                        and (now - instant(r["last_observing_report_at"])).total_seconds()
+                        <= self.policy.capture_report_max_age_seconds):
+                    return deferred("not_runnable", 1)
                 if r["last_grant_at"] is not None:
                     wait = self.policy.catchup_grant_min_interval_minutes * 60 - (now - instant(r["last_grant_at"])).total_seconds()
                     if wait > 0:

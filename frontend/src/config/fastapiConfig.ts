@@ -40,6 +40,7 @@ export function getConfig(): FastAPIConfig {
           : undefined,
       USER_ID: injected.USER_ID ?? undefined,
       CREATOR_ID: injected.CREATOR_ID ?? undefined,
+      BRIDGE_BINDING: injected.BRIDGE_BINDING ?? undefined,
       BRIDGE_AUTH_TICKET: injected.BRIDGE_AUTH_TICKET ?? undefined,
       SETUP_TRANSFER_RECEIVER_URL: setupTransferReceiverUrl(injected.SETUP_TRANSFER_RECEIVER_URL),
     };

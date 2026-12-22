@@ -33,7 +33,8 @@ def authorized_platform_identities() -> Mapping[str, str]:
 
     try:
         store = _identity_store(str(settings.auth_database_path))
-        accounts = eligible_accounts(store, now=datetime.now(timezone.utc))
+        with store.database.shared_reads():
+            accounts = eligible_accounts(store, now=datetime.now(timezone.utc))
     except (OSError, ValueError, sqlite3.Error):
         return {}
     return {

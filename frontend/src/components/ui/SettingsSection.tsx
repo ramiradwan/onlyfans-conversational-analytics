@@ -113,6 +113,7 @@ export function SectionHeader({
   headingProps,
   icon,
   menu,
+  reserveMenu = false,
   status,
   statusLabels,
   sx,
@@ -122,6 +123,7 @@ export function SectionHeader({
   headingProps?: Pick<TypographyProps<'h2'>, 'id' | 'ref' | 'sx' | 'tabIndex'>;
   icon?: ReactNode;
   menu?: readonly SectionMenuItem[];
+  reserveMenu?: boolean;
   status?: SectionStatus | null;
   /** Every label the status can show, so the chip keeps one width. */
   statusLabels?: readonly string[];
@@ -130,7 +132,7 @@ export function SectionHeader({
   title: string;
 }) {
   const { sx: headingSx, ...heading } = headingProps ?? {};
-  const hasMenu = Boolean(menu?.length);
+  const hasMenu = reserveMenu || Boolean(menu?.length);
   const hasStatus = status !== undefined;
   const stacked = `@container (max-width: ${rem(tokens.stackHeaderBelow)})`;
   // The menu ends the title line in its own column. Beside it, a chip that measures its labels keeps one width.
@@ -222,7 +224,7 @@ export function SectionHeader({
         )}
         {hasMenu && (
           <Box sx={(theme) => ({ ...titleLineBox(theme), gridArea: 'menu' })}>
-            <SectionMenu items={menu!} title={title} />
+            {menu?.length ? <SectionMenu items={menu} title={title} /> : <Box aria-hidden sx={{ width: '1.75rem' }} />}
           </Box>
         )}
         {summary && (

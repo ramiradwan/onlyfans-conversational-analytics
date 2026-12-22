@@ -304,7 +304,7 @@ class FindingsStore:
                        (reason, claim.account_ref, claim.source_ref))
             db.execute('UPDATE nlp_accounts SET queue_epoch=queue_epoch+1 WHERE account_ref=?',(claim.account_ref,))
 
-    def apply_queue_page(self, db, state, sources, expired, cut, *, conversation, reset):
+    def apply_queue_page(self, db, state, sources, expired, cut, *, conversation, reset, incoming):
         ref = state['account_ref']
         changed = False
         remaining = 0
@@ -315,10 +315,10 @@ class FindingsStore:
                 changed = True
         for key, message in sources.items():
             binding = source_binding(message) if message is not None else None
-            existing = db.execute('SELECT source_ref,source_version,speaker_ref,seen_epoch,queue_valid_until '
+            existing = db.execute('SELECT source_ref,source_version,speaker_ref,seen_epoch,queue_valid_until,progress_epoch '
                                   'FROM nlp_sources INDEXED BY nlp_queue_message WHERE account_ref=? AND message_id=?',
                                   (ref,key)).fetchall() if binding is not None or conversation is None else db.execute(
-                'SELECT source_ref,source_version,speaker_ref,seen_epoch,queue_valid_until FROM nlp_sources '
+                'SELECT source_ref,source_version,speaker_ref,seen_epoch,queue_valid_until,progress_epoch FROM nlp_sources '
                 'INDEXED BY nlp_queue_conversation WHERE account_ref=? AND conversation_id=? AND message_id=?',
                 (ref,conversation,key)).fetchall()
             old = None
@@ -337,7 +337,9 @@ class FindingsStore:
             if old is not None and (version_changed or reset):
                 changed |= bool(db.execute('DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?',
                                            (ref,binding.source_ref)).rowcount)
-            if not version_changed and old['seen_epoch'] == state['scan_epoch'] and old['queue_valid_until'] == expires:
+            epoch = state['progress_epoch'] if key in incoming else None
+            if (not version_changed and old['seen_epoch'] == state['scan_epoch']
+                    and old['queue_valid_until'] == expires and old['progress_epoch'] == epoch):
                 continue
             if old is None:
                 # The writer owns this page. Recheck at the limit because
@@ -348,14 +350,14 @@ class FindingsStore:
                         raise ValueError('nlp_locator_storage_limit')
                 remaining -= 1
             lane = 'live' if message.sent_at.timestamp() >= cut-86400 else 'backfill'
-            fields = (binding.source_version,binding.speaker_ref,state['scan_epoch'],lane,expires)
+            fields = (binding.source_version,binding.speaker_ref,state['scan_epoch'],lane,expires,epoch)
             if old is None:
                 db.execute('INSERT INTO nlp_sources(source_version,speaker_ref,seen_epoch,lane,queue_valid_until,'
-                           'account_ref,source_ref,conversation_id,message_id) VALUES(?,?,?,?,?,?,?,?,?)',
+                           'progress_epoch,account_ref,source_ref,conversation_id,message_id) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (*fields,ref,binding.source_ref,message.location.conversation_id,key))
             else:
                 db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,seen_epoch=?,lane=?,'
-                           'queue_valid_until=? WHERE account_ref=? AND source_ref=?', (*fields,ref,binding.source_ref))
+                           'queue_valid_until=?,progress_epoch=? WHERE account_ref=? AND source_ref=?', (*fields,ref,binding.source_ref))
             changed = True
         return changed
 

@@ -162,7 +162,7 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
             response = await client.send(client.build_request("GET", "/api/v1/desktop/setup/events"), stream=True)
             assert response.status_code == 200
             lines = response.aiter_lines()
-            assert await asyncio.wait_for(anext(lines), 1) == "event: setup"
+            assert await asyncio.wait_for(anext(lines), 1) == "event: setup-frame.v1"
         server.should_exit = True
         # The open response must not prevent lifespan cleanup from beginning.
         await asyncio.wait_for(draining.wait(), 2)

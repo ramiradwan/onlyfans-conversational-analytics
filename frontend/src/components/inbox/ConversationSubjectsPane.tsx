@@ -20,7 +20,7 @@ import { StartupStatus } from '../ui/StartupStatus';
 
 type Subject = ConversationSubjectsReport['row_page']['items'][number];
 type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
-  readiness: AnalyticsStoreState['publicationStatus'] };
+  readiness: AnalyticsStoreState['publicationStatus']; checkingAccess?: boolean };
 type SourceSelection = {
   source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void;
   sourceContext?: EvidenceContext; contextLoading?: boolean; contextError?: string;
@@ -74,7 +74,7 @@ export function FanReportCard({ children }: { children: React.ReactNode }) {
   </Paper>;
 }
 
-export function ConversationSubjectsPane({ account, conversationId, baseline, readiness }: Props) {
+export function ConversationSubjectsPane({ account, conversationId, baseline, readiness, checkingAccess }: Props) {
   const client = useMemo(() => createConversationSubjectsClient(), []);
   const [report, setReport] = useState<ConversationSubjectsReport | null>(null);
   const currentReport = report && baseline && samePublication(report.publication, baseline) ? report : null;
@@ -342,6 +342,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   const start = report?.effective_window.start;
   const status = error ? savedReportReadError
     : report?.unavailable_reason ? unavailableStatus[report.unavailable_reason]
+      : checkingAccess ? 'Checking report access…'
       : !baseline ? readiness === 'unavailable' ? savedPhraseGroupingUnavailable : 'This fills in once your report is ready.'
         : loading && !report ? 'Finding mentions…' : '';
   return <FanReportCard>

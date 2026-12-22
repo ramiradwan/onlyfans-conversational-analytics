@@ -139,6 +139,10 @@ class _Database:
     def read(self):
         yield _Connection(self._rows)
 
+    @contextmanager
+    def shared_reads(self):
+        yield
+
 
 class _Store:
     def __init__(

@@ -1,4 +1,5 @@
 import { quitAndOpen } from './startupCopy';
+import { scoped } from './startupReadiness';
 import type { AnalysisReadiness } from '../../onboarding/client.js';
 import { activationRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 
@@ -109,7 +110,7 @@ async function refusalDetail(response: Response): Promise<unknown> {
 export function createCapabilityLicenseApi(
   options: CapabilityLicenseApiOptions = {},
 ): CapabilityLicenseApi {
-  const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const request = scoped(options.fetch ?? globalThis.fetch.bind(globalThis));
   const csrfHeaderName = options.csrfHeaderName ?? 'X-CSRF-Token';
   const getCsrfToken = options.getCsrfToken ?? defaultCsrfToken;
   const endpoint = `${(options.baseUrl ?? '').replace(/\/$/, '')}/api/v1/capability-license`;

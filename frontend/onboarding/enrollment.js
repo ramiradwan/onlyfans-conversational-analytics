@@ -1,3 +1,4 @@
+import { invalidateSavedEntry } from '../shared-setup/saved-data-entry.js';
 import { AccessFollower, createWebAuthnApi, EnrollmentOutcomeError, lapsedAccess, LoginOutcomeError, PASSKEY_STATUS_RETRY_DELAYS, WebAuthnStatusError } from '../shared-setup/webauthn.ts';
 
 
@@ -19,7 +20,10 @@ export class DesktopEnrollment {
   watch() {
     if (this.watcher || !this.api.watch) return;
     this.watcher = new AbortController();
-    void this.api.watch(this.watcher.signal, access => this.follower.push(access));
+    void this.api.watch(this.watcher.signal, (access, checkpoint) => {
+      invalidateSavedEntry();
+      this.follower.push(access, checkpoint);
+    });
   }
   // Each read or ceremony holds the follower until it ends. A newer one retires
   // it at once, so the comparison never waits for a retired request to settle.
@@ -57,7 +61,9 @@ export class DesktopEnrollment {
         // Keep a ceremony's message when the read only confirms the shown state.
         // Retire the pre-authentication setup projection before publishing
         // restored access. A fresh authenticated snapshot owns the next action.
-        if (fromInitial || rechecking && value.authenticated && !wasAuthenticated) void this.refresh();
+        if (fromInitial || rechecking && (value.authenticated !== wasAuthenticated
+          || this.state.enrolled !== null && (value.enrolled !== this.state.enrolled
+            || Boolean(value.nativeRequired) !== Boolean(this.state.nativeRequired)))) void this.refresh();
         this.publish({ ...value, nativeRequired: value.nativeRequired === true, authenticated: value.authenticated || fromInitial === true, checked: true,
           access: null, recoveringStatus: false,
           ...(this.state.enrolled === null || value.authenticated || fromInitial ? { error: null, attempt: null, reason: null } : {}) });
@@ -65,6 +71,7 @@ export class DesktopEnrollment {
       }
     } catch (error) {
       if (!controller.signal.aborted) {
+        if (wasAuthenticated) void this.refresh();
         const access = lapsedAccess(error);
         outcome = error instanceof WebAuthnStatusError ? error.access : null;
         if (access) this.publish({ checked: true, enrolled: null, authenticated: false, access, recoveringStatus: false, error: null, attempt: null });

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { analyticsUpdateFixture } from './analyticsFixture';
 import { evidence, thread } from './questionFixture';
 import { reportFixture, reportRequest } from './recurringMentionsFixture';
+import snapshotFrame from '../../shared/fixtures/protocol/v2/state.snapshot.json';
 import { App } from '../src/App';
 import { createRecurringMentionsClient } from '../src/analytics/recurringMentions';
 import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
@@ -20,9 +21,10 @@ import { findingsAccount, identity } from '../src/story-only/findingsFixtures';
 import AnalyticsView from '../src/views/AnalyticsView';
 import OperatorInboxView from '../src/views/OperatorInboxView';
 
+let binding: string | undefined;
 vi.mock('../src/config/fastapiConfig', () => ({
   getConfig: () => ({ FASTAPI_WS_URL: '/ws/bridge', BRIDGE_AUTH_TICKET: 'fixture', BRIDGE_ROLE: 'creator',
-    CREATOR_ID: findingsAccount }),
+    CREATOR_ID: findingsAccount, BRIDGE_BINDING: binding }),
 }));
 vi.mock('../src/routing/AppRouter', () => ({
   AppRouter: () => {
@@ -64,8 +66,10 @@ function status(text: string, count = 1) {
 }
 
 beforeEach(() => {
+  binding = undefined;
   vi.useFakeTimers();
   vi.setSystemTime(0);
+  vi.spyOn(Math, 'random').mockReturnValue(0.5);
   vi.stubGlobal('crypto', webcrypto);
   stores = { inbox: 'starting', analytics: 'starting' };
   opened.length = sockets.length = checks.length = 0;
@@ -97,6 +101,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   bridgeTransportStore.reset();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -127,7 +132,7 @@ it('recovers automatically for each store and stops checking once both are ready
   expect(screen.queryByText(inbox)).toBeNull();
   expect(document.activeElement).toBe(focus);
   await advance(90000);
-  expect(checks).toEqual([0, 800, 1600]);
+  expect(checks).toEqual([0, 100, 350, 850, 1850]);
 });
 
 it('opens no WebSocket before inbox readiness and ignores a refused upgrade while starting', async () => {
@@ -172,6 +177,8 @@ it('uses unavailable copy only for a reported failure and recovers from it', asy
   stores = { inbox: 'unavailable', analytics: 'unavailable' };
   await open();
   status('We couldn’t open your inbox. Quit the app from its tray icon, then open it to try again.');
+  expect(screen.getByText('Restart the app to open your inbox.')).toBeTruthy();
+  expect(screen.getByText('Change dates').closest('[inert]')).toBeTruthy();
   const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
   const region = heading.closest('[role="status"][aria-live="polite"]');
   expect(region?.textContent).toContain('Quit the app from its tray icon, then open it to try again.');
@@ -183,29 +190,54 @@ it('uses unavailable copy only for a reported failure and recovers from it', asy
   expect(sockets).toHaveLength(1);
 });
 
-it.each(['starting', 'missed', 'slow', 'stalled'])('leaves scheduling headroom through %s readiness and stops when ready', async mode => {
+it.each(['starting', 'missed', 'slow', 'stalled'])('serializes discovery through %s readiness and stops when ready', async mode => {
   let stale!: (response: Response) => void;
+  readiness = async () => {
+    if (mode === 'missed') throw new TypeError();
+    if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750));
+    if (mode === 'stalled') return new Promise(resolve => { stale = resolve; });
+    return Response.json(stores);
+  };
   const stop = startReadiness(vi.fn());
   try {
-    await advance();
-    readiness = async () => {
-      if (mode === 'missed') throw new TypeError();
-      if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750));
-      if (mode === 'stalled') return new Promise(resolve => { stale = resolve; });
-      return Response.json(stores);
-    };
-    await advance(32000);
-    expect(checks).toEqual(Array.from({ length: 41 }, (_, index) => index * 800));
+    const cost = mode === 'slow' ? 750 : mode === 'stalled' ? 2000 : 0;
+    const schedule = [0];
+    for (const gap of [100, 250, 500, 1000, ...Array(15).fill(2000)]) schedule.push(schedule.at(-1)! + cost + gap);
+    await advance(schedule.at(-1)! - 1);
+    expect(checks).toEqual(schedule.slice(0, -1));
     readiness = async () => Response.json({ inbox: 'ready', analytics: 'ready' });
-    await advance(1000);
-    expect(checks.at(-1)).toBe(32800);
+    await advance(1);
+    expect(checks).toEqual(schedule);
     expect(snapshot()?.inbox).toBe('ready');
     if (mode === 'stalled') {
-      expect(request.mock.calls[40][1]?.signal?.aborted).toBe(true);
+      expect(request.mock.calls[schedule.length - 2][1]?.signal?.aborted).toBe(true);
       stale(Response.json(stores));
     }
     await advance(60000);
-    expect(checks).toHaveLength(42);
+    expect(checks).toEqual(schedule);
+    expect(snapshot()?.analytics).toBe('ready');
+  } finally { stop(); }
+});
+
+it('keeps a healthy slow body alive and honors a discovery retry limit on resume', async () => {
+  readiness = async () => new Response(null, { status: 503, headers: { 'Retry-After': '3' } });
+  const stop = startReadiness(vi.fn());
+  try {
+    await advance();
+    window.dispatchEvent(new Event('online'));
+    await advance(2999);
+    expect(checks).toEqual([0]);
+    readiness = async () => {
+      const response = Response.json({ inbox: 'ready', analytics: 'ready' });
+      const json = response.json.bind(response);
+      response.json = async () => { await new Promise(resolve => setTimeout(resolve, 1200)); return json(); };
+      return response;
+    };
+    await advance(1000);
+    window.dispatchEvent(new Event('online'));
+    await advance(201);
+    expect(checks).toEqual([0, 3000]);
+    expect(request.mock.calls[1][1]?.signal?.aborted).toBe(false);
     expect(snapshot()?.analytics).toBe('ready');
   } finally { stop(); }
 });
@@ -274,7 +306,7 @@ it('ends an unauthorized session without opening the socket or retrying', async 
   readiness = async () => new Response(null, { status: 401 });
   await open();
   await advance(60000);
-  expect(screen.queryByText('Your session ended. Sign in to continue.')).toBeTruthy();
+  expect(screen.queryByText('You were signed out.')).toBeTruthy();
   expect(checks).toHaveLength(1);
   expect(sockets).toHaveLength(0);
 });
@@ -333,38 +365,76 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
   },
 );
 
-it('resumes publication notifications with a fresh read after an analytics wait', async () => {
-  const close = vi.fn();
-  const streams = vi.fn();
-  vi.stubGlobal('EventSource', class {
-    constructor() { streams(); }
-    addEventListener() {}
-    removeEventListener() {}
-    close = close;
+async function openPublicationWorkspace(analytics: 'starting' | 'ready') {
+  binding = 'workspace';
+  stores = { inbox: 'ready', analytics };
+  readiness = async () => Response.json(stores, { headers: { 'X-Bridge-Binding': 'workspace' } });
+  let publication = identity;
+  const previous = request.getMockImplementation()!;
+  request.mockImplementation(async (path, init) => {
+    const url = new URL(String(path), window.location.origin);
+    if (url.pathname.endsWith('/publication')) return Response.json({
+      schema_version: 'analytics-findings-readiness.v1', publication,
+      availability: 'available', unavailable_reason: null, processing_mode: 'enabled',
+      coverage: [{ task: 'message_topics', availability: 'current', eligible_messages: 1, complete_messages: 1,
+        partial_messages: 0, pending_messages: 0, failed_messages: 0, unsupported_messages: 0,
+        uncertain_messages: 0, scan_complete: true }],
+    });
+    return previous(path, init);
   });
-  stores = { inbox: 'ready', analytics: 'starting' };
   await open();
-  act(() => bridgeTransportStore.setConnection('connected'));
-  await advance();
-  expect(streams).not.toHaveBeenCalled();
-  stores.analytics = 'ready';
-  await advance(1000);
-  expect(streams).toHaveBeenCalledTimes(1);
+  const socket = sockets[0];
+  const receive = (type: string, payload: object) => act(() => socket.onmessage?.({
+    data: JSON.stringify({ type, message_id: crypto.randomUUID(), protocol_version: '2', payload }),
+  }));
+  return {
+    connect() {
+      socket.readyState = 1;
+      act(() => socket.onopen?.());
+      const hello = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]);
+      expect(hello.payload.capabilities).toContain('analytics.heads');
+      receive('bridge.session', { binding, creator_account_id: findingsAccount, connection_id: crypto.randomUUID(),
+        bridge_session_id: hello.payload.bridge_session_id, negotiated_protocol_version: '2', server_version: 'example' });
+      receive('state.snapshot', { ...snapshotFrame.payload, creator_account_id: findingsAccount, conversations: [] });
+    },
+    publish(metrics: string, findings: number, state: 'starting' | 'ready') {
+      publication = { ...identity, publication_revision: findings };
+      receive('companion.state', { creator_account_id: findingsAccount, revision: 1,
+        changed_at: new Date().toISOString(), view_revision: snapshotFrame.payload.view_revision });
+      receive('system.state', { creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready',
+        updated_at: new Date().toISOString(), detail: null, publications: { metrics, findings: String(findings) },
+        startup: { binding, inbox: 'ready', analytics: state } });
+    },
+  };
+}
+
+it('resumes publication notifications with a fresh read after an analytics wait', async () => {
+  const workspace = await openPublicationWorkspace('starting');
   const publications = () => request.mock.calls.filter(([url]) => String(url).endsWith('/publication')).length;
+  workspace.connect();
+  workspace.publish('a', identity.publication_revision, 'starting');
+  await advance();
+  expect(publications()).toBe(0);
+  workspace.publish('a', identity.publication_revision, 'ready');
+  await advance(1000);
   const before = publications();
   expect(before).toBeGreaterThan(0);
-  stores.analytics = 'starting';
+  expect(analyticsStore.getState().publication).toEqual(identity);
   const client = createRecurringMentionsClient(vi.fn<typeof fetch>().mockResolvedValueOnce(starting())
     .mockResolvedValueOnce(Response.json(reportFixture())));
   const read = client.report(reportRequest, new AbortController().signal);
+  await advance();
+  expect(snapshot()?.analytics).toBe('starting');
+  workspace.publish('a', identity.publication_revision + 1, 'starting');
   await advance(2000);
-  expect(close).toHaveBeenCalledTimes(1);
+  expect(analyticsStore.getState().publicationStatus).toBe('pending');
   expect(publications()).toBe(before);
-  stores.analytics = 'ready';
+  workspace.publish('a', identity.publication_revision + 1, 'ready');
   await advance(8000);
   await read;
-  expect(streams).toHaveBeenCalledTimes(2);
   expect(publications()).toBe(before + 1);
+  expect(analyticsStore.getState().publication?.publication_revision).toBe(identity.publication_revision + 1);
+  expect(sockets).toHaveLength(1);
 });
 
 it('keeps the ready inbox visible through a dropped socket and a missed check', async () => {
@@ -444,16 +514,7 @@ it.each([200, 401])('ignores a previous readiness owner returning %s', async cod
 });
 
 it('queues both initial notifications over unfinished publication reads', async () => {
-  const handlers = new Map<string, () => void>();
-  const streams = vi.fn();
-  vi.stubGlobal('EventSource', class {
-    constructor() { streams(); }
-    addEventListener(name: string, handler: () => void) { handlers.set(name, handler); }
-    removeEventListener(name: string) { handlers.delete(name); }
-    close() {}
-  });
-  stores = { inbox: 'ready', analytics: 'ready' };
-  await open();
+  const workspace = await openPublicationWorkspace('ready');
   const previous = request.getMockImplementation()!;
   const finish: (() => void)[] = [];
   const held: string[] = [];
@@ -463,28 +524,24 @@ it('queues both initial notifications over unfinished publication reads', async 
       held.push(url.pathname.split('/').at(-1)!);
       if (held.length <= 2) await new Promise<void>(resolve => finish.push(resolve));
     }
-    if (url.pathname.endsWith('/publication')) return Response.json({
-      schema_version: 'analytics-findings-readiness.v1', publication: identity,
-      availability: 'available', unavailable_reason: null, processing_mode: 'enabled',
-      coverage: [{ task: 'message_topics', availability: 'current', eligible_messages: 1, complete_messages: 1,
-        partial_messages: 0, pending_messages: 0, failed_messages: 0, unsupported_messages: 0,
-        uncertain_messages: 0, scan_complete: true }],
-    });
     return previous(path, init);
   });
-  act(() => bridgeTransportStore.setConnection('connected'));
+  workspace.connect();
   await advance();
-  act(() => handlers.get('analytics-changed')!());
+  workspace.publish('a', identity.publication_revision, 'ready');
   await advance(10);
   expect(held.slice().sort()).toEqual(['full', 'publication']);
   act(() => recheck('analytics', 'starting'));
   await advance(1000);
-  expect(streams).toHaveBeenCalledTimes(2);
-  act(() => { handlers.get('analytics-changed')!(); handlers.get('findings-changed')!(); });
+  expect(snapshot()?.analytics).toBe('starting');
+  expect(held).toHaveLength(2);
+  workspace.publish('b', identity.publication_revision + 1, 'ready');
+  expect(snapshot()?.analytics).toBe('ready');
   await advance(10);
   expect(held).toHaveLength(2);
   finish.forEach(done => done());
   await advance(50);
   for (let turn = 0; turn < 20 && held.length < 4; turn++) await advance(10);
   expect(held.sort()).toEqual(['full', 'full', 'publication', 'publication']);
+  expect(sockets).toHaveLength(1);
 });

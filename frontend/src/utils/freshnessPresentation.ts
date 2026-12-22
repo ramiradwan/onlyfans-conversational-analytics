@@ -42,7 +42,7 @@ const paused: Record<string, FreshnessPresentation> = {
   extension_outdated: { label: 'Message checks unavailable', title: 'Message checks unavailable', sentence: 'The extension has not reported support for automatic message checks.', icon: 'dot', tone: 'attention' },
 };
 export const collectionRestriction = (reason: 'capture_off' | 'user_paused'): FreshnessPresentation => paused[reason]!;
-const unknown: FreshnessPresentation = { label: 'History not verified', title: 'History not verified', sentence: 'A complete history check has not been confirmed.', icon: 'ring', tone: 'unknown' };
+const unknown: FreshnessPresentation = { label: 'Catching up', title: 'Catching up', sentence: 'New messages appear here as the app catches up.', icon: 'ring', tone: 'unknown' };
 const behind: Record<string, string> = {
   awaiting_check: 'A check is scheduled and starts automatically.',
   daily_cap: 'Today’s checks are used up. The next check runs tomorrow.',
@@ -51,17 +51,13 @@ const behind: Record<string, string> = {
 };
 
 export function presentFreshness({ freshness, bridge, snapshotUsable, now, timeZone }: FreshnessInput): FreshnessPresentation {
-  if (['disconnected', 'reconnecting', 'error'].includes(bridge)) return {
-    label: 'Status connection interrupted', title: 'Status connection interrupted', sentence: 'The dashboard is reconnecting to the local service.',
-    icon: 'dot', tone: 'attention',
-  };
-  if (bridge !== 'connected' || !snapshotUsable || !freshness) return unknown;
+  if (bridge !== 'connected') return { ...unknown, label: 'Reconnecting…', title: 'Reconnecting', sentence: 'The app is reconnecting.' };
+  if (!snapshotUsable || !freshness) return unknown;
   if (freshness.status === 'paused') return paused[freshness.reason ?? ''] ?? {
     label: 'Paused · needs attention', title: 'Needs attention', sentence: 'New messages are paused. Open Settings to see what to do.', icon: 'dot', tone: 'attention', action: settings,
   };
   if (freshness.status === 'checking') {
-    const label = freshness.reason === 'canary' && freshness.last_closed_at !== null ? 'Up to date' : 'Checking messages';
-    return { label, title: label, icon: 'ring-active', tone: label === 'Up to date' ? 'settled' : 'checking',
+    return { label: 'Checking messages', title: 'Checking messages', icon: 'ring-active', tone: 'checking',
       sentence: freshness.reason === 'canary' ? 'Running the routine hourly check.' : freshness.reason === 'catch_up' ? 'Recovering messages that arrived while collection was paused.' : 'Checking for missed messages.' };
   }
   if (freshness.status === 'behind') {
@@ -70,7 +66,7 @@ export function presentFreshness({ freshness, bridge, snapshotUsable, now, timeZ
     return { label: `Behind since ${date}`, title: 'Messages may be missing', sentence: behind[freshness.reason ?? ''] ?? behind.awaiting_check,
       icon: 'dot', tone: 'attention', ...(freshness.reason === 'not_observing' ? { action: creator } : {}) };
   }
-  if (freshness.status === 'current') return { label: 'Up to date', title: 'Up to date', sentence: 'Messages are current while the browser is observing them.', icon: 'dot', tone: 'settled' };
+  if (freshness.status === 'current' && freshness.last_closed_at && freshness.observing_since && freshness.uncertain_since === null && freshness.check_id === null) return { label: 'Up to date', title: 'Up to date', sentence: 'Messages are current while the browser is observing them.', icon: 'dot', tone: 'settled' };
   return unknown;
 }
 

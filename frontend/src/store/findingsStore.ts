@@ -8,7 +8,7 @@ import { reportPin, type FindingsScope } from '../analytics/findingsPublication'
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
 import { contextFailure, quoteFailure } from '../services/questionApi';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'publications' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
 export interface FindingsState {
   status: 'unavailable' | 'loading' | 'ready' | 'building' | 'stale' | 'error';
   binding: string;
@@ -66,6 +66,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
   let sessionId: string | undefined;
   let revision: number | undefined;
   let held = false;
+  let findingsHead: string | undefined;
   let contextKey = '';
   let account: string | null = null;
   let selected: FindingsRequest | null = null;
@@ -191,6 +192,9 @@ export function createFindingsStore(api?: FindingsClient, options: {
 
     const previousSession = sessionId;
     const nextSession = next.session?.bridge_session_id;
+    if (findingsHead && findingsHead !== next.publications?.findings &&
+      (store.getState().source || store.getState().sourceLoading)) closeSource();
+    findingsHead = next.publications?.findings;
     if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
       && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
       held = true;

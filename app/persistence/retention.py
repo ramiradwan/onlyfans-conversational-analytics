@@ -51,6 +51,32 @@ def production_indefinite_gate_open() -> bool:
     return os.getenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed") == "open"
 
 
+def storage_heads(database, account, *, creator=True, connection=None):
+    """Fingerprint only the rows that determine the current settings responses."""
+    if connection is None:
+        with database.read_snapshot() as db:
+            return storage_heads(database, account, creator=creator, connection=db)
+
+    def cut(*queries):
+        rows = [tuple(connection.execute(sql, (account,)).fetchone() or ()) for sql in queries]
+        return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+    history = cut("SELECT * FROM history_settings WHERE creator_account_id=?")
+    vault = None
+    if creator:
+        vault = cut("SELECT * FROM archive_policies WHERE creator_account_id=?",
+            "SELECT target_revision,completed_revision FROM derived_deletion_work WHERE creator_account_id=?",
+            """SELECT o.operation_id,o.status,o.deletion_revision,
+                   (SELECT completed_at FROM projection_work WHERE creator_account_id=o.creator_account_id
+                    AND work_kind='reseed' AND conversation_id IS NULL AND created_at=o.requested_at
+                    ORDER BY work_id DESC LIMIT 1),
+                   (SELECT 1 FROM derived_deletion_acknowledgements WHERE operation_id=o.operation_id
+                    AND creator_account_id=o.creator_account_id AND deletion_revision=o.deletion_revision)
+               FROM managed_deletion_operations o WHERE creator_account_id=? AND status!='complete'
+               ORDER BY requested_at DESC LIMIT 1""") + str(int(production_indefinite_gate_open()))
+    return dict(history=history, vault=vault)
+
+
 class CreatorVaultRetention:
     """Canonical archive policy, expiry, import, and deletion operations."""
 

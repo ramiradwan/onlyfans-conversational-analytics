@@ -312,6 +312,25 @@ mod tests {
         std::fs::remove_dir(&root).unwrap();
     }
     #[test]
+    fn launch_without_a_link() {
+        assert_eq!(launch_journey(&["Bridge.exe".into()]), Ok(None));
+    }
+
+    #[test]
+    fn launch_unlock() {
+        let args = ["Bridge.exe", "--open-workspace", "ofca://unlock"].map(String::from);
+        assert_eq!(launch_journey(&args), Ok(Some(AppLink::Unlock)));
+    }
+
+    #[test]
+    fn launch_onboarding() {
+        let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+        let link = format!("ofca://onboarding/?journey={id}");
+        let args = ["Bridge.exe".into(), "--open-workspace".into(), link];
+        assert_eq!(launch_journey(&args), Ok(Some(AppLink::Onboarding(id))));
+    }
+
+    #[test]
     fn every_error_revokes_admission_before_slow_backend_teardown() {
         use std::sync::{
             atomic::{AtomicBool, Ordering},

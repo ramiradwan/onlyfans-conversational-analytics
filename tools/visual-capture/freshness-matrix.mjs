@@ -5,7 +5,7 @@ const states = [
   ...['awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing'].map((reason) => ['behind', reason]),
   ...['user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab', 'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated', 'unrecognized-reason'].map((reason) => ['paused', reason]),
 ];
-const frames = states.map(([status, reason]) => ({ freshness: { status, reason, uncertain_since: status === 'behind' ? '2025-12-31T21:59:00.000Z' : null, last_closed_at: status === 'never_checked' ? null : date, observing_since: date }, bridge: 'connected', snapshotUsable: true }));
+const frames = states.map(([status, reason]) => ({ freshness: { status, reason, check_id: null, uncertain_since: status === 'behind' ? '2025-12-31T21:59:00.000Z' : null, last_closed_at: status === 'never_checked' ? null : date, observing_since: date }, bridge: 'connected', snapshotUsable: true }));
 frames.push({ ...frames[2], freshness: { ...frames[2].freshness, last_closed_at: null } });
 for (const bridge of ['connecting', 'handshaking', 'disconnected', 'reconnecting', 'error']) frames.push({ ...frames[1], bridge });
 frames.push({ ...frames[1], snapshotUsable: false });

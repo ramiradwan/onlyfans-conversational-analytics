@@ -81,6 +81,8 @@ def get_message_page(
     conversation_id: str,
     response: Response,
     before: str | None = Query(None),
+    around: str | None = None,
+    generation: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     policy: RuntimePolicy = Depends(get_authenticated_runtime_policy),
 ) -> MessagePageResponse:
@@ -89,9 +91,11 @@ def get_message_page(
     projection_repository = bridge_store.require(account_id).projection
 
     with projection_repository.page_reads():
-        retry = projection_repository.page_retry_check(account_id) if before is None else None
+        unbound = before is None and around is None and generation is None
+        retry = projection_repository.page_retry_check(account_id) if unbound else None
         try:
-            return _message_page(projection_repository, account_id, conversation_id, before, limit)
+            return _message_page(projection_repository, account_id, conversation_id, before, limit,
+                                 around=around, requested_generation=generation)
         except ProjectionCursorStale as error:
             if retry is None or not retry():
                 raise HTTPException(status_code=409, detail="cursor_stale") from error
@@ -105,8 +109,13 @@ def get_message_page(
         return page
 
 
-def _message_page(projection_repository, account_id, conversation_id, before, limit):
+def _message_page(projection_repository, account_id, conversation_id, before, limit, *,
+                  around=None, requested_generation=None):
     def decode_cursor():
+        if around is not None or requested_generation is not None:
+            if not around or not requested_generation or before is not None:
+                raise HTTPException(status_code=400, detail="cursor_invalid")
+            return None, requested_generation, None
         if before is None:
             return None, None, None
         try:
@@ -137,7 +146,7 @@ def _message_page(projection_repository, account_id, conversation_id, before, li
 
     try:
         items, has_more, generation, coverage, projection = projection_repository.message_page(
-            account_id, conversation_id, limit=limit, cursor=decode_cursor, prepare=prepare_cursor,
+            account_id, conversation_id, limit=limit, cursor=decode_cursor, prepare=prepare_cursor, around=around,
         )
     except ProjectionConversationMissing as error:
         raise HTTPException(status_code=404, detail="Conversation was not found") from error

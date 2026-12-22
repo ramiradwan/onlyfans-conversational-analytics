@@ -85,6 +85,14 @@ def raw_message(message_id: str, chat_id: str = "chat-1") -> dict:
     }
 
 
+def catch_up_window(projection):
+    if projection.catch_up(ACCOUNT) is None:
+        return None
+    while projection.inbox_index_pending(ACCOUNT):
+        projection.index_inbox_slice(ACCOUNT)
+    return projection.window_snapshot(ACCOUNT)
+
+
 def stage_snapshot(
     repositories: CanonicalRepositories,
     *,
@@ -220,14 +228,14 @@ def test_first_passive_message_is_visible_without_completed_history() -> None:
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories)
     repositories.projection.catch_up(ACCOUNT)
-    before = repositories.projection.snapshot(ACCOUNT)
+    before = repositories.projection.window_snapshot(ACCOUNT)
     assert before["analytics"]["total_messages"]["value"] == 0
     assert before["coverage"]["status"] == "unknown"
     commit_message_delta(
         repositories, key, sequence=1, origin="passive", message=raw_message("message-1")
     )
     assert repositories.projection.catch_up(ACCOUNT) is not None
-    after = repositories.projection.snapshot(ACCOUNT)
+    after = repositories.projection.window_snapshot(ACCOUNT)
     assert after["coverage"]["status"] == "unknown"
     assert after["coverage"]["phase"] == "not_started"
     assert after["projection"]["status"] == "current"
@@ -257,7 +265,7 @@ def test_passive_and_signer_messages_have_identical_durable_pages_summaries_and_
     assert material(projected[0]) == material(projected[1])
     items, _, _ = projected[0].projection.message_rows(ACCOUNT, "chat-1", before=None, limit=10)
     assert [item["sentiment"] for item in items] == ["unknown"]
-    snapshot = projected[0].projection.snapshot(ACCOUNT)
+    snapshot = projected[0].projection.window_snapshot(ACCOUNT)
     assert snapshot["conversations"][0]["latest_message"]["sentiment"] == "unknown"
 
 
@@ -281,7 +289,7 @@ def test_scoped_updates_keep_totals_equal_to_an_independent_reseed(tmp_path, mon
         return original(connection, sql, *args)
 
     def result(repository):
-        snapshot = repository.snapshot(ACCOUNT)
+        snapshot = repository.window_snapshot(ACCOUNT)
         for value in snapshot["analytics"].values():
             value.pop("as_of")
             value.pop("projection_revision")
@@ -303,7 +311,7 @@ def test_scoped_updates_keep_totals_equal_to_an_independent_reseed(tmp_path, mon
             message=dict(raw_message("newest"), direction="outbound", sent_at="2026-07-19T10:01:00Z"),
         )
         projection.catch_up(ACCOUNT)
-        assert projection.snapshot(ACCOUNT)["analytics"]["outbound_messages"]["value"] == 1
+        assert projection.window_snapshot(ACCOUNT)["analytics"]["outbound_messages"]["value"] == 1
         if final_update != "append":
             retention.delete_message(ACCOUNT, "newest")
             projection.catch_up(ACCOUNT)
@@ -334,24 +342,24 @@ def test_scoped_totals_preserve_imports_under_tombstoned_chats():
     })
     assert repositories.history.commit_delta(key, delete_chat).status == "accepted"
     projection = repositories.projection
-    assert projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 0
+    assert catch_up_window(projection)["analytics"]["total_messages"]["value"] == 0
     instant = "2026-07-19T10:02:00+00:00"
     retention = CreatorVaultRetention(repositories.database, clock=lambda: datetime.fromisoformat(instant))
     retention.set_policy(ACCOUNT, "finite", creator_action_ref="synthetic", finite_horizon_days=30)
     retention.import_message(ACCOUNT, action_ref="synthetic", conversation=chat("chat-2"),
                              message=dict(raw_message("imported", "chat-2"), sent_at=instant))
 
-    first = projection.catch_up(ACCOUNT)
+    first = catch_up_window(projection)
     assert first is not None
     assert first["analytics"]["total_messages"]["value"] == 1
     assert [row["conversation_id"] for row in first["conversations"]] == ["chat-1"]
     commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("new"))
-    second = projection.catch_up(ACCOUNT)
+    second = catch_up_window(projection)
     assert second["analytics"]["total_messages"]["value"] == 2
     assert second["analytics"]["total_messages"]["observed_range"]["end"] == instant
 
     retention.delete_message(ACCOUNT, "imported")
-    third = projection.catch_up(ACCOUNT)
+    third = catch_up_window(projection)
     assert third["analytics"]["total_messages"]["value"] == 1
 
     # A chat tombstone and a later import can arrive before the same replay.
@@ -362,7 +370,7 @@ def test_scoped_totals_preserve_imports_under_tombstoned_chats():
     assert repositories.history.commit_delta(key, delete_chat).status == "accepted"
     retention.import_message(ACCOUNT, action_ref="later", conversation=chat("chat-1"),
                              message=dict(raw_message("hidden"), sent_at=instant, direction="outbound"))
-    final = projection.catch_up(ACCOUNT)
+    final = catch_up_window(projection)
     assert final["conversations"] == []
     assert final["analytics"]["total_messages"]["value"] == 1
     assert final["analytics"]["outbound_messages"]["value"] == 1
@@ -372,15 +380,15 @@ def test_import_after_activation_rebuilds_live_message_rows():
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories, messages=[raw_message("original")])
     projection = repositories.projection
-    first = projection.catch_up(ACCOUNT)
+    first = catch_up_window(projection)
     retention = CreatorVaultRetention(repositories.database, clock=lambda: datetime.fromisoformat("2026-07-19T10:02:00+00:00"))
     retention.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
     retention.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-1"), message=raw_message("imported"))
-    second = projection.catch_up(ACCOUNT)
+    second = catch_up_window(projection)
     assert second["projection"]["projected_revision"] > first["projection"]["projected_revision"]
     assert {row["message_id"] for row in projection.message_rows(ACCOUNT, "chat-1", before=None, limit=5)[0]} == {"original", "imported"}
     commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("later"))
-    assert projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
+    assert catch_up_window(projection)["analytics"]["total_messages"]["value"] == 3
 
 
 def test_interrupted_append_followed_by_append_and_deletion_keeps_totals(monkeypatch):
@@ -407,11 +415,11 @@ def test_interrupted_append_followed_by_append_and_deletion_keeps_totals(monkeyp
             projection.catch_up(ACCOUNT)
     append(3, "chat-3", "later")
     reopened = ProjectionRepository.create(projection.database.path, repositories.history)
-    result = reopened.catch_up(ACCOUNT)
+    result = catch_up_window(reopened)
     assert result["analytics"]["total_messages"]["value"] == 6
     assert result["analytics"]["outbound_messages"]["value"] == 3
     CreatorVaultRetention(repositories.database).delete_message(ACCOUNT, "more")
-    result = reopened.catch_up(ACCOUNT)
+    result = catch_up_window(reopened)
     assert result["analytics"]["total_messages"]["value"] == 5
     assert result["analytics"]["outbound_messages"]["value"] == 2
 
@@ -509,7 +517,7 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
     upgraded_repositories = open_bridge_repositories(upgraded_history, projection_path)
     upgraded = upgraded_repositories.projection
     with upgraded.database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
     assert upgraded.active_generation(ACCOUNT) == activated
     assert_active_erasure(upgraded)
     assert _erased_projection_rows(upgraded) == (1, 1)
@@ -518,7 +526,7 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
     commit_message_delta(upgraded_repositories, key, sequence=2, origin="passive",
                          message=raw_message("unrelated", "chat-2"))
     assert_active_erasure(upgraded)
-    result = upgraded.catch_up(ACCOUNT)
+    result = catch_up_window(upgraded)
     assert result is not None
     assert_active_erasure(upgraded)
     assert _erased_projection_rows(upgraded) == (0, 0)
@@ -544,7 +552,7 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
         chats=[chat("chat-1"), chat("chat-2")],
         messages=[raw_message("message-1", "chat-1"), raw_message("message-2", "chat-2")],
     )
-    first = repositories.projection.catch_up(ACCOUNT)
+    first = catch_up_window(repositories.projection)
     assert first is not None
     first_generation = repositories.projection.active_generation(ACCOUNT)
     assert first_generation is not None
@@ -563,7 +571,7 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
         origin="passive",
         message=raw_message("message-3", "chat-1"),
     )
-    second = repositories.projection.catch_up(ACCOUNT)
+    second = catch_up_window(repositories.projection)
     assert second is not None
     second_generation = repositories.projection.active_generation(ACCOUNT)
     assert second_generation is not None
@@ -620,12 +628,12 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
     )
     assert [item["message_id"] for item in prior_items] == ["message-1"]
     assert prior_page["generation_id"] == first_generation["generation_id"]
-    prior = repositories.projection.snapshot(ACCOUNT)
+    prior = repositories.projection.window_snapshot(ACCOUNT)
     assert prior["view_revision"] == first_generation["read_revision"]
     assert prior["projection"]["status"] == "pending"
     assert prior["analytics"]["total_messages"]["value"] == 2
 
-    recovered = repositories.projection.catch_up(ACCOUNT)
+    recovered = catch_up_window(repositories.projection)
     assert recovered is not None
     with repositories.projection_database.read() as connection:
         recovered_account = connection.execute(
@@ -848,8 +856,8 @@ def _erased_projection_rows(projection):
 
 def _assert_erasure_converged(projection):
     assert _erased_projection_rows(projection) == (0, 0)
-    snapshot = projection.snapshot(ACCOUNT)
-    assert [row["conversation_id"] for row in snapshot["conversations"]] == ["chat-1", "chat-2"]
+    snapshot = projection.window_snapshot(ACCOUNT)
+    assert [row["conversation_id"] for row in snapshot["conversations"]] == ["chat-2", "chat-1"]
     assert snapshot["analytics"]["total_messages"]["value"] == 2
     assert snapshot["projection"]["status"] == "current"
 
@@ -873,7 +881,7 @@ def test_scoped_erasure_clears_both_slots_and_the_standby_replays(monkeypatch):
     projection.catch_up(ACCOUNT)
     assert rebuilt == ["chat-2"]
     assert _erased_projection_rows(projection) == (0, 0)
-    assert projection.snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
+    assert projection.window_snapshot(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
 
 
 @pytest.mark.parametrize("phase", [
@@ -984,7 +992,7 @@ def test_manager_start_resumes_durable_projection_work_without_new_ingest() -> N
         await manager.stop()
 
     asyncio.run(exercise())
-    snapshot = repositories.projection.snapshot(ACCOUNT)
+    snapshot = repositories.projection.window_snapshot(ACCOUNT)
     assert snapshot["projection"]["status"] == "current"
     assert [item["conversation_id"] for item in snapshot["conversations"]] == ["chat-1"]
 
@@ -992,7 +1000,7 @@ def test_manager_start_resumes_durable_projection_work_without_new_ingest() -> N
 def test_manager_start_finishes_a_committed_projection_activation_intent() -> None:
     repositories = create_canonical_repositories("memory")
     commit_seed(repositories, messages=[raw_message("message-1")])
-    initial = repositories.projection.catch_up(ACCOUNT)
+    initial = catch_up_window(repositories.projection)
     assert initial is not None
     generation = repositories.projection.active_generation(ACCOUNT)
     assert generation is not None
@@ -1021,13 +1029,13 @@ def test_manager_start_finishes_a_committed_projection_activation_intent() -> No
     asyncio.run(exercise())
     assert repositories.projection.pending_accounts() == []
     assert repositories.projection.active_generation(ACCOUNT) == generation
-    assert repositories.projection.snapshot(ACCOUNT)["view_revision"] == initial["view_revision"]
+    assert repositories.projection.window_snapshot(ACCOUNT)["view_revision"] == initial["view_revision"]
 
 
 def test_background_projection_keeps_previous_generation_readable(monkeypatch) -> None:
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories, messages=[raw_message("message-1")])
-    initial = repositories.projection.catch_up(ACCOUNT)
+    initial = catch_up_window(repositories.projection)
     assert initial is not None
     commit_message_delta(
         repositories,

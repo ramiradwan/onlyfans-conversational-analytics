@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+from test_companion_session_authority import _hello
+from test_companion_pairing_proof import contract
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -70,7 +73,7 @@ def _grant(clock, kind):
     )
 
 
-def _admitted_companion(path):
+def _admitted_companion(path, contract):
     clock = Clock(datetime.now(timezone.utc).replace(microsecond=0))
     store = SQLiteAuthenticationStore(path, clock=clock)
     store.reserve_installation_key(
@@ -148,7 +151,7 @@ def _admitted_companion(path):
         window.pairing_id,
         expected_version=window.version,
         agent_installation_id=str(uuid4()),
-        agent_identity_jwk='{"kty":"EC"}',
+        agent_identity_jwk=json.dumps(contract["vector"]["request"]["agent_identity_jwk"]),
         agent_identity_thumbprint="agent-thumbprint",
         agent_noise_public_key=b"a" * 32,
         agent_nonce=b"q" * 32,
@@ -173,10 +176,10 @@ def _admitted_companion(path):
 
 @pytest.mark.parametrize("evidence", ["config.applied", "hello-echo"])
 def test_companion_installation_queues_first_capture_ready_without_licence(
-    tmp_path, monkeypatch, evidence
+    tmp_path, monkeypatch, contract, evidence
 ):
     path = tmp_path / "auth.sqlite3"
-    store, pin, clock = _admitted_companion(path)
+    store, pin, clock = _admitted_companion(path, contract)
     monkeypatch.setattr(settings, "auth_database_path", str(path))
     delivered = []
 
@@ -192,7 +195,9 @@ def test_companion_installation_queues_first_capture_ready_without_licence(
         create_canonical_repositories(), onboarding_progress=coordinator
     )
     authority = CompanionSessionAuthority(store)
-    session = authority.authorize(authority.prepare(pin.pairing_id))
+    snapshot = authority.prepare(pin.pairing_id)
+    session = authority.authorize(snapshot)
+    _hello((SimpleNamespace(contract=contract), authority, snapshot, session))
     socket = ProtectedSocket(
         SimpleNamespace(authority=session, websocket=SimpleNamespace(client=None))
     )
@@ -232,6 +237,7 @@ def test_companion_installation_queues_first_capture_ready_without_licence(
                 ),
             )
 
+    monkeypatch.setattr(manager, "_onboarding_progress", None)
     asyncio.run(connect())
     ready = [
         event
@@ -247,8 +253,13 @@ def test_companion_installation_queues_first_capture_ready_without_licence(
         assert not connection.execute(
             "SELECT 1 FROM capability_license_references"
         ).fetchone()
-    coordinator.flush()
-    assert "first-capture-ready" in delivered
+    assert not delivered
+    assert _milestones(store) == ["installed", "enrolled", "account-bound", "first-capture-ready"]
+    reopened = SQLiteAuthenticationStore(path, clock=clock)
+    restarted = OnboardingProgressCoordinator(lambda: reopened, lambda _store: Client(), clock=clock)
+    restarted.flush()
+    restarted.flush()
+    assert delivered == _milestones(store)
 
 
 def _refreshed(clock, kind):
@@ -263,7 +274,7 @@ def _refreshed(clock, kind):
     )
 
 
-def _companion_transport(store, pin, clock, monkeypatch, path):
+def _companion_transport(store, pin, clock, monkeypatch, path, contract):
     monkeypatch.setattr(settings, "auth_database_path", str(path))
     coordinator = OnboardingProgressCoordinator(
         lambda: store, lambda _store: None, clock=clock
@@ -272,7 +283,9 @@ def _companion_transport(store, pin, clock, monkeypatch, path):
         create_canonical_repositories(), onboarding_progress=coordinator
     )
     authority = CompanionSessionAuthority(store)
-    session = authority.authorize(authority.prepare(pin.pairing_id))
+    snapshot = authority.prepare(pin.pairing_id)
+    session = authority.authorize(snapshot)
+    _hello((SimpleNamespace(contract=contract), authority, snapshot, session))
     socket = ProtectedSocket(
         SimpleNamespace(authority=session, websocket=SimpleNamespace(client=None))
     )
@@ -312,9 +325,25 @@ def _milestones(store):
     return [event.milestone for event in store.onboarding_progress_events()]
 
 
-def test_companion_facts_survive_grant_refresh(tmp_path, monkeypatch):
+def test_fence_loss_in_configuration_transaction_rejects_proof(tmp_path, monkeypatch, contract):
     path = tmp_path / "auth.sqlite3"
-    store, pin, clock = _admitted_companion(path)
+    store, pin, clock = _admitted_companion(path, contract)
+    _, manager, socket, binding = _companion_transport(store, pin, clock, monkeypatch, path, contract)
+    document = manager.required_config_document(binding.creator_account_id)
+    lease = asyncio.run(_bind(manager, socket, binding))
+    validate = store._require_companion_session_current
+    def invalidate(*args):
+        result = validate(*args)
+        manager.active_agents.pop(binding.creator_account_id, None)
+        return result
+    monkeypatch.setattr(store, "_require_companion_session_current", invalidate)
+    asyncio.run(manager.record_config_applied(lease, _config_applied(lease, document.config_revision, document.digest)))
+    assert "first-capture-ready" not in _milestones(store)
+
+
+def test_companion_facts_survive_grant_refresh(tmp_path, monkeypatch, contract):
+    path = tmp_path / "auth.sqlite3"
+    store, pin, clock = _admitted_companion(path, contract)
     # An installation admitted before account-bound facts were queued.
     with store.database.transaction() as connection:
         connection.execute(
@@ -322,8 +351,9 @@ def test_companion_facts_survive_grant_refresh(tmp_path, monkeypatch):
         )
     for kind in ("installation_grant", "creator_account_binding"):
         store.replace_verified_grant(kind, _refreshed(clock, kind))
+    assert _milestones(store).count("account-bound") == 1
     coordinator, manager, socket, binding = _companion_transport(
-        store, pin, clock, monkeypatch, path
+        store, pin, clock, monkeypatch, path, contract
     )
     assert binding.grant_reference_ids == (
         "installation_grant-refreshed",
@@ -349,12 +379,12 @@ def test_companion_facts_survive_grant_refresh(tmp_path, monkeypatch):
 
 
 def test_echo_behind_the_required_revision_does_not_queue_readiness(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, contract
 ):
     path = tmp_path / "auth.sqlite3"
-    store, pin, clock = _admitted_companion(path)
+    store, pin, clock = _admitted_companion(path, contract)
     _, manager, socket, binding = _companion_transport(
-        store, pin, clock, monkeypatch, path
+        store, pin, clock, monkeypatch, path, contract
     )
     applied = manager.required_config_document(binding.creator_account_id)
 
@@ -382,11 +412,11 @@ def test_echo_behind_the_required_revision_does_not_queue_readiness(
 
 
 @pytest.mark.parametrize("report", ["degraded", "unknown-revision"])
-def test_invalid_config_report_does_not_queue_readiness(tmp_path, monkeypatch, report):
+def test_invalid_config_report_does_not_queue_readiness(tmp_path, monkeypatch, contract, report):
     path = tmp_path / "auth.sqlite3"
-    store, pin, clock = _admitted_companion(path)
+    store, pin, clock = _admitted_companion(path, contract)
     _, manager, socket, binding = _companion_transport(
-        store, pin, clock, monkeypatch, path
+        store, pin, clock, monkeypatch, path, contract
     )
     required = manager.required_config_document(binding.creator_account_id)
     revision = required.config_revision if report == "degraded" else "config-999999"

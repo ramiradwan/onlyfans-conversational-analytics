@@ -85,3 +85,7 @@ def act(body: DependencyAction, request: Request, policy=Depends(get_authenticat
         return {'operation': value, 'status': service.status(account)}
     except Exception:
         raise HTTPException(409, detail={'code': 'nlp_dependency_refused'}) from None
+    finally:
+        from app.core.readiness import readiness_changed
+        service.persistence.model_revision += 1
+        readiness_changed()

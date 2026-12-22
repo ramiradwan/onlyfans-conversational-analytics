@@ -292,7 +292,7 @@ if retirement:
         return apply(db, migration)
 
     def held_compaction(runner, db):
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 50
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 51
         compaction_entered.set()
         assert compaction_release.wait(15)
         if failure == 'retirement_compaction_failure':
@@ -578,7 +578,7 @@ with TestClient(app) as client:
                         'retryable': True,
                     }}
                     with previous.read() as db:
-                        expected_version = 42 if failure == 'retirement_failure' else 50
+                        expected_version = 42 if failure == 'retirement_failure' else 51
                         assert db.execute('PRAGMA user_version').fetchone()[0] == expected_version
                     if failure == 'retirement_failure':
                         retry_retirement.set()
@@ -620,7 +620,7 @@ def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
         CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
     with TestClient(app) as client:
         projection.catch_up(DEV_ACCOUNT_ID)
-        prior_snapshot = projection.snapshot(DEV_ACCOUNT_ID)
+        prior_snapshot = projection.window_snapshot(DEV_ACCOUNT_ID)
         sent = []
 
         async def send_text(document):
@@ -640,7 +640,7 @@ def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
         projection.catch_up(DEV_ACCOUNT_ID)
         assert client.get(READINESS).json()["inbox"] == "ready"
         assert [item["message_id"] for item in client.get(path).json()["items"]] == ["surviving"]
-        client.portal.call(transport_manager.send_bridge, socket, "state.snapshot", projection.snapshot(DEV_ACCOUNT_ID))
+        client.portal.call(transport_manager.send_bridge, socket, "state.snapshot", projection.window_snapshot(DEV_ACCOUNT_ID))
         assert len(sent) == 1, "bridge did not resume snapshots after activation"
 
 
@@ -702,7 +702,8 @@ def test_message_deletion_replays_only_affected_bridge_conversation(monkeypatch,
 
     monkeypatch.setattr(projection, "_process_conversation_ids", record)
     CreatorVaultRetention(database, clock=lambda: NOW).delete_message(DEV_ACCOUNT_ID, "message-0")
-    assert projection.snapshot(DEV_ACCOUNT_ID)["conversations"] == []
+    with pytest.raises(LookupError, match="projection_unavailable"):
+        projection.window_snapshot(DEV_ACCOUNT_ID)
     with pytest.raises(LookupError, match="projection_unavailable"):
         projection.message_rows(DEV_ACCOUNT_ID, "chat-0", before=None, limit=50)
     projection.catch_up(DEV_ACCOUNT_ID)
@@ -1215,3 +1216,98 @@ def test_creator_vault_export_route_returns_truthful_attachment() -> None:
             "copies_observed": False,
             "copies_may_remain": True,
         }
+
+def test_vault_rechecks_policy_if_it_changes_during_operation_read(monkeypatch):
+    from app.api.endpoints import creator_vault as vault
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+
+    retention = vault._retention()
+    retention.policy(DEV_ACCOUNT_ID)
+    original = ManagedDeletionOperations.outstanding
+    calls = []
+
+    def competing(owner, account):
+        calls.append(account)
+        if len(calls) == 1:
+            retention.set_policy(account, 'finite', finite_horizon_days=123, creator_action_ref='test')
+        return original(owner, account)
+
+    monkeypatch.setattr(ManagedDeletionOperations, "outstanding", competing)
+    result = vault._status(DEV_ACCOUNT_ID)
+    assert result.policy.finite_horizon_days == 123 and len(calls) == 2
+
+
+def test_storage_heads_follow_config_echo_and_maintenance_only_on_commit():
+    from app.persistence.retention import storage_heads
+    from app.api.endpoints.creator_vault import _retention
+    database = transport_manager.canonical_database
+    account = DEV_ACCOUNT_ID
+    transport_manager.history.history_settings(account)
+    _retention().policy(account)
+    def heads():
+        return storage_heads(database, account)
+    baseline = heads()
+    wakes = []
+    with database.observe_commits(lambda: wakes.append(True)):
+        with pytest.raises(RuntimeError):
+            with database.transaction() as db:
+                db.execute("UPDATE history_settings SET required_config_revision='other' WHERE creator_account_id=?", (account,))
+                raise RuntimeError()
+        assert baseline == heads() and not wakes
+        with database.transaction() as db:
+            db.execute("UPDATE history_settings SET required_config_revision='current' WHERE creator_account_id=?", (account,))
+        assert wakes == [True]
+    required = heads()
+    assert required['history'] != baseline['history'] and required['vault'] == baseline['vault']
+    with database.transaction() as db:
+        db.execute("UPDATE history_settings SET effective_config_revision='current' WHERE creator_account_id=?", (account,))
+    applied = heads()
+    assert applied['history'] != required['history']
+    with database.transaction() as db:
+        db.execute("INSERT INTO managed_deletion_operations VALUES('test',?,2,'pending','now','now',NULL)", (account,))
+    pending = heads()
+    assert pending['vault'] != applied['vault'] and pending['history'] == applied['history']
+    with database.transaction() as db:
+        db.execute("UPDATE managed_deletion_operations SET status='incomplete' WHERE operation_id='test'")
+    assert heads()['vault'] != pending['vault']
+    with database.transaction() as db:
+        db.execute("UPDATE managed_deletion_operations SET status='complete' WHERE operation_id='test'")
+    assert heads() == applied
+    _retention().set_policy(account, 'finite', finite_horizon_days=121, creator_action_ref='test')
+    assert heads()['vault'] != applied['vault']
+    assert storage_heads(database, account, creator=False)['vault'] is None
+
+
+def test_a_repeated_config_confirmation_leaves_the_saved_settings_alone():
+    from app.persistence.retention import storage_heads
+    database, history, account = transport_manager.canonical_database, transport_manager.history, DEV_ACCOUNT_ID
+    history.bind_history_config(account, config_revision="confirmed",
+        settings_revision=int(history.history_settings(account)["settings_revision"]))
+    required, wakes = storage_heads(database, account), []
+    applied = history.mark_history_config_applied(account, "confirmed")
+    confirmed = storage_heads(database, account)
+    assert applied["effective_config_revision"] == "confirmed" and confirmed != required
+    with database.observe_commits(lambda: wakes.append(True)):
+        assert history.mark_history_config_applied(account, "confirmed") == applied
+        assert history.mark_history_config_applied(account, "later") == applied
+        assert storage_heads(database, account) == confirmed and not wakes
+        revised = history.update_history_settings(account, expected_revision=applied["settings_revision"], values=applied)
+        assert history.mark_history_config_applied(account, "confirmed") == revised and wakes
+
+
+def test_storage_heads_skip_completed_operations_and_old_work():
+    from app.persistence.retention import storage_heads
+    database = transport_manager.canonical_database
+    with database.transaction() as db:
+        db.executemany("INSERT INTO managed_deletion_operations VALUES(?,?,2,'complete','then','then',NULL)",
+                       ((str(i), DEV_ACCOUNT_ID) for i in range(1000)))
+    steps = []
+    with database.read_snapshot() as db:
+        db.set_progress_handler(lambda: steps.append(1) or 0, 1)
+        storage_heads(database, DEV_ACCOUNT_ID, connection=db)
+        assert len(steps) < 400
+        db.set_progress_handler(None, 0)
+        assert any('vault_reseed' in row[3] for row in db.execute(
+            "EXPLAIN QUERY PLAN SELECT completed_at FROM projection_work WHERE creator_account_id=? "
+            "AND work_kind='reseed' AND conversation_id IS NULL AND created_at=? ORDER BY work_id DESC LIMIT 1",
+            (DEV_ACCOUNT_ID, 'then')))

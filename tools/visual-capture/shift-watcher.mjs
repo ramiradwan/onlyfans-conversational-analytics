@@ -1,10 +1,11 @@
-const dashboardSections = ['dashboard-overview', 'dashboard-basis', 'dashboard-notice', 'dashboard-recent', 'dashboard-setup'];
+const dashboardSections = ['dashboard-connection', 'dashboard-overview', 'dashboard-basis', 'dashboard-notice', 'dashboard-recent', 'dashboard-setup'];
 
 function checkDashboardChange(previous, frame, issues) {
   const oldTask = JSON.parse(previous.task.slice('dashboard:'.length));
   const newTask = JSON.parse(frame.task.slice('dashboard:'.length));
   const shifted = new Set();
   let offset = 0;
+  let connectionShift = 0;
   let overviewShift = 0;
   const check = (id, matches, required = true) => {
     const before = previous.regions.find(region => region.id === id)?.rect;
@@ -22,13 +23,14 @@ function checkDashboardChange(previous, frame, issues) {
       const growth = after[3] - before[3];
       const matches = before[0] === after[0] && before[1] + offset === after[1]
         && before[2] === after[2] && (changed || growth === 0);
-      if (index === 0 && changed) overviewShift = growth;
+      if (id === 'dashboard-connection' && changed) connectionShift = growth;
+      if (id === 'dashboard-overview' && changed) overviewShift = growth;
       if (changed) offset += growth;
       return matches;
     });
   });
-  const oldOverview = oldTask[0].split(':')[0];
-  const newOverview = newTask[0].split(':')[0];
+  const oldOverview = oldTask[1].split(':')[0];
+  const newOverview = newTask[1].split(':')[0];
   const conversations = frame.regions.find(region => region.id === 'metric-conversations');
   const messages = frame.regions.find(region => region.id === 'metric-messages');
   const narrow = conversations && messages && conversations.rect[0] === messages.rect[0];
@@ -40,7 +42,7 @@ function checkDashboardChange(previous, frame, issues) {
         issues.add(`${id}: missing or present outside its overview`);
       }
     } else if (newOverview === 'true') {
-      const delta = narrow && id !== 'metric-conversations' ? overviewShift : 0;
+      const delta = connectionShift + (narrow && id !== 'metric-conversations' ? overviewShift : 0);
       if (delta) shifted.add(id);
       check(id, (before, after) => before[1] + delta === after[1]
         && [0, 2, 3].every(index => before[index] === after[index]));
@@ -323,6 +325,8 @@ export function observeRegions({ requiredRegions = [], taskTransitions = false, 
           : taskTransitions === 'dashboard'
             ? (() => {
               const dashboard = document.querySelector('[data-dashboard-task]');
+              const signIn = document.querySelector('[data-passkey-font]');
+              if (!dashboard && signIn) return signIn.dataset.passkeyTask ?? 'signing-in';
               const sections = dashboard?.querySelectorAll('[data-dashboard-section]');
               return sections ? `dashboard:${JSON.stringify([...sections].map(section => [section.dataset.dashboardSection,
                 ...[...section.querySelectorAll('[data-dashboard-task-part]')].map(part => part.dataset.dashboardTaskPart)].join('|')))}` : null;

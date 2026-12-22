@@ -21,7 +21,8 @@ export function presentHistory(settings: HistorySettings, agent: AgentStatePaylo
     label: 'Saved', detail: coverage.discovered_conversations === null ? 'Available history is saved.'
       : `History saved for ${new Intl.NumberFormat().format(coverage.complete_conversations)} ${coverage.complete_conversations === 1 ? 'chat' : 'chats'}.`, tone: 'success',
   };
-  if (!agent || agent.status !== 'connected') return {
+  if (!agent) return { label: 'Not checked', detail: 'Waiting for the browser extension.', tone: 'default' };
+  if (agent.status !== 'connected') return {
     label: 'Not connected', detail: 'History collection is waiting for the browser extension to connect.', tone: 'warning',
   };
   if (agent.browser?.history_permission === 'missing') return {

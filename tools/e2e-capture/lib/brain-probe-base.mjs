@@ -95,13 +95,22 @@ async function waitForAuthentication(page) {
   throw new Error('WebAuthn authentication did not issue a Bridge session cookie.');
 }
 
-export async function establishBrowserWebAuthnSession(page, authDatabasePath) {
+export async function establishBrowserWebAuthnSession(page, authDatabasePath, { observeUnlock = false } = {}) {
   const extraCurrentBinding = process.env.OFCA_E2E_FALSIFY_AMBIGUOUS_BINDING === '1';
   const seeded = await runGrantSeeder(authDatabasePath, { extraCurrentBinding });
   if (seeded.grant_reference_ids?.length !== (extraCurrentBinding ? 4 : 3)) {
     throw new Error('Verified-grant seeding returned an unexpected authority reference count.');
   }
-  await completeBrowserWebAuthnCeremony(page);
+  if (!observeUnlock) return completeBrowserWebAuthnCeremony(page);
+  const locked = await page.context().newPage();
+  try {
+    await locked.goto(BRAIN_ORIGIN, { waitUntil: 'domcontentloaded' });
+    await locked.getByRole('button', { name: /create passkey|set up a passkey/i }).waitFor();
+    const connected = locked.waitForEvent('websocket', socket => new URL(socket.url()).pathname === '/ws/bridge');
+    await completeBrowserWebAuthnCeremony(page);
+    await connected;
+    await locked.getByRole('button', { name: /create passkey|set up a passkey/i }).waitFor({ state: 'detached' });
+  } finally { await locked.close(); }
 }
 
 /**
@@ -317,7 +326,7 @@ export async function readBrainSummary(context, { timeoutMs = 10_000 } = {}) {
       const totalMessages = snapshot.analytics.total_messages;
       resolve({
         viewRevision: snapshot.view_revision,
-        conversationCount: snapshot.conversations.length,
+        conversationCount: snapshot.window.total,
         messageCount: totalMessages.value,
         analyticsBasis: totalMessages.basis,
         analytics: snapshot.analytics,

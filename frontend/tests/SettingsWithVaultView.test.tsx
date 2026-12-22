@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { watchModel } from '../src/hooks/watchModel';
 import type { HistorySettings } from '../src/protocol';
 import type { CapabilityLicenseApi, CapabilityLicenseReadiness } from '../src/services/capabilityLicenseApi';
 import type { CompanionPairingApi, CompanionPairingStatus } from '../src/services/companionPairingApi';
@@ -104,7 +105,7 @@ function apis(slow: Section) {
   };
   const nlpApi = {
     get: vi.fn(async (): Promise<NlpDependencyStatus> => ({ configured: false, profiles: [], acquisitions: [], available_profiles: [], selected: null, failure: 'nlp_unavailable', resume_granularity: 'verified_files_current_file_restarts' })),
-    observe: vi.fn(unused), command: vi.fn(unused),
+    watch: vi.fn<typeof watchModel>(() => () => {}), command: vi.fn(unused),
   };
   return { activationApi, historyApi, pairingApi, release: releaseSection, vaultApi, onboardingApi: desktop.api, nlpApi };
 }
@@ -147,8 +148,6 @@ describe('SettingsWithVaultView', () => {
 
   it('opens a text analysis link once the section shows, and again on a return visit', async () => {
     const { release, ...props } = apis('vault');
-    let resolve!: (value: NlpDependencyStatus) => void;
-    props.nlpApi.get.mockImplementationOnce(() => new Promise<NlpDependencyStatus>((done) => { resolve = done; }));
     const scrolled: string[] = [];
     const original = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = function scrollIntoView(this: Element) { scrolled.push(this.id); };
@@ -160,11 +159,17 @@ describe('SettingsWithVaultView', () => {
       </ThemeProvider>);
       await act(async () => release());
       expect(scrolled).toEqual([]);
-      await act(async () => resolve({ configured: true, profiles: [], acquisitions: [], available_profiles: [], selected: null,
-        failure: null, resume_granularity: 'verified_files_current_file_restarts' }));
+      expect(props.nlpApi.watch).toHaveBeenCalledOnce();
+      const [account, publish] = props.nlpApi.watch.mock.calls[0];
+      expect(account).toBe(bridgeTransportStore.getState().creatorAccountId);
+      const configured: NlpDependencyStatus = { configured: true, profiles: [], acquisitions: [], available_profiles: [], selected: null,
+        failure: null, resume_granularity: 'verified_files_current_file_restarts' };
+      await act(async () => publish(configured));
       expect(scrolled).toEqual(['text-analysis']);
       expect(document.activeElement).toBe(container.querySelector('#text-analysis'));
       act(() => (document.activeElement as HTMLElement | null)?.blur());
+      await act(async () => publish({ ...configured }));
+      expect(scrolled).toEqual(['text-analysis']);
       await act(async () => navigate('/settings'));
       expect(scrolled).toEqual(['text-analysis']);
       await act(async () => navigate(-1));
@@ -238,4 +243,45 @@ describe('SettingsWithVaultView', () => {
       expect(screen.getByRole('heading', { name: 'Stored messages' })).toBeTruthy();
     },
   );
+});
+
+function startSettingsSession() {
+  bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1', binding: 'boot.scope',
+    connection_id: crypto.randomUUID(), bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'test' });
+}
+
+it('keeps the archive confirmation mounted during an inbox repair but closes it on session replacement', async () => {
+  startSettingsSession();
+  renderSettings(<SettingsWithVaultView {...apis('pairing')} />);
+  fireEvent.click(await screen.findByRole('switch', { name: 'Archive' }));
+  const confirm = screen.getByRole('button', { name: 'Turn on archive' });
+  confirm.focus();
+  await act(async () => bridgeTransportStore.beginResync());
+  expect(confirm.isConnected).toBe(true);
+  expect(document.activeElement).toBe(confirm);
+  await act(async () => bridgeTransportStore.markDisconnected());
+  expect(confirm.isConnected).toBe(true);
+  await act(async () => startSettingsSession());
+  expect(confirm.isConnected).toBe(false);
+});
+
+it('shows the saved history switch when permission arrives during an inbox repair', async () => {
+  startSettingsSession();
+  const agent = (permission: 'missing' | 'granted') => bridgeTransportStore.setAgent({
+    creator_account_id: 'creator-1', status: 'connected', agent_installation_id: crypto.randomUUID(),
+    connection_id: crypto.randomUUID(), required_config_revision: 'c', applied_config_revision: 'c',
+    required_history_settings_revision: 1, applied_history_settings_revision: 1,
+    last_heartbeat_at: history.updated_at, degraded_reason: null,
+    browser: { capture: 'active', site_access: 'granted', history_permission: permission,
+      legal_review_required: false, reported_at: history.updated_at },
+  });
+  agent('missing');
+  const props = apis('pairing');
+  vi.mocked(props.historyApi.get).mockResolvedValueOnce({ ...history, consent_revision: 'saved',
+    desired_state: 'running', effective_state: 'running' }).mockImplementation(() => new Promise(() => {}));
+  renderSettings(<SettingsWithVaultView {...props} />);
+  await screen.findByRole('button', { name: 'Allow browser access' });
+  await act(async () => { bridgeTransportStore.beginResync(); agent('granted'); });
+  expect((screen.getByRole('switch', { name: 'Add older messages' }) as HTMLInputElement).checked).toBe(true);
+  expect(props.historyApi.get).toHaveBeenCalledOnce();
 });

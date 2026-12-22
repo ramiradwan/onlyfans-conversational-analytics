@@ -171,14 +171,20 @@ class BrowserTaskEventResponse(StreamingResponse):
 
     async def __call__(self, scope, receive, send):
         self.entry = self.streams._open(self.task["task_id"], self.session.generation)
-        if self.entry is None:
-            await JSONResponse({"reason": "stream_limit_reached"}, status_code=429, headers=HEADERS)(scope, receive, send)
+        if self.entry is None or not await events.watch(self):
+            if self.entry is not None:
+                self.streams._close(self.task["task_id"], self.session.generation, self.entry)
+            await JSONResponse({"reason": "stream_limit_reached"}, status_code=429,
+                               headers=HEADERS | {"Retry-After": "1"})(scope, receive, send)
             return
         self.listener = events.subscribe(self.task["journey_id"])
         try:
-            await super().__call__(scope, receive, send)
+            loop, signal, *_ = self.listener
+            with self.coordinator.store.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set)):
+                await super().__call__(scope, receive, send)
         finally:
             events.unsubscribe(self.listener)
+            events.unwatch(self)
             self.streams._close(self.task["task_id"], self.session.generation, self.entry)
 
     def _state(self):
@@ -194,6 +200,8 @@ class BrowserTaskEventResponse(StreamingResponse):
 
     async def frames(self):
         signal, focus, end = self.listener[1], self.entry["focus"], self.entry["end"]
+        loop = asyncio.get_running_loop()
+        repair = loop.time() + 15
         previous = None
         try:
             while not self.coordinator._closed:
@@ -206,7 +214,8 @@ class BrowserTaskEventResponse(StreamingResponse):
                 # The read runs off the event loop; this stream waits for it before its next frame.
                 signal.clear()
                 state, entry, expires_at = await asyncio.to_thread(self._state)
-                if (state, entry) != previous:
+                if (state, entry) != previous or loop.time() >= repair:
+                    repair = loop.time() + 15
                     previous = (state, entry)
                     yield "event: browser-task\ndata: " + json.dumps({"task_id": self.task["task_id"],
                         "admission_generation": self.session.generation, "state": state},
@@ -224,12 +233,12 @@ class BrowserTaskEventResponse(StreamingResponse):
                 waiters = {asyncio.ensure_future(signal.wait()), asyncio.ensure_future(focus.wait()),
                            asyncio.ensure_future(end.wait())}
                 try:
-                    done, _ = await asyncio.wait(waiters, timeout=min(15, remaining),
+                    done, _ = await asyncio.wait(waiters, timeout=min(max(0, repair - loop.time()), remaining),
                                                  return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     for waiter in waiters:
                         waiter.cancel()
                 if not done:
-                    yield ": keepalive\n\n"
+                    previous = None
         except AdmissionRefused:
             return

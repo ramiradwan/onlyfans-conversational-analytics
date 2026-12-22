@@ -365,7 +365,7 @@ for (const scale of [1, 2]) test(`processing feedback stays stable through disco
       const { bridgeTransportStore } = await import('/src/store/transportStore.ts');
       bridgeTransportStore.markDisconnected();
     });
-    await page.locator('[data-journey-state="desktop.extension_pairing"]').getByText('Not connected', { exact: true }).waitFor();
+    await page.locator('[data-journey-state="desktop.extension_pairing"]').getByText('Checking…', { exact: true }).waitFor();
     await settleNativeWatcher(page);
     const report = await passiveReport(page);
     const containmentIds = new Set(await page.locator('#text-analysis [data-reserved-region], [data-reserved-region="settings-vault"], [data-reserved-region="settings-vault"] [data-reserved-region]')
@@ -382,7 +382,7 @@ for (const scale of [1, 2]) test(`processing feedback stays stable through disco
     assert.deepEqual(failures, []);
     assert.equal(report.passiveWindow.observed.length, 0, 'Disconnect feedback must not move the following settings');
     assert.equal(await page.getByRole('dialog', { name: 'Review processing change' }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Review enablement' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Turn on analysis' }).count(), 0);
   } finally { await owner.close(); }
 });
 
@@ -425,10 +425,10 @@ for (const mode of ['light', 'dark']) test(`compact Settings keeps passive brows
     assert.deepEqual(raw.passiveFailures, []);
     await alert.click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
-    assert(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).isVisible());
+    assert.equal(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).count(), 0);
     const message = await dialog.getByRole('alert').innerText();
     assert(message.includes('The browser extension is not connected right now.'));
-    assert(message.includes("Connected extensions couldn’t be checked."));
+    assert(message.includes("Checking connected extensions…"));
   } finally { await owner.close(); }
 });
 
@@ -458,12 +458,11 @@ for (const width of [320, 390]) test(`shared browser feedback retains every mess
     assert(fits, 'Long simultaneous feedback must fit or expose its complete details');
     await feedback.getByRole('button', { name: 'Browser alert' }).click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
-    const retry = dialog.getByRole('button', { name: 'Retry checking connected extensions' });
-    assert(await textFits(retry), 'Retry must remain readable');
+    assert.equal(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).count(), 0);
     const message = await dialog.getByRole('alert').innerText();
-    assert.equal(message, 'The browser extension is not connected right now. Connected extensions couldn’t be checked.');
-    await retry.focus();
-    await retry.press('Enter');
+    assert.equal(message, 'The browser extension is not connected right now. Checking connected extensions…');
+    await push(page, 'companion', { creator_account_id: 'story-only-account', revision: 9, changed_at: '2026-09-29T10:00:01Z' });
+    await settle(page);
     assert.deepEqual(await push(page, 'pending'), ['pairing.pins']);
   } finally { await owner.close(); }
 });
@@ -510,14 +509,14 @@ for (const [width, scale] of [[640, 1], [390, 2]]) test(`shared footer preserves
     await feedback.getByRole('button', { name: 'Browser alert' }).click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
     const options = dialog.getByRole('button', { name: 'Connection options', exact: true });
-    const retry = dialog.getByRole('button', { name: 'Retry checking connected extensions' });
-    for (const control of [options, retry]) assert(await textFits(control), 'Every explicit recovery action remains readable');
+    assert.equal(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).count(), 0);
+    assert(await textFits(options), 'Every explicit recovery action remains readable');
     assert.equal(await options.evaluate(node => {
       const range = document.createRange(); range.selectNodeContents(node);
       return new Set([...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0).map(rect => rect.top)).size;
     }), 1, 'Options must stay on one line, never split inside the word');
     assert((await dialog.getByRole('alert').innerText()).includes('The browser connection request could not be opened.'));
-    assert((await dialog.getByRole('alert').innerText()).includes("Connected extensions couldn’t be checked."));
+    assert((await dialog.getByRole('alert').innerText()).includes("Checking connected extensions…"));
     await options.click();
     assert(await page.getByRole('button', { name: 'Compare connection codes', exact: true }).isEnabled());
     assert.deepEqual(await push(page, 'desktopActions'), [{ action: 'browser.pair' }]);
@@ -533,7 +532,7 @@ for (const mode of ['light', 'dark']) test(`stored-message settings precede thei
     const archive = section.getByRole('heading', { name: 'Archive', exact: true });
     await archive.scrollIntoViewIfNeeded();
     await settle(page);
-    const summary = await section.getByText('Saved only on this computer.', { exact: true }).boundingBox();
+    const summary = await section.getByRole('heading', { name: 'Stored messages', exact: true }).boundingBox();
     const row = await archive.boundingBox();
     assert(row.y - (summary.y + summary.height) <= 44, 'An empty feedback lane still precedes Archive');
     const feedback = section.locator('[data-reserved-region="vault-feedback"]');
@@ -581,5 +580,37 @@ for (const mode of ['light', 'dark']) test(`Options scrollbars use readable them
       assert.equal(scrollbar.thumb, nativeText);
     }
     await record(page, `options-${mode}`, { regular, forced });
+  } finally { await owner.close(); }
+});
+
+for (const width of [390, 1200]) test('comparison controls stay in place during the expiry check at ' + width, async () => {
+  const owner = await context({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+  const page = await owner.newPage();
+  try {
+    await settings(page, 'light');
+    await push(page, 'desktopSnapshot', { allowed_actions: ['activation.review'] });
+    await push(page, 'refresh');
+    await settle(page);
+    for (const key of await push(page, 'pending')) await push(page, 'release', key, 'fresh');
+    await page.clock.install();
+    const openedAt = await openPairingFallback(page);
+    const pin = await push(page, 'apiSample', 'pairing');
+    const expires_at = new Date(openedAt + 299_000).toISOString();
+    await push(page, 'resolve', 'pairing.open', { ...pin, state: 'open', version: 0, expires_at });
+    await waitForPairingOpenPresentation(page);
+    await push(page, 'companion', { creator_account_id: pin.creator_account_id, revision: 110, changed_at: expires_at });
+    await page.waitForFunction(() => window.__workspaceFixture.pending().includes('pairing.get'));
+    await push(page, 'resolve', 'pairing.get', { ...pin, state: 'awaiting_confirmation', version: 1, expires_at, comparison_code: '012345' });
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Connection comparison code').waitFor();
+    await settle(page);
+    const buttons = () => dialog.getByRole('button').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+    const before = await buttons();
+    assert.equal(before.length, 3);
+    assert.equal(new Set(before.map(box => box.y)).size, 1);
+    await page.clock.fastForward(300_000);
+    await dialog.getByText('Checking the connection…', { exact: true }).waitFor();
+    await settle(page);
+    assert.deepEqual(await buttons(), before);
   } finally { await owner.close(); }
 });

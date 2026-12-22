@@ -112,7 +112,9 @@
         "0033_inbox_message_work.sql": "4700e799d01df5d47647210abe5d5ebac1d82364b15bddea74c7171ba3cdbcb5",
         "0034_snapshot_deletion_markers.sql": "917160d6edaf64468c23841dc3500b2e6ea2597caf10a1fc3678681d037fdb65",
         "0035_message_change_stamps.sql": "be5df3386c3c553ca65e76e217e222b57c6982cfa822d2a09e6b18f0f7acb900",
-        "0036_message_observations.sql": "3a9cbeb6970e0a4d17d4c9f0810f198f6398e836db550babb688f7ecfa0ced93"
+        "0036_message_observations.sql": "3a9cbeb6970e0a4d17d4c9f0810f198f6398e836db550babb688f7ecfa0ced93",
+        "0037_inbox_coverage_counts.sql": "8e77dbcf9562f25523dbfbef62dc42c3a759d8f98974be3077d40e708ced1272",
+        "0038_storage_heads.sql": "5f1d89c34007dfe2f5560c3584ad07831c12c4907de68dfbbf8ce9719511c855"
       }
     },
     {
@@ -177,7 +179,9 @@
         "0057_desktop_account_passkey_continuity.sql": "5333e547c413f3afab130a08cad4997a242744046895995f7bfbc0f7442eb241",
         "0058_desktop_access_lock.sql": "f4f2e948f0823119675210e12e090e668bb65283a23cd37a59e65a0cc73f688f",
         "0059_text_analysis_native_acquisition.sql": "8ce29cdde1e959c01fc4cb4891631c81391a46a8cd1e4d424d373ef5017d652f",
-        "0060_text_analysis_deliveries.sql": "ff98cdecae7d73e82d8027061dac52e08e69c4d17b0d9e672d14de0a43f73ec0"
+        "0060_text_analysis_deliveries.sql": "ff98cdecae7d73e82d8027061dac52e08e69c4d17b0d9e672d14de0a43f73ec0",
+        "0061_pairing_heads.sql": "b239cd6373fb3f045615836002b79e8c811e8ea7142a74ab04adf4e77769c058",
+        "0062_pairing_evidence.sql": "8fec48f80e17e0b5a82579c4443bdba8dff7a134e1712079b59528567e0ec1cb"
       }
     },
     {
@@ -186,7 +190,8 @@
         "0001_read_models.sql": "02f017dec7473c4b3dd975be0f7d51bd8df85ae91845e43769908b06b7091d9b",
         "0002_scoped_replay.sql": "3b0325f8b98888ec1b17cda563791776576e02430b46152aa2ec565e982054b0",
         "0003_materialize_standby.sql": "661802d5c50adc9e4ad09648a1966d562a134991c2daa6c2686f6252367cf2e3",
-        "0004_retire_inbox_graph.sql": "97c465197acdac7cc2bfb7e0af4c6d2878eead6d301b9c1d3cfa492a32ba1afd"
+        "0004_retire_inbox_graph.sql": "97c465197acdac7cc2bfb7e0af4c6d2878eead6d301b9c1d3cfa492a32ba1afd",
+        "0005_inbox_window.sql": "d3643e02b0eb0e1a2a690c043c989f112628a7a4ed8260ec0d85e4900616a232"
       }
     },
     {
@@ -241,7 +246,8 @@
         "0047_summary_buckets.sql": "d3d092030c7c83e158023904705ba947edf6e2e2955eacc7d529cac74f1075f2",
         "0048_queue_storage.sql": "d8647e0cef1bff6a069e83256dfc59b6c361c3dda30092beaea14f9115212f64",
         "0049_publication_results.sql": "d2369ff71c510a704b5a55a686977f338657e2542944e794918ce25200e3bc45",
-        "0050_summary_minutes.sql": "1490776d7a6629504b623a476a712699b2b99eafbac3ef73e712675c9ca8cf5b"
+        "0050_summary_minutes.sql": "1490776d7a6629504b623a476a712699b2b99eafbac3ef73e712675c9ca8cf5b",
+        "0051_report_progress.sql": "1dafeeb81320101b3fd7ad25848eba2c0909557396dfbf0fe55f4a6242b5b35d"
       }
     }
   ],

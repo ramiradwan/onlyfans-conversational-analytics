@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { scoped } from './startupReadiness';
 
 import { readBoundedFindingsJson } from '../analytics/findingsClient';
 import { textAnalysisUuid } from '../analytics/textAnalysisContract';
@@ -37,7 +38,7 @@ const core = () => (globalThis as typeof globalThis & { __TAURI__?: { core?: Nat
 export function createTextAnalysisAcquisitionApi(options: {
   fetcher?: typeof fetch; csrf?: () => string | null; openEntry?: OpenEntry;
 } = {}) {
-  const fetcher = options.fetcher ?? ((...args) => fetch(...args));
+  const fetcher = scoped(options.fetcher ?? ((...args) => fetch(...args)));
   const csrf = options.csrf ?? (() => document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? null);
   async function request(kind: AcquisitionKind, action: string, signal: AbortSignal, body?: object) {
     acquisitionKind.parse(kind);

@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from app.bootstrap import bridge_store, transport_manager
 from app.api.activation import admit_bridge_socket
-from app.api.security import connection_runtime_policy
+from app.api.security import bridge_binding, connection_runtime_policy
 from app.core.config import settings
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import (
@@ -26,7 +26,7 @@ from app.protocol import (
     BRIDGE_TO_BRAIN_ADAPTER,
     MAX_SNAPSHOT_FRAME_BYTES,
 )
-from app.persistence.history import InvariantViolation
+from app.persistence.history import InboxSearch, InvariantViolation, ProjectionCursorStale, ProjectionReplayPending
 from app.security.analysis_authorization import require_current_analysis_run
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import (
@@ -41,6 +41,7 @@ from app.transport.manager import (
     AuthenticationError,
     AuthorizationError,
     BridgeBinding,
+    ProgressStream,
     agent_authorization,
     utc_now,
 )
@@ -57,8 +58,9 @@ AGENT_TYPES = {
     "config.applied",
     "command.result",
 }
-BRIDGE_TYPES = {"bridge.hello", "state.resync"}
+BRIDGE_TYPES = {"bridge.hello", "state.resync", "inbox.search", "report.watch"}
 KNOWN_SERVER_TYPES = {
+    "inbox.result", "report.progress",
     "agent.session",
     "bridge.session",
     "sync.required",
@@ -304,7 +306,9 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
                 lease.creator_account_id,
                 lease.principal_id,
             )
-        await transport_manager.broadcast_catchup(lease.creator_account_id)
+        else:
+            # A projected record brings its freshness with the snapshot it produces.
+            await transport_manager.broadcast_catchup(lease.creator_account_id)
         return True
 
     if message.type == "config.applied":
@@ -547,9 +551,196 @@ def _identity_matches_bridge(message: Any, binding: BridgeBinding) -> bool:
     )
 
 
+def _guard_pairing_reader(websocket, binding):
+    if settings.bridge_session_cookie_name in websocket.cookies or binding.marker:
+        def matched_policy():
+            policy = connection_runtime_policy(websocket)
+            identity = policy.identity
+            if (identity is not None and identity.role in ("creator", "operator")
+                    and identity.creator_account_id == binding.creator_account_id
+                    and identity.principal_id == binding.principal_id
+                    and (not binding.marker or binding.marker == bridge_binding(identity))):
+                return policy
+            return None
+
+        def current():
+            return matched_policy() is not None
+
+        websocket.state.pairing_reader = current
+        if binding.marker and "analytics.heads" in binding.capabilities:
+            def unchanged(sample, known):
+                # Unchanged heads are not sent, so only a change needs the session checks.
+                try:
+                    return known is not None and sample() == known
+                except sqlite3.Error:
+                    return False
+
+            def read_publications(known=None):
+                from app.api.activation import require_activated_runtime
+                from app.api.dependencies import account_bound_to_session, require_analytics_account
+                from app.api.security import get_authenticated_runtime_policy
+                from app.analytics.publication_events import publication_heads
+
+                def sample():
+                    scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
+                    database = scheduler and getattr(scheduler.pipeline.projections, "database", None)
+                    if database is None:
+                        return None
+                    account = binding.creator_account_id
+                    websocket.state.publication_delay = None
+                    canonical = transport_manager.canonical_database
+                    with canonical.read_snapshot() as db:
+                        deleting = canonical.deletion_pending_in(db, account)
+                    if deleting and binding.report:
+                        websocket.state.progress_stage = (True,)
+                    return publication_heads(database, account, deleting=deleting,
+                        now=websocket.app.state.report_clock().timestamp(),
+                        stage=(lambda value: setattr(websocket.state, "progress_stage", value)) if binding.report else None,
+                        schedule=lambda delay: setattr(websocket.state, "publication_delay", delay))
+
+                if unchanged(sample, known):
+                    return known
+                admission = matched_policy()
+                if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
+                    return None
+                try:
+                    require_activated_runtime()
+                    policy = get_authenticated_runtime_policy(admission)
+                    require_analytics_account(account_bound_to_session(policy, binding.creator_account_id))
+                    heads = sample()
+                    return heads if current() else None
+                except (HTTPException, sqlite3.Error):
+                    return None
+
+            def read_storage(known=None):
+                from app.api.activation import require_activated_runtime
+                from app.api.security import get_authenticated_runtime_policy, require_creator
+                from app.persistence.retention import storage_heads
+
+                def sample(creator):
+                    return storage_heads(transport_manager.canonical_database, binding.creator_account_id, creator=creator)
+
+                if unchanged(lambda: sample(known["vault"] is not None), known):
+                    return known
+                admission = matched_policy()
+                if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
+                    return None
+                try:
+                    require_activated_runtime()
+                    policy = get_authenticated_runtime_policy(admission)
+                    creator = policy.identity.role == "creator"
+                    if creator:
+                        require_creator(policy)
+                    heads = sample(creator)
+                    return heads if current() else None
+                except (HTTPException, sqlite3.Error):
+                    return None
+
+            if "storage.heads" in binding.capabilities:
+                websocket.state.storage_reader = read_storage
+
+            def model_stage():
+                from app.services.nlp_dependencies import dependency_service
+                service = dependency_service()
+                return (service.persistence.model_stage, service.persistence.model_revision) if service else (None, 0)
+
+            def read_report(model=False):
+                from app.api.endpoints.paid_insights import read_progress
+                from app.api.security import get_authenticated_runtime_policy
+
+                stream = "model" if model else "report"
+                active = getattr(binding, stream, None)
+                def admitted():
+                    return getattr(binding, stream, None) is active and current()
+                setattr(websocket.state, stream + "_current", admitted)
+                try:
+                    admission = matched_policy()
+                    if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
+                        return dict(status="denied", value=None)
+                    policy = get_authenticated_runtime_policy(admission)
+                    def erasing():
+                        return not model and (getattr(websocket.state, "progress_stage", (False,))[0]
+                            or transport_manager.canonical_database.deletion_fenced(binding.creator_account_id))
+                    if erasing():
+                        return dict(status="invalidated", value=None)
+                    if model:
+                        from app.api.activation import require_activated_runtime
+                        from app.api.endpoints.nlp_dependencies import status
+                        require_activated_runtime()
+                        value = status(policy=policy)
+                    else:
+                        value = read_progress(policy, lambda: connection_runtime_policy(websocket)).model_dump(mode="json")
+                    if not current():
+                        return dict(status="denied", value=None)
+                    setattr(websocket.state, stream + "_current", lambda: admitted() and not erasing()
+                        and connection_runtime_policy(websocket).authorization_epoch == policy.authorization_epoch)
+                    return dict(status="current", value=value)
+                except (ValueError, sqlite3.Error, OSError):
+                    return dict(status="error", value=None)
+                except HTTPException as error:
+                    status = {401: "denied", 403: "denied", 404: "inactive"}.get(error.status_code, "error")
+                    return dict(status=status, value=None)
+
+            websocket.state.model_stage = model_stage
+            websocket.state.model_reader = lambda: read_report(True)
+            websocket.state.progress_reader = read_report
+            websocket.state.publication_reader = read_publications
+            websocket.state.publication_path = settings.analytics_projection_database_path
+
+
 async def _bridge_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     binding: BridgeBinding | None = None
+    search = latest = worker = None
+    wake = asyncio.Event()
+
+    def resume():
+        if latest is not None:
+            wake.set()
+
+    async def serve():
+        nonlocal latest
+        try:
+            while True:
+                await wake.wait()
+                wake.clear()
+                request = latest
+                if request is None:
+                    return
+                p = request.payload
+                mark = transport_manager.canonical_database.projection_deletion_mark(account_id)
+                try:
+                    if p.query is None:
+                        search.close()
+                        continue
+                    if mark is not None and not await asyncio.to_thread(websocket.state.pairing_reader):
+                        await transport_manager.end_desktop_session(binding)
+                        return
+                    result = mark is not None and await asyncio.to_thread(
+                        search.page, p.query, p.unread, p.after, lambda: latest is request)
+                    if result and latest is request:
+                        transport_manager.projection.confirm_page_authority(account_id, search.cut)
+                        result = await transport_manager.send_bridge(websocket, "inbox.result", result,
+                                                                     correlation_id=request.message_id, mark=mark)
+                    if not result and latest is request:
+                        # A deletion withholds the answer until it ends.
+                        await asyncio.sleep(0.1)
+                        wake.set()
+                        continue
+                except ProjectionReplayPending:
+                    if transport_manager.canonical_database.projection_deletion_mark(account_id) != mark:
+                        wake.set()
+                    continue
+                except ProjectionCursorStale:
+                    search.close()
+                if latest is request:
+                    latest = None
+                    wake.clear()
+        except Exception:
+            await transport_manager.end_desktop_session(binding, 1013)
+        finally:
+            search.close()
+
     try:
         raw = await websocket.receive_text()
         try:
@@ -599,6 +790,12 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 bridge_session_id=hello.payload.bridge_session_id,
                 parent_session_id=parent_session_id,
             )
+            marker = None
+            if "bridge.lifetime" in hello.payload.capabilities:
+                identity = (await asyncio.to_thread(connection_runtime_policy, websocket)).identity
+                if not identity or identity.principal_id != principal_id or identity.creator_account_id != account_id:
+                    raise AuthenticationError("Session changed")
+                marker = bridge_binding(identity)
         except (AuthenticationError, HTTPException):
             await _protocol_error(
                 websocket,
@@ -609,6 +806,10 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 fatal=True,
             )
             return
+        if ("inbox.window" in hello.payload.capabilities and not marker
+                or hello.payload.window and "inbox.window" not in hello.payload.capabilities):
+            await websocket.close(code=1008)
+            return
         binding = await transport_manager.bind_bridge(
             websocket,
             principal_id=principal_id,
@@ -617,11 +818,16 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             capabilities=hello.payload.capabilities,
             parent_session_id=parent_session_id,
         )
+        binding.marker = marker
+        if hello.payload.window:
+            binding.window = hello.payload.window.model_dump()
+        _guard_pairing_reader(websocket, binding)
         await transport_manager.send_bridge(
             websocket,
             "bridge.session",
             {
                 "connection_id": str(binding.connection_id),
+                **({"binding": marker} if marker else {}),
                 "bridge_session_id": str(binding.bridge_session_id),
                 "creator_account_id": account_id,
                 "negotiated_protocol_version": "2",
@@ -629,24 +835,11 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             },
             correlation_id=hello.message_id,
         )
-        if bridge_store.readiness(account_id) == "ready":
-            await transport_manager.send_bridge(
-                websocket, "state.snapshot", transport_manager.state_snapshot_payload(account_id)
-            )
-        await transport_manager.send_bridge(
-            websocket, "presence.state", transport_manager.presence_state_payload(account_id)
-        )
-        await transport_manager.send_bridge(
-            websocket, "agent.state", transport_manager.agent_state_payload(account_id)
-        )
-        await transport_manager.send_bridge(
-            websocket, "system.state", transport_manager.system_state_payload(account_id)
-        )
-        await transport_manager.send_bridge(
-            websocket,
-            "companion.state",
-            transport_manager.companion_state_payload(account_id),
-        )
+        if marker and "startup.ready" in binding.capabilities:
+            await transport_manager.watch_startup(binding, websocket.app.state.store_readiness)
+        elif bridge_store.readiness(account_id) == "ready":
+            await transport_manager.send_snapshot(binding)
+        await transport_manager.watch_companion(binding, baseline=True)
         # A fresh bind (reload / deep-link) that lands while durable projection work
         # is still pending would otherwise be stranded on the stale bind-time
         # readiness above: nothing re-drives the projection until the next commit.
@@ -692,22 +885,56 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                     fatal=True,
                 )
                 return
-            # Projection activation and resynchronization use bounded v2 snapshots.
+            if message.type in ("report.watch", "model.watch"):
+                stream = message.type.split(".")[0]
+                channel = stream + ".progress"
+                if not binding.refresh_system or channel not in binding.capabilities:
+                    await websocket.close(code=1008)
+                    return
+
+                async def deliver(sample, request=message.message_id, name=channel):
+                    await transport_manager.send_bridge(websocket, name,
+                        dict(sample, creator_account_id=account_id), correlation_id=request)
+
+                reader = websocket.state.model_reader if stream == "model" else websocket.state.progress_reader
+                setattr(binding, stream, ProgressStream(reader, deliver) if message.payload.active else None)
+                if message.payload.active:
+                    await binding.refresh_system()
+                continue
+            if message.type == "inbox.search":
+                if not binding.marker or "inbox.search" not in binding.capabilities:
+                    await websocket.close(code=1008)
+                    return
+                if worker is None:
+                    search = InboxSearch(transport_manager.projection, account_id)
+                    loop = asyncio.get_running_loop()
+                    search.wake = lambda: loop.call_soon_threadsafe(resume)
+                    worker = asyncio.create_task(serve())
+                if latest is None or latest.message_id != message.message_id:
+                    latest = message
+                resume()
+                continue
+            if message.payload.window or message.payload.reason == "window":
+                if "inbox.window" not in binding.capabilities or not message.payload.window:
+                    await websocket.close(code=1008)
+                    return
+                binding.window = message.payload.window.model_dump()
             if bridge_store.readiness(binding.creator_account_id) == "ready":
-                await transport_manager.send_bridge(
-                    websocket,
-                    "state.snapshot",
-                    transport_manager.state_snapshot_payload(binding.creator_account_id),
-                    correlation_id=message.message_id,
-                )
+                await transport_manager.send_snapshot(binding, message.message_id)
             else:
                 transport_manager.schedule_projection(binding.creator_account_id)
+            if binding.marker and message.payload.reason != "window":
+                await transport_manager.watch_companion(binding, baseline=True)
     except AuthorizationError:
         if binding is not None:
             await transport_manager.end_desktop_session(binding)
     except WebSocketDisconnect:
         pass
     finally:
+        if worker:
+            latest = None
+            wake.set()
+            await worker
         if binding is not None:
             await transport_manager.disconnect_bridge(binding.connection_id)
 

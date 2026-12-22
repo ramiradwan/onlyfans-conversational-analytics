@@ -13,7 +13,6 @@ import json
 import re
 import threading
 from contextlib import suppress
-from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -48,7 +47,6 @@ FRAME_MAX_BYTES = 36_864
 _NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
 _COMPARISON_CODE = re.compile(r"[0-9]{6}")
-_EXPIRY_NOTICE_MARGIN_SECONDS = 0.5
 _TERMINAL = {"confirmed", "declined", "expired", "cancelled"}
 _REFUSALS = {
     "pairing_account_refused",
@@ -188,16 +186,6 @@ async def _body(
     return body
 
 
-def _announce(result: Any) -> None:
-    """Push a change notice to Bridge; the notice carries no pairing details."""
-    records = result if isinstance(result, list) else [result]
-    for record in records:
-        if isinstance(record, dict) and isinstance(
-            record.get("creator_account_id"), str
-        ):
-            transport_manager.notify_companion_changed(record["creator_account_id"])
-
-
 def _bridge_policy(request: Request, *, mutation: bool):
     require_activated_runtime()
     expected = urlsplit(settings.bridge_origin)
@@ -279,16 +267,8 @@ async def _http_operation(
             )
         if operation == "pins":
             return _response({"pins": [_public_status(pin) for pin in result]})
-        if mutation:
-            _announce(result)
-        if operation == "open":
-            _schedule_expiry_notice(result)
         return _response(_public_status(result), 201 if operation == "open" else 200)
     except CompanionPairingError as error:
-        # A refused confirmation can end the attempt (a code mismatch declines
-        # it), so Bridge must re-read even after an error.
-        if mutation and account_id:
-            transport_manager.notify_companion_changed(account_id)
         code = _fixed_code(error)
         return _response(
             {"detail": code}, 403 if code == "pairing_account_refused" else 409
@@ -309,18 +289,6 @@ async def _http_operation(
         return _response({"detail": "pairing_state_refused"}, 408)
     except Exception:
         return _response({"detail": "pairing_storage_refused"}, 503)
-
-
-def _schedule_expiry_notice(result: Any) -> None:
-    try:
-        expires_at = datetime.fromisoformat(result["expires_at"])
-        delay = (expires_at - datetime.now(timezone.utc)).total_seconds()
-    except (KeyError, TypeError, ValueError):
-        return
-    transport_manager.notify_companion_changed(
-        result["creator_account_id"],
-        delay_seconds=max(0.0, delay) + _EXPIRY_NOTICE_MARGIN_SECONDS,
-    )
 
 
 async def _http_call(
@@ -403,7 +371,7 @@ async def revoke_pin(request: Request, pairing_id: str):
 
 @router.get("/api/v1/companion/pairings/{pairing_id}")
 async def pairing_status(request: Request, pairing_id: str):
-    return await _http_operation(request, "status", pairing_id)
+    return await _http_operation(request, "status", None if pairing_id == "current" else pairing_id)
 
 
 @router.post("/api/v1/companion/pairings/{pairing_id}/confirm")
@@ -678,7 +646,6 @@ async def _send(websocket: WebSocket, document: dict[str, Any]) -> None:
 async def companion_pairing_socket(websocket: WebSocket) -> None:
     service = None
     pairing_id = None
-    account_id = None
     complete = False
     incoming = None
     try:
@@ -696,7 +663,6 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
                 incoming, service.claim, service=service, claim=True
             )
             pairing_id = window.pairing_id
-            account_id = getattr(window, "creator_account_id", None)
             offer = await _work_step(
                 incoming,
                 lambda: service.offer(window, request),
@@ -704,7 +670,6 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
                 pairing_id=pairing_id,
             )
             await _send(websocket, offer)
-            transport_manager.notify_companion_changed(account_id)
             confirm = await _input_step(incoming, service, pairing_id)
             await _work_step(
                 incoming,
@@ -712,8 +677,6 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
                 service=service,
                 pairing_id=pairing_id,
             )
-            # The comparison code is now visible to the opening Bridge session.
-            transport_manager.notify_companion_changed(account_id)
             from app.provisioning.events import events
             events.publish()
             inbound = incoming.task
@@ -782,5 +745,3 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
             await _stop(incoming.task)
         if service is not None and pairing_id is not None and not complete:
             await _abort(service, pairing_id)
-        if account_id is not None:
-            transport_manager.notify_companion_changed(account_id)

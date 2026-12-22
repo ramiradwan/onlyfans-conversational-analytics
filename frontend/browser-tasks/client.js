@@ -6,10 +6,8 @@ import { browserReadRecovery, recoveryClass } from '../shared-setup/recovery.js'
 
 const AUTHENTICATION_POLL_MS = 500;
 // A sign-in task can open before its ceremony exists. Its helper reads again until the ceremony arrives.
-export const PREPARING_POLL_MS = 100;
+const PREPARING_DELAYS = [250, 500, 1000, 2000];
 export const PREPARING_LIMIT_MS = 120000;
-// While the helper stream is healthy the payload read is only a safety check.
-export const STREAM_POLL_MS = 15000;
 const STREAM_RETRY_CAP_MS = 5000;
 // An extension that is reloading may miss a helper's request to close. It is asked again, a few times.
 export const CLOSE_RETRY_MS = 1000;
@@ -128,7 +126,7 @@ export class BrowserTaskClient {
     }
   }
   async initialRead(path, signal, {
-    deadline = Infinity, deadlineCode = 'preparation_unavailable',
+    retries = INITIAL_READ_DELAYS.length, deadline = Infinity, deadlineCode = 'preparation_unavailable',
     onRetry = () => this.receive({ state: 'status_reconnecting' }),
   } = {}) {
     // Read-only session/payload recovery. Preparation uses the same budget
@@ -159,7 +157,7 @@ export class BrowserTaskClient {
         return value;
       } catch (error) {
         check();
-        if (!temporaryReadFailure(error) || attempt >= INITIAL_READ_DELAYS.length) throw error;
+        if (!temporaryReadFailure(error) || attempt >= retries) throw error;
         onRetry();
       } finally {
         clearTimeout(timeout);
@@ -235,7 +233,7 @@ export class BrowserTaskClient {
       this.receive({ state: 'loading', payload });
       // A sign-in popup closes when this read sees its task end.
       this.fallbackPoll = payload.task.purpose === 'browser.authentication' ? AUTHENTICATION_POLL_MS : 2000;
-      this.pollBase = this.pollDelay = this.streaming ? STREAM_POLL_MS : this.fallbackPoll;
+      this.pollBase = this.pollDelay = this.fallbackPoll;
       if (this.finishCompleted(payload)) return;
       const remaining = payload.task.expires_at * 1000 - this.now();
       if (remaining <= 0 || remaining > 1800000) throw new Error('task_expired');
@@ -386,7 +384,14 @@ export class BrowserTaskClient {
               this.receive({ state: disconnected ? 'extension_disconnected' : 'unavailable', payload });
             }
           }).catch(error => {
-            if (run === this.run && portEpoch === this.portEpoch) { this.stop(); this.receive({ state: error.message === 'task_changed' ? 'task_changed' : 'service_unavailable', payload }); }
+            if (run !== this.run || portEpoch !== this.portEpoch) return;
+            if (temporaryReadFailure(error)) {
+              this.statusUnavailable = true;
+              this.receive({ state: 'status_reconnecting', payload });
+              this.schedulePoll(run);
+            } else {
+              this.stop(); this.receive({ state: error.message === 'task_changed' ? 'task_changed' : 'service_unavailable', payload });
+            }
           });
           return;
         }
@@ -444,11 +449,14 @@ export class BrowserTaskClient {
     if (this.automatic) { this.waiting = this.wait({ payload: first }); this.loaded('waiting'); }
     // The extension reads ahead on the port this helper attaches with once the ceremony exists.
     this.preparedLink = this.connect({ payload: first, prepare: true, receive: () => {} });
+    let attempt = 0;
     while (isPreparingPayload(current)) {
       if (deadline <= this.now()) throw new BrowserTaskReadError(deadlineCode);
       // The task's stream says when its payload changed. The timer reads only while that stream is down.
       if (!this.stream) this.listen(run);
-      await this.preparingWake(Math.min(this.streaming ? STREAM_POLL_MS : PREPARING_POLL_MS, deadline - this.now()));
+      const delay = this.streaming ? Infinity : PREPARING_DELAYS[attempt] ?? STREAM_RETRY_CAP_MS;
+      const timer = await this.preparingWake(Math.min(delay, deadline - this.now()));
+      attempt = timer ? attempt + 1 : 0;
       if (run !== this.run || signal.aborted) return null;
       let reconnecting = false;
       const next = await this.initialRead('payload', signal, {
@@ -475,9 +483,9 @@ export class BrowserTaskClient {
   preparingWake(delay) {
     if (this.preparingChanged) { this.preparingChanged = false; return Promise.resolve(); }
     return new Promise(resolve => {
-      const wake = () => { clearTimeout(this.pollTimer); if (this.wakePreparing === wake) this.wakePreparing = null; resolve(); };
+      const wake = elapsed => { clearTimeout(this.pollTimer); if (this.wakePreparing === wake) this.wakePreparing = null; resolve(elapsed); };
       this.wakePreparing = wake;
-      this.pollTimer = setTimeout(wake, delay);
+      this.pollTimer = setTimeout(() => wake(true), delay);
     });
   }
   preparingFrame() {
@@ -492,12 +500,13 @@ export class BrowserTaskClient {
       while (run === this.run) {
         try {
           await this.events({ request: this.request, generation: this.generation, signal: controller.signal,
-            open: () => { if (run === this.run) { attempt = 0; this.streamHealth(run, true); } },
+            open: () => { if (run === this.run) { attempt = 0; this.stagger = 0; this.streamHealth(run, true); } },
             frame: value => this.frame(run, value) });
-        } catch { /* reconnect below */ }
+        } catch (error) { this.stagger = error?.message === 'stream_busy' ? Math.random() * 500 : 0; }
         if (run !== this.run) return;
+        if (!attempt && !this.streaming && !this.payload) this.preparingFrame();
         this.streamHealth(run, false);
-        await new Promise(resolve => { this.streamTimer = setTimeout(resolve, Math.min(1000 * 2 ** attempt++, STREAM_RETRY_CAP_MS)); });
+        await new Promise(resolve => { this.streamTimer = setTimeout(resolve, Math.min(1000 * 2 ** attempt++, STREAM_RETRY_CAP_MS) + (this.stagger || 0)); });
       }
     };
     void loop();
@@ -510,7 +519,7 @@ export class BrowserTaskClient {
       if (!healthy) this.preparingFrame();
       return;
     }
-    this.pollBase = healthy ? STREAM_POLL_MS : this.fallbackPoll;
+    this.pollBase = this.fallbackPoll;
     if (!this.statusUnavailable) this.pollDelay = this.pollBase;
     this.schedulePoll(run);
   }
@@ -528,14 +537,35 @@ export class BrowserTaskClient {
     }
     if (value.task_id !== this.payload.task.task_id) return;
     if (value.type === 'focus') {
-      this.serial = this.serial.then(async () => {
-        if (run !== this.run || await this.link?.focus?.() !== true || run !== this.run) return;
-        await this.json('focused', {});
-      }).catch(() => undefined);
+      if (!this.focusing) this.focusing = this.focusOnce(run).finally(() => { this.focusing = null; });
       return;
     }
     // A frame is only an invalidation. Use the same authoritative read as the fallback.
-    this.serial = this.serial.then(() => this.reconcileStatus(run));
+    this.queueStatus(run);
+  }
+  async focusOnce(run) {
+    const bounded = async action => {
+      const controller = new AbortController();
+      let timer;
+      try {
+        return await Promise.race([action(controller.signal), new Promise(resolve => {
+          timer = setTimeout(() => { controller.abort(); resolve(false); }, INITIAL_READ_TIMEOUT_MS);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
+    try {
+      if (run === this.run && await bounded(() => this.link?.focus?.()) === true && run === this.run)
+        await bounded(signal => this.json('focused', {}, signal));
+    } catch { /* Focus is optional. */ }
+  }
+  queueStatus(run) {
+    if (this.queued) return;
+    this.queued = true;
+    this.serial = this.serial.then(() => {
+      if (run !== this.run) return;
+      this.queued = false;
+      return this.reconcileStatus(run);
+    });
   }
   async reconcileStatus(run) {
     if (run !== this.run) return;
@@ -569,7 +599,8 @@ export class BrowserTaskClient {
   }
   schedulePoll(run) {
     clearTimeout(this.pollTimer);
-    this.pollTimer = setTimeout(() => { void this.reconcileStatus(run); }, this.pollDelay);
+    if (this.streaming && !this.statusUnavailable) return;
+    this.pollTimer = setTimeout(() => this.queueStatus(run), this.pollDelay + (this.stagger || 0));
   }
 
   async replacePairing() {
@@ -589,7 +620,8 @@ export class BrowserTaskClient {
     }
   }
   async currentPayload() {
-    const current = await this.json('payload');
+    const current = await this.initialRead('payload', this.stream?.signal ?? this.initialReadController?.signal ?? new AbortController().signal,
+      { retries: 0, deadline: this.payload.task.expires_at * 1000, deadlineCode: 'task_expired' });
     if (!isPayloadProjection(current) || current.task.admission_generation !== this.generation
       || !this.payload || ['task_id', 'journey_id', 'operation_id', 'purpose', 'scope_digest', 'source_revision', 'expires_at']
         .some(key => current.task[key] !== this.payload.task[key])
@@ -673,6 +705,6 @@ export class BrowserTaskClient {
     clearTimeout(this.expiry); clearTimeout(this.pollTimer); clearTimeout(this.streamTimer);
     this.initialReadController?.abort(); this.initialReadController = null;
     this.stream?.abort(); this.stream = null; this.streaming = false;
-    this.wakePreparing = null; this.preparingChanged = false;
+    this.wakePreparing = null; this.preparingChanged = false; this.queued = false;
   }
 }

@@ -26,7 +26,8 @@ export async function waitForPairingResultPresentation(page, outcome, timeoutMs 
       const terminal = owner && !owner.hasAttribute('data-pairing-active')
         && owner.getAttribute('data-pairing-path') === 'desktop-task'
         && feedback?.textContent.trim() === expectedFeedback
-        && !owner.querySelector('input[type="checkbox"]')
+        && !owner.querySelector('input[type="checkbox"]:not([role="switch"][aria-label="Collect new messages"])')
+        && !document.querySelector('[aria-labelledby="pairing-options-title"] input[type="checkbox"]')
         && ![...owner.querySelectorAll('button'), ...document.querySelectorAll('[aria-labelledby="pairing-options-title"] button')]
           .some(button => ['Cancel', 'Confirm connection', 'Codes don’t match'].includes(button.textContent.trim()));
       const at = control.boundary().nativeAt;

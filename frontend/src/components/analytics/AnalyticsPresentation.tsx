@@ -16,6 +16,7 @@ import {
   type AnalyticsWindowSources,
 } from '../../analytics';
 import { labels } from '../../analytics/findingsCopy';
+import { useStartupState } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens } from '../../theme';
 import { ReservedRegion } from '../ui/ReservedRegion';
 
@@ -79,6 +80,7 @@ export interface AnalyticsPresentationProps {
   questions?: ReactNode;
   findings?: ReactNode;
   recurringMentions?: ReactNode;
+  checkingAccess?: boolean;
   wideRecurringReport?: boolean;
 }
 export function AnalyticsPresentation({
@@ -90,12 +92,15 @@ export function AnalyticsPresentation({
   questions,
   findings,
   recurringMentions,
+  checkingAccess,
   wideRecurringReport = false,
 }: AnalyticsPresentationProps) {
-  const [tab, setTab] = useState<'summary' | 'questions' | 'findings' | 'recurring'>('summary');
+  const [tab, setTab] = useState<'summary' | 'questions' | 'findings' | 'recurring'>(() =>
+    recurringMentions && ['#unlock', '#recurring-report'].includes(window.location.hash) ? 'recurring' : 'summary');
+  const unavailable = useStartupState('analytics') === 'unavailable';
   const tabsId = useId();
   const activeTab = (tab === 'questions' && !questions) || (tab === 'findings' && !findings)
-    || (tab === 'recurring' && !recurringMentions) ? 'summary' : tab;
+    ? 'summary' : tab;
   const canOpenReport = Boolean(recurringMentions);
   const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -155,7 +160,7 @@ export function AnalyticsPresentation({
           </Typography>
         </Box>
 
-        <ControlBar>
+        <ControlBar inert={unavailable} sx={{ opacity: unavailable ? 0.5 : 1 }}>
           {hasTabs ? (
             <Tabs
               value={activeTab}
@@ -172,7 +177,7 @@ export function AnalyticsPresentation({
               <Tab value="summary" label="Summary" id={`${tabsId}-summary`} aria-controls={tabsId} />
               {questions && <Tab value="questions" label="Conversation questions" id={`${tabsId}-questions`} aria-controls={tabsId} />}
               {findings && <Tab value="findings" label={labels.tab} id={`${tabsId}-findings`} aria-controls={tabsId} />}
-              {recurringMentions && <Tab value="recurring" label="Recurring mentions" id={`${tabsId}-recurring`} aria-controls={tabsId} />}
+              {(recurringMentions || activeTab === 'recurring') && <Tab aria-hidden={checkingAccess && activeTab !== 'recurring'} disabled={checkingAccess && activeTab !== 'recurring'} value="recurring" label="Recurring mentions" id={tabsId + '-recurring'} aria-controls={tabsId} />}
             </Tabs>
           ) : (
             <Box />
@@ -196,7 +201,7 @@ export function AnalyticsPresentation({
         ) : activeTab === 'findings' ? (
           findings
         ) : activeTab === 'recurring' ? (
-          recurringMentions
+          recurringMentions || <Typography role="status">Reports aren’t enabled for this account on this computer.</Typography>
         ) : (
           // Holds the results at one size, so loading, refreshing and new results swap inside it. The panels stack in one
           // column below md.

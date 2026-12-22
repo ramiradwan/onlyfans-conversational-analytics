@@ -1,4 +1,4 @@
-import { Button, Stack, Typography } from '@mui/material';
+import { Stack, Typography } from '@mui/material';
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import type { FindingsScope } from '../analytics/findingsPublication';
 import type { PaidInsightsCapability, RecurringMentionsClient } from '../analytics/recurringMentions';
@@ -31,15 +31,13 @@ function AfterAnalyticsOpen({ children, fallback }: { children: ReactNode; fallb
   return opened ? children : fallback ?? null;
 }
 
-function AccessRetry({ retry }: { retry: () => void }) {
-  return <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-    <Typography variant="body2" role="status">We couldn’t check whether new reports are available.</Typography>
-    <Button size="small" onClick={retry}>Try again</Button>
-  </Stack>;
+function CheckingAccess({ pending = false }) {
+  return <Typography variant="body2" role="status">{pending ? 'Checking report access…' : 'Waiting for report access…'}</Typography>;
 }
 
-function RecurringWorkspace({ account, scope, client, access, checkAccess, selection, baseline, uncertain }: {
+function RecurringWorkspace({ account, scope, client, access, checkAccess, selection, baseline, uncertain, notifyAccess = checkAccess }: {
   uncertain?: boolean;
+  notifyAccess?: () => void;
   account: string; scope: string; client: RecurringMentionsClient; access: PaidInsightsCapability;
   checkAccess: () => void; selection: { current: string | null }; baseline: FindingsScope | null;
 }) {
@@ -68,15 +66,15 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
       </Panel>}
       <AfterAnalyticsOpen fallback={!access.can_process && opening && <StartupStatus message={opening} />}>
         {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
-        {uncertain ? <AccessRetry retry={checkAccess} /> : <>
+        {uncertain ? <CheckingAccess /> : <>
         <ModelDownloadControls key={access.profile_sha256} account={account} preferredProfile={access.profile_sha256} onReportProgress={setFiles} />
         <RecurringMentionsAcquisition kind="preview" scope={scope} account={account} canAcquire={access.can_acquire_preview} acquired={access.can_preview}
-          onAdopt={checkAccess} />
+          onAdopt={notifyAccess} />
         <TextAnalysisPreviews creatorAccountId={account} recurringProfile={access.profile_sha256} canPrepare={access.can_preview}
-          onPreviewShown={checkAccess} modelPrepared={files.phase === 'ready'} engineApi={access.can_process ? moduleEngineAcquisitionApi : previewEngineAcquisitionApi} />
+          onPreviewShown={notifyAccess} modelPrepared={files.phase === 'ready'} engineApi={access.can_process ? moduleEngineAcquisitionApi : previewEngineAcquisitionApi} />
         <RecurringMentionsAcquisition kind="paid" scope={scope} account={account} canAcquire={access.can_purchase} acquired={access.can_process}
           needsDownload={['missing', 'acquiring', 'paused', 'interrupted'].includes(files.phase)}
-          onAdopt={checkAccess} />
+          onAdopt={notifyAccess} />
         {access.can_process && <TextAnalysisExecutionControls creatorAccountId={account} preferredProfile={access.profile_sha256} modelPrepared={files.phase === 'ready'}
           onEnrollmentChange={() => setEnrollment(value => value + 1)} />}
         </>}
@@ -86,7 +84,7 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
 }
 
 export default function AnalyticsView() {
-  const { account, scope, client, access, checkAccess, uncertain } = useRecurringAccess();
+  const { account, scope, client, access, checkAccess, notifyAccess, uncertain, pending } = useRecurringAccess();
   const selection = useMemo(() => ({ current: null as string | null }), [scope]);
   const state = useAnalyticsStore(store => store.state);
   const dateRange = useAnalyticsStore(store => store.dateRange);
@@ -96,11 +94,12 @@ export default function AnalyticsView() {
     <AnalyticsPresentation
       questions={<ConversationQuestions />}
       findings={<><TaskFindings publicationPending={publicationPending} baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refreshFindings} />
-        {!access && uncertain && <AccessRetry retry={checkAccess} />}
-        {!access && !uncertain && <AfterAnalyticsOpen key={scope}><TextAnalysisPreviews creatorAccountId={account} /></AfterAnalyticsOpen>}</>}
-      recurringMentions={!access && uncertain ? <AccessRetry retry={checkAccess} /> : access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
+        {!access && uncertain && <CheckingAccess />}
+        {!access && !uncertain && !pending && <AfterAnalyticsOpen key={scope}><TextAnalysisPreviews creatorAccountId={account} /></AfterAnalyticsOpen>}</>}
+      checkingAccess={pending}
+      recurringMentions={pending || !access && uncertain ? <CheckingAccess pending={pending} /> : access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
         account={account} scope={scope} client={client} access={access} checkAccess={checkAccess}
-        selection={selection} baseline={baseline} uncertain={uncertain} />}
+        selection={selection} baseline={baseline} uncertain={uncertain} notifyAccess={notifyAccess} />}
       wideRecurringReport={access?.can_process === true}
       state={state}
       dateRange={dateRange}

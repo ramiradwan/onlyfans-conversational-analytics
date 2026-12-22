@@ -48,7 +48,7 @@ export interface WebAuthnApi {
   initial?(signal?: AbortSignal): Promise<boolean>;
   state?(signal: AbortSignal): Promise<LocalPasskeyState>;
   /** Receives each pushed access change until the signal ends. Never rejects. */
-  watch?(signal: AbortSignal, receive: (access: PushedAccess) => void): Promise<void>;
+  watch?(signal: AbortSignal, receive: (access: PushedAccess, checkpoint?: boolean) => void): Promise<void>;
 }
 
 export class EnrollmentOutcomeError extends Error {
@@ -190,10 +190,21 @@ export class AccessFollower {
   private pushed: PushedAccess | null = null;
   private holds = 0;
   private pending = false;
+  private checkpoint = false;
+  private refused = false;
 
   constructor(private readonly reread: () => void) {}
 
-  push(value: PushedAccess) { this.pushed = value; this.pending = true; this.settle(); }
+  push(value: PushedAccess, checkpoint = false) {
+    if (this.refused && value === this.observed) return;
+    this.refused = false;
+    this.pushed = value;
+    this.checkpoint ||= checkpoint;
+    this.pending = true;
+    this.settle();
+  }
+
+  reconcile() { this.push(this.pushed ?? 'available', true); }
 
   hold() { this.holds += 1; }
 
@@ -208,6 +219,8 @@ export class AccessFollower {
   /** A definite refusal cannot be retried just because the same access hint is pushed again. */
   releaseRefused() {
     this.holds = Math.max(0, this.holds - 1);
+    this.checkpoint = false;
+    this.refused = true;
     this.observed = this.pushed;
     this.pending = false;
   }
@@ -218,7 +231,9 @@ export class AccessFollower {
   private settle() {
     if (this.holds > 0 || !this.pending) return;
     this.pending = false;
-    if (this.pushed !== null && this.pushed !== this.observed) this.reread();
+    const check = this.checkpoint;
+    this.checkpoint = false;
+    if (check || this.pushed !== null && this.pushed !== this.observed) this.reread();
   }
 }
 
@@ -243,7 +258,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Reads one access stream until it ends, goes quiet or carries an invalid frame. */
-async function readAccessEvents(request: typeof fetch, parent: AbortSignal, receive: (access: PushedAccess) => void): Promise<void> {
+async function readAccessEvents(request: typeof fetch, parent: AbortSignal, receive: (access: PushedAccess, checkpoint?: boolean) => void): Promise<void> {
   if (parent.aborted) return;
   const connection = new AbortController();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -278,7 +293,7 @@ async function readAccessEvents(request: typeof fetch, parent: AbortSignal, rece
         pending = pending.slice(end + 1);
         if (line.length > 1024) throw new WebAuthnStatusError('invalid');
         if (!line) {
-          if (event === 'access' && data) receive(pushedFrame(data));
+          if (event === 'access' && data) receive(pushedFrame(data), true);
           data = ''; event = '';
         } else if (line.startsWith('event:')) event = line.slice(6).trim();
         else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /u, '');
@@ -349,6 +364,7 @@ export function createWebAuthnApi(options: WebAuthnApiOptions = {}): WebAuthnApi
       || typeof value.authenticated !== 'boolean' || typeof value.enrolled !== 'boolean'
       || value.authenticated && !value.enrolled
       || (value.authenticated ? typeof value.csrf_token !== 'string' || !value.csrf_token : value.csrf_token !== null)) throw new WebAuthnStatusError('invalid');
+    if (requestSignal.aborted) throw new DOMException('Operation ended', 'AbortError');
     setCsrfToken(value.csrf_token as string | null);
     return { enrolled: value.enrolled, authenticated: value.authenticated, ...('native_required' in value ? { nativeRequired: true as const } : {}) };
     }, signal, deadline); }
@@ -436,15 +452,22 @@ export function createWebAuthnApi(options: WebAuthnApiOptions = {}): WebAuthnApi
   };
 
   // Reconnects after each end. A refused origin is permanent for this page.
-  const watch = async (signal: AbortSignal, receive: (access: PushedAccess) => void) => {
+  const watch = async (signal: AbortSignal, receive: (access: PushedAccess, checkpoint?: boolean) => void) => {
     let delay = 1000;
     while (!signal.aborted) {
       const opened = Date.now();
+      let stagger = 0;
       try { await readAccessEvents(request, signal, receive); }
-      catch (error) { if (error instanceof WebAuthnStatusError && error.kind === 'forbidden') return; }
+      catch (error) {
+        if (error instanceof WebAuthnStatusError && error.kind === 'forbidden') return;
+        if (error instanceof WebAuthnStatusError && error.status === 429 && !signal.aborted) {
+          stagger = Math.random() * 500;
+          receive('available', true);
+        }
+      }
       if (signal.aborted) return;
       if (Date.now() - opened > 60_000) delay = 1000;
-      await pause(delay, signal);
+      await pause(delay + stagger, signal);
       delay = Math.min(delay * 2, 30_000);
     }
   };

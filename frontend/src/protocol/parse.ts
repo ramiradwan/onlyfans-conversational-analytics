@@ -52,6 +52,8 @@ const bridgeCapability = literal(
   'presence.state',
   'message.page',
   'state.catchup_freshness',
+  'companion.checkpoint',
+  'bridge.lifetime', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads',
 );
 
 const healthSummary = object({
@@ -158,6 +160,8 @@ const ingestSnapshot = discriminatedBy('frame_kind', {
   }),
 });
 
+const inboxPosition = object({ start: nonEmptyString, selected: nullable(nonEmptyString) });
+
 const messagePayloadValidators: Record<string, Validator> = {
   'agent.hello': object({
     auth_ticket: nonEmptyString,
@@ -194,14 +198,14 @@ const messagePayloadValidators: Record<string, Validator> = {
     capabilities: array(bridgeCapability, 1),
     client_version: nonEmptyString,
     last_view_revision: nullable(integer(0)),
-  }),
+  }, { window: inboxPosition }),
   'bridge.session': object({
     connection_id: uuid,
     bridge_session_id: uuid,
     creator_account_id: nonEmptyString,
     negotiated_protocol_version: literal('2'),
     server_version: nonEmptyString,
-  }),
+  }, { binding: nonEmptyString }),
   'agent.heartbeat': object({
     connection_id: uuid,
     fencing_token: nonEmptyString,
@@ -284,20 +288,44 @@ const messagePayloadValidators: Record<string, Validator> = {
     coverage: historicalCoverage,
     projection: projectionState,
     live_freshness: liveFreshness,
-  }, {catchup_freshness: catchupFreshness}),
+  }, {
+    catchup_freshness: catchupFreshness,
+    window: object({
+      start: nonEmptyString, total: integer(0), unread: integer(0), generation: nullable(nonEmptyString), revision: integer(0),
+      previous: nullable(nonEmptyString), next: nullable(nonEmptyString), selected: nullable(conversationSummary),
+    }, { rank: nullable(nonEmptyString) }),
+  }),
   'state.delta': object({
     creator_account_id: nonEmptyString,
     view_revision: integer(1),
     committed_at: isoDateTime,
     changes: array(stateChange, 1),
   }),
+  'model.watch': object({ connection_id: uuid, bridge_session_id: uuid, creator_account_id: nonEmptyString, active: boolean }),
+  'model.progress': object({ creator_account_id: nonEmptyString, sequence: integer(1), sampled_at: isoDateTime,
+    status: literal('current', 'denied', 'error'), value: nullable((value, path) => {
+      if (typeof value !== 'object' || Array.isArray(value)) throw new ProtocolValidationError(path, 'expected inventory');
+    }),
+  }),
+  'report.watch': object({ connection_id: uuid, bridge_session_id: uuid, creator_account_id: nonEmptyString, active: boolean }),
+  'report.progress': object({ creator_account_id: nonEmptyString, sequence: integer(1), sampled_at: isoDateTime,
+    status: literal('current', 'inactive', 'denied', 'error', 'invalidated'), value: nullable(object({
+      schema_version: literal('recurring-views-progress.v2'), account_ref: nonEmptyString, enrollment_id: nonEmptyString,
+      profile_sha256: nonEmptyString, source_revision: integer(0), mode: literal('enabled', 'paused'), scan_complete: boolean,
+      discovered: integer(0), pending: integer(0), running: integer(0), assessed: integer(0), partly_read: integer(0),
+      unreadable: integer(0), current_publication_id: nullable(nonEmptyString),
+    })),
+  }),
+  'inbox.search': object({ connection_id: uuid, bridge_session_id: uuid, creator_account_id: nonEmptyString,
+    query: nullable(string), unread: boolean, after: nullable(nonEmptyString) }),
+  'inbox.result': object({ creator_account_id: nonEmptyString, total: integer(0), more: boolean, items: array(conversationSummary, 0, 50) }),
   'state.resync': object({
     connection_id: uuid,
     bridge_session_id: uuid,
     creator_account_id: nonEmptyString,
     last_applied_view_revision: integer(0),
-    reason: literal('revision_gap', 'invalid_delta', 'reconnect', 'manual'),
-  }),
+    reason: literal('revision_gap', 'invalid_delta', 'reconnect', 'manual', 'window'),
+  }, { window: inboxPosition }),
   'presence.observed': object({
     connection_id: uuid,
     fencing_token: nonEmptyString,
@@ -360,12 +388,14 @@ const messagePayloadValidators: Record<string, Validator> = {
     readiness: literal('ready', 'degraded', 'unavailable'),
     updated_at: isoDateTime,
     detail: nullable(string),
-  }),
+  }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ metrics: nonEmptyString, findings: nonEmptyString }), startup: object({
+    binding: nonEmptyString, inbox: literal('starting', 'ready', 'unavailable'), analytics: literal('starting', 'ready', 'unavailable'),
+  }) }),
   'companion.state': object({
     creator_account_id: nonEmptyString,
     revision: integer(0),
     changed_at: isoDateTime,
-  }),
+  }, { view_revision: integer(0) }),
   'protocol.error': object({
     code: literal(
       'unsupported_version',
@@ -444,8 +474,8 @@ const brainToAgentTypes = new Set([
   'command.execute',
   'command.result.ack',
 ]);
-const bridgeToBrainTypes = new Set(['bridge.hello', 'state.resync']);
-const brainToBridgeTypes = new Set([
+const bridgeToBrainTypes = new Set(['bridge.hello', 'state.resync', 'inbox.search', 'report.watch', 'model.watch']);
+const brainToBridgeTypes = new Set(['inbox.result', 'report.progress', 'model.progress',
   'bridge.session',
   'state.snapshot',
   'state.delta',

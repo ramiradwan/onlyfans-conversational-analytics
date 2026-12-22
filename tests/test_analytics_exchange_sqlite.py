@@ -119,3 +119,29 @@ def test_prepared_facts_reject_sidecar_mutations(tmp_path, external, change):
             execute_question(target, target.source)
     finally:
         target.close()
+
+
+def test_question_reuses_both_stores_but_rechecks_the_publication(tmp_path, monkeypatch):
+    case = next(item for item in load_cases("pricing-discussions") if item["id"] == "pricing-system-event")
+    target = SQLiteExchangeTarget(tmp_path, SyntheticSource(case))
+    try:
+        target.build()
+        opens, witnesses = [], []
+        for database in (target.repositories.database, target.stores.projections.database):
+            def counted(*args, original=database.connect, owner=database, **kwargs):
+                opens.append(owner.store_name)
+                return original(*args, **kwargs)
+            monkeypatch.setattr(database, "connect", counted)
+        lookup = target.activation.get
+
+        def observe(generation):
+            witnesses.append(generation)
+            return lookup(generation)
+
+        monkeypatch.setattr(target.activation, "get", observe)
+        answer = execute_question(target, target.source)
+        target.source.assert_expected(answer.page)
+        assert len(witnesses) >= 2 and len(set(witnesses)) == 1
+        assert len(opens) == len(set(opens)) == 2, (opens, len(witnesses))
+    finally:
+        target.close()

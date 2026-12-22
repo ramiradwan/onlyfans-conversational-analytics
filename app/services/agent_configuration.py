@@ -623,7 +623,7 @@ class AgentConfigurationAuthority:
         applied_config_revision: str | None,
     ) -> ConfigInstallationRecord:
         required = self.required_document(creator_account_id).config_revision
-        record = self.repository.installation(
+        saved = record = self.repository.installation(
             creator_account_id, agent_installation_id
         )
         if record is None:
@@ -634,7 +634,9 @@ class AgentConfigurationAuthority:
             )
         record = replace(record, required_config_revision=required)
         record = self._record_echo(record, applied_config_revision)
-        self.repository.save_installation(record)
+        # The Agent repeats its revision with every heartbeat.
+        if record != saved:
+            self.repository.save_installation(record)
         return record
 
     def record_echo(

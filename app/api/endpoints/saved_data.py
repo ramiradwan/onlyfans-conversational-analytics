@@ -74,13 +74,38 @@ def _account_passkey(request: Request):
     return getattr(request.app.state, "account_passkey_authority", None)
 
 
+def _archive_head(db, account):
+    row = db.execute("""SELECT h.canonical_revision, p.policy_revision, a.contribution_revision,
+            w.last_witness_sequence, i.state, a.safety_revision,
+            (SELECT operation_id FROM managed_deletion_operations WHERE creator_account_id=h.creator_account_id
+             AND status!='complete' ORDER BY requested_at DESC LIMIT 1)
+        FROM account_heads h LEFT JOIN archive_policies p USING(creator_account_id)
+        LEFT JOIN analytics_change_heads a USING(creator_account_id)
+        LEFT JOIN analytics_projection_witness_sequences w USING(creator_account_id)
+        LEFT JOIN analytics_projection_activation_intents i ON i.creator_account_id=h.creator_account_id
+            AND i.witness_sequence=w.last_witness_sequence
+        WHERE h.creator_account_id=?""", (account,)).fetchone()
+    return tuple(row or ())
+
+
 @router.get("/session/events")
-def saved_session_events(request: Request):
-    """Notify the open archive when its own local session ends."""
+def saved_session_events(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)):
+    """Observe only the currently open archive."""
     from app.api.endpoints.webauthn import AccessEventResponse, access_streams
     token = request.cookies.get(COOKIE, "")
-    return AccessEventResponse(access_streams(request.app),
-        lambda: "available" if _sessions.is_open(token) else "locked", lambda: None)
+    database = transport_manager.canonical_database
+
+    def read():
+        if not _sessions.is_open(token):
+            return ("locked",)
+        with store.database.transaction(immediate=False) as connection:
+            owner = _access_owner(request, store, connection)
+            if owner is None or not _sessions.is_open(token, owner):
+                return ("locked",)
+            with database.read_snapshot() as db:
+                return "available", _archive_head(db, owner.creator_account_id)
+
+    return AccessEventResponse(access_streams(request.app), read, database, lambda: None, archive=True)
 
 
 def start_account_passkey_withdrawals(application) -> None:
@@ -210,9 +235,10 @@ def view(request: Request, after: str = Query("", max_length=2048),
                 WHERE m.creator_account_id=? AND m.is_deleted=0 AND a.vault_purpose=1
                   AND p.vault_enabled=1 AND m.message_id>? ORDER BY m.message_id LIMIT 51
             """, (account, after)).fetchall()
-        pending = creator_vault._deletions().outstanding(account)
-        return {"messages": [dict(row) for row in rows[:50]],
-                "next": rows[49]["id"] if len(rows) > 50 else None, "deletion_pending": pending is not None}
+            head = _archive_head(db, account)
+        from hashlib import sha256
+        return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": [dict(row) for row in rows[:50]],
+                "next": rows[49]["id"] if len(rows) > 50 else None, "deletion_pending": bool(head and head[-1])}
 
 
 @router.post("/export")
@@ -308,6 +334,8 @@ async def delete_message(request: Request, message_id: str = Query(min_length=1,
 
 @router.post("/lock")
 def lock(request: Request, response: Response) -> dict[str, bool]:
+    from app.provisioning.events import events
     _sessions.close(request.cookies.get(COOKIE, ""))
+    events.publish()
     response.delete_cookie(COOKIE, path=PREFIX, secure=True, httponly=True, samesite="strict")
     return {"locked": True}

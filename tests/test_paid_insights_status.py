@@ -77,3 +77,19 @@ def test_http_status_requires_current_creator_and_rejects_account_override(monke
         assert response.json() == snapshot.return_value.model_dump()
         snapshot.side_effect = RuntimeAuthorizationDenied("account_changed")
         assert client.get(URL).status_code == 403
+
+@pytest.mark.parametrize("failed", ["read_current", "preview_state"])
+def test_failed_capability_input_is_unknown_not_denied(monkeypatch, failed):
+    app = FastAPI()
+    app.include_router(paid_insights.router)
+    app.dependency_overrides[require_activated_runtime] = lambda: None
+    app.dependency_overrides[get_authenticated_account_session] = lambda: POLICY
+    owner = Mock(spec_set=["preview_state", "read_current"])
+    getattr(owner, failed).side_effect = OSError("Temporary read failure")
+    monkeypatch.setattr(paid_insights, "pilot_status",
+                        lambda policy: paid_insights._status_for(RELEASE, policy, owner, None))
+    with TestClient(app) as client:
+        response = client.get(URL)
+        assert response.status_code == 503
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {"detail": {"code": "paid_insights_unavailable"}}

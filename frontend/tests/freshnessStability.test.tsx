@@ -4,6 +4,11 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ConnectionLine } from '../src/components/ui/ConnectionLine';
+import { AppAppBar } from '../src/layouts/AppAppBar';
+import { bridgeTransportStore as store } from '../src/store/transportStore';
+import snapshot from '../../shared/fixtures/protocol/v2/state.snapshot.json';
+import agent from '../../shared/fixtures/protocol/v2/agent.state.json';
 import { FreshnessStatus } from '../src/components/ui/FreshnessStatus';
 import { LoadingFrame } from '../src/components/ui/ReservedRegion';
 import type { CatchupFreshness } from '../src/protocol';
@@ -28,15 +33,15 @@ describe('freshness evidence', () => {
     expect(view.getByRole('dialog').querySelectorAll('dt')).toHaveLength(3);
     expect(view.getByText('Reconnecting')).toBeTruthy();
   });
-  it('only keeps the canary label after a recorded closure', () => {
+  it('never reuses a previous closure during a check', () => {
     expect(present(fresh('checking', 'canary')).label).toBe('Checking messages');
-    expect(present({ ...fresh('checking', 'canary'), last_closed_at: now.toISOString() }).label).toBe('Up to date');
+    expect(present({ ...fresh('checking', 'canary'), last_closed_at: now.toISOString() }).label).toBe('Checking messages');
     expect(present(fresh('checking', 'catch_up')).label).toBe('Checking messages');
-    expect(present(fresh('current')).label).toBe('Up to date');
-    expect(present(null).label).toBe('History not verified');
+    expect(present(fresh('current')).label).toBe('Catching up');
+    expect(present(null).label).toBe('Catching up');
   });
   it('never invents a boundary or echoes an unknown reason', () => {
-    expect(present({ ...fresh('behind', 'awaiting_check'), uncertain_since: null }).label).toBe('History not verified');
+    expect(present({ ...fresh('behind', 'awaiting_check'), uncertain_since: null }).label).toBe('Catching up');
     expect(present({ ...fresh('paused'), reason: 'x'.repeat(4096) } as CatchupFreshness).label).toBe('Paused · needs attention');
   });
   it('downgrades a current claim when the bridge or snapshot is unusable', () => {
@@ -54,7 +59,7 @@ describe('freshness evidence', () => {
     vi.useFakeTimers();
     const component = (value: CatchupFreshness) => <ThemeProvider theme={theme}><FreshnessStatus freshness={value} bridge="connected" snapshotUsable now={now} timeZone="UTC" /></ThemeProvider>;
     const view = render(component(fresh('checking', 'catch_up')));
-    view.rerender(component(fresh('current')));
+    view.rerender(component({ ...fresh('current'), observing_since: now.toISOString(), last_closed_at: now.toISOString(), uncertain_since: null }));
     expect(view.getByRole('button').textContent).toContain('Checking messages');
     act(() => vi.advanceTimersByTime(800));
     expect(view.getByRole('button').textContent).toContain('Up to date');
@@ -78,6 +83,36 @@ describe('loading label timing', () => {
 });
 
 describe('shared interruption grace', () => {
+  it('shows one interruption across route remount and repeated lost connections', () => {
+    vi.useFakeTimers();
+    const draw = () => render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /><ConnectionLine /></ThemeProvider>);
+    const recover = () => {
+      store.setConnection('connected');
+      store.applySnapshot(snapshot.payload as Parameters<typeof store.applySnapshot>[0]);
+      store.setAgent(agent.payload as Parameters<typeof store.setAgent>[0]);
+    };
+    store.bindAccount(snapshot.payload.creator_account_id);
+    recover();
+    try {
+      const first = draw();
+      act(() => { store.markDisconnected(true); vi.advanceTimersByTime(2000); });
+      expect(first.queryByText('Connection interrupted')).toBeNull();
+      expect(first.queryByRole('status')).toBeNull();
+      first.unmount();
+      const second = draw();
+      act(() => { store.setConnection('handshaking'); vi.advanceTimersByTime(999); });
+      expect(second.queryByRole('status')).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      expect(second.getAllByRole('status')).toHaveLength(1);
+      expect(second.getByRole('status').textContent).toContain('Connection interrupted');
+      act(() => store.setConnection('connected'));
+      expect(second.queryByText('Connection interrupted')).toBeNull();
+      expect(store.getState().readModelState).toBe('degraded');
+      act(recover);
+      expect(second.queryByRole('status')).toBeNull();
+    } finally { act(() => store.reset()); }
+  });
+
   it('starts at the first loss, lasts 3 s, and recovers immediately', () => {
     vi.useFakeTimers();
     const grace = createConnectionGrace();

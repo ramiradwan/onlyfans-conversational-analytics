@@ -41,10 +41,10 @@ function setup(kind: AcquisitionKind = 'paid', existing: AcquisitionFlow | null 
   });
   const openEntry = vi.fn(async () => {}), adopt = vi.fn();
   const api = createTextAnalysisAcquisitionApi({ fetcher, openEntry, csrf: () => 'test-csrf' });
-  const view = (acquired = false, canAcquire = !acquired) => <ThemeProvider theme={theme}><RecurringMentionsAcquisition kind={kind} account="example"
-    scope={scope} acquired={acquired} canAcquire={canAcquire} onAdopt={adopt} api={api} transport={transport} /></ThemeProvider>;
+  const view = (acquired = false, canAcquire = !acquired, binding = scope) => <ThemeProvider theme={theme}><RecurringMentionsAcquisition kind={kind} account="example"
+    scope={binding} acquired={acquired} canAcquire={canAcquire} onAdopt={adopt} api={api} transport={transport} /></ThemeProvider>;
   const paths = () => fetcher.mock.calls.map(([input]) => String(input).slice(base.length));
-  return { api, transport, view, fetcher, openEntry, adopt, paths };
+  return { api, transport, view, fetcher, openEntry, adopt, paths, scope };
 }
 beforeEach(() => { useUserStore.getState().actions.setUserRole('creator-ceo'); });
 afterEach(() => { cleanup(); useUserStore.getState().actions.setUserRole(null); });
@@ -120,4 +120,13 @@ describe('Installed text analysis acquisition', () => {
     await expect(api.submit('paid', id, reviewId, new AbortController().signal)).rejects.toThrow();
     expect(fetcher).not.toHaveBeenCalled();
   });
+});
+
+it('observes only local acquisition status on a bound report return', async () => {
+  const x = setup('paid', row('awaiting_browser'));
+  render(x.view(false, true, JSON.stringify([x.scope, x.transport.getState().bindingRevision])));
+  await waitFor(() => expect(x.paths()).toEqual(['']));
+  fireEvent(window, new Event('pageshow'));
+  await waitFor(() => expect(x.paths()).toEqual(['', '']));
+  expect(x.openEntry).not.toHaveBeenCalled();
 });

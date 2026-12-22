@@ -44,7 +44,7 @@ export async function captureFreshnessTransitions(browser, base, outDir, recorde
         const record = await captureDirectedTransition({ from, to }, push,
           () => page.evaluate(() => ({ at: performance.now(), boxes: window.__regionWatcher.frames.at(-1)?.regions })));
         const label = await page.locator('[data-reserved-region="freshness-status"]:visible').innerText();
-        const canBeCurrent = to.snapshotUsable && to.bridge === 'connected' && (to.freshness.status === 'current' || (to.freshness.status === 'checking' && to.freshness.reason === 'canary' && to.freshness.last_closed_at !== null));
+        const canBeCurrent = to.snapshotUsable && to.bridge === 'connected' && to.freshness.status === 'current';
         assert.equal(label === 'Up to date', canBeCurrent);
         transitions.push(record);
       }

@@ -24,9 +24,6 @@ import { useId, type ReactNode } from 'react';
 
 import '../../theme/onboarding.css';
 
-/** The pill's dot and the gap after it, as onboarding.css draws them. */
-const PILL_DOT = 6;
-const PILL_GAP = 6;
 
 const spotIcons = {
   account: PersonOutlineOutlined,
@@ -64,16 +61,14 @@ export function OnboardingPill({
     <span className="onboarding-tone-dot" aria-hidden="true" />
     <span>{children}</span>
   </span>;
-  // The widest label sets the width and the outer columns share the rest, so the dot and the label stay centered,
-  // as in a section status. The labels are CSS text, so they stay out of the page text and the accessibility tree.
   return <span className="onboarding-pill" data-tone={tone}
-    style={{ display: 'inline-grid', gridTemplateColumns: '1fr auto auto 1fr', columnGap: 0 }}>
+    style={{ display: 'inline-grid', gridTemplateColumns: 'auto 1fr' }}>
     {labels.map((text) => <Box aria-hidden component="span" key={text} sx={{
-      gridArea: '1 / 1 / 2 / -1', visibility: 'hidden', paddingInlineStart: `${PILL_DOT + PILL_GAP}px`,
+      gridArea: '1 / 2', visibility: 'hidden',
       '&::before': { content: `${JSON.stringify(text)} / ""` },
     }} />)}
-    <span className="onboarding-tone-dot" aria-hidden="true" style={{ gridArea: '1 / 2' }} />
-    <span style={{ gridArea: '1 / 3', marginInlineStart: PILL_GAP }}>{children}</span>
+    <span className="onboarding-tone-dot" aria-hidden="true" style={{ gridArea: '1 / 1' }} />
+    <span key={typeof children === 'string' ? children : undefined} style={{ gridArea: '1 / 2', textAlign: 'center' }}>{children}</span>
   </span>;
 }
 

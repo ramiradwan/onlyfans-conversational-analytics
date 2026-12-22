@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { payload, observation, id } from '../../extension/test-fixtures/browser-task.mjs';
 import { connectExtension, reattachExtension } from '../browser-tasks/extension.js';
-import { BrowserTaskClient, CLOSE_RETRY_MS, STREAM_POLL_MS } from '../browser-tasks/client.js';
+import { BrowserTaskClient, CLOSE_RETRY_MS } from '../browser-tasks/client.js';
 import { readBrowserTaskEvents } from '../browser-tasks/events.js';
 
 const event = () => { const listeners = []; return { listeners, addListener: fn => listeners.push(fn), emit: value => listeners.forEach(fn => fn(value)) }; };
@@ -121,7 +121,7 @@ describe('helper stream', () => {
       const started = h.client.start();
       await vi.waitFor(() => expect(s.state.opened).toBe(1));
       const before = h.reads();
-      await vi.advanceTimersByTimeAsync(STREAM_POLL_MS - 1000);
+      await vi.advanceTimersByTimeAsync(15000 - 1000);
       expect(h.reads()).toBe(before);
       ready = true;
       s.state.frame(frame('pending'));
@@ -157,7 +157,7 @@ describe('helper stream', () => {
     } finally { h.client.stop(); }
   });
 
-  it('reads on its short timer while a preparing stream is down', async () => {
+  it('bounds preparing reads while a stream is down', async () => {
     vi.useFakeTimers();
     const signIn = authenticationPayload();
     const preparing = { ...signIn, ceremony: null, task: { ...signIn.task, state: 'pending' } };
@@ -169,7 +169,7 @@ describe('helper stream', () => {
       await vi.advanceTimersByTimeAsync(0);
       const before = h.reads();
       await vi.advanceTimersByTimeAsync(1000);
-      expect(h.reads() - before).toBeGreaterThanOrEqual(5);
+      expect(h.reads() - before).toBe(2);
     } finally { h.client.stop(); vi.useRealTimers(); }
   });
 
@@ -184,15 +184,17 @@ describe('helper stream', () => {
     } finally { h.client.stop(); }
   });
 
-  it('polls at the safety interval while the stream is healthy and falls back at once when it drops', async () => {
+  it('uses only the server checkpoint while healthy and falls back when it drops', async () => {
     vi.useFakeTimers();
     const s = stream(), h = helper({ events: s.events });
     try {
       await h.client.start();
       let before = h.reads();
-      await vi.advanceTimersByTimeAsync(STREAM_POLL_MS - 100);
+      await vi.advanceTimersByTimeAsync(15000 - 100);
       expect(h.reads()).toBe(before);
       await vi.advanceTimersByTimeAsync(100);
+      expect(h.reads()).toBe(before);
+      s.state.frame(frame('accepted')); await h.client.serial;
       expect(h.reads() - before).toBe(1);
       s.state.drop(); await vi.advanceTimersByTimeAsync(0);
       before = h.reads();
@@ -263,11 +265,11 @@ describe('helper stream', () => {
     try {
       await h.client.start();
       h.publish({ state: 'ready', observation: observation() });
-      s.state.frame({ type: 'focus', task_id: id(1), admission_generation: id(4) }); await h.client.serial;
+      s.state.frame({ type: 'focus', task_id: id(1), admission_generation: id(4) }); await h.client.focusing;
       expect(h.focus).toHaveBeenCalledOnce();
       expect(h.posts.filter(([path]) => path === 'focused')).toEqual([['focused', {}]]);
       h.focus.mockResolvedValueOnce(false);
-      s.state.frame({ type: 'focus', task_id: id(1), admission_generation: id(4) }); await h.client.serial;
+      s.state.frame({ type: 'focus', task_id: id(1), admission_generation: id(4) }); await h.client.focusing;
       expect(h.posts.filter(([path]) => path === 'focused')).toHaveLength(1);
     } finally { h.client.stop(); }
   });
@@ -652,4 +654,73 @@ describe('preparing sign-in read recovery', () => {
       expect(h.posts).toEqual([]);
     } finally { h.client.stop(); vi.useRealTimers(); }
   });
+});
+
+it('ends stalled helper headers before the fallback is blocked', async () => {
+  vi.useFakeTimers();
+  try {
+    const read = readBrowserTaskEvents({ request: () => new Promise(() => {}), generation: id(4),
+      signal: new AbortController().signal, frame: vi.fn() }).catch(() => 'closed');
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(await Promise.race([read, Promise.resolve('stalled')])).toBe('closed');
+  } finally { vi.useRealTimers(); }
+});
+
+it('bounds a stalled follow-up payload and coalesces a burst before focus', async () => {
+  vi.useFakeTimers();
+  const s = stream();
+  let stall = false;
+  const h = helper({ events: s.events, respond: path => {
+    if (stall && path.endsWith('/payload')) { stall = false; return new Promise(() => {}); }
+  } });
+  try {
+    await h.client.start();
+    const before = h.reads();
+    stall = true;
+    s.state.frame(frame('accepted'));
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 100; i++) s.state.frame(frame('accepted'));
+    s.state.frame({ ...frame(), type: 'focus' });
+    await vi.advanceTimersByTimeAsync(3001);
+    expect(h.reads() - before).toBe(2);
+    expect(h.focus).toHaveBeenCalledOnce();
+    expect(h.posts.filter(([path]) => path === 'focused')).toHaveLength(1);
+  } finally { h.client.stop(); vi.useRealTimers(); }
+});
+
+it('staggers a full helper watch and promotes it without another action', async () => {
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  const events = vi.fn(stream().events).mockRejectedValueOnce(Error('stream_busy'));
+  const h = helper({ events });
+  try {
+    await h.client.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(events).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(events).toHaveBeenCalledTimes(2);
+    expect(h.reads()).toBeGreaterThan(1);
+  } finally { h.client.stop(); random.mockRestore(); vi.useRealTimers(); }
+});
+
+it.each(['focus', 'ack'])('lets completion through a stalled %s without repeating focus', async stall => {
+  vi.useFakeTimers();
+  const stuck = new Promise(() => {});
+  const request = vi.fn(async () => ({ ok: true, text: () => stuck }));
+  const c = new BrowserTaskClient({ generation: id(4), receive() {}, request, connect() {}, reattach() {}, events() {}, wait() {} });
+  const focus = vi.fn(() => stall === 'focus' ? stuck : Promise.resolve(true));
+  c.payload = { task: { task_id: 't' } };
+  c.session = session(); c.link = { focus, close() {} }; c.streaming = true;
+  c.currentPayload = vi.fn(async () => c.payload);
+  try {
+    c.frame(0, { type: 'focus', task_id: 't' });
+    await vi.advanceTimersByTimeAsync(0);
+    c.frame(0, { type: 'task', task_id: 't', state: 'completed' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.currentPayload).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(focus).toHaveBeenCalledOnce();
+    if (stall === 'ack') expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    else expect(request).not.toHaveBeenCalled();
+  } finally { c.stop(); vi.useRealTimers(); }
 });

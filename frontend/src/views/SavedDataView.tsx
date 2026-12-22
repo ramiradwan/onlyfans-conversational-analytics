@@ -1,9 +1,9 @@
-import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, List,
+import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, List,
   ListItem, ListItemText, Paper, Stack, Typography } from '@mui/material';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { nativePasskeyPresentation, openPasskeySettings, passkeyPermissionMessage, passkeyWindow } from '../../shared-setup/passkey-window.js';
-import { savedDataEntry } from '../../shared-setup/saved-data-entry';
+import { followSavedEntry } from '../../shared-setup/saved-data-entry';
 import { requestLocalAssertion, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
 import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
@@ -15,6 +15,7 @@ import { CHECK_INTERVAL_MS, inboxCommand, InboxCommandRefused, storeFailure } fr
 import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
 interface Archive {
+  revision?: string;
   messages: { id: string; text: string | null; sent_at: string }[];
   next: string | null;
   deletion_pending: boolean;
@@ -84,6 +85,7 @@ async function readSaved(path: string, signal: AbortSignal, csrf: string, status
 }
 
 export function SavedDataView() {
+  const content = useRef<string | undefined>(undefined);
   const [archive, setArchive] = useState<Archive | null>(null);
   const [session, setSession] = useState<{ csrf: string; deadline: number } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -96,16 +98,15 @@ export function SavedDataView() {
   const [permission, setPermission] = useState(false);
   const [nativeEntryReady, setNativeEntryReady] = useState(false);
   const nativePresentation = nativePasskeyPresentation();
+  const pending = useRef<(() => void) | null>(null);
   const current = useRef<AbortController | null>(null);
   useEffect(() => {
     if (!nativePresentation) return;
-    const controller = new AbortController();
-    void savedDataEntry(controller.signal).then(entry => {
-      if (!controller.signal.aborted) setNativeEntryReady(entry !== 'unavailable');
-    });
-    return () => controller.abort();
+    return followSavedEntry(entry => setNativeEntryReady(entry === 'available' || entry === 'authorization-expired'));
   }, [nativePresentation]);
   const lock = useCallback(() => {
+    content.current = undefined;
+    pending.current = null;
     current.current?.abort();
     current.current = null;
     setWaiting(''); setBusy(false); setConfirming(null); setArchive(null); setSession(null); setNotice(''); setPermission(false);
@@ -118,19 +119,55 @@ export function SavedDataView() {
   useEffect(() => {
     if (!session) return undefined;
     const timer = window.setTimeout(lock, Math.max(0, session.deadline - Date.now()));
-    const events = getConfig().ACCOUNT_PASSKEY_ENABLED && typeof EventSource === 'function'
-      ? new EventSource('/api/v1/saved-data/session/events') : null;
-    events?.addEventListener('access', event => {
+    const watch = getConfig().ACCOUNT_PASSKEY_ENABLED;
+    let events: EventSource | undefined;
+    let stale: number | undefined, revision: string | undefined;
+    let retired = false;
+    const refresh = () => {
+      if (retired) return;
+      if (current.current) { pending.current = refresh; return; }
+      void act('refresh');
+    };
+    if (watch) {
+      stale = window.setTimeout(lock, 10000);
       try {
-        if (JSON.parse((event as MessageEvent<string>).data).access === 'available') return;
-      } catch { /* Clear the archive when its session can no longer be confirmed. */ }
-      lock();
-    });
-    if (events) events.onerror = lock;
-    return () => { window.clearTimeout(timer); events?.close(); };
+        events = new EventSource('/api/v1/saved-data/session/events');
+        events.onerror = () => { if (!retired) lock(); };
+        events.addEventListener('access', event => {
+          if (retired) return;
+          try {
+            const frame = JSON.parse((event as MessageEvent<string>).data);
+            if (frame.access !== 'available' || typeof frame.revision !== 'string'
+              || !/^[a-f0-9]{64}$/u.test(frame.revision) || Object.keys(frame).length !== 2) return lock();
+            window.clearTimeout(stale);
+            stale = window.setTimeout(lock, 45000);
+            if (frame.revision === revision) return;
+            if (revision) {
+              content.current = undefined;
+              setArchive(null); setConfirming(null); setResults(null); setShownResult(null); setMetrics(null);
+              current.current?.abort();
+              current.current = null;
+            }
+            revision = frame.revision;
+            refresh();
+          } catch { lock(); }
+        });
+      } catch { lock(); }
+    } else {
+      window.addEventListener('focus', refresh);
+      stale = window.setInterval(refresh, 15000);
+      refresh();
+    }
+    return () => {
+      retired = true;
+      window.clearTimeout(timer);
+      window.clearTimeout(stale);
+      window.removeEventListener('focus', refresh);
+      events?.close();
+    };
   }, [session, lock]);
 
-  async function act(action: 'unlock' | 'export' | 'delete' | 'lock' | 'more' | 'results' | 'open-result' | 'export-result' | 'metrics' | 'export-metrics',
+  async function act(action: 'refresh' | 'unlock' | 'export' | 'delete' | 'lock' | 'more' | 'results' | 'open-result' | 'export-result' | 'metrics' | 'export-metrics',
     resultRef?: ResultRef, automatic = false) {
     if (current.current) return;
     const controller = new AbortController();
@@ -138,7 +175,7 @@ export function SavedDataView() {
     const { signal } = controller;
     setBusy(true); setNotice(''); setConfirming(null); setPermission(false);
     try {
-      let csrf = session?.csrf;
+      const csrf = session?.csrf;
       if (action === 'unlock') {
         if (nativePresentation && !automatic) await passkeyWindow('discard_passkey_unlock');
         if (signal.aborted) return;
@@ -152,8 +189,9 @@ export function SavedDataView() {
           const assertion = await requestLocalAssertion(options as LoginOptions, signal);
           issued = await (await post('login/finish', signal, undefined, assertion)).json();
         }
-        csrf = issued.csrf_token;
+        if (signal.aborted) return;
         setSession({ csrf: issued.csrf_token, deadline: Date.now() + issued.expires_in * 1000 });
+        return;
       }
       if (!csrf) throw new Locked();
       const key = csrf;
@@ -167,7 +205,12 @@ export function SavedDataView() {
         if (!signal.aborted) setNotice('Saved messages exported.');
       } else if (action === 'more' && archive?.next) {
         const page: Archive = await (await read(`view?after=${encodeURIComponent(archive.next)}`)).json();
-        if (!signal.aborted) setArchive({ ...page, messages: [...archive.messages, ...page.messages] });
+        if (signal.aborted) return;
+        if (page.revision !== archive.revision || page.deletion_pending) {
+          setArchive(null); setResults(null); setShownResult(null); setMetrics(null);
+          content.current = undefined;
+          pending.current = () => { void act('refresh'); };
+        } else setArchive({ ...page, messages: [...archive.messages, ...page.messages] });
       } else if (action === 'metrics') {
         const document: SavedMetrics = await (await read('metrics')).json();
         if (!signal.aborted) setMetrics(document);
@@ -211,7 +254,11 @@ export function SavedDataView() {
         }
         const saved: Archive = await (await read('view')).json();
         if (signal.aborted) return;
-        setArchive(saved);
+        if (action === 'refresh' && saved.revision && saved.revision === content.current && !saved.deletion_pending) return;
+        content.current = saved.revision;
+        setResults(null); setShownResult(null); setMetrics(null);
+        if (saved.deletion_pending) setConfirming(null);
+        setArchive(saved.deletion_pending ? { ...saved, messages: [], next: null } : saved);
         if (result?.status === 'complete') setNotice('Saved data deleted.');
         if (result?.deleted) setNotice('Message deleted.');
       }
@@ -222,6 +269,7 @@ export function SavedDataView() {
         setNotice(error.message);
         return;
       }
+      if (action === 'refresh') { lock(); return; }
       if (error instanceof Locked || action === 'lock' || action === 'unlock') lock();
       setShownResult(null);
       setMetrics(null);
@@ -234,7 +282,12 @@ export function SavedDataView() {
         ? 'Saved data is still locked. Try your passkey again.'
         : error instanceof Locked ? 'Unlock your saved data again.' : 'The request did not finish. Open your saved data again to check it.');
     } finally {
-      if (current.current === controller) { current.current = null; setBusy(false); setWaiting(''); }
+      if (current.current === controller) {
+        current.current = null; setBusy(false); setWaiting('');
+        const next = pending.current;
+        pending.current = null;
+        next?.();
+      }
     }
   }
 
@@ -252,10 +305,13 @@ export function SavedDataView() {
     <Paper variant="outlined" sx={{ p: { xs: 2, sm: 4 } }}>
       <Stack spacing={2}>
         <Typography component="h1" variant="h4">Saved data</Typography>
-        <ReservedNotice id="saved-data-status" label="Saved data" status={waiting} notice={null}
+        <div style={{ marginBlock: 0 }}><ReservedNotice id="saved-data-status" label="Saved data" status={waiting} notice={null}
           shortStatus={waiting === startupCopy.analytics.starting ? 'Opening results…'
-            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.analytics.unavailable ? 'Can’t open analytics' : 'Can’t open inbox'} />
-        {archive ? <>
+            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.analytics.unavailable ? 'Can’t open analytics' : 'Can’t open inbox'} /></div>
+        {archive?.deletion_pending ? <>
+          <Typography role="status">Deleting saved data…</Typography>
+          {lockButton}
+        </> : archive ? <>
           <Typography component="h2" variant="h6">Saved messages</Typography>
           {archive.messages.length ? <List aria-label="Saved messages">
             {archive.messages.map(message => <ListItem key={message.id} disableGutters sx={{ flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' } }}>
@@ -286,14 +342,15 @@ export function SavedDataView() {
             {results ? 'Show more results' : 'Show saved results'}</Button>}
           {shownResult && <Typography component="pre" aria-label="Saved analysis result"
             sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{shownResult}</Typography>}
-          {archive.deletion_pending && <Alert severity="info">Deletion still needs to finish on this computer.</Alert>}
           <Stack direction={{ xs: 'column', sm: 'row' }} useFlexGap sx={{ flexWrap: 'wrap', gap: 1 }}>
             <Button variant="outlined" disabled={busy} onClick={() => void act('export')}>Export saved data</Button>
             <Button color="error" disabled={busy}
-              onClick={() => setConfirming('all')}>{archive.deletion_pending ? 'Finish deletion' : 'Delete saved data'}</Button>
+              onClick={() => setConfirming('all')}>Delete saved data</Button>
             {lockButton}
           </Stack>
-        </> : !session && <>
+        </> : session ? <>
+          <Typography role="status" sx={{ py: 1 }}>Opening your saved data…</Typography>
+        </> : <>
           <Typography>Use your passkey to open your saved messages and analysis on this computer.</Typography>
           <Button variant="contained" disabled={busy} onClick={() => void act('unlock')}>
             {busy ? 'Waiting for your passkey…' : 'Unlock saved data'}
@@ -301,7 +358,6 @@ export function SavedDataView() {
           {permission && nativePresentation && !busy && <Button onClick={() => void openPasskeySettings()}>Open Windows settings</Button>}
         </>}
         {notice && <Typography role="status">{notice}</Typography>}
-        {session && !archive && lockButton}
         <Link href="/">Back to the dashboard</Link>
       </Stack>
     </Paper>

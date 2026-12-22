@@ -74,8 +74,8 @@ def awaiting(setup):
 
 def apply_initial_configuration(setup, pairing_id):
     session = setup.local.service.persistence.session_authority(pairing_id).binding("configured-companion")
-    assert setup.local.store.record_companion_configuration(session)
-    assert not setup.local.store.record_companion_configuration(session)
+    assert setup.local.store.record_companion_configuration(session, current=lambda: True)
+    assert not setup.local.store.record_companion_configuration(session, current=lambda: True)
 
 
 @pytest.mark.asyncio

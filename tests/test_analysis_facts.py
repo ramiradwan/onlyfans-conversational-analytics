@@ -338,7 +338,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 50
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 51
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -435,6 +435,10 @@ async def test_scheduler_upgrades_layout_with_saved_state(pre_2b_legacy, monkeyp
                    for row in db.execute(f"SELECT * FROM {name} ORDER BY 1")]
             for name in tables
         }
+        # Rows from before the first verified sweep have no counted progress.
+        expected["nlp_accounts"][0].update(progress_epoch=0, progress_total=0, progress_assessed=0,
+                                           progress_partial=0, progress_unreadable=0, progress_unknown=0)
+        expected["nlp_sources"][0]["progress_epoch"] = None
         predecessor = db.execute("SELECT generation_id FROM projection_generations WHERE status='active'").fetchone()[0]
     async def responses(pipeline, scheduler):
         runtime = SimpleNamespace(source=pre_2b_legacy.source, pipeline=pipeline, scheduler=scheduler)
@@ -581,7 +585,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 50
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 51
     finally:
         assert await scheduler.close(timeout=15)
 
@@ -1441,7 +1445,7 @@ def test_populated_publication_survives_summary_split(tmp_path, pre_retirement_c
             store = pipeline.projections._store
             assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
             with store.database.read() as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 50
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 51
                 assert active(db, ACCOUNT)["generation_id"] == generation
                 assert tuple(db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
                                         (generation,)).fetchone()) == (

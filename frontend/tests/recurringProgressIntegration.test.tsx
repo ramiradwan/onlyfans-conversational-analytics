@@ -19,10 +19,11 @@ import { reportProgressPresentation } from '../src/components/analytics/reportPr
 import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
 import { ReportOverviewRow } from '../src/components/dashboard/ReportOverviewRow';
 import * as reportHooks from '../src/hooks/useRecurringReport';
+import { websocketService } from '../src/services/websocketService';
 import { nlpDependenciesApi, type NlpDependencyStatus, type ReportModelProgress } from '../src/services/nlpDependenciesApi';
 import { textAnalysisApi } from '../src/services/textAnalysisApi';
 import { analyticsStore, setAnalyticsStoryState } from '../src/store/analyticsStore';
-import { bridgeTransportStore } from '../src/store/transportStore';
+import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
 import { storyModelAnalyticsModel } from '../src/story-only/analyticsFixtures';
 import { identity, findingsAccount, findingsBaselineFixture as baseline, findingsSource, findingsSourceText } from '../src/story-only/findingsFixtures';
@@ -36,20 +37,58 @@ const progress: RecurringProgress = {
   enrollment_id: 'invented-enrollment', source_revision: baseline.source_revision, mode: 'enabled', scan_complete: true,
   discovered: 3, pending: 0, running: 1, assessed: 2, partly_read: 0, unreadable: 0, current_publication_id: null,
 };
+let reportReply: () => Promise<Response>;
+let modelReply: Promise<NlpDependencyStatus>;
+let watches: Map<string, (status: string, value: unknown) => void>;
+let bindSamples: (account: string) => void;
 let restore: () => void;
 beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto);
+  watches = new Map();
+  const store = createBridgeTransportStore();
+  const original = { socket: websocketService['socket'], store: websocketService['store'] };
+  reportReply = async () => Response.json(progress);
+  modelReply = new Promise(() => {});
+  bindSamples = account => {
+    store.bindAccount(account);
+    store.acceptSession({ creator_account_id: account, connection_id: crypto.randomUUID(),
+      bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'example', binding: 'owner' });
+  };
+  bindSamples(findingsAccount);
+  const socket = {
+    readyState: 1, close: vi.fn(), onmessage: null, onopen: null, onerror: null, onclose: null,
+    send(text: string) {
+      const { message_id, type, payload } = JSON.parse(text);
+      if (!payload.active) { watches.delete(type); return; }
+      let sequence = 0;
+      const model = type === 'model.watch';
+      const deliver = (status: string, value: unknown) => websocketService['handleRawMessage'](socket, JSON.stringify({
+        type: model ? 'model.progress' : 'report.progress', message_id: crypto.randomUUID(), correlation_id: message_id,
+        protocol_version: '2', payload: { creator_account_id: payload.creator_account_id, sequence: ++sequence,
+          sampled_at: new Date().toISOString(), status, value },
+      }));
+      watches.set(type, deliver);
+      if (model) void modelReply.then(value => deliver('current', value), () => deliver('error', null));
+      else void reportReply().then(async response => {
+        if (response.ok) deliver('current', await response.json());
+        else deliver(response.status === 410 ? 'invalidated' : response.status === 404 ? 'inactive'
+          : [401, 403].includes(response.status) ? 'denied' : 'error', null);
+      });
+    },
+  };
+  Object.assign(websocketService, { store, socket });
   const previous = analyticsStore.getState().publication;
   analyticsStore.setState({ publication: identity });
   const reset = setAnalyticsStoryState({ status: 'model', isRefreshing: false, message: null,
     data: { ...storyModelAnalyticsModel, accountRef: baseline.account_ref, sourceRevision: baseline.source_revision } });
-  restore = () => { reset(); analyticsStore.setState({ publication: previous }); };
+  restore = () => { Object.assign(websocketService, original); reset(); analyticsStore.setState({ publication: previous }); };
 });
 afterEach(() => { cleanup(); restore(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 function open(status: RecurringProgress | number, view: 'card' | 'overview' = 'card', phase: ReportModelProgress['phase'] = 'ready') {
-  const fetcher = vi.fn<typeof fetch>(async () => typeof status === 'number' ? new Response(null, { status }) : Response.json(status));
-  vi.stubGlobal('fetch', fetcher);
+  const fetcher = vi.fn(async () => typeof status === 'number' ? new Response(null, { status }) : Response.json(status));
+  reportReply = fetcher;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
   const client = {
     capability: vi.fn<RecurringMentionsClient['capability']>(),
     report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
@@ -62,7 +101,7 @@ function open(status: RecurringProgress | number, view: 'card' | 'overview' = 'c
     vi.spyOn(reportHooks, 'useRecurringAccess').mockReturnValue({ account: findingsAccount, scope: 'fictional-session', client,
       access: { schema_version: 'paid-insights-pilot.v1', profile_sha256: profile, can_process: true, can_preview: false,
         can_acquire_preview: false, can_purchase: false }, checkAccess });
-    vi.spyOn(nlpDependenciesApi, 'get').mockResolvedValue({ configured: true, selected: null, failure: null,
+    modelReply = Promise.resolve({ configured: true, selected: null, failure: null,
       resume_granularity: 'verified_files_and_rehashed_prefix', acquisitions: [], available_profiles: [profile],
       profiles: [{ profile_id: 'invented', revision: '1', profile_sha256: profile, prepared: phase === 'ready', installed: phase === 'ready',
         withdrawn: false, catalogued: true, storage_state: 'installed', languages: null, tasks: null, resources: null }] });
@@ -78,7 +117,7 @@ function open(status: RecurringProgress | number, view: 'card' | 'overview' = 'c
   return { client, fetcher, rescope };
 }
 
-// Lets a test request reads without waiting for the poll interval.
+// Lets a test request reads through the simulated subscription.
 function captureReport() {
   const original = reportHooks.useRecurringReport;
   const hook: { value?: ReturnType<typeof original> } = {};
@@ -169,8 +208,7 @@ describe('saved report progress', () => {
   it('opens a verified early quote and returns from the partial report', async () => {
     const { client, fetcher } = open(progress);
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    expect(fetcher).toHaveBeenCalledWith('/api/v1/nlp/recurring-views/progress',
-      expect.objectContaining({ credentials: 'same-origin', cache: 'no-store', redirect: 'error' }));
+    expect(fetcher).toHaveBeenCalledOnce();
     expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
     expect(client.evidence).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
@@ -253,6 +291,9 @@ describe('saved report progress', () => {
   it('offers Open report in Overview once the matching publication is available', async () => {
     const { client } = open({ ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id }, 'overview');
     expect((await screen.findByRole('link', { name: 'Open report' })).getAttribute('href')).toBe('/analytics#recurring-report');
+    expect(screen.queryByText(/of 3 messages read/)).toBeNull();
+    expect(screen.getByText('3 messages in total')).toBeTruthy();
+    expect(screen.getByText('Full report ready')).toBeTruthy();
     expect(client.report).toHaveBeenCalledTimes(1);
   });
 
@@ -282,20 +323,14 @@ describe('saved report progress', () => {
     'shows the saved report while the analysis files are %s and progress reads %i', async (phase, status) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { fetcher } = open(status, 'card', phase);
-      // A failed read shows from the third in a row. The reads are one second apart.
-      if (status === 503) {
-        for (const reads of [1, 2]) {
-          await until(() => expect(fetcher).toHaveBeenCalledTimes(reads));
-          await act(() => vi.advanceTimersByTimeAsync(1000));
-        }
-      }
+      await until(() => expect(fetcher).toHaveBeenCalledOnce());
       await until(() => expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy());
     });
 
   it('shows current progress instead of the saved report before the analysis files are ready', async () => {
     open(progress, 'card', 'installed');
     expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
-    expect(within(screen.getByRole('list', { name: 'Progress' })).getByText('Prepare the analysis files')).toBeTruthy();
+    expect(within(screen.getByRole('list', { name: 'Progress' })).getByText('Set up your report')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Saved recurring mentions' })).toBeNull();
   });
 
@@ -346,12 +381,6 @@ describe('saved report progress', () => {
     fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
     rescope('another-session');
     await until(() => expect(fetcher).toHaveBeenCalledTimes(2));
-    // The first two failures in a row are retried after a second and change nothing.
-    for (const reads of [3, 4]) {
-      expect(screen.queryAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(0);
-      await act(() => vi.advanceTimersByTimeAsync(1000));
-      expect(fetcher).toHaveBeenCalledTimes(reads);
-    }
     await until(() => expect(screen.getAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(1));
     expect(hook.value?.current).toBeNull();
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
@@ -594,7 +623,6 @@ describe('an early quote', () => {
   });
 });
 
-const progressPath = '/api/v1/nlp/recurring-views/progress';
 const filesReady = (sha: string): NlpDependencyStatus => ({ configured: true, selected: null, failure: null,
   resume_granularity: 'verified_files_and_rehashed_prefix', acquisitions: [], available_profiles: [sha],
   profiles: [{ profile_id: 'profile.synthetic', revision: '1', profile_sha256: sha, prepared: true, installed: true, withdrawn: false,
@@ -603,8 +631,10 @@ const filesReady = (sha: string): NlpDependencyStatus => ({ configured: true, se
 // Mounts the analytics view on the Recurring mentions tab, the way the Overview link opens it.
 function workspace(reply: () => Response | Promise<Response>,
   { canProcess = true, account = findingsAccount, sha = profile, files = Promise.resolve(filesReady(sha)) } = {}) {
-  const fetcher = vi.fn<typeof fetch>(async input => input === progressPath ? reply() : new Response(null, { status: 503 }));
-  vi.stubGlobal('fetch', fetcher);
+  bindSamples(account);
+  const fetcher = vi.fn(async () => reply());
+  reportReply = fetcher;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
   const client = {
     capability: vi.fn<RecurringMentionsClient['capability']>(),
     report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
@@ -614,12 +644,12 @@ function workspace(reply: () => Response | Promise<Response>,
   vi.spyOn(reportHooks, 'useRecurringAccess').mockReturnValue({ account, scope: 'fictional-session', client, checkAccess: vi.fn(),
     access: { schema_version: 'paid-insights-pilot.v1', profile_sha256: sha, can_process: canProcess, can_preview: false,
       can_acquire_preview: false, can_purchase: false } });
-  vi.spyOn(nlpDependenciesApi, 'get').mockReturnValue(files);
+  modelReply = files;
   // The analysis files are read for the bound account, so the card can show progress and its errors.
   if (bridgeTransportStore.getState().creatorAccountId !== account) bridgeTransportStore.bindAccount(account);
   window.history.replaceState(null, '', '/analytics#recurring-report');
   render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
-  return { fetcher, reads: () => fetcher.mock.calls.filter(([input]) => input === progressPath).length,
+  return { fetcher, reads: () => fetcher.mock.calls.length,
     root: () => screen.getByRole('tabpanel').firstElementChild as HTMLElement };
 }
 const controls = () => screen.queryByRole('region', { name: 'Download for your report' });
@@ -663,7 +693,7 @@ async function enrollable() {
   vi.spyOn(textAnalysisApi, 'retained').mockImplementation(async (kind, key) => journal.get(`${kind}:${key}`) ?? null);
   const x = workspace(() => view.current.enrollment_id ? Response.json({ ...progress, account_ref: accountRef, profile_sha256: sha })
     : new Response(null, { status: 404 }), { account, sha });
-  await until(() => screen.getByText('Not enrolled'));
+  await until(() => screen.getByText('Off'));
   await until(() => expect(x.reads()).toBe(1));
   return x;
 }
@@ -679,20 +709,19 @@ describe('recurring mentions workspace', () => {
     useUserStore.setState({ role: null, roleResolved: false });
   });
 
-  it('offers Resume download beside Cancel for the matching paused download', async () => {
+  it('offers Resume as the primary action for the matching paused download', async () => {
     const files = filesReady(profile);
     const paused = { id: 'a'.repeat(32), kind: 'acquire', state: 'paused', verified_files: 1,
       saved_bytes: 250_000_000, total_bytes: 2_000_000_000, profile_id: 'sample', profile_sha256: profile,
       revision: '1', in_flight: false, resume_granularity: files.resume_granularity };
     files.acquisitions = [paused];
-    vi.spyOn(nlpDependenciesApi, 'observe').mockResolvedValue(paused);
     const command = vi.spyOn(nlpDependenciesApi, 'command').mockResolvedValue({ operation: null, status: files });
     workspace(() => Response.json(progress), { files: Promise.resolve(files) });
     const card = await screen.findByRole('region', { name: 'Download paused' });
     const filesPanel = await screen.findByRole('region', { name: 'Download for your report' });
-    const resume = await within(filesPanel).findByRole('button', { name: 'Resume download' });
+    const resume = await within(filesPanel).findByRole('button', { name: 'Resume' });
     expect(within(card).getByText('250 MB of 2 GB saved')).toBeTruthy();
-    expect(within(filesPanel).getByRole('button', { name: 'Cancel download' }).parentElement).toBe(resume.parentElement);
+    expect(within(filesPanel).queryByRole('button', { name: 'Cancel download' })).toBeNull();
     const live = Array.from(document.querySelectorAll('[role="status"], [aria-live="polite"]')).filter(node => node.textContent?.includes('Download paused'));
     expect(live).toHaveLength(1);
     expect(screen.getByText('Download paused.')).toBeTruthy();
@@ -707,16 +736,15 @@ describe('recurring mentions workspace', () => {
       saved_bytes: 250_000_000, total_bytes: 2_000_000_000, profile_id: 'sample', profile_sha256: profile,
       revision: '1', in_flight: false, resume_granularity: files.resume_granularity };
     files.acquisitions = [paused];
-    vi.spyOn(nlpDependenciesApi, 'observe').mockResolvedValue(paused);
     workspace(() => Response.json(progress), { files: Promise.resolve(files) });
-    const resume = await screen.findByRole('button', { name: 'Resume download' });
+    const resume = await screen.findByRole('button', { name: 'Resume' });
     resume.focus();
     expect(document.activeElement).toBe(resume);
     const access = vi.mocked(reportHooks.useRecurringAccess);
     access.mockReturnValue({ ...access.mock.results[0].value, uncertain: true });
     act(() => { analyticsStore.setState(({ state }) => ({ state: { ...state } })); });
-    await screen.findByRole('button', { name: 'Try again' });
-    expect(screen.queryByText(/Resume download/)).toBeNull();
+    await screen.findByText('Waiting for report access…');
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
     expect(document.querySelector('.recurring-progress footer')?.textContent).toBe('');
     expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Recurring mentions' }));
   });
@@ -731,25 +759,26 @@ describe('recurring mentions workspace', () => {
     let failed = status === 503;
     vi.stubGlobal('fetch', vi.fn(async input => {
       if (String(input).endsWith('/paid-insights')) return failed ? new Response(null, { status }) : Response.json(capability);
-      return input === progressPath ? Response.json(progress) : new Response(null, { status: 404 });
+      return new Response(null, { status: 404 });
     }));
-    vi.spyOn(nlpDependenciesApi, 'get').mockReturnValue(new Promise(() => {}));
     window.history.replaceState(null, '', '/analytics#recurring-report');
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
     const tab = await screen.findByRole('tab', { name: 'Recurring mentions', selected: true });
     if (failed) {
-      const retry = screen.getByRole('button', { name: 'Try again' });
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(screen.getByText('Waiting for report access…')).toBeTruthy();
+      tab.focus();
       failed = false;
-      retry.focus();
-      fireEvent.click(retry);
-      await until(() => expect(retry.isConnected).toBe(false));
+      fireEvent.focus(window);
+      await until(() => expect(screen.queryByText('Waiting for report access…')).toBeNull());
       expect(document.activeElement).toBe(tab);
     } else {
       failed = true;
       fireEvent.focus(window);
       await settle();
-      expect(tab.isConnected).toBe(false);
+      expect(screen.getByRole('tab', { name: 'Recurring mentions', selected: true })).toHaveProperty('disabled', false);
       expect(screen.queryByText('Try again')).toBeNull();
+      expect(screen.getByText('Reports aren’t enabled for this account on this computer.')).toBeTruthy();
     }
   });
 
@@ -767,12 +796,10 @@ describe('recurring mentions workspace', () => {
         if (checks === 2) throw new Error('Temporary interruption');
         return Response.json({ ...capability, can_process: checks < 4 });
       }
-      if (input === progressPath) return Response.json(progress);
       if (String(input).includes('row_limit=')) return Response.json(reportFixture({ baseline, subjectId: null,
         normalization: null, rowCursor: null, evidenceCursor: null, limit: 20 }));
       return new Response(null, { status: 404 });
     }));
-    vi.spyOn(nlpDependenciesApi, 'get').mockReturnValue(new Promise(() => {}));
     window.history.replaceState(null, '', '/analytics#recurring-report');
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
     await until(() => expect(screen.getByRole('button', { name: 'Open report so far' })).toBeTruthy());
@@ -785,12 +812,90 @@ describe('recurring mentions workspace', () => {
     expect(saved.isConnected).toBe(true);
     expect(document.activeElement).toBe(saved);
     expect(controls()).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    fireEvent.focus(window);
     await until(() => expect(controls()).toBeTruthy());
     expect(saved.isConnected).toBe(true);
     fireEvent.focus(window);
     await until(() => expect(saved.isConnected).toBe(false));
     expect(checks).toBe(4);
+  });
+
+  it('keeps overview actions closed on an unknown access check', async () => {
+    bridgeTransportStore.bindAccount(findingsAccount);
+    bridgeTransportStore.acceptSession({ creator_account_id: findingsAccount, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    useUserStore.getState().actions.setUserRole('creator-ceo');
+    const fetcher = vi.fn(async () => new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetcher);
+    render(<ThemeProvider theme={theme}><MemoryRouter><ReportOverviewRow /></MemoryRouter></ThemeProvider>);
+    await settle();
+    expect(screen.queryByText(/check report access/)).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('checks a report again on a change notice and ignores it after unmount', async () => {
+    bridgeTransportStore.bindAccount(findingsAccount);
+    bridgeTransportStore.acceptSession({ creator_account_id: findingsAccount, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    useUserStore.getState().actions.setUserRole('creator-ceo');
+    const channels: { onmessage?: () => void }[] = [];
+    const close = vi.fn();
+    vi.stubGlobal('BroadcastChannel', class {
+      onmessage?: () => void;
+      constructor() { channels.push(this); }
+      close = close;
+    });
+    let grant = false;
+    const fetcher = vi.fn(async () => grant ? Response.json({ schema_version: 'paid-insights-pilot.v1', profile_sha256: profile,
+      can_process: true, can_preview: false, can_acquire_preview: false, can_purchase: false }) : new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetcher);
+    function Reader() {
+      const current = reportHooks.useRecurringAccess();
+      return <output>{current.access ? 'yes' : 'no'}</output>;
+    }
+    const view = render(<Reader />);
+    await settle();
+    expect(fetcher).toHaveBeenCalledOnce();
+    grant = true;
+    act(() => channels[0].onmessage?.());
+    await until(() => expect(screen.getByText('yes')).toBeTruthy());
+    view.unmount();
+    expect(close).toHaveBeenCalledOnce();
+    act(() => channels[0].onmessage?.());
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one access check, follows changes and repairs a missed withdrawal', async () => {
+    bridgeTransportStore.bindAccount(findingsAccount);
+    bridgeTransportStore.acceptSession({ creator_account_id: findingsAccount, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    useUserStore.getState().actions.setUserRole('creator-ceo');
+    const capability = { schema_version: 'paid-insights-pilot.v1', profile_sha256: profile, can_process: true,
+      can_preview: false, can_acquire_preview: false, can_purchase: false };
+    let grant = false;
+    const fetcher = vi.fn(async () => grant ? Response.json(capability) : new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetcher);
+    function Access() {
+      const current = reportHooks.useRecurringAccess();
+      return <output>{current.access ? 'yes' : 'no'}</output>;
+    }
+    const view = render(<><Access /><Access /></>);
+    await settle();
+    expect(fetcher).toHaveBeenCalledOnce();
+    grant = true;
+    fireEvent.focus(window);
+    await until(() => expect(screen.getAllByText('yes')).toHaveLength(2));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    grant = false;
+    act(() => bridgeTransportStore.setCompanion({ creator_account_id: findingsAccount, revision: 1,
+      changed_at: new Date().toISOString() }));
+    await until(() => expect(screen.getAllByText('no')).toHaveLength(2));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    view.unmount();
+    fireEvent.focus(window);
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
   it('reads report access again on return and stops listening on unmount', async () => {
@@ -885,61 +990,31 @@ describe('recurring mentions workspace', () => {
     expect(getComputedStyle(x.root()).visibility).toBe('visible');
   });
 
-  it('retries failed first reads after one second and shows no error before the third', async () => {
+  it('shows a missing sample and recovers on the next frame without polling', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const failures = [503, 503];
-    const x = workspace(() => failures.length ? new Response(null, { status: failures.shift() }) : Response.json(progress));
-    let errorShown = false;
-    const watch = new MutationObserver(() => {
-      if (document.body.textContent?.includes('Couldn’t check progress. The app keeps trying.')) errorShown = true;
-    });
-    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
-    try {
-      await until(() => expect(x.reads()).toBe(1));
-      for (const reads of [2, 3]) {
-        await act(() => vi.advanceTimersByTimeAsync(999));
-        expect(x.reads()).toBe(reads - 1);
-        await act(() => vi.advanceTimersByTimeAsync(1));
-        expect(x.reads()).toBe(reads);
-      }
-      await until(() => expect(screen.getByRole('region', { name: 'Making your full report' })).toBeTruthy());
-      // With the files ready, the card would name a failed read.
-      expect(within(screen.getByRole('list', { name: 'Progress' })).getByText('Ready')).toBeTruthy();
-    } finally {
-      watch.disconnect();
-    }
-    expect(errorShown).toBe(false);
-    expect(screen.queryAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(0);
-  });
-
-  it('shows the error state after the third failed read and then reads at the normal interval', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const x = workspace(() => new Response(null, { status: 503 }));
-    await until(() => expect(x.reads()).toBe(1));
-    for (const reads of [2, 3]) {
-      expect(screen.queryAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(0);
-      await act(() => vi.advanceTimersByTimeAsync(1000));
-      expect(x.reads()).toBe(reads);
-    }
-    await until(() => expect(screen.getAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(1));
+    let missing = true;
+    const x = workspace(() => missing ? new Response(null, { status: 503 }) : Response.json(progress));
+    await until(() => expect(screen.getAllByText(/check progress. The app keeps trying/)).toHaveLength(1));
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(7999));
-    expect(x.reads()).toBe(3);
-    await act(() => vi.advanceTimersByTimeAsync(1));
-    expect(x.reads()).toBe(4);
+    await act(() => vi.advanceTimersByTimeAsync(30000));
+    expect(x.reads()).toBe(1);
+    missing = false;
+    act(() => websocketService.refreshReport());
+    await until(() => expect(screen.getByRole('region', { name: 'Making your full report' })).toBeTruthy());
+    expect(within(screen.getByRole('list', { name: 'Progress' })).getByText('Ready')).toBeTruthy();
+    expect(screen.queryByText(/check progress. The app keeps trying/)).toBeNull();
   });
 
   it('reads progress at once after an enrollment command changes the enrollment', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const x = await enrollable();
     await until(() => expect(screen.getByRole('region', { name: 'Saved recurring mentions' })).toBeTruthy());
-    await until(() => expect(screen.getByRole('button', { name: 'Review enablement' }).hasAttribute('disabled')).toBe(false));
-    fireEvent.click(screen.getByRole('button', { name: 'Review enablement' }));
+    await until(() => expect(screen.getByRole('button', { name: 'Turn on analysis' }).hasAttribute('disabled')).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Turn on analysis' }));
     await until(() => screen.getByRole('dialog', { name: 'Review processing change' }));
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Review processing change' }))
       .getByRole('button', { name: 'Confirm processing change' }));
     await until(() => screen.getByText('Enabled'));
-    // No timer has moved, so the 8-second poll can't have run.
     await settle();
     expect(x.reads()).toBe(2);
     await act(() => vi.advanceTimersByTimeAsync(1000));
@@ -968,7 +1043,7 @@ it('explains early quote timeouts without reporting a changed quote', async () =
   expect(client.evidence).toHaveBeenCalledTimes(2);
 });
 
-it('retries the first page on the next successful poll without duplicating successful reads', async () => {
+it('retries the first page on the next successful frame without duplicating successful reads', async () => {
   const hook = captureReport();
   const { client, fetcher } = open(progress);
   client.report.mockRejectedValueOnce(new Error('Unavailable'));
@@ -995,11 +1070,12 @@ it('recovers a stalled first page with a fresh deadline and cancels on teardown'
   expect(client.report).toHaveBeenCalledTimes(1);
   await act(async () => vi.advanceTimersByTimeAsync(1));
   expect(signals[0].aborted).toBe(true);
-  await act(async () => vi.advanceTimersByTimeAsync(3_000));
+  act(() => websocketService.refreshReport());
   await until(() => expect(signals).toHaveLength(2));
   expect(signals[1]).not.toBe(signals[0]);
   expect(signals[1].aborted).toBe(false);
   await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  act(() => websocketService.refreshReport());
   await until(() => expect(screen.getByRole('button', { name: /item.*2 fans/ })).toBeTruthy());
   expect(signals[1].aborted).toBe(true);
   expect(client.report).toHaveBeenCalledTimes(3);
@@ -1082,4 +1158,49 @@ it.each(['unavailable', 'pending', 'refused'])('removes the old phrase and quote
   await waitFor(() => expect(screen.queryByRole('blockquote')).toBeNull());
   expect(document.body.textContent).not.toContain(findingsSourceText);
   expect(screen.queryByText('“item”')).toBeNull();
+});
+
+it('replaces a report watch and stops delivery after close', async () => {
+  const x = open(progress, 'overview');
+  await screen.findByText('Making your full report');
+  x.fetcher.mockImplementation(async () => Response.json({ ...progress, mode: 'paused' }));
+  act(() => websocketService.refreshReport());
+  await screen.findByText('Report paused');
+  cleanup();
+  act(() => websocketService.refreshReport());
+  expect(x.fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('retires completion and open evidence on a Bridge invalidation with maintenance held', async () => {
+  const hook = captureReport();
+  const x = open({ ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id });
+  await screen.findByText('Your full report is ready.');
+  fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
+  await screen.findByRole('region', { name: 'Quotes for item' });
+  const reads = x.fetcher.mock.calls.length;
+  expect(watches.has('report.watch')).toBe(true);
+  act(() => watches.get('report.watch')!('invalidated', null));
+  await settle();
+  expect(x.fetcher).toHaveBeenCalledTimes(reads);
+  expect(hook.value?.complete).toBe(false);
+  expect(hook.value?.visibleKey).toBeNull();
+  expect(hook.value?.page).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Quotes for item' })).toBeNull();
+  expect(screen.queryByText('Your full report is ready.')).toBeNull();
+});
+
+it('delivers both subscriptions without a progress GET or a model status read', async () => {
+  const finite = vi.spyOn(nlpDependenciesApi, 'get');
+  workspace(() => Response.json(progress));
+  await screen.findByRole('region', { name: 'Making your full report' });
+  expect([...watches.keys()].sort()).toEqual(['model.watch', 'report.watch']);
+  const files = filesReady(profile);
+  files.acquisitions = [{ id: 'a'.repeat(32), kind: 'acquire', state: 'paused', verified_files: 1,
+    saved_bytes: 250_000_000, total_bytes: 2_000_000_000, profile_id: 'sample', profile_sha256: profile,
+    revision: '1', in_flight: false, resume_granularity: files.resume_granularity }];
+  act(() => watches.get('model.watch')!('current', files));
+  const card = await screen.findByRole('region', { name: 'Download paused' });
+  expect(within(card).getByText('250 MB of 2 GB saved')).toBeTruthy();
+  expect(finite).not.toHaveBeenCalled();
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/recurring-views/progress'))).toBe(false);
 });

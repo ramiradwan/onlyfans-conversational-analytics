@@ -19,7 +19,7 @@ import {
   styled,
   Typography,
 } from '@mui/material';
-import { useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import {
   filterConversations,
@@ -29,8 +29,10 @@ import {
 } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
 import { useStartupMessage } from '../../hooks/useStartupMessage';
-import type { ConversationRecord } from '../../protocol';
-import { conversationLatestMessage } from '../../store/transportStore';
+import type { ConversationRecord, InboxResult, StateSnapshotPayload } from '../../protocol';
+import { currentBinding } from '../../services/startupReadiness';
+import { websocketService } from '../../services/websocketService';
+import { bridgeTransportStore, conversationLatestMessage, KEPT_MESSAGES_LIMIT_MS } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { BoundedSummary, ReservedValue } from '../ui/ReservedRegion';
@@ -131,6 +133,8 @@ const QUIET_ROWS = [
 ] as const;
 
 interface ChatListPaneProps {
+  window?: StateSnapshotPayload['window'];
+  verified?: boolean;
   conversations: readonly ConversationRecord[];
   isLoading: boolean;
   onSelectConversation(conversationId: string): void;
@@ -138,6 +142,8 @@ interface ChatListPaneProps {
 }
 
 export function ChatListPane({
+  window: inbox,
+  verified,
   conversations,
   isLoading,
   onSelectConversation,
@@ -146,18 +152,76 @@ export function ChatListPane({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ConversationFilter>('all');
 
+  const scroll = useRef<HTMLDivElement>(null);
+  const total = inbox?.total ?? conversations.length;
   const unreadTotal = useMemo(
-    () => conversations.filter((conversation) => conversation.unread_count > 0).length,
-    [conversations],
-  );
-  const filteredConversations = useMemo(
-    () => filterConversations(conversations, { query, filter }),
-    [conversations, query, filter],
+    () => inbox?.unread ?? conversations.filter((conversation) => conversation.unread_count > 0).length,
+    [conversations, inbox],
   );
   const hideCounts = Boolean(useStartupMessage('inbox'));
   const hasActiveFilters = query.trim().length > 0 || filter !== 'all';
-
+  const remote = Boolean(currentBinding() && hasActiveFilters);
+  const { session, dataRevision } = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
+  const [pages, setPages] = useState<string[]>([]);
+  const after = pages.at(-1) ?? null;
+  const [answer, setAnswer] = useState<{ key: string; value: InboxResult }>();
+  const key = JSON.stringify([query, filter, after]);
+  const result = remote && answer?.key === key ? answer.value : null;
+  const limit = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => {
+    // An answer stays through a drop and a refresh. It goes with an emptied view, or at the limit after new data.
+    if (!remote || dataRevision === undefined) { setAnswer(undefined); return; }
+    if (!session) return;
+    let active = true;
+    limit.current ??= setTimeout(() => setAnswer(undefined), KEPT_MESSAGES_LIMIT_MS);
+    websocketService.search(query, filter === 'unread', after, value => {
+      if (!active) return;
+      clearTimeout(limit.current);
+      limit.current = undefined;
+      if (after && !value.items.length && value.total) setPages(current => current.slice(0, -1));
+      else setAnswer({ key, value });
+    });
+    return () => { active = false; };
+  }, [after, dataRevision, filter, key, query, remote, session]);
+  useEffect(() => {
+    if (remote) return () => websocketService.search(null, false, null);
+  }, [remote]);
+  const filteredConversations = useMemo(
+    () => remote ? result?.items ?? [] : filterConversations(conversations, { query, filter }),
+    [conversations, query, filter, remote, result],
+  );
+  const moving = useRef<string | null>(null);
+  // An empty later page moves to an earlier one by itself.
+  const vacant = Boolean(inbox && inbox.start !== '00' && !conversations.length);
+  const pinned = useRef(false);
+  const place = (start: string, pin = false) => {
+    pinned.current = pin;
+    websocketService.setInboxWindow({ start });
+  };
+  const follow = () => {
+    const pane = scroll.current;
+    if (!pane || !inbox || remote || moving.current !== null) return;
+    if (!pane.scrollTop) { if (pinned.current) place('00'); }
+    else if (!pinned.current && !inbox.previous && inbox.rank) place(inbox.rank, true);
+  };
+  useLayoutEffect(() => {
+    // An earlier window can arrive before the requested page.
+    if (moving.current !== null && inbox?.start === moving.current) {
+      moving.current = null;
+      if (scroll.current) scroll.current.scrollTop = 0;
+    }
+    // No window answers a request made before the view was emptied.
+    if (!inbox) moving.current = null;
+    if (vacant && moving.current === null) move(inbox?.previous ?? '00');
+    follow();
+  });
+  useEffect(() => () => { clearTimeout(limit.current); if (pinned.current) place('00'); }, []);
+  function move(start: string) {
+    moving.current = start;
+    place(start);
+  }
   const clearFilters = () => {
+    setPages([]);
     setQuery('');
     setFilter('all');
   };
@@ -174,22 +238,22 @@ export function ChatListPane({
             variant="caption"
             sx={{ visibility: hideCounts ? 'hidden' : undefined, color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}
           >
-            {isLoading ? null : hasActiveFilters ? (
-              `${filteredConversations.length} of ${conversations.length}`
+            {isLoading ? null : remote && !result ? `— of ${total}` : hasActiveFilters ? (
+              `${result?.total ?? filteredConversations.length} of ${total}`
             ) : (
-              <ReservedValue id="chat-count" value={conversations.length} />
+              <ReservedValue id="chat-count" value={total || (verified ? 0 : null)} />
             )}
           </Typography>
         </Stack>
       </PaneHeader>
 
-      {!isLoading && conversations.length > 0 && (
+      {!isLoading && (conversations.length > 0 || vacant) && (
         <FilterBar>
           <SearchFieldBox>
             <SearchRoundedIcon sx={{ fontSize: 18, flexShrink: 0 }} aria-hidden="true" />
             <InputBase
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => { setPages([]); setQuery(event.target.value); }}
               placeholder="Search fans or messages"
               inputProps={{ 'aria-label': 'Search conversations' }}
               sx={{
@@ -206,7 +270,7 @@ export function ChatListPane({
               <IconButton
                 size="small"
                 aria-label="Clear search"
-                onClick={() => setQuery('')}
+                onClick={() => { setPages([]); setQuery(''); }}
                 sx={{ p: 0.25 }}
               >
                 <CloseRoundedIcon sx={{ fontSize: 16 }} />
@@ -220,7 +284,7 @@ export function ChatListPane({
             value={filter}
             aria-label="Filter conversations"
             onChange={(_, next: ConversationFilter | null) => {
-              if (next !== null) setFilter(next);
+              if (next !== null) { setPages([]); setFilter(next); }
             }}
             sx={{
               '& .MuiToggleButton-root': {
@@ -230,17 +294,17 @@ export function ChatListPane({
             }}
           >
             <ToggleButton disableRipple value="all">
-              All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({conversations.length})</span>
+              All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({total})</span>
             </ToggleButton>
             <ToggleButton disableRipple value="unread">
-              Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal})</span>
+              Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal || (verified ? 0 : '—')})</span>
             </ToggleButton>
           </ToggleButtonGroup>
         </FilterBar>
       )}
 
-      <ScrollArea data-region-content data-reading-viewport>
-        {isLoading ? (
+      <ScrollArea data-region-content data-reading-viewport ref={scroll} onScroll={follow}>
+        {isLoading || vacant && !remote ? (
           <Box role="status" aria-live="polite" aria-label="Loading conversations">
             {QUIET_ROWS.map((row, index) => (
               <Stack
@@ -268,12 +332,14 @@ export function ChatListPane({
               </Stack>
             ))}
           </Box>
-        ) : conversations.length === 0 ? (
+        ) : conversations.length === 0 && !vacant ? (
           <EmptyState>
             <Typography component="p" variant="body1">
               No conversations to show
             </Typography>
           </EmptyState>
+        ) : remote && !result ? (
+          <Typography role="status" sx={{ p: 2 }}>Searching…</Typography>
         ) : filteredConversations.length === 0 ? (
           <EmptyState>
             <Typography component="p" variant="body2" sx={{ color: 'text.primary', fontWeight: 500 }}>
@@ -366,6 +432,14 @@ export function ChatListPane({
                 </ListItem>
               );
             })}
+            {!remote && inbox && (inbox.previous || inbox.next) && <ListItem>
+              <Button aria-label="Previous conversations" disabled={!inbox.previous} onClick={() => move(inbox.previous!)}>Previous</Button>
+              <Button aria-label="Next conversations" disabled={!inbox.next} onClick={() => move(inbox.next!)}>Next</Button>
+            </ListItem>}
+            {result && (pages.length > 0 || result.more) && <ListItem>
+              <Button disabled={!pages.length} onClick={() => setPages(pages.slice(0, -1))}>Previous results</Button>
+              <Button disabled={!result.more} onClick={() => setPages([...pages, result.items.at(-1)!.conversation_id])}>Next results</Button>
+            </ListItem>}
           </List>
         )}
       </ScrollArea>

@@ -25,13 +25,15 @@ export type AgentSummary = Pick<
 
 export type ExtensionConnection =
   | 'connected'
+  | 'unknown'
   | 'offline'
   | 'not_responding'
   | 'applying_settings'
   | 'settings_problem';
 
 export function extensionConnection(agent: AgentSummary | null): ExtensionConnection {
-  if (agent === null || agent.status === 'disconnected') return 'offline';
+  if (agent === null) return 'unknown';
+  if (agent.status === 'disconnected') return 'offline';
   if (agent.status === 'stale') return 'not_responding';
   if (!isConfigurationAligned(agent)) return 'applying_settings';
   return agent.degraded_reason ? 'settings_problem' : 'connected';
@@ -43,7 +45,7 @@ export interface StatusMessage {
   title: string;
 }
 
-const EXTENSION_ISSUES: Record<Exclude<ExtensionConnection, 'connected'>, StatusMessage> = {
+const EXTENSION_ISSUES: Record<Exclude<ExtensionConnection, 'connected' | 'unknown'>, StatusMessage> = {
   offline: {
     title: 'Connection interrupted',
     detail: 'New messages cannot reach this app while the extension is disconnected.',
@@ -67,15 +69,17 @@ const EXTENSION_ISSUES: Record<Exclude<ExtensionConnection, 'connected'>, Status
 };
 
 export function extensionIssue(connection: ExtensionConnection): StatusMessage | null {
-  return connection === 'connected' ? null : EXTENSION_ISSUES[connection];
+  return connection === 'connected' || connection === 'unknown' ? null : EXTENSION_ISSUES[connection];
 }
 
-export const EXTENSION_LABELS = ['Connected', 'Not connected', 'Not responding', 'Applying settings', 'Needs attention'] as const;
+export const EXTENSION_LABELS = ['Connected', 'Catching up', 'Reconnecting…', 'Checking…', 'Not connected', 'Not responding', 'Applying settings', 'Needs attention'] as const;
 
 export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSION_LABELS)[number] {
   switch (connection) {
     case 'connected':
       return 'Connected';
+    case 'unknown':
+      return 'Checking…';
     case 'offline':
       return 'Not connected';
     case 'not_responding':
@@ -87,11 +91,18 @@ export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSI
   }
 }
 
+export function browserSummary(connection: ExtensionConnection, browser: AgentStatePayload['browser'], current = true) {
+  if (connection !== 'connected') return extensionLabel(connection);
+  if (!browser) return 'Checking…';
+  if (browser.legal_review_required || browser.site_access !== 'granted') return 'Needs attention';
+  return browser.capture === 'paused' ? 'Paused' : browser.capture === 'off' ? 'Off' : current ? 'Connected' : 'Catching up';
+}
+
 export const SOFTWARE_UPDATE_REQUIRED_TEXT = 'Update Conversation Analytics to continue.';
 
 export function protocolErrorText(error: Pick<ProtocolErrorPayload, 'code' | 'fatal'>): string {
   const classification = recoveryClass(protocolRecovery, error.code);
-  if (classification === 'authentication_required') return 'Your session ended. Sign in to continue.';
+  if (classification === 'authentication_required') return 'You were signed out.';
   if (classification === 'version_incompatible') return 'The app and this page use different versions.';
   return error.fatal
     ? 'The app couldn’t continue the connection.'

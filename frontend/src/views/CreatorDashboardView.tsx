@@ -17,6 +17,7 @@ import { ReportOverviewRow } from '../components/dashboard/ReportOverviewRow';
 import { MessageHistoryControls } from '../components/MessageHistoryControls';
 import { DashboardConnection, OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
+import { ConnectionLine } from '../components/ui/ConnectionLine';
 import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } from '../components/ui/OnboardingCard';
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
 import { StartupStatus } from '../components/ui/StartupStatus';
@@ -38,7 +39,6 @@ import {
 } from '../store/transportStore';
 import { componentTokens, effectTokens } from '../theme/generated/tokens';
 import { surfaceArrival } from '../theme/presentationMotion';
-import { createConnectionGrace, type ConnectionPhase } from '../utils/connectionGrace';
 import {
   coverageProgressLabel,
   coverageProgressPercent,
@@ -47,6 +47,7 @@ import {
   humanizeProjectionReason,
   isConfigurationAligned,
   isFullyCurrent,
+  messagesCurrent,
   summarizeMetricEvidence,
   type DataReadiness,
   type MetricEvidence,
@@ -122,7 +123,6 @@ type DashboardIssue = StatusMessage & { updatesStopped?: boolean };
 function getIssue(
   state: ReturnType<CreatorDashboardStore['getState']>,
   hasDisplayedNumbers: boolean,
-  connectionPhase: ConnectionPhase,
   softwareUpdateRequired: boolean,
 ): DashboardIssue | null {
   const protocolError = state.protocolError;
@@ -144,15 +144,6 @@ function getIssue(
       updatesStopped: protocolError.fatal,
     };
   }
-  if (state.viewRevision !== null && connectionPhase === 'interrupted') {
-    if (state.connection === 'reconnecting' || state.connection === 'handshaking') return {
-      title: 'Reconnecting to the app…', detail: '', severity: 'info',
-    };
-    if (state.connection === 'disconnected' || state.connection === 'error') return {
-      title: hasDisplayedNumbers ? 'Can’t connect right now. Showing your saved counts.' : 'Dashboard connection interrupted',
-      detail: '', severity: hasDisplayedNumbers ? 'warning' : 'error', updatesStopped: true,
-    };
-  }
   if (state.readModelState === 'resyncing') {
     return {
       detail: hasDisplayedNumbers ? 'Showing your last numbers.' : '',
@@ -165,16 +156,6 @@ function getIssue(
       detail: '', severity: 'warning', updatesStopped: true,
       title: hasDisplayedNumbers ? 'Couldn’t check the latest update. Showing your saved counts.'
         : state.viewRevision === null ? 'Numbers unavailable' : 'Updates unavailable',
-    };
-  }
-  if (
-    state.viewRevision === null &&
-    (state.connection === 'disconnected' || state.connection === 'error')
-  ) {
-    return {
-      detail: '',
-      severity: 'error',
-      title: 'Dashboard connection interrupted',
     };
   }
   if (state.system?.readiness === 'unavailable') {
@@ -346,9 +327,10 @@ function NumbersBasis({
   );
 }
 
-function PausedCollection({ api, canReview, current }: {
+function PausedCollection({ api, canReview, current, compact }: {
   api: BrowserControlApi;
   canReview: boolean;
+  compact: boolean;
   current: () => boolean;
 }) {
   const operation = useRef<AbortController | null>(null);
@@ -375,6 +357,9 @@ function PausedCollection({ api, canReview, current }: {
     }
   }
 
+  if (compact) return feedback || !canReview
+    ? <Box role="status" sx={{ py: 0.75 }}>{feedback ?? 'Resume in the extension.'}</Box>
+    : <Button size="small" aria-disabled={opening || undefined} onClick={() => void review()}>Review in browser</Button>;
   return <Box sx={{ maxWidth: 760 }}>
     <OnboardingCard title="Paused by you" body="New messages aren’t being collected." spot={<OnboardingSpot icon="pause" />}
       actions={canReview && <OnboardingAction><Button aria-disabled={opening || undefined} aria-busy={opening || undefined}
@@ -399,14 +384,8 @@ export default function CreatorDashboardView({
     : analysis.value.commercial_authority === 'active' && analysis.value.analysis_admission === 'admitted';
   const startup = useStartupMessage('inbox');
   const hasSnapshot = state.viewRevision !== null;
-  const [grace] = useState(createConnectionGrace);
-  const connectionPhase = useSyncExternalStore(grace.subscribe, grace.getSnapshot);
-  const interrupted = hasSnapshot && (state.connection === 'disconnected' || state.connection === 'error'
-    || state.connection === 'reconnecting' || state.connection === 'handshaking');
-  useEffect(() => () => grace.dispose(), [grace, state.creatorAccountId]);
-  useEffect(() => { grace.observe(!interrupted, interrupted); }, [grace, interrupted, state.creatorAccountId]);
-
   const readiness: DataReadiness = {
+    verified: messagesCurrent(state),
     coverage: state.coverage,
     projection: state.projection,
     liveFreshness: state.liveFreshness,
@@ -424,7 +403,7 @@ export default function CreatorDashboardView({
   const format = (metric: AnalyticsMetric | null | undefined) =>
     formatAdditiveMetric(metric, readiness, (value) => Number(value) > 9_999_999 ? '10M+' : NUMBER_FORMAT.format(value)).replace(/\+\+$/, '+');
   const agent = state.agent as BridgeTransportState['agent'];
-  const connection = extensionConnection(agent);
+  const connection = extensionConnection(state.connection === 'connected' && agent?.creator_account_id === state.creatorAccountId ? agent : null);
   const browser = connection === 'connected' && state.connection === 'connected'
     && agent?.creator_account_id === state.creatorAccountId ? agent?.browser ?? null : null;
   const collectionOn = browser?.capture === 'active' && browser.site_access === 'granted' && !browser.legal_review_required;
@@ -440,10 +419,15 @@ export default function CreatorDashboardView({
   const canShowCollection = collection.current && !activationInProgress && state.creatorAccountId && browser
     && (collection.reviewNeeded || collection.paused) && (collection.actionable || fullAnalyticsReady === true)
     ? state.creatorAccountId : null;
+  const visibleMetrics = metrics.filter(metric => metric?.value !== null && metric?.value !== undefined
+    && metric.projection_revision === readiness.projection.projected_revision
+    && readiness.projection.status === 'current');
+  const hasActivity = state.conversations.length > 0 || visibleMetrics.some(metric => typeof metric?.value === 'number' && metric.value > 0);
+  const compact = hasActivity && fullAnalyticsReady === true && !browser?.legal_review_required && browser?.site_access === 'granted';
   const collectionReview = canShowCollection ? collection.paused
-    ? <PausedCollection key={canShowCollection} api={browserApi} canReview={collection.canResume}
+    ? <PausedCollection compact={compact} key={canShowCollection} api={browserApi} canReview={collection.canResume}
       current={() => store.getState() === state && onboardingApi.getState() === desktop} />
-    : <BrowserExtensionControls key={canShowCollection} browser={browser} api={browserApi}
+    : <BrowserExtensionControls compact={compact} key={canShowCollection} browser={browser} api={browserApi}
       onboarding={onboardingApi} connection={connection} canManage={canManageHistorySync}
       continuationCreatorId={canShowCollection} /> : null;
   const fullIntent = canManageHistorySync ? selectFullPresentationIntent(desktop, state.creatorAccountId, browser) : undefined;
@@ -451,16 +435,12 @@ export default function CreatorDashboardView({
     && desktop.snapshot.allowed_actions.includes('activation.review');
   const showCommercial = fullAnalyticsReady !== true && (connection === 'connected' || activationAdmitted || activationInProgress);
   const showSetup = !collectionReview && hasSnapshot && state.creatorAccountId && fullAnalyticsReady !== undefined
-    && (connection !== 'connected' || fullAnalyticsReady !== true);
+    && (connection !== 'connected' && connection !== 'unknown' || fullAnalyticsReady !== true);
 
   const historyScope = fullAnalyticsReady === true && analysis.availability === 'current'
     && canManageHistorySync && state.creatorAccountId && collectionOn
     && desktop.snapshot?.journey_id && desktop.snapshot.generation
     ? JSON.stringify([state.creatorAccountId, desktop.snapshot.journey_id]) : null;
-  const visibleMetrics = metrics.filter(metric => metric?.value !== null && metric?.value !== undefined
-    && metric.projection_revision === readiness.projection.projected_revision
-    && readiness.projection.status === 'current');
-  const hasActivity = state.conversations.length > 0 || visibleMetrics.some(metric => typeof metric?.value === 'number' && metric.value > 0);
   const historyEligible = historyScope !== null && !collectionReview && !hasActivity
     && state.coverage.status !== 'complete';
   const historyPrompt = historyEligible && state.creatorAccountId
@@ -472,28 +452,31 @@ export default function CreatorDashboardView({
   const progress = hasSnapshot ? historyProgress(state.coverage) : null;
   const allZero = !hasActivity && visibleMetrics.length === metrics.length && visibleMetrics.every(metric => metric?.value === 0);
   const issue = getIssue(state, hasSnapshot && !allZero && visibleMetrics.length > 0,
-    connectionPhase, browser?.history_error_code === 'software_update_required');
+    browser?.history_error_code === 'software_update_required');
   const currentEmpty = hasSnapshot && !hasActivity && issue === null && collectionOn
     && fullAnalyticsReady === true && analysis.availability === 'current' && state.readModelState === 'realtime';
-  const completeEmpty = currentEmpty && allZero && isFullyCurrent(readiness) && split?.sample?.count === 0
+  const emptySample = hasSnapshot && allZero && state.coverage.status === 'complete' && fullAnalyticsReady === true && split?.sample?.count === 0
     && metrics.every(metric => metric?.basis === 'complete' && metric.sample_size === 0 && metric.as_of === split.sample?.asOf);
+  const completeEmpty = currentEmpty && emptySample && isFullyCurrent(readiness);
+  const unverifiedEmpty = emptySample && !completeEmpty && !showSetup && !collectionReview;
   const waitingForMessages = currentEmpty && setupIncomplete(state.coverage)
     && (allZero || state.projection.canonical_revision === 0);
-  const connectionSummary = <DashboardConnection browser={browser} connection={connection}
-    desktopConnected={state.connection === 'connected'} canViewSettings={canViewSettings} />;
-  const hideEmptyOverview = completeEmpty || waitingForMessages || !hasActivity && (collectionReview !== null || Boolean(showSetup && !showCommercial));
+  const hideEmptyOverview = unverifiedEmpty || completeEmpty || waitingForMessages || !hasActivity && (collectionReview !== null || Boolean(showSetup && !showCommercial));
   const overviewLoading = !hasSnapshot || allZero;
   const showActivation = showCommercial && (showSetup
     || collectionReview && activationAdmitted && !desktop.pending && !collection.reviewOperation);
-  const continuation = collectionReview || showActivation ? <Stack spacing={1}>
-    {collectionReview}
+  const connectionSummary = <DashboardConnection browser={browser} connection={connection}
+    current={Boolean(readiness.verified)} action={compact ? collectionReview : null}
+    desktopConnected={state.connection === 'connected'} canViewSettings={canViewSettings && !collectionReview} />;
+  const continuation = (!compact && collectionReview) || showActivation ? <Stack spacing={1}>
+    {!compact && collectionReview}
     {showActivation && <CommercialActivationControls api={activationApi} onboarding={onboardingApi} creatorAccountId={state.creatorAccountId}
       presentationIntent={fullIntent} dashboard />}
-  </Stack> : historyPrompt ?? (showSetup ? <SetupPrompt title="Set up your browser to see your message counts" compact />
-    : completeEmpty || waitingForMessages ? <OnboardingEmptyActivity waitingForMessages={waitingForMessages} collectionOn={collectionOn} />
+  </Stack> : historyPrompt ?? (hasActivity ? null : showSetup ? <SetupPrompt title="Set up your browser to see your message counts" compact />
+    : completeEmpty || unverifiedEmpty || waitingForMessages ? <OnboardingEmptyActivity unverified={unverifiedEmpty} waitingForMessages={waitingForMessages} collectionOn={collectionOn} />
       : hasSnapshot && fullAnalyticsReady === true ? connectionSummary : null);
   const opening = !startup && !state.creatorAccountId && !hasSnapshot && issue === null;
-  const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped);
+  const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped || state.connection === 'disconnected');
   const obscured = startup && hasSnapshot ? { visibility: 'hidden', '& *': { visibility: 'hidden' } } : undefined;
   const showOverview = (!startup || hasSnapshot) && !opening && !hideEmptyOverview;
   const showBasis = !overviewLoading && !hideEmptyOverview && evidence !== null;
@@ -507,16 +490,20 @@ export default function CreatorDashboardView({
     <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3 }}>
       <Stack data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
+        <ConnectionLine />
+        <Box data-reserved-region="dashboard-connection" sx={obscured} data-dashboard-section={String(hasActivity)}>
+          {hasActivity && connectionSummary}
+        </Box>
         <Box data-reserved-region="dashboard-overview" sx={{ position: 'relative' }} data-dashboard-section={`${showOverview}:${Boolean(progress)}`}>
           {startup && <StartupStatus message={startup} sx={{ pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 }} />}
-          {showOverview && <Box sx={obscured} data-region-content style={{ paddingBlockStart: 20 }}>
+          {showOverview && <Box data-region-content sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
               messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}
         </Box>
         <Box data-reserved-region="dashboard-basis" sx={obscured} data-dashboard-section={String(showBasis)}>
-          {showBasis && <Box data-region-content style={{ paddingBlockStart: 20 }}>
+          {showBasis && <Box data-region-content sx={{ pt: { xs: 1.5, sm: 2.5 } }}>
             <NumbersBasis evidence={evidence} messagesCounted={visibleMetrics.includes(analytics?.total_messages)
               ? analytics?.total_messages?.sample_size ?? null : null} sample={split?.sample ?? null} updatesStopped={updatesStopped} />
           </Box>}
@@ -528,7 +515,7 @@ export default function CreatorDashboardView({
               '& > circle': { animation: 'onboarding-pending 1s linear infinite', transformOrigin: 'center' },
               '@media (prefers-reduced-motion: reduce)': { '& > circle': { animation: 'none' } },
             } }}>
-          {issue && (!startup || hasSnapshot) && <Box data-region-content role="alert" style={{ paddingBlockStart: 20 }}>
+          {issue && (!startup || hasSnapshot) && <Box data-region-content role="alert" sx={{ pt: { xs: 1.5, sm: 2.5 } }}>
             <OnboardingStatus tone={ISSUE_TONE[issue.severity]} live={false}>
               {[issue.title, issue.detail].filter(Boolean).join('. ')}
             </OnboardingStatus>

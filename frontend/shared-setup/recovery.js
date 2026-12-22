@@ -172,6 +172,9 @@ export const firstResultRecovery = Object.freeze({
   waiting_for_messages: 'insufficient_evidence',
 });
 export const findingsRecovery = Object.freeze({
+  report_publication_changed: 'operation_pending',
+  report_selection_changed: 'operation_pending',
+  report_canonical_changed: 'operation_pending',
   analytics_projection_building: 'operation_pending',
   analytics_projection_unavailable: 'owner_unavailable',
   analytics_projection_error: 'invariant_failed',

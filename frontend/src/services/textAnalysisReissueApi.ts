@@ -1,3 +1,4 @@
+import { scoped } from './startupReadiness';
 export type ReissueState = 'prepared' | 'awaiting_authorization' | 'authorized' | 'adopted' | 'expired';
 export interface ReissueStatus { flow_id: string; state: ReissueState; navigation_available: boolean }
 export interface ReissueStatusView { current: ReissueStatus | null }
@@ -57,7 +58,7 @@ async function openNativeEntry(entryCode: string) {
 export function createTextAnalysisReissueApi(options: {
   fetcher?: typeof fetch; csrf?: () => string | null | Promise<string | null>; openEntry?: (entryCode: string) => Promise<void>;
 } = {}): TextAnalysisReissueApi {
-  const fetcher = options.fetcher ?? ((...args) => globalThis.fetch(...args));
+  const fetcher = scoped(options.fetcher ?? ((...args) => globalThis.fetch(...args)));
   const csrf = options.csrf ?? (() => globalThis.document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? null);
   const endpoint = '/api/v1/nlp/license-reissue';
   async function request(method: 'GET' | 'POST', suffix: string, signal?: AbortSignal) {

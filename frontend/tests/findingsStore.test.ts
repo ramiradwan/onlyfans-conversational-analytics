@@ -318,3 +318,20 @@ it('removes a quote whose report is no longer available during expansion', async
   expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.',
     contextError: null, contextLoading: false });
 });
+
+it('retires the selected quote before the next findings publication read finishes', async () => {
+  const api = setup();
+  await ready();
+  const next = { ...context(), publications: { metrics: 'one', findings: 'one' } };
+  store.actions.setContext(baseline, next, 'all');
+  await ready();
+  const reference = store.getState().result!.evidence_page.items[1].reference;
+  await store.actions.openSource(reference);
+  store.actions.setContext(baseline, { ...next, publications: { metrics: 'two', findings: 'one' } }, 'all');
+  expect(store.getState().source).toBeTruthy();
+  const reads = vi.mocked(api.read).mock.calls.length;
+  store.actions.setContext(baseline, { ...next, publications: { metrics: 'two', findings: 'two' } }, 'all');
+  expect(store.getState().source).toBeNull();
+  expect(store.getState().sourceContext).toBeNull();
+  expect(api.read).toHaveBeenCalledTimes(reads);
+});

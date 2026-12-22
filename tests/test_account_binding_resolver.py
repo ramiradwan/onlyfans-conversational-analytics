@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -322,6 +323,26 @@ def test_one_authorized_account_resolves_with_its_bundle_provenance(
         grant_reference_ids=tuple(sorted(binding.grant_reference_ids)),
     )
     assert eligible_accounts(store, now=INSTANT) == (resolved,)
+
+
+@pytest.mark.parametrize("module, reader, getter", [
+    ("app.transport.manager", "authorized_account_ids", "_authentication_store"),
+    ("app.transport.account_bound_manager", "authorized_platform_identities", "_identity_store"),
+])
+def test_the_transport_lists_accounts_on_one_connection(store, monkeypatch, module, reader, getter):
+    owner = importlib.import_module(module)
+    authorize(store, expires_at=INSTANT + timedelta(days=36500))
+    monkeypatch.setattr(owner, getter, lambda path: store)
+    connect, opened = store.database.connect, []
+    monkeypatch.setattr(store.database, "connect", lambda: opened.append(1) or connect())
+    assert set(getattr(owner, reader)()) == {ACCOUNT_A}
+    assert len(opened) == 1
+
+    def unreadable():
+        raise sqlite3.OperationalError("unavailable")
+
+    monkeypatch.setattr(store.database, "connect", unreadable)
+    assert not getattr(owner, reader)()
 
 
 def test_many_eligible_accounts_resolve_as_a_set(

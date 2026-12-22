@@ -26,7 +26,6 @@ import type {
   AnalyticsReadState,
   AnalyticsWindowSource,
 } from '../analytics';
-import { createRecurringMentionsClient } from '../analytics/recurringMentions';
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
 import { ConversationSubjectsPane, FanReportCard } from '../components/inbox/ConversationSubjectsPane';
@@ -34,8 +33,10 @@ import { getConversationTitle, sortConversations } from '../components/inbox/inb
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import { useNarrowMasterDetail } from '../components/inbox/useNarrowMasterDetail';
 import { SetupPrompt } from '../components/SetupPrompt';
+import { useInterruption } from '../components/ui/ConnectionLine';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
 import { usePermissions } from '../hooks/usePermissions';
+import { useRecurringAccess } from '../hooks/useRecurringReport';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import {
   messageApi as defaultMessageApi,
@@ -44,6 +45,7 @@ import {
   type MessageApi,
 } from '../services/messageApi';
 import { quitAndOpen } from '../services/startupCopy';
+import { websocketService } from '../services/websocketService';
 import { useAnalyticsStore } from '../store/analyticsStore';
 import {
   bridgeTransportStore,
@@ -51,6 +53,7 @@ import {
   type BridgeTransportState,
 } from '../store/transportStore';
 import { effectTokens } from '../theme';
+import { messagesCurrent } from '../utils/dataReadiness';
 import {
   extensionConnection,
   protocolErrorText,
@@ -189,7 +192,7 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
     return {
       detail: state.conversations.length === 0 ? '' : 'Showing your last conversations.',
       severity: 'info',
-      title: 'Updates unavailable',
+      title: 'Catching up',
     };
   }
   return null;
@@ -201,6 +204,7 @@ type OperatorInboxState = Omit<
     | 'agent'
     | 'connection'
     | 'conversations'
+    | 'window'
     | 'coverage'
     | 'liveFreshness'
     | 'messagePages'
@@ -240,6 +244,7 @@ interface OperatorInboxStore {
   applyMessagePage: BridgeTransportStore['applyMessagePage'];
   failMessagePage: BridgeTransportStore['failMessagePage'];
   clearMessagePage: BridgeTransportStore['clearMessagePage'];
+  rememberMessage?: BridgeTransportStore['rememberMessage'];
   setActiveConversation?: BridgeTransportStore['setActiveConversation'];
 }
 
@@ -259,32 +264,18 @@ interface OperatorInboxViewProps {
   analyticsWindowSource?: AnalyticsWindowSource;
 }
 
-function useRecurringWorkspaceHint(account: string | null) {
-  const hintKey = account === null ? null : 'conversation-subjects-workspace-v1:' + account;
+function useRecurringWidth(account: string | null, available: boolean | undefined) {
+  const key = account && 'conversation-subjects-workspace-v1:' + account;
   const remembered = useMemo(() => {
-    if (hintKey === null) return false;
-    try {
-      return localStorage.getItem(hintKey) === 'true';
-    } catch { return false; }
-  }, [hintKey]);
-  const [checked, setChecked] = useState<{ key: string; available: boolean } | null>(null);
-
+    try { return Boolean(key && localStorage.getItem(key) === 'true'); }
+    catch { return false; }
+  }, [key]);
   useEffect(() => {
-    if (hintKey === null) return;
-    const controller = new AbortController();
-    const client = createRecurringMentionsClient();
-    void client.capability(controller.signal).then(access => {
-      if (controller.signal.aborted) return;
-      const available = access !== null;
-      try {
-        localStorage.setItem(hintKey, String(available));
-      } catch { /* The current inbox still uses the checked result. */ }
-      setChecked({ key: hintKey, available });
-    }).catch(() => undefined);
-    return () => controller.abort();
-  }, [hintKey]);
-
-  return checked && checked.key === hintKey ? checked.available : remembered;
+    if (key && available !== undefined) {
+      try { localStorage.setItem(key, String(available)); } catch { /* Optional width preference. */ }
+    }
+  }, [key, available]);
+  return available ?? remembered;
 }
 
 export default function OperatorInboxView(props: OperatorInboxViewProps) {
@@ -323,23 +314,33 @@ function Inbox({
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
   const account = state.creatorAccountId ?? null;
   const { canViewAnalytics } = usePermissions();
-  const workspaceHint = useRecurringWorkspaceHint(canViewAnalytics && workspaceOverride === undefined ? account : null);
-  const recurringWorkspace = canViewAnalytics && (workspaceOverride ?? workspaceHint);
+  const checkWorkspace = canViewAnalytics && workspaceOverride === undefined;
+  const { access, pending, uncertain } = useRecurringAccess(store, checkWorkspace);
+  const width = useRecurringWidth(checkWorkspace ? account : null, pending || uncertain ? undefined : Boolean(access));
+  const recurringWorkspace = canViewAnalytics && (workspaceOverride ?? (Boolean(access) && !uncertain));
+  const reserve = canViewAnalytics && (workspaceOverride ?? width);
   const publication = useAnalyticsStore(analytics => analytics.publication);
   const publicationStatus = useAnalyticsStore(analytics => analytics.publicationStatus);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const conversations = useMemo(
-    () => sortConversations(state.conversations),
-    [state.conversations],
+    () => state.window ? state.conversations : sortConversations(state.conversations),
+    [state.conversations, state.window],
   );
-  const explicitSelection = conversations.find(
-    (conversation) => conversation.conversation_id === (requestedConversationId ?? selectedConversationId),
-  );
+  const selected = requestedConversationId ?? selectedConversationId;
+  useEffect(() => {
+    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected });
+  }, [selected, store]);
+  useEffect(() => () => {
+    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected: null, start: '00' });
+  }, [store]);
+  const explicitSelection = state.window?.selected?.conversation_id === selected
+    ? state.window.selected : conversations.find(conversation => conversation.conversation_id === selected);
   const selectedConversation = explicitSelection ?? (requestedConversationId === null ? conversations[0] : null) ?? null;
   const activeConversationId = selectedConversation?.conversation_id ?? null;
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
+  const interruption = useInterruption();
   const opening = useStartupMessage('inbox');
   const issue = getIssue(state, Boolean(opening));
   const startup = issue ? null : opening;
@@ -381,55 +382,59 @@ function Inbox({
           activeConversationId,
           state.session?.connection_id ?? 'no-bridge-session',
           state.agent?.connection_id ?? 'no-agent-session',
-          state.agent?.status ?? 'no-agent-status',
           state.projection.canonical_revision,
           state.projection.projected_revision,
           state.projection.projected_at ?? 'not-projected',
-          state.viewRevision,
         ].join('|')
       : null;
 
   const loadPage = useCallback(
-    async function loadConversationPage(
-      mode: 'replace' | 'prepend',
-      signal?: AbortSignal,
-      retryStale = true,
-    ): Promise<void> {
+    async (mode: 'replace' | 'prepend') => {
       if (activeConversationId === null) return;
-      if (mode === 'replace' && pageRecoveryKey !== null) {
-        lastReplacementAttemptKey.current = pageRecoveryKey;
-      }
-      const current = store.getState().messagePages[activeConversationId];
-      const before = mode === 'prepend' ? current?.olderCursor ?? null : null;
-      const projectionEpoch = store.beginMessagePage(
-        activeConversationId,
-        mode === 'replace',
-      );
+      const conversationId = activeConversationId;
+      initialPageRequest.current?.controller.abort();
+      const controller = new AbortController();
+      initialPageRequest.current = { conversationId, controller };
+      const { signal } = controller;
+      const session = store.getState().session;
+      let delay = 100;
       try {
-        const page = await messageApi.getPage({
-          before,
-          conversationId: activeConversationId,
-          limit: 50,
-          signal,
-        });
-        const result = store.applyMessagePage(page, mode, projectionEpoch);
-        if (result === 'stale') throw new StaleMessageCursorError();
-        if (result === 'invalid') throw new MessageApiError('Brain returned a mismatched message page.');
-      } catch (error) {
-        if (signal?.aborted) return;
-        if (error instanceof StaleMessageCursorError) {
-          store.clearMessagePage(activeConversationId);
-          if (retryStale) {
-            await loadConversationPage('replace', signal, false);
-            return;
+        while (!signal.aborted && store.getState().session === session) {
+          if (mode === 'replace') lastReplacementAttemptKey.current = pageRecoveryKey;
+          const current = store.getState();
+          const prior = current.messagePages[conversationId];
+          const before = mode === 'prepend' ? prior?.olderCursor : null;
+          const position = mode === 'replace' && prior?.reading && current.window?.generation
+            ? { around: prior.reading.messageId, generation: current.window.generation } : {};
+          const epoch = store.beginMessagePage(conversationId);
+          try {
+            const page = await messageApi.getPage({ before, ...position, conversationId, limit: 50, signal });
+            if (signal.aborted || store.getState().session !== session) return;
+            const result = store.applyMessagePage(page, mode, epoch);
+            if (result === 'applied') return;
+            if (result === 'invalid') throw new MessageApiError('Brain returned a mismatched message page.');
+            throw new StaleMessageCursorError();
+          } catch (error) {
+            if (signal.aborted || store.getState().session !== session) return;
+            if (error instanceof StaleMessageCursorError) mode = 'replace';
+            else if (!(error instanceof TypeError || error instanceof MessageApiError && [408, 502, 503, 504].includes(error.status ?? 0))) {
+              store.failMessagePage(conversationId, 'Messages couldn’t load. Try again.');
+              return;
+            }
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(finish, delay);
+              function finish() {
+                clearTimeout(timer);
+                signal.removeEventListener('abort', finish);
+                resolve();
+              }
+              signal.addEventListener('abort', finish);
+            });
+            delay = Math.min(2000, delay * 2);
           }
-          store.failMessagePage(
-            activeConversationId,
-            'Messages changed while loading. Try again.',
-          );
-          return;
         }
-        store.failMessagePage(activeConversationId, 'Messages couldn’t load. Try again.');
+      } finally {
+        if (initialPageRequest.current?.controller === controller) initialPageRequest.current = null;
       }
     },
     [activeConversationId, messageApi, pageRecoveryKey, store],
@@ -439,46 +444,17 @@ function Inbox({
     store.setActiveConversation?.(activeConversationId);
   }, [activeConversationId, store]);
 
-  useEffect(() => {
-    return () => {
-      initialPageRequest.current?.controller.abort();
-      initialPageRequest.current = null;
-    };
-  }, [activeConversationId]);
-
-  useEffect(() => {
-    if (
-      activeConversationId === null ||
-      messageState !== null ||
-      initialPageRequest.current?.conversationId === activeConversationId
-    ) return;
-    const controller = new AbortController();
-    initialPageRequest.current = { conversationId: activeConversationId, controller };
-    void loadPage('replace', controller.signal).finally(() => {
-      if (initialPageRequest.current?.controller === controller) {
-        initialPageRequest.current = null;
-      }
-    });
-  }, [activeConversationId, loadPage, messageState]);
-
-  useEffect(() => {
-    if (
-      activeConversationId === null ||
-      messageState?.status !== 'error' ||
-      pageRecoveryKey === null ||
-      lastReplacementAttemptKey.current === pageRecoveryKey
-    ) return;
-
-    lastReplacementAttemptKey.current = pageRecoveryKey;
+  useEffect(() => () => {
     initialPageRequest.current?.controller.abort();
-    const controller = new AbortController();
-    initialPageRequest.current = { conversationId: activeConversationId, controller };
-    void loadPage('replace', controller.signal, false).finally(() => {
-      if (initialPageRequest.current?.controller === controller) {
-        initialPageRequest.current = null;
-      }
-    });
-  }, [activeConversationId, loadPage, messageState?.status, pageRecoveryKey]);
+    initialPageRequest.current = null;
+  }, [activeConversationId, state.session, store]);
+
+  useEffect(() => {
+    if (activeConversationId === null) return;
+    if (messageState === null || messageState.status === 'idle' || (messageState.status === 'loading' && !initialPageRequest.current)
+      || (messageState.status === 'error' && pageRecoveryKey !== null
+      && lastReplacementAttemptKey.current !== pageRecoveryKey)) void loadPage('replace');
+  }, [activeConversationId, loadPage, messageState, pageRecoveryKey]);
 
   // Narrow screens show the list or one conversation. Focus follows the switch in both directions.
   useEffect(() => {
@@ -510,24 +486,25 @@ function Inbox({
   };
 
   const readingKey = JSON.stringify([account, state.session?.bridge_session_id, activeConversationId, isNarrow, narrow.detailOpen]);
-  const [layout, setLayout] = useState({ key: readingKey, column: recurringWorkspace, fan: false });
-  if (layout.key !== readingKey) setLayout({ key: readingKey, column: recurringWorkspace, fan: false });
+  const [layout, setLayout] = useState({ key: readingKey, column: reserve, fan: false });
+  if (layout.key !== readingKey) setLayout({ key: readingKey, column: reserve, fan: false });
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
+  const showSegments = reserve && !uncertain;
   const segments = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (isNarrow && !recurringWorkspace && (layout.fan || segments.current?.contains(document.activeElement))) {
+    if (isNarrow && !showSegments && (layout.fan || segments.current?.contains(document.activeElement))) {
       setLayout(previous => ({ ...previous, fan: false }));
       backButtonRef.current?.focus();
     }
-  }, [isNarrow, layout.fan, recurringWorkspace]);
+  }, [isNarrow, layout.fan, showSegments]);
   const fanControl = canViewAnalytics && account && activeConversationId && (isNarrow ? (
     <ToggleButtonGroup ref={segments} size="small" exclusive value={layout.fan ? 'fan' : 'messages'} aria-label="Conversation view"
-      sx={recurringWorkspace ? undefined : {
+      sx={showSegments ? undefined : {
         visibility: 'hidden',
       }}
       onChange={(_, view) => { if (view) setLayout({ ...layout, column: true, fan: view === 'fan' }); }}>
       <ToggleButton value="messages">Messages</ToggleButton>
-      <ToggleButton value="fan" sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }}>Fan</ToggleButton>
+      <ToggleButton value="fan" sx={{ visibility: showSegments ? 'visible' : 'hidden' }}>Fan</ToggleButton>
     </ToggleButtonGroup>
   ) : (
     <Button size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }} aria-expanded={hasSubjects}
@@ -543,10 +520,11 @@ function Inbox({
     />
   );
 
-  const subjects = recurringWorkspace && account && activeConversationId
+  const subjects = (recurringWorkspace || (checkWorkspace && pending)) && account && activeConversationId
     ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId}
-        baseline={publication} readiness={publicationStatus} />
-    : <FanReportCard><Typography role="status" variant="body2">This fan’s report isn’t available right now.</Typography></FanReportCard>;
+        checkingAccess={checkWorkspace && pending} baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'} />
+    : <FanReportCard><Typography role="status" variant="body2">{uncertain
+      ? 'Waiting for report access…' : 'Reports aren’t enabled for this account on this computer.'}</Typography></FanReportCard>;
 
   const sidePane = hasSubjects && !isNarrow ? (
     <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable',
@@ -563,8 +541,9 @@ function Inbox({
       isLoading={pane === 'loading'}
       isOnline={isOnline}
       messageState={messageState}
+      onVisible={store.rememberMessage}
       onLoadOlder={() => void loadPage('prepend')}
-      onReloadLatest={() => void loadPage('replace')}
+      onReloadLatest={() => { if (activeConversationId) store.clearMessagePage(activeConversationId); void loadPage('replace'); }}
       fanControl={fanControl}
       fanView={isNarrow && layout.fan ? subjects : null}
     />
@@ -572,16 +551,16 @@ function Inbox({
 
   return (
     <InboxRoot>
-      <Typography component="h1" variant="h4" sx={{ mb: 2 }}>
+      <Typography component="h1" variant="h4">
         Inbox
       </Typography>
 
       {/* Always mounted at its reserved size, so a notice arriving moves nothing below it. */}
-      <Box ref={notice} sx={{ flexShrink: 0, mb: 2 }}>
+      <Box data-reserved-region="issue-band" ref={notice} sx={{ flexShrink: 0, mb: 0.5 }}>
         <ReservedNotice
           id="inbox-notice" label="Inbox"
-          status={startup}
-          notice={issue ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
+          status={startup ?? (issue?.severity === 'error' ? null : interruption)}
+          notice={issue && (!interruption || issue.severity === 'error') ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
         />
       </Box>
 
@@ -602,7 +581,9 @@ function Inbox({
           } : undefined}>
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
+              verified={messagesCurrent(state) && state.coverage.status === 'complete'}
               conversations={conversations}
+              window={state.window}
               isLoading={pane === 'loading'}
               onSelectConversation={selectConversation}
               selectedConversationId={activeConversationId}

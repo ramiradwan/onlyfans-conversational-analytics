@@ -69,7 +69,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     ? (response.status as AnalyticsHttpStatus)
     : null;
   const defaults: Record<AnalyticsHttpStatus, { code: string; message: string }> = {
-    401: { code: 'authentication_failed', message: 'Your session ended. Reload the page to sign in again.' },
+    401: { code: 'authentication_failed', message: 'Your session ended.' },
     403: { code: 'account_binding_mismatch', message: 'This account can’t view these analytics.' },
     404: { code: 'analytics_unavailable', message: 'Analytics aren’t available for this account yet.' },
     422: { code: 'analytics_request_invalid', message: 'Choose a valid date range.' },

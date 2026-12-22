@@ -5,6 +5,7 @@ import hashlib
 import json
 from contextlib import contextmanager
 
+from app.core.readiness import readiness_changed
 from app.nlp.profiles import canonical_bytes, artifact_closure_digest, read_profile
 from app.nlp.release_catalog import canonical, require, MAX_PROFILES
 
@@ -12,6 +13,8 @@ from app.nlp.release_catalog import canonical, require, MAX_PROFILES
 class DependencyPersistence:
     def __init__(self, authentication):
         self.authentication = authentication
+        self.model_stage = None
+        self.model_revision = 0
         self.database = authentication.database
         self.gate = self.database.dependency_authority_gate
 
@@ -106,6 +109,11 @@ class DependencyPersistence:
                     'nlp_operation_limit')
             db.execute('INSERT INTO nlp_dependency_operations VALUES(?,?) ON CONFLICT(operation_id) '
                        'DO UPDATE SET document=excluded.document', (value['id'], raw.decode()))
+
+        if value['kind'] == 'acquire':
+            self.model_stage = value['id'], value['state'], value.get('in_flight', False)
+            self.model_revision += 1
+            readiness_changed()
 
     def install(self, profile, closure, *, planned=False):
         raw = canonical_bytes(profile)

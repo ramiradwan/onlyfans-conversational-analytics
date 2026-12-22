@@ -71,7 +71,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   }
   const visibleQuote = quote?.key === currentQuoteKey ? quote : null;
   const findings = page?.row_page.items.map(row => ({ id: String(row.subject_id), phrase: row.literal_key, supporters: row.supporting_senders })) ?? [];
-  const showSaved = !current && data.kind !== undefined;
+  const showSaved = !current && data.kind !== undefined && data.kind !== 'invalidated';
   const saved = <RecurringMentionsReport account={account} baseline={showReport && !page ? null : baseline} client={client}
     onRefreshBaseline={analyticsStoreActions.refreshFindings} initialPage={page}
     progressMessage={data.kind === 'error' ? 'Couldn’t check progress. The app keeps trying.'
@@ -95,6 +95,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
           onShowAll={current && findings.length ? () => { restoreFocus.current = true; setHeld(current.enrollment_id); } : undefined} />
       </Box>}
       {/* Saved reports keep their independent read path while processing is unavailable. */}
+      {data.kind === 'invalidated' && <Typography role="status">Updating the report after deletion…</Typography>}
       {showSaved && saved}
     </>}
     <MentionEvidenceDialog state={{ source: visibleQuote?.source ?? null, sourceLoading: Boolean(visibleQuote && !visibleQuote.source && !visibleQuote.sourceError),

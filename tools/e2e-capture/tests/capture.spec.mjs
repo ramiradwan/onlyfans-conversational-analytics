@@ -11,7 +11,7 @@ import {
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
 } from '../../../extension/transport/provisioning-identity.mts';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
-import { BOOTSTRAP_CONFIG_REVISION, BRAIN_ORIGIN, BrainProcess } from '../lib/brain.mjs';
+import { BOOTSTRAP_CONFIG_REVISION, BRAIN_ORIGIN, BrainProcess, fetchBridgeRoute } from '../lib/brain.mjs';
 import {
   establishBrowserWebAuthnSession,
   readBrainSummary,
@@ -536,6 +536,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(proof.canonicalAccountIds).toEqual(['dev-creator-account']);
       expect(proof.projectionAccountIds).toEqual(['dev-creator-account']);
       expect(proof.projectionReadRevision).toBe(proof.viewRevision);
+      expect(proof.indexedChatCount).toBe(proof.readModelChatCount);
 
       const page = await context.newPage();
       page.on('request', (request) => {
@@ -590,6 +591,27 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       await expect(dashboard.getByRole('button', { name: /export/i })).toHaveCount(0);
       await expect(dashboard.getByText(/revenue/i)).toHaveCount(0);
       await expect(dashboard.getByText(/spend/i)).toHaveCount(0);
+
+      const switching = await context.newPage();
+      let releasePage, waiting = false;
+      const held = new Promise(resolve => { releasePage = resolve; });
+      await switching.route('**/api/v1/conversations/*/messages?*', async route => {
+        if (waiting) return route.continue();
+        const response = await fetchBridgeRoute(route);
+        waiting = true;
+        await held;
+        await route.fulfill({ response }).catch(() => {});
+      });
+      try {
+        await switching.goto(BRAIN_ORIGIN + '/inbox');
+        await expect.poll(() => waiting).toBe(true);
+        const rows = switching.locator('[aria-label="Conversation list"] [role="button"]');
+        await rows.nth(1).click();
+        await expect(switching.getByRole('article')).toHaveCount(3);
+        releasePage();
+        await rows.first().click();
+        await expect(switching.getByRole('article')).toHaveCount(1);
+      } finally { releasePage(); await switching.close(); }
 
       const firstPageResponsePromise = page.waitForResponse((response) => {
         const url = new URL(response.url());
@@ -786,6 +808,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(proof.activeProjectionSlots[0].readRevision)
         .toBeGreaterThan(proof.inactiveProjectionSlots[0].readRevision);
       expect(proof.projectionReadRevision).toBe(proof.viewRevision);
+      expect(proof.indexedChatCount).toBe(proof.readModelChatCount);
 
       expect(replayed.conversationCount).toBe(proof.readModelChatCount);
       expect(replayed.messageCount).toBe(proof.readModelMessageCount);
@@ -801,6 +824,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
     await test.step('terminate a second worker and prove acknowledged events never replay', async () => {
       acknowledgedProof = await readSqliteProof(databasePaths);
       acknowledgedBrain = await readBrainSummary(context);
+      expect(acknowledgedBrain.readRevision).toBe(acknowledgedProof.projectionReadRevision);
       const oldWorker = worker;
       const oldWorkerInstanceId = (await extensionState(oldWorker)).workerInstanceId;
       const watcher = watchExtensionWorkers(context);
@@ -841,8 +865,8 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       );
       await sleep(2_000);
       expectStablePersistenceProof(await readSqliteProof(databasePaths), acknowledgedProof);
-      expect((await readBrainSummary(context)).viewRevision).toBe(acknowledgedBrain.viewRevision);
-      expect(rebound.viewRevision).toBe(acknowledgedBrain.viewRevision);
+      expect((await readBrainSummary(context)).readRevision).toBe(acknowledgedBrain.readRevision);
+      expect(rebound.readRevision).toBe(acknowledgedBrain.readRevision);
       expect(await platformPage.evaluate(() => globalThis.fixtureDocumentToken))
         .toBe(platformDocumentToken);
     });
@@ -921,7 +945,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       );
       expect(recovered.connectionToken).not.toBe(before.connectionToken);
       expectStablePersistenceProof(await readSqliteProof(databasePaths), acknowledgedProof);
-      expect(recovered.viewRevision).toBe(acknowledgedBrain.viewRevision);
+      expect(recovered.readRevision).toBe(acknowledgedBrain.readRevision);
       expect(await platformPage.evaluate(() => globalThis.fixtureDocumentToken))
         .toBe(platformDocumentToken);
       await expect(bridgePage.getByRole('heading', { name: 'Inbox' }))
@@ -979,6 +1003,9 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(currentDocument.document_id).not.toBe(previousDocument.document_id);
       expect(currentDocument.page_epoch).not.toBe(previousDocument.page_epoch);
       await platformPage.evaluate(() => globalThis.fixtureOpenSocket());
+      await waitForExtensionState(worker,
+        state => state.socketOpen && state.sessionBound && state.recoveryAttempts === 0,
+        'The alarm connection did not clear its recovery history before the next outage.');
       await brain.stop();
       await waitForExtensionState(worker, (state) => !state.socketOpen && !state.sessionBound,
         'Agent did not observe the desktop stopping before the burst.');
@@ -1005,6 +1032,55 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(finalState.outbox.lastSourceSeq).toBe(28);
       expect(finalState.outbox.acknowledgedSourceSeq).toBe(28);
       expect(finalState.outbox.pendingEntries).toBe(0);
+      platform.sendSearchRows();
+      await expect.poll(async () => {
+        const { committedSourceSeq, canonicalMessageCount, readModelChatCount, indexedChatCount } =
+          await readSqliteProof(databasePaths);
+        return { committedSourceSeq, canonicalMessageCount, readModelChatCount, indexedChatCount };
+      }, { timeout: 90000 }).toEqual({
+        committedSourceSeq: proof.committedSourceSeq + 2 * 60, canonicalMessageCount: proof.canonicalMessageCount + 60,
+        readModelChatCount: proof.indexedChatCount + 60, indexedChatCount: proof.indexedChatCount + 60,
+      });
+      expectNoDrops(await extensionState(worker));
+      const inbox = await context.newPage();
+      await inbox.goto(BRAIN_ORIGIN + '/inbox');
+      const search = inbox.getByRole('textbox', { name: 'Search conversations' });
+      const rows = inbox.locator('[aria-label="Conversation list"] [role="button"]');
+      await expect(rows).toHaveCount(50);
+      await inbox.getByRole('button', { name: 'Next conversations' }).click();
+      await expect(rows).toHaveCount(proof.indexedChatCount + 10);
+      const target = rows.last();
+      await target.click();
+      await expect(inbox).toHaveURL(/[?&]conversation=/);
+      const outside = inbox.url();
+      await inbox.getByRole('button', { name: 'Previous conversations' }).click();
+      await expect(rows).toHaveCount(50);
+      const linked = await context.newPage();
+      const selectedId = new URL(outside).searchParams.get('conversation');
+      const opened = linked.waitForResponse(response => new URL(response.url()).pathname ===
+        '/api/v1/conversations/' + encodeURIComponent(selectedId) + '/messages' && response.ok());
+      await linked.goto(outside);
+      await opened;
+      await expect(linked.locator('[aria-label="Conversation list"] [role="button"]')).toHaveCount(50);
+      await expect(linked.getByRole('heading', { name: 'Conversations', exact: true })).toBeVisible();
+      await linked.close();
+      await search.fill('nearby');
+      await expect(rows).toHaveCount(50);
+      await inbox.getByRole('button', { name: 'Next results' }).click();
+      // One of the 60 conversations is reserved for the separate Unicode search.
+      await expect(rows).toHaveCount(9);
+      await expect(inbox.getByRole('button', { name: 'Next results' })).toBeDisabled();
+      await search.fill('東');
+      await expect(rows).toHaveCount(1);
+      await search.fill('CAFÉ 東京');
+      await expect(rows).toHaveCount(1);
+      await inbox.getByRole('button', { name: /^Unread/ }).click();
+      await expect(inbox.getByText('No matching conversations')).toBeVisible();
+      await inbox.getByRole('button', { name: /^All \(/ }).click();
+      await expect(rows).toHaveCount(1);
+      await rows.first().click();
+      await expect(inbox.getByRole('article').first()).toContainText('東京');
+      await inbox.close();
       platform.assertFailClosed();
     });
   } catch (error) {

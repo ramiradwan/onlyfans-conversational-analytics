@@ -3,6 +3,7 @@ import { describe, it } from 'vitest';
 
 import {
   filterConversations,
+  sortConversations,
   formatMessageDateHeading,
   messageCalendarKey,
 } from '../src/components/inbox/inboxModel';
@@ -28,6 +29,28 @@ function makeConversation(
     },
   };
 }
+
+it('retains the snapshot order when both activity timestamps are absent', () => {
+  const undated = ['Z', 'A'].map((display_name, id) => ({
+    ...makeConversation({ conversation_id: String(id), display_name }), last_message_at: null,
+  }));
+  assert.deepEqual(sortConversations(undated), undated);
+});
+
+it('orders whole-inbox preview matches beyond the first window', () => {
+  const full = Array.from({ length: 201 }, (_, index) => makeConversation({
+    conversation_id: 'chat-' + (index + 1), display_name: index === 200 ? 'Ωmega' : 'chat-' + (index + 1),
+    platform_user_id: 'fan-chat-' + (index + 1),
+    latest_message: { text: index === 0 || index === 200 ? '<i>CAFÉ</i> \n 東京' : 'hello', message_id: String(index),
+      sent_at: '2026-07-19T10:00:00Z', direction: 'inbound', sentiment: 'unknown' },
+  }));
+  const ordered = sortConversations(full);
+  const ids = (query: string) => filterConversations(ordered, { query, filter: 'all' }).map(row => row.conversation_id);
+  for (const query of ['東', ' café 東京 ', 'é']) assert.deepEqual(ids(query), ['chat-1', 'chat-201']);
+  for (const query of ['Ω', 'fan-chat-201']) assert.deepEqual(ids(query), ['chat-201']);
+  assert.deepEqual(ids('<i>'), []);
+  assert.equal(ordered.at(-1)?.conversation_id, 'chat-201');
+});
 
 describe('filterConversations', () => {
   const sample: ConversationRecord[] = [

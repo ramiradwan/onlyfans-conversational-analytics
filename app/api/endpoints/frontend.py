@@ -24,6 +24,7 @@ from app.core.customer_release import (
 )
 from app.core.resource_paths import ResourcePathError, resource_path
 from app.api.security import (
+    bridge_binding,
     csrf_token,
     get_runtime_policy,
 )
@@ -189,6 +190,7 @@ async def serve_frontend(
         "SETUP_TRANSFER_RECEIVER_URL": release.setup_transfer_receiver_url if release else "",
         "CREATOR_ID": None if identity is None else identity.creator_account_id,
         "BRIDGE_ROLE": None if identity is None else identity.role,
+        "BRIDGE_BINDING": bridge_binding(identity) if identity else None,
         "BRIDGE_AUTH_TICKET": (
             None
             if identity is None

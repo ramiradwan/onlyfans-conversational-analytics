@@ -23,6 +23,7 @@ import {
   type CapabilityLicenseApi,
 } from '../services/capabilityLicenseApi';
 import { desktopInteractionFailure, desktopOnboardingApi, selectAnalysisReadiness, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { notifyAnalysis } from '../services/localAnalysis';
 import { componentTokens, typography } from '../theme';
 import { OnboardingAction, OnboardingSpot, OnboardingStatus } from './ui/OnboardingCard';
 import { offerPriceColors } from '../theme/generated/tokens';
@@ -342,6 +343,7 @@ export function CommercialActivationControls({
         setCodeError(safeMessage(cause));
       }
     } finally {
+      notifyAnalysis();
       if (codeOperation.current === controller) {
         codeOperation.current = null; setCodeBusy(false);
       }

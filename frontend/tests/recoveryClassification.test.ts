@@ -89,7 +89,8 @@ describe('recovery classification', () => {
     expect(document.getElementById('task-status')?.textContent).toBe('This page can’t continue setup.');
     expect(document.getElementById('authentication-open')?.hidden).toBe(true);
     renderBrowserTask(document, { state: 'service_unavailable', recovery: 'owner_unavailable' });
-    expect(document.getElementById('task-status')?.textContent).toContain('connect right now');
+    expect(document.getElementById('task-status')?.textContent).toBe('Can’t connect. Reopen setup in the desktop app.');
+    expect(document.getElementById('authentication-open')?.hidden).toBe(true);
     renderBrowserTask(document, { state: 'private-owner-diagnostic' });
     expect(document.getElementById('task-status')?.textContent).toBe('This step couldn’t finish.');
     expect(document.getElementById('extension-open')?.hidden).toBe(true);

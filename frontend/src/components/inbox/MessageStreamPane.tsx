@@ -98,6 +98,7 @@ interface MessageStreamPaneProps {
   isLoading: boolean;
   isOnline: boolean;
   messageState: ConversationMessageState | null;
+  onVisible?(conversationId: string, messageId?: string, pixelOffset?: number): void;
   onLoadOlder(): void;
   onReloadLatest(): void;
 }
@@ -114,23 +115,26 @@ export function MessageStreamPane({
   isLoading,
   isOnline,
   messageState,
+  onVisible,
   onLoadOlder,
   onReloadLatest,
 }: MessageStreamPaneProps) {
   const streamRef = useRef<HTMLDivElement>(null);
   const endOfStream = useRef<HTMLLIElement>(null);
   const pendingAnchor = useRef<PendingAnchor | null>(null);
+  const restored = useRef<ConversationMessageState['reading']>(undefined);
   const nearBottom = useRef(true);
-  const previousLastMessageId = useRef<string | null>(null);
+  const shown = useRef<{ conversationId: string | null; last: string | null }>({ conversationId: null, last: null });
   const loadOlderButton = useRef<HTMLButtonElement>(null);
   const historyBoundary = useRef<HTMLElement>(null);
   const restoreBoundaryFocus = useRef(false);
-  const [windowStart, setWindowStart] = useState(0);
+  const [requestedStart, setWindowStart] = useState(0);
   const conversationId = conversation?.conversation_id ?? null;
   const messages = useMemo(
     () => sortMessages(messageState?.items ?? []),
     [messageState?.items],
   );
+  const windowStart = Math.min(requestedStart, Math.max(0, messages.length - MAX_RENDERED_MESSAGES));
   const windowEnd = Math.min(messages.length, windowStart + MAX_RENDERED_MESSAGES);
   const renderedMessages = messages.slice(windowStart, windowEnd);
 
@@ -140,9 +144,10 @@ export function MessageStreamPane({
   }, [conversationId]);
 
   useLayoutEffect(() => {
-    const anchor = pendingAnchor.current;
+    const reading = messageState?.reading;
+    const anchor = pendingAnchor.current ?? (reading !== restored.current ? reading : undefined);
     const stream = streamRef.current;
-    if (anchor === null || stream === null) return;
+    if (!anchor || stream === null) return;
     const anchorIndex =
       anchor.messageId === null
         ? -1
@@ -156,31 +161,26 @@ export function MessageStreamPane({
       return;
     }
     if (anchorElement) {
+      restored.current = reading;
+      nearBottom.current = false;
       const nextOffset = anchorElement.getBoundingClientRect().top - stream.getBoundingClientRect().top;
       stream.scrollTop += nextOffset - anchor.pixelOffset;
     }
     pendingAnchor.current = null;
-  }, [messages, windowStart]);
+  }, [messages, windowStart, messageState?.reading]);
 
   useLayoutEffect(() => {
-    const lastMessageId = messages.at(-1)?.message_id ?? null;
-    const appended =
-      previousLastMessageId.current !== null &&
-      previousLastMessageId.current !== lastMessageId;
-    if (appended && pendingAnchor.current === null && nearBottom.current) {
-      endOfStream.current?.scrollIntoView({ block: 'end' });
-    }
-    previousLastMessageId.current = lastMessageId;
-  }, [messages]);
-
-  useEffect(() => {
-    if (isLoading || messages.length === 0 || messageState?.status === 'loading') return;
+    const last = isLoading ? null : messages.at(-1)?.message_id ?? null;
+    // A chat opens at its newest message unless it has a saved place.
+    const opened = last !== null && (shown.current.last === null || shown.current.conversationId !== conversationId);
+    if (opened) nearBottom.current = !messageState?.reading;
     const target = endOfStream.current;
-    if (target === null || typeof target.scrollIntoView !== 'function') return;
-    target.scrollIntoView({ block: 'end' });
-  }, [conversationId, isLoading]);
+    if (last !== null && (opened || shown.current.last !== last) && pendingAnchor.current === null && nearBottom.current
+      && typeof target?.scrollIntoView === 'function') target.scrollIntoView({ block: 'end' });
+    shown.current = { conversationId, last };
+  }, [messages, conversationId, isLoading]);
 
-  const captureAnchor = useCallback(() => {
+  const captureAnchor = useCallback((hold = true) => {
     const stream = streamRef.current;
     const streamTop = stream?.getBoundingClientRect().top ?? 0;
     const visible = stream
@@ -188,11 +188,15 @@ export function MessageStreamPane({
           (element) => element.getBoundingClientRect().bottom > streamTop,
         )
       : undefined;
-    pendingAnchor.current = {
+    // A creator at the newest message follows it and has no place to restore.
+    const following = nearBottom.current && windowEnd === messages.length && !messageState?.hasNewerUncachedItems;
+    if (conversationId && following) onVisible?.(conversationId);
+    else if (conversationId && visible?.dataset.messageId) onVisible?.(conversationId, visible.dataset.messageId, visible.getBoundingClientRect().top - streamTop);
+    if (hold) pendingAnchor.current = {
       messageId: visible?.dataset.messageId ?? renderedMessages[0]?.message_id ?? null,
       pixelOffset: visible ? visible.getBoundingClientRect().top - streamTop : 0,
     };
-  }, [renderedMessages]);
+  }, [renderedMessages, conversationId, onVisible, windowEnd, messages.length, messageState?.hasNewerUncachedItems]);
 
   const loadOlder = () => {
     if (messageState?.status === 'loading') return;
@@ -215,6 +219,7 @@ export function MessageStreamPane({
     }
     const distanceFromBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
     nearBottom.current = distanceFromBottom < 48;
+    captureAnchor(false);
     if (distanceFromBottom < 24 && windowEnd < messages.length) {
       setWindowStart(
         Math.min(messages.length - MAX_RENDERED_MESSAGES, windowStart + WINDOW_SHIFT),
@@ -226,11 +231,13 @@ export function MessageStreamPane({
   const loadingMessages =
     isLoading ||
     (conversation !== null &&
-      (messageState === null || (messageState.status === 'loading' && messages.length === 0)));
+      (messageState === null || (messages.length === 0 && ['idle', 'loading'].includes(messageState.status))));
   const canLoadOlder =
     windowStart > 0 ||
     (messageState?.hasOlderStoredItems === true && messageState.olderCursor !== null);
-  const showLoadOlder = canLoadOlder || messageState?.status === 'loading';
+  // Shown messages that wait for their replacement have no projection, and loading it changes nothing on screen.
+  const loadingHistory = messageState?.status === 'loading' && (messageState.projection !== null || messages.length === 0);
+  const showLoadOlder = canLoadOlder || loadingHistory;
 
   // Keyboard focus moves to the history boundary when the button it was on goes away.
   useEffect(() => {
@@ -270,7 +277,7 @@ export function MessageStreamPane({
       {fanView}
 
       <LiveStatus hidden={Boolean(fanView)} aria-atomic="true" aria-live="polite" role="status">
-        {messageState?.status === 'loading'
+        {loadingHistory
           ? 'Loading message history.'
           : messageState?.status === 'error'
             ? 'Message history is unavailable.'
@@ -350,13 +357,13 @@ export function MessageStreamPane({
               <Stack spacing={1} sx={{ alignItems: 'center', pb: 1 }}>
                 {showLoadOlder ? (
                   <Button
-                    aria-disabled={messageState?.status === 'loading'}
+                    aria-disabled={loadingHistory}
                     onClick={loadOlder}
                     ref={loadOlderButton}
                     size="small"
                     variant="outlined"
                   >
-                    {messageState?.status === 'loading' ? 'Loading earlier…' : 'Load earlier messages'}
+                    {loadingHistory ? 'Loading earlier…' : 'Load earlier messages'}
                   </Button>
                 ) : (
                   <Typography

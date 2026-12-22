@@ -88,7 +88,7 @@ function fixture(partial = false, engineApi?: EngineAcquisitionApi) {
   available_profiles: [outcomeExample.request.expected_profile_sha256], failure: null,
   resume_granularity: 'verified_files_current_file_restarts', acquisitions: [], selected: null };
   const dependencies = { get: vi.fn<NlpDependenciesApi['get']>().mockResolvedValue(status),
-    command: vi.fn<NlpDependenciesApi['command']>(), observe: vi.fn<NlpDependenciesApi['observe']>() } satisfies NlpDependenciesApi;
+    command: vi.fn<NlpDependenciesApi['command']>() } satisfies NlpDependenciesApi;
   const transport = createBridgeTransportStore(); connect(transport);
   const client = createTextAnalysisClient(api);
   const view = (account = ACCOUNT, pilot: { recurringProfile?: string; canPrepare?: boolean } = {}) => <ThemeProvider theme={theme}><TextAnalysisPreviews creatorAccountId={account}
@@ -96,7 +96,7 @@ function fixture(partial = false, engineApi?: EngineAcquisitionApi) {
   return { api, dependencies, transport, view, journal, setOutcome: (value: PreviewOutcome | null) => { original = value; } };
 }
 async function selectProfile() {
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Check retained previews' }) as HTMLButtonElement).disabled).toBe(false));
+  await waitFor(() => expect(screen.queryByText('Checking…')).toBeNull());
   fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Approved preview profile' }));
   fireEvent.click(await screen.findByRole('option', { name: 'profile.synthetic · 1' }));
 }
@@ -117,7 +117,7 @@ describe('Text analysis preview controls', () => {
     await screen.findByText('Installation hasn’t started.');
     expect(document.querySelector('[data-journey-state="textanalysis.engine_controls"]')).toBeTruthy();
     expect(engine.status).toHaveBeenCalledOnce(); expect(engine.review).not.toHaveBeenCalled(); expect(engine.start).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }));
     const dialog = await screen.findByRole('dialog', { name: 'Review installation' });
     expect(dialog.querySelector('[data-journey-state="textanalysis.engine_review"]')).toBeTruthy();
     expect(within(dialog).getByText(/^Free space required:/)).toBeTruthy();
@@ -136,7 +136,7 @@ describe('Text analysis preview controls', () => {
   it('keeps saved preview evidence readable when Engine setup cannot be checked', async () => {
     const engine = engineFixture(); engine.status.mockRejectedValue(new Error('unavailable'));
     const x = fixture(false, engine); render(x.view());
-    await screen.findByText(/We couldn’t confirm setup/); await openSaved();
+    await screen.findByText(/Waiting for setup details/); await openSaved();
     expect(engine.review).not.toHaveBeenCalled(); expect(engine.start).not.toHaveBeenCalled();
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled(); expect(x.dependencies.command).not.toHaveBeenCalled();
   });
@@ -146,7 +146,7 @@ describe('Text analysis preview controls', () => {
     engine.review.mockReturnValue(review.promise);
     const x = fixture(false, engine), rendered = render(x.view());
     await screen.findByText('Installation hasn’t started.');
-    fireEvent.click(screen.getByRole('button', { name: 'Review installation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }));
     await waitFor(() => expect(engine.review).toHaveBeenCalledOnce());
     const signal = engine.review.mock.calls[0][0];
     act(() => {
@@ -179,7 +179,7 @@ describe('Text analysis preview controls', () => {
     expect(x.api.retain.mock.calls.map(([intent]) => intent.kind)).toEqual(['preview_prepare', 'preview_confirm']);
     expect(document.querySelector('[data-journey-state="textanalysis.preview_pending"]')).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: 'Check original preview' })[0]);
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Check retained previews' }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect(screen.queryByText('Checking…')).toBeNull());
     expect(x.api.prepare).toHaveBeenCalledOnce(); expect(x.api.confirm).toHaveBeenCalledOnce();
     expect(x.dependencies.command).not.toHaveBeenCalled();
   });
@@ -209,7 +209,7 @@ describe('Text analysis preview controls', () => {
     render(x.view()); await selectProfile(); fireEvent.click(screen.getByRole('button', { name: 'Prepare preview scope' }));
     await screen.findByText(/The preview outcome is unknown/);
     const original = clone(x.api.retain.mock.calls[0][0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Check retained previews' }));
+    fireEvent.focus(window);
     await waitFor(() => expect((screen.getByRole('button', { name: 'Check original preview' }) as HTMLButtonElement).disabled).toBe(false));
     expect(x.api.prepare).toHaveBeenCalledOnce(); expect(x.api.retain).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: 'Check original preview' }));
@@ -374,5 +374,98 @@ describe('Text analysis preview controls', () => {
     act(() => connect(x.transport, ACCOUNT, '2'));
     await act(async () => saved.resolve(await parseSavedPreview(clone(savedExample), savedExample.output.contribution_id)));
     expect(signal?.aborted).toBe(true); expect(screen.queryByLabelText('Verified shown preview')).toBeNull();
+  });
+});
+
+it('follows saved previews without a manual status button', async () => {
+  const x = fixture();
+  render(x.view());
+  await waitFor(() => expect(x.api.savedList).toHaveBeenCalledOnce());
+  expect(screen.queryByRole('button', { name: 'Check retained previews' })).toBeNull();
+  fireEvent.focus(window);
+  await waitFor(() => expect(x.api.savedList).toHaveBeenCalledTimes(2));
+  expect(x.api.prepare).not.toHaveBeenCalled();
+});
+
+describe('preview list recovery', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function show(x: ReturnType<typeof fixture>) {
+    const current = await x.dependencies.get();
+    const profile = { ...current.profiles[0], tasks: ['concept_mentions'] };
+    x.dependencies.get.mockResolvedValue({ ...current, profiles: [profile] });
+    await act(async () => { render(x.view(ACCOUNT, { recurringProfile: profile.profile_sha256 })); });
+    const card = within(screen.getByRole('region', { name: 'Text analysis previews' }));
+    const prepare = card.getByRole('button', { name: 'Review preview sample' }) as HTMLButtonElement;
+    return { card, prepare };
+  }
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  it.each([
+    ['retainedList', 'conflict', 409], ['savedList', 'conflict', 409],
+    ['retainedList', 'unavailable', 503], ['savedList', 'unavailable', 503],
+    ['retainedList', 'unknown', 429], ['savedList', 'unknown', null],
+  ] as const)('restores Prepare after %s returns %s (%s) with no interaction', async (read, kind, status) => {
+    const x = fixture();
+    x.api[read].mockRejectedValueOnce(new TextAnalysisApiError(kind, status));
+    const { card, prepare } = await show(x);
+    expect(prepare.disabled).toBe(true);
+    const notice = card.getByRole('status');
+    await advance(1500);
+    expect(x.api[read]).toHaveBeenCalledTimes(2);
+    expect(prepare.disabled).toBe(false);
+    expect(notice.textContent).toBe('');
+    await advance(60_000);
+    expect(x.api[read]).toHaveBeenCalledTimes(2);
+    expect(x.api.prepare).not.toHaveBeenCalled();
+    expect(x.api.confirm).not.toHaveBeenCalled();
+    expect(x.api.retain).not.toHaveBeenCalled();
+  });
+
+  it('keeps one waiting line through a second refusal and a delayed reply', async () => {
+    const x = fixture(), answer = deferred<Awaited<ReturnType<TextAnalysisApi['savedList']>>>();
+    const refused = new TextAnalysisApiError('conflict', 409);
+    x.api.savedList.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused).mockReturnValueOnce(answer.promise);
+    const { card, prepare } = await show(x);
+    const line = card.getByRole('status');
+    expect(line.textContent).toBe('Waiting for previews…');
+    expect(card.queryByText(/retained previews|check status/i)).toBeNull();
+    await advance(1500);
+    expect(x.api.savedList).toHaveBeenCalledTimes(2);
+    await advance(60_000);
+    expect(x.api.savedList).toHaveBeenCalledTimes(3);
+    expect(prepare.disabled).toBe(true);
+    await act(async () => answer.resolve({ items: [], next_after: null }));
+    expect(prepare.disabled).toBe(false);
+    expect(line.textContent).toBe('');
+  });
+
+  it('stops scheduled reads when disconnected and resumes on reconnect', async () => {
+    const x = fixture();
+    x.api.savedList.mockRejectedValueOnce(new TextAnalysisApiError('unknown'));
+    const { card } = await show(x);
+    expect(card.getByRole('status').textContent).toBe('Waiting for previews…');
+    act(() => x.transport.markDisconnected());
+    expect(screen.getByText('Waiting for connection…')).toBeTruthy();
+    await advance(60_000);
+    expect(x.api.savedList).toHaveBeenCalledOnce();
+    await act(async () => connect(x.transport, ACCOUNT, '2'));
+    expect(x.api.savedList).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: 'Review preview sample' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.queryByText(/Waiting for/)).toBeNull();
+  });
+
+  it.each([401, 403])('leaves sign-in to the creator after a %s and clears it on a new session', async status => {
+    const x = fixture();
+    x.api.savedList.mockRejectedValueOnce(new TextAnalysisApiError('unauthorized', status));
+    const { card, prepare } = await show(x);
+    expect(card.getByRole('link', { name: status === 401 ? 'Sign in again' : 'Sign in as the creator' }).getAttribute('href')).toBe('/');
+    expect(prepare.disabled).toBe(true);
+    await advance(60_000);
+    expect(x.api.savedList).toHaveBeenCalledOnce();
+    await act(async () => connect(x.transport, ACCOUNT, '2'));
+    expect(screen.queryByRole('link', { name: /Sign in/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Review preview sample' }).hasAttribute('disabled')).toBe(false);
   });
 });

@@ -4,7 +4,7 @@ import {
   Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogContentText,
   DialogTitle, FormControlLabel, Stack, Typography, useMediaQuery,
 } from '@mui/material';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { BrowserExtensionControls } from './BrowserExtensionControls';
 import { Panel, quietNoteSx, SectionHeader, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
@@ -18,21 +18,24 @@ import { startupCopy } from '../services/startupCopy';
 import { OnboardingStatus } from './ui/OnboardingCard';
 import { ReservedRegion } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
+import { useCommittedRead } from '../hooks/useCommittedRead';
 import { usePermissions } from '../hooks/usePermissions';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import { desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens } from '../theme';
+import { messagesCurrent } from '../utils/dataReadiness';
 import {
   EXTENSION_LABELS,
   extensionConnection,
-  extensionLabel,
+  browserSummary,
   type ExtensionConnection,
 } from '../utils/statusCopy';
 
-const BROWSER_STATUS_LABELS = [...EXTENSION_LABELS, 'Connecting', 'Paused'] as const;
+const BROWSER_STATUS_LABELS = [...EXTENSION_LABELS, 'Connecting', 'Paused', 'Off'] as const;
 const WINDOW_LIMIT_MS = 300_000;
+const comparison = 'Compare this with the extension’s setup tab. Confirm here only if both codes match.';
 const PAIRING_EXPIRED = 'Time ran out before the connection finished.';
 const terminal = (status: CompanionPairingStatus) => (
   ['confirmed', 'admitted', 'declined', 'cancelled', 'expired', 'revoked'].includes(status.state)
@@ -44,10 +47,10 @@ function remainingLabel(seconds: number): string {
 }
 
 interface PairingListFeedback {
+  pins: CompanionPairingStatus[] | null;
   unavailable: boolean;
   failed: boolean;
   busy: boolean;
-  retry: () => void;
 }
 
 function PairingAttemptControls({ api, browserApi, onboarding, connection, creatorAccountId, embedded }: {
@@ -62,9 +65,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const [status, setStatus] = useState<CompanionPairingStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [rechecking, setRechecking] = useState(false);
   const [codesMatch, setCodesMatch] = useState(false);
-  const [connectedCount, setConnectedCount] = useState<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [manualRecovery, setManualRecovery] = useState(false);
   const [openingWindow, setOpeningWindow] = useState(false);
@@ -75,11 +76,8 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const [listFeedback, setListFeedback] = useState<PairingListFeedback | null>(null);
   const [disconnectItems, setDisconnectItems] = useState<readonly SectionMenuItem[] | null>(null);
   const [showFeedback, setShowFeedback] = useState(false);
-  const lastKnownCount = useRef<number | null>(null);
-  const updateCount = useCallback((count: number | null) => {
-    if (count !== null) lastKnownCount.current = count;
-    setConnectedCount(count);
-  }, []);
+  const lastKnownCount = listFeedback?.pins?.length ?? null;
+  const connectedCount = listFeedback?.failed ? null : lastKnownCount;
   const openingRef = useRef(false);
   const current = useRef<CompanionPairingStatus | null>(null);
   const deadline = useRef(0);
@@ -94,11 +92,6 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const pairingFeedback = desktopAccount == null || desktopAccount === creatorAccountId
     ? selectBrowserFeedback(desktop, pairingOperation?.operation_id) : null;
   const canStart = desktop.connected && (pendingPairing || desktop.snapshot?.allowed_actions.includes('browser.pair'));
-  const notice = useSyncExternalStore(
-    bridgeTransportStore.subscribe,
-    () => bridgeTransportStore.getState().companion,
-    () => bridgeTransportStore.getState().companion,
-  );
   const browser = useSyncExternalStore(
     bridgeTransportStore.subscribe,
     () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
@@ -133,22 +126,34 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
     }
     current.current = next;
     setStatus(next);
+    deadline.current = Math.min(deadline.current, Date.parse(next.expires_at));
+    setFailed(false);
+    if (terminal(next)) setManualRecovery(false);
   };
 
-  const run = async (action: 'open' | 'get' | CompanionPairingAction) => {
-    if (confirmationInFlight.current) return false;
+  const [elapsed, setElapsed] = useState(false);
+  const attempt = useCommittedRead(api, async signal => {
+    const pending = current.current;
+    if (!deadline.current || (pending && terminal(pending))) return;
+    const next = await api.get(pending?.pairing_id ?? null, signal);
+    return () => acceptStatus(next);
+  }, () => { setCodesMatch(false); setFailed(true); });
+
+  const run = async (action: 'open' | CompanionPairingAction) => {
+    if (confirmationInFlight.current || (action !== 'open' && elapsed)) return false;
     const previous = current.current;
     if (action !== 'open' && previous === null) return;
     if (action === 'confirm' && (!codesMatch || busy || failed || status !== previous
       || previous?.state !== 'awaiting_confirmation' || Date.now() >= deadline.current)) return;
+    attempt.pause();
     operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
+    const binding = bridgeTransportStore.getState().session;
     const version = ++epoch.current;
     if (action === 'confirm') confirmationInFlight.current = true;
     setBusy(true);
-    if (action === 'get') setRechecking(true);
-    else setFailed(false);
+    setFailed(false);
     setCodesMatch(false);
     if (action === 'open') {
       const owner = onboarding.getState();
@@ -156,29 +161,26 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
       expectedAccount.current = label?.creator_id === creatorAccountId ? label.display_name ?? label.username : null;
       current.current = null;
       setStatus(null);
+      setElapsed(false);
       deadline.current = Date.now() + WINDOW_LIMIT_MS;
       setOpeningWindow(true);
     }
     try {
       const next = action === 'open'
         ? await api.open(creatorAccountId, controller.signal)
-        : action === 'get'
-          ? await api.get(previous!.pairing_id, controller.signal)
-          : await api.change(previous!.pairing_id, action, previous!.version, controller.signal);
+        : await api.change(previous!.pairing_id, action, previous!.version, controller.signal);
       if (controller.signal.aborted || epoch.current !== version) return false;
+      if (binding !== bridgeTransportStore.getState().session) { attempt.refresh(); return false; }
       acceptStatus(next);
-      deadline.current = Math.min(deadline.current, Date.parse(next.expires_at));
-      setFailed(false);
-      if (terminal(next)) setManualRecovery(false);
       return true;
     } catch {
-      if (!controller.signal.aborted && epoch.current === version) setFailed(true);
+      if (!controller.signal.aborted && epoch.current === version) { setFailed(true); attempt.refresh(); }
       return false;
     } finally {
       if (action === 'confirm') confirmationInFlight.current = false;
+      attempt.resume();
       if (!controller.signal.aborted && epoch.current === version) {
         setBusy(false);
-        setRechecking(false);
         if (action === 'open') setOpeningWindow(false);
       }
     }
@@ -197,54 +199,23 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
     finally { openingRef.current = false; setOpening(false); }
   };
 
-  // Brain pushes a change notice; re-read the attempt only then, never on a timer.
   useEffect(() => {
-    const pending = current.current;
-    if (!notice || !pending || terminal(pending) || busy || failed) return;
-    const controller = new AbortController();
-    // The window deadline aborts this read like any other pending operation.
-    operation.current = controller;
-    const version = epoch.current;
-    void api.get(pending.pairing_id, controller.signal).then((next) => {
-      if (controller.signal.aborted || epoch.current !== version) return;
-      acceptStatus(next);
-      deadline.current = Math.min(deadline.current, Date.parse(next.expires_at));
-      if (terminal(next)) setManualRecovery(false);
-    }).catch(() => {
-      if (!controller.signal.aborted && epoch.current === version) setFailed(true);
-    });
-    return () => controller.abort();
-    // acceptStatus is recreated each render but only touches refs and setters.
-  }, [api, notice]);
-
-  useEffect(() => {
-    if (!openingWindow && (!status || terminal(status))) return;
-    const remaining = deadline.current - Date.now();
-    const expire = () => {
-      epoch.current += 1;
-      operation.current?.abort();
-      const pending = current.current;
-      if (pending && !terminal(pending)) {
-        const expired = { ...pending, state: 'expired' as const };
-        current.current = expired;
-        setStatus(expired);
-      } else if (!pending) setEntryError(PAIRING_EXPIRED);
+    if (elapsed || (!openingWindow && (!status || terminal(status)))) return;
+    const timer = setTimeout(() => {
+      setElapsed(true);
       setCodesMatch(false);
-      setBusy(false);
-      setFailed(false);
-      setRechecking(false);
-      setOpeningWindow(false);
-      setManualRecovery(false);
-    };
-    const expiryTimer = setTimeout(expire, Math.max(0, remaining));
-    return () => clearTimeout(expiryTimer);
-  }, [status, openingWindow]);
+      attempt.restart();
+    }, Math.max(0, deadline.current - Date.now()));
+    return () => clearTimeout(timer);
+  }, [status, openingWindow, elapsed, attempt]);
 
-  const approved = status?.state === 'confirmed' || status?.state === 'admitted';
+  const approved = status?.state === 'admitted' && !listFeedback?.busy && !listFeedback?.failed &&
+    listFeedback?.pins?.some(pin => pin.pairing_id === status.pairing_id && pin.generation === status.generation);
   const active = status !== null && !terminal(status);
   const awaiting = active && status.state === 'awaiting_confirmation';
   const starting = active || openingWindow || pendingPairing || opening;
-  const connected = approved || (connectedCount !== null && connectedCount > 0);
+  const currentMessages = useSyncExternalStore(bridgeTransportStore.subscribe, () => messagesCurrent(bridgeTransportStore.getState()));
+  const connected = Boolean(connectedCount);
 
   useEffect(() => {
     if (!active && !openingWindow) {
@@ -266,15 +237,11 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const sectionStatus: SectionStatus<(typeof BROWSER_STATUS_LABELS)[number]> | null = starting
     ? { label: 'Connecting', tone: 'info' }
     : connected
-      ? connection !== 'connected'
-        ? { label: extensionLabel(connection), tone: 'warning' }
-        : browser && (browser.legal_review_required || browser.site_access !== 'granted')
-          ? { label: 'Needs attention', tone: 'warning' }
-          : browser?.capture === 'paused'
-            ? { label: 'Paused', tone: 'default' }
-            : { label: extensionLabel(connection), tone: 'success' }
+      ? { label: browserSummary(connection, browser, currentMessages), tone: connection === 'unknown' || connection === 'applying_settings' ? 'default'
+        : connection !== 'connected' || browser?.legal_review_required || browser && browser.site_access !== 'granted' ? 'warning'
+          : browser?.capture === 'active' && currentMessages ? 'success' : 'default' }
       : connectedCount === null
-        ? !embedded && (lastKnownCount.current !== null || listFeedback?.failed)
+        ? !embedded && (lastKnownCount !== null || listFeedback?.failed)
           ? { label: 'Needs attention', tone: 'warning' }
           : null
         : { label: 'Not connected', tone: 'default' };
@@ -287,26 +254,26 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
   const unavailable = listFeedback?.unavailable || browserFeedback === startupCopy.inbox.unavailable;
   const feedback = [...new Set([
     browserFeedback,
-    listFeedback?.failed ? 'Connected extensions couldn’t be checked.' : null,
+    listFeedback?.failed ? 'Checking connected extensions…' : null,
     pairingFeedback?.message ?? entryError,
     failed && !manualRecovery ? 'The app can’t check the connection right now.' : null,
   ].filter((text): text is string => text !== null))].join(' ') || null;
   const canCompare = !connected && !pendingPairing && (!canStart || Boolean(entryError));
-  const showOptionsInline = canCompare && (lastKnownCount.current === 0
-    || lastKnownCount.current === null && !listFeedback?.failed);
+  const showOptionsInline = canCompare && (lastKnownCount === 0
+    || lastKnownCount === null && !listFeedback?.failed);
   const openOptions = () => {
     setFailed(false);
     setManualRecovery(true);
   };
-  const optionsAction = (leading = false) => <Button aria-label="Connection options" onClick={openOptions}
+  const optionsAction = (leading = false) => <Button aria-label={status?.state === 'expired' ? 'Connect again' : 'Connection options'} onClick={openOptions}
     // Leading the row, the label rather than the button padding lines up with the text column.
-    sx={leading ? { marginInlineStart: `-${componentTokens.MuiButton.textInset.medium}px` } : undefined}>Options</Button>;
+    sx={leading ? { marginInlineStart: `-${componentTokens.MuiButton.textInset.medium}px` } : undefined}>{status?.state === 'expired' ? 'Connect again' : 'Options'}</Button>;
   useEffect(() => {
     if (!feedback) setShowFeedback(false);
   }, [feedback]);
   const expiration = remainingSeconds === null ? null : (
     <Typography variant="body2" sx={{ color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
-      {awaiting ? 'Code expires in' : 'This attempt expires in'} {remainingLabel(remainingSeconds)}.
+      {elapsed ? 'Checking the connection…' : (awaiting ? 'Code expires in ' : 'Time left: ') + remainingLabel(remainingSeconds) + '.'}
     </Typography>
   );
 
@@ -323,7 +290,7 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
         status={sectionStatus}
         statusLabels={BROWSER_STATUS_LABELS}
         title="Browser extension"
-        summary={!connected && lastKnownCount.current === 0 ? 'Connect the extension to this app' : undefined}
+        summary={!connected && lastKnownCount === 0 ? 'Connect the extension to this app' : undefined}
       />}
       {embedded && sectionStatus && <Typography role="status">{sectionStatus.label}</Typography>}
       <AdmittedPairings
@@ -331,11 +298,9 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
         browserApi={browserApi}
         connection={connection}
         creatorAccountId={creatorAccountId}
-        onCount={updateCount}
         onBrowserFeedback={setBrowserFeedback}
         onFeedback={setListFeedback}
         onMenu={setDisconnectItems}
-        refresh={`${status?.version ?? -1}:${notice?.revision ?? -1}:${notice?.changed_at ?? ''}`}
       />
       <Box data-browser-feedback sx={{ minWidth: 0, mt: '0 !important' }}>
         {(canStart || showOptionsInline) && (
@@ -365,13 +330,11 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
         <DialogContent><DialogContentText role="alert">{feedback}</DialogContentText></DialogContent>
         <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5 }} disableSpacing>
           {canCompare && !showOptionsInline && optionsAction()}
-          {listFeedback?.failed && <Button aria-label="Retry checking connected extensions" disabled={listFeedback.busy}
-            onClick={listFeedback.retry}>Check list</Button>}
           <Button onClick={() => setShowFeedback(false)}>Close</Button>
         </DialogActions>
       </Dialog>
       <Dialog open={manualRecovery} onClose={() => {
-        if (active && !busy) void run('cancel');
+        if (active && !busy && !elapsed) void run('cancel');
         else if (!busy) setManualRecovery(false);
       }} aria-labelledby="pairing-options-title" fullWidth maxWidth="sm" scroll={narrowDialog ? 'body' : 'paper'}
         slotProps={{ container: { sx: { alignItems: 'flex-start' } },
@@ -386,38 +349,39 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
             Use code comparison when this app cannot reach the browser profile containing your extension.
           </DialogContentText>}
           {awaiting && <Stack spacing={1} useFlexGap>
-            <DialogContentText variant="body2">
-              Compare this with the extension’s setup tab. Confirm here only if both codes match.
+            <DialogContentText variant="body2" data-comparison={comparison} sx={{ display: 'grid',
+              '&::before': { content: 'attr(data-comparison)', visibility: 'hidden', gridArea: '1 / 1' } }}>
+              <span style={{ gridArea: '1 / 1' }}>{elapsed || failed ? 'Wait for the connection check to finish.' : comparison}</span>
             </DialogContentText>
             <Typography variant="body2" sx={{ color: 'text.secondary' }}>Desktop code</Typography>
-            <Typography aria-label={failed ? undefined : 'Connection comparison code'} variant="h4"
+            <Typography aria-label={failed || elapsed ? undefined : 'Connection comparison code'} variant="h4"
               sx={(theme) => ({ fontFamily: theme.brandTypography.displayNumeric, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' })}>
-              {failed ? '••• •••' : `${status.comparison_code!.slice(0, 3)} ${status.comparison_code!.slice(3)}`}
+              {failed || elapsed ? '••• •••' : `${status.comparison_code!.slice(0, 3)} ${status.comparison_code!.slice(3)}`}
             </Typography>
             {expiration}
             {expectedAccount.current && !failed && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
               Creator account: {expectedAccount.current}
             </Typography>}
-            <FormControlLabel control={<Checkbox checked={codesMatch} disabled={busy || failed}
+            <FormControlLabel control={<Checkbox checked={codesMatch} disabled={busy || failed || elapsed}
               onChange={(event) => setCodesMatch(event.target.checked)} />} label="The codes match" />
           </Stack>}
           {!awaiting && (active || openingWindow) && expiration}
-          {active && !awaiting && !failed && <DialogContentText>
-            In the extension settings, choose Connection details, then Open code comparison.
+          {active && !awaiting && !failed && <DialogContentText variant="body2">
+            Open Connection details in your extension settings to see the code.
           </DialogContentText>}
-          {!failed && (rechecking || (active || openingWindow) && !awaiting) && (
+          {!failed && ((active || openingWindow) && !awaiting) && (
             <Box sx={{ '& .onboarding-status:not(:empty)': { color: 'text.secondary', overflowWrap: 'anywhere' } }}>
-              <OnboardingStatus tone="pending">{rechecking || openingWindow ? 'Checking the connection…' : 'Waiting for the extension…'}</OnboardingStatus>
+              <OnboardingStatus tone="pending">{openingWindow ? 'Checking the connection…' : 'Waiting for the extension…'}</OnboardingStatus>
             </Box>
           )}
         </DialogContent>
-        <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5, '& > button': { maxWidth: '100%', overflowWrap: 'anywhere' } }} disableSpacing>
-          <Button disabled={busy} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
+        <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5, '& > button': { px: { xs: 0.5, sm: 2 }, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' } }} disableSpacing>
+          <Button disabled={busy || (active && elapsed)} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
             {active ? 'Cancel' : 'Close'}
           </Button>
           {awaiting && <>
-            <Button disabled={busy || failed} onClick={() => void run('decline')}>Codes don’t match</Button>
-            <Button disabled={busy || failed || !codesMatch} onClick={() => void run('confirm')} variant="contained">
+            <Button disabled={busy || failed || elapsed} onClick={() => void run('decline')}>Codes don’t match</Button>
+            <Button disabled={busy || failed || elapsed || !codesMatch} onClick={() => void run('confirm')} variant="contained">
               Confirm connection
             </Button>
           </>}
@@ -427,42 +391,31 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
           </Button>}
         </DialogActions>
         {failed && <DialogContent sx={{ pt: 0 }}>
-          {rechecking ? <OnboardingStatus tone="pending">Checking the connection…</OnboardingStatus>
-            : <Typography variant="body2" role="alert" sx={{ color: 'error.main' }}>
-              The app can’t check the connection right now.
-            </Typography>}
-          {active && <Button disabled={busy} onClick={() => void run('get')} variant="outlined" sx={{ mt: 1 }}>
-            Check connection
-          </Button>}
+          <OnboardingStatus tone="pending">Checking the connection…</OnboardingStatus>
         </DialogContent>}
       </Dialog>
     </Stack>
   );
 }
 
-function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onCount, onBrowserFeedback, onFeedback, onMenu, refresh }: {
+function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBrowserFeedback, onFeedback, onMenu }: {
   api: CompanionPairingApi;
   browserApi: BrowserControlApi;
   connection: ExtensionConnection;
   creatorAccountId: string;
-  onCount: (count: number | null) => void;
   onBrowserFeedback: (text: string | null) => void;
   onFeedback: (feedback: PairingListFeedback | null) => void;
   /** Disconnecting is rare, so each linked extension's disconnect sits in the section menu. */
   onMenu: (items: readonly SectionMenuItem[] | null) => void;
-  refresh: string;
 }) {
   const [pins, setPins] = useState<CompanionPairingStatus[]>([]);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [revision, setRevision] = useState(0);
   const [confirming, setConfirming] = useState<CompanionPairingStatus | null>(null);
   const [checked, setChecked] = useState(false);
   const operation = useRef<AbortController | null>(null);
   const { isCreator } = usePermissions();
-  const retry = useCallback(() => setRevision((value) => value + 1), []);
   const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => { onFeedback({ failed, unavailable, busy, retry }); }, [failed, unavailable, busy, retry, onFeedback]);
   useEffect(() => () => onFeedback(null), [onFeedback]);
   const browser = useSyncExternalStore(
     bridgeTransportStore.subscribe,
@@ -470,48 +423,43 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onCou
     () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
   );
   useRevealHold(!checked);
-  useEffect(() => {
-    const controller = new AbortController();
-    operation.current = controller;
+  const list = useCommittedRead(api, async signal => {
     setBusy(true);
-    void api.pins(controller.signal).then((values) => {
-      if (controller.signal.aborted) return;
-      if (values.some((pin) => pin.creator_account_id !== creatorAccountId || pin.state !== 'admitted')) {
-        throw new Error('Connection scope changed.');
-      }
+    const values = await api.pins(signal);
+    if (values.some(pin => pin.creator_account_id !== creatorAccountId || pin.state !== 'admitted')) {
+      throw new Error('Connection scope changed.');
+    }
+    return () => {
       setPins(values);
-      onCount(values.length);
       setFailed(false);
-    }).catch(() => {
-      if (controller.signal.aborted) return;
-      setFailed(true);
-      onCount(null);
-    }).finally(() => {
-      if (controller.signal.aborted) return;
       setBusy(false);
       setChecked(true);
-    });
-    return () => { controller.abort(); operation.current?.abort(); };
-  }, [api, creatorAccountId, onCount, refresh, revision]);
+    };
+  }, () => { setFailed(true); setBusy(false); setChecked(true); });
+  useLayoutEffect(() => {
+    onFeedback({ pins: checked ? pins : null, failed, unavailable, busy });
+  }, [checked, pins, failed, unavailable, busy, onFeedback]);
+  useEffect(() => () => operation.current?.abort(), []);
   const revoke = async (pin: CompanionPairingStatus) => {
+    list.pause();
     operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
+    const binding = bridgeTransportStore.getState().session;
     setBusy(true);
     setConfirming(null);
     try {
       setUnavailable(false);
       await api.revoke(pin.pairing_id, pin.version, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || binding !== bridgeTransportStore.getState().session) return;
       const next = pins.filter((value) => value.pairing_id !== pin.pairing_id);
       setPins(next);
-      onCount(next.length);
       setFailed(false);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof InboxCommandRefused && error.reason === 'unavailable') setUnavailable(true);
       else setFailed(true);
-    } finally { if (!controller.signal.aborted) setBusy(false); }
+    } finally { if (!controller.signal.aborted) setBusy(false); list.resume(); }
   };
   useEffect(() => {
     onMenu(pins.length === 0 ? null : pins.map((pin, index) => ({
@@ -582,7 +530,7 @@ export function CompanionPairingControls({ api = companionPairingApi, browserApi
           api={api}
           browserApi={browserApi}
           onboarding={onboarding}
-          connection={extensionConnection(connection === 'connected' ? agent : null)}
+          connection={extensionConnection(connection === 'connected' && agent?.creator_account_id === creatorAccountId ? agent : null)}
           creatorAccountId={creatorAccountId}
           embedded={embedded}
         />

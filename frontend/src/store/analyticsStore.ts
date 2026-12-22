@@ -14,8 +14,7 @@ import {
   type AnalyticsReadState,
 } from '../analytics';
 import { FindingsClientError } from '../analytics/findingsClient';
-import { subscribeAnalyticsPublications, type SubscribePublications } from '../analytics/publicationEvents';
-import { analyticsDeadline, readiness, subscribeReadiness } from '../services/startupReadiness';
+import { analyticsDeadline } from '../services/startupReadiness';
 
 
 interface AnalyticsStoreActions {
@@ -38,7 +37,6 @@ interface AnalyticsStoreDependencies {
   fetchUpdate?: typeof fetchAnalyticsUpdate;
   readPublication?: typeof readFindingsPublication;
   source?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
-  subscribePublications?: SubscribePublications;
 }
 
 const loadingState = (): AnalyticsReadState => ({
@@ -76,7 +74,6 @@ export function createAnalyticsStore(
   let activeRequest: AbortController | null = null;
   let requestSequence = 0;
   const source = dependencies.source ?? bridgeTransportStore;
-  const subscribePublications = dependencies.subscribePublications ?? subscribeAnalyticsPublications;
   let closePublications: (() => void) | null = null;
   let publicationScope = '';
   let publicationSequence = 0;
@@ -90,6 +87,9 @@ export function createAnalyticsStore(
   let sourceKey = '';
   const currentSourceKey = () => {
     const value = source.getState();
+    if (value.session?.binding) {
+      return value.connection === 'connected' && !value.reconnectGrace ? String(value.bindingRevision) : '';
+    }
     return value.connection === 'connected' && !value.reconnectGrace && value.viewRevision !== null
       ? `${value.creatorAccountId}:${value.projection.canonical_revision}:${value.projection.projected_revision}:${value.projection.status}:${value.coverage.generation_id}:${value.coverage.status}` : '';
   };
@@ -97,6 +97,7 @@ export function createAnalyticsStore(
   return createStore<AnalyticsStoreState>((set, get) => {
     let reportRead: AbortController | null = null;
     let reportPending = false;
+    let reportFailed = false;
     let waitingForMetrics = false;
     let reportTimer: ReturnType<typeof setTimeout> | null = null;
     let reportDelay = 2000;
@@ -213,7 +214,7 @@ export function createAnalyticsStore(
 
       try {
         const update = await fetchUpdate({ range: dateRange, signal: controller.signal });
-        if (!active || sequence !== requestSequence) return;
+        if (!active || sequence !== requestSequence || (pendingInvalidation && source.getState().session?.binding)) return;
         const model = adaptAnalyticsReadModel(update);
         const status = classifyAnalyticsModel(model);
         metricsReady = true;
@@ -242,7 +243,7 @@ export function createAnalyticsStore(
       const account = source.getState().creatorAccountId;
       if (!active || !account || !publicationScope) return;
       cancelReportTimer();
-      reportPending = false;
+      reportPending = reportFailed = false;
       waitingForMetrics = false;
       reportRead?.abort();
       const controller = new AbortController();
@@ -250,7 +251,7 @@ export function createAnalyticsStore(
       const cancelDeadline = analyticsDeadline(() => controller.abort());
       try {
         const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
-        if (reportRead !== controller) return;
+        if (reportRead !== controller || reportPending) return;
         controller.signal.throwIfAborted();
         initialFindingsRetry = false;
         if (!publication) {
@@ -261,6 +262,7 @@ export function createAnalyticsStore(
         }
       } catch (error) {
         if (reportRead === controller) {
+          reportFailed = true;
           const building = error instanceof FindingsClientError && error.state === 'building';
           waitingForMetrics = initialFindingsRetry && !metricsReady && !building;
           const retrying = building || initialFindingsRetry || reportPending;
@@ -315,7 +317,7 @@ export function createAnalyticsStore(
     };
     const reconcilePublications = () => {
       const value = source.getState();
-      const owner = JSON.stringify([value.creatorAccountId, value.session?.bridge_session_id]);
+      const owner = JSON.stringify([value.creatorAccountId, value.session?.binding ? value.bindingRevision : value.session?.bridge_session_id]);
       const realtime = value.connection === 'connected' && value.readModelState === 'realtime';
       const changedAccount = frameAccount !== value.creatorAccountId;
       frameAccount = value.creatorAccountId;
@@ -362,27 +364,16 @@ export function createAnalyticsStore(
         if (reportRead) reportPending = true;
         else void refreshFindings();
       };
-      let closeStream: (() => void) | null = null;
-      let interrupted = false;
-      const syncStream = () => {
-        const startup = readiness();
-        if (startup && startup.analytics !== 'ready') {
-          if (closeStream) interrupted = true;
-          closeStream?.();
-          closeStream = null;
-        } else if (!closeStream) {
-          closeStream = subscribePublications(readPublication, () => { readPublication(); readReport(); }, readReport);
-          if (interrupted) {
-            // Recover changes missed while the stream was closed. Waiting reads resume themselves.
-            interrupted = false;
-            if (!activeRequest) readPublication();
-            if (!reportRead) readReport();
-          }
-        }
-      };
-      const unsubscribeStartup = subscribeReadiness(syncStream);
-      closePublications = () => { unsubscribeStartup(); closeStream?.(); };
-      syncStream();
+      let last = value.publications;
+      closePublications = source.subscribe(() => {
+        const heads = source.getState().publications;
+        if (!heads || last === heads) return;
+        const previous = last;
+        last = heads;
+        if (previous?.metrics !== heads.metrics || (!activeRequest && get().state.status === 'error')) readPublication();
+        if (previous && previous.findings !== heads.findings) set({ publication: null, publicationStatus: 'pending' });
+        if (previous?.findings !== heads.findings || reportFailed) readReport();
+      });
       readReport();
     };
 

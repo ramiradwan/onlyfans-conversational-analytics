@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from threading import BoundedSemaphore, Lock
 from collections.abc import Callable
 from app.persistence import sqlite_api as sqlite3
 from dataclasses import dataclass
@@ -14,6 +16,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from app.persistence.database import (
+    INBOX_SPACE, inbox_title,
     PROJECTION_KEY_SCOPE,
     CanonicalSQLite,
     LocalSQLite,
@@ -1674,7 +1677,7 @@ class HistoryRepository:
             ).fetchone()
             return (0, 0) if row is None else (int(row[0]), int(row[1]))
 
-    def coverage(self, account_id: str) -> dict[str, Any]:
+    def coverage(self, account_id: str, *, status_only=False) -> dict[str, Any]:
         with self.database.read() as connection:
             head = connection.execute(
                 """SELECT active_generation_id,last_complete_generation_id
@@ -1706,15 +1709,19 @@ class HistoryRepository:
                    WHERE creator_account_id=? AND generation_id=?""",
                 (account_id, head[0]),
             ).fetchone()
-            counts = connection.execute(
-                """SELECT COUNT(*),SUM(CASE WHEN history_started_at IS NOT NULL
-                       AND head_reconciled_through IS NOT NULL THEN 1 ELSE 0 END),
-                       MIN(earliest_observed_at),MAX(head_reconciled_through)
-                   FROM coverage_members WHERE creator_account_id=? AND generation_id=?""",
-                (account_id, head[0]),
-            ).fetchone()
-            total = int(counts[0] or 0)
-            complete = int(counts[1] or 0)
+            if status_only:
+                return {"status": "complete" if generation[1] == "complete" else "partial"}
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 37:
+                counts = connection.execute(
+                    "SELECT total,complete FROM inbox_coverage_counts WHERE creator_account_id=? AND generation_id=?",
+                    (account_id, head[0]),
+                ).fetchone()
+            else:
+                counts = connection.execute(
+                    """SELECT COUNT(*),SUM(history_started_at IS NOT NULL AND head_reconciled_through IS NOT NULL)
+                       FROM coverage_members WHERE creator_account_id=? AND generation_id=?""", (account_id, head[0]),
+                ).fetchone()
+            total, complete = (counts[0], counts[1] or 0) if counts else (0, 0)
             state = generation[1]
             status = "complete" if state == "complete" else "partial"
             phase = {
@@ -1768,18 +1775,18 @@ class HistoryRepository:
                     "latest_acquired_at": row[2], "data_as_of": row[3] or row[0],
                     "reason_code": None if complete else "head_not_reconciled"}
 
-    def live_freshness(self, account_id: str, now: datetime | None = None) -> dict[str, Any]:
+    def live_freshness(self, account_id: str, now: datetime | None = None, *, catchup=None) -> dict[str, Any]:
         now = now or utc_now()
         # Reuse the supported check and ingest-state read within this synchronous
         # operation. A catchup transition still gets its own durable transaction.
         with self.database.shared_reads():
             if self.catchup.supported(account_id):
-                status = self.catchup.state(account_id, now=now)
+                status = catchup if catchup is not None else self.catchup.state(account_id, now=now)
                 with self.database.read() as connection:
-                    row = connection.execute("SELECT last_observed_at,last_committed_at,pending_event_count FROM live_ingest_state WHERE creator_account_id=?", (account_id,)).fetchone()
+                    row = connection.execute("SELECT last_observed_at,last_committed_at,pending_event_count,expires_at FROM live_ingest_state WHERE creator_account_id=?", (account_id,)).fetchone()
                 return {"status": "current" if status["status"] == "current" else "delayed",
                         "last_observed_at": None if row is None else row[0],
-                        "last_committed_at": None if row is None else row[1], "expires_at": None,
+                        "last_committed_at": None if row is None else row[1], "expires_at": None if row is None else row[3],
                         "pending_count": None if row is None else row[2], "reason": status["reason"]}
             with self.database.read() as connection:
                 row = connection.execute(
@@ -1795,6 +1802,12 @@ class HistoryRepository:
                         "pending_count": row[3], "reason": None if current else "live_observation_expired"}
 
     def history_settings(self, account_id: str) -> dict[str, Any]:
+        with self.database.read() as connection:
+            current = connection.execute(
+                "SELECT * FROM history_settings WHERE creator_account_id=?", (account_id,)
+            ).fetchone()
+            if current is not None:
+                return dict(current)
         now = _iso(utc_now())
         with self.database.transaction() as connection:
             self._ensure_account(connection, account_id, now)
@@ -1885,6 +1898,12 @@ class HistoryRepository:
         self, account_id: str, config_revision: str
     ) -> dict[str, Any]:
         """Advance desired history settings to effective only after Agent confirmation."""
+        settings = self.history_settings(account_id)
+        # The Agent repeats its revision with every heartbeat, also one that does not concern history.
+        if settings["required_config_revision"] != config_revision or (
+                settings["effective_config_revision"] == config_revision
+                and settings["effective_settings_revision"] == settings["settings_revision"]):
+            return settings
         now = _iso(utc_now())
         with self.database.transaction() as connection:
             self._ensure_account(connection, account_id, now)
@@ -1935,6 +1954,142 @@ def _quarantine_projection_files(path: Path) -> None:
                     source,
                     target.with_name(f".{target.name}.{nonce}.quarantine{suffix}"),
                 )
+
+
+class InboxSearch:
+    capacity = BoundedSemaphore(8)
+    waiting = {}
+    lock = Lock()
+    wake = None
+
+    @classmethod
+    def available(cls, resource):
+        with cls.lock:
+            ready = [entry for entry, key in cls.waiting.items() if key == resource]
+            for entry in ready:
+                del cls.waiting[entry]
+        for entry in ready:
+            entry.wake()
+
+    def _wait(self, resource=None):
+        with self.lock:
+            self.waiting.pop(self, None)
+            if resource and self.wake:
+                self.waiting[self] = resource
+
+    def __init__(self, owner, account):
+        self.owner, self.account = owner, account
+        self.db = self.query = self.cut = None
+        self.anchors = {}
+
+    def close(self):
+        self._wait()
+        self.anchors.clear()
+        if self.db is not None:
+            self.db.close()
+            self.db = self.query = self.cut = None
+            self.capacity.release()
+            self.available(self.capacity)
+
+    def _changes(self, db, cut):
+        if not self.cut or not 0 < (gap := cut["read_revision"] - self.cut["read_revision"]) <= 100:
+            return None
+        rows = db.execute("""SELECT read_revision, generation_id, touched_conversations_json FROM projection_change_log
+            WHERE creator_account_id=? AND projection_slot IN (0,1) AND read_revision BETWEEN ? AND ?
+            AND change_kind='incremental' ORDER BY read_revision""",
+            (self.account, self.cut["read_revision"] + 1, cut["read_revision"])).fetchall()
+        if len(rows) != gap or rows[-1][1] != cut["generation_id"]:
+            return None
+        keys = set()
+        for index, (revision, _, changes) in enumerate(rows, self.cut["read_revision"] + 1):
+            ids = json.loads(changes)["conversation_ids"]
+            if revision != index or ids is None:
+                return None
+            keys.update(ids)
+        return list(keys)
+
+    def _index(self, slot, query, cursor, keys):
+        db = self.db
+        where, param = "cid>?", cursor
+        if keys is not None:
+            where, param = "cid IN (SELECT value FROM json_each(?))", _json(keys)
+            for (unread,) in db.execute(f"DELETE FROM matches WHERE {where} RETURNING unread", (param,)):
+                self.total -= 1
+                self.unread -= unread
+        rows = db.execute(f"""SELECT cid,rank,unread,document_json FROM inbox_order
+            CROSS JOIN conversation_summaries ON (creator_account_id,projection_slot,conversation_id)=(account,slot,cid)
+            WHERE account=? AND slot=? AND {where} ORDER BY cid LIMIT 100""", (self.account, slot, param)).fetchall()
+        for cid, rank, unread, document in rows:
+            item = json.loads(document)
+            text = (item["latest_message"] or {}).get("text") or ""
+            preview = re.sub(f"[{INBOX_SPACE}]+", " ", re.sub("<[^>]+>", " ", text)).strip(INBOX_SPACE)
+            if any(query in value.lower() for value in (inbox_title(item), item["platform_user_id"] or "", preview)):
+                db.execute("INSERT INTO matches VALUES(?,?,?)", (cid, rank, unread))
+                self.total += 1
+                self.unread += unread
+        return rows[-1][0] if len(rows) == 100 else None
+
+    def page(self, query, unread, after, active):
+        _, cut = self.owner._projection_authority(self.account, require_replay=True)
+        query = query.strip(INBOX_SPACE).lower()
+        if query != self.query:
+            self.close()
+        if self.db is None:
+            self._wait(self.capacity)
+            if not self.capacity.acquire(False):
+                raise ProjectionReplayPending("search_busy")
+            try:
+                self._wait()
+                self.db = self.owner.database.connect(existing_only=True)
+                self.db.execute("PRAGMA temp_store=MEMORY")
+            except Exception:
+                if self.db is None:
+                    self.capacity.release()
+                self.close()
+                raise
+        db = self.db
+        db.execute("BEGIN")
+        try:
+            self._wait((self.owner, self.account))
+            slot = self.owner._inbox_slot(db, self.account, cut)
+            self._wait()
+            if self.cut != cut:
+                keys = self._changes(db, cut)
+                if keys is None:
+                    db.execute("DROP TABLE IF EXISTS temp.matches")
+                    db.execute("CREATE TEMP TABLE matches(cid TEXT PRIMARY KEY,rank BLOB UNIQUE,unread INTEGER)")
+                    db.execute("CREATE INDEX matched_unread ON matches(unread,rank)")
+                    self.total = self.unread = 0
+                    cursor = ""
+                    while cursor is not None:
+                        if not active():
+                            return None
+                        cursor = self._index(slot, query, cursor, None)
+                else:
+                    for offset in range(0, len(keys), 100):
+                        if not active():
+                            return None
+                        self._index(slot, query, "", keys[offset:offset + 100])
+            start = self.anchors.get((unread, after), b"" if after is None else None)
+            clause = "AND unread=1" if unread else ""
+            rows = db.execute(f"""SELECT cid,rank,document_json FROM matches
+                CROSS JOIN conversation_summaries ON (creator_account_id,projection_slot,conversation_id)=(?,?,cid)
+                WHERE rank>? {clause} ORDER BY rank LIMIT 51""", (self.account, slot, start)).fetchall()
+            if len(rows) > 50:
+                self.anchors[unread, rows[49][0]] = rows[49][1]
+            items = [json.loads(row[2]) for row in rows[:50]]
+            db.commit()
+            self.owner.confirm_page_authority(self.account, cut)
+            if not active() or self.owner.canonical.database.projection_deletion_fenced(self.account):
+                return None
+            self.query, self.cut = query, cut
+            return dict(creator_account_id=self.account, items=items, total=self.unread if unread else self.total, more=len(rows) > 50)
+        except ProjectionReplayPending:
+            db.rollback()
+            raise
+        finally:
+            if db.in_transaction or not active():
+                self.close()
 
 
 class ProjectionRepository:
@@ -2144,8 +2299,90 @@ class ProjectionRepository:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
+    def pending_inbox_accounts(self):
+        with self.database.read() as db:
+            return [row[0] for row in db.execute("SELECT DISTINCT account FROM inbox_build")]
+
+    def inbox_index_pending(self, account_id):
+        with self.database.read() as db:
+            return db.execute("SELECT 1 FROM inbox_build WHERE account=? LIMIT 1", (account_id,)).fetchone() is not None
+
+    def index_inbox_slice(self, account_id, limit=100):
+        if not 1 <= limit <= 100:
+            raise ValueError("Invalid index slice")
+        with self.database.transaction() as db:
+            progress = db.execute("SELECT slot,through FROM inbox_build WHERE account=? LIMIT 1", (account_id,)).fetchone()
+            if progress is None:
+                return 0
+            slot, through = progress
+            keys = db.execute(
+                """SELECT conversation_id FROM conversation_summaries
+                   WHERE creator_account_id=? AND projection_slot=? AND conversation_id>?
+                   ORDER BY conversation_id LIMIT ?""", (account_id, slot, through, limit),
+            ).fetchall()
+            if keys:
+                db.execute(
+                    """INSERT OR IGNORE INTO inbox_order SELECT * FROM inbox_source
+                       WHERE account=? AND slot=? AND cid>? AND cid<=?""", (account_id, slot, through, keys[-1][0]),
+                )
+                db.execute("UPDATE inbox_build SET through=? WHERE account=? AND slot=?", (keys[-1][0], account_id, slot))
+            if len(keys) < limit:
+                db.execute("DELETE FROM inbox_build WHERE account=? AND slot=?", (account_id, slot))
+        if len(keys) < limit:
+            InboxSearch.available((self, account_id))
+        return len(keys)
+
+    def _inbox_slot(self, db, account, authority):
+        active = self._readable_projection_account(db, account, authority)
+        if active is None or self.canonical.database.projection_deletion_fenced(account):
+            raise ProjectionReplayPending("projection_unavailable")
+        slot = int(active[5])
+        if db.execute("SELECT 1 FROM inbox_build WHERE account=? AND slot=?", (account, slot)).fetchone():
+            raise ProjectionReplayPending("index_pending")
+        return slot
+
+    def inbox_window(self, account, *, after=None, unread=False, selected=None, limit=50, start="00"):
+        if not 1 <= limit <= 50:
+            raise ValueError("Invalid window size")
+        _, authority = self._projection_authority(account, require_replay=True)
+        with self.database.read_snapshot() as db:
+            slot = self._inbox_slot(db, account, authority)
+            scope = (authority["generation_id"], unread)
+            if after is not None and after[:2] != scope:
+                raise ProjectionCursorStale("cursor_stale")
+            total, count = db.execute("SELECT total,unread FROM inbox_counts WHERE account=? AND slot=?",
+                                      (account, slot)).fetchone()
+            predicate = "AND unread=1" if unread else ""
+            floor = after[2] if after else bytes.fromhex(start)
+            above = db.execute("""SELECT rank FROM inbox_order WHERE account=? AND slot=? AND rank<?
+                ORDER BY rank DESC LIMIT ?""", (account, slot, floor, 2 * limit)).fetchall()
+            previous = above[limit - 1][0].hex() if len(above) == 2 * limit else "00" if above else None
+            keys = db.execute(
+                f"""SELECT cid,rank FROM inbox_order WHERE account=? AND slot=? {predicate}
+                    AND rank>{"" if after else "="}? ORDER BY rank LIMIT ?""", (account, slot, floor, limit + 1),
+            ).fetchall()
+
+            def summary(cid):
+                row = db.execute(
+                    """SELECT document_json FROM conversation_summaries WHERE creator_account_id=?
+                       AND projection_slot=? AND conversation_id=?""", (account, slot, cid),
+                ).fetchone()
+                return json.loads(row[0]) if row else None
+
+            items = [summary(key[0]) for key in keys[:limit]]
+            choice = summary(selected) if selected is not None else None
+            cursor = (*scope, keys[limit - 1][1]) if len(keys) > limit else None
+        self.confirm_page_authority(account, authority)
+        if self.canonical.database.projection_deletion_fenced(account):
+            raise ProjectionReplayPending("projection_unavailable")
+        return dict(items=items, selected=choice, next=cursor, total=total, unread=count, generation=authority,
+                    rank=keys[0][1].hex() if keys else None, previous=previous, following=keys[limit][1].hex() if cursor else None)
+
     def active_generation(self, account_id: str) -> dict[str, Any] | None:
         _, authority = self._projection_authority(account_id)
+        return self._active_generation(account_id, authority)
+
+    def _active_generation(self, account_id, authority):
         with self.database.read() as connection:
             connection.execute("BEGIN")
             row = self._readable_projection_account(connection, account_id, authority)
@@ -2673,7 +2910,7 @@ class ProjectionRepository:
                     )
                     if finish:
                         self._finish_reseed(account_id, committed[5], committed[1], committed[3])
-                    return self.snapshot(account_id)
+                    return {"view_revision": int(committed[2])}
 
             if target_revision is None:
                 canonical_connection.rollback()
@@ -2975,7 +3212,7 @@ class ProjectionRepository:
         )
         if finish_reseed:
             self._finish_reseed(account_id, build_slot, target_revision, now)
-        return self.snapshot(account_id)
+        return {"view_revision": next_view}
 
     def conversation_exists(self, account_id: str, conversation_id: str) -> bool:
         _, authority = self._projection_authority(account_id, require_replay=True)
@@ -3001,6 +3238,7 @@ class ProjectionRepository:
         *,
         limit: int,
         cursor: Callable[[], tuple[tuple[str, str] | None, str | None, int | None]],
+        around: str | None = None,
         prepare: Callable[[list[dict[str, Any]], bool, dict[str, Any]], None] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, dict[str, Any], dict[str, Any], dict[str, Any]]:
         _, authority = self._projection_authority(account_id, require_replay=True)
@@ -3010,6 +3248,21 @@ class ProjectionRepository:
             if account is None or not self._conversation_exists_in(connection, account_id, int(account[5]), conversation_id):
                 raise ProjectionConversationMissing
             before, expected_generation, expected_revision = cursor()
+            if around:
+                scope = (account_id, int(account[5]), conversation_id)
+                point = connection.execute(
+                    """SELECT sent_at,message_id FROM projection_messages
+                       WHERE creator_account_id=? AND projection_slot=? AND conversation_id=? AND message_id=?""",
+                    (*scope, around),
+                ).fetchone()
+                if point:
+                    boundary = connection.execute(
+                        """SELECT sent_at,message_id FROM projection_messages
+                           WHERE creator_account_id=? AND projection_slot=? AND conversation_id=?
+                             AND (sent_at,message_id)>(?,?) ORDER BY sent_at,message_id LIMIT 1 OFFSET ?""",
+                        (*scope, *point, limit // 2),
+                    ).fetchone()
+                    before = tuple(boundary) if boundary else None
             items, has_more, generation = self._message_rows_in(
                 connection, account, account_id, conversation_id,
                 before, limit, expected_generation, expected_revision,
@@ -3069,8 +3322,8 @@ class ProjectionRepository:
         parameters: list[Any] = [account_id, int(account[5]), conversation_id]
         predicate = ""
         if before is not None:
-            predicate = " AND (sent_at < ? OR (sent_at = ? AND message_id < ?))"
-            parameters.extend([before[0], before[0], before[1]])
+            predicate = " AND (sent_at,message_id)<(?,?)"
+            parameters.extend(before)
         parameters.append(limit + 1)
         rows = connection.execute(
             f"""SELECT message_id,text,sent_at,direction,sentiment
@@ -3099,10 +3352,19 @@ class ProjectionRepository:
             "generated_at": account[3],
         }
 
-    def snapshot(self, account_id: str) -> dict[str, Any]:
+    def window_snapshot(self, account_id: str, *, start="00", selected=None) -> dict[str, Any]:
+        with self.page_reads(), self.database.update_connections():
+            return self._window_snapshot(account_id, start, selected)
+
+    def _window_snapshot(self, account_id, start, selected):
         coverage = self.canonical.coverage(account_id)
         live = self.canonical.live_freshness(account_id)
-        canonical_revision, authority = self._projection_authority(account_id)
+        canonical_revision, authority = self._projection_authority(account_id, require_replay=True)
+        page = None
+        if authority:
+            page = self.inbox_window(account_id, start=start, selected=selected)
+            if page["generation"] != authority:
+                raise ProjectionCursorStale("cursor_stale")
         with self.database.read() as connection:
             connection.execute("BEGIN")
             raw_account = connection.execute(
@@ -3114,15 +3376,7 @@ class ProjectionRepository:
                 conversations = []
                 analytics_row = None
             else:
-                conversations = [
-                    json.loads(row[0])
-                    for row in connection.execute(
-                        """SELECT document_json FROM conversation_summaries
-                           WHERE creator_account_id=? AND projection_slot=?
-                           ORDER BY conversation_id""",
-                        (account_id, int(account[5])),
-                    )
-                ]
+                conversations = page["items"] if page else []
                 analytics_row = connection.execute(
                     """SELECT document_json FROM projection_analytics
                         WHERE creator_account_id=? AND projection_slot=?""",
@@ -3157,7 +3411,16 @@ class ProjectionRepository:
             }
         else:
             analytics = json.loads(analytics_row[0])
+        if (authority and account is None) or self._projection_authority(account_id, require_replay=True)[1] != authority:
+            raise ProjectionCursorStale("cursor_stale")
+        window = dict(
+            start=start, rank=page["rank"] if page else None, total=page["total"] if page else 0, unread=page["unread"] if page else 0,
+            selected=page["selected"] if page else None, previous=page["previous"] if page else None,
+            next=page["following"] if page else None, generation=authority["generation_id"] if authority else None,
+            revision=authority["read_revision"] if authority else 0,
+        )
         return {
+            "window": window,
             "creator_account_id": account_id,
             "view_revision": 0 if account is None else int(account[2]),
             "generated_at": now if account is None else account[3],

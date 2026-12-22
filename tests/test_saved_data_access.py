@@ -217,3 +217,28 @@ def test_changed_local_owner_is_denied(workspace, change):
                                   WHERE grant_type='membership_snapshot'""")
     assert client.post(saved_data.PREFIX + "/available").json() == {"available": False}
     assert client.post(saved_data.PREFIX + "/login/begin").status_code == 403
+
+def test_only_the_open_archive_session_follows_committed_removals(workspace):
+    from types import SimpleNamespace
+    client, store, key, clock = workspace
+    clock[0] += timedelta(days=30)
+    api = saved_data.PREFIX
+    options = client.post(api + "/login/begin").json()
+    issued = client.post(api + "/login/finish", json=_authentication_payload(key, options["challenge"], counter=2))
+    assert issued.status_code == 200
+    request = SimpleNamespace(app=client.app, cookies=client.cookies)
+    watcher = saved_data.saved_session_events(request, store)
+    before = watcher.read()
+    assert before[0] == "available"
+    db = saved_data.transport_manager.canonical_database
+    with pytest.raises(RuntimeError):
+        with db.transaction() as connection:
+            connection.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1")
+            raise RuntimeError
+    assert watcher.read() == before
+    assert client.post(api + "/messages/delete?message_id=message-1",
+                       headers={"x-csrf-token": issued.json()["csrf_token"]}).status_code == 200
+    assert watcher.read() != before
+    assert watcher.read()[0] == "available"
+    client.post(api + "/lock")
+    assert watcher.read()[0] == "locked"

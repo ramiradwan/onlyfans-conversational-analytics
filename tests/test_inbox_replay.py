@@ -19,7 +19,7 @@ from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from tests.test_projection_v2 import (
-    ACCOUNT, INSTALLATION, STREAM, StreamKey, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
+    ACCOUNT, INSTALLATION, STREAM, StreamKey, catch_up_window, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
 )
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -83,8 +83,10 @@ def _reference(repo, root, index):
         CreatorVaultRetention._queue_reseed(db, ACCOUNT, NOW.isoformat())
     before = CreatorVaultRetention(repo.database).barriers(ACCOUNT)
     assert CreatorVaultRetention(other.database).barriers(ACCOUNT) == before
-    snapshot = other.projection.catch_up(ACCOUNT)
-    actual = repo.projection.snapshot(ACCOUNT)
+    snapshot = catch_up_window(other.projection)
+    while repo.projection.inbox_index_pending(ACCOUNT):
+        repo.projection.index_inbox_slice(ACCOUNT)
+    actual = repo.projection.window_snapshot(ACCOUNT)
     assert snapshot["coverage"] == actual["coverage"]
     assert snapshot["conversations"] == actual["conversations"]
     active = max(_slots(other), key=lambda s: s[2])
@@ -95,12 +97,229 @@ def _append(repo, key, seq, record):
     commit_message_delta(repo, key, sequence=seq, origin="passive", message=record)
 
 
+def _index_seed(repo, count):
+    commit_seed(repo)
+    owner = repo.projection
+    owner.catch_up(ACCOUNT)
+    with repo.projection_database.transaction() as db:
+        doc = json.loads(db.execute("SELECT document_json FROM conversation_summaries WHERE projection_slot=0").fetchone()[0])
+        def rows():
+            for n in range(1, count):
+                key = f"row-{n:06}"
+                item = dict(doc, conversation_id=key, display_name=["Z", " z ", "Apple", "♥", "😀", "Ｐ"][n % 6],
+                            unread_count=n % 3, last_message_at=None if n % 8 == 0 else f"2026-03-0{n % 3 + 1}T00:00:00Z")
+                yield ACCOUNT, 0, key, json.dumps(item)
+        db.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?)", rows())
+    return owner
+
+
+@pytest.mark.parametrize("size", [11, 1000, 100000])
+def test_indexed_inbox_windows_match_reference_with_key_only_lookahead(tmp_path, size, monkeypatch):
+    owner = _index_seed(_open(tmp_path), size)
+    with owner.database.read() as db:
+        reference = [json.loads(row[0]) for row in db.execute(
+            "SELECT document_json FROM conversation_summaries WHERE creator_account_id=? AND projection_slot=0",
+            (ACCOUNT,))]
+    first = owner.window_snapshot(ACCOUNT)
+    assert first['window']['total'] == size
+    assert len(first['conversations']) == min(50, size)
+    reference.sort(key=lambda doc: (-(int(doc["last_message_at"][9]) if doc["last_message_at"] else 0),
+        doc["display_name"].strip().lower().encode("utf-16-be") if doc["last_message_at"] else b"", doc["conversation_id"]))
+    assert len(reference) == size
+    with owner.database.read() as db:
+        middle = db.execute("SELECT rank FROM inbox_order WHERE account=? AND slot=0 AND cid=?",
+                            (ACCOUNT, reference[size // 2]["conversation_id"])).fetchone()[0].hex()
+    statements, decoded = [], []
+    execute = _TrackedConnection.execute
+    loads = json.loads
+
+    def trace(db, sql, args=()):
+        if "FROM inbox_order" in sql and "ORDER BY" in sql:
+            statements.append(" ".join(row[3] for row in execute(db, "EXPLAIN QUERY PLAN " + sql, args)))
+        return execute(db, sql, args)
+
+    def decode(text, *args, **kwargs):
+        result = loads(text, *args, **kwargs)
+        if isinstance(result, dict) and "conversation_id" in result:
+            decoded.append(1)
+        return result
+
+    monkeypatch.setattr(_TrackedConnection, "execute", trace)
+    monkeypatch.setattr(json, "loads", decode)
+    for start, offset in (("00", 0), (middle, size // 2)):
+        decoded.clear()
+        result = owner.window_snapshot(ACCOUNT, start=start, selected=reference[-1]["conversation_id"])
+        assert len(decoded) <= 51
+        assert result["window"]["total"] == size
+        assert result["conversations"] == reference[offset:offset+50]
+        assert result["window"]["selected"] == reference[-1]
+    for unread in [False, True]:
+        expected = [item for item in reference if not unread or item["unread_count"]]
+        for offset in sorted({0, (len(expected) // 100) * 50, (len(expected) - 1) // 50 * 50}):
+            cursor = None
+            if offset:
+                with owner.database.read() as db:
+                    rank = db.execute("SELECT rank FROM inbox_order WHERE account=? AND slot=0 AND cid=?",
+                                      (ACCOUNT, expected[offset - 1]["conversation_id"])).fetchone()[0]
+                cursor = (owner.active_generation(ACCOUNT)["generation_id"], unread, rank)
+            decoded.clear()
+            window = owner.inbox_window(ACCOUNT, after=cursor, unread=unread, selected=reference[-1]["conversation_id"])
+            assert window["items"] == expected[offset:offset + 50]
+            assert window["selected"] == reference[-1]
+            assert window["total"] == size and window["unread"] == sum(x["unread_count"] > 0 for x in reference)
+            assert bool(window["next"]) == (len(expected) > offset + 50)
+            assert len(decoded) <= 51
+            assert "SEARCH" in statements[-1] and "COVERING INDEX" in statements[-1]
+            assert "TEMP B-TREE" not in statements[-1] and "rank>?" in statements[-1]
+    result = owner.inbox_window(ACCOUNT, selected="missing")
+    assert result["selected"] is None
+    if result["next"]:
+        assert owner.inbox_window(ACCOUNT, after=result["next"])["items"] == reference[50:100]
+
+
+def test_indexed_inbox_owner_handles_moves_rollback_and_deletion(tmp_path):
+    repo = _open(tmp_path)
+    owner = _index_seed(repo, 101)
+    first = owner.inbox_window(ACCOUNT)
+    with repo.projection_database.transaction() as db:
+        db.execute("SAVEPOINT change")
+        db.execute("DELETE FROM conversation_summaries")
+        db.execute("ROLLBACK TO change")
+        db.execute("RELEASE change")
+    assert owner.inbox_window(ACCOUNT) == first
+    with pytest.raises(RuntimeError), repo.projection_database.transaction() as db:
+        db.execute("DELETE FROM conversation_summaries")
+        raise RuntimeError
+    with repo.projection_database.transaction() as db:
+        db.execute("UPDATE conversation_summaries SET document_json=document_json")
+        db.execute("DELETE FROM conversation_summaries WHERE conversation_id='row-000001'")
+        db.execute("UPDATE conversation_summaries SET document_json=json_set(document_json,'$.unread_count',0) WHERE conversation_id='row-000002'")
+    after = owner.inbox_window(ACCOUNT, selected="row-000001")
+    assert after["total"] == 100 and after["unread"] == first["unread"] - 2
+    assert after["selected"] is None
+    with pytest.raises(LookupError):
+        owner.inbox_window("other")
+
+
+def test_indexed_inbox_rechecks_activation_and_deletion_after_selection(tmp_path, monkeypatch):
+    from app.persistence.history import ProjectionCursorStale
+
+    repo = _open(tmp_path)
+    key = commit_seed(repo, chats=[chat(str(i)) for i in range(60)] + [chat("chat-1")])
+    owner = repo.projection
+    owner.catch_up(ACCOUNT)
+    cursor = owner.inbox_window(ACCOUNT)["next"]
+    _append(repo, key, 1, raw_message("new"))
+    owner.catch_up(ACCOUNT)
+    with pytest.raises(ProjectionCursorStale):
+        owner.inbox_window(ACCOUNT, after=cursor)
+    assert owner.inbox_window(ACCOUNT)["items"][0]["conversation_id"] == "chat-1"
+    original = json.loads
+    fenced = False
+    def race(doc, *args, **kwargs):
+        nonlocal fenced
+        row = original(doc, *args, **kwargs)
+        if isinstance(row, dict) and "conversation_id" in row:
+            fenced = True
+        return row
+    monkeypatch.setattr(json, "loads", race)
+    monkeypatch.setattr(repo.database, "projection_deletion_fenced", lambda _: fenced)
+    with pytest.raises(LookupError):
+        owner.inbox_window(ACCOUNT, selected="chat-1")
+
+
+def test_indexed_inbox_resumes_migration_without_false_empty(tmp_path):
+    old, _ = _legacy(tmp_path)
+    commit_seed(old, chats=[chat(str(i)) for i in range(110)])
+    old.projection.catch_up(ACCOUNT)
+    owner = _open(tmp_path).projection
+    with pytest.raises(LookupError):
+        owner.inbox_window(ACCOUNT)
+    assert owner.index_inbox_slice(ACCOUNT, limit=17) == 17
+    with pytest.raises(LookupError):
+        owner.inbox_window(ACCOUNT)
+    owner = _open(tmp_path).projection
+    assert owner.pending_inbox_accounts() == [ACCOUNT]
+    slices = []
+    while owner.pending_inbox_accounts():
+        slices.append(owner.index_inbox_slice(ACCOUNT, limit=17))
+        assert len(slices) < 20
+    assert sum(slices) == 203 and max(slices) <= 17
+    assert owner.inbox_window(ACCOUNT)["total"] == 110
+
+
+def test_inbox_search_matches_full_oracle_and_never_rescans_one_change(tmp_path, monkeypatch):
+    from app.persistence.history import InboxSearch
+    repo = _open(tmp_path)
+    chats = [chat(f"chat-{i}") for i in range(1, 202)]
+    chats[-1]["display_name"] = "Ωmega"
+    key = commit_seed(repo, chats=chats, messages=[dict(raw_message(str(i), row["chat_id"]),
+        text="<i>CAFÉ</i> \n 東京" if i in (0, 200) else "hello") for i, row in enumerate(chats)])
+    owner = repo.projection
+    owner.catch_up(ACCOUNT)
+    assert "chat-201" not in {doc["conversation_id"] for doc in owner.inbox_window(ACCOUNT)["items"]}
+    original = json.loads
+    visits = []
+    def record(doc, *args, **kwargs):
+        item = original(doc, *args, **kwargs)
+        if isinstance(item, dict) and "conversation_id" in item:
+            visits.append(1)
+        return item
+    monkeypatch.setattr(json, "loads", record)
+    search = InboxSearch(owner, ACCOUNT)
+    try:
+        def ids(query, unread=False, after=None):
+            return [item["conversation_id"] for item in search.page(query, unread, after, lambda: True)["items"]]
+        for query in ("東", " café 東京 ", "é"):
+            assert ids(query) == ["chat-1", "chat-201"]
+        assert ids("<i>") == []
+        assert ids("Ω") == ["chat-201"]
+        assert ids("fan-chat-201") == ["chat-201"]
+        first = ids("hello")
+        assert len(first) == 50 and "chat-1" not in first
+        visits.clear()
+        second = ids("hello", after=first[-1])
+        assert len(second) == 50 and not set(first).intersection(second)
+        assert ids("hello", True) == [] and len(visits) <= 50
+        assert ids("東京") == ["chat-1", "chat-201"]
+        _append(repo, key, 1, dict(raw_message("second", "chat-2"), text="東京", sent_at="2026-07-20T10:00:00Z"))
+        owner.catch_up(ACCOUNT)
+        visits.clear()
+        assert ids("東京") == ["chat-2", "chat-1", "chat-201"]
+        assert len(visits) <= 5
+        _delete_upstream(repo, key, "chat", 2)
+        owner.catch_up(ACCOUNT)
+        visits.clear()
+        assert ids("東京") == ["chat-2", "chat-201"]
+        assert len(visits) <= 5
+    finally:
+        search.close()
+
+
+def test_inbox_search_replaces_or_retires_partial_results(tmp_path):
+    from app.persistence.history import InboxSearch
+    owner = _index_seed(_open(tmp_path), 1000)
+    search = InboxSearch(owner, ACCOUNT)
+    calls = []
+    def revoked():
+        calls.append(1)
+        return len(calls) < 3
+    try:
+        assert search.page("z", False, None, revoked) is None
+        found = search.page("apple", True, None, lambda: True)
+        assert found["total"] == 167 and len(found["items"]) == 50
+        assert all(item["display_name"] == "Apple" for item in found["items"])
+        assert search.page("apple", True, None, lambda: False) is None
+    finally:
+        search.close()
+
+
 def test_rebuild_seeds_both_slots_and_releases_keys(tmp_path):
     repo = _open(tmp_path)
     key = commit_seed(repo, messages=[raw_message("initial")])
     repo.projection.catch_up(ACCOUNT)
     with repo.projection_database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
     assert _slots(repo) == [(0, 1, 1), (1, 1, 0)]
     assert _rows(repo, 0) == _rows(repo, 1)
     _append(repo, key, 1, raw_message("next"))
@@ -212,7 +431,7 @@ def test_random_replay_matches_full_build(tmp_path, seed):
             repo = _open(tmp_path)
         if rng.randrange(2):
             repo = _open(tmp_path)
-        result = repo.projection.catch_up(ACCOUNT)
+        result = catch_up_window(repo.projection)
         assert result is not None
         rev = result["projection"]["projected_revision"]
         expected[rev] = _reference(repo, tmp_path, index)
@@ -293,8 +512,10 @@ else:
     if phase == 'material':
         repo._write_conversation_summaries = lambda *a, **kw: halt()
     if phase == 'snapshot':
-        repo.snapshot = lambda account: halt()
+        repo.window_snapshot = lambda account: halt()
     repo.catch_up(account)
+    if phase == 'snapshot':
+        repo.window_snapshot(account)
 """
 
 
@@ -461,7 +682,8 @@ def test_stop_during_replay(tmp_path, replay_seed, phase, operation):
             3 if phase in ("after-3", "snapshot") else 2
         )
     elif phase not in ("after-3", "snapshot"):
-        assert not repo.projection.snapshot(ACCOUNT)["conversations"]
+        with pytest.raises(LookupError, match="projection_unavailable"):
+            repo.projection.window_snapshot(ACCOUNT)
     if operation != "append" and phase in ("after-2", "before-3", "after-3", "snapshot"):
         with repo.projection_database.read() as db:
             assert not db.execute("SELECT 1 FROM projection_messages WHERE message_id='initial'").fetchall()
@@ -483,7 +705,7 @@ def test_interrupted_account_erasure_reuses_next_read_revision(tmp_path):
 
     repo = _open(tmp_path)
     assert _slots(repo) == [(0, 2, 1), (1, 2, 2)]
-    result = repo.projection.catch_up(ACCOUNT)
+    result = catch_up_window(repo.projection)
     assert result["view_revision"] == 2
     assert not repo.projection.pending_accounts()
     assert _slots(repo) == [(0, 2, 1), (1, 2, 2)]
@@ -529,7 +751,7 @@ def test_legacy_replay_removes_moved_message_before_rebuild(tmp_path, monkeypatc
     vault.delete_message(ACCOUNT, "moving")
     vault.import_message(ACCOUNT, action_ref="move", conversation=chat("chat-1"), message=raw_message("moving"))
     monkeypatch.setattr("app.persistence.history.CONVERSATION_BATCH_SIZE", 1)
-    result = repo.projection.catch_up(ACCOUNT)
+    result = catch_up_window(repo.projection)
     assert result["analytics"]["total_messages"]["value"] == 3
     _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, 0)})
 
@@ -551,7 +773,7 @@ def test_recreated_conversation_counts_import_once(tmp_path):
     for count in (2, 3, 4):
         vault.import_message(ACCOUNT, action_ref=str(count), conversation=chat("chat-1"),
                              message=raw_message(f"new-{count}"))
-        snapshot = repo.projection.catch_up(ACCOUNT)
+        snapshot = catch_up_window(repo.projection)
         assert snapshot["analytics"]["total_messages"]["value"] == count
         assert snapshot["analytics"]["inbound_messages"]["value"] == count
         assert len(snapshot["conversations"]) == 2
@@ -587,7 +809,7 @@ def migration_seed(tmp_path_factory):
     "INSERT INTO projection_accounts", "INSERT INTO conversation_summaries", "INSERT INTO projection_messages",
     "DROP TABLE projection_lpg_nodes", "DROP TABLE projection_message_analysis", "VACUUM",
     "INSERT INTO projection_analytics", "INSERT INTO projection_work_applied", "INSERT INTO schema_migrations",
-    "DROP TABLE inbox_seed", "PRAGMA user_version = 3", "done",
+    "DROP TABLE inbox_seed", "PRAGMA user_version = 3", "CREATE TABLE inbox_order", "done",
 ])
 def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
     root, previous = migration_seed
@@ -595,7 +817,7 @@ def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
     _crash(tmp_path, "migration-" + phase)
     old = ProjectionsSQLite(tmp_path / "inbox.sqlite3", key_scope=PROJECTION_KEY_SCOPE)
     with old.read() as db:
-        version = 4 if phase in ("VACUUM", "done") else 3 if phase.startswith("DROP TABLE projection_") else 2
+        version = 5 if phase in ("VACUUM", "done") else 4 if phase == "CREATE TABLE inbox_order" else 3 if phase.startswith("DROP TABLE projection_") else 2
         assert db.execute("PRAGMA user_version").fetchone()[0] == version
         assert db.execute("SELECT COUNT(*) FROM projection_accounts").fetchone()[0] == (1 if version == 2 else 2)
         if version == 3:
@@ -604,7 +826,7 @@ def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
             assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
     reopened = _open(tmp_path)
     with reopened.projection_database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert not db.execute(
             "SELECT name FROM sqlite_schema WHERE tbl_name IN "
             "('projection_message_analysis','projection_lpg_edges','projection_lpg_nodes')"
@@ -667,7 +889,7 @@ def test_coverage_and_scoped_replay_match_after_restart(tmp_path, monkeypatch):
     _append(repo, key, 7, raw_message("later"))
     repo.projection.catch_up(ACCOUNT)
     CreatorVaultRetention(repo.database).delete_message(ACCOUNT, "initial")
-    result = repo.projection.catch_up(ACCOUNT)
+    result = catch_up_window(repo.projection)
     assert result["coverage"]["status"] == "complete"
     _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, 0)})
 
@@ -701,12 +923,12 @@ def test_import_and_interrupted_erasure_use_changed_keys(tmp_path, monkeypatch):
 
     observe_message_batches(monkeypatch, track)
     vault.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-1"), message=raw_message("added"))
-    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 3
+    assert catch_up_window(repo.projection)["analytics"]["total_messages"]["value"] == 3
     assert seen == ["added"]
     vault.delete_message(ACCOUNT, "initial")
     _crash(tmp_path, "after-2")
     seen.clear()
-    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == 2
+    assert catch_up_window(repo.projection)["analytics"]["total_messages"]["value"] == 2
     assert not seen
     _check(repo, {3: _reference(repo, tmp_path, 0)})
     # Reusing a removed identifier in a later import can change its parent.
@@ -716,7 +938,7 @@ def test_import_and_interrupted_erasure_use_changed_keys(tmp_path, monkeypatch):
         vault.delete_message(ACCOUNT, "other")
         vault.import_message(ACCOUNT, action_ref=f"new-{index}", conversation=chat(new),
                              message=raw_message("other", new))
-        result = repo.projection.catch_up(ACCOUNT)
+        result = catch_up_window(repo.projection)
         assert not any(row[:2] == (old, "other") for row in _rows(repo, 0)[0]["projection_messages"])
         _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, index)})
 
@@ -817,6 +1039,8 @@ def test_snapshot_tombstone_fences_previous_page(tmp_path, replay_seed, kind):
     assert repo.database.projection_deletion_fenced(ACCOUNT)
     with pytest.raises(LookupError):
         repo.projection.confirm_page_authority(ACCOUNT, prior)
+    with pytest.raises(LookupError):
+        repo.projection.inbox_window(ACCOUNT)
     _crash(tmp_path, "after-2")
     repo = _open(tmp_path)
     repo.database.track_deletion_fences(frozenset())
@@ -909,7 +1133,7 @@ def test_restore_rejects_later_inbox(tmp_path, replay_seed, appends, remove):
         backup, repo.database.path, projections_destination=tmp_path / "unused.sqlite3", now=NOW,
     )
     repo = _open(tmp_path)
-    result = repo.projection.catch_up(ACCOUNT)
+    result = catch_up_window(repo.projection)
     assert result["analytics"]["total_messages"]["value"] == (2 if remove else 3)
     if remove:
         _check_removal(repo, "message")
@@ -1013,5 +1237,398 @@ def test_restore_applies_latest_upstream_deletion(tmp_path, monkeypatch, kind, s
     with repo.database.read() as db:
         live = [r[0] for r in db.execute("SELECT message_id FROM account_messages WHERE is_deleted=0")]
     assert live == (["later"] if kind == "chat" else [])
-    assert repo.projection.catch_up(ACCOUNT)["analytics"]["total_messages"]["value"] == len(live)
+    assert catch_up_window(repo.projection)["analytics"]["total_messages"]["value"] == len(live)
     _check_removal(repo, kind)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["delete", "replayed", "overtaken", "search", "append"])
+async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkeypatch, change):
+    import asyncio
+    from app.transport.manager import InMemoryTransportManager
+    repo = _open(tmp_path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+    repo.database.track_deletion_fences(frozenset())
+    manager.projection.catch_up(ACCOUNT)
+    entered, release, finished = (asyncio.Event() for _ in range(3))
+    frames = []
+
+    class Socket:
+        async def send_text(self, raw):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            frames.append(json.loads(raw)["type"])
+            if len(frames) > 1:
+                finished.set()
+
+        async def close(self, code, reason):
+            assert code == 1012
+            finished.set()
+
+    read = manager.projection.window_snapshot
+
+    def remove():
+        _delete_upstream(repo, key, "chat", 1)
+        assert repo.database.projection_deletion_fenced(ACCOUNT)
+        if change in ("replayed", "overtaken"):
+            manager.projection.catch_up(ACCOUNT)
+            assert not repo.database.projection_deletion_fenced(ACCOUNT)
+
+    def overtaken(*args, **options):
+        payload = read(*args, **options)
+        remove()
+        return payload
+
+    socket = Socket()
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    try:
+        await manager.send_bridge(socket, "agent.state", manager.agent_state_payload(ACCOUNT))
+        await asyncio.wait_for(entered.wait(), 2)
+        if change == "search":
+            from app.persistence.history import InboxSearch
+            search = InboxSearch(manager.projection, ACCOUNT)
+            try:
+                result = search.page("initial", False, None, lambda: True)
+                assert result["total"]
+                await manager.send_bridge(socket, "inbox.result", result, correlation_id=uuid4())
+            finally:
+                search.close()
+        else:
+            if change == "overtaken":
+                monkeypatch.setattr(manager.projection, "window_snapshot", overtaken)
+            await manager.send_snapshot(binding)
+        if change == "append":
+            _append(repo, key, 1, raw_message("new"))
+            manager.projection.catch_up(ACCOUNT)
+        elif change != "overtaken":
+            remove()
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+        delivered = change == "append"
+        assert frames == ["agent.state", "state.snapshot"][:1 + delivered]
+        assert (binding.connection_id in manager.bridges) is delivered
+    finally:
+        release.set()
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_reads_of_a_paged_window_end_with_the_newer_one(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+    from app.transport.manager import InMemoryTransportManager
+    repo = _open(tmp_path)
+    key = commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+    manager.projection.catch_up(ACCOUNT)
+    read, reads = manager.projection.window_snapshot, [(Event(), Event()), (Event(), Event())]
+    pending, revisions = iter(reads), []
+
+    def held(*args, **options):
+        loaded, deliver = next(pending)
+        payload = read(*args, **options)
+        loaded.set()
+        assert deliver.wait(5)
+        return payload
+
+    class Socket:
+        async def send_text(self, raw):
+            revisions.append(json.loads(raw)["payload"]["window"]["revision"])
+
+    binding = await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=[])
+    binding.window = {"start": "01", "selected": None}
+    monkeypatch.setattr(manager.projection, "window_snapshot", held)
+    tasks = [asyncio.create_task(manager.send_snapshot(binding))]
+    assert await asyncio.to_thread(reads[0][0].wait, 5)
+    _append(repo, key, 1, raw_message("new"))
+    manager.projection.catch_up(ACCOUNT)
+    tasks.append(asyncio.create_task(manager.send_snapshot(binding)))
+    assert await asyncio.to_thread(reads[1][0].wait, 5)
+    for (_, deliver), task in zip(reads, tasks):
+        deliver.set()
+        await task
+    assert len(revisions) == 2 and revisions[0] < revisions[1]
+
+
+def test_inbox_search_combines_changed_keys_and_unread(tmp_path, monkeypatch):
+    from app.persistence.history import InboxSearch
+    repo = _open(tmp_path)
+    chats = [chat(f"chat-{i}") for i in range(1, 202)]
+    key = commit_seed(repo, chats=chats)
+    owner = repo.projection
+    owner.catch_up(ACCOUNT)
+    with owner.database.transaction() as db:
+        db.execute("""UPDATE conversation_summaries SET document_json=json_set(document_json,'$.unread_count',1)
+                   WHERE conversation_id='chat-201'""")
+    search = InboxSearch(owner, ACCOUNT)
+    try:
+        def read(query, unread=False):
+            return search.page(query, unread, None, lambda: True)
+        assert read("a", True)["total"] == 1
+        assert read("a", True)["items"][0]["conversation_id"] == "chat-201"
+        assert not read("needle")["total"]
+        for n in (1, 2):
+            _append(repo, key, n, dict(raw_message(str(n), f"chat-{n}"), text="needle"))
+            owner.catch_up(ACCOUNT)
+        original = json.loads
+        visits = []
+        def count(*args, **kwargs):
+            item = original(*args, **kwargs)
+            if isinstance(item, dict) and "conversation_id" in item:
+                visits.append(1)
+            return item
+        monkeypatch.setattr(json, "loads", count)
+        statements = []
+        def observe(sql):
+            if sql.startswith(("SELECT", "DELETE")) and ("matches" in sql or "conversation_summaries" in sql):
+                statements.append(sql.split()[0])
+        search.db.set_trace_callback(observe)
+        assert read("needle")["total"] == 2
+        assert len(visits) <= 6
+        assert statements == ["DELETE", "SELECT", "SELECT"]
+        statements.clear()
+        assert len(read("needle")["items"]) == 2
+        assert statements == ["SELECT"]
+    finally:
+        search.close()
+
+
+def test_inbox_search_moving_anchor_does_not_repeat_page(tmp_path):
+    from app.persistence.history import InboxSearch
+    repo = _open(tmp_path)
+    key = commit_seed(repo, chats=[chat(f"chat-{i}") for i in range(1, 202)])
+    owner = repo.projection
+    owner.catch_up(ACCOUNT)
+    search = InboxSearch(owner, ACCOUNT)
+    try:
+        def page(after=None):
+            return [item["conversation_id"] for item in search.page("chat-", False, after, lambda: True)["items"]]
+        first = page()
+        _append(repo, key, 1, dict(raw_message("1", first[-1]), sent_at="2026-07-21T00:00:00Z"))
+        owner.catch_up(ACCOUNT)
+        second = page(first[-1])
+        assert len(second) == 50 and not set(first).intersection(second)
+    finally:
+        search.close()
+
+@pytest.mark.asyncio
+async def test_search_wakes_on_index_and_capacity_without_checkpoint(tmp_path):
+    import asyncio
+    from app.persistence.history import InboxSearch, ProjectionReplayPending
+    from app.transport.manager import InMemoryTransportManager
+    repo, _ = _legacy(tmp_path)
+    commit_seed(repo, chats=[chat(str(n)) for n in range(110)])
+    repo.projection.catch_up(ACCOUNT)
+    fresh = _open(tmp_path)
+    manager = InMemoryTransportManager(fresh)
+    sessions = [InboxSearch(fresh.projection, ACCOUNT) for _ in range(9)]
+    wake = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    def read(n):
+        sessions[n].wake = lambda: loop.call_soon_threadsafe(wake.set)
+        return sessions[n].page("fan-", False, None, lambda: True)["total"]
+    try:
+        with pytest.raises(ProjectionReplayPending):
+            read(0)
+        await manager._run_projection_worker(ACCOUNT)
+        await asyncio.wait_for(wake.wait(), 1)
+        assert all(read(n) == 110 for n in range(8))
+        wake.clear()
+        with pytest.raises(ProjectionReplayPending):
+            read(8)
+        sessions[1].close()
+        await asyncio.wait_for(wake.wait(), 1)
+        assert read(8) == 110
+    finally:
+        for search in sessions:
+            search.close()
+
+@pytest.mark.parametrize("event", ["insert", "update", "delete"])
+def test_window_coverage_counts_track_member_writes_and_rollback(tmp_path, event):
+    repo = _open(tmp_path)
+    with repo.database.transaction() as db:
+        db.execute("""INSERT INTO coverage_generations VALUES (?,?,?,?,'discovering',NULL,NULL,NULL)""",
+                   (ACCOUNT, "first", "consent", NOW.isoformat()))
+        db.execute("INSERT INTO account_coverage_heads VALUES (?,?,NULL,1,?)", (ACCOUNT, "first", NOW.isoformat()))
+        db.execute("INSERT INTO coverage_members VALUES (?,?,?,NULL,NULL,NULL)", (ACCOUNT, "first", "a"))
+    def counts(db):
+        return tuple(db.execute("SELECT total,complete FROM inbox_coverage_counts WHERE creator_account_id=?",
+                                (ACCOUNT,)).fetchone())
+    with repo.database.transaction() as db:
+        assert counts(db) == (1, 0)
+        db.execute("SAVEPOINT edit")
+        if event == "insert":
+            db.execute("INSERT INTO coverage_members VALUES (?,?,?,?,NULL,?)", (ACCOUNT, "first", "b", "x", "y"))
+            assert counts(db) == (2, 1)
+        elif event == "update":
+            db.execute("UPDATE coverage_members SET history_started_at='x',head_reconciled_through='y'")
+            assert counts(db) == (1, 1)
+        else:
+            db.execute("DELETE FROM coverage_members")
+            assert counts(db) == (0, 0)
+        db.execute("ROLLBACK TO edit")
+        assert counts(db) == (1, 0)
+    with repo.database.read() as db:
+        assert counts(db) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capabilities", [["bridge.lifetime", "inbox.window"], ["state.snapshot"]])
+async def test_window_activation_coalesces_and_never_materializes_full_list(tmp_path, monkeypatch, capabilities):
+    import asyncio
+    from app.transport.manager import InMemoryTransportManager
+    repo = _open(tmp_path)
+    key = commit_seed(repo, chats=[chat(f"chat-{i}") for i in range(1, 152)])
+    manager = InMemoryTransportManager(repo)
+    sent = asyncio.Queue()
+
+    class Socket:
+        async def send_text(self, raw):
+            await sent.put(json.loads(raw))
+
+    binding = await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=capabilities)
+    binding.marker = "boot.scope"
+    assert not hasattr(manager.projection, "snapshot")
+    try:
+        for i in range(100):
+            task = manager.schedule_projection(ACCOUNT)
+        await task
+        async def replacement():
+            frame = await asyncio.wait_for(sent.get(), 2)
+            assert frame["type"] == "state.snapshot"
+            payload = frame["payload"]
+            assert len(payload["conversations"]) == 50
+            assert (await asyncio.wait_for(sent.get(), 2))["type"] == "system.state"
+            assert sent.empty()
+            return payload
+        first = await replacement()
+        assert first["window"]["total"] == 151
+        binding.window = dict(start=first["window"]["next"], selected="chat-1")
+        _append(repo, key, 1, raw_message("new", "chat-2"))
+        await manager.schedule_projection(ACCOUNT)
+        second = await replacement()
+        assert second["window"]["rank"] == second["window"]["start"] == first["window"]["next"]
+        assert second["window"]["selected"]["conversation_id"] == "chat-1"
+        assert second["window"]["previous"] == "00"
+        _delete_upstream(repo, key, "chat", 2)
+        await manager.schedule_projection(ACCOUNT)
+        third = await replacement()
+        assert third["window"]["selected"] is None
+        assert third["window"]["total"] == 150
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+def test_window_place_outlives_its_first_chat(tmp_path):
+    repo = _open(tmp_path)
+    owner = _index_seed(repo, 160)
+    place = owner.window_snapshot(ACCOUNT)["window"]["next"]
+    second = owner.window_snapshot(ACCOUNT, start=place)
+    assert second["window"]["start"] == second["window"]["rank"] == place
+    rows = second["conversations"]
+    with repo.projection_database.transaction() as db:
+        db.execute("""UPDATE conversation_summaries SET document_json=json_set(document_json,'$.last_message_at',
+            '2026-04-01T00:00:00Z') WHERE conversation_id=?""", (rows[0]["conversation_id"],))
+    moved = owner.window_snapshot(ACCOUNT, start=place)
+    assert moved["conversations"][:49] == rows[1:]
+    assert moved["window"]["start"] == place and moved["window"]["previous"] == "00"
+    assert owner.window_snapshot(ACCOUNT)["conversations"][0]["conversation_id"] == rows[0]["conversation_id"]
+    with repo.projection_database.transaction() as db:
+        for item in rows[1:4]:
+            db.execute("DELETE FROM conversation_summaries WHERE conversation_id=?", (item["conversation_id"],))
+    cold = _open(tmp_path).projection.window_snapshot(ACCOUNT, start=place)
+    assert cold["conversations"][:46] == rows[4:]
+    assert cold["window"]["start"] == place and cold["window"]["rank"] > place
+
+
+def test_previous_place_ends_at_the_live_page_or_moves_one_page(tmp_path):
+    owner = _index_seed(_open(tmp_path), 300)
+    with owner.database.read() as db:
+        ranks = [row[0].hex() for row in db.execute(
+            "SELECT rank FROM inbox_order WHERE account=? AND slot=0 ORDER BY rank", (ACCOUNT,))]
+
+    def window(start):
+        return owner.window_snapshot(ACCOUNT, start=start)["window"]
+
+    live = owner.window_snapshot(ACCOUNT)
+    assert (live["window"]["start"], live["window"]["rank"], live["window"]["previous"]) == ("00", ranks[0], None)
+    assert live["window"]["next"] == ranks[50]
+    # Rows that arrive above page two leave fewer than two pages there.
+    for extra in (0, 1, 49):
+        assert window(ranks[50 + extra])["previous"] == "00"
+    for index in (100, 230):
+        assert window(ranks[index])["previous"] == ranks[index - 50]
+    assert window(ranks[299])["next"] is None
+
+
+def test_deep_message_seek_has_bounded_sql_work(tmp_path):
+    repo = _open(tmp_path)
+    commit_seed(repo, messages=[raw_message("a")])
+    repo.projection.catch_up(ACCOUNT)
+    counts = []
+    with repo.projection_database.transaction() as db:
+        account, slot, cid = db.execute(
+            "SELECT creator_account_id,projection_slot,conversation_id FROM projection_messages LIMIT 1").fetchone()
+        for start, end in ((1, 1000), (1001, 100000)):
+            db.execute("""WITH RECURSIVE seq(i) AS (SELECT ? UNION ALL SELECT i+1 FROM seq WHERE i<?)
+                INSERT INTO projection_messages(creator_account_id,projection_slot,conversation_id,message_id,text,sent_at,direction,sentiment)
+                SELECT ?,?,?,printf('%07d',i),'','2026-03-01T00:00:00Z','inbound','unknown' FROM seq""",
+                (start, end, account, slot, cid))
+            calls = []
+            db.set_progress_handler(lambda: calls.append(1) or 0, 100)
+            try:
+                rows, more, _ = repo.projection._message_rows_in(db, ("g", 1, 1, "t", "current", slot),
+                    account, cid, ("2026-03-01T00:00:00Z", "0000100"), 50, None, None)
+            finally:
+                db.set_progress_handler(None, 0)
+            counts.append(len(calls) * 100)
+            assert more and [row["message_id"] for row in rows] == [f"{i:07d}" for i in range(50, 100)]
+    print("deep page instructions", counts)
+    assert max(counts) < 2000, counts
+
+def test_window_delivery_shares_handles_without_sharing_snapshots(tmp_path, replay_seed, monkeypatch):
+    _copy_stores(replay_seed[0], tmp_path)
+    repo = _open(tmp_path)
+    opened = []
+
+    def observe(database):
+        connect = database.connect
+
+        def counted(*args, **kwargs):
+            opened.append(database.store_name)
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(database, "connect", counted)
+
+    observe(repo.database)
+    observe(repo.projection.database)
+    assert repo.projection.window_snapshot(ACCOUNT)["conversations"]
+    assert sorted(opened) == ["canonical", "projections"]
+
+def test_capture_proof_leaves_window_files_admissible(tmp_path):
+    from pathlib import Path
+
+    repo = _open(tmp_path)
+    commit_seed(repo, chats=[chat("chat-1")])
+    repo.projection.catch_up(ACCOUNT)
+    source = Path("tools/e2e-capture/lib/sqlite-proof.mjs").read_text(encoding="utf-8")
+    script = source.split("const PROOF_SCRIPT = String.raw`", 1)[1].split("`;", 1)[0]
+    # The app can close its last projection handle while the proof opens the first store.
+    interleave = """
+import sys
+from app.persistence import database
+original = database.open_encrypted_sqlite
+def observe(path, *args, **options):
+    if path == sys.argv[1]:
+        database.ProjectionsSQLite(sys.argv[2], key_scope=database.PROJECTION_KEY_SCOPE).connect(existing_only=True).close()
+    return original(path, *args, **options)
+database.open_encrypted_sqlite = observe
+"""
+    proof = subprocess.run([sys.executable, "-B", "-c", interleave + script,
+                            str(repo.database.path), str(repo.projection.database.path)],
+                           check=True, capture_output=True, env=dict(os.environ, ENVIRONMENT="test"))
+    assert json.loads(proof.stdout)["indexedChatCount"] == 1
+    assert repo.projection.window_snapshot(ACCOUNT)["window"]["total"] == 1

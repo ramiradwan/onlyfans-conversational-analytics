@@ -173,10 +173,10 @@ class CompanionPairingService:
         return self._public(window)
 
     @_boundary
-    def status(self, policy: RuntimePolicy, pairing_id: str) -> dict:
+    def status(self, policy: RuntimePolicy, pairing_id: str | None) -> dict:
         identity = self._identity(policy)
         record = self.persistence.authorized_record(
-            identity.session_id, _decode(pairing_id, 32)
+            identity.session_id, None if pairing_id is None else _decode(pairing_id, 32)
         )
         return self._public(record)
 
