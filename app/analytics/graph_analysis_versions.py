@@ -153,6 +153,7 @@ class Changes:
     closes: list = field(default_factory=list)
     messages: list = field(default_factory=list)
     metrics: list = field(default_factory=list)
+    minute_edits: set = field(default_factory=set)
     edges: list = field(default_factory=list)
     ranks: Counter = field(default_factory=Counter)
     fingerprint: object = field(default_factory=sha256)
@@ -161,6 +162,10 @@ class Changes:
     creator: object | None = None
 
     def visit(self, old, new, *, reuse=True):
+        from app.analytics.graph_analysis_order import minute
+
+        # A move can change two window contributions without changing any aggregate.
+        changed_minutes = set()
         metric = (new or old).metrics
         chat = binary(metric.conversation_ref)
         # Match the two complete input proofs before planning local dependencies.
@@ -179,6 +184,10 @@ class Changes:
                 seen = before.pop(ref, None)
                 if (not reuse or not seen or key != seen[0] or old.metrics.participant_ref != metric.participant_ref
                         or not _same_outputs(item.enrichment, seen[1].enrichment)):
+                    if old and reuse:
+                        changed_minutes.add(minute(new.rows[item.position]))
+                        if seen:
+                            changed_minutes.add(minute(old.rows[seen[1].position]))
                     if seen:
                         self.closes.append(("messages", (binary(ref),)))
                     if totals:
@@ -196,6 +205,8 @@ class Changes:
                     total += self.change_pair(metric.account_ref, chat, ref, left, old_item, previous, item)
                 previous = item.enrichment
         for ref, (_, item) in before.items():
+            if new and reuse:
+                changed_minutes.add(minute(old.rows[item.position]))
             self.closes.append(("messages", (binary(ref),)))
             if totals:
                 totals.message(item.enrichment, -1)
@@ -213,12 +224,18 @@ class Changes:
                 self.fingerprint.update(payload)
             else:
                 self.payloads[chat] = payload
-        if old is None or new is None or not reuse or metadata(old) != header[:-1] or old.response_ticks != total:
+        if (old is None or new is None or not reuse or changed_minutes
+                or metadata(old) != header[:-1] or old.response_ticks != total):
             if old:
                 self.closes.append(("metrics", (chat,)))
             if new:
-                from app.analytics.summary_buckets import encode
-                self.metrics.append((*header, encode(item.enrichment for item, _ in new.rows)))
+                from app.analytics.summary_buckets import minute_replacements, prepare
+                if old and old.split_minutes and reuse:
+                    self.minute_edits.add(chat)
+                    summary = minute_replacements(new.rows, changed_minutes)
+                else:
+                    summary = prepare((item.enrichment for item, _ in new.rows), len(new.rows))
+                self.metrics.append((*header, summary))
 
     def change_pair(self, account, chat, ref, old_left, old, left, item):
         delta = 0
@@ -356,10 +373,12 @@ def read_conversation(db, generation, metric, descriptors, check, *, materialize
                         json.loads(row["question"]) if row["question"] else None))
     if len(rows) != metric.message_count:
         raise ValueError("analysis_conversation_coverage_invalid")
+    from app.analytics.summary_buckets import MINUTES
     coverage = header["coverage"]
     return AnalysisConversation(detached_metrics(metric) if proof else metric, header["input_digest"], header["retention_cutoff"],
         tuple(rows), questions=(json.loads(coverage), tuple(sources)) if coverage else None,
-        chat=header["chat_key"], sources=tuple(sources), response_ticks=int(header["response_ticks"]))
+        chat=header["chat_key"], sources=tuple(sources), response_ticks=int(header["response_ticks"]),
+        split_minutes="summary" in header.keys() and header["summary"] == MINUTES)
 
 
 def read_mentions(db, row_id, account):
@@ -481,10 +500,17 @@ def write_versions(writer, conversations, plan, check, stats):
                 diff += old[1]
             if diff:
                 db.execute("INSERT INTO analysis_ranks VALUES (NULL,?,?,?,?,?,?,?)", (account, seq, seq, *key, diff))
-        summaries = db.execute("PRAGMA user_version").fetchone()[0] >= 47
+        from app.analytics.summary_buckets import MINUTES, stage_minutes
+
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= 50:
+            stage_minutes(db, account, seq, plan, replace_all, check)
         for header in _maintained_metrics(db, account, generation, seq, plan):
             check()
-            if summaries:
+            if version >= 47:
+                if isinstance(header[-1], dict):
+                    summary = MINUTES if version >= 50 else "[" + ",".join(header[-1].values()) + "]"
+                    header = (*header[:-1], summary)
                 db.execute("INSERT INTO analysis_metrics VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (account, seq, seq, *header))
             else:

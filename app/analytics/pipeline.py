@@ -40,7 +40,7 @@ from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.generation_reference import GenerationReference
 from app.analytics.source_tokens import SourceIdentityProof
-from app.analytics.graph_analysis_facts import AnalysisArtifact, build_analysis
+from app.analytics.graph_analysis_facts import AnalysisArtifact, CandidateMetrics, build_analysis
 from app.analytics.errors import (
     CanonicalAccountNotFound,
     CanonicalRevisionChanged,
@@ -901,6 +901,7 @@ class AnalyticsPipeline:
                 cancellation_check=cancellation_check,
             )
         check_cancelled(cancellation_check)
+        deferred = isinstance(conversation_metrics, CandidateMetrics)
         projection = AnalyticsProjection(
             pipeline_revision=self.pipeline_revision,
             pipeline_config_digest=self.pipeline_config_digest,
@@ -920,11 +921,14 @@ class AnalyticsPipeline:
                 end=creator_metrics.active_until,
             ),
             message_enrichments=[] if self._uses_analysis_facts else enrichments,
-            conversation_metrics=conversation_metrics,
+            conversation_metrics=[] if deferred else conversation_metrics,
             creator_metrics=creator_metrics,
             graph=graph_summary,
             projection_digest="sha256:" + "0" * 64,
         )
+        if deferred:
+            # The staging header excludes metric rows. Keep their private ordered view until encoding.
+            projection = projection.model_copy(update={"conversation_metrics": conversation_metrics})
         projection = projection.model_copy(update={"pipeline_identity_digest": pipeline_identity_digest(projection)})
         check = lambda: check_cancelled(cancellation_check)
         if self._uses_analysis_facts:

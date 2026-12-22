@@ -4,9 +4,10 @@ from bisect import bisect_left
 from fractions import Fraction
 from dataclasses import replace
 from hashlib import sha256
+from heapq import merge
 
 from app.analytics.graph_analysis_facts import (
-    AnalysisGraph, binary, expanded_message, header_records,
+    AnalysisGraph, CandidateMetrics, binary, expanded_message, header_records,
 )
 from app.analytics import graph_analysis_versions as versions
 from app.analytics.graph_constructors import conversation_timeline
@@ -144,10 +145,10 @@ def _replace_graph(graph, parent, chat, old, new, check):
 
 def _apply_edit(parent, plan, confidence, graph, old, fact, edit):
     from app.analytics.graph_analysis_order import adjacent, message
-    from app.analytics.summary_buckets import encode
+    from app.analytics.summary_buckets import edited_minutes, prepare
 
     chat = binary(old.conversation_ref)
-    order = parent.order[chat].update(edit, encode)
+    order = parent.order[chat].update(edit)
     totals = versions._Totals(fact)
     pairs = [{}, {}]
     graph.remove(*header_records(old))
@@ -187,25 +188,29 @@ def _apply_edit(parent, plan, confidence, graph, old, fact, edit):
     header = (*versions.metadata(fact), str(order.ticks))
     plan.partial = True
     plan.closes.append(("metrics", (chat,)))
-    plan.metrics.append((*header, order.summary()))
+    if order.split:
+        plan.minute_edits.add(chat)
+        summary = edited_minutes(edit)
+    else:
+        summary = prepare((item.enrichment for item, _ in edit.after), len(edit.after))
+    plan.metrics.append((*header, summary))
     plan.payloads[chat] = versions.fact_payload(header, (sha256(order.inputs).digest(),))
     return fact, (old.conversation_ref, len(edit.after), sha256(order.outputs).hexdigest())
 
 
 def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, local):
     parent = previous.proof
-    graph = parent.fork()
+    graph = parent.fork(hashes_only=True)
     changed = set(scopes)
     changed.update(parent.headers[chat][0] for chat in previous.expiring(plan.cutoff))
     confidence = Confidence(parent)
-    by_ref = parent.by_ref.copy()
     removed, facts = [], []
     replacements = {}
     for key in sorted(changed):
         check()
         ref = conversation_ref(account, key)
         chat = binary(ref)
-        prior = by_ref.pop(ref, None)
+        prior = parent.by_ref.get(ref)
         visible = snapshot.question_db.execute("SELECT 1 FROM account_chats WHERE creator_account_id=? "
                                                "AND chat_id=? AND is_deleted=0", (account, key)).fetchone()
         if prior and visible and parent.headers[chat][0] == key:
@@ -214,7 +219,6 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
                 new, replacements[chat] = _apply_edit(parent, plan, confidence, graph, prior, *update)
                 removed.append(prior)
                 facts.append(new)
-                by_ref[ref] = new.metrics
                 continue
         old = previous(ref) if prior else None
         if old is not None and old.chat != key:
@@ -226,7 +230,6 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
             removed.append(prior)
         if new:
             facts.append(new)
-            by_ref[ref] = new.metrics
             replacements[chat], = enrichment_digest_components(
                 (item.enrichment for item, _ in new.rows), check=check)
         plan.visit(old, new)
@@ -234,21 +237,26 @@ def build_from_parent(account, snapshot, previous, plan, scopes, derive, check, 
         _replace_graph(graph, parent, chat, prior, new, check)
 
     added = [f.metrics for f in facts]
+    discarded = {m.conversation_ref for m in removed}
+    retained = ((ref, m) for ref, m in parent.by_ref.items() if ref not in discarded)
+    by_ref = dict(merge(retained, sorted((m.conversation_ref, m) for m in added)))
     _bridges(parent, removed, added, by_ref, graph, plan)
     plan.creator = update_creator(parent, removed, added, by_ref)
     plan.components = []
-    metrics = []
-    keys = {binary(f.metrics.conversation_ref): f.chat for f in facts}
-    for ref in sorted(by_ref, key=lambda ref: keys.get(binary(ref)) or parent.headers[binary(ref)][0]):
+    metrics, owned = [], set()
+    retained = ((parent.headers[binary(m.conversation_ref)][0], m)
+                for m in parent.metrics if m.conversation_ref not in discarded)
+    # Facts follow the changed chat keys. Account sums above follow reference order.
+    for _, metric in merge(retained, ((f.chat, f.metrics) for f in facts), key=lambda pair: pair[0]):
         check()
-        chat = binary(ref)
-        # A candidate exposes mutable models. Never lend it the verifier's headers.
-        metrics.append(by_ref[ref] if chat in replacements else versions.detached_metrics(by_ref[ref]))
+        chat = binary(metric.conversation_ref)
+        metrics.append(metric)
         if chat in replacements:
+            owned.add(len(metrics) - 1)
             plan.components.append(replacements[chat])
             plan.fingerprint.update(plan.payloads[chat])
         else:
             plan.components.append(parent.parts[chat][0])
             plan.fingerprint.update(parent.selection[chat])
     summary = AnalysisGraph(parent.creator.account_ref, graph.counts, graph.finish(check))
-    return tuple(facts), confidence, metrics, summary, plan
+    return tuple(facts), confidence, CandidateMetrics(metrics, owned), summary, plan

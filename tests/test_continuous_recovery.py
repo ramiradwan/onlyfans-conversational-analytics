@@ -1273,3 +1273,53 @@ def test_exact_source_deadline_survives_indexed_retention(ready, horizon):
         with db.read() as cx:
             assert cx.execute("SELECT 1 FROM account_messages WHERE message_id='oldest'").fetchone()
         assert ready.stores.projections.retention_due_at(ACCOUNT) == due
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_dense_midpoint_shift_uses_verified_rows(tmp_path, analytics_schema, monkeypatch, forward):
+    from app.analytics import publication_results as results
+    from app.persistence.database import _TrackedConnection
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+
+    f = make_fixture(tmp_path, conversations=2, messages=0, schema=analytics_schema)
+    start = NOW - timedelta(hours=1)
+    before, after = (40, 60) if forward else (60, 40)
+    try:
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "start", start)
+            insert_message(db, "chat-0", "end", start + timedelta(seconds=before))
+            for i, second in enumerate([20, 20.000001, *([25] * 128), 30, 30.000001]):
+                insert_message(db, f"chat-{i % 2}", f"point-{i}", start + timedelta(seconds=second), i)
+            advance(db)
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        with f.repositories.database.transaction() as db:
+            for mid, second in (("end", after), ("point-3", 15)):
+                db.execute("UPDATE account_messages SET sent_at=? WHERE message_id=?",
+                           ((start + timedelta(seconds=second)).isoformat(), mid))
+            advance(db)
+        original = _TrackedConnection.execute
+        ranges = []
+
+        def observe(db, statement, *args, **kwargs):
+            if "FROM analysis_messages m" in statement and "analysis_mentions" in statement:
+                ranges.append(True)
+            return original(db, statement, *args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(_TrackedConnection, "execute", observe)
+            scoped.setattr(results, "compute", lambda *a: pytest.fail("unexpected full fold"))
+            candidate = f.pipeline.build_candidate(ACCOUNT)
+            f.pipeline.publish_candidate(candidate)
+        cold_equal(f, candidate.artifact())
+
+        def stored():
+            with f.stores.database.read() as db:
+                return tuple(db.execute("""SELECT window_totals,reply_index FROM analysis_publications
+                    JOIN projection_generations USING(generation_id) WHERE status='active'""").fetchone())
+
+        updated = stored()
+        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT, full_rebuild=True))
+        assert stored() == updated
+        assert not ranges
+    finally:
+        cleanup(f)

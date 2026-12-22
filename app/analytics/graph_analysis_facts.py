@@ -1,5 +1,6 @@
 """Typed analysis facts for selected publications."""
 
+from collections.abc import Sequence
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -102,6 +103,7 @@ class AnalysisConversation:
     chat: str = ""
     sources: tuple = ()
     response_ticks: int = 0
+    split_minutes: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +118,35 @@ class AnalysisGraph:
             node_counts_by_kind=dict(self.counts[NODE]), edge_counts_by_relation=dict(self.counts[EDGE]))
 
 
+class CandidateMetrics(Sequence):
+    """Stage in chat order. Detach a shared model before any candidate access."""
+
+    def __init__(self, values, owned):
+        self.__values = values
+        self.__owned = owned
+
+    def __len__(self):
+        return len(self.__values)
+
+    def __getitem__(self, index):
+        from app.analytics.graph_analysis_versions import detached_metrics
+
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        index = range(len(self))[index]
+        if index not in self.__owned:
+            self.__values[index] = detached_metrics(self.__values[index])
+            self.__owned.add(index)
+        return self.__values[index]
+
+    def digest(self, projection, components, check):
+        from app.analytics.projection_encoding import projection_digest_from_components
+
+        # Only the canonical encoder sees the borrowed values.
+        view = projection.model_copy(update={"conversation_metrics": self.__values})
+        return projection_digest_from_components(view, components, check=check)
+
+
 @dataclass(frozen=True, slots=True)
 class AnalysisArtifact:
     projection: AnalyticsProjection
@@ -127,7 +158,8 @@ class AnalysisArtifact:
         from app.analytics.projection_encoding import enrichment_digest_components, projection_digest_from_components
 
         if self.changes.components is not None:
-            return projection_digest_from_components(self.projection, self.changes.components, check=check)
+            metrics = self.projection.conversation_metrics
+            return metrics.digest(self.projection, self.changes.components, check)
         enrichments = (item.enrichment for fact in self.facts for item, _ in fact.rows)
         components = enrichment_digest_components(enrichments, check=check)
         return projection_digest_from_components(self.projection, components, check=check)

@@ -1,4 +1,4 @@
-"""UTC window contributions owned by the conversation metric interval."""
+"""UTC window contributions selected on the publication basis."""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -115,6 +115,109 @@ def encode(messages):
     return _encode(_values(messages))
 
 
+MINUTES = '{"minutes":1}'
+
+
+def prepare(messages, count):
+    from app.analytics.graph_analysis_order import MIN_ROWS
+
+    if count < MIN_ROWS:
+        return encode(messages)
+    return {bucket[0][:16]: json.dumps(bucket, sort_keys=True, separators=(",", ":"))
+            for bucket in _buckets(_values(messages))}
+
+
+def edited_minutes(edit):
+    from app.analytics.graph_analysis_order import minute
+
+    keys = {minute(edit.before[i]) for i in edit.removed}
+    keys.update(minute(edit.after[i]) for i in edit.inserted)
+    return minute_replacements(edit.after, keys)
+
+
+def minute_replacements(rows, keys):
+    from bisect import bisect_left, bisect_right
+    from app.analytics.graph_analysis_order import minute, message
+
+    changes = {}
+    for when in keys:
+        start = bisect_left(rows, when, key=minute)
+        end = bisect_right(rows, when, lo=start, key=minute)
+        changes[timestamp(when)[:16]] = (encode(message(rows, i) for i in range(start, end))[1:-1]
+                                        if start < end else None)
+    return changes
+
+
+def stage_minutes(db, account, seq, plan, replace_all, check):
+    changes = {header[0]: header[-1] for header in plan.metrics if isinstance(header[-1], dict)}
+    # Full replacements and removals must also close minutes no longer present.
+    live = """SELECT conversation_ref,minute FROM analysis_minutes
+        WHERE creator_account_id=? AND valid_to IS NULL"""
+    if replace_all:
+        previous = db.execute(live, (account,))
+    else:
+        previous = (row for family, (chat, *_) in plan.closes
+                    if family == "metrics" and chat not in plan.minute_edits
+                    for row in db.execute(live + " AND conversation_ref=?", (account, chat)))
+    for chat, minute in previous:
+        check()
+        if minute not in changes.get(chat, {}):
+            db.execute("INSERT INTO analysis_minutes VALUES (?,?,?,?,?,NULL)", (account, chat, minute, seq, seq))
+    for chat, buckets in changes.items():
+        for minute, value in buckets.items():
+            check()
+            db.execute("INSERT INTO analysis_minutes VALUES (?,?,?,?,?,?)", (account, chat, minute, seq, seq, value))
+
+
+def _stored(db, generation, account, chat, window=None):
+    query = """SELECT minute,bucket FROM selected_analysis_minutes
+        WHERE generation_id=? AND creator_account_id=? AND conversation_ref=?"""
+    args = [generation, account, chat]
+    if window and window.start:
+        query += " AND minute>=?"
+        args.append(timestamp(window.start)[:16])
+    if window and window.end:
+        query += " AND minute<=?"
+        args.append(timestamp(window.end)[:16])
+    return db.execute(query + " ORDER BY minute", args)
+
+
+def verify_minutes(db, header, messages):
+    stored = _stored(db, header["generation_id"], header["creator_account_id"], header["conversation_ref"])
+    count = 0
+    if header["summary"] == MINUTES:
+        for minute, bucket in _verified_minutes(messages):
+            row = next(stored, None)
+            if row is None or row[0] != minute or row[1] != json.dumps(bucket, sort_keys=True, separators=(",", ":")):
+                raise ValueError("analysis_summary_invalid")
+            count += 1
+    else:
+        verify(header["summary"], messages)
+    if next(stored, None) is not None:
+        raise ValueError("analysis_summary_invalid")
+    return count
+
+
+def verify_edit(header, rows, deleted, added, staged):
+    """Derive affected keys from SQL, independently of the writer's positional edit."""
+    from bisect import bisect_left, bisect_right
+
+    keys = {r["sent_at"][:16] for r in deleted}
+    keys.update(r["sent_at"][:16] for r in added)
+    if header["summary"] != MINUTES or keys != staged.keys():
+        raise ValueError("analysis_summary_invalid")
+
+    def label(row):
+        return timestamp(row[0].enrichment.sent_at)[:16]
+
+    for key in keys:
+        start = bisect_left(rows, key, key=label)
+        end = bisect_right(rows, key, lo=start, key=label)
+        expected = verified_summary(rows[i][0].enrichment for i in range(start, end))[1:-1]
+        if staged[key] != (expected or None):
+            raise ValueError("analysis_summary_invalid")
+
+
 def _rows(db, generation, account, chat, start, end):
     """Read only the scalar inputs of a partial bucket, in publication order."""
     from app.analytics.graph_analysis_versions import ORDER
@@ -192,7 +295,9 @@ def read(db, generation, account, summaries, window):
     confidence_counts, scores = Counter(), {}
     for chat, raw in summaries:
         previous = None
-        for first, last, bucket in _selected(db, generation, account, chat, json.loads(raw), window):
+        buckets = ((json.loads(value) for _, value in _stored(db, generation, account, chat, window))
+                   if raw == MINUTES else json.loads(raw))
+        for first, last, bucket in _selected(db, generation, account, chat, buckets, window):
             _, _, head, tail, count, turns, opportunities, replied, delay, score, confidence, topics = bucket
             if totals.first is None or first < totals.first:
                 totals.first = first
@@ -227,11 +332,10 @@ def read(db, generation, account, summaries, window):
     return totals
 
 
-def verified_summary(messages):
+def _verified_minutes(messages):
     """Derive each slice independently from the verifier's ordered selection."""
     from itertools import pairwise
-    expected = []
-    for _, group in groupby(messages, lambda m: timestamp(m.sent_at)[:16]):
+    for minute, group in groupby(messages, lambda m: timestamp(m.sent_at)[:16]):
         items = list(group)
         inbound = [m.direction == MessageDirection.INBOUND for m in items]
         turns = [inbound[0]] + [right for left, right in pairwise(inbound) if left != right]
@@ -247,12 +351,15 @@ def verified_summary(messages):
                     fractional.setdefault(key, set()).add(item.sent_at.second)
         topics = {key: (label, counts[key], sum(2 ** sec for sec in fractional.get(key, ())))
                   for key, label in labels.items()}
-        expected.append([timestamp(items[0].sent_at), timestamp(items[-1].sent_at),
-                         inbound[0], inbound[-1], len(items), len(turns), sum(turns), len(replies),
-                         sum(t // timedelta(microseconds=1) for t in replies),
-                         str(sum(exact(m.sentiment.score) for m in items)),
-                         str(sum(exact(m.sentiment.confidence) for m in items)), topics])
-    return json.dumps(expected, sort_keys=True, separators=(",", ":"))
+        yield minute, [timestamp(items[0].sent_at), timestamp(items[-1].sent_at),
+                       inbound[0], inbound[-1], len(items), len(turns), sum(turns), len(replies),
+                       sum(t // timedelta(microseconds=1) for t in replies),
+                       str(sum(exact(m.sentiment.score) for m in items)),
+                       str(sum(exact(m.sentiment.confidence) for m in items)), topics]
+
+
+def verified_summary(messages):
+    return json.dumps([bucket for _, bucket in _verified_minutes(messages)], sort_keys=True, separators=(",", ":"))
 
 
 def verify(raw, messages):

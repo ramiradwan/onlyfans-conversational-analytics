@@ -298,7 +298,7 @@ def test_every_tracking_trigger_is_required(fixture):
         assert {name for name in names if name.startswith('generation_content_nlp_')} == {
             f'generation_content_nlp_erasure_{event}' for event in ('insert', 'update', 'delete')
         }
-        assert len(names) == 50
+        assert len(names) == 53
         for name in names:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP TRIGGER ' + name)
@@ -741,6 +741,49 @@ def test_direction_edit_with_identical_links_uses_transition(fixture, monkeypatc
     _assert_bindings(f)
 
 
+def test_consecutive_minutes_cannot_share_one_row(tmp_path, analytics_schema, monkeypatch):
+    from app.analytics import sqlite_projection_store as storage
+    from tests.continuous_analytics_fixture import insert_message
+
+    f = make_fixture(tmp_path, conversations=1, messages=64, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", f.clock.now - timedelta(days=8) + timedelta(minutes=64), 64)
+            advance(db)
+        original = storage.recompute_generation
+        checked = []
+
+        def investigate(db, generation, **options):
+            parent = options.get("analysis_parent")
+            if parent:
+                db.execute("SAVEPOINT damage")
+                try:
+                    rows = db.execute("""SELECT minute,bucket FROM selected_analysis_minutes
+                        WHERE generation_id=? ORDER BY minute""", (generation,)).fetchall()
+                    assert len(rows) == 65
+                    (first, left), (_, right) = rows[-2:]
+                    db.execute("DROP TRIGGER analysis_minutes_immutable")
+                    db.execute("DROP TRIGGER analysis_minutes_delete_guard")
+                    assert db.execute("UPDATE analysis_minutes SET bucket=? WHERE minute=? AND valid_to IS NULL",
+                                      (left + "," + right, first)).rowcount == 1
+                    assert db.execute("DELETE FROM analysis_minutes WHERE valid_from=valid_to").rowcount == 1
+                    for proof in (parent, None):
+                        with pytest.raises(ValueError, match="analysis_summary_invalid"):
+                            original(db, generation, **dict(options, analysis_parent=proof))
+                        checked.append(bool(proof))
+                finally:
+                    db.execute("ROLLBACK TO damage")
+                    db.execute("RELEASE damage")
+            return original(db, generation, **options)
+
+        monkeypatch.setattr(storage, "recompute_generation", investigate)
+        f.pipeline.project_account(ACCOUNT)
+        assert checked == [True, False]
+    finally:
+        cleanup(f)
+
+
 @pytest.mark.parametrize("extra", [
     0,
     pytest.param(64, marks=[pytest.mark.slow, pytest.mark.ci_tier("scale")]),
@@ -817,6 +860,14 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
             if family != "metrics":
                 orphan = ",".join("zeroblob(32)" if name == "conversation_ref" else name for name in columns)
                 faults.append((None, f"INSERT INTO {table} ({fields}) SELECT {orphan} FROM {table}" + private + " LIMIT 1"))
+        if extra:
+            faults.extend([
+                ("analysis_minutes_immutable", "UPDATE analysis_minutes SET bucket=bucket||' '" + private),
+                ("analysis_minutes_immutable", "UPDATE analysis_minutes SET minute='2001-01-01T10:00'" + private),
+                ("analysis_minutes_delete_guard", "DELETE FROM analysis_minutes" + private),
+                (None, "INSERT INTO analysis_minutes SELECT creator_account_id,zeroblob(32),minute,"
+                 "valid_from,valid_to,bucket FROM analysis_minutes" + private),
+            ])
         for trigger, sql in faults:
             db.execute("SAVEPOINT damage")
             try:
@@ -843,7 +894,7 @@ def test_full_and_transition_reject_the_same_damaged_selection(fixture, monkeypa
 
     monkeypatch.setattr(storage, "recompute_generation", investigate)
     result = f.pipeline.project_account(ACCOUNT)
-    assert checked == [34]
+    assert checked == [38 if extra else 34]
     cold_equal(f, result.artifact)
 
 

@@ -5,6 +5,8 @@ from bisect import bisect_left
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from heapq import merge
+from itertools import pairwise
 import json
 
 from app.analytics import graph_analysis_versions as versions
@@ -12,7 +14,7 @@ from app.analytics.graph_analysis_facts import (
     EDGE, NODE, GraphHashes, binary, decode_message_row, expanded_message, fact_payload, header_records,
     prefix, selection_hasher, timestamp, instant,
 )
-from app.analytics.graph_constructors import conversation_timeline, message_precedes, participant_timelines, stable_node_id
+from app.analytics.graph_constructors import conversation_timeline, message_precedes, stable_node_id
 from app.analytics.graph_digest import _json
 from app.analytics.opaque_refs import conversation_ref
 from app.models.analytics import GraphNodeKind
@@ -72,13 +74,15 @@ class VerifiedGraph(GraphHashes):
         self.metrics = ()
         self.descriptors = None
 
-    def fork(self):
+    def fork(self, *, hashes_only=False):
         child = VerifiedGraph(limit=self.limit)
         child.buckets = tuple(b.copy() for b in self.buckets)
         child.counts = tuple(c.copy() for c in self.counts)
         child.size = self.size
         child.extra = self.extra.copy()
         child.segments = self.segments.copy()
+        if hashes_only:
+            return child
         child.parts = self.parts.copy()
         child.selection = self.selection.copy()
         child.rows = self.rows.copy()
@@ -242,6 +246,7 @@ class Transition:
         self.closed = set()
         self.deleted = defaultdict(list)
         self.added = defaultdict(dict)
+        self.generation = owner["generation_id"]
         self.account = account = owner["creator_account_id"]
         seq = owner["seq"]
         for sign, rows in enumerate((closures(db, owner), (
@@ -276,6 +281,13 @@ class Transition:
                         self.closed.add(row["row_id"])
                         self.deleted[chat].append(row)
                         self.removed.add(key[0])
+        self.minutes = defaultdict(dict)
+        self.split = db.execute("PRAGMA user_version").fetchone()[0] >= 50
+        if self.split:
+            for chat, minute, value in db.execute("""SELECT conversation_ref,minute,bucket
+                    FROM analysis_minutes WHERE valid_from=? AND valid_to=?""", (seq, seq)):
+                require(chat in self.metric_rows, "analysis_summary_invalid")
+                self.minutes[chat][minute] = value
         self.expected_links = [set(), set()]
         self.expected_ranks = [Counter(), Counter()]
         self.pairs = [set(), set()]
@@ -290,19 +302,23 @@ class Transition:
         from app.models.analytics import ConversationMetrics
 
         require(not header.conversation_metrics, "analysis_duplicate_metrics")
-        selected = {self.parent.headers[chat][0]: metric for chat, metric in self.old.items()
-                    if chat not in self.metric_rows}
+        retained = ((self.parent.headers[chat][0], metric) for chat, metric in self.old.items()
+                    if chat not in self.metric_rows)
+        inserted = []
         for chat, row in self.metric_rows.items():
             if row is not None:
                 metric = ConversationMetrics.model_validate_json(row["metrics"])
-                key = row["chat_key"]
-                require(binary(metric.conversation_ref) == chat and key not in selected,
-                        "analysis_metrics_binding_invalid")
-                selected[key] = metric
-        metrics = [selected[key] for key in sorted(selected)]
+                require(binary(metric.conversation_ref) == chat, "analysis_metrics_binding_invalid")
+                inserted.append((row["chat_key"], metric))
+        metrics = []
+        previous = None
+        for key, metric in merge(retained, sorted(inserted, key=lambda x: x[0]), key=lambda x: x[0]):
+            require(previous is None or previous < key, "analysis_metrics_binding_invalid")
+            previous = key
+            metrics.append(metric)
         return header.model_copy(update={"conversation_metrics": metrics})
 
-    def prepare(self, graph, metrics):
+    def prepare(self, db, graph, metrics):
         self.new = {binary(m.conversation_ref): m for m in metrics}
         require(self.touched <= self.old.keys() | self.new.keys(), "analysis_generation_coverage_invalid")
         self.participants = set()
@@ -328,16 +344,33 @@ class Transition:
                 require(not self.added[chat] and all(binary(m.message_ref) in self.removed for m in messages),
                         "analysis_generation_coverage_invalid")
                 self._remove_messages(graph, old, previous, set())
+                if self.split:
+                    require(not db.execute("""SELECT 1 FROM selected_analysis_minutes WHERE generation_id=?
+                        AND creator_account_id=? AND conversation_ref=? LIMIT 1""",
+                        (self.generation, self.account, chat)).fetchone(), "analysis_summary_invalid")
+        removed = {self.old[k].conversation_ref for k in self.metric_rows if k in self.old}
+        added = [self.new[k] for k in self.metric_rows if k in self.new]
+
+        def updated(index, key):
+            return list(merge((entry for entry in index if entry[-1] not in removed),
+                              sorted(key(m) for m in added)))
+
+        graph.starts = updated(self.parent.starts, lambda m: (m.started_at, m.conversation_ref))
+        graph.ends = updated(self.parent.ends, lambda m: (m.ended_at, m.conversation_ref))
+        graph.timeline = updated(self.parent.timeline, lambda m: (m.participant_ref, m.started_at, m.conversation_ref))
+        kept = ((ref, item) for ref, item in self.parent.by_ref.items() if ref not in removed)
+        graph.by_ref = dict(merge(kept, sorted((item.conversation_ref, item) for item in added)))
+        require(len(graph.by_ref) == len(metrics) and
+                all(a < b for a, b in pairwise(graph.by_ref)), "analysis_metrics_binding_invalid")
+
         # A participant bridge can end in an otherwise untouched conversation.
         timelines = []
-        for rows in (self.parent.metrics, metrics):
+        for selection in (self.parent, graph):
             links = {}
-            for participant, group in participant_timelines(rows):
-                if participant in self.participants:
-                    ordered = sorted(group, key=lambda m: (m.started_at, m.conversation_ref))
-                    for left, right in zip(ordered, ordered[1:]):
-                        links[participant, left.conversation_ref, right.conversation_ref,
-                              left.ended_at, right.started_at] = (left, right)
+            for (participant, _, prev), (owner, start, ref) in pairwise(selection.timeline):
+                if participant == owner and participant in self.participants:
+                    left, right = selection.by_ref[prev], selection.by_ref[ref]
+                    links[participant, prev, ref, left.ended_at, start] = (left, right)
             timelines.append(links)
         for sign, links in enumerate(timelines):
             for key in links.keys() - timelines[1-sign].keys():
@@ -360,7 +393,7 @@ class Transition:
     def check_edit(self, db, metric, header, graph, cutoff, descriptors, check, decode, routes):
         """Reconstruct cuts from live SQL closures and private inserts, never from a candidate."""
         from app.analytics.graph_analysis_order import MIN_ROWS, adjacent, key, message
-        from app.analytics.summary_buckets import verified_summary
+        from app.analytics import summary_buckets
 
         chat = binary(metric.conversation_ref)
         parent = self.parent.order[chat]
@@ -383,8 +416,17 @@ class Transition:
         edit, leaves = _replay(previous, removed, incoming, parent, check)
         require(len(edit.after) == metric.message_count and message(edit.after, 0).sent_at > cutoff,
                 "analysis_generation_coverage_invalid")
-        order = parent.update(edit, verified_summary, leaves=leaves)
-        require(header["summary"] == order.summary(), "analysis_summary_invalid")
+        order = parent.update(edit, leaves=leaves)
+        if parent.split:
+            summary_buckets.verify_edit(header, edit.after, self.deleted[chat], self.added[chat].values(),
+                                        self.minutes[chat])
+        else:
+            messages = [item.enrichment for item, _ in edit.after]
+            if self.split:
+                summary_buckets.verify_minutes(db, header, messages)
+                order = replace(order, split=header["summary"] == summary_buckets.MINUTES)
+            else:
+                summary_buckets.verify(header["summary"], messages)
         old = self.old[chat]
         local = tuple(c.copy() for c in self.parent.parts[chat][1])
         counts = Counter({name: getattr(old, name) for name in (
