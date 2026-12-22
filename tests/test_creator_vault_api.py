@@ -618,8 +618,9 @@ def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
     with database.transaction() as connection:
         connection.execute("UPDATE account_heads SET canonical_revision=1 WHERE creator_account_id=?", (DEV_ACCOUNT_ID,))
         CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
+    # The app's own worker takes over pending work at startup.
+    projection.catch_up(DEV_ACCOUNT_ID)
     with TestClient(app) as client:
-        projection.catch_up(DEV_ACCOUNT_ID)
         prior_snapshot = projection.window_snapshot(DEV_ACCOUNT_ID)
         sent = []
 
