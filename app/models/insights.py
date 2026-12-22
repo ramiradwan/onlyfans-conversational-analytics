@@ -12,7 +12,6 @@ from app.models.analytics import (
     AnalyzerProvenance,
     AnalyticsWindow,
     AvailabilityStatus,
-    ConversationMetrics,
     CreatorMetrics,
     GraphProjectionSummary,
     MetricProvenance,
@@ -149,8 +148,7 @@ class AnalyticsUpdate(BaseModel):
     topics: list[TopicMetricsResponse] = Field(default_factory=list)
     sentiment_trend: SentimentTrendResponse
     response_time_metrics: ResponseTimeMetricsResponse
-    priorityScores: dict[str, float] = Field(default_factory=dict)
-    unreadCounts: dict[str, int] = Field(default_factory=dict)
+    all_conversations_model: bool
     account_ref: AccountRef
     source_revision: int = Field(ge=0)
     projection_generation: int = Field(ge=1)
@@ -165,7 +163,6 @@ class AnalyticsUpdate(BaseModel):
     slice_provenance: dict[str, SliceProvenance]
     analyzer_provenance: list[AnalyzerProvenance]
     metric_provenance: dict[str, MetricProvenance]
-    conversation_metrics: list[ConversationMetrics] = Field(default_factory=list)
     creator_metrics: CreatorMetrics
     graph: GraphProjectionSummary
 

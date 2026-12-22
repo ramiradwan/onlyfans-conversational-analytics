@@ -1,10 +1,8 @@
-import type { AnalyticsUpdateDocument, ConversationRef } from '../src/analytics';
+import type { AnalyticsUpdateDocument } from '../src/analytics';
 
 const hex = (value: string) => value.repeat(64);
 
 export const ACCOUNT_REF = `a1:${hex('1')}` as const;
-export const CONVERSATION_REF = `c1:${hex('2')}` as ConversationRef;
-export const PARTICIPANT_REF = `p1:${hex('3')}` as const;
 export const DIGEST = `sha256:${hex('a')}` as const;
 
 const identity = {
@@ -63,34 +61,6 @@ const sliceProvenance = {
   eligible_sample_count: 1,
   sample_coverage: 1,
   unavailable_reason: null,
-};
-
-const conversationMetric = {
-  account_ref: ACCOUNT_REF,
-  conversation_ref: CONVERSATION_REF,
-  participant_ref: PARTICIPANT_REF,
-  unread_count: 0,
-  started_at: effectiveWindow.start,
-  ended_at: effectiveWindow.end,
-  duration_seconds: 60,
-  message_count: 1,
-  inbound_message_count: 1,
-  outbound_message_count: 0,
-  turn_count: 1,
-  response_opportunity_count: 0,
-  responded_count: 0,
-  response_coverage: null,
-  average_response_seconds: null,
-  median_response_seconds: null,
-  maximum_silence_seconds: null,
-  average_sentiment_score: 0.2,
-  sentiment_counts: { positive: 1 },
-  topic_counts: { support: 1 },
-  entity_counts: {},
-  engagement_counts: { inquiry: 1 },
-  provenance: metricProvenance,
-  window: effectiveWindow,
-  unavailable_reasons: {},
 };
 
 const creatorMetric = {
@@ -152,8 +122,7 @@ const update: AnalyticsUpdateDocument = {
     range_provenance: sliceProvenance,
     unavailable_reasons: {},
   },
-  priorityScores: { [CONVERSATION_REF]: 0.4 },
-  unreadCounts: { [CONVERSATION_REF]: 0 },
+  all_conversations_model: true,
   requested_window: requestedWindow,
   slice_windows: {
     topics: requestedWindow,
@@ -177,7 +146,6 @@ const update: AnalyticsUpdateDocument = {
     conversation_metrics: metricProvenance,
     creator_metrics: metricProvenance,
   },
-  conversation_metrics: [conversationMetric],
   creator_metrics: creatorMetric,
   graph,
 };

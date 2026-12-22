@@ -7,10 +7,14 @@ describe('strict analytics contract', () => {
   it('parses a valid analytics update document', () => {
     const update = analyticsUpdateFixture();
     expect(parseAnalyticsUpdate(update).projection_generation).toBe(3);
-    expect(() => parseAnalyticsUpdate({ ...update, message_enrichments: [] })).toThrow(AnalyticsContractError);
+    for (const field of ['message_enrichments', 'conversation_metrics', 'priorityScores', 'unreadCounts']) {
+      expect(() => parseAnalyticsUpdate({ ...update, [field]: [] })).toThrow(AnalyticsContractError);
+    }
+    expect(() => parseAnalyticsUpdate({ ...update, all_conversations_model: 'false' })).toThrow(AnalyticsContractError);
   });
 
   it.each([
+    ['conversation calibration', (value: any) => { delete value.all_conversations_model; }],
     ['projection digest', (value: any) => { delete value.projection_digest; }],
     ['requested window', (value: any) => { delete value.requested_window; }],
     ['slice provenance', (value: any) => { delete value.slice_provenance.topics; }],

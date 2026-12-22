@@ -15,8 +15,6 @@ const forbiddenAnalyticsKeys = new Set([
 ]);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const accountRefSchema = z.string().regex(/^a1:[0-9a-f]{64}$/).brand<'AccountRef'>();
-const conversationRefSchema = z.string().regex(/^c1:[0-9a-f]{64}$/).brand<'ConversationRef'>();
-const participantRefSchema = z.string().regex(/^p1:[0-9a-f]{64}$/).brand<'ParticipantRef'>();
 
 const awareDateTime = z.string().datetime({ offset: true });
 const nonNegativeInteger = z.number().int().nonnegative();
@@ -26,8 +24,8 @@ const counts = z.record(z.string(), nonNegativeInteger);
 const unavailableReasons = z.record(z.string(), z.string());
 
 export type AccountRef = z.infer<typeof accountRefSchema>;
-export type ConversationRef = z.infer<typeof conversationRefSchema>;
-export type ParticipantRef = z.infer<typeof participantRefSchema>;
+// No response this contract parses carries a conversation reference, so it has no schema.
+export type ConversationRef = string & z.$brand<'ConversationRef'>;
 
 const analyticsWindowSchema = z
   .object({
@@ -151,36 +149,6 @@ const responseTimeSchema = z
   })
   .strict();
 
-const conversationMetricsSchema = z
-  .object({
-    account_ref: accountRefSchema,
-    conversation_ref: conversationRefSchema,
-    participant_ref: participantRefSchema,
-    unread_count: nonNegativeInteger,
-    started_at: awareDateTime.nullable(),
-    ended_at: awareDateTime.nullable(),
-    duration_seconds: nonNegative,
-    message_count: nonNegativeInteger,
-    inbound_message_count: nonNegativeInteger,
-    outbound_message_count: nonNegativeInteger,
-    turn_count: nonNegativeInteger,
-    response_opportunity_count: nonNegativeInteger,
-    responded_count: nonNegativeInteger,
-    response_coverage: ratio.nullable(),
-    average_response_seconds: nonNegative.nullable(),
-    median_response_seconds: nonNegative.nullable(),
-    maximum_silence_seconds: nonNegative.nullable(),
-    average_sentiment_score: z.number().min(-1).max(1).nullable(),
-    sentiment_counts: counts,
-    topic_counts: counts,
-    entity_counts: counts,
-    engagement_counts: counts,
-    provenance: metricProvenanceSchema,
-    window: analyticsWindowSchema,
-    unavailable_reasons: unavailableReasons,
-  })
-  .strict();
-
 const creatorMetricsSchema = z
   .object({
     account_ref: accountRefSchema,
@@ -225,14 +193,12 @@ const analyticsUpdateSchema = z
     topics: z.array(topicMetricSchema),
     sentiment_trend: sentimentTrendSchema,
     response_time_metrics: responseTimeSchema,
-    priorityScores: z.record(conversationRefSchema, z.number()).optional().default({}),
-    unreadCounts: z.record(conversationRefSchema, nonNegativeInteger).optional().default({}),
+    all_conversations_model: z.boolean(),
     requested_window: analyticsWindowSchema,
     slice_windows: z.record(z.string(), analyticsWindowSchema),
     slice_provenance: z.record(z.string(), sliceProvenanceSchema),
     analyzer_provenance: z.array(analyzerProvenanceSchema),
     metric_provenance: z.record(z.string(), metricProvenanceSchema),
-    conversation_metrics: z.array(conversationMetricsSchema),
     creator_metrics: creatorMetricsSchema,
     graph: graphSummarySchema,
   })
@@ -291,11 +257,6 @@ function validateUpdateIdentities(update: z.infer<typeof analyticsUpdateSchema>)
   }
   if (update.graph.source_revision !== update.source_revision) {
     throw new AnalyticsContractError('Graph summary does not match the active analytics revision.');
-  }
-  for (const conversation of update.conversation_metrics) {
-    if (conversation.account_ref !== update.account_ref) {
-      throw new AnalyticsContractError('Conversation analytics belong to another account.');
-    }
   }
   const requiredSlices = ['topics', 'sentiment_trend', 'response_time_metrics', 'conversation_metrics', 'creator_metrics', 'graph'];
   for (const name of requiredSlices) {

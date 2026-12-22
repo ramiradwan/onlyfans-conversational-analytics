@@ -254,10 +254,9 @@ interface OperatorInboxViewProps {
   recurringWorkspace?: boolean;
   /**
    * Session-bound analytics read state (see `store/analyticsStore`). Omitted in
-   * production today: protocol-v2's `ConversationSummary` carries no reference to the
-   * opaque analytics identifier `AnalyticsUpdateDocument.conversation_metrics` uses, so
-   * there is no honest way to resolve a canonical conversation to its analytics yet.
-   * Passing this prop opts into rendering `ConversationInsightsPanel`.
+   * production today: the page has no analytics reference for a conversation, and no
+   * endpoint returns one conversation's metrics. Passing this prop opts into rendering
+   * `ConversationInsightsPanel`.
    */
   analyticsState?: AnalyticsReadState;
   conversationInsight?: AnalyticsConversationInsight | null;

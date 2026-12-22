@@ -91,6 +91,56 @@ def test_projection_recomputation_uses_only_its_verified_input_rows(ready, monke
         store.published_read(ACCOUNT, lambda value: value)
 
 
+async def test_default_summary_rows_do_not_grow_with_conversations(tmp_path, analytics_schema, monkeypatch):
+    from app.persistence.database import _TrackedConnection
+    from app.services import insights_service as service
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+
+    counts = []
+    for chats in (1, 25):
+        f = make_fixture(tmp_path / str(chats), conversations=chats, messages=1, schema=analytics_schema)
+        f.scheduler = InProcessProjectionScheduler(f.pipeline)
+        try:
+            projection = f.pipeline.project_account(ACCOUNT).artifact.projection
+            expected = service._analytics_update_from_projection(projection, None, None)
+            rows = []
+            execute = _TrackedConnection.execute
+
+            def observed(connection, sql, *args):
+                cursor = execute(connection, sql, *args)
+                if cursor.description:
+                    factory = cursor.row_factory
+
+                    def count(c, row):
+                        rows.append(row[0] if "group_concat(metrics)" in sql else 1)
+                        return factory(c, row) if factory else row
+
+                    cursor.row_factory = count
+                return cursor
+
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "analytics_runtime", lambda: f)
+                patch.setattr(_TrackedConnection, "execute", observed)
+                result = await service.build_analytics_update(ACCOUNT, None, None)
+            assert result == expected
+            counts.append(sum(rows))
+        finally:
+            f.scheduler.abort()
+            cleanup(f)
+    assert counts[0] == counts[1] > 0
+
+
+def test_conversation_calibration_requires_both_flags_and_accepts_an_empty_selection(ready):
+    from app.analytics.summary_buckets import ConversationTotals
+    from app.models.analytics import AnalysisMode, CalibrationStatus
+
+    assert ConversationTotals.from_metrics([]).all_model
+    metric = ready.pipeline.project_account(ACCOUNT).artifact.projection.conversation_metrics[0]
+    for update in ({"mode": AnalysisMode.MODEL}, {"calibration_status": CalibrationStatus.CALIBRATED}):
+        changed = metric.model_copy(update={"provenance": metric.provenance.model_copy(update=update)})
+        assert not ConversationTotals.from_metrics([changed]).all_model
+
+
 def test_summary_transfers_one_ordered_metric_array(ready):
     from app.analytics import summary_buckets
     from app.persistence import sqlite_api
@@ -122,11 +172,10 @@ def test_summary_transfers_one_ordered_metric_array(ready):
 
     with f.stores.database.read() as db:
         row = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        owner = row["generation_id"], row["creator_account_id"]
         observed = Observed()
         for observed.oversized in (False, True):
-            assert summary_buckets.consume_summary(
-                observed, row, lambda projection, totals: projection.conversation_metrics,
-            ) == expected
+            assert summary_buckets._read_metrics(observed, owner) == expected
     assert transfers == [1, len(expected)]
 
 
@@ -251,6 +300,23 @@ def test_incremental_publication_matches_full_results(ready, monkeypatch):
     assert not full and first != second
     f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT, force=True, full_rebuild=True))
     assert full and results() == second
+
+
+def test_summary_creator_counts_match_individual_metrics(ready):
+    from app.services.insights_service import _analytics_update_from_projection
+
+    metrics = ready.pipeline.project_account(ACCOUNT).artifact.projection.conversation_metrics
+    chats, messages = len(metrics), sum(item.message_count for item in metrics)
+    assert 1 < chats < messages
+    summary = ready.stores.projections.published_read(ACCOUNT, lambda p, totals:
+        _analytics_update_from_projection(p, None, None, totals), summary=True)
+    assert summary.creator_metrics.conversation_count == chats
+    assert summary.creator_metrics.message_count == messages
+    for name in ("priority_scores", "unread_counts", "conversation_metrics"):
+        expected = messages if name == "conversation_metrics" else chats
+        provenance = summary.slice_provenance[name]
+        assert provenance.sample_count == provenance.eligible_sample_count == expected
+    assert summary.metric_provenance["priority_scores"].sample_count == chats
 
 
 def test_published_summary_does_not_decode_chat_buckets(ready, monkeypatch):

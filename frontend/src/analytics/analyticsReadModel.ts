@@ -6,7 +6,6 @@ import type {
   MetricProvenanceDocument,
   SliceProvenanceDocument,
 } from './analyticsContract';
-import type { AnalyticsRefMap } from './analyticsRefs';
 import type { AnalyticsWindowSources } from './analyticsWindow';
 
 export interface AnalyticsDateRange {
@@ -89,7 +88,7 @@ export interface AnalyticsReadModel {
   sentimentTrend: readonly AnalyticsTrendPoint[];
   response: AnalyticsResponseMetrics;
   creator: AnalyticsCreatorMetrics;
-  conversations: readonly AnalyticsConversationInsight[];
+  allConversationsModel: boolean;
   graph: AnalyticsGraphSummary;
 }
 
@@ -119,7 +118,6 @@ function windowSource(
 }
 
 export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument): AnalyticsReadModel {
-  const conversationRange = windowSource(update, 'conversation_metrics').provenance;
   return {
     accountRef: update.account_ref,
     sourceRevision: update.source_revision,
@@ -173,20 +171,7 @@ export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument): Analyt
       responseCoverage: update.creator_metrics.response_coverage,
       provenance: update.creator_metrics.provenance,
     },
-    conversations: update.conversation_metrics
-      .map((conversation) => ({
-        conversationRef: conversation.conversation_ref,
-        unreadCount: conversation.unread_count,
-        messageCount: conversation.message_count,
-        averageSentimentScore: conversation.average_sentiment_score,
-        averageResponseSeconds: conversation.average_response_seconds,
-        responseCoverage: conversation.response_coverage,
-        topicCounts: conversation.topic_counts,
-        engagementCounts: conversation.engagement_counts,
-        provenance: conversation.provenance,
-        rangeProvenance: conversationRange,
-      }))
-      .sort((left, right) => left.conversationRef.localeCompare(right.conversationRef)),
+    allConversationsModel: update.all_conversations_model,
     graph: {
       sourceRevision: update.graph.source_revision,
       nodeCount: update.graph.node_count,
@@ -206,20 +191,8 @@ export function classifyAnalyticsModel(model: AnalyticsReadModel): AnalyticsFram
     ...model.analyzerProvenance,
     model.response.provenance,
     model.creator.provenance,
-    ...model.conversations.map((conversation) => conversation.provenance),
   ];
-  return displayedProvenance.length > 0 && displayedProvenance.every(provenanceIsModel)
+  return model.allConversationsModel && displayedProvenance.every(provenanceIsModel)
     ? 'model'
     : 'baseline';
-}
-
-export function resolveConversationInsight(
-  model: AnalyticsReadModel | null,
-  refs: AnalyticsRefMap | null,
-  canonicalConversationId: string | null,
-): AnalyticsConversationInsight | null {
-  if (!model || !refs || !canonicalConversationId) return null;
-  const analyticsRef = refs.resolveConversation(canonicalConversationId);
-  if (!analyticsRef) return null;
-  return model.conversations.find((conversation) => conversation.conversationRef === analyticsRef) ?? null;
 }

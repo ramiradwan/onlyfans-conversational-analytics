@@ -4,10 +4,10 @@
  */
 import type {
   AccountRef,
+  AnalyticsConversationInsight,
   AnalyticsDateRange,
   AnalyticsReadModel,
   AnalyticsReadState,
-  AnalyticsRefMap,
   AnalyticsWindowDocument,
   AnalyticsWindowSources,
   AnalyzerProvenanceDocument,
@@ -168,20 +168,7 @@ function analyticsModel(mode: 'baseline' | 'model'): AnalyticsReadModel {
       responseCoverage: 0.75,
       provenance: metricProvenance,
     },
-    conversations: [
-      {
-        conversationRef,
-        unreadCount: 2,
-        messageCount: 14,
-        averageSentimentScore: 0.28,
-        averageResponseSeconds: 420,
-        responseCoverage: 0.8,
-        topicCounts: { Planning: 5, Boundaries: 3, Support: 2 },
-        engagementCounts: { inquiry: 4, coordination: 3, acknowledgement: 2 },
-        provenance: metricProvenance,
-        rangeProvenance: storyWindowSources.conversationInsights.provenance,
-      },
-    ],
+    allConversationsModel: mode === 'model',
     graph: {
       sourceRevision: 42,
       nodeCount: 84,
@@ -208,13 +195,18 @@ function analyticsModel(mode: 'baseline' | 'model'): AnalyticsReadModel {
 export const storyAnalyticsModel = analyticsModel('baseline');
 export const storyModelAnalyticsModel = analyticsModel('model');
 
-export const storyAnalyticsRefs: AnalyticsRefMap = Object.freeze({
-  generation: 3,
-  sourceRevision: 42,
-  resolveConversation(canonicalConversationId: string) {
-    return canonicalConversationId === 'story-conversation-one' ? conversationRef : null;
-  },
-});
+export const storyConversationInsight: AnalyticsConversationInsight = {
+  conversationRef,
+  unreadCount: 2,
+  messageCount: 14,
+  averageSentimentScore: 0.28,
+  averageResponseSeconds: 420,
+  responseCoverage: 0.8,
+  topicCounts: { Planning: 5, Boundaries: 3, Support: 2 },
+  engagementCounts: { inquiry: 4, coordination: 3, acknowledgement: 2 },
+  provenance: metric('baseline'),
+  rangeProvenance: storyWindowSources.conversationInsights.provenance,
+};
 
 export const storyModelState: AnalyticsReadState = {
   status: 'model',

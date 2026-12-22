@@ -9,7 +9,7 @@ from struct import Struct
 
 from app.analytics.graph_analysis_facts import binary, instant, timestamp
 from app.analytics.query_contracts import utc_instant
-from app.analytics.summary_buckets import Responses, WindowTotals, exact
+from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, exact
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _TICK = timedelta(microseconds=1)
@@ -133,20 +133,22 @@ def _edit_index(raw, edits):
     return _pack_index(facts, matches)
 
 
-def _encode_totals(totals):
+def _encode_totals(totals, metrics):
     # A split bucket may have a topic but no occurrences before the midpoint.
     early = {key: count for key, count in totals.early.items() if count}
     return json.dumps([[(day.isoformat(), str(score), n) for day, (score, n) in sorted(totals.days.items())],
                        str(totals.confidence), totals.topics, totals.labels, early, vars(totals.responses),
-                       totals.count, timestamp(totals.first), timestamp(totals.last)],
+                       totals.count, timestamp(totals.first), timestamp(totals.last),
+                       ConversationTotals.from_metrics(metrics).model_dump()],
                       sort_keys=True, separators=(",", ":"))
 
 
 def decode_totals(raw):
-    days, confidence, topics, labels, early, responses, count, first, last = json.loads(raw)
-    return WindowTotals({date.fromisoformat(d): [Fraction(score), n] for d, score, n in days},
-                        Fraction(confidence), Counter(topics), labels, Counter(early),
-                        Responses(**responses), count, instant(first), instant(last))
+    days, confidence, topics, labels, early, responses, count, first, last, conversations = json.loads(raw)
+    window = WindowTotals({date.fromisoformat(d): [Fraction(score), n] for d, score, n in days},
+                          Fraction(confidence), Counter(topics), labels, Counter(early),
+                          Responses(**responses), count, instant(first), instant(last))
+    return window, ConversationTotals.model_validate(conversations)
 
 
 def compute(db, owner, graph, projection, check):
@@ -158,7 +160,7 @@ def compute(db, owner, graph, projection, check):
     for metric in projection.conversation_metrics:
         chat = binary(metric.conversation_ref)
         results.add(metric, graph.rows[chat], coverage[chat], check)
-    return results.finish(owner)
+    return results.finish(owner, projection.conversation_metrics)
 
 
 class FullResults:
@@ -200,12 +202,12 @@ class FullResults:
         totals.responses.replied += metric.responded_count
         totals.count += metric.message_count
 
-    def finish(self, owner):
+    def finish(self, owner, metrics):
         totals = self.totals
         totals.days = {day: [sum(exact(s)*n for s, n in values.items()), values.total()]
                        for day, values in self.scores.items()}
         totals.confidence = sum(exact(s)*n for s, n in self.confidence.items())
-        return _encode_totals(totals), _encode_index(self.latest, legacy=_legacy(owner["reply_index"]))
+        return _encode_totals(totals, metrics), _encode_index(self.latest, legacy=_legacy(owner["reply_index"]))
 
 
 def _shift_midpoint(parent, totals, old, new, check):
@@ -269,7 +271,7 @@ def advance(db, owner, transition, graph, projection, check):
     if (parent is None or not matches_summary(db, parent, content_stamp(db))
             or parent["startup_receipt"][RECEIPT_HEADER:] != reply_proof(previous[2])):
         return compute(db, owner, graph, projection, check)
-    totals = decode_totals(previous[1])
+    totals, _ = decode_totals(previous[1])
     old = totals.first + (totals.last - totals.first) / 2 if totals.first else None
     totals.first, totals.last = projection.window.start, projection.window.end
     midpoint = totals.first + (totals.last - totals.first) / 2 if totals.first else None
@@ -318,7 +320,7 @@ def advance(db, owner, transition, graph, projection, check):
         index = _encode_index(latest)
     else:
         index = _edit_index(previous[2], edits)
-    return _encode_totals(totals), index
+    return _encode_totals(totals, projection.conversation_metrics), index
 
 
 def has_results(owner):
@@ -351,7 +353,8 @@ def verify(db, owner, projection, check):
         check()
         latest.append(_latest(((instant(sent), binding) for binding, _, sent in rows), chat, coverage)
                       if coverage else None)
-    if (_encode_totals(totals), _encode_index(latest, legacy=_legacy(owner["reply_index"]))) != (owner["window_totals"], owner["reply_index"]):
+    if (_encode_totals(totals, projection.conversation_metrics),
+            _encode_index(latest, legacy=_legacy(owner["reply_index"]))) != (owner["window_totals"], owner["reply_index"]):
         raise ValueError("analysis_publication_results_invalid")
 
 

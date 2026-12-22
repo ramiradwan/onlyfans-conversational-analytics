@@ -1162,8 +1162,10 @@ def test_minute_move_with_unchanged_metrics(tmp_path, analytics_schema, monkeypa
 
 
 def test_long_summary_is_compact_and_partial_windows_match(tmp_path, analytics_schema):
+    from dataclasses import replace
     from datetime import timedelta
     from app.analytics import summary_buckets
+    from app.analytics.opaque_refs import conversation_ref
     from tests.continuous_analytics_fixture import make_fixture
 
     f = make_fixture(tmp_path, conversations=1, messages=96, schema=analytics_schema)
@@ -1176,7 +1178,7 @@ def test_long_summary_is_compact_and_partial_windows_match(tmp_path, analytics_s
             def compare(projection, totals):
                 from app.analytics.graph_analysis_facts import binary
                 parent = f.stores.projections._active_analysis[3]
-                chat = binary(projection.conversation_metrics[0].conversation_ref)
+                chat = binary(conversation_ref(ACCOUNT, "chat-0"))
                 expected = summary_buckets.verified_summary(item.enrichment for item, _ in parent.rows[chat])
                 for offset in (0, 15, 51):
                     start = projection.window.start + timedelta(minutes=offset, microseconds=1)
@@ -1185,7 +1187,7 @@ def test_long_summary_is_compact_and_partial_windows_match(tmp_path, analytics_s
                     with f.stores.database.read() as db:
                         generation, = db.execute("SELECT generation_id FROM analysis_publications "
                                                  "WHERE published=1 ORDER BY seq DESC LIMIT 1").fetchone()
-                        assert totals(window) == summary_buckets.read(
+                        assert replace(totals(window), conversations=None) == summary_buckets.read(
                             db, generation, ACCOUNT, [(chat, expected)], window)
                 return True
             assert f.stores.projections.published_read(ACCOUNT, compare, summary=True)

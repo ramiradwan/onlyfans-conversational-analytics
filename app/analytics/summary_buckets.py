@@ -8,7 +8,7 @@ from itertools import groupby
 import json
 from struct import unpack
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from app.analytics.graph_analysis_facts import instant, timestamp
 from app.models.analytics import ConversationMetrics, MessageDirection
@@ -18,6 +18,24 @@ from app.persistence import sqlite_api
 _METRICS = TypeAdapter(list[ConversationMetrics])
 _ORDERED_METRICS = """SELECT metrics FROM selected_analysis_metrics
     WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key"""
+
+
+class ConversationTotals(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    samples: int = Field(ge=0)
+    coverage: float | None = Field(ge=0, le=1)
+    all_model: bool
+
+    @classmethod
+    def from_metrics(cls, metrics):
+        # Preserve publication order for the floating-point coverage sum.
+        values = [item.provenance for item in metrics]
+        samples = sum(item.sample_count for item in values)
+        covered = sum(item.sample_count * (item.sample_coverage or 0.0) for item in values)
+        return cls(samples=samples, coverage=round(covered / samples, 6) if samples else None,
+                   all_model=all(item.mode == "model" and item.calibration_status == "calibrated"
+                                 for item in values))
 
 
 def exact(value):
@@ -63,6 +81,7 @@ class WindowTotals:
     count: int = 0
     first: datetime | None = None
     last: datetime | None = None
+    conversations: ConversationTotals | None = None
 
 
 def _values(messages):
@@ -384,28 +403,51 @@ def _read_metrics(db, owner):
     return metrics
 
 
+def extend_totals(raw, metrics):
+    # Keep every existing byte subject to the same exact publication check.
+    if not raw.endswith("]"):
+        raise ValueError("analysis_publication_results_invalid")
+    totals = ConversationTotals.from_metrics(metrics)
+    return raw[:-1] + "," + json.dumps(totals.model_dump(), sort_keys=True, separators=(",", ":")) + "]"
+
+
+def backfill_conversation_totals(db, generation, account, raw):
+    try:
+        metrics = _read_metrics(db, (generation, account))
+    except ValidationError:
+        # Clear only this generation's totals instead of failing the migration.
+        # Verification reads the same damaged row and refuses the generation.
+        return None
+    return extend_totals(raw, metrics)
+
+
 def consume_summary(db, generation, consume):
     """Keep the compact header, buckets and any edge queries on one active basis."""
     from app.analytics.projection_verification import read_projection_model
+    from app.analytics.publication_results import decode_totals
     generation_id = generation["generation_id"]
     account = generation["creator_account_id"]
+    owner = generation_id, account
     raw = db.execute("SELECT document_json FROM analytics_projections WHERE generation_id=? AND creator_account_id=?",
-                     (generation_id, account)).fetchone()
+                     owner).fetchone()
     projection = read_projection_model(raw[0])
-    metrics = _read_metrics(db, (generation_id, account))
-    projection = projection.model_copy(update={"conversation_metrics": metrics})
+    sealed = None
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 49:
+        sealed = db.execute("""SELECT window_totals FROM analysis_publications
+            WHERE generation_id=? AND creator_account_id=? AND published=1""", owner).fetchone()
+    if sealed and sealed[0] is not None:
+        default, conversations = decode_totals(sealed[0])
+    else:
+        default, conversations = None, ConversationTotals.from_metrics(_read_metrics(db, owner))
 
     def totals(window):
-        if (window.start == projection.window.start and window.end == projection.window.end
-                and db.execute("PRAGMA user_version").fetchone()[0] >= 49):
-            from app.analytics.publication_results import decode_totals
-
-            row = db.execute("""SELECT window_totals FROM analysis_publications
-                WHERE generation_id=? AND creator_account_id=? AND published=1""", (generation_id, account)).fetchone()
-            if row and row[0] is not None:
-                return decode_totals(row[0])
-        summaries = db.execute("""SELECT conversation_ref,summary FROM selected_analysis_metrics
-            WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", (generation_id, account))
-        return read(db, generation_id, account, summaries, window)
+        if default is not None and window.start == projection.window.start and window.end == projection.window.end:
+            result = default
+        else:
+            summaries = db.execute("""SELECT conversation_ref,summary FROM selected_analysis_metrics
+                WHERE generation_id=? AND creator_account_id=? ORDER BY chat_key""", owner)
+            result = read(db, generation_id, account, summaries, window)
+        result.conversations = conversations
+        return result
 
     return consume(projection, totals)

@@ -172,14 +172,17 @@ class GraphRetirementUpgradeError(ProjectionUpgradeError):
 
 def apply_analytics_migration(connection, migration):
     """Apply the same data migration on open and on detached restore."""
-    if migration.name != "summary_buckets":
+    if migration.name not in ("summary_buckets", "conversation_totals"):
         return MigrationRunner._apply(connection, migration)
-    from app.analytics.summary_buckets import backfill
-    connection.create_function("summary_buckets", 1, lambda row: backfill(connection, row))
+    from functools import partial
+    from app.analytics.summary_buckets import backfill, backfill_conversation_totals
+
+    size, compute = (1, backfill) if migration.name == "summary_buckets" else (3, backfill_conversation_totals)
+    connection.create_function(migration.name, size, partial(compute, connection))
     try:
         return MigrationRunner._apply(connection, migration)
     finally:
-        connection.create_function("summary_buckets", 1, None)
+        connection.create_function(migration.name, size, None)
 
 
 class _AnalyticsMigrationRunner(MigrationRunner):

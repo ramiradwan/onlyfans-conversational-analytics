@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 
-from app.analytics.summary_buckets import exact, rounded
+from app.analytics.summary_buckets import ConversationTotals, exact, rounded
 from typing import TYPE_CHECKING
 
 from app.analytics.errors import (
@@ -211,21 +211,12 @@ def _message_slice_provenance(
     )
 
 
-def _aggregate_conversation_provenance(
-    projection: AnalyticsProjection, sample_count: int,
-) -> MetricProvenance:
-    # Preserve the order and rounding of the floating-point sum.
-    covered = sum(
-        item.provenance.sample_count * (item.provenance.sample_coverage or 0.0)
-        for item in projection.conversation_metrics
-    )
+def _aggregate_conversation_provenance(totals: ConversationTotals) -> MetricProvenance:
     return CONVERSATION_METRICS_PROVENANCE.model_copy(
         update={
-            "sample_count": sample_count,
-            "sample_coverage": (
-                round(covered / sample_count, 6) if sample_count else None
-            ),
-            "unavailable_reason": None if sample_count else "no_messages",
+            "sample_count": totals.samples,
+            "sample_coverage": totals.coverage,
+            "unavailable_reason": None if totals.samples else "no_messages",
         }
     )
 
@@ -615,6 +606,7 @@ def _analytics_update_from_projection(
     read_totals=None,
 ) -> AnalyticsUpdate:
     window = _window(projection, start_date, end_date)
+    conversations = None
     if read_totals is None:
         selected = _messages_in_window(projection, window)
         sentiment = _sentiment_trend(projection, selected, window)
@@ -623,6 +615,7 @@ def _analytics_update_from_projection(
         selected_provenance = _message_slice_provenance(projection, window, selected)
     else:
         totals = read_totals(window)
+        conversations = totals.conversations
         selected_provenance = _slice_provenance(
             projection, window, sample_count=totals.count, eligible_sample_count=totals.count,
             effective_window=AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=totals.first, end=totals.last),
@@ -636,14 +629,9 @@ def _analytics_update_from_projection(
                                  window.start or totals.first, window.end or totals.last)
     all_time = projection.window
     effective_all_time = _effective_projection_window(projection)
-    conversation_count = len(projection.conversation_metrics)
-    priorities, unread = {}, {}
-    conversation_messages = samples = 0
-    for item in projection.conversation_metrics:
-        priorities[item.conversation_ref] = priority_score(item)
-        unread[item.conversation_ref] = item.unread_count
-        conversation_messages += item.message_count
-        samples += item.provenance.sample_count
+    if conversations is None:
+        conversations = ConversationTotals.from_metrics(projection.conversation_metrics)
+    conversation_count = projection.creator_metrics.conversation_count
     message_count = projection.creator_metrics.message_count
     slice_provenance = {
         "topics": selected_provenance,
@@ -666,7 +654,7 @@ def _analytics_update_from_projection(
         "conversation_metrics": _slice_provenance(
             projection,
             all_time,
-            sample_count=conversation_messages,
+            sample_count=message_count,
             eligible_sample_count=message_count,
             effective_window=effective_all_time,
         ),
@@ -696,8 +684,7 @@ def _analytics_update_from_projection(
         topics=topics,
         sentiment_trend=sentiment,
         response_time_metrics=response,
-        priorityScores=priorities,
-        unreadCounts=unread,
+        all_conversations_model=conversations.all_model,
         account_ref=projection.account_ref,
         source_revision=projection.source_revision,
         projection_generation=projection.projection_generation,
@@ -724,20 +711,15 @@ def _analytics_update_from_projection(
         metric_provenance={
             "priority_scores": PRIORITY_SCORE_PROVENANCE.model_copy(
                 update={
-                    "sample_count": len(projection.conversation_metrics),
-                    "sample_coverage": (
-                        1.0 if projection.conversation_metrics else None
-                    ),
-                    "unavailable_reason": (
-                        None if projection.conversation_metrics else "no_conversations"
-                    ),
+                    "sample_count": conversation_count,
+                    "sample_coverage": 1.0 if conversation_count else None,
+                    "unavailable_reason": None if conversation_count else "no_conversations",
                 }
             ),
             "response_time_metrics": response.provenance,
-            "conversation_metrics": _aggregate_conversation_provenance(projection, samples),
+            "conversation_metrics": _aggregate_conversation_provenance(conversations),
             "creator_metrics": projection.creator_metrics.provenance,
         },
-        conversation_metrics=projection.conversation_metrics,
         creator_metrics=projection.creator_metrics,
         graph=projection.graph,
     )
