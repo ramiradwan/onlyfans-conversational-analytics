@@ -441,6 +441,9 @@ async def test_pending_signing_setup_returns_typed_response_without_closing_chan
             "catalog": None, "reason": "storage", "retry_after_ms": 30_000,
         }
         assert not signing_imports and not setup.done() and not closed
+        # Without a startup task the call loads the service itself, and the watcher sees that load.
+        await rpc.resolve_signing_parameters(request)
+        assert signing_imports == ["app.services.signing_parameters"]
     finally:
         serve.cancel()
         setup.cancel()
