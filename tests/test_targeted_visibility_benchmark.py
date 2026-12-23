@@ -1,8 +1,10 @@
 from pathlib import Path
 import json
+import threading
 
 import pytest
 
+from tests.wait_support import TEST_WAIT_SECONDS
 from tools import targeted_visibility_benchmark as target
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -119,16 +121,18 @@ def test_inherited_seed_verification_requires_same_verified_generation():
 def test_phase_heartbeat_reports_running_and_complete(tmp_path, monkeypatch):
     status = tmp_path / "status.json"
     events = []
+    running = threading.Event()
 
     def observe(path, stage, **values):
         events.append((stage, values["state"]))
+        if values["state"] == "running":
+            running.set()
 
     monkeypatch.setattr(target, "atomic_status", observe)
     with target.PhaseHeartbeat(status, "recovery", interval=0.01):
-        __import__("time").sleep(0.025)
+        assert running.wait(TEST_WAIT_SECONDS)
 
     assert events[0] == ("recovery", "started")
-    assert ("recovery", "running") in events
     assert events[-1] == ("recovery", "complete")
 
 
