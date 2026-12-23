@@ -1,7 +1,8 @@
 """Coordinated retained-schema maintenance before application construction.
 
-The composition owner holds the process-lifetime root lease. Catalog paths are
-inputs, so this persistence owner never imports the analytics application.
+The composition owner holds the process-lifetime root lease. Catalog paths and
+migration runners are inputs, so this persistence owner never imports the
+analytics application.
 """
 from __future__ import annotations
 
@@ -19,9 +20,9 @@ import shutil
 from typing import Callable
 from uuid import uuid4
 
-from app.persistence.database import (CanonicalSQLite, LocalSQLite, canonical_validation_cache,
+from app.persistence.database import (AuthSQLite, CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache,
                                       open_encrypted_sqlite, sound_and_closed)
-from app.persistence.migrations import (MigrationRunner, SchemaInspection, SchemaCompatibilityError,
+from app.persistence.migrations import (MigrationError, MigrationRunner, SchemaInspection, SchemaCompatibilityError,
                                        admit_history, cancellable_sql, copy_with_progress, retained_files,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
 from app.persistence.private_files import (PrivateFileSecurityError, private_file_identity, reject_path_aliases,
@@ -55,6 +56,8 @@ class UpgradeStore:
     filename: str
     key_scope: str
     catalog: Path
+    # The runner the store's own opener uses, with every step its catalog needs.
+    runner: Callable[..., MigrationRunner] = MigrationRunner
 
 
 @contextmanager
@@ -565,14 +568,20 @@ def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
             continue
         _check_cancel(should_cancel)
         on_phase("migrating")
-        database_class = CanonicalSQLite if store.key_scope == "canonical" else LocalSQLite
+        database_class = {"auth": AuthSQLite, "canonical": CanonicalSQLite}.get(store.key_scope, ProjectionsSQLite)
         database = database_class(root / store.filename, key_scope=store.key_scope,
             encryption_key=database_key(root / store.filename, store.key_scope, create_if_missing=False))
         lock = {"auth.sqlite3": ".auth-migration.lock", "projections.sqlite3": ".projection-migration.lock"}.get(
             store.filename, ".bridge-installation-migration.lock")
         backups = "projection-backups" if store.filename == "projections.sqlite3" else "backups"
-        MigrationRunner(database, migrations_dir=store.catalog, lock_path=root / lock,
-                        backups_dir=root / backups, should_cancel=should_cancel).run()
+        runner = store.runner(database, migrations_dir=store.catalog, lock_path=root / lock,
+                              backups_dir=root / backups, should_cancel=should_cancel)
+        try:
+            runner.run()
+        except MigrationError:
+            # A store's runner may wrap the statement that cancellation interrupted.
+            _check_cancel(should_cancel)
+            raise
 
 
 def _remove_journal_temporaries(root: Path) -> None:

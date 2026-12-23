@@ -329,6 +329,7 @@
     "tests/test_desktop_activation.py": 1,
     "tests/test_desktop_setup_transfer.py": 2,
     "tests/test_desktop_shutdown.py": 1,
+    "tests/test_desktop_store_upgrade.py": 2,
     "tests/test_dominant_append_reuse.py": 1,
     "tests/test_durable_ingestion.py": 4,
     "tests/test_e2e_text_analysis_fixture.py": 3,
@@ -515,6 +516,10 @@
       {
         "selector": "tests/test_upgrade_lifecycle.py",
         "reason": "Keyed admission must see committed SQLCipher WAL, refuse incompatible state and complete pending schemas before constructors."
+      },
+      {
+        "selector": "tests/test_desktop_store_upgrade.py",
+        "reason": "The desktop's upgrade path must take every retained store to the newest schema with its owner's migration steps on the fixed Windows runtime."
       },
       {
         "selector": "tests/test_upgrade_checkpoint.py",
@@ -1249,6 +1254,7 @@
     "tests/test_desktop_release.py": 2,
     "tests/test_desktop_runtime_owner.py": 3,
     "tests/test_desktop_shutdown.py": 1,
+    "tests/test_desktop_store_upgrade.py": 3,
     "tests/test_engineering_attestation.py": 1,
     "tests/test_exclusive_resource.py": 2,
     "tests/test_first_run_configuration.py": 2,

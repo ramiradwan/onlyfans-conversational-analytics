@@ -7,10 +7,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from app.persistence.database import CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache
+from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
 from app.persistence.contributions import ContributionRepository
 from app.persistence.history import HistoryRepository, ProjectionRepository
-from app.persistence.migrations import MigrationRunner
+from app.persistence.migrations import CanonicalMigrationRunner
 from app.persistence.projection_activation import (
     SQLiteProjectionActivationRepository,
 )
@@ -41,19 +41,12 @@ class CanonicalRepositories:
     temporary_directory: TemporaryDirectory[str] | None = None
 
 
-class _CanonicalMigrationRunner(MigrationRunner):
-    @staticmethod
-    def _validate_database(connection) -> None:
-        with canonical_validation_cache(connection):
-            MigrationRunner._validate_database(connection)
-
-
 def open_canonical_history(
     path: str | Path, *, migrations_dir: str | Path | None = None,
     busy_timeout_ms: int = 5_000,
 ) -> HistoryRepository:
     database = CanonicalSQLite(path, busy_timeout_ms=busy_timeout_ms)
-    _CanonicalMigrationRunner(database, migrations_dir=migrations_dir).run()
+    CanonicalMigrationRunner(database, migrations_dir=migrations_dir).run()
     return HistoryRepository(database)
 
 

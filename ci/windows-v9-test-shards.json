@@ -247,6 +247,7 @@
     "tests/test_desktop_runtime_owner.py": 5,
     "tests/test_desktop_setup_transfer.py": 8,
     "tests/test_desktop_shutdown.py": 5,
+    "tests/test_desktop_store_upgrade.py": 7,
     "tests/test_desktop_surface.py": 1,
     "tests/test_docs.py": 4,
     "tests/test_dominant_append_reuse.py": 3,
@@ -570,6 +571,7 @@
     "tests/test_desktop_release.py": 2,
     "tests/test_desktop_runtime_owner.py": 5,
     "tests/test_desktop_shutdown.py": 2,
+    "tests/test_desktop_store_upgrade.py": 3,
     "tests/test_engineering_attestation.py": 3,
     "tests/test_exclusive_resource.py": 2,
     "tests/test_findings_capacity.py": 5,
@@ -676,41 +678,43 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "62def85dba4d29b6847034380265904242cff3e531f3024761ff34ec3f80b92b",
+    "inventory_sha256": "f9ab6033a784e7e79136c1973fc641b98591d9842fd475c9bac80ef199956e1b",
     "changes": {
       "full": {
         "added": [
-          "tests/test_message_observations.py"
+          "tests/test_desktop_store_upgrade.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 2325,
-          "2": 3123,
-          "3": 3194,
-          "4": 1851,
-          "5": 1664,
-          "6": 1208,
-          "7": 1082,
-          "8": 1224
+          "1": 2356,
+          "2": 3158,
+          "3": 3201,
+          "4": 1891,
+          "5": 1666,
+          "6": 1222,
+          "7": 1141,
+          "8": 1215
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_desktop_store_upgrade.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 492,
-          "2": 581,
-          "3": 443,
-          "4": 910,
-          "5": 588
+          "1": 493,
+          "2": 592,
+          "3": 491,
+          "4": 923,
+          "5": 594
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 327,
-          "2": 476
+          "1": 368,
+          "2": 480
         }
       }
     },

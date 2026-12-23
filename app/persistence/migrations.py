@@ -19,7 +19,7 @@ from app.core.bootstrap_status import poll_without_progress
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import (LocalSQLite, ProjectionsSQLite, _checked_capacity_rows,
-                                      _checked_durable_capacity, mark_sound)
+                                      _checked_durable_capacity, canonical_validation_cache, mark_sound)
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -746,3 +746,12 @@ class MigrationRunner:
             raise MigrationIntegrityError(
                 f"post-migration foreign-key check failed: {violations!r}"
             )
+
+
+class CanonicalMigrationRunner(MigrationRunner):
+    """The canonical store's runner, for its opener and for desktop maintenance."""
+
+    @staticmethod
+    def _validate_database(connection) -> None:
+        with canonical_validation_cache(connection):
+            MigrationRunner._validate_database(connection)
