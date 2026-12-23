@@ -1,9 +1,10 @@
 """Restartable erasure of source-bound findings without executing analysis."""
 
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -18,10 +19,20 @@ from app.analytics.validation_receipt import content_stamp
 from app.persistence.committed_results import ResultReader
 from app.persistence.deletion_operations import ManagedDeletionOperations
 
-PAGE_SIZE = 64
+PAGE_SIZE = 128
 # Barriers read for one transaction of the erasure by key.
 KEY_PAGE = 256
 _REPORT_TABLES = ("nlp_report_findings", "nlp_report_sources", "nlp_report_state")
+
+
+class _PageRow(NamedTuple):
+    """A message of a scan page: its place, the values its findings must have to stay, and until when they can.
+
+    Without a readable message there are no values. Without its stored result there is no time.
+    """
+    place: list
+    keep: tuple | None = None
+    until: str | None = None
 
 
 def _has_payload(db, ref):
@@ -54,33 +65,39 @@ def erase_report_payload(db, ref):
     return False
 
 
-def _erase_report_range(db, ref, after, through, keep):
-    """The scan and the report share message order. Missing keys can span many pages."""
-    bounds = "account_ref=?"
-    params = [ref]
-    if after is not None:
-        bounds += " AND message_id>?"
-        params.append(after)
-    if through is not None:
-        bounds += " AND message_id<=?"
-        params.append(through)
-    window = bounds
-    params_in_window = tuple(params)
+def _message_range(ref, after, through):
+    bounds, params = "account_ref=?", [ref]
+    for test, message in ((">", after), ("<=", through)):
+        if message is not None:
+            bounds += f" AND message_id{test}?"
+            params.append(message)
+    return bounds, params
+
+
+def _erase_report_range(db, ref, after, place, keep):
+    """Remove the report's other rows between a message and a place, at most a page.
+
+    Return the place reached and the stored results that the removed rows named. The scan and the report share
+    message order. Missing keys can span many pages.
+    """
+    bounds, params = _message_range(ref, after, place and place[1])
+    kept, values = "", [value for row in keep for value in row]
     if keep:
-        bounds += " AND (message_id,source_ref,source_version,speaker_ref) != (?,?,?,?)"
-        params.extend(keep)
-    statuses = db.execute("DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id IN "
-        f"(SELECT message_id FROM nlp_report_sources WHERE {bounds} LIMIT ?) RETURNING status",
-        (ref, *params, PAGE_SIZE)).fetchall()
-    _publish_retraction(db, ref, statuses)
-    if len(statuses) == PAGE_SIZE:
-        return True
-    if (db.execute("SELECT 1 FROM nlp_report_sources WHERE " + bounds + " LIMIT 1", params).fetchone()
-            or db.execute("SELECT 1 FROM nlp_report_findings f WHERE " + window
-                          + " AND NOT EXISTS(SELECT 1 FROM nlp_report_sources s WHERE s.account_ref=f.account_ref "
-                            "AND s.message_id=f.message_id) LIMIT 1", params_in_window).fetchone()):
+        kept = (" AND (message_id,source_ref,source_version,speaker_ref) NOT IN (VALUES "
+                + ",".join(["(?,?,?,?)"] * len(keep)) + ")")
+    removed = db.execute("DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id IN "
+        f"(SELECT message_id FROM nlp_report_sources WHERE {bounds}{kept} ORDER BY message_id LIMIT ?) "
+        "RETURNING status,conversation_id,message_id,contribution_id", (ref, *params, *values, PAGE_SIZE)).fetchall()
+    _publish_retraction(db, ref, removed)
+    if len(removed) == PAGE_SIZE:
+        place = list(max(removed, key=lambda row: row[2])[1:3])
+        bounds, params = _message_range(ref, after, place[1])
+    if (db.execute(f"SELECT 1 FROM nlp_report_sources WHERE {bounds}{kept} LIMIT 1", (*params, *values)).fetchone()
+            or db.execute(f"SELECT 1 FROM nlp_report_findings f WHERE {bounds} AND NOT EXISTS("
+                          "SELECT 1 FROM nlp_report_sources s WHERE s.account_ref=f.account_ref "
+                          "AND s.message_id=f.message_id) LIMIT 1", params).fetchone()):
         raise ValueError("nlp_erasure_retry")
-    return False
+    return place, {row[3] for row in removed} - {None}
 
 
 def _publish_retraction(db, ref, statuses):
@@ -99,7 +116,11 @@ def erasure_place(db, account_id):
         return None
     try:
         cursor = json.loads(row[3])
-        place = (0, cursor["after"], "") if isinstance(cursor, dict) else (1, 0, str(cursor[1]) if cursor else "")
+        if isinstance(cursor, dict):
+            place = (0, cursor["after"], "")
+        else:
+            # One number counts the pages of rows that the last phase removed.
+            place = (1, cursor[0], "") if len(cursor) == 1 else (1, 0, str(cursor[1]) if cursor else "")
     except (ValueError, KeyError, IndexError):
         place = ()
     phase = ("scan", "erase", "complete").index(row[2]) if row[2] in ("scan", "erase", "complete") else -1
@@ -110,9 +131,9 @@ def moved_forward(before, after):
     """True when an account left the pending ones or its stored erasure advanced.
 
     Either argument is None when the places could not be read, which never counts. Within one scan epoch a later
-    phase, barrier or message counts. A scan that started again has another epoch and does not count, so a source
-    that keeps changing cannot make the worker run without its pause. After a completed record the erasure of a
-    higher target counts once it is past that record's target or has verified a message.
+    phase, barrier, message or page of removed rows counts. A scan that started again has another epoch and does not
+    count, so a source that keeps changing cannot make the worker run without its pause. After a completed record the
+    erasure of a higher target counts once it is past that record's target, has verified a message or removed a page.
     """
     if before is None or after is None:
         return False
@@ -124,9 +145,13 @@ def moved_forward(before, after):
             continue
         if earlier is None or (later[0] == earlier[0] and later[2:] > earlier[2:]):
             return True
-        if earlier[2] == 2 and later[2] == 0 and later[3:] > (0, earlier[1], "") and later[3:] != (1, 0, ""):
+        if earlier[2] == 2 and later[3:] > (0, earlier[1], "") and later[3:] != (1, 0, ""):
             return True
     return False
+
+
+class _SafetyChanged(ValueError):
+    """Only the safety revision changed while a page of several messages was compared."""
 
 
 class FindingsErasure:
@@ -263,7 +288,7 @@ class FindingsErasure:
         if state["phase"] == "scan":
             if state["cursor"].startswith("{"):
                 return self._erase_pages(account_id, state, deadline)
-            with self.source.history.database.shared_reads():
+            with self.source.history.database.shared_reads(), self.database.update_connections():
                 self._scan(account_id, state, deadline)
             return None
         if state["phase"] != "erase":
@@ -401,24 +426,69 @@ class FindingsErasure:
         _publish_retraction(db, ref, statuses)
         return erased
 
-    def _retired_member(self, db, account, ref, member):
+    def _valid_until(self, db, results, account, ref, member, expires):
+        """The earlier expiry of a message and of its stored result, or None when that result is gone."""
         # A still-live sibling may have lost its entire multi-message contribution.
         row = db.execute("SELECT contribution_id FROM nlp_report_sources WHERE account_ref=? AND message_id=?",
                          (ref, member)).fetchone()
-        if not row or row[0] is None:
-            return False
-        with self.source.history.database.read_snapshot() as canonical:
-            origin = ResultReader(canonical).locate(row[0])
-            return not (origin is not None and origin.error is None and origin.scope[0] == account
-                        and (origin.compact or origin.job['state'] == 'committed')
-                        and origin.expiry is not None and origin.expiry > self.clock().timestamp())
+        if row and row[0] is not None:
+            origin = results.locate(row[0])
+            if not (origin is not None and origin.error is None and origin.scope[0] == account
+                    and (origin.compact or origin.job['state'] == 'committed') and origin.expiry is not None):
+                return None
+            expires = min(expires, datetime.fromtimestamp(origin.expiry, timezone.utc))
+        return expires.isoformat() if expires > self.clock() else None
+
+    def _read_page(self, account_id, ref, cursor, deadline, limit):
+        """Read the next messages, and what the comparison needs about them, in one snapshot of their store.
+
+        Return the safety revision and a row for each message. A page that runs out of time ends at the last message
+        read. Without one the rows are None. The report has no other writer while an erasure is pending.
+        """
+        read_until = (time.monotonic() + deadline) / 2
+        rows = []
+        with self.source.history.database.read() as history, self.database.read() as db:
+            history.execute("BEGIN")
+            try:
+                safety = self.deletions.safety(account_id)
+                results = ResultReader(history)
+                for location in self.source.nlp_location_page(account_id, cursor, limit=limit):
+                    remaining = deadline - time.monotonic()
+                    # Only the first read can use the full remaining budget.
+                    reserve = min(0.1, remaining / 4) if rows else 0
+                    read_ms = min(5000, int((remaining - reserve) * 1000))
+                    if read_ms < 1 or (rows and time.monotonic() >= read_until):
+                        return safety, rows or None
+                    budget = QuestionBudget(QuestionLimits(max_records=3, wall_clock_ms=read_ms))
+                    try:
+                        message = self.source.read_evidence_message(account_id, location, budget, exclude_system=True)
+                    except QuestionLimitExceeded:
+                        return safety, rows or None
+                    row = _PageRow([location.conversation_id, location.message_id])
+                    if message is not None:
+                        expires = (message.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)).astimezone(timezone.utc)
+                        if expires > self.clock():
+                            binding = source_binding(message)
+                            row = row._replace(
+                                keep=(location.message_id, binding.source_ref, binding.source_version, binding.speaker_ref),
+                                until=self._valid_until(db, results, account_id, ref, location.message_id, expires))
+                    rows.append(row)
+            finally:
+                history.rollback()
+        return safety, rows
+
+    def _outdated(self, state, identity, due):
+        """True when the scan has to start again: another history, an expiry, or a place of the earlier version.
+
+        That version stored a third value in its place and could mark a message after the place.
+        """
+        return (identity != state["identity"] or bool(due and due <= self.clock().isoformat())
+                or len(json.loads(state["cursor"])) == 3)
 
     def _scan(self, account_id, state, deadline):
         identity = self.deletions.evidence(account_id, state["target_revision"])
         ref = state["account_ref"]
-        if identity != state["identity"] or (
-            state["due_at"] and state["due_at"] <= self.clock().isoformat()
-        ):
+        if self._outdated(state, identity, state["due_at"]):
             check_deadline(deadline)
             with self._write(state) as db:
                 db.execute(
@@ -426,103 +496,66 @@ class FindingsErasure:
                     (identity, ref),
                 )
             return
-        position = json.loads(state["cursor"])
-        cursor = position[:2] or None
-        limit = min(PAGE_SIZE, position[2]) if len(position) > 2 else PAGE_SIZE
-        safety = self.deletions.safety(account_id)
-        page = self.source.nlp_location_page(account_id, cursor, limit=limit)
-        read_until = (time.monotonic() + deadline) / 2
-        for verified, location in enumerate(page or (None,)):
-            remaining = deadline - time.monotonic()
-            # Only the first read can use the full remaining budget.
-            reserve = min(0.1, remaining / 4) if verified else 0
-            read_ms = min(5000, int((remaining - reserve) * 1000))
-            message = None
-            if location:
-                try:
-                    if read_ms < 1:
-                        raise QuestionLimitExceeded()
-                    budget = QuestionBudget(QuestionLimits(max_records=3, wall_clock_ms=read_ms))
-                    message = self.source.read_evidence_message(account_id, location, budget, exclude_system=True)
-                except QuestionLimitExceeded:
-                    self._read_timeout(state, cursor, verified or max(1, limit // 2))
-                    return
-            slow = time.monotonic() >= read_until
-            next_limit = verified + 1 if slow else limit
-            if not self._checkpoint(account_id, state, cursor, location, message, next_limit, deadline, safety):
-                return
-            if slow or time.monotonic() >= read_until:
-                return
-            cursor = [location.conversation_id, location.message_id]
+        try:
+            self._scan_page(account_id, state, deadline, PAGE_SIZE)
+        except _SafetyChanged:
+            # Unrelated changes can reach every long page, so one message is read and committed alone.
+            self._scan_page(account_id, state, deadline, 1)
 
-    def _read_timeout(self, state, cursor, limit):
-        # Record the failed attempt without advancing the verified range.
-        retry = encoded([*(cursor or ("", "")), limit]).decode()
-        refusal = encoded(dict(error_code="nlp_findings_deadline")).decode()
-        with self._write(state) as db:
-            db.execute("UPDATE nlp_erasure_state SET cursor=?,receipt=? WHERE account_ref=?",
-                       (retry, refusal, state["account_ref"]))
-
-    def _checkpoint(self, account_id, state, cursor, location, message, limit, deadline, safety):
+    def _scan_page(self, account_id, state, deadline, limit):
         ref = state["account_ref"]
-        due = state["due_at"]
-        keep = None
-        if message is not None:
-            expires = (message.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)).astimezone(timezone.utc)
-            if expires > self.clock():
-                binding = source_binding(message)
-                keep = (location.message_id, binding.source_ref, binding.source_version, binding.speaker_ref)
-                due = min(due, expires.isoformat()) if due else expires.isoformat()
-        # A deletion or edit since the page was read leaves the scan in place and reads the page again.
-        if (self.deletions.evidence(account_id, state["target_revision"]) != state["identity"]
-                or self.deletions.safety(account_id) != safety or (due and due <= self.clock().isoformat())):
-            raise ValueError("nlp_erasure_source_changed")
-        if time.monotonic() >= deadline:
-            self._read_timeout(state, cursor, 1)
-            return False
+        cursor = json.loads(state["cursor"]) or None
+        safety, page = self._read_page(account_id, ref, cursor, deadline, limit)
+        if page is None:
+            return
         with self._write(state) as db:
-            # Remove a retired sibling before its last report binding disappears.
-            if keep:
-                member, key, version, speaker = keep
-                if self._retired_member(db, account_id, ref, member):
+            place, results = _erase_report_range(
+                db, ref, cursor and cursor[1], page[-1].place if page else None,
+                [row.keep for row in page if row.until])
+            due, epoch = state["due_at"], state["scan_epoch"]
+            for row in page:
+                if row.place[1] > place[1]:
+                    break
+                if row.keep is None:
+                    continue
+                _, key, version, speaker = row.keep
+                if row.until is None:
                     db.execute("DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?", (ref, key))
                     db.execute("DELETE FROM nlp_sources WHERE account_ref=? AND source_ref=?", (ref, key))
-                    keep = None
                 else:
                     db.execute(
                         "UPDATE nlp_sources SET erasure_seen_epoch=? WHERE account_ref=? AND source_ref=? "
                         "AND source_version=? AND speaker_ref=?",
-                        (state["scan_epoch"], ref, key, version, speaker),
+                        (epoch, ref, key, version, speaker),
                     )
-            if _erase_report_range(db, ref, cursor[1] if cursor else None,
-                                   location.message_id if location else None, keep):
-                return False
-            position = (encoded([location.conversation_id, location.message_id, limit]).decode()
-                        if location else state["cursor"])
+                    due = min(due or row.until, row.until)
+            if cursor and not self.deletions.single_source(account_id, results) and db.execute(
+                    "SELECT 1 FROM nlp_report_sources WHERE account_ref=? AND message_id<=? AND contribution_id IN "
+                    f"({','.join('?' * len(results))}) LIMIT 1", (ref, cursor[1], *results)).fetchone():
+                # An earlier page kept another message of a removed result, so the scan starts again.
+                place, due, epoch = [], None, epoch + 1
             db.execute(
-                "UPDATE nlp_erasure_state SET cursor=?,due_at=?,phase=?,receipt=NULL WHERE account_ref=?",
-                (position, due, "scan" if location else "erase", ref),
+                "UPDATE nlp_erasure_state SET cursor=?,due_at=?,phase=?,scan_epoch=?,receipt=NULL WHERE account_ref=?",
+                (state["cursor"] if place is None else encoded(place).decode(), due,
+                 "erase" if place is None else "scan", epoch, ref),
             )
-        state.update(cursor=position, due_at=due, receipt=None)
-        return location is not None
+            # Checked last, so waiting for the writer cannot outdate it. Retiring a stored result changes the safety
+            # revision, and its expiry is part of the due time. A change leaves the place and reads the page again.
+            if self._outdated(state, self.deletions.evidence(account_id, state["target_revision"]), due):
+                raise ValueError("nlp_erasure_source_changed")
+            if self.deletions.safety(account_id) != safety:
+                raise (_SafetyChanged if len(page) > 1 else ValueError)("nlp_erasure_source_changed")
 
     def _erase(self, account_id, state, deadline):
         ref = state["account_ref"]
         check_deadline(deadline)
-        identity = self.deletions.evidence(account_id, state["target_revision"])
-        if not state["account_wide"]:
-            if identity != state["identity"] or (
-                state["due_at"] and state["due_at"] <= self.clock().isoformat()
-            ):
-                with self._write(state) as db:
-                    db.execute(
-                        "UPDATE nlp_erasure_state SET phase='scan',identity='' WHERE account_ref=?",
-                        (ref,),
-                    )
-                return None
         with self._write(state) as db:
-            if state["account_wide"] and _erase_account_report(db, ref):
+            identity = self.deletions.evidence(account_id, state["target_revision"])
+            if not state["account_wide"] and self._outdated(state, identity, state["due_at"]):
+                db.execute("UPDATE nlp_erasure_state SET phase='scan',identity='' WHERE account_ref=?", (ref,))
                 return None
+            if state["account_wide"] and _erase_account_report(db, ref):
+                return self._count_page(db, state)
             for table, stale in (
                 ("nlp_jobs", "NOT EXISTS(SELECT 1 FROM nlp_sources s WHERE s.account_ref=nlp_jobs.account_ref "
                              "AND s.source_ref=nlp_jobs.source_ref AND s.source_version=nlp_jobs.source_version "
@@ -536,8 +569,15 @@ class FindingsErasure:
                     f"(SELECT source_ref FROM {table} WHERE account_ref=? AND {test} LIMIT ?)",
                     (ref, ref, *args, PAGE_SIZE))
                 if removed.rowcount == PAGE_SIZE:
-                    return None
+                    return self._count_page(db, state)
             return self._finish(db, state, deadline, identity)
+
+    @staticmethod
+    def _count_page(db, state):
+        """Store a removed page as progress. The last phase has no place in the history."""
+        cursor = json.loads(state["cursor"])
+        db.execute("UPDATE nlp_erasure_state SET cursor=? WHERE account_ref=?",
+                   (encoded([cursor[0] + 1 if len(cursor) == 1 else 1]).decode(), state["account_ref"]))
 
     def _finish(self, db, state, deadline, identity, *, keyed=False):
         ref = state["account_ref"]

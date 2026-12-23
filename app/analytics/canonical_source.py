@@ -583,7 +583,7 @@ class HistoryAnalyticsSource:
 
     def nlp_location_page(self, account_id, after=None, *, limit=64):
         """Page locators only; live evidence admission remains a separate read."""
-        if type(limit) is not int or not 1 <= limit <= 64:
+        if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError('nlp_page_limit')
         after = after or ('','')
         if len(after) != 2 or any(type(v) is not str for v in after):

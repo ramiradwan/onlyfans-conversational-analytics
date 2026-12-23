@@ -1887,6 +1887,7 @@ def test_compact_proof_precedes_reader_decisions(compact, monkeypatch, path):
     from app.models.knowledge_contributions import record_digest
     from app.analytics.nlp_report_maintenance import ReportMaintenance, ReportMaintenanceRefused, selected_profile
     from app.analytics.nlp_recovery import _binding
+    from app.persistence.committed_results import ResultReader
     from app.services.saved_results import saved_result_page
 
     (f, repo, spec, members, profile, _, policy), _ = compact
@@ -1910,10 +1911,9 @@ def test_compact_proof_precedes_reader_decisions(compact, monkeypatch, path):
             message = member.location.message_id
 
             reports = SimpleNamespace(execute=lambda *_: db.execute("SELECT ?", (spec.contribution_id,)))
-            erasure = SimpleNamespace(clock=lambda: f.clock.now,
-                                      source=SimpleNamespace(history=SimpleNamespace(database=repo.database)))
-            monkeypatch.setattr(repo.database, 'read_snapshot', snapshot)
-            assert FindingsErasure._retired_member(erasure, reports, ACCOUNT, member.source.account_scope, message)
+            erasure = SimpleNamespace(clock=lambda: f.clock.now)
+            assert FindingsErasure._valid_until(erasure, reports, ResultReader(db), ACCOUNT, member.source.account_scope,
+                                                message, f.clock.now + timedelta(days=1)) is None
         elif path == 'pin-selection':
             fields = db.execute('PRAGMA main.table_info(knowledge_seals)').fetchall()
             columns = ','.join("'9' AS manifest_sha256" if field['name'] == 'manifest_sha256' else field['name']
