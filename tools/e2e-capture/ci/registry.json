@@ -12,6 +12,7 @@
     {"id":"legal-activation","file":"tests/legal-activation.spec.mjs","title_path":["runtime Legal flow proves Preview activation then distinct Full upgrade evidence"],"shard":"core","retry_override":null},
     {"id":"own-message","file":"tests/own-message.spec.mjs","title_path":["an own message pushed by the platform socket reaches the Brain as outbound"],"shard":"core","retry_override":null},
     {"id":"pause-resume","file":"tests/pause-resume.spec.mjs","title_path":["soft pause survives worker replacement and resumes the existing socket without reload"],"shard":"core","retry_override":null},
+    {"id":"page-route-fallback","file":"tests/page-routes.spec.mjs","title_path":["removing a temporary page route leaves in-flight fallback to the context"],"shard":"core","retry_override":0},
     {"id":"popup-options","file":"tests/popup-lifecycle.spec.mjs","title_path":["connection details open in Options and repeated entry reuses that tab"],"shard":"core","retry_override":null},
     {"id":"popup-disclosure","file":"tests/popup-lifecycle.spec.mjs","title_path":["Full disclosure stays in the setup tab while a legal document is reviewed"],"shard":"core","retry_override":null},
     {"id":"popup-explicit-pairing","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client pairs only after an explicit command and recovers from the desktop not being ready"],"shard":"core","retry_override":null},

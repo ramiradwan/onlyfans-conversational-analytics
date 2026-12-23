@@ -1615,7 +1615,9 @@ def test_capture_proof_leaves_window_files_admissible(tmp_path):
     commit_seed(repo, chats=[chat("chat-1")])
     repo.projection.catch_up(ACCOUNT)
     source = Path("tools/e2e-capture/lib/sqlite-proof.mjs").read_text(encoding="utf-8")
-    script = source.split("const PROOF_SCRIPT = String.raw`", 1)[1].split("`;", 1)[0]
+    scripts = {name: source.split(f"const {name} = String.raw`", 1)[1].split("`;", 1)[0]
+               for name in ("OPEN_STORE_SCRIPT", "PROOF_SCRIPT")}
+    script = scripts["PROOF_SCRIPT"].replace("${OPEN_STORE_SCRIPT}", scripts["OPEN_STORE_SCRIPT"])
     # The app can close its last projection handle while the proof opens the first store.
     interleave = """
 import sys

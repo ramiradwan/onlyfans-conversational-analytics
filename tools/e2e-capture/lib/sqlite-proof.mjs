@@ -5,6 +5,26 @@ import { PRODUCT_ROOT, pythonExecutable } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
 
+export const OPEN_STORE_SCRIPT = String.raw`
+def open_store(filename, scope):
+    key = database_key(filename, scope)
+    # Even a read-only open can create shared memory for a closed WAL database.
+    if sys.platform == "win32":
+        create_private_windows_wal_files(Path(filename))
+    connection = open_encrypted_sqlite(filename, key, read_only=True)
+    if sys.platform == "win32":
+        try:
+            # The last writer may have removed the precreated files. Initialize
+            # the WAL and secure the files SQLite now holds before reading proof.
+            connection.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+            for suffix in ("-wal", "-shm"):
+                private_file_identity(Path(f"{filename}{suffix}"), missing_ok=True)
+        except BaseException:
+            connection.close()
+            raise
+    return connection
+`;
+
 // The stores are SQLCipher databases, so the proof opens them through the
 // product's own keyed boundary. Scopes come from the runtime definitions so
 // this reader cannot drift from the code that wrote the files.
@@ -18,7 +38,7 @@ from app.persistence.database import (
     CanonicalSQLite,
     open_encrypted_sqlite,
 )
-from app.persistence.private_files import create_private_windows_wal_files
+from app.persistence.private_files import create_private_windows_wal_files, private_file_identity
 from app.security.local_data_key import database_key
 
 def change_type(raw_event):
@@ -45,13 +65,7 @@ def slot_document(row):
         "readRevision": row[4],
     }
 
-def open_store(filename, scope):
-    key = database_key(filename, scope)
-    # Even a read-only open can create shared memory for a closed WAL database.
-    if sys.platform == "win32":
-        create_private_windows_wal_files(Path(filename))
-    return open_encrypted_sqlite(filename, key, read_only=True)
-
+${OPEN_STORE_SCRIPT}
 canonical = open_store(sys.argv[1], CanonicalSQLite.store_name)
 projection = open_store(sys.argv[2], PROJECTION_KEY_SCOPE)
 try:

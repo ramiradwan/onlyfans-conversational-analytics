@@ -8,6 +8,7 @@ import { chromium, expect } from '@playwright/test';
 
 import { BrainProcess, BRAIN_ORIGIN, fetchBridgeRoute } from './brain.mjs';
 import { completeBrowserWebAuthnCeremony } from './brain-probe.mjs';
+import { temporaryPageRoute } from './page-routes.mjs';
 import { assertBuiltSpa, PRODUCT_ROOT } from './paths.mjs';
 
 export const fixture = JSON.parse(readFileSync(new URL('../fixtures/text-analysis.json', import.meta.url), 'utf8'));
@@ -186,8 +187,8 @@ export async function dropNextReply(page, pathname) {
       clearTimeout(timer); reject(new Error(`text_analysis_reply_observation_failed_${status ?? 'transport'}`));
     }
   };
-  await page.route(BRAIN_ORIGIN + pathname, handler);
-  return { received, async close() { clearTimeout(timer); page.off('close', closed); await page.unroute(BRAIN_ORIGIN + pathname, handler); } };
+  const remove = await temporaryPageRoute(page, BRAIN_ORIGIN + pathname, handler);
+  return { received, async close() { clearTimeout(timer); page.off('close', closed); await remove(); } };
 }
 // Capture the original response before it enters Chromium's disposable
 // Network.getResponseBody buffer. Forward the UI request once to the real
@@ -226,13 +227,14 @@ export async function observeSavedRead(page, pathname, action, accept = () => tr
       reject(safe ? error : new Error('text_analysis_saved_read_observation_failed'));
     } finally { await response?.dispose(); }
   };
+  let remove;
   try {
-    await page.route(matches, handler);
+    remove = await temporaryPageRoute(page, matches, handler);
     const [result] = await Promise.all([received, action()]);
     return result;
   } finally {
     clearTimeout(timer); page.off('close', closed);
-    await page.unroute(matches, handler);
+    await remove?.();
   }
 }
 

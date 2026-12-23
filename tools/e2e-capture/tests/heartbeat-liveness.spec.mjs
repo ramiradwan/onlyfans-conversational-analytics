@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -94,7 +94,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
       });
     });
     const recovering = await context.newPage();
-    let connections = 0, checkpoints = 0;
+    let connections = 0, checkpoints = 0, deliveredRevision;
     await recovering.routeWebSocket('**/ws/bridge', socket => {
       connections++;
       const server = socket.connectToServer();
@@ -102,6 +102,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
         const { type, payload } = JSON.parse(raw);
         if (type === 'companion.state') {
           if (drop) { lost++; return; }
+          deliveredRevision = payload.revision;
           if (payload.view_revision !== undefined) checkpoints++;
         }
         socket.send(raw);
@@ -140,25 +141,44 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     await expect.poll(() => checkpoints, { timeout: 8000, intervals: [50] }).toBeGreaterThan(previousCheckpoint);
     // Drop from comparison so an earlier read cannot observe the confirmed pin.
     const recoveringConnection = connections;
+    const revisionBeforeLoss = deliveredRevision;
+    let navigations = 0;
+    recovering.on('framenavigated', frame => {
+      if (frame === recovering.mainFrame()) navigations++;
+    });
     drop = true;
     const verifyImmediateUpdate = async () => {
       release();
       await expect(options(observer)).toBeVisible({ timeout: 4000 });
       admitted = true;
-      await observer.unroute('**/api/v1/companion/pins');
       expect(await pinCount()).toBe(1);
     };
     const verifyRepair = async () => {
       await expect(options(recovering)).toBeHidden();
       await expect.poll(() => lost).toBeGreaterThan(0);
-      let repairs = 0;
+      const reads = new Map(), repairs = [];
+      recovering.on('request', request => {
+        if (new URL(request.url()).pathname === '/api/v1/companion/pins') {
+          reads.set(request, deliveredRevision);
+        }
+      });
       recovering.on('response', response => {
-        if (response.url().endsWith('/api/v1/companion/pins') && response.ok()) repairs++;
+        if (reads.has(response.request()) && response.ok()) repairs.push(reads.get(response.request()));
       });
       drop = false;
       await expect(options(recovering)).toBeVisible({ timeout: 8000 });
-      expect(repairs).toBe(1);
+      expect(repairs.length).toBeGreaterThan(0);
+      const repairedRevision = repairs.at(-1);
+      expect(repairedRevision).toBeGreaterThan(revisionBeforeLoss);
+      await writeFile(path.join(temporaryRoot, '.release-configuration-echo'), '');
+      await expect.poll(() => repairs.some(revision => revision > repairedRevision), { timeout: 8000 }).toBe(true);
+      const afterEcho = checkpoints;
+      await expect.poll(() => checkpoints, { timeout: 8000, intervals: [50] }).toBeGreaterThan(afterEcho);
+      const readRevisions = [...reads.values()];
+      expect(readRevisions.every(revision => revision > revisionBeforeLoss)).toBe(true);
+      expect(new Set(readRevisions).size).toBe(readRevisions.length);
       expect(connections).toBe(recoveringConnection);
+      expect(navigations).toBe(0);
     };
     await pairCompanionForCapture(context, {
       beforeConfirm: async () => {

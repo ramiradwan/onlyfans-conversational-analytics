@@ -81,6 +81,18 @@ if os.environ.get("E2E_HOLD_PROGRESS") == "1":
 
     configured_runtime_onboarding_progress().start = hold_progress
     configured_runtime_onboarding_progress().flush = lambda: None
+    from app.security.companion_session_authority import ProtectedCompanionSession
+
+    release_echo = settings.auth_database_path.with_name(".release-configuration-echo")
+    record_initial_configuration = ProtectedCompanionSession.record_initial_configuration
+
+    def hold_initial_configuration(self, current=None):
+        # A later heartbeat still carries the extension's applied revision.
+        if not release_echo.is_file():
+            return False
+        return record_initial_configuration(self, current)
+
+    ProtectedCompanionSession.record_initial_configuration = hold_initial_configuration
 _startup_phase("helpers_installed")
 
 
