@@ -118,7 +118,7 @@ def test_native_desktop_outcomes_remain_immutable_and_attempt_specific() -> None
 def test_windows_platform_evidence_keeps_each_shard_and_auxiliary_producer_distinct() -> None:
     job = _workflow_document()["jobs"]["windows-platform-contract"]
     assert job["name"] == "windows-platform-contract-${{ matrix.shard }}"
-    assert job["strategy"]["matrix"] == {"shard": [1, 2, 3, 4, 5]}
+    assert job["strategy"]["matrix"] == {"shard": [1, 2, 3, 4, 5, 6]}
     assert job["strategy"]["fail-fast"] is False
     steps = _steps(job)
     execute = next(step for step in steps if step.get("name") == "Test Windows platform contract")
@@ -337,7 +337,7 @@ def _assert_active_frontend_reuse(workflow):
     assert "web-build-assets" in jobs["required-ci-gate"]["needs"]
     steps = _steps(producer)
     by_name = {s["name"]: s for s in steps}
-    assert by_name["Install frontend dependencies"]["run"] == "npm ci --prefix frontend"
+    assert by_name["Install frontend dependencies"]["run"] == "npm ci --no-audit --no-fund --prefix frontend"
     assert by_name["Build frontend"]["run"] == "npm run build:assets --prefix frontend"
     assert by_name["Seal frontend asset receipt"]["run"] == 'python tools/ci_frontend_assets.py seal app/static/dist "$RUNNER_TEMP/ofca-frontend-assets" --producer-attempt "$GITHUB_RUN_ATTEMPT"'
     upload = by_name["Retain source-bound frontend assets"]

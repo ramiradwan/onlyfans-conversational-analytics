@@ -716,7 +716,7 @@ def production_v9_fixture(monkeypatch):
     retained = "tests/test_platform_1.py::test_case"
     monkeypatch.setattr(gate, "PR_WINDOWS_SKIP_LANES", {retained: "windows-platform-contract"})
     plan = {"schema": 2, "full": {f"tests/test_full_{n}.py": n for n in range(1, 9)},
-            "platform": {f"tests/test_platform_{n}.py": n for n in range(1, 6)},
+            "platform": {f"tests/test_platform_{n}.py": n for n in range(1, 7)},
             "analytics": {f"tests/test_analytics_{n}.py": n for n in range(1, 3)}, "retain_in_full": [retained]}
     for kind in ("platform", "analytics"):
         plan["full"].update({p: 1 for p in plan[kind]})
@@ -750,7 +750,7 @@ def test_production_v9_rebalance_requires_complete_weights(monkeypatch):
                for kind, files in pop.items()}
     updated = v9.updated_manifest(plan, inventory, contracts, rebalance=True, timings=(weights, {"run": "test"}))
     groups = v9.groups(rows, updated, contracts)
-    assert len(groups) == 15 and all(groups.values())
+    assert len(groups) == 16 and all(groups.values())
     assert set().union(*groups.values()) == windows.legacy_nodeids(rows)
     weights["full"].pop("tests/test_full_1.py")
     with pytest.raises(v9.Error, match="Incomplete measured"):
@@ -771,3 +771,17 @@ def test_production_v9_manifest_is_used_by_local_runner_and_gate(monkeypatch):
     assert env["CI_TEST_LANE"] == "candidate-analytics-2"
     with pytest.raises(ValueError, match="without narrowing"):
         runner.build_command(args, ["-k", "something"], {})
+
+
+def test_previous_topology_can_supply_measured_weights_but_cannot_run(monkeypatch):
+    v9, plan, rows, contracts = production_v9_fixture(monkeypatch)
+    plan["platform"]["tests/test_platform_6.py"] = 5
+    with pytest.raises(v9.Error, match="shard counts"):
+        v9.groups(rows, plan, contracts)
+    populations = v9.populations(rows, contracts, set(plan["retain_in_full"]))
+    weights = {kind: {file: float(len(nodes)) for file, nodes in files.items() if nodes}
+               for kind, files in populations.items()}
+    updated = v9.updated_manifest(plan, {"collected": rows}, contracts, rebalance=True, timings=(weights, {}))
+    groups = v9.groups(rows, updated, contracts)
+    assert len(groups) == 16 and groups["platform-6"]
+    assert set().union(*groups.values()) == windows.legacy_nodeids(rows)

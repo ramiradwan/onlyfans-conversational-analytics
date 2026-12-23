@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -120,6 +121,15 @@ class PortFixtures:
 @pytest.hookimpl(trylast=True)
 def pytest_configure(config):
     config.pluginmanager.register(PortFixtures(), "local-backend-port-fixtures")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection():
+    prefix = os.environ.get("LOCAL_BACKEND_PYCACHE_PREFIX")
+    if prefix:
+        # Reuse installed bytecode during startup and redirect writes during collection.
+        sys.pycache_prefix = prefix
+        sys.dont_write_bytecode = os.environ.get("PYTEST_XDIST_WORKER") not in (None, "gw0")
 
 
 def validate_execution(expected, reports):
@@ -253,6 +263,40 @@ def merge_lane_reports(reports, workers):
     return merged
 
 
+def warm_collection(work, environment, workers, port_base, port_width, *, root=ROOT):
+    """Populate the shared cache using pytest's collection-only CLI."""
+    files = [(path.stat().st_size, path.relative_to(root).as_posix()) for path in (root / "tests").rglob("test_*.py")]
+    batches = [[] for _ in range(workers)]
+    sizes = [0] * workers
+    for size, path in sorted(files, key=lambda item: (-item[0], item[1])):
+        index = min(range(workers), key=sizes.__getitem__)
+        batches[index].append(path)
+        sizes[index] += size
+
+    def collect(index, batch):
+        directory = work / f"warm-{index}"
+        env = phase_environment(environment, directory / "tmp", index, port_base, port_width)
+        for name in ("PYTEST_ADDOPTS", "CI_REPORT_DIR", "LOCAL_BACKEND_WORK_ROOT"):
+            env.pop(name, None)
+        args = directory / "files.txt"
+        args.write_text("\n".join(sorted(batch)) + "\n", encoding="utf-8")
+        command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+                   "-p", "tools.test_backend_parallel", "--override-ini=addopts=",
+                   f"--basetemp={directory / 'bt'}", f"@{args}"]
+        with (directory / "collection.log").open("wb") as stream:
+            return subprocess.run(command, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        jobs = [executor.submit(collect, index, batch) for index, batch in enumerate(batches) if batch]
+        results = [job.result() for job in jobs]
+    elapsed = time.monotonic() - started
+    print(f"Collection warm-up took {elapsed:.1f}s (exit codes {results})", flush=True)
+    if any(code not in (0, 5) for code in results):
+        print(f"Collection warm-up was incomplete. Required collection will still run. Logs: {work}", flush=True)
+    return elapsed
+
+
 def run_lane(command, environment, output, *, workers, work_root, run, port_base=20000, port_width=512, dist="load"):
     """Run a CI lane on workers, then its serial tests in one process, and write one lane report."""
     from tools import ci_pytest
@@ -261,6 +305,14 @@ def run_lane(command, environment, output, *, workers, work_root, run, port_base
         raise ValueError(f"Unsupported lane scheduler {dist!r}")
     work_root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="l", dir=work_root)).resolve()
+    environment = dict(environment)
+    environment.pop("LOCAL_BACKEND_PYCACHE_PREFIX", None)
+    prewarm = environment.get("CI_PYTEST_PREWARM") == "1"
+    warm_seconds = None
+    if (os.name == "nt" or prewarm) and not work.is_relative_to(ROOT):
+        environment["LOCAL_BACKEND_PYCACHE_PREFIX"] = str(work / "pyc")
+        if prewarm:
+            warm_seconds = warm_collection(work, environment, workers, port_base, port_width)
     reports = []
     for phase in ("parallel", "serial"):
         if reports and not reports[0]["phase"]["deferred"]:
@@ -279,6 +331,8 @@ def run_lane(command, environment, output, *, workers, work_root, run, port_base
         reports.append(report)
     merged = merge_lane_reports(reports, workers)
     merged["execution"]["dist"] = dist
+    if warm_seconds is not None:
+        merged["execution"]["warm_collection_seconds"] = round(warm_seconds, 6)
     timings = worker_timings(sorted((work / "parallel").glob("progress-gw*.jsonl")))
     if timings is not None:
         merged["execution"]["phases"][0]["workers"] = timings

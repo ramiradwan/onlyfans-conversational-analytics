@@ -17,8 +17,8 @@ from test_desktop_coordinator import command, setup as coordinator_setup
 
 
 @pytest.fixture
-def setup(request):
-    return coordinator_setup.__wrapped__(request.getfixturevalue("tmp_path"))
+def setup(tmp_path, auth_schema):
+    return coordinator_setup.__wrapped__(tmp_path, auth_schema)
 
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 

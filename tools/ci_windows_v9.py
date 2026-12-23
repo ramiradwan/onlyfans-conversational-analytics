@@ -12,15 +12,17 @@ from tools import ci_windows_shards as legacy
 from tools.ci_selection import matches
 
 PATH = Path("ci/windows-v9-test-shards.json")
-COUNTS = {"full": 8, "platform": 5, "analytics": 2}
+COUNTS = {"full": 8, "platform": 6, "analytics": 2}
+PREVIOUS_COUNTS = {**COUNTS, "platform": 5}
 GROUPS = tuple(f"{kind}-{i}" for kind, count in COUNTS.items() for i in range(1, count + 1))
 Error = legacy.WindowsShardError
 
 
-def check_manifest(plan):
+def check_manifest(plan, *, allow_previous=False):
     from tools.ci_gate import PR_WINDOWS_SKIP_LANES
-    if plan.get("schema") != 2 or legacy.candidate_counts(plan) != COUNTS:
-        raise Error("Production v9 requires exactly 8 full, 5 platform and 2 analytics shards")
+    allowed_counts = (COUNTS, PREVIOUS_COUNTS) if allow_previous else (COUNTS,)
+    if plan.get("schema") != 2 or legacy.candidate_counts(plan) not in allowed_counts:
+        raise Error("Production Windows shard counts differ from the requested topology")
     retained = plan.get("retain_in_full")
     if not isinstance(retained, list) or any(not isinstance(n, str) for n in retained) or len(retained) != len(set(retained)) or set(retained) != set(PR_WINDOWS_SKIP_LANES):
         raise Error("Retained overlap must equal the reviewed Windows skip identities")
@@ -32,11 +34,12 @@ def check_manifest(plan):
     return plan
 
 
-def load_manifest(root, path=None):
+def load_manifest(root, path=None, *, allow_previous=False):
     target = Path(path) if path is not None else PATH
     if not target.is_absolute():
         target = Path(root) / target
-    return check_manifest(json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=legacy._unique_pairs))
+    return check_manifest(json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=legacy._unique_pairs),
+                          allow_previous=allow_previous)
 
 
 def groups(rows, plan, contracts, *, complete=True):
@@ -61,9 +64,11 @@ def populations(rows, contracts, retained):
 
 
 def read_timings(directory, inventory, plan, contracts):
-    """Require a complete clean same-source, same-attempt 15-lane sample."""
+    """Require a clean same-source, same-attempt sample of the source partition."""
     from tools import ci_gate as gate, ci_gate_v9 as v9
-    expected = groups(inventory["collected"], plan, contracts)
+    check_manifest(plan, allow_previous=True)
+    expected = legacy.candidate_groups(inventory["collected"], plan, contracts)
+    lanes = {f"candidate-{name}" for name in expected}
     raw_signature = gate._raw_inventory_signature(gate.inventory(inventory))
     reports, digests = {}, {}
     identity = None
@@ -73,6 +78,8 @@ def read_timings(directory, inventory, plan, contracts):
         lane = report.get("lane", "")
         if lane not in v9.PARTITION:
             continue
+        if lane not in lanes:
+            raise Error("Timing report does not belong to the source partition")
         spec = v9.SPECS[lane]
         source, run, attempt = (report.get(k) for k in ("source_commit", "workflow_run_id", "run_attempt"))
         coords = (source, str(run), str(attempt))
@@ -97,8 +104,8 @@ def read_timings(directory, inventory, plan, contracts):
         gate._exact_selection(report, expected[lane.removeprefix("candidate-")], lane)
         reports[lane] = report
         digests[lane] = sha256(raw).hexdigest()
-    if set(reports) != set(v9.PARTITION):
-        raise Error("Rebalance requires all fifteen successful Windows execution reports")
+    if set(reports) != lanes:
+        raise Error(f"Rebalance requires all {len(lanes)} successful Windows execution reports")
     serial = {row["nodeid"] for row in inventory["collected"] if "serial" in row["markers"]}
     weights = {kind: defaultdict(float) for kind in COUNTS}
     for lane, report in reports.items():
@@ -117,12 +124,12 @@ def read_timings(directory, inventory, plan, contracts):
 
 
 def updated_manifest(plan, inventory, contracts, *, rebalance=False, timings=None):
-    check_manifest(plan)
+    check_manifest(plan, allow_previous=rebalance)
     retained = set(plan["retain_in_full"])
     rows = inventory["collected"]
     pop = populations(rows, contracts, retained)
     if rebalance != (timings is not None):
-        raise Error("Rebalance requires all fifteen complete measured reports; ordinary update preserves owners")
+        raise Error("Rebalance requires a complete measured partition; ordinary update preserves owners")
     result = deepcopy(plan)
     weights, provenance = timings if timings is not None else ({}, None)
     changes = {}

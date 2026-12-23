@@ -682,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     specs, actual_jobs = SPECS, ACTUAL_JOBS
     try:
         policy = os.environ.get("CI_POLICY_VERSION", "sharded-v8-pr-cutover")
-        if policy == "sharded-v10-pr-cutover":
+        if policy == "sharded-v11-pr-cutover":
             from tools import ci_gate_v9 as v9
             # Direct script invocation needs the repository package on sys.path.
             specs, actual_jobs = v9.SPECS, v9.ACTUAL

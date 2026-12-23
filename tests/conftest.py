@@ -127,3 +127,13 @@ def analytics_schema(tmp_path_factory):
     paths = (repositories.database.path, repositories.projection_database.path, projection.path)
     assert all(not path.with_name(path.name + "-wal").exists() for path in paths)
     return paths
+
+
+@pytest.fixture(scope="module")
+def auth_schema(tmp_path_factory):
+    from app.persistence.auth import SQLiteAuthenticationStore
+
+    path = tmp_path_factory.mktemp("auth-schema") / "auth.sqlite3"
+    SQLiteAuthenticationStore(path)
+    assert not path.with_name(path.name + "-wal").exists()
+    return path

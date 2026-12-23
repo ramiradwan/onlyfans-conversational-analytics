@@ -2521,3 +2521,12 @@ def test_v9_policy_cannot_be_confused_with_v8():
     for source, policy in ((V9_SOURCE, V8_POLICY), (V8_SOURCE, V9_POLICY)):
         with pytest.raises(producer.ContractError):
             producer.product_ci_job_policy(source.read_bytes(), policy.read_bytes())
+
+
+def test_v10_evidence_retains_its_own_five_platform_shards():
+    source = (ROOT / "tests/fixtures/product-ci-sharded-v10-pr-cutover.yml").read_bytes()
+    policy = (ROOT / "tests/fixtures/product-ci-sharded-v10-pr-cutover-policy.json").read_bytes()
+    assert producer.product_ci_job_policy(source, policy) == producer.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES
+    assert "windows-platform-contract-6" not in producer.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES
+    with pytest.raises(producer.ContractError):
+        producer.product_ci_job_policy(source, (ROOT / producer.PRODUCT_CI_POLICY_PATH).read_bytes())

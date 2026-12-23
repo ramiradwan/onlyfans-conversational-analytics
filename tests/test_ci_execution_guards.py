@@ -179,7 +179,26 @@ def test_windows_consumers_fail_closed_on_the_shared_producer() -> None:
         assert "workflow_run_attempt -gt [int]$env:GITHUB_RUN_ATTEMPT" in verify["run"]
 
 
+def test_companion_cache_uses_exact_keys_and_only_protected_main_can_save():
+    path = ROOT / "tools/ci-backend-dependencies/action.yml"
+    steps = yaml.safe_load(path.read_text(encoding="utf-8"))["runs"]["steps"]
+    key, restore, install, save = steps
+    assert key["run"] == "python tools/ci_companion_wheel.py key"
+    assert restore["uses"].startswith("actions/cache/restore@")
+    assert restore["with"] == save["with"] == {
+        "path": "${{ runner.temp }}/ci-companion-wheel", "key": "${{ steps.companion-key.outputs.key }}",
+    }
+    assert install["run"] == "python tools/ci_companion_wheel.py install"
+    assert "if" not in install and not install.get("continue-on-error")
+    assert save["uses"].startswith("actions/cache/save@")
+    for requirement in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "github.ref_protected",
+                        "steps.companion-install.outputs.built == 'true'"):
+        assert requirement in save["if"]
+
+
 def _assert_backend_execution_evidence(workflow: dict[str, Any]) -> None:
+    from tools.ci_backend_profiles import invocations as profile_invocations
+
     jobs = workflow["jobs"]
     lanes = set()
     for name in BACKEND_JOBS:
@@ -212,10 +231,44 @@ def _assert_backend_execution_evidence(workflow: dict[str, Any]) -> None:
         assert not upload["with"].get("overwrite"), "attempt-specific execution evidence must stay immutable"
         for coordinate in ("${{ env.PRODUCT_SHA }}", "${{ github.run_id }}", "${{ github.run_attempt }}"):
             assert coordinate in upload["with"]["name"]
+    profiles = [step for step in jobs["backend-fast"]["steps"]
+                if step.get("run") == "python tools/ci_backend_profiles.py --output-dir artifacts/ci-tests"]
+    (profile_step,) = profiles
+    assert not profile_step.get("if") and not profile_step.get("continue-on-error")
+    output = Path("artifacts/ci-tests")
+    profile_runs = list(profile_invocations(output, Path("profile-temp")))
+    assert len(profile_runs) == 8
+    assert len({environment["TEMP"] for _, _, _, environment in profile_runs}) == 8
+    for lane, report, command, environment in profile_runs:
+        assert lane not in lanes, f"{lane} overwrites another invocation's evidence"
+        lanes.add(lane)
+        assert environment["CI_TEST_LANE"] == lane and report == output / lane
+        assert Path(environment["CI_REPORT_DIR"]) == report
+        assert command[command.index("-p") + 1] == "tools.ci_pytest"
+        assert {"--durations=50", "--durations-min=0.25", f"--junitxml={report / 'junit.xml'}"} <= set(command)
 
 
 def test_every_backend_invocation_retains_distinct_failure_evidence() -> None:
     _assert_backend_execution_evidence(_workflow_document())
+
+
+def test_backend_profiles_overlap_and_any_failure_blocks(tmp_path, monkeypatch):
+    from threading import Barrier
+    from tools import ci_backend_profiles as profiles
+
+    gate = Barrier(2, timeout=5)
+    complete = []
+
+    def run(lane, report, command, environment):
+        if lane in {"backend-fast-brain-general", "backend-fast-brain-deletion"}:
+            gate.wait()
+        complete.append(lane)
+        return int(lane == "backend-fast-brain-general")
+
+    monkeypatch.setattr(profiles, "run_profile", run)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert profiles.run_profiles(tmp_path, workers=2) == 1
+    assert len(complete) == len(set(complete)) == 8
 
 
 def test_only_the_default_lane_runners_use_parallel_workers() -> None:
@@ -232,6 +285,9 @@ def test_only_the_default_lane_runners_use_parallel_workers() -> None:
         "candidate-full-${{ matrix.shard }}": "4"}
     # Stateful profiles, explicit selectors and scale qualification stay in one process.
     assert all(command.startswith("python tools/test_backend.py --lane ") for _, command in parallel.values())
+    warm = {step["env"]["CI_TEST_LANE"] for job in jobs.values() for step in job.get("steps", [])
+            if step.get("env", {}).get("CI_PYTEST_PREWARM") == "1"}
+    assert warm == set(parallel) - {"backend-fast"}
 
 
 @pytest.mark.parametrize("command", [
@@ -268,7 +324,7 @@ def test_gate_keeps_attempt_artifacts_separate_and_compatibility_checks_block() 
 
 def test_main_and_manual_qualification_are_explicit_without_duplicate_schedule_or_path_filters() -> None:
     workflow = _workflow_document()
-    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v10-pr-cutover"
+    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v11-pr-cutover"
     events = workflow["on"]
     assert set(events) == {"push", "pull_request", "workflow_dispatch"}
     dispatch = events["workflow_dispatch"]

@@ -72,16 +72,12 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
       - name: Build extension

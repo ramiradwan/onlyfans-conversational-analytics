@@ -5,7 +5,7 @@ import pytest
 
 from tools import targeted_visibility_benchmark as target
 
-pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.serial]
+pytestmark = pytest.mark.ci_tier("integration")
 
 
 def _databases(directory: Path, suffix: bytes = b"") -> None:
@@ -69,6 +69,7 @@ def test_atomic_status_replaces_non_evidence_sidecar(tmp_path, capsys):
     assert "[probe]" in output
 
 
+@pytest.mark.serial
 def test_verified_seed_open_skips_only_redundant_full_file_startup_checks():
     from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
     from app.persistence.migrations import MigrationRunner
@@ -114,6 +115,7 @@ def test_inherited_seed_verification_requires_same_verified_generation():
     ) is None
 
 
+@pytest.mark.serial
 def test_phase_heartbeat_reports_running_and_complete(tmp_path, monkeypatch):
     status = tmp_path / "status.json"
     events = []

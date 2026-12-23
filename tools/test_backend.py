@@ -65,6 +65,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--validate", action="store_true", help="Check full manifest inventory while listing all tests")
     result.add_argument("--rebalance", action="store_true", help="Reassign all integration files, only with measured --timings")
     result.add_argument("--timings", type=Path, help="Downloaded CI report directory, report.json, or file-to-seconds JSON")
+    result.add_argument("--timings-manifest", type=Path, help="Windows shard manifest from the source timing run")
     result.add_argument("--dry-run", action="store_true", help="Print the command or manifest diff without running/writing")
     result.add_argument("--workers", type=int, default=None,
                         help="pytest-xdist workers for a non-stateful lane, then one serial process (default: CI_PYTEST_WORKERS or 0)")
@@ -367,11 +368,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(values[:split])
     extra = values[split + 1:] if split < len(values) else []
     try:
+        if args.timings_manifest and (args.command != "update-windows-v9-manifest" or not args.rebalance):
+            raise SelectionError("--timings-manifest applies only to a measured Windows rebalance")
         if args.command in {"validate-windows-v9-manifest", "update-windows-v9-manifest"}:
             if (extra or args.lane or args.list_lane or args.shard or args.profile or args.validate or args.list_only
                     or args.windows_v9_group or args.workers is not None or args.contention is not None or not args.inventory):
                 raise SelectionError("Production v9 maintenance requires --inventory <raw Windows report>; update accepts --rebalance --timings <complete report directory> and --dry-run")
-            plan = windows_v9.load_manifest(ROOT, args.windows_v9_manifest)
+            plan = windows_v9.load_manifest(ROOT, args.windows_v9_manifest, allow_previous=args.rebalance)
             raw = windows_shards.read_inventory(args.inventory)
             contracts = load_manifest(ROOT, args.manifest)["windows_contracts"]
             if args.command == "validate-windows-v9-manifest":
@@ -382,7 +385,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.rebalance != bool(args.timings):
                 raise SelectionError("Use --rebalance with a complete same-source --timings directory")
-            timings = windows_v9.read_timings(args.timings, raw, plan, contracts) if args.timings else None
+            sample_plan = windows_v9.load_manifest(ROOT, args.timings_manifest, allow_previous=True) if args.timings_manifest else plan
+            timings = windows_v9.read_timings(args.timings, raw, sample_plan, contracts) if args.timings else None
             updated = windows_v9.updated_manifest(plan, raw, contracts, rebalance=args.rebalance, timings=timings)
             content = json.dumps(updated, indent=2) + "\n"
             if args.dry_run:

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
 import json
+from shutil import copyfile
 import threading
 import time
 from types import SimpleNamespace
@@ -43,7 +44,9 @@ def sample_app():
 
 
 @pytest.fixture
-def scope(tmp_path, monkeypatch):
+def scope(tmp_path, monkeypatch, analytics_schema):
+    for path in analytics_schema:
+        copyfile(path, tmp_path / path.name)
     x = make_execution_fixture(tmp_path)
     try:
         verified_grants(monkeypatch, x)

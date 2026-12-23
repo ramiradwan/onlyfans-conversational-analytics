@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   PRODUCT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  CI_POLICY_VERSION: sharded-v10-pr-cutover
+  CI_POLICY_VERSION: sharded-v11-pr-cutover
   BROWSER_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.browser_qualification }}
   BROWSER_SERIAL_CONTROL: ${{ github.event_name == 'workflow_dispatch' && inputs.browser_serial_control }}
 jobs:
@@ -102,7 +102,7 @@ jobs:
           restore-keys: |
             build-${{ runner.os }}-
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Check Bridge architecture boundary contracts
         working-directory: frontend
         run: npm run check:architecture
@@ -112,7 +112,7 @@ jobs:
         working-directory: frontend
         run: npm run check:unused
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Check Agent architecture boundary contracts
         working-directory: extension
         run: npm run check:architecture
@@ -131,7 +131,7 @@ jobs:
       - name: Test provisioning page module
         run: node --test app/provisioning/*.test.mjs
       - name: Install analytics conformance dependencies
-        run: npm ci --prefix tools/analytics_cosmos_node
+        run: npm ci --no-audit --no-fund --prefix tools/analytics_cosmos_node
       - name: Test analytics conformance adapter
         run: npm test --prefix tools/analytics_cosmos_node
       - name: Test local onboarding projection ordering and authority
@@ -190,18 +190,14 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Check Python architecture boundary contracts
         run: lint-imports
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
       - name: Build extension
@@ -219,69 +215,8 @@ jobs:
           CI_PYTEST_WORKERS: '4'
           PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast/junit.xml
         run: python tools/test_backend.py --lane backend-fast
-      - name: Run Brain Tier A general state machine
-        env:
-          HYPOTHESIS_PROFILE: tier_a_general
-          CI_TEST_LANE: backend-fast-brain-general
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-brain-general
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-brain-general/junit.xml --ci-profile=tier_a_general
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_brain_ingestion.py::TestBrainIngestionGeneral -vv --hypothesis-show-statistics
-      - name: Run Brain Tier A deletion state machine
-        env:
-          HYPOTHESIS_PROFILE: tier_a_deletion
-          CI_TEST_LANE: backend-fast-brain-deletion
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-brain-deletion
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-brain-deletion/junit.xml --ci-profile=tier_a_deletion
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_brain_ingestion.py::TestBrainIngestionDeletion -vv --hypothesis-show-statistics
-      - name: Run Agent Tier A general state machine
-        env:
-          HYPOTHESIS_PROFILE: agent_tier_a_general
-          CI_TEST_LANE: backend-fast-agent-general
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-agent-general
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-agent-general/junit.xml --ci-profile=agent_tier_a_general
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_agent_delivery.py::TestAgentDeliveryGeneral -vv
-      - name: Run Agent Tier A deletion state machine
-        env:
-          HYPOTHESIS_PROFILE: agent_tier_a_deletion
-          CI_TEST_LANE: backend-fast-agent-deletion
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-agent-deletion
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-agent-deletion/junit.xml --ci-profile=agent_tier_a_deletion
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_agent_delivery.py::TestAgentDeliveryDeletion -vv
-      - name: Run deterministic analytics rebuilds
-        env:
-          HYPOTHESIS_PROFILE: analytics_determinism_fast
-          CI_TEST_LANE: backend-fast-analytics-determinism
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-analytics-determinism
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-analytics-determinism/junit.xml --ci-profile=analytics_determinism_fast
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_analytics_determinism.py::TestAnalyticsDeterminism -vv --hypothesis-show-statistics
-      - name: Run incremental analytics convergence
-        env:
-          HYPOTHESIS_PROFILE: analytics_convergence_fast
-          CI_TEST_LANE: backend-fast-analytics-convergence
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-analytics-convergence
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-analytics-convergence/junit.xml --ci-profile=analytics_convergence_fast
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_analytics_equivalence.py::TestAnalyticsConvergence -vv --hypothesis-show-statistics
-      - name: Run derived deletion closure
-        env:
-          HYPOTHESIS_PROFILE: analytics_deletion_fast
-          CI_TEST_LANE: backend-fast-analytics-deletion
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-analytics-deletion
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-analytics-deletion/junit.xml --ci-profile=analytics_deletion_fast
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_analytics_equivalence.py::TestAnalyticsDeletionConvergence -vv --hypothesis-show-statistics
-      - name: Run analytics oracle falsifiers
-        run: |
-          python -m pytest --override-ini=addopts= tests/stateful/test_analytics_equivalence.py::test_analytics_convergence_falsifiers_reject_metric_provenance_identity_graph_and_deletion_faults tests/stateful/test_analytics_equivalence.py::test_shared_oracle_rejects_same_forged_topic_or_entity_graph_in_both_artifacts tests/stateful/test_analytics_equivalence.py::test_shared_oracle_rejects_same_stale_deleted_message_metric_in_both_artifacts tests/stateful/test_analytics_equivalence.py::test_active_publication_oracle_rejects_stale_deleted_material_with_current_witness tests/stateful/test_analytics_equivalence.py::test_deliberate_falsifier_failure_configures_hypothesis_shrink_phase -vv --hypothesis-show-statistics
-        env:
-          CI_TEST_LANE: backend-fast-analytics-falsifiers
-          CI_REPORT_DIR: artifacts/ci-tests/backend-fast-analytics-falsifiers
-          PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/backend-fast-analytics-falsifiers/junit.xml --ci-profile=analytics_oracle_falsifiers
+      - name: Test backend profiles in parallel
+        run: python tools/ci_backend_profiles.py --output-dir artifacts/ci-tests
       - name: Verify selected contract snapshot integrity
         run: python -m pytest -m contract_integrity tests/test_contract_snapshot.py
         env:
@@ -332,16 +267,12 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
       - name: Build extension
@@ -351,6 +282,7 @@ jobs:
           CI_TEST_LANE: analytics-integration-${{ matrix.shard }}
           CI_REPORT_DIR: artifacts/ci-tests/analytics-integration-${{ matrix.shard }}
           CI_PYTEST_WORKERS: '4'
+          CI_PYTEST_PREWARM: '1'
           PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/analytics-integration-${{
             matrix.shard }}/junit.xml
         run: python tools/test_backend.py --lane analytics-integration --shard ${{ matrix.shard }}
@@ -482,7 +414,7 @@ jobs:
     name: windows-platform-contract-${{ matrix.shard }}
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 6
       matrix:
         shard:
           - 1
@@ -490,6 +422,7 @@ jobs:
           - 3
           - 4
           - 5
+          - 6
     needs:
       - fixed-sqlcipher-wheel
       - web-build-assets
@@ -546,12 +479,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Qualify the fixed SQLCipher runtime
         run: |
           python tools/qualify_sqlcipher_runtime.py --output "$env:RUNNER_TEMP\fixed-sqlcipher-runtime-evidence.json"
@@ -574,10 +503,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "reused=true" >> $env:GITHUB_OUTPUT } else { Write-Warning "Frontend asset verification refused; building locally." }
           exit 0
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
@@ -592,6 +521,7 @@ jobs:
           CI_TEST_LANE: candidate-platform-${{ matrix.shard }}
           CI_REPORT_DIR: artifacts/ci-tests/candidate-platform-${{ matrix.shard }}
           CI_PYTEST_WORKERS: '4'
+          CI_PYTEST_PREWARM: '1'
           PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/candidate-platform-${{ matrix.shard }}/junit.xml -o faulthandler_timeout=0
         run: python tools/test_backend.py --lane windows-full-regression --windows-v9-group platform-${{ matrix.shard }}
       - name: Stop host counter sampling
@@ -668,12 +598,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Qualify the fixed SQLCipher runtime
         run: |
           python tools/qualify_sqlcipher_runtime.py --output "$env:RUNNER_TEMP\fixed-sqlcipher-runtime-evidence.json"
@@ -696,10 +622,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "reused=true" >> $env:GITHUB_OUTPUT } else { Write-Warning "Frontend asset verification refused; building locally." }
           exit 0
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
@@ -714,6 +640,7 @@ jobs:
           CI_TEST_LANE: candidate-analytics-${{ matrix.shard }}
           CI_REPORT_DIR: artifacts/ci-tests/candidate-analytics-${{ matrix.shard }}
           CI_PYTEST_WORKERS: '4'
+          CI_PYTEST_PREWARM: '1'
           PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/candidate-analytics-${{ matrix.shard }}/junit.xml -o faulthandler_timeout=0
         run: python tools/test_backend.py --lane windows-full-regression --windows-v9-group analytics-${{ matrix.shard }}
       - name: Stop host counter sampling
@@ -813,12 +740,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Qualify the fixed SQLCipher runtime
         run: |
           python tools/qualify_sqlcipher_runtime.py --output "$env:RUNNER_TEMP\fixed-sqlcipher-runtime-evidence.json"
@@ -841,10 +764,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "reused=true" >> $env:GITHUB_OUTPUT } else { Write-Warning "Frontend asset verification refused; building locally." }
           exit 0
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
@@ -859,6 +782,7 @@ jobs:
           CI_TEST_LANE: candidate-full-${{ matrix.shard }}
           CI_REPORT_DIR: artifacts/ci-tests/candidate-full-${{ matrix.shard }}
           CI_PYTEST_WORKERS: '4'
+          CI_PYTEST_PREWARM: '1'
           PYTEST_ADDOPTS: -p tools.ci_pytest --durations=50 --durations-min=0.25 --junitxml=artifacts/ci-tests/candidate-full-${{ matrix.shard }}/junit.xml -o faulthandler_timeout=0
         run: python tools/test_backend.py --lane windows-full-regression --windows-v9-group full-${{ matrix.shard }}
       - name: Stop host counter sampling
@@ -956,12 +880,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Qualify the fixed SQLCipher runtime
         run: |
           python tools/qualify_sqlcipher_runtime.py --output "$env:RUNNER_TEMP\fixed-sqlcipher-runtime-evidence.json"
@@ -984,10 +904,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "reused=true" >> $env:GITHUB_OUTPUT } else { Write-Warning "Frontend asset verification refused; building locally." }
           exit 0
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
@@ -1047,8 +967,8 @@ jobs:
           python-version: '3.11'
       - name: Install pinned reporting dependencies
         run: |
-          npm ci --prefix tools/e2e-capture
-          npm ci --prefix extension
+          npm ci --no-audit --no-fund --prefix tools/e2e-capture
+          npm ci --no-audit --no-fund --prefix extension
           python -m pip install pytest==9.1.1 pytest-asyncio==1.4.0 starlette==1.8.0
       - name: Test restricted browser reporting
         run: npm run test:ci-tools --prefix tools/e2e-capture
@@ -1136,16 +1056,12 @@ jobs:
           path: ${{ runner.temp }}\ms-playwright
           key: ofca-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/e2e-capture/package-lock.json')
             }}
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: 'Run Product #5 evidence scenarios'
         if: matrix.lane == 'core'
         shell: pwsh
@@ -1166,7 +1082,7 @@ jobs:
       - name: Build production Bridge
         run: npm run build:assets --prefix frontend
       - name: Install pinned E2E dependencies
-        run: npm ci --prefix tools/e2e-capture
+        run: npm ci --no-audit --no-fund --prefix tools/e2e-capture
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: tools/e2e-capture
@@ -1274,16 +1190,12 @@ jobs:
           path: ${{ runner.temp }}\ms-playwright
           key: ofca-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/e2e-capture/package-lock.json')
             }}
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: 'Run Product #5 evidence scenarios'
         shell: pwsh
         run: |
@@ -1303,7 +1215,7 @@ jobs:
       - name: Build production Bridge
         run: npm run build:assets --prefix frontend
       - name: Install pinned E2E dependencies
-        run: npm ci --prefix tools/e2e-capture
+        run: npm ci --no-audit --no-fund --prefix tools/e2e-capture
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: tools/e2e-capture
@@ -1505,12 +1417,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             extension/package-lock.json
-      - name: Install pinned native Noise toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
       - name: Install backend dependencies
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
-        run: python -m pip install --find-links "$env:SQLCIPHER_WHEELHOUSE" -r requirements-dev.txt
+        uses: ./tools/ci-backend-dependencies
       - name: Qualify the fixed SQLCipher runtime
         run: |
           python tools/qualify_sqlcipher_runtime.py --output "$env:RUNNER_TEMP\fixed-sqlcipher-runtime-evidence.json"
@@ -1533,10 +1441,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "reused=true" >> $env:GITHUB_OUTPUT } else { Write-Warning "Frontend asset verification refused; building locally." }
           exit 0
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
       - name: Install extension dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
       - name: Build frontend
         run: npm run build:assets --prefix frontend
         if: steps.frontend-reuse.outputs.reused != 'true'
@@ -1698,7 +1606,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Build frontend
         run: npm run build:assets --prefix frontend
       - name: Check committed theme artifacts against the generator

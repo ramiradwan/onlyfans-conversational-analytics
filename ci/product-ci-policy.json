@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "policy_version": "sharded-v10-pr-cutover",
+  "policy_version": "sharded-v11-pr-cutover",
   "workflow": ".github/workflows/ci.yml",
   "job_ids": [
     "analytics-integration",
@@ -60,6 +60,7 @@
     "windows-platform-contract-3",
     "windows-platform-contract-4",
     "windows-platform-contract-5",
+    "windows-platform-contract-6",
     "windows-qualification",
     "windows-tests"
   ],

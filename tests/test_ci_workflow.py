@@ -31,7 +31,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 PYTEST_INI = ROOT / "pytest.ini"
 
 BACKEND_TEST_COMMAND = "python -m pytest"
-DEPENDENCY_INSTALL_COMMAND = "python -m pip install -r requirements-dev.txt"
+BACKEND_DEPENDENCIES = "./tools/ci-backend-dependencies"
+PROFILE_COMMAND = "python tools/ci_backend_profiles.py --output-dir artifacts/ci-tests"
 FRONTEND_BUILD_COMMAND = "npm run build:assets --prefix frontend"
 WINDOWS_PRODUCTION_MARKER = "windows_production"
 
@@ -149,9 +150,9 @@ def _backend_dependency_install_indexes(job: dict[str, Any]) -> list[int]:
     return [
         index
         for index, step in enumerate(_steps(job))
-        if isinstance(step.get("run"), str)
-        and "python -m pip install" in step["run"]
-        and "requirements-dev.txt" in step["run"]
+        if step.get("uses") == BACKEND_DEPENDENCIES
+        or (isinstance(step.get("run"), str)
+            and "python -m pip install" in step["run"] and "requirements-dev.txt" in step["run"])
     ]
 
 
@@ -231,7 +232,7 @@ def _assert_the_windows_job_installs_dependencies_before_testing(
 
     install = _backend_dependency_install_indexes(job)
     test = _backend_suite_indexes(job)
-    assert install, f"the Windows job never installs `{DEPENDENCY_INSTALL_COMMAND}`"
+    assert install, "the Windows job never installs the backend dependencies"
     assert install[0] < test[0], (
         "the Windows job must install backend dependencies before running pytest"
     )
@@ -310,7 +311,10 @@ def test_windows_ci_builds_the_fixed_wheel_before_resolving_requirements() -> No
     assert len(wheel) == 1, "CI must construct exactly one fixed SQLCipher wheel"
     assert set(_jobs(workflow)[windows_job]["needs"]) == {"fixed-sqlcipher-wheel", "web-build-assets"}
     assert "Retrieve fixed SQLCipher wheel" in str(_steps(job))
-    assert "--find-links" in str(_steps(job)[install[0]]["run"])
+    steps = _steps(job)
+    assert steps[install[0]]["uses"] == BACKEND_DEPENDENCIES
+    declaration = next(step for step in steps if step.get("name") == "Declare fixed SQLCipher wheelhouse")
+    assert steps.index(declaration) < install[0] and "SQLCIPHER_WHEELHOUSE=" in declaration["run"]
 
     removed = deepcopy(workflow)
     _jobs(removed).pop("fixed-sqlcipher-wheel")
@@ -502,7 +506,7 @@ def test_windows_platform_groups_are_independent_and_auxiliary_work_runs_once() 
     jobs = _jobs(_workflow_document())
     job = jobs["windows-platform-contract"]
     assert job["name"] == "windows-platform-contract-${{ matrix.shard }}"
-    assert job["strategy"] == {"fail-fast": False, "max-parallel": 5, "matrix": {"shard": [1, 2, 3, 4, 5]}}
+    assert job["strategy"] == {"fail-fast": False, "max-parallel": 6, "matrix": {"shard": [1, 2, 3, 4, 5, 6]}}
     assert set(job["needs"]) == {"fixed-sqlcipher-wheel", "web-build-assets"}
     steps = {step["name"]: step for step in _steps(job)}
     primary = steps["Test Windows platform contract"]
@@ -529,7 +533,7 @@ def test_windows_platform_groups_are_independent_and_auxiliary_work_runs_once() 
 
 
 def _assert_windows_pr_cutover(workflow: dict[str, Any]) -> None:
-    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v10-pr-cutover"
+    assert workflow["env"]["CI_POLICY_VERSION"] == "sharded-v11-pr-cutover"
     triggers = workflow["on"]
     assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}, "Product CI must not schedule duplicate exhaustive runs"
     assert triggers["push"] == {"branches": ["main"]}
@@ -833,11 +837,24 @@ def test_non_windows_jobs_deselect_the_production_boot_tests() -> None:
             )
 
 
+def _profile_steps(workflow):
+    from tools.ci_backend_profiles import invocations
+
+    for job, spec in _jobs(workflow).items():
+        for index, step in enumerate(_steps(spec)):
+            if step.get("run") != PROFILE_COMMAND:
+                yield job, index, step
+                continue
+            assert job == "backend-fast" and not step.get("if") and not step.get("continue-on-error")
+            for _, _, command, environment in invocations(Path("artifacts/ci-tests"), Path("tmp")):
+                yield job, index, {"run": " ".join(command[1:]),
+                                   "env": {"HYPOTHESIS_PROFILE": environment.get("HYPOTHESIS_PROFILE")}}
+
+
 def _tier_a_steps(workflow: dict[str, Any]) -> list[tuple[str, int, dict[str, Any]]]:
     return [
         (job_name, index, step)
-        for job_name, job in _jobs(workflow).items()
-        for index, step in enumerate(_steps(job))
+        for job_name, index, step in _profile_steps(workflow)
         if isinstance(step.get("run"), str)
         and any(target in step["run"] for target in TIER_A_TARGETS.values())
     ]
@@ -854,7 +871,7 @@ def _assert_tier_a_profiles_are_required_once(workflow: dict[str, Any]) -> None:
         assert not _runs_on_windows(job), "high-volume Tier A belongs in the required Linux lane"
         assert step.get("env", {}).get("HYPOTHESIS_PROFILE") == profile
         assert "--override-ini=addopts=" in step["run"]
-        installs = _run_step_indexes(job, DEPENDENCY_INSTALL_COMMAND)
+        installs = _backend_dependency_install_indexes(job)
         assert installs and installs[0] < index, "Tier A must run after backend dependencies install"
 
 
@@ -872,8 +889,7 @@ def test_brain_tier_a_profiles_run_once_in_the_required_linux_job() -> None:
 def _assert_analytics_determinism_profile(workflow: dict[str, Any]) -> None:
     matches = [
         (job_name, step)
-        for job_name, job in _jobs(workflow).items()
-        for step in _steps(job)
+        for job_name, _, step in _profile_steps(workflow)
         if isinstance(step.get("run"), str) and ANALYTICS_DETERMINISM_TARGET in step["run"]
     ]
     assert len(matches) == 1, "analytics determinism must run in exactly one explicit CI step"
@@ -890,28 +906,18 @@ def test_analytics_determinism_profile_runs_once_in_the_required_linux_job() -> 
     _assert_analytics_determinism_profile(workflow)
 
     missing = deepcopy(workflow)
-    job_name, _ = [
-        (name, step)
-        for name, job in _jobs(missing).items()
-        for step in _steps(job)
-        if isinstance(step.get("run"), str) and ANALYTICS_DETERMINISM_TARGET in step["run"]
-    ][0]
-    job = _jobs(missing)[job_name]
-    job["steps"] = [
-        candidate
-        for candidate in job["steps"]
-        if not (isinstance(candidate.get("run"), str) and ANALYTICS_DETERMINISM_TARGET in candidate["run"])
-    ]
+    job_name, index, _ = next(item for item in _profile_steps(missing)
+                              if ANALYTICS_DETERMINISM_TARGET in item[2].get("run", ""))
+    del _jobs(missing)[job_name]["steps"][index]
     with pytest.raises(AssertionError, match="analytics determinism must run"):
         _assert_analytics_determinism_profile(missing)
 
 
 def test_agent_tier_a_profiles_run_once_and_default_backend_excludes_them() -> None:
     workflow = _workflow_document()
-    rendered = WORKFLOW.read_text(encoding="utf-8")
     for profile, target in AGENT_TIER_A_TARGETS.items():
-        assert rendered.count(target) == 1
-        assert f"HYPOTHESIS_PROFILE: {profile}" in rendered
+        (job, _, step), = [item for item in _profile_steps(workflow) if target in item[2].get("run", "")]
+        assert job == "backend-fast" and step["env"]["HYPOTHESIS_PROFILE"] == profile
     assert f"not {STATEFUL_AGENT_TIER_A_MARKER}" in PYTEST_INI.read_text(encoding="utf-8")
     for job in _jobs(workflow).values():
         for index in _backend_suite_indexes(job):
@@ -920,11 +926,10 @@ def test_agent_tier_a_profiles_run_once_and_default_backend_excludes_them() -> N
                 assert f"not {STATEFUL_AGENT_TIER_A_MARKER}" in expression
 
 
-def _analytics_convergence_steps(workflow: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+def _analytics_convergence_steps(workflow: dict[str, Any]) -> list[tuple[str, int, dict[str, Any]]]:
     return [
-        (job_name, step)
-        for job_name, job in _jobs(workflow).items()
-        for step in _steps(job)
+        (job_name, index, step)
+        for job_name, index, step in _profile_steps(workflow)
         if isinstance(step.get("run"), str)
         and any(target in step["run"] for target in ANALYTICS_CONVERGENCE_TARGETS.values())
     ]
@@ -934,9 +939,9 @@ def _assert_analytics_convergence_profiles_are_required_once(workflow: dict[str,
     matches = _analytics_convergence_steps(workflow)
     assert len(matches) == 2, "analytics convergence must run two explicit CI profiles"
     for profile, target in ANALYTICS_CONVERGENCE_TARGETS.items():
-        selected = [item for item in matches if target in item[1]["run"]]
+        selected = [item for item in matches if target in item[2]["run"]]
         assert len(selected) == 1, f"{target} must run exactly once"
-        job_name, step = selected[0]
+        job_name, _, step = selected[0]
         assert not _runs_on_windows(_jobs(workflow)[job_name])
         assert step.get("env", {}).get("HYPOTHESIS_PROFILE") == profile
         assert "--override-ini=addopts=" in step["run"]
@@ -949,8 +954,8 @@ def test_analytics_convergence_and_deletion_profiles_run_once_in_linux_ci() -> N
     _assert_analytics_convergence_profiles_are_required_once(workflow)
 
     missing = deepcopy(workflow)
-    job_name, step = _analytics_convergence_steps(missing)[0]
-    _jobs(missing)[job_name]["steps"].remove(step)
+    job_name, index, _ = _analytics_convergence_steps(missing)[0]
+    del _jobs(missing)[job_name]["steps"][index]
     with pytest.raises(AssertionError, match="analytics convergence must run two explicit"):
         _assert_analytics_convergence_profiles_are_required_once(missing)
 
@@ -960,8 +965,7 @@ def _assert_analytics_convergence_falsifiers_required_once(workflow: dict[str, A
 
     matches = [
         (job_name, step)
-        for job_name, job in _jobs(workflow).items()
-        for step in _steps(job)
+        for job_name, _, step in _profile_steps(workflow)
         if isinstance(step.get("run"), str)
         and ANALYTICS_CONVERGENCE_FALSIFIER_TARGETS[0] in step["run"]
     ]
@@ -978,14 +982,9 @@ def test_analytics_convergence_permanent_falsifiers_run_once_in_linux_ci() -> No
     _assert_analytics_convergence_falsifiers_required_once(workflow)
 
     missing = deepcopy(workflow)
-    job_name, step = next(
-        (candidate_job, candidate_step)
-        for candidate_job, job in _jobs(missing).items()
-        for candidate_step in _steps(job)
-        if isinstance(candidate_step.get("run"), str)
-        and ANALYTICS_CONVERGENCE_FALSIFIER_TARGETS[0] in candidate_step["run"]
-    )
-    _jobs(missing)[job_name]["steps"].remove(step)
+    job_name, index, _ = next(item for item in _profile_steps(missing)
+                              if ANALYTICS_CONVERGENCE_FALSIFIER_TARGETS[0] in item[2].get("run", ""))
+    del _jobs(missing)[job_name]["steps"][index]
     with pytest.raises(AssertionError, match="analytics oracle falsifiers"):
         _assert_analytics_convergence_falsifiers_required_once(missing)
 
@@ -1021,11 +1020,11 @@ def _assert_web_feedback_keeps_its_checks(workflow: dict[str, Any]) -> None:
     assert "if" not in web and not web.get("continue-on-error")
     runs = [step for step in _steps(web) if isinstance(step.get("run"), str)]
     expected = {
-        ("", "npm ci --prefix frontend"),
+        ("", "npm ci --no-audit --no-fund --prefix frontend"),
         ("frontend", "npm run check:architecture"),
         ("", "npm run typecheck:design-sync --prefix frontend"),
         ("frontend", "npm run check:unused"),
-        ("", "npm ci --prefix extension"),
+        ("", "npm ci --no-audit --no-fund --prefix extension"),
         ("extension", "npm run check:architecture"),
         ("", "npm run build --prefix frontend"),
         ("", "git diff --exit-code -- frontend/src/theme/generated"),
@@ -1034,7 +1033,7 @@ def _assert_web_feedback_keeps_its_checks(workflow: dict[str, Any]) -> None:
         ("", "npm ci --ignore-scripts --no-audit --no-fund --prefix tools/desktop-delivery"),
         ("", "npm test --prefix tools/desktop-delivery"),
         ("", "node --test app/provisioning/*.test.mjs"),
-        ("", "npm ci --prefix tools/analytics_cosmos_node"),
+        ("", "npm ci --no-audit --no-fund --prefix tools/analytics_cosmos_node"),
         ("", "npm test --prefix tools/analytics_cosmos_node"),
         ("", "node --test shared/onboarding/*.test.mjs"),
         ("", "node --test tools/e2e-capture/lib/catchup-diagnostics.test.mjs"),
@@ -1444,9 +1443,24 @@ def test_attested_wheel_reuse_is_optional_and_published_only_from_protected_main
 
 def test_active_product_ci_source_qualifies_under_v10_policy():
     from tools import engineering_attestation as attestation
+    fixture = ROOT / "tests/fixtures/product-ci-sharded-v10-pr-cutover.yml"
+    policy = (ROOT / "tests/fixtures/product-ci-sharded-v10-pr-cutover-policy.json").read_bytes()
+    assert attestation.product_ci_job_policy(fixture.read_bytes(), policy) == attestation.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES
+
+
+def test_active_product_ci_source_qualifies_under_v11_policy():
+    from tools import engineering_attestation as attestation
     source = WORKFLOW.read_bytes()
     policy = (ROOT / attestation.PRODUCT_CI_POLICY_PATH).read_bytes()
-    assert attestation.product_ci_job_policy(source, policy) == attestation.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES
+    assert attestation.product_ci_job_policy(source, policy) == attestation.REQUIRED_SHARDED_V11_PRODUCT_CI_JOB_NAMES
+
+
+@pytest.mark.parametrize("filename", ["ci.yml", "clock-ahead.yml", "visual-capture.yml"])
+def test_ci_npm_installs_disable_audit_and_funding_requests(filename):
+    workflow = yaml.safe_load(WORKFLOW.with_name(filename).read_text(encoding="utf-8"))
+    installs = [line.split() for job in _jobs(workflow).values() for step in _steps(job)
+                for line in step.get("run", "").splitlines() if line.strip().startswith("npm ci ")]
+    assert installs and all({"--no-audit", "--no-fund"} <= set(command) for command in installs)
 
 
 @pytest.mark.parametrize("old,new", [("max-parallel: 2", "max-parallel: 1"),

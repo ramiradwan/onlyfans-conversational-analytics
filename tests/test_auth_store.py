@@ -54,14 +54,6 @@ def clock(instant: datetime) -> MutableClock:
     return MutableClock(instant)
 
 
-@pytest.fixture(scope="module")
-def auth_schema(tmp_path_factory) -> Path:
-    path = tmp_path_factory.mktemp("auth-schema") / "auth.sqlite3"
-    SQLiteAuthenticationStore(path)
-    assert not path.with_name(path.name + "-wal").exists()
-    return path
-
-
 @pytest.fixture
 def store(tmp_path: Path, clock: MutableClock, auth_schema: Path) -> SQLiteAuthenticationStore:
     path = tmp_path / "auth.sqlite3"

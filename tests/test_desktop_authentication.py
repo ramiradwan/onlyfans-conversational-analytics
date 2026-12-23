@@ -13,7 +13,6 @@ from app.onboarding.coordinator import CommandRefused, OperationResult
 from app.security.browser_authentication import PROFILE
 from app.security.browser_ceremony import binding_digest
 from app.security.hosted_grants import HostedGrantUnavailable
-from test_auth_store import auth_schema
 from test_desktop_ceremonies import authorized, make_ceremony_setup
 from test_desktop_coordinator import command
 

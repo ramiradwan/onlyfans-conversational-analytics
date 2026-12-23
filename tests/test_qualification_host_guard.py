@@ -12,7 +12,7 @@ from tools import qualification_host_guard as g
 
 import pytest
 
-pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.serial]
+pytestmark = pytest.mark.ci_tier("integration")
 
 class ClassificationTests(unittest.TestCase):
     def test_heavy_command_matrix(self):

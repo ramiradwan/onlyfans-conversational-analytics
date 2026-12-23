@@ -137,7 +137,7 @@ def _assert_isolated_groups_and_optional_control(workflow: dict[str, Any]) -> No
         assert job["env"]["VISUAL_CI_GROUP"] == group
         steps = job["steps"]
         assert steps.index(_step(job, "Build extension renderer artifact")) < steps.index(execute)
-        for command in ("npm ci --prefix frontend", "npm ci --prefix extension", "npm ci --prefix tools/visual-capture"):
+        for command in ("npm ci --no-audit --no-fund --prefix frontend", "npm ci --no-audit --no-fund --prefix extension", "npm ci --no-audit --no-fund --prefix tools/visual-capture"):
             assert any(step.get("run") == command for step in steps[:steps.index(execute)])
         assert not any(str(step.get("uses", "")).startswith("actions/download-artifact@") for step in steps)
     expected = json.loads(json.dumps(capture).replace("${{ matrix.group }}", "all"))

@@ -23,7 +23,11 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
 @pytest.fixture
-def execution(tmp_path):
+def execution(tmp_path, analytics_schema):
+    from shutil import copyfile
+
+    for path in analytics_schema:
+        copyfile(path, tmp_path / path.name)
     x = make_execution_fixture(tmp_path)
     yield x
     close_execution_fixture(x)
