@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import timedelta
+from functools import partial
 import json
 import shutil
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 from app.analytics import nlp_erasure, nlp_findings_store
 from app.analytics.graph_analysis_facts import binary
 from app.analytics.opaque_refs import account_ref
-from app.analytics.query_execution import QuestionLimitExceeded
+from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded
 from app.persistence.history import StreamKey
 from app.persistence.retention import CreatorVaultRetention
 from tests import test_history_v2 as history_fixture
@@ -324,7 +325,7 @@ def test_account_erasure_sweeps_all_pages(processed, monkeypatch):
 
 
 @pytest.mark.parametrize('delays', [(1.9,), (2.5,), (0.05, 1.9), (0.05, 2.5)])
-def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays):
+def test_scan_keeps_what_it_compared_before_a_blocking_read(processed, monkeypatch, delays):
     x, retention = processed
     target = retention.delete_message(ACCOUNT, 'a3')
     force_scan(monkeypatch)
@@ -338,9 +339,6 @@ def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays)
 
     def slow(account, location, limits, **kwargs):
         nonlocal elapsed
-        if attempts:
-            saved = json.loads(state(x)['cursor'])
-            assert saved and saved[1] == attempts[-1]
         attempts.append(location.message_id)
         elapsed += delays[len(attempts) - 1]
         return read(account, location, limits, **kwargs)
@@ -355,10 +353,9 @@ def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays)
     assert ACCOUNT in operations.fenced_accounts()
     saved = state(x)
     cursor = json.loads(saved['cursor'])
-    assert saved['phase'] == 'scan' and 1 <= cursor[2] < nlp_erasure.PAGE_SIZE
+    assert saved['phase'] == 'scan' and saved['receipt'] is None
     if delays[0] == 2.5:
-        assert not cursor[1]
-        assert saved['receipt'] and json.loads(saved['receipt'])['error_code'] == 'nlp_findings_deadline'
+        assert cursor == []
     else:
         assert cursor[1] == attempts[0]
     resumed = []
@@ -373,7 +370,6 @@ def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays)
             break
     assert ACCOUNT not in operations.fenced_accounts()
     assert resumed[0] == ('a1' if delays[0] == 2.5 else 'a2')
-    assert 'error_code' not in json.loads(state(x)['receipt'])
 
 
 @pytest.mark.parametrize('timeout', [False, True])
@@ -402,17 +398,16 @@ def test_slow_first_read_only_advances_verified_evidence(processed, monkeypatch,
     monkeypatch.setattr(x.f.source, 'read_evidence_message', slow)
     if timeout:
         assert owner.step(ACCOUNT, target, account_wide=0, deadline=2) is None
-        cursor = json.loads(state(x)['cursor'])
-        assert not cursor[1] and 0 < cursor[2] < nlp_erasure.PAGE_SIZE
+        assert json.loads(state(x)['cursor']) == []
     deadline = elapsed + 2
     assert owner.step(ACCOUNT, target, account_wide=0, deadline=deadline) is None
     cursor = json.loads(state(x)['cursor'])
-    assert elapsed < deadline and cursor[1] == attempts[0] and cursor[2] == 1
+    assert elapsed < deadline and cursor[1] == attempts[0]
     assert ACCOUNT in operations.fenced_accounts()
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
-def test_slow_evidence_commits_a_prefix_and_shrinks_the_next_page(processed, monkeypatch, interrupt):
+def test_slow_evidence_commits_a_prefix_and_keeps_the_page_size(processed, monkeypatch, interrupt):
     x, retention = processed
     target = retention.delete_message(ACCOUNT, 'a3')
     force_scan(monkeypatch)
@@ -435,6 +430,7 @@ def test_slow_evidence_commits_a_prefix_and_shrinks_the_next_page(processed, mon
     clock = SimpleNamespace(monotonic=lambda: elapsed)
     monkeypatch.setattr(nlp_erasure, 'time', clock)
     monkeypatch.setattr(nlp_findings_store, 'time', clock)
+    monkeypatch.setattr(nlp_erasure, 'QuestionBudget', partial(QuestionBudget, monotonic=clock.monotonic))
     monkeypatch.setattr(x.f.source, 'read_evidence_message', slow)
     monkeypatch.setattr(x.f.source, 'nlp_location_page', record_limit)
     for _ in range(2):
@@ -443,7 +439,7 @@ def test_slow_evidence_commits_a_prefix_and_shrinks_the_next_page(processed, mon
         owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.now)
         assert owner.step(ACCOUNT, target, account_wide=0, deadline=deadline) is None
         assert elapsed < deadline and before != state(x)['cursor']
-    assert limits[1] < limits[0]
+    assert limits == [nlp_erasure.PAGE_SIZE] * 2
     for _ in range(10):
         if step(x, target):
             break

@@ -3,23 +3,25 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import count
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from app.analytics import nlp_erasure
+from app.analytics import nlp_erasure, nlp_findings_store
 from app.analytics.nlp_erasure import FindingsErasure
 from app.analytics.nlp_report_maintenance import ReportMaintenance
 from app.analytics.opaque_refs import account_ref
+from app.analytics.query_execution import QuestionBudget
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.services.derived_deletion import DerivedDeletionService
 from app.services.retention_maintenance import RetentionMaintenance
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
 from tests.test_knowledge_contributions import data
 from tests.test_report_maintenance import (
-    MESSAGES, Lifecycle, _insert_message, _message_update, authority_basis, dirty, drain, env, maintained, oracle,
+    CHATS, MESSAGES, Lifecycle, _insert_message, _message_update, authority_basis, dirty, drain, env, maintained, oracle,
 )
 
 
@@ -913,18 +915,23 @@ def _work_clock(monkeypatch):
     return clock
 
 
-def _restarted_service(f, clock, budget):
-    """The worker of a new process: every connection and object it uses is opened from the files again."""
+def _opened(canonical, projections, clock):
+    """The two stores as a new process opens them from their files."""
     from app.analytics.canonical_source import HistoryAnalyticsSource
     from app.analytics.factory import create_analytics_stores
     from app.persistence.factory import create_canonical_repositories
 
-    repositories = create_canonical_repositories('sqlite', canonical_path=f.repositories.database.path)
+    repositories = create_canonical_repositories('sqlite', canonical_path=canonical)
     source = HistoryAnalyticsSource(repositories.history)
-    stores = create_analytics_stores('sqlite', projections_path=f.stores.database.path,
+    stores = create_analytics_stores('sqlite', projections_path=projections,
                                      activation=repositories.projection_activation,
-                                     canonical_identity_reader=source.read_identity, retention_clock=lambda: f.clock.now)
-    opened = SimpleNamespace(repositories=repositories, source=source, stores=stores, clock=f.clock)
+                                     canonical_identity_reader=source.read_identity, retention_clock=lambda: clock.now)
+    return SimpleNamespace(repositories=repositories, source=source, stores=stores, clock=clock)
+
+
+def _restarted_service(f, clock, budget):
+    """The worker of a new process: every connection and object it uses is opened from the files again."""
+    opened = _opened(f.repositories.database.path, f.stores.database.path, f.clock)
     operations, service, work = erasure_service(opened)
     service.monotonic, service.budget_seconds = clock, budget
     return opened, operations, service, work
@@ -1110,3 +1117,484 @@ def test_last_page_at_the_deadline_is_kept_and_the_next_pass_only_finishes(env, 
     assert _derived_messages(f)['nlp_sources'] == ['a2', 'a3', 'a4', 'b1']
     monkeypatch.setattr(erasure.deletions, 'message_barriers', lambda *args, **kwargs: pytest.fail('page read'))
     assert erasure.step(ACCOUNT, target, account_wide=0)['target_revision'] == target
+
+
+def _random_messages(rng, count):
+    def message(index):
+        chat = rng.choice(('chat-a', 'chat-b', 'chat-c'))
+        sender = rng.choice((CHATS[chat], 'creator'))
+        return (chat, f'm{index:02d}', sender, rng.choice(('echo wave', 'ping', 'café echo')), rng.choice((2, 9, 80)),
+                'outbound' if sender == 'creator' else 'inbound', False)
+    return tuple(message(index) for index in range(count))
+
+
+def _changed(f, kind, message, chat):
+    """Change the message store, or move the clock past the age limit of the oldest messages."""
+    from app.persistence.retention import CreatorVaultRetention
+
+    retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
+    if kind == 'expiry':
+        f.clock.now += timedelta(days=11)
+    elif kind == 'message':
+        retention.delete_message(ACCOUNT, message)
+    elif kind == 'conversation':
+        retention.delete_conversation(ACCOUNT, chat)
+    else:
+        with f.repositories.database.transaction() as db:
+            if kind == 'edit':
+                _message_update('text', 'ping edited', message)(db)
+            elif kind == 'removed':
+                db.execute('DELETE FROM account_messages WHERE creator_account_id=? AND message_id=?', (ACCOUNT, message))
+            else:
+                _insert_message(db, f.clock.now, 1, chat, message + '-new', 'creator', 'echo', 1, 'outbound', False)
+            advance(db)
+
+
+def _stored_rows(f):
+    """Every row the erasure can change, without the values that depend on the number of commits.
+
+    These are the report's publication and the scan's place, which passes over removed rows a page at a time.
+    """
+    with f.stores.database.read() as db:
+        stored = {table: [dict(row) for row in db.execute(f'SELECT * FROM {table}')] for table in (
+            'nlp_accounts', 'nlp_jobs', 'nlp_sources', 'nlp_subjects', 'nlp_queue_positions', 'nlp_erasure_state', *TABLES)}
+    for row in stored['nlp_report_state']:
+        del row['publication_id'], row['publication_revision']
+    for row in stored['nlp_erasure_state']:
+        del row['cursor']
+    return {table: sorted(map(repr, found)) for table, found in stored.items()}
+
+
+def _share_result(db, message, other):
+    """Bind a message's report rows to another message's stored result, as a recovery selection binds several."""
+    shared = db.execute('SELECT contribution_id FROM nlp_report_sources WHERE message_id=?', (other,)).fetchone()[0]
+    kept = []
+    for table in ('nlp_report_sources', 'nlp_report_findings'):
+        names = [row[1] for row in db.execute(f'PRAGMA table_info({table})')]
+        kept.append((table, names, [dict(zip(names, row)) for row in db.execute(
+            f'SELECT {",".join(names)} FROM {table} WHERE message_id=?', (message,))]))
+    db.execute('DELETE FROM nlp_report_sources WHERE message_id=?', (message,))
+    for table, names, found in kept:
+        for row in found:
+            if 'contribution_id' in row:
+                row['contribution_id'] = shared
+            db.execute(f'INSERT INTO {table}({",".join(names)}) VALUES({",".join("?" * len(names))})', tuple(row.values()))
+
+
+@pytest.fixture
+def still_clock(monkeypatch):
+    """The work of a step takes no time, so a slow host cannot end a page early."""
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(nlp_erasure, 'time', clock)
+    monkeypatch.setattr(nlp_findings_store, 'time', clock)
+    monkeypatch.setattr(nlp_erasure, 'QuestionBudget', partial(QuestionBudget, monotonic=clock.monotonic))
+
+
+@pytest.fixture
+def copied(env, tmp_path, still_clock):
+    """Copies of one analysed history that starts a scan, each opened from its own files."""
+    import shutil
+
+    made = []
+
+    def analyse(messages, *changes, shared=()):
+        x = env(messages=messages)
+        drain(x)
+        maintained(x, x.cut)
+        with x.f.stores.database.transaction() as db:
+            for message, other in shared:
+                _share_result(db, message, other)
+        for change in changes:
+            _changed(x.f, *change)
+        cleanup(x.f)
+        paths = [f.path for f in (x.repository.database, x.f.stores.database)]
+
+        def copy():
+            folder = tmp_path / f'copy{len(made)}'
+            folder.mkdir()
+            for path in paths:
+                assert not path.with_name(path.name + '-wal').exists()
+                shutil.copyfile(path, folder / path.name)
+            made.append(_opened(*(folder / path.name for path in paths), SimpleNamespace(now=x.f.clock.now)))
+            return made[-1]
+        return copy
+    yield analyse
+    for f in made:
+        cleanup(f)
+
+
+def _scan_step(f, target=None):
+    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
+    return erasure.step(ACCOUNT, target or erasure.deletions.target(ACCOUNT)[0], account_wide=0)
+
+
+def _scan_place(f):
+    with f.stores.database.read() as db:
+        row = db.execute('SELECT scan_epoch,phase,cursor FROM nlp_erasure_state').fetchone()
+    return tuple(row) if row else None
+
+
+def _start_scan(f):
+    """Take the steps before the first page: the record of the target, then its evidence."""
+    while (_scan_place(f) or (0,))[0] == 0:
+        assert _scan_step(f) is None
+    assert _scan_place(f)[1:] == ('scan', '[]')
+
+
+def _scan_to_the_end(f, before_step=lambda: None, target=None):
+    """Return the stored rows when the comparison ends and when the erasure ends."""
+    marked = None
+    for _ in range(300):
+        before_step()
+        earlier = _scan_place(f)
+        try:
+            receipt = _scan_step(f, target)
+        except ValueError as error:
+            assert str(error) == 'nlp_erasure_source_changed' and _scan_place(f) == earlier
+            continue
+        if _scan_place(f)[1] == 'erase' and earlier[1] == 'scan':
+            marked = _stored_rows(f)
+        if receipt:
+            return marked, _stored_rows(f), receipt
+    pytest.fail('the erasure did not finish')
+
+
+@pytest.mark.parametrize('inside', [False, True])
+@pytest.mark.parametrize('kind', ['edit', 'removed', 'arrival', 'message', 'conversation', 'expiry'])
+def test_pages_leave_what_a_scan_of_single_messages_leaves(copied, monkeypatch, kind, inside):
+    from random import Random
+    from app.analytics.query_execution import QuestionLimitExceeded
+
+    rng = Random(f'{kind}-{inside}')
+    messages = _random_messages(rng, 14)
+    names = [row[1] for row in messages]
+    edited, removed, target = rng.sample(names, 3)
+    copy = copied(messages, ('edit', edited, None), ('removed', removed, None), ('conversation', None, 'chat-c'),
+                  *[('expiry', None, None)] * (kind != 'expiry'), shared=[rng.sample(names, 2) for _ in range(3)])
+
+    # Pages of a random size, some cut by a read that runs out of time. The history changes between two pages, or
+    # inside one, before a random read.
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', rng.choice((3, 5, 64)))
+    f, at = copy(), rng.randrange(1, sum(row[0] != 'chat-c' for row in messages) - 1)
+    read, places, reads = f.source.read_evidence_message, [], 0
+
+    def change():
+        if not places and reads >= at:
+            places.append(_scan_place(f))
+            _changed(f, kind, target, 'chat-a')
+
+    def random_read(*args, **kwargs):
+        nonlocal reads
+        if inside:
+            change()
+        reads += 1
+        if rng.random() < .2:
+            raise QuestionLimitExceeded()
+        return read(*args, **kwargs)
+
+    f.source.read_evidence_message = random_read
+    paged = _scan_to_the_end(f, before_step=lambda: inside or change())
+    kept = _derived_messages(f)
+    assert kept['nlp_sources'] == kept['nlp_report_sources']
+
+    # One message at a time, with the same change before the page in which it arrived.
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
+    single, place = copy(), places.pop()
+
+    def change_at_the_same_place():
+        if not places and _scan_place(single) == place:
+            places.append(place)
+            _changed(single, kind, target, 'chat-a')
+
+    assert _scan_to_the_end(single, before_step=change_at_the_same_place) == paged and places
+
+
+@pytest.mark.parametrize('point', ['between', 'read', 'write'])
+def test_a_stopped_scan_goes_on_after_its_last_page(copied, monkeypatch, point):
+    from contextlib import contextmanager
+
+    class Stopped(Exception):
+        pass
+
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 3)
+    messages = tuple(('chat-a' if index % 3 else 'chat-b', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(12))
+    copy = copied(messages, ('conversation', None, 'chat-b'))
+    expected, f = _scan_to_the_end(copy()), copy()
+    _start_scan(f)
+    assert _scan_step(f) is None
+    before, reads = (_scan_place(f), _stored_rows(f)), []
+    read, write = f.source.read_evidence_message, FindingsErasure._write
+
+    def stopped_read(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == 2:
+            raise Stopped
+        return read(*args, **kwargs)
+
+    @contextmanager
+    def stopped_write(self, state):
+        with write(self, state) as db:
+            yield db
+            raise Stopped
+
+    with monkeypatch.context() as stop:
+        if point == 'read':
+            stop.setattr(f.source, 'read_evidence_message', stopped_read)
+        elif point == 'write':
+            stop.setattr(FindingsErasure, '_write', stopped_write)
+        if point != 'between':
+            with pytest.raises(Stopped):
+                _scan_step(f)
+    # Nothing of the page is stored. Stores opened again from the files end the scan as one that was not stopped.
+    assert (_scan_place(f), _stored_rows(f)) == before
+    cleanup(f)
+    restarted = _opened(f.repositories.database.path, f.stores.database.path, f.clock)
+    try:
+        assert _scan_to_the_end(restarted)[1:] == expected[1:]
+    finally:
+        cleanup(restarted)
+
+
+def test_connections_and_transactions_of_a_step_do_not_grow_with_its_page(copied, monkeypatch):
+    from contextlib import contextmanager
+    from app.persistence.database import LocalSQLite
+
+    messages = tuple(('chat-b' if index == 11 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(12))
+    copy = copied(messages, ('conversation', None, 'chat-b'))
+    connect, transaction, work = LocalSQLite.connect, LocalSQLite._transaction, []
+
+    def counted_connect(self, *args, **kwargs):
+        work.append((self.store_name, 'connection'))
+        return connect(self, *args, **kwargs)
+
+    @contextmanager
+    def counted_transaction(self, *args, **kwargs):
+        work.append((self.store_name, 'transaction'))
+        with transaction(self, *args, **kwargs) as db:
+            yield db
+
+    pages = {}
+    for size in (1, 5, 10):
+        monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', size)
+        f = copy()
+        _start_scan(f)
+        with monkeypatch.context() as counting:
+            counting.setattr(LocalSQLite, 'connect', counted_connect)
+            counting.setattr(LocalSQLite, '_transaction', counted_transaction)
+            assert _scan_step(f) is None
+        assert json.loads(_scan_place(f)[2]) == ['chat-a', f'm{size - 1:02d}']
+        pages[size], work[:] = sorted(work), []
+    assert pages[1] == pages[5] == pages[10]
+    assert [kind for _, kind in pages[1]].count('transaction') == 1
+
+
+@pytest.mark.parametrize(('steps', 'phase'), [(0, 'scan'), (1, 'scan'), (4, 'erase')])
+def test_a_scan_of_the_earlier_version_starts_again(copied, monkeypatch, steps, phase):
+    messages = tuple(('chat-b' if index == 5 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(6))
+    f = copied(messages, ('conversation', None, 'chat-b'))()
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 2)
+    _start_scan(f)
+    for _ in range(steps):
+        assert _scan_step(f) is None
+    epoch, reached, cursor = _scan_place(f)
+    assert reached == phase
+    _changed(f, 'removed', 'm04', 'chat-a')
+    with f.stores.database.transaction() as db:
+        # That version stored its page limit in the place, and it could mark a message after the place. That message
+        # is gone since.
+        db.execute("UPDATE nlp_sources SET erasure_seen_epoch=? WHERE message_id='m04'", (epoch,))
+        db.execute('UPDATE nlp_erasure_state SET cursor=?', (json.dumps([*(json.loads(cursor) or ['', '']), 2]),))
+    _scan_to_the_end(f)
+    kept = _derived_messages(f)
+    assert kept['nlp_sources'] == kept['nlp_report_sources'] == ['m00', 'm01', 'm02', 'm03']
+
+
+def test_every_step_over_removed_messages_moves_the_place(copied, monkeypatch):
+    messages = tuple(('chat-b' if 1 <= index < 9 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(10))
+    f = copied(messages, ('conversation', None, 'chat-b'))()
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 3)
+    _start_scan(f)
+    completed = {ACCOUNT: (0, 0, 2, 1, 0, '')}
+    before, seen = _places(f), []
+    assert not nlp_erasure.moved_forward(completed, before)
+    while _scan_step(f) is None:
+        after = _places(f)
+        assert nlp_erasure.moved_forward(before, after) and nlp_erasure.moved_forward(completed, after)
+        before, place = after, json.loads(_scan_place(f)[2])
+        seen.append(place[-1])
+        assert len(seen) < 20
+    # A step removes at most a page of rows, and the next one starts after the last of them. The last phase has eight
+    # jobs and eight sources to remove and counts its pages.
+    assert seen == ['m03', 'm06', 'm09', 'm09', 1, 2, 3, 4]
+
+
+def _recorded_reads(f, before_read=lambda number: None):
+    """Return a list that receives the message of each evidence read."""
+    read, reads = f.source.read_evidence_message, []
+
+    def recorded(account, location, *args, **kwargs):
+        reads.append(location.message_id)
+        before_read(len(reads))
+        return read(account, location, *args, **kwargs)
+
+    f.source.read_evidence_message = recorded
+    return reads
+
+
+def _deletions_during_reads(f, every):
+    """Accept a platform deletion of a message the store never had, which changes only the safety revision."""
+    from app.persistence.history import HistoryRepository
+
+    def delete(number):
+        if number % every == 0:
+            with f.repositories.database.transaction() as db:
+                assert HistoryRepository._delete_entity(db, ACCOUNT, 'message', f'unseen-{number}', 'chat-a', 1, number,
+                                                        None, f.clock.now.isoformat())
+                advance(db)
+
+    return _recorded_reads(f, delete)
+
+
+def test_a_scan_ends_while_unrelated_deletions_arrive_during_every_second_read(copied):
+    messages = tuple(('chat-b' if index == 6 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(7))
+    copy = copied(messages, ('conversation', None, 'chat-b'))
+    expected, f = _scan_to_the_end(copy()), copy()
+    _deletions_during_reads(f, 2)
+    assert _scan_to_the_end(f) == expected
+
+
+@pytest.mark.parametrize(('size', 'expected'), [(1, ['m00']), (3, ['m00', 'm01', 'm02', 'm00'])])
+def test_a_page_that_an_unrelated_deletion_outdated_is_read_once_more_with_one_message(
+        copied, monkeypatch, size, expected):
+    messages = tuple(('chat-b' if index == 4 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(5))
+    f = copied(messages, ('conversation', None, 'chat-b'))()
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', size)
+    _start_scan(f)
+    before, reads = (_scan_place(f), _stored_rows(f)), _deletions_during_reads(f, 1)
+    with pytest.raises(ValueError, match='^nlp_erasure_source_changed$'):
+        _scan_step(f)
+    assert (_scan_place(f), _stored_rows(f), reads) == (*before, expected)
+
+
+def test_messages_after_a_cut_page_are_compared_again(copied, monkeypatch):
+    messages = tuple(('chat-b' if 1 <= index < 4 else 'chat-a', f'm{index:02d}', 'creator', 'echo', 2, 'outbound', False)
+                     for index in range(6))
+    f = copied(messages, ('conversation', None, 'chat-b'))()
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 3)
+    _start_scan(f)
+    reads = _recorded_reads(f)
+    # The page holds the three remaining messages, and the three rows removed between them end it at the third.
+    assert _scan_step(f) is None and json.loads(_scan_place(f)[2])[1] == 'm03'
+    assert reads == ['m00', 'm04', 'm05']
+    _changed(f, 'removed', 'm05', 'chat-a')
+    _scan_to_the_end(f)
+    kept = _derived_messages(f)
+    assert kept['nlp_sources'] == kept['nlp_report_sources'] == ['m00', 'm04']
+
+
+def _step_with_a_change(f, monkeypatch, when, change, target=None):
+    """Compare a page, with a change while it waits for the writer or after its commit."""
+    write = FindingsErasure._write
+
+    def waiting(self, state):
+        change()
+        return write(self, state)
+
+    with monkeypatch.context() as wait:
+        if when == 'waiting':
+            wait.setattr(FindingsErasure, '_write', waiting)
+        try:
+            assert _scan_step(f, target) is None
+        except ValueError as error:
+            assert str(error) == 'nlp_erasure_source_changed' and when == 'waiting'
+    if when == 'committed':
+        change()
+
+
+@pytest.mark.parametrize('when', ['waiting', 'committed'])
+def test_an_expiry_after_the_place_does_not_start_the_scan_again(copied, monkeypatch, when):
+    messages = tuple(('chat-b' if 1 <= index < 4 else 'chat-a', f'm{index:02d}', 'creator', 'echo',
+                      80 if index == 5 else 2, 'outbound', False) for index in range(6))
+    f = copied(messages, ('conversation', None, 'chat-b'))()
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 3)
+    _start_scan(f)
+    epoch, reads = _scan_place(f)[0], _recorded_reads(f)
+    # The page also holds the last message, which expires first. The removed rows end the page before it.
+    _step_with_a_change(f, monkeypatch, when, lambda: _changed(f, 'expiry', None, None))
+    assert json.loads(_scan_place(f)[2])[1] == 'm03' and reads == ['m00', 'm04', 'm05']
+    _scan_to_the_end(f)
+    kept = _derived_messages(f)
+    assert kept['nlp_sources'] == kept['nlp_report_sources'] == ['m00', 'm04']
+    assert _scan_place(f)[0] == epoch
+
+
+@pytest.fixture
+def shared_by_two(tmp_path, still_clock):
+    """A stored result of two messages, of which the second expires first, and a scan about to read the first."""
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.test_knowledge_contributions import make_data
+
+    f = make_fixture(tmp_path, conversations=2, messages=2)
+    with f.repositories.database.transaction() as db:
+        _message_update('sent_at', (f.clock.now - timedelta(days=9)).isoformat(), 'm-0-1')(db)
+        advance(db)
+    for made in make_data(tmp_path, fixture=f):
+        _shared_result(made)
+        CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_conversation(ACCOUNT, 'chat-1')
+        _start_scan(f)
+        yield f
+
+
+def _expire_the_second(f):
+    """Move the clock past the age limit of the second message, which is a day older than the first."""
+    from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
+
+    f.clock.now += timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS - 9, seconds=1)
+
+
+@pytest.mark.parametrize('when', ['waiting', 'committed'])
+@pytest.mark.parametrize('kind', ['expiry', 'edit', 'platform-deletion', 'deletion'])
+def test_a_shared_result_that_ends_during_a_scan_goes_with_both_messages(shared_by_two, monkeypatch, kind, when):
+    from app.persistence.retention import CreatorVaultRetention
+
+    f = shared_by_two
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
+    # The scan goes on with this target after a later deletion, to see the end of the earlier erasure. The worker would
+    # move to the later target before its next step.
+    target = ManagedDeletionOperations(f.repositories.database).target(ACCOUNT)[0]
+
+    def change():
+        if kind == 'expiry':
+            _expire_the_second(f)
+        elif kind == 'deletion':
+            CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-1')
+        else:
+            with f.repositories.database.transaction() as db:
+                _message_update(*(('text', 'Thanks edited') if kind == 'edit' else ('is_deleted', 1)), 'm-0-1')(db)
+                advance(db)
+
+    _step_with_a_change(f, monkeypatch, when, change, target)
+    place = _scan_place(f)[2]
+    _scan_to_the_end(f, target=target)
+    with f.stores.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
+        assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
+    # A page whose result ended before the commit stores nothing.
+    assert place == ('["chat-0","m-0-0"]' if when == 'committed' else '[]')
+
+
+def test_a_shared_result_that_expires_before_the_receipt_starts_the_scan_again(shared_by_two, monkeypatch):
+    f = shared_by_two
+    while _scan_place(f)[1] == 'scan':
+        assert _scan_step(f) is None
+    # The last step waits for the writer while the second message reaches the age limit.
+    _step_with_a_change(f, monkeypatch, 'waiting', lambda: _expire_the_second(f))
+    _scan_to_the_end(f)
+    with f.stores.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
