@@ -13,7 +13,7 @@
     "test:headed": "playwright test --headed",
     "install:browser": "playwright install chromium",
     "test:ci": "node ci/run.mjs",
-    "test:ci-tools": "node --test ci/tests/*.test.mjs",
+    "test:ci-tools": "node --test ci/tests/*.test.mjs lib/brain.test.mjs lib/sqlite-proof.test.mjs",
     "test:ci-sentinels": "node ci/sentinels.mjs"
   },
   "devDependencies": {

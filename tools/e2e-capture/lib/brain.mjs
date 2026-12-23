@@ -325,6 +325,34 @@ export class BrainProcess {
     this.failureCollector = createSessionFailureCollector();
   }
 
+  processEnvironment() {
+    return {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      // The proof reader also uses test mode for key derivation.
+      ENVIRONMENT: 'test',
+      BROADCAST_URL: 'memory://',
+      AUTH_DATABASE_PATH: this.authDatabasePath,
+      BRIDGE_ORIGIN: BRAIN_ORIGIN,
+      CANONICAL_PERSISTENCE_BACKEND: 'sqlite',
+      CANONICAL_DATABASE_PATH: this.canonicalDatabasePath,
+      PROJECTION_DATABASE_PATH: this.projectionDatabasePath,
+      EXTENSION_ID: this.extensionId,
+      WEBSOCKET_AUTH_MODE: 'local_session',
+      WEBSOCKET_BIND_HOST: BRAIN_HOST,
+      LOCAL_SESSION_BOOTSTRAP_TOKEN: this.localSessionBootstrapToken,
+      LOCAL_PRINCIPAL_ID: this.localPrincipalId,
+      LOCAL_BRIDGE_ROLE: 'creator',
+      AGENT_HEARTBEAT_INTERVAL_SECONDS: '1',
+      AGENT_LEASE_TIMEOUT_SECONDS: '3',
+      ...(this.textAnalysisFixture === null ? {} : { IDENTITY_BINDING_SOURCE: 'verified_grants' }),
+      ...this.environmentOverrides,
+      ANALYTICS_PROJECTION_DATABASE_PATH: path.join(
+        path.dirname(this.authDatabasePath), 'analytics-projections.sqlite3',
+      ),
+    };
+  }
+
   async start() {
     if (this.child !== null) throw new Error('Brain is already running.');
     if (await portAcceptsConnections(BRAIN_PORT)) {
@@ -338,34 +366,7 @@ export class BrainProcess {
         : ['--text-analysis-fixture', this.textAnalysisFixture])],
       {
         cwd: PRODUCT_ROOT,
-        env: {
-          ...process.env,
-          PYTHONUNBUFFERED: '1',
-          // The harness declares its runtime mode rather than inheriting one.
-          // Key derivation reads this, so the proof reader declares it too.
-          ENVIRONMENT: 'test',
-          BROADCAST_URL: 'memory://',
-          AUTH_DATABASE_PATH: this.authDatabasePath,
-          BRIDGE_ORIGIN: BRAIN_ORIGIN,
-          CANONICAL_PERSISTENCE_BACKEND: 'sqlite',
-          CANONICAL_DATABASE_PATH: this.canonicalDatabasePath,
-          PROJECTION_DATABASE_PATH: this.projectionDatabasePath,
-          EXTENSION_ID: this.extensionId,
-          WEBSOCKET_AUTH_MODE: 'local_session',
-          WEBSOCKET_BIND_HOST: BRAIN_HOST,
-          LOCAL_SESSION_BOOTSTRAP_TOKEN: this.localSessionBootstrapToken,
-          LOCAL_PRINCIPAL_ID: this.localPrincipalId,
-          LOCAL_BRIDGE_ROLE: 'creator',
-          AGENT_HEARTBEAT_INTERVAL_SECONDS: '1',
-          AGENT_LEASE_TIMEOUT_SECONDS: '3',
-          ...(this.textAnalysisFixture === null ? {} : {
-            IDENTITY_BINDING_SOURCE: 'verified_grants',
-            ANALYTICS_PROJECTION_DATABASE_PATH: path.join(
-              path.dirname(this.authDatabasePath), 'analytics-projections.sqlite3',
-            ),
-          }),
-          ...this.environmentOverrides,
-        },
+        env: this.processEnvironment(),
         stdio: [this.textAnalysisFixture === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,
       },
