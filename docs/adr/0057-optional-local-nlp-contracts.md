@@ -10,6 +10,7 @@
 - Amended: 2026-12-15 (account subjects and cursor-based recurring mentions reads).
 - Amended: 2026-12-16 (profile references for full-analysis records).
 - Amended: 2026-12-18 (clarify the projection window).
+- Amended: 2026-12-23 (one fan's subjects during removals and the state of the saved report).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -152,6 +153,14 @@ The second recurring preview selection policy ranks folded subject keys and disp
 `nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile through its class serializer with warnings disabled. The re-validated profile supplies the canonical identity digest. Records then follow the existing v2 or v3 validation rules for their profile family.
 
 Stored profiles have a 1,048,576-byte limit, matching contribution admission. Verification requires canonical bytes and a matching digest. The separate seal digest uses SHA-256 over the versioned `knowledge-seal.v1` tag, a zero byte, and canonical JSON for the seal metadata and ordered members. Seal timestamps use positive zero so the digest stays stable through a SQLite REAL round trip. The record digest for each member binds its stored bytes. The v4 contract and digest functions are available for later storage integration. Saved previews keep their existing formats.
+
+### 2026-12-23 One fan's subjects during removals
+
+The subjects and counts of a fan cover every conversation with that fan. This amendment limits the checks for removals and expiry in that read to those conversations. The read uses the current publication and the response names the conversations it covers. It is served while messages of other conversations are being erased. One quote and its surrounding messages are checked in the same way for their conversation. An erasure of the whole account and a changed store, selection or authority still refuse both. A read that covers the whole account still waits for every removal of the account.
+
+A removal commits in the canonical store before its messages are erased from the report. Each erasure transaction changes the rows, findings and counts together. The read holds one snapshot of the report and checks for removals before its query and again after its last look at the report, so a removal that is not yet erased in that snapshot refuses it. A conversation stays in the scope until its last row of this fan is erased. A retraction only takes rows away, so a page cursor and an open quote stay valid until the next cut. Their messages are still checked against the canonical store.
+
+The saved report has its own startup state. It is `ready` while the analysis store is open and no removal of the account is unfinished, whether or not the Summary can be read. A state sent after a removal names the conversations that lost messages, or no conversation when they are not all known. A client keeps a fan's results only when every removal is named and none concerns the conversations of that fan. In every other case it withdraws them at once, also after a lost connection when the publication marker or the count of removals changed.
 
 ## Consequences
 

@@ -7,11 +7,12 @@ import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
-import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { useQuietReturn, useSavedResults } from '../../hooks/useStartupMessage';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
 import { bridgeTransportStore, type BridgeTransportStore, type TransportListener } from '../../store/transportStore';
 import { Panel } from '../ui';
-import { StartupText } from '../ui/StartupStatus';
+import { ResultSlot } from '../ui/ResultSlot';
+import { StartupText, WaitingWords } from '../ui/StartupStatus';
 
 const labels: Record<QuestionId, string> = {
   'no_later_creator_reply.v1': 'No later reply from you',
@@ -44,18 +45,20 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const enabled = state.catalog?.questions.find((item) => item.question === question)?.enabled === true;
   const busy = state.status === 'running' || state.status === 'loading';
   const pricingUnavailable = state.catalog?.questions.some((item) => item.question === 'pricing_discussions.v1' && !item.enabled);
-  const startup = useStartupMessage('analytics');
-  const feedback = startup ?? (!state.canRun ? state.message : validation ?? (busy
+  const { startup, renewing } = useSavedResults('analytics', Boolean(state.result), busy || !state.canRun);
+  const feedback = renewing ? null : startup ?? (!state.canRun ? state.message : validation ?? (busy
     ? state.status === 'running' ? 'Checking saved conversations…' : 'Loading available questions…'
     : state.message));
   const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
   const result = state.result;
+  const resultsLive = useQuietReturn(renewing, result && String(state.pageNumber));
   const throughDate = result && (Date.parse(result.question.cutoff) < Date.parse(result.question.snapshot.derived_at)
     ? result.question.cutoff : result.question.snapshot.derived_at);
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
   function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     try {
       const plan = activity ? makeActivityPlan(through) : makeQuestionPlan(question, dates.start, dates.end);
       setValidation(null);
@@ -116,27 +119,30 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             Dates use {Intl.DateTimeFormat().resolvedOptions().timeZone}. These filters apply only to conversation questions.
           </Typography>
           <Stack direction="row" spacing={1}>
-            <Button size="small" type="submit" variant="contained" aria-busy={busy} disabled={!enabled || !state.canRun || busy}>Run question</Button>
+            <Button size="small" type="submit" variant="contained" aria-busy={busy} disabled={!enabled || !state.canRun || (busy && !renewing)} aria-disabled={renewing}>Run question</Button>
             {!state.catalog && state.canRun && !busy && <Button size="small" variant="outlined" onClick={() => void questions.actions.catalog()}>Retry</Button>}
           </Stack>
-          <Typography
-            variant="body2"
-            role={feedbackError ? 'alert' : 'status'}
-            aria-live={feedbackError ? 'assertive' : 'polite'}
-            color={feedbackError ? 'error.main' : 'text.secondary'}
-            tabIndex={feedback ? 0 : undefined}
-            data-question-status="feedback"
-            sx={{ lineHeight: '1.25rem', height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}
-          >
-            {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
-          </Typography>
+          <Box>
+            <WaitingWords renewing={renewing} color="text.secondary">Checking saved conversations…</WaitingWords>
+            <Typography
+              variant="body2"
+              role={feedbackError ? 'alert' : 'status'}
+              aria-live={feedbackError ? 'assertive' : 'polite'}
+              color={feedbackError ? 'error.main' : 'text.secondary'}
+              tabIndex={feedback ? 0 : undefined}
+              data-question-status="feedback"
+              sx={{ lineHeight: '1.25rem', height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}
+            >
+              {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
+            </Typography>
+          </Box>
         </Stack>
         <Typography variant="caption" color="text.secondary">
           {activity
             ? 'Compares participant messages in two seven-day periods. The first week needs at least five messages across two UTC dates. A conversation appears when the second week has at least three fewer messages and the count falls by half or more.'
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
-        {result && <Stack spacing={1.5} data-journey-state="questions.results" aria-live="polite">
+        {(result || renewing) && <Box aria-live={resultsLive}><ResultSlot empty={renewing}>{result && <Stack spacing={1.5} data-journey-state="questions.results">
           <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(throughDate!)}.</Typography>
           {result.question.selection_clipped_by_retention && <Alert severity="info">Messages older than 90 days were not read.</Alert>}
           {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
@@ -165,7 +171,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
                   ? <><TableCell align="right">{row.earlier_messages}</TableCell><TableCell align="right">{row.recent_messages}</TableCell></>
                   : <TableCell>{formatMessageTime(row.latest_evidence_at)}</TableCell>}
                 <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined"
-                  aria-label={activityResult ? undefined : `View source ${n + 1} for conversation ${index + 1}`} onClick={() => void questions.actions.openSource(reference)}>
+                  data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref])} aria-label={activityResult ? undefined : `View source ${n + 1} for conversation ${index + 1}`} onClick={() => void questions.actions.openSource(reference)}>
                   {activityResult
                     ? Date.parse(reference.sent_at) < Date.parse(result.question.cutoff) - activityWeekMs ? 'Earlier week message' : 'Recent week message'
                     : row.evidence.length > 1 ? `Message ${n + 1}` : 'View message'}
@@ -178,7 +184,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             <Typography variant="body2" color="text.secondary">Page {state.pageNumber}</Typography>
             <Button size="small" variant="outlined" disabled={!result.next_cursor || state.pageNumber >= 50} onClick={() => void questions.actions.next()}>Next page</Button>
           </Stack>
-        </Stack>}
+        </Stack>}</ResultSlot></Box>}
       </Stack>
       <QuestionSourceDialog state={state} actions={questions.actions} />
     </Panel>

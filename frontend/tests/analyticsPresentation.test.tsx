@@ -1,6 +1,6 @@
 import { ThemeProvider } from '@mui/material/styles';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   analyticsWindowLabel,
@@ -21,6 +21,7 @@ import {
 } from '../src/components/analytics';
 import {
   storyAnalyticsModel,
+  storyAnalyticsState,
   storyAvailableState,
   storyBaselineState,
   storyDateRange,
@@ -28,6 +29,7 @@ import {
 } from '../src/story-only/analyticsFixtures';
 import { theme } from '../src/theme';
 import { RecurringMentionsAcquisition } from '../src/components/analytics/RecurringMentionsAcquisition';
+import { announcements, longGap, pass } from './renewal';
 import { expectedCalendarDate, expectedCalendarRange, renderedText } from './renderedText';
 
 const PANELS = ['Message tone over time', 'Your replies', 'Topics'] as const;
@@ -68,7 +70,57 @@ function withEffectiveWindow(
   };
 }
 
-afterEach(() => cleanup());
+afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+describe('the summary while its results are renewed', () => {
+  const view = (state: AnalyticsReadState) => <ThemeProvider theme={theme} defaultMode="light">
+    <AnalyticsPresentation state={state} dateRange={storyDateRange} onDateRangeChange={() => {}} windowSources={storyWindowSources} />
+  </ThemeProvider>;
+  const slots = () => [...document.querySelectorAll('[data-result-slot]')];
+
+  it('fills every empty slot at once with quiet shapes that hold nothing of the old results', () => {
+    const page = render(view(storyAvailableState));
+    const old = slots().flatMap(slot => slot.textContent!.split(/\s+/)).filter(word => /\d/.test(word) || storyAnalyticsModel.topics.some(topic => topic.label === word));
+    expect(old.length).toBeGreaterThan(5);
+    page.rerender(view(storyAnalyticsState('renewing')));
+    expect(slots().length).toBeGreaterThan(5);
+    for (const slot of slots()) {
+      expect(slot.children).toHaveLength(1);
+      expect(slot.firstElementChild!.getAttribute('aria-hidden')).toBe('true');
+      expect(slot.firstElementChild!.childElementCount).toBeGreaterThan(0);
+      for (const word of old) expect(slot.textContent).not.toContain(word);
+      for (const shape of slot.querySelectorAll('*')) expect(getComputedStyle(shape).animationName || 'none').toBe('none');
+    }
+  });
+
+  it('says what is coming after 2 seconds, without moving anything, and once', async () => {
+    const page = render(view(storyAvailableState));
+    vi.useFakeTimers();
+    const { said, stop } = announcements();
+    page.rerender(view(storyAnalyticsState('renewing')));
+    await longGap('Updating your analytics…', said);
+    expect(getComputedStyle(screen.getByRole('progressbar', { name: 'Refreshing analytics' }).parentElement!).visibility).toBe('visible');
+    page.rerender(view(storyAvailableState));
+    await pass(1000);
+    expect(screen.queryByText('Updating your analytics…')).toBeNull();
+    page.rerender(view(storyAnalyticsState('renewing')));
+    await pass(1900);
+    page.rerender(view(storyAvailableState));
+    await pass(20_000);
+    expect(said).toEqual(['Updating your analytics…']);
+    stop();
+  });
+
+  it('shows the first loading state when it opens during a renewal', () => {
+    const page = render(view(storyAnalyticsState('renewing')));
+    expect(screen.getByText('Getting your analytics ready…').closest('[role="status"]')).toBeTruthy();
+    expect(slots()).toEqual([]);
+    page.rerender(view(storyAvailableState));
+    page.rerender(view(storyAnalyticsState('renewing')));
+    expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
+    expect(slots().length).toBeGreaterThan(5);
+  });
+});
 
 describe('analytics presentation states', () => {
   it('opens the paid card when it becomes available, without adopting a purchase', () => {
@@ -154,7 +206,7 @@ describe('analytics presentation states', () => {
       status: 'error',
       data: storyAnalyticsModel,
       isRefreshing: false,
-      message: 'Check your connection and try again.',
+      message: 'The app keeps trying.',
       previousStatus: 'model',
     });
     expect(screen.getByRole('alert').textContent).toContain('Couldn’t refresh');
@@ -166,7 +218,7 @@ describe('analytics presentation states', () => {
       status: 'error',
       data: storyAnalyticsModel,
       isRefreshing: false,
-      message: 'Check your connection and try again.',
+      message: 'The app keeps trying.',
       previousStatus: 'baseline',
     });
     const alert = screen.getByRole('alert');

@@ -1,6 +1,7 @@
 """Authenticated Creator Vault lifecycle controls."""
 from __future__ import annotations
 
+import asyncio
 from typing import Literal
 from uuid import uuid4
 
@@ -171,7 +172,9 @@ async def _finish_deletion(
     operations: ManagedDeletionOperations,
 ) -> ManagedDeletionOperation | None:
     from app.services.derived_deletion import DerivedDeletionService
-    from app.analytics.runtime import reconcile_findings_erasure
+    from app.analytics.runtime import reconcile_findings_erasure, request_rebuild_from_worker
+
+    loop = asyncio.get_running_loop()
 
     async def project_committed(account):
         return await transport_manager.project_committed_state(account)
@@ -180,6 +183,7 @@ async def _finish_deletion(
         operations,
         project_committed=project_committed,
         reconcile_findings=reconcile_findings_erasure,
+        request_rebuild=lambda account: request_rebuild_from_worker(account, loop),
     )
     operation = await service.finish(account_id, operation_id)
     if operation is None and operation_id is not None:

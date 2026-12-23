@@ -54,7 +54,7 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
     if (signal?.aborted) controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     const dataRead = method === 'GET' || path.endsWith('/evidence');
-    const cancelDeadline = analyticsDeadline(abort, dataRead);
+    const cancelDeadline = analyticsDeadline(abort, dataRead ? 'analytics' : null);
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (method === 'POST') {

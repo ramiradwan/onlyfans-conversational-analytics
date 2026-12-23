@@ -1,4 +1,4 @@
-import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
@@ -29,6 +29,7 @@ import { storyModelAnalyticsModel } from '../src/story-only/analyticsFixtures';
 import { identity, findingsAccount, findingsBaselineFixture as baseline, findingsSource, findingsSourceText } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
 import AnalyticsView from '../src/views/AnalyticsView';
+import { announcements, longGap, pass } from './renewal';
 
 const profile = identity.profile_sha256.slice(7);
 const later = { ...identity, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
@@ -442,7 +443,8 @@ function finishedReport(request: RecurringReportRequest, phrase = 'item') {
   if (phrase !== 'item') {
     const id = 7;
     result.row_page.items = result.row_page.items.map(row => ({ ...row, subject_id: id, literal_key: phrase }));
-    result.evidence_page.items = result.evidence_page.items.map(item => ({ ...item, subject_id: id, literal_key: phrase }));
+    result.evidence_page.items = result.evidence_page.items.map((item, index) => ({ ...item, subject_id: id, literal_key: phrase,
+      reference: { ...item.reference, message_ref: 'm1:' + String(index + 1).repeat(64) } }));
   }
   return parseRecurringReport(result, request);
 }
@@ -1100,7 +1102,7 @@ it('reports denied progress without denying a successful saved read', async () =
 });
 
 it('retains the focused overview link when analytics starts again', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     await settle();
@@ -1108,15 +1110,17 @@ it('retains the focused overview link when analytics starts again', async () => 
     const section = await screen.findByRole('region', { name: 'Report preparation' });
     const link = within(section).getByRole('link', { name: 'View progress' });
     link.focus();
-    act(() => recheck('analytics', 'starting'));
+    act(() => recheck('findings', 'starting'));
     expect(section.isConnected).toBe(true);
     expect(document.activeElement).toBe(link);
-    expect(within(section).getByText('Getting your report ready…')).toBeTruthy();
+    expect(within(section).queryByText('Getting your report ready…')).toBeNull();
+    expect(section.querySelector('[aria-valuenow]')).toBeNull();
+    expect(websocketService['streams'].report.sample).toBeUndefined();
   } finally { cleanup(); stop(); }
 });
 
 it('holds the saved report until analytics opens', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'starting' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'starting', analytics: 'starting' })));
   const stop = startReadiness(vi.fn());
   try {
     await settle();
@@ -1129,16 +1133,16 @@ it('holds the saved report until analytics opens', async () => {
 });
 
 it('retains the paid progress footprint while waiting again', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     await settle();
     workspace(() => Response.json(progress));
     const progressCard = await screen.findByRole('region', { name: 'Making your full report' });
-    act(() => recheck('analytics', 'starting'));
+    act(() => recheck('findings', 'starting'));
     expect(progressCard.isConnected).toBe(true);
-    expect(getComputedStyle(progressCard).visibility).toBe('hidden');
-    expect(screen.getByText('Getting your report ready…')).toBeTruthy();
+    expect(within(progressCard).queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('Getting your report ready…')).toBeNull();
     expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
   } finally { cleanup(); stop(); }
 });
@@ -1203,4 +1207,72 @@ it('delivers both subscriptions without a progress GET or a model status read', 
   expect(within(card).getByText('250 MB of 2 GB saved')).toBeTruthy();
   expect(finite).not.toHaveBeenCalled();
   expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/recurring-views/progress'))).toBe(false);
+});
+
+it('holds renewal until the report rows follow the new progress sample', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  try {
+    const { client } = open(progress);
+    const button = await screen.findByRole('button', { name: /item.*2 fans/ });
+    const body = button.closest('[data-result-slot]')!;
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    client.report.mockImplementationOnce(async request => {
+      started.resolve();
+      await finish.promise;
+      return parseRecurringReport(reportFixture(request), request);
+    });
+    act(() => { publish('starting'); });
+    expect(body.getAttribute('aria-busy')).toBe('true');
+    act(() => { publish('ready'); });
+    await started.promise;
+    expect(body.getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByText('Getting your report ready…')).toBeNull();
+    finish.resolve();
+    await screen.findByRole('button', { name: /item.*2 fans/ });
+    expect(body.getAttribute('aria-busy')).toBeNull();
+  } finally { cleanup(); stop(); }
+});
+
+it.each([
+  ['card', 'ready', 'Your full report is ready.', 'Finding phrases…'],
+  ['card', 'missing', 'Making your full report', 'Getting your report ready…'],
+  ['overview', 'ready', 'Full report ready', 'Getting your report ready…'],
+] as const)('says once in the %s with %s files that it is renewed, and doesn’t repeat “%s”', async (view, phase, text, words) => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  const heard = announcements();
+  try {
+    open(phase === 'ready' ? { ...progress, running: 0, unreadable: 1, current_publication_id: identity.publication_id } : progress, view, phase);
+    await screen.findByText(text);
+    await settle();
+    heard.said.length = 0;
+    vi.useFakeTimers();
+    act(() => { publish('starting'); });
+    await longGap(words, heard.said);
+    act(() => { publish('ready'); });
+    await pass(2000);
+    vi.useRealTimers();
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.queryByText(words)).toBeNull();
+    expect(heard.said).toEqual([words]);
+  } finally { vi.useRealTimers(); heard.stop(); cleanup(); stop(); }
+});
+
+it('keeps an early quote through a publication of the same message', async () => {
+  const { client } = open(progress);
+  fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
+  const quote = await screen.findByRole('blockquote');
+  vi.useFakeTimers();
+  act(() => analyticsStore.setState({ publication: later }));
+  expect(screen.getByRole('blockquote')).toBe(quote);
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  vi.useRealTimers();
+  await waitFor(() => expect(client.evidence.mock.calls.at(-1)?.[0]).toMatchObject({ report_publication: later.publication_id }));
+  expect(await screen.findByRole('blockquote')).toBeTruthy();
 });

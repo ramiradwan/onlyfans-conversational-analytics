@@ -21,7 +21,7 @@ export function useCommittedRead(source: object, read: Read, failed: () => void)
 
 type State = ReturnType<typeof bridgeTransportStore.getState>;
 export interface Checkpoints {
-  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId'>>;
+  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId' | 'reconnectGrace'>>;
   subscribe(listener: () => void): () => void;
 }
 
@@ -66,7 +66,7 @@ export function createCommittedRead(read: Read, failed: () => void, checkpoints?
       const interrupted = flight && !previous.session && state.session?.binding;
       applied = undefined;
       stop();
-      if (!checkpoints && state.session && (state.companion || interrupted)) refresh();
+      if (state.session && (checkpoints ? state.session.binding && state.bindingRevision !== previous.bindingRevision : state.companion || interrupted)) refresh();
       return;
     }
     const head = state.companion;

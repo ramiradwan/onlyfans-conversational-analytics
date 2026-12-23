@@ -212,6 +212,7 @@ type OperatorInboxState = Omit<
     | 'projection'
     | 'protocolError'
     | 'readModelState'
+    | 'reconnectGrace'
     | 'session'
     | 'system'
     | 'viewRevision'
@@ -319,7 +320,8 @@ function Inbox({
   const recurringWorkspace = canViewAnalytics && (workspaceOverride ?? (Boolean(access) && !uncertain));
   const reserve = canViewAnalytics && (workspaceOverride ?? width);
   const publication = useAnalyticsStore(analytics => analytics.publication);
-  const publicationStatus = useAnalyticsStore(analytics => analytics.publicationStatus);
+  // A fan's report can be read without the publication of the whole account.
+  const publicationStatus = useAnalyticsStore(analytics => analytics.publicationFailed ? 'renewing' : analytics.publicationStatus);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const conversations = useMemo(
     () => state.window ? state.conversations : sortConversations(state.conversations),
@@ -484,7 +486,7 @@ function Inbox({
     narrow.closeDetail();
   };
 
-  const readingKey = JSON.stringify([account, state.session?.bridge_session_id, activeConversationId, isNarrow, narrow.detailOpen]);
+  const readingKey = JSON.stringify([account, (state.session ?? state.reconnectGrace?.session)?.bridge_session_id, activeConversationId, isNarrow, narrow.detailOpen]);
   const [layout, setLayout] = useState({ key: readingKey, column: reserve, fan: false });
   if (layout.key !== readingKey) setLayout({ key: readingKey, column: reserve, fan: false });
   const hasSubjects = Boolean(layout.column && account && activeConversationId);

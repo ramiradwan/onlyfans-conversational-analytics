@@ -4,7 +4,7 @@ import logging
 import asyncio
 import os
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib import import_module
 from threading import Event
 from typing import Literal
@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.analytics.errors import ProjectionBackpressure, ProjectionCoordinatorClosed
 from app.api.activation import require_activated_runtime
 from app.api.dependencies import account_bound_to_session, get_authenticated_account_session
 from app.api.endpoints import (
@@ -43,6 +44,7 @@ from app.bootstrap import (
 from app.core.broadcast import broadcast
 from app.core.config import settings
 from app.core.customer_release import resolve_hosted_api_origin
+from app.core.readiness import listeners as readiness_listeners, readiness_changed
 from app.core.resource_paths import resource_path
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
 from app.persistence.history import ProjectionReplayPending
@@ -67,6 +69,7 @@ from app.security.installation_key import (
     InstallationKeyUnavailable,
     WindowsCNGInstallationKeyProvider,
 )
+from app.services.insights_service import summary_answers
 from app.transport.companion_origin import CompanionOriginBoundary
 
 logger = logging.getLogger(__name__)
@@ -406,7 +409,6 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
         analytics_source.failed = True
         logger.error("startup_store_event store=analytics status=error")
     finally:
-        from app.core.readiness import readiness_changed
         readiness_changed()
 
 
@@ -632,21 +634,135 @@ async def startup_readiness(
     request: Request,
     response: Response,
     policy: RuntimePolicy = Depends(get_authenticated_account_session),
-) -> dict[Literal["inbox", "analytics"], StartupStoreState]:
+) -> dict[Literal["inbox", "findings", "analytics", "removals"], StartupStoreState | int]:
     from app.api.security import bridge_binding
     account = account_bound_to_session(policy, None)
     if request.method == "HEAD":
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
-    return store_readiness(account)
+    return await store_readiness(account)
 
 
-def store_readiness(account):
-    analytics = analytics_source.readiness(account)
-    if analytics == "ready" and (scheduler := getattr(app.state, "analytics_scheduler", None)) is not None:
+def _store_states(account):
+    """Return the states in memory and whether the saved analysis may be asked.
+
+    The saved report needs the open store and no unfinished removal. It does not wait for a rebuild.
+    """
+    analytics = findings = analytics_source.readiness(account)
+    scheduler = getattr(app.state, "analytics_scheduler", None)
+    open_scheduler = None
+    if analytics == "ready" and scheduler is not None:
         analytics = scheduler.startup_readiness(account)
-    return {"inbox": bridge_store.readiness(account), "analytics": analytics}
+        open_scheduler = None if scheduler.closed else scheduler
+    return {"inbox": bridge_store.readiness(account), "findings": findings, "analytics": analytics}, open_scheduler
+
+
+async def store_readiness(account, last=None):
+    """Pending or failed work leaves a saved analysis ready while it answers a summary read.
+
+    A watcher passes one `last` dict for its connection. A deletion ends a ready state in it, so
+    the connection also gets a starting state for a deletion that is already over. `wait` is set
+    to the seconds until the state is due again. `removed` names the conversations of the removals
+    since the report was last ready, while it is not and when they are all known. `removals` in the
+    result counts all of them, so a page that missed some can tell.
+
+    A yes stands for fifty times as long as the question took, between a tenth of a second and two
+    seconds, and then the question is due by itself. An edited message with a new chat makes the
+    Summary refuse, and nothing in memory shows that, so the state can stay ready until the yes ends.
+    Two seconds is below the page's three-second grace. The Summary read checks for itself, so
+    nothing outdated is handed out in that time.
+    """
+    last = {} if last is None else last
+    history, loop = canonical_store.value, asyncio.get_running_loop()
+    known = last.get("findings"), last.get("removals")
+
+    async def read():
+        while True:
+            # A deletion raises its fence before the count, so read them in the opposite order.
+            deletions = history.database.deletion_count(account) if history else 0
+            states, scheduler = _store_states(account)
+            if not history or history.database.committing_deletion != account:
+                break
+            # The commit wakes the watcher before the deletion has its count and its names.
+            await asyncio.sleep(.01)
+        # Names count from the last frame. This call can read more than once before it returns the next.
+        base, told = known[1] or (None, deletions)
+        last.pop("removed", None)
+        if states["findings"] == "ready" and told == deletions:
+            base = deletions
+        else:
+            if states["findings"] == "ready":
+                # This removal is already over. The connection still gets one starting state for it.
+                states["findings"], last["wait"] = "starting", 0
+            if history and (removed := history.database.removed_since(account, base)):
+                last["removed"] = removed
+        last.update(findings=states["findings"], removals=(base, deletions))
+        return dict(states, removals=deletions), scheduler, deletions
+
+    def refused(states, scheduler):
+        last.pop("ready", None)
+        if scheduler is not None or states["analytics"] == "ready":
+            states["analytics"], last["wait"] = "starting", 0
+        return states
+
+    def ask(scheduler):
+        try:
+            return summary_answers(scheduler, account)
+        except Exception:
+            return False
+
+    last.pop("wait", None)
+    states, scheduler, deletions = await read()
+    seen, until = last.get("ready", (deletions, 0))
+    if deletions != seen:
+        return refused(states, scheduler)
+    if states["analytics"] == "ready":
+        last["ready"] = deletions, until
+        return states
+    if scheduler is None:
+        last.pop("ready", None)
+        return states
+    began = loop.time()
+    if until > began:
+        last["wait"] = until - began
+    question = last.get("question")
+    if until > began or question is not None and not question.done():
+        # A question that was given up can still run. The last state stands until it ends.
+        if "ready" in last:
+            states["analytics"] = "ready"
+        return states
+    if known[0] and known != (states["findings"], last["removals"]):
+        # The saved report does not wait for the question about the Summary.
+        last["wait"] = 0
+        return states
+    try:
+        question = scheduler.check_state(partial(ask, scheduler))
+    except (ProjectionBackpressure, ProjectionCoordinatorClosed):
+        return states
+    changed = asyncio.Event()
+    last["question"], entry = question, (loop, changed)
+    question.add_done_callback(lambda _: changed.set())
+    readiness_listeners.add(entry)
+    try:
+        while not question.done():
+            await changed.wait()
+            changed.clear()
+            # A deletion, a storage failure or a shutdown does not wait for the answer.
+            states, scheduler, current = await read()
+            if scheduler is None or current != deletions:
+                question.add_done_callback(lambda _: readiness_changed())
+                return refused(states, scheduler)
+    finally:
+        readiness_listeners.discard(entry)
+    last.pop("ready", None)
+    if question.result():
+        states["analytics"], ended = "ready", loop.time()
+        last["wait"] = min(2, max(.1, 50 * (ended - began)))
+        until = ended + last["wait"]
+    if states["analytics"] == "ready":
+        last["ready"] = deletions, until
+    return states
 
 
 app.state.store_readiness = store_readiness

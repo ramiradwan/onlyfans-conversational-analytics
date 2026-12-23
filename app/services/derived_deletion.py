@@ -15,6 +15,7 @@ class DerivedDeletionService:
         *,
         project_committed,
         reconcile_findings,
+        request_rebuild=None,
         max_steps=16,
         budget_seconds=2.0,
         monotonic=time.monotonic
@@ -22,6 +23,7 @@ class DerivedDeletionService:
         self.operations = operations
         self.project_committed = project_committed
         self.reconcile_findings = reconcile_findings
+        self.request_rebuild = request_rebuild
         self.max_steps, self.budget_seconds, self.monotonic = (
             max_steps,
             budget_seconds,
@@ -81,6 +83,13 @@ class DerivedDeletionService:
             or receipt["account_revision"] < wide
         ):
             raise ValueError("deletion_receipt_scope_invalid")
+        if self.request_rebuild is not None:
+            # Best effort before the acknowledgement clears the fence. If the request fails or takes
+            # too long, the periodic check finds the change.
+            try:
+                self.request_rebuild(account_id)
+            except Exception:
+                LOGGER.warning("derived_deletion_event status=rebuild_request_failed")
         return self.operations.acknowledge(
             account_id,
             revision,

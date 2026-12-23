@@ -15,16 +15,16 @@ import { TextAnalysisExecutionControls } from '../components/TextAnalysisExecuti
 import { Panel, SectionHeader } from '../components/ui';
 import { StartupStatus } from '../components/ui/StartupStatus';
 import { useFindingsScope, useRecurringAccess } from '../hooks/useRecurringReport';
-import { useStartupMessage, useStartupState } from '../hooks/useStartupMessage';
+import { useReportReset, useStartupMessage, useStartupState } from '../hooks/useStartupMessage';
 import type { ReportModelProgress } from '../services/nlpDependenciesApi';
-import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
+import { analyticsStoreActions, awaitsPublication, useAnalyticsStore } from '../store/analyticsStore';
 import { createFindingsPresentation } from '../store/findingsStore';
 
 const findingsPresentation = createFindingsPresentation();
 
 // Keep setup controls and their focus mounted across a later interruption.
 function AfterAnalyticsOpen({ children, fallback }: { children: ReactNode; fallback?: ReactNode }) {
-  const state = useStartupState('analytics');
+  const state = useStartupState('findings');
   const opening = state && state !== 'ready';
   const [opened, setOpened] = useState(!opening);
   if (!opened && !opening) setOpened(true);
@@ -86,14 +86,16 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
 export default function AnalyticsView() {
   const { account, scope, client, access, checkAccess, notifyAccess, uncertain, pending } = useRecurringAccess();
   const selection = useMemo(() => ({ current: null as string | null }), [scope]);
+  useReportReset(() => { selection.current = null; });
   const state = useAnalyticsStore(store => store.state);
   const dateRange = useAnalyticsStore(store => store.dateRange);
   const baseline = useFindingsScope();
-  const publicationPending = useAnalyticsStore(store => store.publicationStatus === 'pending');
+  const publicationFailed = useAnalyticsStore(store => store.publicationFailed);
+  const publicationPending = useAnalyticsStore(awaitsPublication);
   return (
     <AnalyticsPresentation
       questions={<ConversationQuestions />}
-      findings={<><TaskFindings publicationPending={publicationPending} baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refreshFindings} />
+      findings={<><TaskFindings publicationFailed={publicationFailed} publicationPending={publicationPending} baseline={baseline} presentation={findingsPresentation} onRefreshBaseline={analyticsStoreActions.refreshFindings} />
         {!access && uncertain && <CheckingAccess />}
         {!access && !uncertain && !pending && <AfterAnalyticsOpen key={scope}><TextAnalysisPreviews creatorAccountId={account} /></AfterAnalyticsOpen>}</>}
       checkingAccess={pending}

@@ -7,13 +7,15 @@ import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalyt
 import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
-import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { textAnalysisDigest } from '../../analytics/textAnalysisContract';
+import { useRenewedSource, useReportReset, useSavedResults } from '../../hooks/useStartupMessage';
 import { quoteFailure } from '../../services/questionApi';
 import { exportSavedJson } from '../../services/savedDataExport';
 import { useAnalyticsStore } from '../../store/analyticsStore';
 import { Panel, SectionHeader } from '../ui';
 import { ReservedNotice } from '../ui/ReservedRegion';
-import { StartupStatus } from '../ui/StartupStatus';
+import { ResultSlot } from '../ui/ResultSlot';
+import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
 
 const pageSize = 20;
 const number = new Intl.NumberFormat();
@@ -51,12 +53,11 @@ function Coverage({ report }: { report: RecurringReport }) {
 
 /** Entry is keyed by the authenticated desktop session. The snapshot key also excludes stale report or source reads. */
 export function RecurringMentionsReport({ account, baseline, client, onRefreshBaseline, selection, initialPage, progressMessage }: Props) {
-  const startup = useStartupMessage('report');
   const unavailable = useAnalyticsStore(state => state.publicationStatus === 'unavailable');
   const [requested, setRequested] = useState(Boolean(initialPage));
   const [page, setPage] = useState<Page>(firstPage);
   const [revision, setRevision] = useState(0);
-  const [read, setRead] = useState<{ key: string; rowsKey: string; report: RecurringReport | null; error?: string } | null>(null);
+  const [read, setRead] = useState<{ key: string; rowsKey: string; page: Page; report: RecurringReport | null; error?: string } | null>(null);
   const [source, setSource] = useState<SourceState | null>(null);
   const sourceController = useRef<AbortController | null>(null);
   const exportController = useRef<AbortController | null>(null);
@@ -67,14 +68,34 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   const previousSnapshot = useRef<string | null>(null);
   const retried = useRef(false);
   const key = JSON.stringify([snapshotKey, page, revision]);
-  const rowsKey = JSON.stringify([account, baseline, page.rows, revision]);
-  const report = read?.rowsKey === rowsKey ? read.report : null;
-  const readingQuotes = report && read?.key !== key;
+  const rowsKey = JSON.stringify([account, baseline?.account_ref, baseline?.profile_sha256, baseline?.requested_window, revision]);
+  const prior = read?.rowsKey === rowsKey ? read.report : null;
+  const replacing = prior && baseline && !samePublication(prior.publication, baseline);
+  const visible = replacing ? read!.page : page;
+  const report = read?.page.rows === visible.rows ? prior : null;
+  const readingQuotes = !replacing && report && read?.key !== key;
   const readError = read?.key === key ? read.error : null;
   const loading = requested && Boolean(baseline) && !report && !readError;
+  const { startup, renewing, blocked, version } = useSavedResults('report', Boolean(report), requested && !report && !readError && !unavailable);
+  const readController = useRef<AbortController | null>(null);
+  const resume = useRef<{ rows: number; evidence: number; phrase: Promise<string> | null } | null>(null);
+  useReportReset(() => {
+    readController.current?.abort();
+    sourceController.current?.abort();
+    exportController.current?.abort();
+    resume.current ??= { rows: visible.rows.length, evidence: visible.evidence.length,
+      phrase: remembered.current ? textAnalysisDigest(remembered.current) : null };
+    remembered.current = null;
+    setPage(firstPage);
+    setRead(null);
+    setSource(null);
+    setRevision(value => value + 1);
+  });
 
   useEffect(() => {
+    if (blocked) return;
     const controller = new AbortController();
+    readController.current = controller;
     sourceController.current?.abort();
     exportController.current?.abort();
     setExportStatus('idle');
@@ -83,6 +104,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     previousSnapshot.current = snapshotKey;
     if (!requested || !baseline || !snapshotKey) return;
     if (changed && (page.normalization !== null || page.rows.length > 1 || page.evidence.length > 1)) {
+      resume.current ??= { rows: page.rows.length, evidence: page.evidence.length, phrase: null };
       setPage(firstPage);
       return;
     }
@@ -94,16 +116,32 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
       const reuseFirst = revision === 0 && page === firstPage && initialPage && samePublication(initialPage.publication, baseline);
       const result = reuseFirst ? initialPage : await client.report(request, controller.signal);
       if (controller.signal.aborted) return;
-      if (page.normalization === null && remembered.current !== null) {
-        const match = result.row_page.items.find((row) => subjectKey(row.literal_key) === remembered.current);
-        if (match && result.normalization_sha256 !== null) {
-          setPage({ ...firstPage, subjectId: match.subject_id, normalization: result.normalization_sha256 });
+      // Page cursors and numeric subject IDs belong to one publication only.
+      const target = resume.current;
+      const normalization = result.normalization_sha256;
+      if (target && normalization && page.rows.length < target.rows && result.row_page.next_cursor) {
+        setPage({ ...firstPage, normalization, rows: [...page.rows, result.row_page.next_cursor] });
+        return;
+      }
+      if (!page.subjectId && normalization && (target?.phrase || remembered.current && (target || page.normalization === null))) {
+        const keys = result.row_page.items.map(row => subjectKey(row.literal_key));
+        const index = target?.phrase ? (await Promise.all(keys.map(textAnalysisDigest))).indexOf(await target.phrase)
+          : keys.indexOf(remembered.current!);
+        if (controller.signal.aborted) return;
+        const match = result.row_page.items[index];
+        remembered.current = keys[index] ?? null;
+        if (match) {
+          setPage({ ...page, subjectId: match.subject_id, normalization });
           return;
         }
-        remembered.current = null;
       }
+      if (target && page.subjectId && page.evidence.length < target.evidence && result.evidence_page.next_cursor) {
+        setPage({ ...page, evidence: [...page.evidence, result.evidence_page.next_cursor] });
+        return;
+      }
+      resume.current = null;
       retried.current = false;
-      setRead({ key, rowsKey, report: result });
+      setRead({ key, rowsKey, page, report: result });
     })().catch(async (error) => {
       if (controller.signal.aborted) return;
       if (error instanceof ReportPublicationChanged && !retried.current) {
@@ -117,10 +155,10 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           // A failed refresh uses the same manual recovery as a failed read.
         }
       }
-      if (!controller.signal.aborted) setRead({ key, rowsKey, report: null, error: savedReportReadError });
+      if (!controller.signal.aborted) setRead({ key, rowsKey, page, report: null, error: savedReportReadError });
     });
     return () => controller.abort();
-  }, [account, baseline, client, initialPage, key, onRefreshBaseline, page, remembered, requested, revision, rowsKey, snapshotKey]);
+  }, [account, baseline, client, initialPage, key, onRefreshBaseline, page, remembered, requested, revision, rowsKey, snapshotKey, version, blocked]);
   useEffect(() => () => { sourceController.current?.abort(); exportController.current?.abort(); }, []);
 
   function refresh() {
@@ -131,7 +169,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     onRefreshBaseline();
   }
   function select(row: RecurringRow) {
-    if (readingQuotes || !report?.normalization_sha256) return;
+    if (replacing || readingQuotes || !report?.normalization_sha256) return;
     if (report.subject_id === row.subject_id) {
       remembered.current = null;
       setPage({ ...page, subjectId: null, evidence: [null] });
@@ -141,6 +179,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     setPage({ ...page, subjectId: row.subject_id, normalization: report.normalization_sha256, evidence: [null] });
   }
   async function openQuote(reference: ReportEvidence, row: RecurringRow, retried = false) {
+    if (replacing) { dialog.defer(reference); return; }
     if (!report?.evidence_page.items.some((item) => item.subject_id === row.subject_id && evidenceKey(item.reference) === evidenceKey(reference))) return;
     sourceController.current?.abort();
     const controller = new AbortController();
@@ -155,8 +194,13 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
   }
   const selected = !readingQuotes && report?.row_page.items.find((row) => row.subject_id === report.subject_id);
   const activeSource = report && source && report.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(source.reference)) ? source : null;
+  const dialog = useRenewedSource(activeSource && { ...activeSource, sourceLoading: !activeSource.source && !activeSource.sourceError },
+    report?.publication.publication_id, renewing || loading || Boolean(readingQuotes || replacing), matches => {
+    const item = report?.evidence_page.items.find(item => matches(item.reference));
+    if (item && selected && item.subject_id === selected.subject_id) void openQuote(item.reference, selected);
+  });
   async function exportReport() {
-    if (!baseline || report?.availability !== 'available' || exportController.current) return;
+    if (replacing || !baseline || report?.availability !== 'available' || exportController.current) return;
     const controller = new AbortController(); exportController.current = controller; setExportStatus('exporting');
     try {
       await exportSavedJson('recurring-mentions.json', async () => {
@@ -173,7 +217,9 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     <SectionHeader title="Saved report" summary="Phrases at least two fans used." />
     <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
       {startup && <StartupStatus message={startup} sx={{ gridArea: '1 / 1' }} />}
-      <Stack spacing={2} sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined, fontVariantNumeric: 'tabular-nums' }}>
+      <Box sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined }}>
+      <WaitingWords renewing={renewing}>Finding phrases…</WaitingWords>
+      <ResultSlot empty={renewing}><Stack spacing={2} sx={{ fontVariantNumeric: 'tabular-nums' }}>
         {exportStatus === 'error' && <Alert severity="warning">The report could not be exported. Try again.</Alert>}
         {progressMessage !== undefined && <ReservedNotice id="report-progress-status" label="Report progress" status={progressMessage} notice={null}
           shortStatus="Can’t check progress" />}
@@ -186,7 +232,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" onClick={refresh}>
             {requested ? 'Try again' : 'Open saved report'}
           </Button>}
-          {report?.availability === 'available' && <Button variant="outlined" disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
+          {report?.availability === 'available' && <Button variant="outlined" aria-disabled={Boolean(replacing)} disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
             {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
           </Button>}
         </Stack>
@@ -198,15 +244,15 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
               {report.row_page.items.map((row) => <Stack key={row.subject_id} spacing={0.5} sx={{ alignItems: 'flex-start' }}>
                 <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>
                 <Typography variant="body2">{number.format(row.supporting_senders)} fans · {number.format(row.supporting_messages)} messages</Typography>
-                <Button size="small" aria-label={`${selected === row ? 'Hide' : 'Show'} quotes for ${row.literal_key}`}
-                  sx={{ minWidth: '5.75rem' }} aria-disabled={Boolean(readingQuotes)} aria-expanded={selected === row} onClick={() => select(row)}>{selected === row ? 'Hide quotes' : 'Show quotes'}</Button>
+                <Button size="small" data-result-key={subjectKey(row.literal_key)} aria-label={`${selected === row ? 'Hide' : 'Show'} quotes for ${row.literal_key}`}
+                  sx={{ minWidth: '5.75rem' }} aria-disabled={Boolean(readingQuotes || replacing)} aria-expanded={selected === row} onClick={() => select(row)}>{selected === row ? 'Hide quotes' : 'Show quotes'}</Button>
               </Stack>)}
               {report.row_page.total > pageSize && <Stack direction="row" spacing={1}>
-                <Button size="small" disabled={page.rows.length === 1} onClick={() => {
+                <Button size="small" disabled={Boolean(replacing) || page.rows.length === 1} onClick={() => {
                   remembered.current = null;
                   setPage({ ...firstPage, normalization: report.normalization_sha256, rows: page.rows.slice(0, -1) });
                 }}>Previous phrases</Button>
-                <Button size="small" disabled={!report.row_page.has_more} onClick={() => {
+                <Button size="small" disabled={Boolean(replacing) || !report.row_page.has_more} onClick={() => {
                   remembered.current = null;
                   setPage({ ...firstPage, normalization: report.normalization_sha256, rows: [...page.rows, report.row_page.next_cursor] });
                 }}>Next phrases</Button>
@@ -217,18 +263,18 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
             <Typography component="h3" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>Quotes for “{selected.literal_key}”</Typography>
             <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
               {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
-                onClick={() => void openQuote(item.reference, selected)}>Open quote {(page.evidence.length - 1) * pageSize + index + 1} · {formatMessageTime(item.reference.sent_at)}</Button>)}
+                data-result-key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} onClick={() => void openQuote(item.reference, selected)}>Open quote {(visible.evidence.length - 1) * pageSize + index + 1} · {formatMessageTime(item.reference.sent_at)}</Button>)}
             </Stack>
             {report.evidence_page.total > pageSize && <Stack direction="row" spacing={1}>
-              <Button size="small" disabled={page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
-              <Button size="small" disabled={!report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
+              <Button size="small" disabled={Boolean(replacing) || page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
+              <Button size="small" disabled={Boolean(replacing) || !report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
             </Stack>}
           </Stack>}
         </>}
-      </Stack>
+      </Stack></ResultSlot></Box>
     </Box>
-    <MentionEvidenceDialog state={{ source: activeSource?.source ?? null, sourceLoading: Boolean(activeSource && !activeSource.sourceError && !activeSource.source),
+    <MentionEvidenceDialog state={{ ...dialog.display,
       sourceError: activeSource?.sourceError ?? null, retrySource: activeSource?.retrySource }}
-      actions={{ closeSource: () => { sourceController.current?.abort(); setSource(null); } }} />
+      actions={{ closeSource: () => { dialog.cancel(); sourceController.current?.abort(); setSource(null); } }} />
   </Panel>;
 }

@@ -16,9 +16,11 @@ import {
   type AnalyticsWindowSources,
 } from '../../analytics';
 import { labels } from '../../analytics/findingsCopy';
-import { useStartupState } from '../../hooks/useStartupMessage';
+import { useResultLayout, useStartupState } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens } from '../../theme';
 import { ReservedRegion } from '../ui/ReservedRegion';
+import { ResultSlot } from '../ui/ResultSlot';
+import { LabelShape } from '../ui/Skeletons';
 
 const Root = styled(Box)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.default,
@@ -119,6 +121,7 @@ export function AnalyticsPresentation({
     window.addEventListener('hashchange', openUnlockCard);
     return () => window.removeEventListener('hashchange', openUnlockCard);
   }, [canOpenReport]);
+  const renewing = state.status === 'renewing';
   const model = state.data;
   const resolvedWindowSources = windowSources ?? model?.windowSources;
   const panelSources = resolvedWindowSources && {
@@ -128,6 +131,7 @@ export function AnalyticsPresentation({
   };
   const sharedSource = panelSources ? sharedWindowSource(Object.values(panelSources)) : null;
   const perPanel = sharedSource ? undefined : panelSources;
+  const shared = useResultLayout(model ? Boolean(sharedSource) : null, false);
   const hasTabs = Boolean(questions || findings || recurringMentions);
   const showDateFilter = activeTab === 'summary' || activeTab === 'findings';
   const widenReport = activeTab === 'recurring' && wideRecurringReport;
@@ -206,34 +210,34 @@ export function AnalyticsPresentation({
           // Holds the results at one size, so loading, refreshing and new results swap inside it. The panels stack in one
           // column below md.
           <Results><ReservedRegion id="analytics-content" regionRole="scroll" size={resultsSize(topicRegionSize.list)} sx={resultsWithTopicTable}>
-          <Box key={state.data ? 'results' : state.status} data-region-content>
+          <Box key={model || renewing ? 'results' : state.status} data-region-content>
             <AnalyticsStateFrame state={state} onRetry={onRetry}>
-              {model && (
+              {(model || renewing) && (
                 <Stack spacing={1.5}>
-                  {sharedSource && <AnalyticsWindowLabel source={sharedSource} />}
+                  {shared && <ResultSlot empty={renewing} placeholder={<LabelShape />}>{sharedSource && <AnalyticsWindowLabel source={sharedSource} />}</ResultSlot>}
                   <AnalyticsGrid>
                     <ChartPanel
                       emphasis="dominant"
                       title="Message tone over time"
                       description="Average tone of messages each day, from −1 (negative) to +1 (positive)."
-                      windowSource={perPanel?.sentimentTrend}
+                      reserveWindow={!shared && renewing} windowSource={perPanel?.sentimentTrend}
                     >
-                      <SentimentEngagementTrend sentiment={model.sentimentTrend} />
+                      <SentimentEngagementTrend sentiment={model?.sentimentTrend ?? null} />
                     </ChartPanel>
                     <ChartPanel
                       title="Your replies"
                       description="How often and how quickly you reply."
-                      windowSource={perPanel?.responseMetrics}
+                      reserveWindow={!shared && renewing} windowSource={perPanel?.responseMetrics}
                     >
-                      <ResponseOverview metrics={model.response} />
+                      <ResponseOverview metrics={model?.response ?? null} />
                     </ChartPanel>
                     <FullWidth>
                       <ChartPanel
                         title="Topics"
                         description="What conversations are about."
-                        windowSource={perPanel?.topics}
+                        reserveWindow={!shared && renewing} windowSource={perPanel?.topics}
                       >
-                        <TopicsTable topics={model.topics} />
+                        <TopicsTable topics={model?.topics ?? null} />
                       </ChartPanel>
                     </FullWidth>
                   </AnalyticsGrid>

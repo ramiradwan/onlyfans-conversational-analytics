@@ -793,14 +793,18 @@ export function StoryWorkspace({
   analyticsState = storyAnalyticsState('model'),
   continuation,
   journey,
-  workspace,
+  workspace, subjects,
 }: {
+  subjects?: boolean;
   analyticsState?: AnalyticsReadState;
   continuation?: DashboardContinuationState;
   journey: StoryJourneyName;
   workspace: StoryWorkspaceName;
 }) {
-  const [analysis, setAnalysis] = useState(analyticsState);
+  const [analysis, setAnalysis] = useState(analyticsState.status === 'renewing' ? storyAnalyticsState('model') : analyticsState);
+  useEffect(() => {
+    if (analyticsState.status === 'renewing') void document.fonts.ready.then(() => setAnalysis(analyticsState));
+  }, [analyticsState]);
   const [revision, setRevision] = useState(0);
   const [settingsRevision, setSettingsRevision] = useState(0);
   const [driver] = useState(() => {
@@ -857,7 +861,7 @@ export function StoryWorkspace({
               />
             )}
           />
-          <Route path="inbox" element={<OperatorInboxView messageApi={driver.apis.message} />} />
+          <Route path="inbox" element={<OperatorInboxView recurringWorkspace={subjects || undefined} messageApi={driver.apis.message} />} />
           <Route
             path="settings"
             element={(

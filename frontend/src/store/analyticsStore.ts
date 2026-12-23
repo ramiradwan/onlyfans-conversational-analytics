@@ -13,8 +13,9 @@ import {
   type AnalyticsReadModel,
   type AnalyticsReadState,
 } from '../analytics';
+import { ResultRead } from './resultRead';
 import { FindingsClientError } from '../analytics/findingsClient';
-import { analyticsDeadline } from '../services/startupReadiness';
+import { resultVersion, onResultsRemoved, readiness, recheck, subscribeReadiness } from '../services/startupReadiness';
 
 
 interface AnalyticsStoreActions {
@@ -28,7 +29,9 @@ interface AnalyticsStoreActions {
 export interface AnalyticsStoreState {
   state: AnalyticsReadState;
   publication: FindingsPublication | null;
-  publicationStatus: 'pending' | 'unavailable' | 'available';
+  publicationFailed?: boolean;
+  /** A report that was open before a removal is renewed. Its fans can still be read. */
+  publicationStatus: 'pending' | 'renewing' | 'unavailable' | 'available';
   dateRange: AnalyticsDateRange;
   actions: AnalyticsStoreActions;
 }
@@ -78,12 +81,16 @@ export function createAnalyticsStore(
   let publicationScope = '';
   let publicationSequence = 0;
   let metricsReady = false;
-  let initialFindingsRetry = true;
+  const metrics = new ResultRead();
+  const reports = new ResultRead('findings');
   let unsubscribe: (() => void) | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInvalidation = false;
+  const waiting = (store: 'analytics' | 'findings' = 'analytics') => {
+    const state = readiness()?.[store];
+    return state === 'starting' || state === 'unavailable';
+  };
   let pendingDelay = 1000;
-  let retryCount = 0;
   let sourceKey = '';
   const currentSourceKey = () => {
     const value = source.getState();
@@ -97,25 +104,6 @@ export function createAnalyticsStore(
   return createStore<AnalyticsStoreState>((set, get) => {
     let reportRead: AbortController | null = null;
     let reportPending = false;
-    let reportFailed = false;
-    let waitingForMetrics = false;
-    let reportTimer: ReturnType<typeof setTimeout> | null = null;
-    let reportDelay = 2000;
-    function cancelReportTimer() {
-      if (reportTimer !== null) clearTimeout(reportTimer);
-      reportTimer = null;
-    }
-    const takeInitialFindingsRetry = () => {
-      if (!active || !publicationScope || !metricsReady || !initialFindingsRetry || reportRead) return false;
-      initialFindingsRetry = false;
-      return !get().publication;
-    };
-
-    function settleInitialFailure() {
-      if (!waitingForMetrics || activeRequest || refreshTimer !== null) return;
-      waitingForMetrics = false;
-      set({ publication: null, publicationStatus: 'unavailable' });
-    }
 
     const invalidate = () => {
       requestSequence += 1;
@@ -123,60 +111,10 @@ export function createAnalyticsStore(
       activeRequest = null;
     };
 
-    const handleError = (
-      error: unknown,
-      sequence: number,
-      priorData: AnalyticsReadModel | null,
-      priorStatus: AnalyticsFrameStatus | null,
-      allowPriorFrame: boolean,
-    ) => {
-      if (
-        (error instanceof DOMException && error.name === 'AbortError') ||
-        !active ||
-        sequence !== requestSequence
-      ) return;
-
-      const message =
-        error instanceof AnalyticsContractError
-          ? 'We couldn’t open these results. Try again.'
-          : error instanceof AnalyticsClientError ? error.message : 'Check your connection and try again.';
-      if (error instanceof AnalyticsClientError) {
-        if (error.status === 401 || error.status === 403) {
-          set({ state: { status: 'error', data: null, isRefreshing: false, message, previousStatus: null } });
-          return;
-        }
-        if (error.status === 404 || (error.status === 503 && error.availability === 'unavailable')) {
-          set({ state: { status: 'unavailable', data: null, isRefreshing: false, message } });
-          return;
-        }
-        if (error.status === 503 && error.availability === 'building') {
-          set({
-            state: {
-              status: 'building',
-              data: allowPriorFrame ? priorData : null,
-              isRefreshing: false,
-              message,
-              previousStatus: allowPriorFrame ? priorStatus : null,
-            },
-          });
-          return;
-        }
-      }
-      set({
-        state: {
-          status: 'error',
-          data: allowPriorFrame ? priorData : null,
-          isRefreshing: false,
-          message,
-          previousStatus: allowPriorFrame ? priorStatus : null,
-        },
-      });
-    };
-
     const scheduleRefresh = (delay = 1000) => {
       pendingDelay = pendingInvalidation ? Math.min(pendingDelay, delay) : delay;
       pendingInvalidation = true;
-      if (!active || activeRequest || refreshTimer !== null) return;
+      if (!active || activeRequest || refreshTimer !== null || waiting()) return;
       refreshTimer = setTimeout(() => {
         refreshTimer = null;
         pendingInvalidation = false;
@@ -196,27 +134,19 @@ export function createAnalyticsStore(
       activeRequest = controller;
       const sequence = requestSequence;
 
-      if (!allowPriorFrame) {
-        set({ state: loadingState() });
-      } else {
-        set({
-          state: {
-            status: priorStatus,
-            data: priorData,
-            isRefreshing: true,
-            message:
-              priorStatus === 'baseline'
-                ? 'These results are early estimates.'
-                : null,
-          },
-        });
+      const version = resultVersion('metrics');
+      const current = () => active && sequence === requestSequence && version === resultVersion('metrics') && !waiting();
+      if (!metrics.retrying) {
+        if (allowPriorFrame) set({ state: { status: priorStatus, data: priorData, isRefreshing: true,
+          message: priorStatus === 'baseline' ? 'These results are early estimates.' : null } });
+        else if (state.status !== 'renewing') set({ state: loadingState() });
       }
-
       try {
-        const update = await fetchUpdate({ range: dateRange, signal: controller.signal });
-        if (!active || sequence !== requestSequence || (pendingInvalidation && source.getState().session?.binding)) return;
+        const update = await metrics.run(controller, () => fetchUpdate({ range: dateRange, signal: controller.signal }));
+        if (!current() || (priorData && pendingInvalidation && (pendingDelay === 0 || source.getState().session?.binding))) return;
         const model = adaptAnalyticsReadModel(update);
         const status = classifyAnalyticsModel(model);
+        metrics.reset();
         metricsReady = true;
         set({
           state: {
@@ -226,15 +156,26 @@ export function createAnalyticsStore(
             message: status === 'baseline' ? 'These results are early estimates.' : null,
           },
         });
-        if (takeInitialFindingsRetry()) void refreshFindings();
       } catch (error) {
-        handleError(error, sequence, priorData, priorStatus, allowPriorFrame);
+        if (!current()) return;
+        const client = error instanceof AnalyticsClientError ? error : null;
+        const message = error instanceof AnalyticsContractError ? 'We couldn’t open these results. Try again.'
+          : client?.message ?? 'The app keeps trying.';
+        const denied = client?.status === 401 || client?.status === 403;
+        const show = () => set({ state: { status: 'error', data: denied ? null : priorData,
+          previousStatus: denied ? null : priorStatus, isRefreshing: false, message } });
+        if (client?.status === 404) {
+          metrics.reset();
+          set({ state: { status: 'unavailable', data: null, isRefreshing: false, message } });
+        } else if (!metrics.failed(error, refresh, priorData ? undefined : show)) show();
+        else if (priorData && client?.availability === 'building') set({ state: { status: 'building', data: priorData,
+          previousStatus: priorStatus, isRefreshing: false, message } });
+        else if (priorData && priorStatus) set({ state: { status: priorStatus, data: priorData,
+          isRefreshing: false, message: state.message } });
       } finally {
         if (sequence === requestSequence) {
           activeRequest = null;
           if (pendingInvalidation) scheduleRefresh(pendingDelay);
-          else if (get().state.status === 'building' && retryCount < 5) scheduleRefresh(2000 * 2 ** retryCount++);
-          else settleInitialFailure();
         }
       }
     };
@@ -242,61 +183,41 @@ export function createAnalyticsStore(
     const refreshFindings = async () => {
       const account = source.getState().creatorAccountId;
       if (!active || !account || !publicationScope) return;
-      cancelReportTimer();
-      reportPending = reportFailed = false;
-      waitingForMetrics = false;
+      reportPending = false;
       reportRead?.abort();
-      const controller = new AbortController();
-      reportRead = controller;
-      const cancelDeadline = analyticsDeadline(() => controller.abort());
+      const controller = reportRead = new AbortController();
+      const version = resultVersion('findings');
+      const current = () => reportRead === controller && version === resultVersion('findings') && !waiting('findings');
+      const unavailable = (publicationFailed = false) => set({ publication: null, publicationStatus: 'unavailable', publicationFailed });
       try {
-        const publication = await (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal);
-        if (reportRead !== controller || reportPending) return;
-        controller.signal.throwIfAborted();
-        initialFindingsRetry = false;
-        if (!publication) {
-          set({ publication: null, publicationStatus: 'unavailable' });
-        } else {
-          const previous = get().publication;
-          if (!previous || !samePublication(publication, previous)) set({ publication, publicationStatus: 'available' });
-        }
+        const publication = await reports.run(controller, () =>
+          (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal));
+        const previous = get().publication;
+        if (!current() || (reportPending && previous)) return;
+        reports.reset();
+        if (!publication) unavailable();
+        else if (!previous || !samePublication(publication, previous)) set({ publication, publicationStatus: 'available', publicationFailed: false });
       } catch (error) {
-        if (reportRead === controller) {
-          reportFailed = true;
-          const building = error instanceof FindingsClientError && error.state === 'building';
-          waitingForMetrics = initialFindingsRetry && !metricsReady && !building;
-          const retrying = building || initialFindingsRetry || reportPending;
-          set({ publication: null, publicationStatus: retrying ? 'pending' : 'unavailable' });
-        }
+        if (!current()) return;
+        // A shown report stays through every other wait. A fan's report has its own time.
+        if (get().publication && error instanceof FindingsClientError && error.expired) return recheck('findings', 'starting');
+        if (!reports.failed(error, refreshFindings, !get().publication ? () => unavailable(true) : undefined)
+          && (!get().publication || error instanceof FindingsClientError && error.state === 'unavailable')) unavailable();
       } finally {
-        cancelDeadline();
         if (reportRead === controller) {
           reportRead = null;
-          const retry = takeInitialFindingsRetry();
-          const waiting = get().publicationStatus === 'pending';
-          if (!waiting) reportDelay = 2000;
-          if (reportPending || retry) void refreshFindings();
-          else if (waitingForMetrics) settleInitialFailure();
-          else if (waiting && active && publicationScope) {
-            reportTimer = setTimeout(() => {
-              reportDelay = Math.min(30000, reportDelay * 2);
-              void refreshFindings();
-            }, reportDelay);
-          }
+          if (reportPending && !waiting('findings')) void refreshFindings();
         }
       }
     };
 
     const stopPublications = (keepPublication = false) => {
-      cancelReportTimer();
-      reportDelay = 2000;
-      reportPending = false;
+      reportPending = keepPublication && (reportPending || Boolean(reportRead) || reports.retrying);
+      reports.reset();
       reportRead?.abort();
       reportRead = null;
-      metricsReady = false;
-      waitingForMetrics = false;
-      initialFindingsRetry = true;
-      if (!keepPublication) set({ publication: null, publicationStatus: 'pending' });
+      metricsReady &&= keepPublication;
+      if (!keepPublication) set({ publication: null, publicationStatus: 'pending', publicationFailed: false });
       publicationSequence += 1;
       closePublications?.();
       closePublications = null;
@@ -306,8 +227,10 @@ export function createAnalyticsStore(
     let heldScope = '';
     let revision: number | undefined;
     let awaitingSnapshot = false;
+    let resumeMetrics = false;
     let frameAccount = source.getState().creatorAccountId;
     const stopMetrics = () => {
+      metrics.reset();
       if (refreshTimer !== null) clearTimeout(refreshTimer);
       refreshTimer = null;
       pendingInvalidation = false;
@@ -317,7 +240,7 @@ export function createAnalyticsStore(
     };
     const reconcilePublications = () => {
       const value = source.getState();
-      const owner = JSON.stringify([value.creatorAccountId, value.session?.binding ? value.bindingRevision : value.session?.bridge_session_id]);
+      const owner = JSON.stringify([value.creatorAccountId, value.session?.binding, value.session?.bridge_session_id]);
       const realtime = value.connection === 'connected' && value.readModelState === 'realtime';
       const changedAccount = frameAccount !== value.creatorAccountId;
       frameAccount = value.creatorAccountId;
@@ -329,6 +252,7 @@ export function createAnalyticsStore(
       const grace = value.reconnectGrace && !changedAccount && !value.protocolError?.fatal;
       if (grace && publicationScope) {
         heldScope = publicationScope;
+        resumeMetrics = pendingInvalidation || Boolean(activeRequest) || metrics.retrying;
         awaitingSnapshot = true;
         stopPublications(true);
         stopMetrics();
@@ -339,20 +263,24 @@ export function createAnalyticsStore(
       const previousRevision = revision;
       if (realtime) revision = value.projection.canonical_revision;
       if (!heldScope && scope === publicationScope) return;
-      const resuming = realtime && scope === heldScope && previousRevision === revision;
+      const resuming = realtime && scope === heldScope && (Boolean(value.publications) || previousRevision === revision);
       const previous = publicationScope || heldScope;
       heldScope = '';
       stopPublications(resuming);
       if (previous) {
         stopMetrics();
-        if (!resuming) set({ state: loadingState() });
+        if (!resuming && !(get().state.status === 'renewing' && scope === previous)) set({ state: loadingState() });
       }
       if (!scope) return;
+      const returning = resuming && value.publications;
+      if (returning) {
+        sourceKey = currentSourceKey();
+        if (resumeMetrics || !get().state.data) scheduleRefresh(0);
+      }
       publicationScope = scope;
       const sequence = publicationSequence;
       const readPublication = () => {
         if (!active || sequence !== publicationSequence) return;
-        retryCount = 0;
         // A commit notification supersedes the delayed safety read. Coalesce
         // events during a read into exactly one following authoritative read.
         if (refreshTimer !== null) clearTimeout(refreshTimer);
@@ -361,7 +289,7 @@ export function createAnalyticsStore(
       };
       const readReport = () => {
         if (!active || sequence !== publicationSequence) return;
-        if (reportRead) reportPending = true;
+        if (reportRead || waiting('findings')) reportPending = true;
         else void refreshFindings();
       };
       let last = value.publications;
@@ -370,11 +298,10 @@ export function createAnalyticsStore(
         if (!heads || last === heads) return;
         const previous = last;
         last = heads;
-        if (previous?.metrics !== heads.metrics || (!activeRequest && get().state.status === 'error')) readPublication();
-        if (previous && previous.findings !== heads.findings) set({ publication: null, publicationStatus: 'pending' });
-        if (previous?.findings !== heads.findings || reportFailed) readReport();
+        if (previous?.metrics !== heads.metrics) readPublication();
+        if (previous?.findings !== heads.findings) readReport();
       });
-      readReport();
+      if (!returning || reportPending || !get().publication) readReport();
     };
 
     const actions: AnalyticsStoreActions = {
@@ -382,15 +309,43 @@ export function createAnalyticsStore(
         if (active) return;
         active = true;
         sourceKey = currentSourceKey();
-        unsubscribe = source.subscribe(() => {
+        const stopRemoval = onResultsRemoved('metrics', () => {
+          metrics.reset();
+          if (get().state.data) {
+            // Let the first read settle before draining its queued notification.
+            if (metricsReady) invalidate();
+            set({ state: { status: 'renewing', data: null, isRefreshing: false, message: null } });
+          }
+          if (refreshTimer !== null) clearTimeout(refreshTimer);
+          refreshTimer = null;
+          if (readiness()) scheduleRefresh(0);
+        });
+        const stopFindings = onResultsRemoved('findings', () => {
+          reports.reset();
+          if (get().publication) {
+            reportRead?.abort();
+            reportRead = null;
+          }
+          reportPending = true;
+          const publicationStatus = get().publication || get().publicationStatus === 'renewing' ? 'renewing' : 'pending';
+          set({ publication: null, publicationStatus, publicationFailed: false });
+        });
+        const stopReadiness = subscribeReadiness(() => {
+          if (readiness()?.analytics === 'ready' && pendingInvalidation) scheduleRefresh(0);
+          // Let the same system frame update its publication markers first.
+          if (readiness()?.findings === 'ready' && reportPending && !reportRead) queueMicrotask(() => {
+            if (reportPending && !reportRead && active && !waiting('findings')) void refreshFindings();
+          });
+        });
+        const stopSource = source.subscribe(() => {
           reconcilePublications();
           const next = awaitingSnapshot ? '' : currentSourceKey();
           if (!next) { sourceKey = ''; return; }
           if (next === sourceKey) return;
           sourceKey = next;
-          retryCount = 0;
-          scheduleRefresh();
+          scheduleRefresh(get().state.status === 'renewing' ? 0 : 1000);
         });
+        unsubscribe = () => { stopSource(); stopReadiness(); stopRemoval(); stopFindings(); };
         reconcilePublications();
         set({ state: loadingState() });
         await refresh();
@@ -402,13 +357,7 @@ export function createAnalyticsStore(
         awaitingSnapshot = false;
         unsubscribe?.(); unsubscribe = null;
         stopPublications();
-        if (refreshTimer !== null) clearTimeout(refreshTimer);
-        refreshTimer = null;
-        pendingInvalidation = false;
-        pendingDelay = 1000;
-        retryCount = 0;
-        sourceKey = '';
-        invalidate();
+        stopMetrics();
         set({ state: loadingState() });
       },
       refresh, refreshFindings,
@@ -426,6 +375,7 @@ export function createAnalyticsStore(
           });
           return;
         }
+        metrics.reset();
         set({ dateRange });
         await refresh();
       },
@@ -446,6 +396,7 @@ export function useAnalyticsStore<T>(selector: (state: AnalyticsStoreState) => T
   return useStore(analyticsStore, selector);
 }
 export const analyticsStoreActions = analyticsStore.getState().actions;
+export const awaitsPublication = ({ publicationStatus }: AnalyticsStoreState) => ['pending', 'renewing'].includes(publicationStatus);
 
 export function setAnalyticsStoryState(state: AnalyticsReadState): () => void {
   if (!import.meta.env.DEV) return () => undefined;

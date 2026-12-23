@@ -76,7 +76,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     503: { code: 'analytics_unavailable', message: 'Analytics are unavailable right now.' },
   };
   const fallback = status === null
-    ? { code: 'analytics_http_error', message: 'Check your connection and try again.' }
+    ? { code: 'analytics_http_error', message: 'The app keeps trying.' }
     : defaults[status];
   return new AnalyticsClientError({
     status: status ?? undefined,
@@ -108,7 +108,7 @@ export async function fetchAnalyticsUpdate(
   let response: Response;
   try {
     response = await readStoreData('analytics', request, buildAnalyticsUrl(options.baseUrl ?? '', options.range), {
-      credentials: 'same-origin',
+      credentials: 'same-origin', cache: 'no-store',
       headers: { Accept: 'application/json' },
       method: 'GET',
       signal: options.signal,

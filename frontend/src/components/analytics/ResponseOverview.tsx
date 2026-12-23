@@ -9,6 +9,8 @@ import {
 } from '../../analytics';
 import { componentTokens, layoutTokens } from '../../theme';
 import { barArrival } from '../../theme/presentationMotion';
+import { ResultSlot } from '../ui/ResultSlot';
+import { TrackShape, ValueShape } from '../ui/Skeletons';
 
 const UNAVAILABLE = '—';
 
@@ -57,20 +59,20 @@ const MetricSupport = styled('span')(({ theme }) => ({
 }));
 
 export interface ResponseOverviewProps {
-  metrics: AnalyticsResponseMetrics;
+  metrics: AnalyticsResponseMetrics | null;
 }
 
 export function ResponseOverview({ metrics }: ResponseOverviewProps) {
-  const replyTime = metrics.averageHandlingMinutes === null
+  const replyTime = metrics?.averageHandlingMinutes == null
     ? null
     : formatMinutesParts(metrics.averageHandlingMinutes);
-  const coveragePercent = metrics.responseCoverage === null
+  const coveragePercent = metrics?.responseCoverage == null
     ? null
     : formatRatioPercentParts(metrics.responseCoverage);
-  const coverageSupport = metrics.responseCoverage === null
+  const coverageSupport = metrics?.responseCoverage == null
     ? null
     : `${formatCount(metrics.respondedCount)} of ${formatCount(metrics.responseOpportunityCount)} messages`;
-  const turns = metrics.turns === null ? UNAVAILABLE : formatDecimal(metrics.turns, 0);
+  const turns = metrics?.turns == null ? UNAVAILABLE : formatDecimal(metrics.turns, 0);
 
   return (
     <Box data-visual="reply-metrics" sx={{ display: 'flex', flex: 1, minHeight: 0 }}>
@@ -79,18 +81,19 @@ export function ResponseOverview({ metrics }: ResponseOverviewProps) {
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Average reply time
           </Typography>
-          <MetricValue data-visual="reply-metric-value">
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
             <NumberParts parts={replyTime} />
-          </MetricValue>
+          </ResultSlot></MetricValue>
         </Metric>
         <Metric>
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Messages you replied to
           </Typography>
-          <MetricValue data-visual="reply-metric-value">
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
             <NumberParts parts={coveragePercent} />
-          </MetricValue>
-          {metrics.responseCoverage !== null && (
+          </ResultSlot></MetricValue>
+          <ResultSlot empty={!metrics} placeholder={<Box sx={{ pt: 1 }}><TrackShape height={componentTokens.analytics.coverageHeight} /></Box>}>
+          {metrics?.responseCoverage != null && (
             <Box aria-hidden="true" data-visual="reply-coverage-track" sx={{
               bgcolor: 'surface.subtle', borderRadius: `${layoutTokens.radius.pill}px`,
               height: componentTokens.analytics.coverageHeight, overflow: 'hidden', mt: 1, mb: 0.5,
@@ -99,15 +102,16 @@ export function ResponseOverview({ metrics }: ResponseOverviewProps) {
                 style={{ width: `${Math.min(1, Math.max(0, metrics.responseCoverage)) * 100}%` }} />
             </Box>
           )}
-          {coverageSupport && <MetricSupport>{coverageSupport}</MetricSupport>}
+          {coverageSupport && <MetricSupport sx={{ display: 'block' }}>{coverageSupport}</MetricSupport>}
+          </ResultSlot>
         </Metric>
         <Metric>
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Turns per conversation
           </Typography>
-          <MetricValue data-visual="reply-metric-value">
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
             {turns}
-          </MetricValue>
+          </ResultSlot></MetricValue>
         </Metric>
       </Metrics>
     </Box>

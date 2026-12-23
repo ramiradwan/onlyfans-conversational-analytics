@@ -1,4 +1,4 @@
-import { acceptReadiness, checkConnectionReadiness, currentBinding, readiness, subscribeReadiness, verifyBinding } from './startupReadiness';
+import { onResultsRemoved, acceptReadiness, checkConnectionReadiness, currentBinding, readiness, subscribeReadiness, verifyBinding } from './startupReadiness';
 import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
@@ -165,7 +165,13 @@ export class BridgeWebSocketService {
   private stream(): { readers: Set<(sample: ReportSample) => void>; watch?: string; sample?: ReportSample } {
     return { readers: new Set() };
   }
-  watchReport(receive: (sample: ReportSample) => void) { return this.subscribeProgress('report', receive); }
+  watchReport(receive: (sample: ReportSample) => void) {
+    const stop = onResultsRemoved('findings', () => {
+      this.streams.report.watch = this.streams.report.sample = undefined;
+    });
+    const close = this.subscribeProgress('report', receive);
+    return () => { stop(); close(); };
+  }
   refreshReport() { if (this.streams.report.readers.size) this.syncProgress('report'); }
   refreshModel() { if (this.streams.model.readers.size) this.syncProgress('model'); }
   watchModel(receive: (sample: ReportSample) => void) { return this.subscribeProgress('model', receive); }
@@ -182,6 +188,7 @@ export class BridgeWebSocketService {
     const stream = this.streams[key];
     stream.watch = stream.sample = undefined;
     const session = this.store.getState().session;
+    if (key === 'report' && readiness()?.findings === 'starting') return;
     if (!session?.binding || this.socket?.readyState !== OPEN) return;
     const { connection_id, bridge_session_id, creator_account_id } = session;
     const id = defaultIdFactory();
@@ -397,7 +404,7 @@ export class BridgeWebSocketService {
         this.store.setAgent(message.payload);
         return;
       case 'system.state':
-        if (message.payload.startup && acceptReadiness(message.payload.startup)
+        if (message.payload.startup && acceptReadiness(message.payload.startup, message.payload.publications)
           && message.payload.startup.inbox !== 'ready') this.arm(this.socket, 10000);
         this.store.setSystem(message.payload);
         return;
@@ -484,7 +491,7 @@ export class BridgeWebSocketService {
       && !state.protocolError?.fatal));
     const quiet = Boolean(startup && (startup.inbox !== 'ready' || state.viewRevision === null));
     this.store.setConnection(quiet ? 'connecting' : 'reconnecting');
-    if (startup) checkConnectionReadiness();
+    if (startup) checkConnectionReadiness(state.publications);
     else this.scheduleReconnect();
   }
 

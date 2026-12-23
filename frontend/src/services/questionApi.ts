@@ -1,4 +1,4 @@
-import { analyticsDeadline, readStoreData, scoped } from './startupReadiness';
+import { analyticsDeadline, readStoreData, scoped, type Store } from './startupReadiness';
 import {
   evidenceContextRequest, parseEvidenceContext, type EvidenceContextRequest, type EvidenceContext,
   parseQuestionResult, parseSourceEvidence, questionCatalog, evidenceReference, questionPlan,
@@ -50,6 +50,8 @@ export interface QuestionApi {
 interface Options {
   fetcher?: typeof fetch;
   csrf?: () => string | null;
+  /** A quote of the saved report waits for that report, not for the Summary. */
+  store?: Store;
 }
 async function boundedJson(response: Response): Promise<unknown> {
   if (!response.body) throw new QuestionContractError();
@@ -86,7 +88,9 @@ function httpError(status: number, value: unknown, method: string, path: string)
     return new QuestionApiError('stale', 'These results or source messages are no longer available. Run the question again.', true,
       !invalidated && status === 404 && path === '/evidence');
   }
-  if (availability === 'building') return new QuestionApiError('building', 'Your latest messages are being analyzed. Try again shortly.');
+  if (status === 503 && (availability === 'building' || detail === 'starting' || code === 'starting')) {
+    return new QuestionApiError('building', 'We couldn’t answer this question.');
+  }
   if (code === 'analytics_question_limit_exceeded') {
     if (method === 'POST' && path === '/evidence') return new QuoteTimeoutError();
     return new QuestionApiError('unavailable', method === 'POST' && !path
@@ -101,6 +105,7 @@ function httpError(status: number, value: unknown, method: string, path: string)
 export function createQuestionApi(options: Options = {}): QuestionApi {
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
   const csrf = options.csrf ?? (() => document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? null);
+  const store = options.store ?? 'analytics';
   async function request(method: string, path = '', body?: unknown, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (method !== 'GET') {
@@ -113,9 +118,11 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
     const abort = () => controller.abort();
     if (signal?.aborted) controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
-    const cancelDeadline = analyticsDeadline(abort, method !== 'DELETE');
+    const cancelDeadline = analyticsDeadline(abort, method === 'DELETE' ? null : store);
     try {
-      const read = method === 'DELETE' ? scoped(fetcher) : readStoreData.bind(null, 'analytics', fetcher);
+      // The question store owns the bounded retry for an answer.
+      const read = method === 'DELETE' || (method === 'POST' && !path) ? scoped(fetcher) : (url: string, init: RequestInit) =>
+        readStoreData(store, fetcher, url, init);
       const response = await read(`/api/v1/insights/questions${path}`, {
         method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal,

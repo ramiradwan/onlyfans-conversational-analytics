@@ -57,6 +57,6 @@ export function samePublication(actual: FindingsPublication, expected: FindingsP
     && actual.cut_at === expected.cut_at && actual.schema_version === expected.schema_version;
 }
 
-export function reportPin(report: FindingsPublication) {
+export function reportPin(report: Pick<FindingsPublication, 'publication_id'>) {
   return { request_version: 'analytics-findings-request.v1' as const, expected_publication_id: report.publication_id };
 }

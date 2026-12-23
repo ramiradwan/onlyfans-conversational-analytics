@@ -8,7 +8,7 @@ A task result can change a report without changing a conversation. The existing 
 
 The canonical transaction records the affected scope and advances the change revision. A separate safety revision invalidates unsafe reads even if maintenance stops. The queue tracks execution work independently of report maintenance. The report writer replaces affected rows and records a cut in one analytics transaction. Only then can it acknowledge captured changes. Concurrent replacements remain outstanding. If the store identity changes, the account needs reconstruction.
 
-The browser reads `/api/v1/insights/findings/publication` and uses the returned publication ID for findings, literals, recurring mentions and evidence. A change event only prompts an authenticated read. Until a complete, eligible report is available, the client cannot substitute a graph result or another account's report. See [ADR 0057](../adr/0057-optional-local-nlp-contracts.md) for admission, retention and recovery.
+The browser reads `/api/v1/insights/findings/publication` and uses the returned publication ID for findings, literals, recurring mentions and evidence. The subjects of one fan come from the current publication and name it in the response. A change event only prompts an authenticated read. Until a complete, eligible report is available, the client cannot substitute a graph result or another account's report. See [ADR 0057](../adr/0057-optional-local-nlp-contracts.md) for admission, retention and recovery.
 
 ## Source reads and change detection
 

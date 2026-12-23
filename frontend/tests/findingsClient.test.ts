@@ -82,6 +82,16 @@ describe('findings client', () => {
     await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toMatchObject({ state, message });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+  it.each([
+    ['report_waiting_for_capture', 'error', 'We couldn’t open the saved results.'],
+    ['report_expired', 'error', 'We couldn’t open the saved results.'],
+    ['analytics_projection_unavailable', 'unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.'],
+  ])('repeats %s only when the answer marks it as passing', async (code, state, message) => {
+    for (const retryable of [true, false, undefined]) {
+      const fetcher = vi.fn().mockResolvedValue(Response.json({ detail: { code, retryable } }, { status: 503 }));
+      await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toMatchObject({ state, message, retryable: retryable === true });
+    }
+  });
   it('rejects an unsupported legacy result without turning its counts into saved evidence', async () => {
     const fetcher = vi.fn().mockResolvedValue(Response.json({ schema_version: 'legacy', checked: 27, total: 100 }));
     await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toThrow(/couldn’t open/);

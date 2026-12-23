@@ -172,6 +172,11 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
 
         return moved_forward(before, after)
 
+    def request_rebuild(account_id):
+        from app.analytics.runtime import request_rebuild_from_worker
+
+        request_rebuild_from_worker(account_id, loop)
+
     maintenance = RetentionMaintenance(
         transport_manager.canonical_database,
         managed_recovery_roots=_default_recovery_roots(),
@@ -186,6 +191,7 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
         operations,
         project_committed=project_committed,
         reconcile_findings=reconcile_findings,
+        request_rebuild=request_rebuild,
     )
 
     # Startup does not become ready until current expiry obligations have been

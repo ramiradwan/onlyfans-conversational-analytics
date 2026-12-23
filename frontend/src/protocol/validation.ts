@@ -40,6 +40,12 @@ export function object(
   };
 }
 
+export function values(validator: Validator): Validator {
+  return (value, path) => {
+    for (const [key, item] of Object.entries(record(value, path))) validator(item, `${path}.${key}`);
+  };
+}
+
 export const nonEmptyString: Validator = (value, path) => {
   if (typeof value !== 'string' || value.length === 0) {
     throw new ProtocolValidationError(path, 'expected non-empty string');

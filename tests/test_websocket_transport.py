@@ -5,6 +5,7 @@ import hashlib
 import json
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -884,7 +885,10 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
     from app.core.readiness import readiness_changed
     from app import main
 
-    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    repositories = create_canonical_repositories("memory")
+    # Another test's removals count in the shared store.
+    monkeypatch.setattr(main.canonical_store, "value", repositories.history)
+    manager = InMemoryTransportManager(repositories)
     events = []
     socket = RecordingWebSocket("ready", events)
     binding = await manager.bind_bridge(
@@ -906,7 +910,9 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
         await manager.watch_startup(binding, main.store_readiness)
         async def expect(inbox, analytics):
             state = await next_frame("system.state")
-            assert state["startup"] == dict(binding=binding.marker, inbox=inbox, analytics=analytics)
+            # Without a rebuild, the report and the Summary share one state.
+            assert state["startup"] == dict(binding=binding.marker, inbox=inbox, findings=analytics,
+                                            analytics=analytics, removals=0)
         await expect("starting", "ready")
         fenced = False
         readiness_changed()
@@ -925,8 +931,49 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
         readiness_changed()
         await expect("ready", "ready")
         await next_frame("state.snapshot")
+        # Another sender repeats the watcher's state. Only the watcher reports a change.
+        main.analytics_source.failed = True
         await manager.send_bridge(socket, "system.state", manager.system_state_payload(DEV_ACCOUNT_ID))
         await expect("ready", "ready")
+        readiness_changed()
+        await expect("ready", "unavailable")
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_answer_is_asked_again_without_another_change(tmp_path):
+    from types import SimpleNamespace
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    socket = RecordingWebSocket("ready", [])
+    binding = await manager.bind_bridge(
+        socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready"])
+    binding.marker = "boot.scope"
+    loop, again, waits, samples = asyncio.get_running_loop(), asyncio.Event(), [], []
+    heads = dict(metrics="1", findings="1")
+
+    async def read(account, last):
+        waits.append(last.pop("wait", None))
+        # The first two reads come from the baseline and from the start of the watcher.
+        if len(waits) < 5:
+            # The even reads repeat the yes of the read before.
+            last.update(ready=(len(waits) + 1) // 2, wait=.01)
+        return dict(inbox="starting", findings="ready", analytics="ready")
+
+    def sample(known):
+        samples.append((len(waits), known))
+        if len(samples) == 3:
+            loop.call_soon_threadsafe(again.set)
+        return heads
+
+    socket.state = SimpleNamespace(publication_path=tmp_path / "analytics.sqlite3", publication_reader=sample)
+    try:
+        await manager.watch_startup(binding, read)
+        await asyncio.wait_for(again.wait(), TEST_WAIT_SECONDS)
+        assert waits == [None, .01, .01, .01, .01]
+        assert samples == [(1, None), (3, heads), (5, heads)]
     finally:
         await manager.disconnect_bridge(binding.connection_id)
 
@@ -1303,7 +1350,7 @@ async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
     socket.state.publication_reader = sample
     socket.state.publication_path = db.path
     try:
-        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
+        await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready")))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
         assert delivered[:2] == [None, heads]
@@ -1426,7 +1473,7 @@ async def test_model_progress_follows_stage_and_repairs_without_a_second_command
         return dict(status="current", value=dict(state=stage))
     try:
         binding.model = ProgressStream(read, frames.put, clock=lambda: tick)
-        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
+        await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready")))
         assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["value"]["state"] == "running"
         for _ in range(1000):
             readiness_changed()
@@ -1480,7 +1527,7 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
     socket.state.storage_reader = sample
     socket.state.publication_path = db.path
     try:
-        await manager.watch_startup(binding, lambda _: dict(inbox="ready", analytics="ready"))
+        await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="ready", findings="ready", analytics="ready")))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
         assert delivered[:2] == [None, heads]
@@ -1540,7 +1587,8 @@ async def test_disconnect_during_report_expiry_wake(tmp_path):
                               marker="boot.scope", model=None, report=None)
     manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda _: {})
     before = set(readiness_listeners)
-    await InMemoryTransportManager.watch_startup(manager, binding, lambda _: dict(analytics="ready", inbox="pending"))
+    await InMemoryTransportManager.watch_startup(
+        manager, binding, AsyncMock(return_value=dict(inbox="pending", findings="ready", analytics="ready")))
     # Cancel as the initial wake completes, before the next expiry.
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -1618,7 +1666,8 @@ async def test_pairing_commit_does_not_queue_behind_another_settings_repair(tmp_
     held = asyncio.Event()
     release = asyncio.Event()
     try:
-        await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="starting"))
+        await manager.watch_startup(
+            binding, AsyncMock(return_value=dict(inbox="starting", findings="starting", analytics="starting")))
         publish = binding.refresh_system
 
         async def slow(force):
@@ -1690,12 +1739,16 @@ def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
         calls.append("policy")
         return SimpleNamespace(identity=actor)
 
+    def sample(*args, **options):
+        calls.append("read")
+        return dict(heads)
+
     monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=SimpleNamespace(
         read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", policy)
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
     monkeypatch.setattr(dependencies, "require_analytics_account", lambda _: None)
-    monkeypatch.setattr(source, lambda *args, **kwargs: calls.append("read") or dict(heads))
+    monkeypatch.setattr(source, sample)
     transport_ws._guard_pairing_reader(socket, binding)
     read = getattr(socket.state, reader)
     known = read()

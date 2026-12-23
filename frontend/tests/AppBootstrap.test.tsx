@@ -38,7 +38,7 @@ const expire = (socket: WebSocketLike) => act(() => {
 
 function mockTransport() {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/v1/startup/readiness'
-    ? Response.json({ inbox: 'ready', analytics: 'ready' }) : new Response(null, { status: 404 })));
+    ? Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }) : new Response(null, { status: 404 })));
   const socket: WebSocketLike = {
     readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null,
     send: vi.fn(), close: vi.fn(),

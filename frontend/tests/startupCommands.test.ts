@@ -33,7 +33,7 @@ let stop: () => void;
 beforeEach(async () => {
   vi.useFakeTimers();
   state = 'starting';
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: state, analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: state, findings: 'ready', analytics: 'ready' })));
   stop = startReadiness(vi.fn());
   await advance();
 });

@@ -156,10 +156,12 @@ def allows_publication(db, account, identity, proof, current):
 
 def check_published_cut(db, account, revision, cut, *, conversation=None, budget=None, membership=None,
                         exact_evidence=False):
-    """Match the captured store and check removals since the publication."""
+    """Match the captured store and check removals since the publication, for the account or the given conversations."""
     from app.analytics.errors import ProjectionUnavailable
     from app.analytics.opaque_refs import conversation_ref
 
+    if isinstance(conversation, str):
+        conversation = {conversation}
     state = _publication_state(db, account, check_head=True)
     if state is None:
         raise ProjectionUnavailable(availability="building")
@@ -180,7 +182,7 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
                 WHERE creator_account_id=? AND deletion_revision>?""", (account, cut[9])):
             if budget:
                 budget.consume()
-            if kind == "account" or (kind == "conversation" and conversation_ref(account, key) == conversation):
+            if kind == "account" or (kind == "conversation" and conversation_ref(account, key) in conversation):
                 raise ProjectionUnavailable(availability="building")
             if kind == "participant":
                 for (chat,) in db.execute("""SELECT chat_id FROM participant_deletion_chat_scopes
@@ -188,7 +190,7 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
                                           (account, key)):
                     if budget:
                         budget.consume()
-                    if conversation_ref(account, chat) == conversation:
+                    if conversation_ref(account, chat) in conversation:
                         raise ProjectionUnavailable(availability="building")
     # A conversation stamp survives purging its last message.
     for scope, key in db.execute("""SELECT DISTINCT scope,scope_key FROM canonical_change_record
@@ -197,7 +199,7 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
             budget.consume()
         if scope == 'conversation':
             ref = conversation_ref(account, key)
-            if conversation is not None and ref != conversation:
+            if conversation is not None and ref not in conversation:
                 continue
             if membership is None or not membership(db, key, ref):
                 raise ProjectionUnavailable(availability="building")

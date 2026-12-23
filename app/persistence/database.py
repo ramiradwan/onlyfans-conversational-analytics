@@ -1145,6 +1145,10 @@ def read_canonical_changes(
     return (current, head), frozenset((scope, key) for _, _, scope, key in rows if scope is not None)
 
 
+REMOVALS_KEPT = 64
+REMOVED_CONVERSATIONS_LIMIT = 100
+
+
 class CanonicalSQLite(LocalSQLite):
     """Authoritative canonical database using full durability settings."""
 
@@ -1152,6 +1156,10 @@ class CanonicalSQLite(LocalSQLite):
     _deletion_fences: set[str] | None = None
     _projection_deletion_fences: set[str] | None = None
     _projection_deletions: Counter[str] | None = None
+    # The last deletions, with the conversations that lost messages. None stands for unknown ones.
+    _projection_removals: dict[str, tuple[tuple[int, frozenset[str] | None], ...]] | None = None
+    # The account whose deletion has raised its fence and not its count. The lock admits one at a time.
+    committing_deletion: str | None = None
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:
@@ -1165,6 +1173,7 @@ class CanonicalSQLite(LocalSQLite):
             }
         self._deletion_fence_lock = RLock()
         self._projection_deletions = self._projection_deletions or Counter()
+        self._projection_removals = self._projection_removals or {}
         self._deletion_fences = set(accounts)
 
     def deletion_fenced(self, account: str) -> bool:
@@ -1175,10 +1184,47 @@ class CanonicalSQLite(LocalSQLite):
         fences = self._projection_deletion_fences
         return fences is not None and account in fences
 
+    def deletion_count(self, account: str) -> int:
+        """Return a value that each deletion changes."""
+        return self._projection_deletions[account] if self._projection_deletions is not None else 0
+
+    def removed_since(self, account: str, count: int | None) -> dict[str, int] | None:
+        """Return the conversations that lost messages after that count, each with the count of its last deletion.
+
+        None stands for conversations that are not all known.
+        """
+        if count is None:
+            return None
+        named = [entry for entry in (self._projection_removals or {}).get(account, ()) if entry[0] > count]
+        # Older entries are dropped, also between a read of the count and this one.
+        if named and named[0][0] != count + 1 or any(names is None for _, names in named):
+            return None
+        last = {name: number for number, names in named for name in sorted(names)}
+        return last if len(last) <= REMOVED_CONVERSATIONS_LIMIT else None
+
+    def _count_deletion(self, account: str, removed: frozenset[str] | None) -> None:
+        count = self._projection_deletions[account] + 1
+        if removed and len(removed) > REMOVED_CONVERSATIONS_LIMIT:
+            removed = None
+        self._projection_removals[account] = (
+            *self._projection_removals.get(account, ())[1 - REMOVALS_KEPT:], (count, removed))
+        self._projection_deletions[account] = count
+
+    @staticmethod
+    def _removed_conversations(connection: sqlite3.Connection, account: str, revision: int) -> frozenset[str] | None:
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+            return None
+        names = {row[0] for row in connection.execute(
+            """SELECT conversation_id FROM projection_work
+               WHERE creator_account_id=? AND canonical_revision>? AND work_kind!='coverage'
+                 AND (erase=1 OR conversation_id IS NULL)""", (account, revision),
+        )}
+        return None if None in names else frozenset(names)
+
     def projection_deletion_mark(self, account: str) -> int | None:
-        """Return a value that each deletion changes, or None while one is pending."""
+        """Return the deletion count, or None while one is pending."""
         # A deletion raises its fence before the count, so read them in the opposite order.
-        count = self._projection_deletions[account] if self._projection_deletions is not None else 0
+        count = self.deletion_count(account)
         return None if self.projection_deletion_fenced(account) else count
 
     @staticmethod
@@ -1222,18 +1268,25 @@ class CanonicalSQLite(LocalSQLite):
                 (projection_fences, self.projection_deletion_pending_in),
             )
             previous = tuple(account in tracked for tracked, _ in checks)
-            pending = None
+            pending, head = None, "SELECT canonical_revision FROM account_heads WHERE creator_account_id=?"
+            deleted, removed = False, None
             try:
                 with self.transaction() as connection:
+                    revision = connection.execute(head, (account,)).fetchone()
                     yield connection
                     pending = tuple(check(connection, account) for _, check in checks)
+                    self.committing_deletion = account
                     # Publish before deletion commits and clear after durable activation or acknowledgement.
                     for (tracked, _), blocked in zip(checks, pending):
                         if blocked:
                             tracked.add(account)
-                    if pending[1]:
-                        self._projection_deletions[account] += 1
+                    # Upkeep beside a deletion that still waits for its replay deletes nothing.
+                    if pending[1] and connection.execute(head, (account,)).fetchone() != revision:
+                        removed = self._removed_conversations(connection, account, revision[0] if revision else 0)
+                        deleted = removed != frozenset()
             except BaseException:
+                if deleted:
+                    self._count_deletion(account, None)
                 if pending is not None and pending != previous:
                     # A post-commit error can leave the transaction durable.
                     try:
@@ -1244,6 +1297,12 @@ class CanonicalSQLite(LocalSQLite):
                     except (sqlite3.Error, SQLiteConfigurationError):
                         pass
                 raise
+            else:
+                # A reader that knows the names can read again at once, so the messages must be gone by then.
+                if deleted:
+                    self._count_deletion(account, removed)
+            finally:
+                self.committing_deletion = None
             for (tracked, _), blocked in zip(checks, pending):
                 if not blocked:
                     tracked.discard(account)

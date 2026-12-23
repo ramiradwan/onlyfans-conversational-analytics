@@ -20,6 +20,14 @@ The cache does not authorize a build, make a stale generation readable, or bypas
 
 Readiness checks compare canonical identity again after stored-generation verification. A changed identity prevents a ready result. Scheduler preparation independently rescans entries with at most 30 seconds remaining, leaving an unexpired identity usable while the scan runs. The new scan gets the unchanged 60-second lifetime only after cancellation checks and a fresh source-token check outside its read snapshot. Concurrent preparation is serialized, and waiting and scanning stop when the scheduler closes. Ordinary reads do not renew entries.
 
+These checks decide whether a publication is current. The account's startup state is separate. While analysis work is pending or its last attempt failed, that state is `ready` if the saved publication passes the first checks of the supported account-wide summary read. Assembly, the closing checks and the fallback are left out. After a no or a failed check, the state in memory stands.
+
+A bridge connection repeats a yes for fifty times as long as the checks took, at least a tenth of a second and at most two seconds, and then runs them again without another change. An edited message with a new chat makes the Summary refuse, and nothing in memory shows that, so the state can stay `ready` until the yes ends. Two seconds is below the page's three-second grace. The Summary read checks for itself, so nothing outdated is handed out in that time.
+
+A raised deletion fence of the analysis, a storage failure or a closing scheduler is reported without waiting for running checks. The scheduler owns their workers, takes no request slot for them and waits for them when it closes. A connection whose last `ready` came before a deletion sends `starting` before the next `ready`, also when the deletion is already over. A deletion's inbox replay does not hold the analysis state.
+
+The state of the saved report is separate from both. It waits for the open store and for unfinished removals, never for a build or for these checks. While it is `starting`, the frame names the conversations that lost messages since the report was last `ready`, each with the number of its last removal. The names are left out when one of them is unknown, when there are more than 100 or when more than 64 removals came together. Every state has the number of all removals so far, read before the state itself. When that number changed without names, the page withdraws all results that can hold a removed message, also the Summary and open questions. The [report contract](../adr/0057-optional-local-nlp-contracts.md#2026-12-23-one-fans-subjects-during-removals) describes what a client may keep.
+
 ## Bounded reply selection
 
 The reply query selects one message within the requested period and all messages tied at the latest retained timestamp through the analysis cutoff. It does not load every message in each selected conversation.

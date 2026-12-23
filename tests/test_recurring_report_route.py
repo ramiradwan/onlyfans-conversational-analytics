@@ -464,8 +464,8 @@ def test_grouped_operators_bind_navigation_and_revoke_cancelled_page(env, tmp_pa
         registered = dict(owner.evidence._entries)
         assert registered
 
-        def stop(*args):
-            bind(*args)
+        def stop(*args, **kwargs):
+            bind(*args, **kwargs)
             assert owner.evidence._entries
             raise QuestionCancelled()
 
@@ -483,11 +483,11 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, identity):
         params = _pin(client)
-        pages = [('', {}), ('', dict(view='grouped')), ('/literals', {}), ('/recurring-mentions', {}),
-                 ('/observations', dict(category_task='message_topics', category_id='topic.synthetic')),
-                 ('/conversation-subjects', dict(conversation_id='chat-a'))]
+        pages = [('', params), ('', dict(params, view='grouped')), ('/literals', params), ('/recurring-mentions', params),
+                 ('/observations', dict(params, category_task='message_topics', category_id='topic.synthetic')),
+                 ('/conversation-subjects', dict(SUBJECTS_REQUEST, conversation_id='chat-a'))]
         for suffix, options in pages:
-            assert client.get(FINDINGS + suffix, params=params | options).status_code == 200
+            assert client.get(FINDINGS + suffix, params=options).status_code == 200
         evidence = client.get(REPORT, params=params).json()['evidence_page']['items'][0]['reference']
         context = dict(params, reference=evidence)
         assert client.post(EVIDENCE, json=evidence).status_code == 200
@@ -510,7 +510,7 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
         # A registered locator alone cannot authorize an evidence read.
         assert client.post(EVIDENCE, json=evidence).status_code == 404
         for suffix, options in pages:
-            assert client.get(FINDINGS + suffix, params=params | options).status_code == 503
+            assert client.get(FINDINGS + suffix, params=options).status_code == 503
         if event == 'reselected':
             maintained(x, x.cut)
             current = _pin(client)
@@ -521,6 +521,7 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
 
 
 CONVERSATION_SUBJECTS = '/api/v1/insights/findings/conversation-subjects'
+SUBJECTS_REQUEST = {'request_version': 'analytics-findings-request.v1'}
 
 
 def test_conversation_subjects_single_fan_and_expiry(env, tmp_path, monkeypatch):
@@ -540,7 +541,7 @@ def test_conversation_subjects_single_fan_and_expiry(env, tmp_path, monkeypatch)
     maintained(x, x.cut)
 
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+        params = dict(SUBJECTS_REQUEST, conversation_id='chat-a', row_limit=1)
         result = client.get(CONVERSATION_SUBJECTS, params=params)
         assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
         report = result.json()
@@ -563,11 +564,255 @@ def test_conversation_subjects_single_fan_and_expiry(env, tmp_path, monkeypatch)
     x.f.clock.now += timedelta(days=3)
     maintained(x, x.f.clock.now.timestamp())
     with report_client(x, tmp_path / 'new-session', monkeypatch) as (client, _, __):
-        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')).json()
         assert datetime.fromisoformat(report['effective_window']['start']) == x.now - timedelta(days=84, minutes=3)
         subject = next(row for row in report['row_page']['items'] if row['label'] == 'custom video')
         assert subject['occurrences'] == subject['messages'] == 1
         assert [m['literal_key'] for m in subject['mentions']] == ['custom video']
+
+
+def _subjects(client, chat='chat-a'):
+    """What the panel of a fan would show, or the reason why the read was refused."""
+    response = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id=chat))
+    if response.status_code != 200:
+        assert response.status_code == 503, response.text
+        return response.json()['detail']['code']
+    report = response.json()
+    return report['conversations'], [
+        (row['label'], row['occurrences'], row['messages'],
+         {'last': row['last_seen'], **{m['reference']['message_ref']: m['sent_at'] for m in row['mentions']}})
+        for row in report['row_page']['items']]
+
+
+def _account_admission(x, monkeypatch):
+    """Refuse the account-wide reads while a removal is unfinished, as the running service does."""
+    from app import bootstrap
+
+    database = x.repository.database
+    database.track_deletion_fences(frozenset())
+    monkeypatch.setattr(bootstrap.canonical_store, 'value', SimpleNamespace(database=database))
+    monkeypatch.setattr(bootstrap.analytics_source, 'account_fenced', database.deletion_fenced)
+
+
+def _each_erasure(monkeypatch, observe, *, page):
+    """Call a reader after every transaction of the erasure, which removes that many rows at a time."""
+    from app.analytics import nlp_erasure
+    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore as Store
+
+    transaction = Store.proof_keeping_transaction
+
+    @contextmanager
+    def committed(self):
+        with transaction(self) as db:
+            yield db
+        observe()
+
+    monkeypatch.setattr(nlp_erasure, 'KEY_PAGE', page)
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', page)
+    monkeypatch.setattr(Store, 'proof_keeping_transaction', committed)
+
+
+def _erase(x):
+    """Finish the erasure of the report. Nothing here rebuilds the Summary or the report."""
+    import asyncio
+    from tests.test_findings_erasure import drain as finish, resources
+
+    asyncio.run(finish(resources(x.f)[2]))
+
+
+def _remove(x, kind, *keys):
+    from app.persistence.retention import CreatorVaultRetention
+
+    retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    if kind != 'expiry':
+        for key in keys:
+            getattr(retention, f'delete_{kind}')(ACCOUNT, key)
+        return
+    with x.repository.database.transaction() as db:
+        db.execute('UPDATE archive_membership SET source_event_at=?', (x.f.clock.now.isoformat(),))
+        db.executemany('UPDATE archive_membership SET working_purpose=0 WHERE message_id=?', [(key,) for key in keys])
+    assert sorted(retention.enforce(ACCOUNT)) == sorted(keys)
+
+
+@pytest.mark.parametrize(('kind', 'own', 'other'), [
+    ('message', ['a3', 'c1'], ['b1', 'b5']), ('conversation', ['chat-c'], ['chat-b']),
+    ('participant', ['fan-1'], ['fan-2']), ('expiry', ['a3', 'c1'], ['b1', 'b5'])],
+    ids=['message', 'conversation', 'participant', 'expiry'])
+@pytest.mark.parametrize('same_fan', [False, True], ids=['another-fan', 'this-fan'])
+def test_fan_subjects_wait_only_for_removals_of_this_fan(env, tmp_path, monkeypatch, kind, own, other, same_fan):
+    from app.analytics.opaque_refs import message_ref
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with x.f.stores.projections.database.read() as db:
+        chats = dict(db.execute('SELECT message_id,conversation_id FROM nlp_report_sources'))
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        _account_admission(x, monkeypatch)
+        before = _subjects(client)
+        assert before[0] == ['chat-a', 'chat-c']
+        assert {label: tuple(counts) for label, *counts, _ in before[1]}['echo'] == (3, 3)
+        evidence = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')
+                              ).json()['row_page']['items'][0]['mentions'][0]['reference']
+        assert client.post(EVIDENCE, json=evidence).status_code == 200
+
+        seen, publications, quotes = [], [], []
+
+        def observe():
+            seen.append(_subjects(client))
+            publications.append(client.get(PUBLICATION).status_code)
+            quotes.append(client.post(EVIDENCE, json=evidence).status_code)
+
+        _each_erasure(monkeypatch, observe, page=1)
+        _remove(x, kind, *(own if same_fan else other))
+        with x.repository.database.read() as db:
+            kept = {row[0] for row in db.execute(
+                'SELECT message_id FROM account_messages WHERE is_deleted=0 AND text IS NOT NULL')}
+        gone = {message_ref(ACCOUNT, chat, message) for message, chat in chats.items() if message not in kept}
+        assert gone
+        observe()
+        _erase(x)
+        # The clean-up needed several transactions, and the account as a whole was closed until the last one.
+        assert len(seen) > 3 and set(publications) == {503}
+        observe()
+
+        if not same_fan:
+            assert seen == [before] * len(seen) and set(quotes) == {200}
+            return
+        # The quoted message is one of those that were removed.
+        assert evidence['message_ref'] in gone and set(quotes) == {404}
+        assert isinstance(seen[0], str)
+        after = (['chat-a'], []) if kind == 'participant' else seen[-1]
+        if kind != 'participant':
+            assert after[0] == (['chat-a'] if kind == 'conversation' else ['chat-a', 'chat-c'])
+            counts = {label: tuple(counts) for label, *counts, _ in after[1]}
+            assert counts['echo'] == ((2, 2) if kind == 'conversation' else (1, 1))
+        for answer in seen:
+            # A read is refused, or it is complete without the removed messages. Nothing lies between.
+            assert isinstance(answer, str) or answer == after
+            assert isinstance(answer, str) or not any(gone & set(refs) for *_, refs in answer[1])
+        # The report that maintenance writes later says the same, and opens the reads of the whole account.
+        maintained(x, x.f.clock.now.timestamp())
+        assert _subjects(client) == after and client.get(PUBLICATION).status_code == 200
+
+
+def _before_snapshot(x, monkeypatch, number, act):
+    """Act once, just before a read opens that snapshot of the report or of the messages."""
+    from app.analytics import nlp_report_read
+
+    opened = 0
+
+    def counted(open_snapshot, starts):
+        @contextmanager
+        def snapshot(*args, **kwargs):
+            nonlocal opened
+            if starts or opened:
+                opened += 1
+                if opened == number:
+                    act()
+            with open_snapshot(*args, **kwargs) as db:
+                # A snapshot begins with its first read.
+                db.execute('PRAGMA user_version').fetchone()
+                yield db
+        return snapshot
+
+    database = x.f.source.history.database
+    monkeypatch.setattr(nlp_report_read, '_report_snapshot', counted(nlp_report_read._report_snapshot, True))
+    monkeypatch.setattr(database, 'read_snapshot', counted(database.read_snapshot, False))
+
+
+@pytest.mark.parametrize('snapshot', [2, 3, 4])
+@pytest.mark.parametrize('message', ['b1', 'c3', 'a1'], ids=['another-fan', 'shown', 'only-counted'])
+def test_a_removal_during_the_read_of_a_fan(env, tmp_path, monkeypatch, message, snapshot):
+    # The three newest messages are shown. The first one is only in the counts, and no original of its chat is read.
+    x = env(messages=[('chat-a', 'a1', 'fan-1', 'ping', 5, 'inbound', False),
+                      ('chat-c', 'c1', 'fan-1', 'ping', 4, 'inbound', False),
+                      ('chat-c', 'c2', 'fan-1', 'ping', 3, 'inbound', False),
+                      ('chat-c', 'c3', 'fan-1', 'ping', 2, 'inbound', False),
+                      ('chat-b', 'b1', 'fan-2', 'ping', 1, 'inbound', False)])
+    drain(x)
+    maintained(x, x.cut)
+    removed = []
+
+    def remove():
+        _remove(x, 'message', message)
+        _erase(x)
+        removed.append(message)
+
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        _account_admission(x, monkeypatch)
+        before = _subjects(client, 'chat-c')
+        with monkeypatch.context() as during:
+            _before_snapshot(x, during, snapshot, remove)
+            answer = _subjects(client, 'chat-c')
+        assert removed == [message]
+        assert before[1][0][:3] == ('ping', 4, 4)
+        after = _subjects(client, 'chat-c')
+        assert (after[0], after[1][0][:3]) == (before[0], ('ping', *([4, 4] if message == 'b1' else [3, 3])))
+        # A removal among the fan's own messages is never overlooked.
+        assert answer == after or message != 'b1' and isinstance(answer, str)
+
+
+def test_the_messages_of_this_fan_alone_decide_when_the_subjects_expire(env, tmp_path, monkeypatch):
+    # The last two messages expire after two minutes and after one, because each is dated a minute before the last.
+    days = 90 - 3 / 1440
+    x = env(messages=[('chat-a', 'a1', 'fan-1', 'ping', 50, 'inbound', False),
+                      ('chat-c', 'c1', 'fan-1', 'ping', days, 'inbound', False),
+                      ('chat-b', 'b1', 'fan-2', 'ping', days, 'inbound', False)])
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        before = _subjects(client)
+        assert before[0] == ['chat-a', 'chat-c'] and _subjects(client, 'chat-b')[0] == ['chat-b']
+        x.f.clock.now += timedelta(minutes=1)
+        assert (_subjects(client), _subjects(client, 'chat-b')) == (before, 'report_expired')
+        # The oldest message is in the other conversation with this fan.
+        x.f.clock.now += timedelta(minutes=1)
+        assert _subjects(client) == 'report_expired'
+
+
+def test_fan_subjects_answer_right_after_a_removal_from_a_long_conversation(env, tmp_path, monkeypatch):
+    size = 2000
+    # The three newest messages are shown, and only their originals are read.
+    x = env(messages=[('chat-a', 'm0', 'fan-1', 'ping', 2, 'inbound', False),
+                      *(('chat-c', name, 'fan-1', 'ping', 1, 'inbound', False) for name in ('c1', 'c2', 'c3'))])
+    drain(x)
+    maintained(x, x.cut)
+
+    def fill(database, table, **changes):
+        """Repeat the first message of the conversation."""
+        with database.transaction() as db:
+            names = [row[1] for row in db.execute(f'PRAGMA table_info({table})')]
+            db.execute('WITH RECURSIVE filler(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM filler WHERE n+1<?) '
+                       f"INSERT INTO {table}({','.join(names)}) SELECT {','.join(changes.get(name, name) for name in names)} "
+                       f"FROM filler, {table} WHERE message_id='m0'", (size,))
+
+    fill(x.repository.database, 'account_messages', message_id="'m'||n",
+         sent_at="strftime('%Y-%m-%dT%H:%M:%SZ',sent_at,'-'||n||' seconds')")
+    reports = x.f.stores.projections.database
+    fill(reports, 'nlp_report_sources', message_id="'m'||n", sent_at='sent_at-n')
+    fill(reports, 'nlp_report_findings', message_id="'m'||n", sent_at='sent_at-n')
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        _account_admission(x, monkeypatch)
+
+        def counts(chat):
+            answer = _subjects(client, chat)
+            return answer if isinstance(answer, str) else (answer[0], *((row[1], row[2]) for row in answer[1]))
+
+        assert counts('chat-a') == (['chat-a', 'chat-c'], (size + 3, size + 3))
+        seen = []
+        _each_erasure(monkeypatch, lambda: seen.append(counts('chat-c')), page=64)
+        _remove(x, 'message', 'm1000')
+        assert isinstance(counts('chat-a'), str)
+        _erase(x)
+        assert counts('chat-a') == counts('chat-c') == (['chat-a', 'chat-c'], (size + 2, size + 2))
+        assert all(isinstance(answer, str) or answer == counts('chat-c') for answer in seen)
+        seen.clear()
+        _remove(x, 'conversation', 'chat-a')
+        assert isinstance(counts('chat-c'), str)
+        _erase(x)
+        assert len(seen) > size / 64 and counts('chat-c') == (['chat-c'], (3, 3))
+        assert all(isinstance(answer, str) or answer == counts('chat-c') for answer in seen)
 
 
 def test_conversation_subjects_keyset_pins(env, tmp_path, monkeypatch):
@@ -575,7 +820,7 @@ def test_conversation_subjects_keyset_pins(env, tmp_path, monkeypatch):
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+        params = dict(SUBJECTS_REQUEST, conversation_id='chat-a', row_limit=1)
         report = client.get(CONVERSATION_SUBJECTS, params=params).json()
         first = report['row_page']
         assert first['has_more']
@@ -621,7 +866,7 @@ def test_conversation_subjects_next_message_bound(env, tmp_path, monkeypatch, po
     monkeypatch.setattr(x.f.source, 'evidence_context_locations', track_context)
     monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', track_full)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')).json()
         mention, = report['row_page']['items'][0]['mentions']
         assert mention['next']['state'] == expected
         assert len(observed) == (position + 1 if position is not None and position < 21 else 21 if position else 8)
@@ -648,7 +893,7 @@ def test_conversation_subjects_deadline(env, tmp_path, monkeypatch, expires):
     monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', delayed)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, identity):
         resources = insights_service.analytics_runtime().questions
-        request = ConversationSubjectsRequest(**_pin(client), conversation_id='chat-a')
+        request = ConversationSubjectsRequest(**SUBJECTS_REQUEST, conversation_id='chat-a')
         if expires:
             with pytest.raises(QuestionLimitExceeded):
                 resources.findings(identity.policy, request)
@@ -665,7 +910,7 @@ def test_conversation_subjects_cannot_retarget_saved_totals(env, tmp_path, monke
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id='chat-a')
+        params = dict(SUBJECTS_REQUEST, conversation_id='chat-a')
         assert client.get(CONVERSATION_SUBJECTS, params=params).json()['row_page']['items']
         with x.repository.database.transaction() as db:
             db.execute("UPDATE account_chats SET platform_user_id=? WHERE creator_account_id=? AND chat_id=?",
@@ -702,7 +947,7 @@ def test_conversation_subjects_fan_scope_and_unmapped_chat(env, tmp_path, monkey
                           (other_account,)).fetchone()[0] == participant_ref(ACCOUNT, 'fan-1')
 
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id='chat-a')
+        params = dict(SUBJECTS_REQUEST, conversation_id='chat-a')
         report = client.get(CONVERSATION_SUBJECTS, params=params).json()
         row, = report['row_page']['items']
         assert row['label'] == 'ping' and row['occurrences'] == row['messages'] == 2
@@ -753,7 +998,7 @@ def test_conversation_subjects_first_creator_message(env, tmp_path, monkeypatch,
 
         monkeypatch.setattr(canonical_source, '_transaction_message', invalid_source)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
         assert result.status_code == 200
         following = result.json()['row_page']['items'][0]['mentions'][0]['next']
         assert following['state'] == expected
@@ -774,7 +1019,7 @@ def test_conversation_subjects_admitted_clock_ahead(env, tmp_path, monkeypatch, 
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
         assert result.status_code == 200
         report = result.json()
         mention = report['row_page']['items'][0]['mentions'][0]
@@ -798,7 +1043,7 @@ def test_conversation_subjects_omits_creator_append_after_publication(env, tmp_p
         _insert_message(db, x.f.clock.now, 0, 'chat-a', 'appended', ACCOUNT, 'Synthetic outbound', 0, 'outbound', False)
         advance(db)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')).json()
         ref = result['row_page']['items'][0]['mentions'][0]['next']['reference']
         assert ref is None
 
@@ -813,7 +1058,7 @@ def test_conversation_subjects_empty_requires_assessment(env, tmp_path, monkeypa
         drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        report = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a')).json()
+        report = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')).json()
         assert report['row_page']['items'] == []
         assert report['unavailable_reason'] == reason
         assert report['availability'] == ('unavailable' if reason else 'available')
@@ -836,7 +1081,7 @@ def test_conversation_subjects_uses_evidence_id_limit(env, tmp_path, monkeypatch
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id=conversation_id)
+        params = dict(SUBJECTS_REQUEST, conversation_id=conversation_id)
         result = client.get(CONVERSATION_SUBJECTS, params=params)
         if length == 513:
             assert result.status_code == 422
@@ -855,7 +1100,7 @@ def test_conversation_subjects_has_messages_without_fan_assessment(env, tmp_path
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
         assert result.status_code == 200
         report = result.json()
         assert report['availability'] == 'unavailable'
@@ -879,7 +1124,7 @@ def test_conversation_subjects_read_uses_time_index_for_window(env, tmp_path, mo
 
     monkeypatch.setattr(recurring_mentions, '_coverage', track_coverage)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        result = client.get(CONVERSATION_SUBJECTS, params=dict(_pin(client), conversation_id='chat-a'))
+        result = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
         assert result.status_code == 200
         assert datetime.fromisoformat(result.json()['effective_window']['start']) == x.now - timedelta(days=1)
         assert not coverage_calls
@@ -920,7 +1165,7 @@ def test_pinned_following_survives_backfill(env, tmp_path, monkeypatch):
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / "session", monkeypatch) as (client, _, __):
-        params = dict(_pin(client), conversation_id="chat-a")
+        params = dict(SUBJECTS_REQUEST, conversation_id="chat-a")
 
         def mention():
             result = client.get(CONVERSATION_SUBJECTS, params=params)

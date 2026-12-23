@@ -19,7 +19,9 @@ from tests.test_analytics_evidence import (ACCOUNT, LOCATION, NOW, TEXT, policy,
 from tests.test_history_kind_adoption import synthetic_kind
 from app.analytics import evidence_context
 from app.models.question_evidence import ReportEvidenceReference
-from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, EVIDENCE, REPORT, _pin, report_client
+from tests.test_recurring_report_route import (
+    CONVERSATION_SUBJECTS, EVIDENCE, REPORT, SUBJECTS_REQUEST, _pin, report_client,
+)
 from tests.test_report_maintenance import authority_basis, drain, env, maintained  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
@@ -378,7 +380,7 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
                 x.f.clock.now += timedelta(days=31)
             elif fault == 'publication':
                 with x.f.stores.database.transaction() as writer:
-                    writer.execute('UPDATE nlp_report_state SET publication_id=?', (uuid4().hex,))
+                    writer.execute('UPDATE nlp_report_state SET publication_id=?,cut_at=cut_at-1', (uuid4().hex,))
             else:
                 neighbor = next(item for item in page[0] if item.location != location)
                 with x.repository.database.transaction() as writer:
@@ -521,7 +523,7 @@ def subject_case(env, tmp_path, tmp_path_factory, monkeypatch):
 
 
 def subject_requests(client, pin):
-    response = client.get(CONVERSATION_SUBJECTS, params=dict(pin, conversation_id='chat-a'))
+    response = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
     assert response.status_code == 200
     mention = response.json()['row_page']['items'][0]['mentions'][0]
     return [dict(pin, reference=reference, before=5, after=5)
@@ -623,7 +625,7 @@ def _refuse_after_selection(x, anchor, fault):
         selected.append(len(page[0]))
         if fault == 'publication':
             with x.f.stores.database.transaction() as db:
-                db.execute('UPDATE nlp_report_state SET publication_id=?', (uuid4().hex,))
+                db.execute('UPDATE nlp_report_state SET publication_id=?,cut_at=cut_at-1', (uuid4().hex,))
         elif fault == 'access':
             with x.identity.auth.database.transaction() as db:
                 db.execute('DELETE FROM nlp_dependency_authority')

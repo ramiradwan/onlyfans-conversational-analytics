@@ -4,8 +4,11 @@ import { LiteralsContractError, parseLiterals, type LiteralFindings, type Litera
 import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
 import { LITERAL_FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
-import { analyticsDeadline, readStoreData } from '../services/startupReadiness';
+import { readStoreData } from '../services/startupReadiness';
 
+export class InvalidPhraseSelection extends FindingsClientError {
+  constructor(readonly outdated = false) { super('error', 'Phrases could not be loaded. Check your filters and try again.', false); }
+}
 export interface LiteralsClient {
   read(request: LiteralsRequest, signal?: AbortSignal): Promise<LiteralFindings>;
   context(request: EvidenceContextRequest, source: SourceEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
@@ -38,27 +41,27 @@ async function boundedJson(r: Response): Promise<unknown> {
   } finally { reader.releaseLock(); }
 }
 export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: () => string | null } = {}): LiteralsClient {
-  const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis); const sources = createQuestionApi(options);
+  const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis); const sources = createQuestionApi({ ...options, store: 'findings' });
   return { evidence: sources.evidence, context: sources.context, async read(request, signal) {
-    const controller = new AbortController(); const abort = () => controller.abort();
-    if (signal?.aborted) abort(); signal?.addEventListener('abort', abort, { once: true });
-    const cancelDeadline = analyticsDeadline(abort);
     try {
-      const response = await readStoreData('analytics', fetcher, buildLiteralsUrl(request), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: controller.signal });
-      const value = await boundedJson(response);
+      const response = await readStoreData('findings', fetcher, buildLiteralsUrl(request), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal });
+      if (response.status === 401 || response.status === 403) throw new FindingsClientError('unavailable', 'Your session ended.');
+      const value = response.ok ? await boundedJson(response) : await boundedJson(response).catch(() => null);
       if (!response.ok) {
         const code = value && typeof value === 'object' && 'detail' in value && value.detail && typeof value.detail === 'object' && 'code' in value.detail ? value.detail.code : null;
         if (code === 'analytics_projection_building') throw new FindingsClientError('building', 'Phrases aren’t ready yet. Try again.');
-        if (code === 'analytics_literals_invalid') throw new FindingsClientError('error', 'We couldn’t open the saved phrases. Try again.');
-        if (response.status === 401 || response.status === 403) throw new FindingsClientError('unavailable', 'Your session ended.');
-        if (response.status === 503) throw new FindingsClientError('unavailable', 'Phrases are unavailable for these messages.');
-        throw new FindingsClientError('error', 'Phrases could not be loaded. Check your filters and try again.');
+        if (code === 'analytics_findings_request_invalid') throw new InvalidPhraseSelection();
+        if (code === 'report_normalization_changed') throw new InvalidPhraseSelection(true);
+        if (code === 'analytics_literals_invalid') throw new LiteralsContractError();
+        if (response.status === 503) throw new FindingsClientError('unavailable', 'Phrases are unavailable for these messages.', true);
+        throw new FindingsClientError('error', 'Phrases could not be loaded. Check your filters and try again.', response.status >= 500);
       }
       return parseLiterals(value, request);
     } catch (error) {
       if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (error instanceof SyntaxError) throw new LiteralsContractError();
       if (error instanceof FindingsClientError || error instanceof LiteralsContractError) throw error;
       throw new FindingsClientError('error', 'The app could not be reached. Check that it is running and try again.');
-    } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
+    }
   } };
 }

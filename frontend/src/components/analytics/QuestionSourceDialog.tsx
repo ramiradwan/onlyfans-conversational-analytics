@@ -2,12 +2,13 @@ import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, 
 
 import { quoteDialogSlots } from './MentionEvidenceDialog';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
-import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { useSavedResults, useStartupMessage } from '../../hooks/useStartupMessage';
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
-import { StartupStatus } from '../ui/StartupStatus';
+import { ResultSlot } from '../ui/ResultSlot';
+import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
 
 export function QuestionSourceDialog({ state, actions }: { state: QuestionState; actions: QuestionStore['actions'] }) {
-  const analytics = useStartupMessage('analytics');
+  const { startup: analytics, renewing } = useSavedResults('analytics', Boolean(state.source), state.sourceLoading);
   const inbox = useStartupMessage('inbox');
   const { source, thread, threadPhase } = state;
   const phaseMessage = !state.canRun ? analytics ?? state.message : threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
@@ -17,6 +18,8 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
       aria-labelledby="question-source-title" data-journey-state="questions.source">
       <DialogTitle id="question-source-title">Saved message</DialogTitle>
       <DialogContent dividers sx={{ scrollbarGutter: 'stable' }}>
+        <WaitingWords renewing={renewing}>Opening message…</WaitingWords>
+        <ResultSlot empty={renewing}>
         {state.sourceLoading && <StartupStatus message={phaseMessage} />}
         {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
         {source && <Stack spacing={2}>
@@ -47,6 +50,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
             {thread.older_cursor && <Button onClick={() => void actions.openConversation(true)}>Show older messages</Button>}
           </>}
         </Stack>}
+        </ResultSlot>
       </DialogContent>
       <DialogActions>
         {state.sourceError && state.retrySource && <Button onClick={state.retrySource}>Try again</Button>}

@@ -665,7 +665,11 @@ class SQLiteAnalyticsProjectionStore:
                 membership=retained_membership(db, generation, account))
 
     def published_read(self, account, consume, *, summary=False):
-        """Keep the selected generation alive through the final safety check."""
+        """Keep the selected generation alive through the final safety check.
+
+        Without a consumer, a supported summary read returns the generation row once its first checks
+        pass, and any other read returns None.
+        """
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.query_contracts import utc_instant
 
@@ -697,9 +701,13 @@ class SQLiteAnalyticsProjectionStore:
                         self._validate_read(row, account, db, witness, first, handles=handles)
                         if not self._summary_verified(db, row, witness):
                             raise ProjectionUnavailable()
+                        if consume is None:
+                            return row
                         result = consume_summary(db, row, consume)
                         self._validate_read(row, account, db, witness, first, summary=True, handles=handles)
                         return result
+            if consume is None:
+                return None
             witness = self.activation.get(generation)
             self._validate_read(row, account, db, witness, first)
             with self._startup_lock:

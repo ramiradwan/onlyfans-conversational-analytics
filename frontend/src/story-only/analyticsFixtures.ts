@@ -245,13 +245,14 @@ export const storyErrorState: AnalyticsReadState = {
   status: 'error',
   data: null,
   isRefreshing: false,
-  message: 'Check your connection and try again.',
+  message: 'The app keeps trying.',
   previousStatus: null,
 };
 
-export type StoryAnalyticsStateKey = 'loading' | 'unavailable' | 'building' | 'baseline' | 'model' | 'error';
+export type StoryAnalyticsStateKey = 'loading' | 'renewing' | 'unavailable' | 'building' | 'baseline' | 'model' | 'error';
 export const storyAnalyticsStateOptions: readonly { key: StoryAnalyticsStateKey; label: string }[] = [
   { key: 'loading', label: 'Loading' },
+  { key: 'renewing', label: 'Renewing' },
   { key: 'unavailable', label: 'Unavailable' },
   { key: 'building', label: 'Building' },
   { key: 'baseline', label: 'Baseline' },
@@ -260,6 +261,7 @@ export const storyAnalyticsStateOptions: readonly { key: StoryAnalyticsStateKey;
 ];
 
 export function storyAnalyticsState(key: StoryAnalyticsStateKey): AnalyticsReadState {
+  if (key === 'renewing') return { status: 'renewing', data: null, isRefreshing: false, message: null };
   if (key === 'loading') return storyLoadingState;
   if (key === 'unavailable') return storyUnavailableState;
   if (key === 'building') return storyBuildingState;

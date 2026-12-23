@@ -4,6 +4,8 @@ import { type ReactNode, useId } from 'react';
 import { AnalyticsWindowLabel } from './AnalyticsWindowLabel';
 import type { AnalyticsWindowSource } from '../../analytics';
 import { Panel, type PanelEmphasis } from '../ui/Panel';
+import { ResultSlot } from '../ui/ResultSlot';
+import { LabelShape } from '../ui/Skeletons';
 
 const Root = styled(Panel)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.paper,
@@ -29,6 +31,7 @@ export interface ChartPanelProps {
   action?: ReactNode;
   children: ReactNode;
   labelledBy?: string;
+  reserveWindow?: boolean;
   windowSource?: AnalyticsWindowSource;
 }
 
@@ -39,7 +42,7 @@ export function ChartPanel({
   action,
   children,
   labelledBy,
-  windowSource,
+  windowSource, reserveWindow,
 }: ChartPanelProps) {
   const generatedTitleId = useId().replace(/:/g, '');
   const titleId = labelledBy ?? `analytics-panel-${generatedTitleId}-title`;
@@ -59,7 +62,7 @@ export function ChartPanel({
               {description}
             </Typography>
           )}
-          {windowSource && <AnalyticsWindowLabel source={windowSource} />}
+          {(windowSource || reserveWindow) && <ResultSlot empty={!windowSource} placeholder={<LabelShape />}>{windowSource && <AnalyticsWindowLabel source={windowSource} />}</ResultSlot>}
         </Box>
         {action}
       </Header>

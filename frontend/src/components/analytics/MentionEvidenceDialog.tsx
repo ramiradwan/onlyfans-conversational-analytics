@@ -1,13 +1,14 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography, useMediaQuery } from '@mui/material';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
-import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { useSavedResults } from '../../hooks/useStartupMessage';
 import { contextRetry, contextUnavailable } from '../../services/questionApi';
 import { startupCopy } from '../../services/startupCopy';
 
 import type { FindingsState, FindingsStore } from '../../store/findingsStore';
 import { StatusLine } from '../ui/ReservedRegion';
-import { StartupStatus } from '../ui/StartupStatus';
+import { ResultSlot } from '../ui/ResultSlot';
+import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
 
 function showCitation(view: HTMLElement, row: HTMLElement, jump = false) {
   if (jump) row.focus({ preventScroll: true });
@@ -36,12 +37,14 @@ export const quoteDialogSlots = {
   paper: { sx: { minHeight: 'min(31rem, calc(100% - 64px))', '@media (min-width: 600px)': { minHeight: 'min(21rem, calc(100% - 64px))' }, maxHeight: 'calc(100% - 64px)' } },
 } as const;
 
-export function MentionEvidenceDialog({ state, actions, onExited }: {
+export function MentionEvidenceDialog({ state, actions, conversations, onExited }: {
   state: Pick<FindingsState, 'source' | 'sourceLoading' | 'sourceError' | 'retrySource'> & Partial<Pick<FindingsState, 'sourceContext' | 'contextLoading' | 'contextError'>>;
   actions: Pick<FindingsStore['actions'], 'closeSource'> & Partial<Pick<FindingsStore['actions'], 'showContext'>>;
+  /** The conversations of the fan whose report this quote is from. */
+  conversations?: readonly string[];
   onExited?: () => void;
 }) {
-  const readiness = useStartupMessage('report');
+  const { startup: readiness, renewing } = useSavedResults('report', Boolean(state.source), state.sourceLoading, 'findings', conversations);
   const startup = readiness === startupCopy.report.starting ? 'Opening message…' : readiness;
   const source = state.source;
   const reply = state.sourceContext?.reply_to;
@@ -49,9 +52,12 @@ export function MentionEvidenceDialog({ state, actions, onExited }: {
   const citation = useRef<HTMLDivElement | null>(null);
   const narrow = useMediaQuery('(max-width: 599px)');
   const span = source?.browser_span;
-  const canExpand = !startup && source && actions.showContext && !state.sourceContext;
+  const [expandable, setExpandable] = useState(false);
+  const hasAction = Boolean(source && actions.showContext && !state.sourceContext);
+  if (!renewing && expandable !== hasAction) setExpandable(hasAction);
+  const canExpand = !startup && expandable;
   const unavailable = state.contextError === contextUnavailable;
-  const inactive = state.contextLoading || unavailable;
+  const inactive = renewing || state.contextLoading || unavailable;
   const [overflowing, setOverflowing] = useState(false);
   const measureQuote = useCallback((view: HTMLDivElement | null) => {
     if (!view || !source || state.sourceContext) return;
@@ -90,9 +96,11 @@ export function MentionEvidenceDialog({ state, actions, onExited }: {
       ...(canExpand && { flexGrow: 0, borderBottom: 0, pb: 1 }),
       '& mark': { color: 'inherit', backgroundColor: `color-mix(in oklch, ${theme.vars.palette.chart.categorical7} 24%, transparent)` },
     })}>
+      <WaitingWords renewing={renewing}>Opening message…</WaitingWords>
       <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
         {startup && <StartupStatus message={startup} sx={{ gridArea: '1 / 1', alignSelf: 'start', position: 'sticky', top: 0 }} />}
         <Box sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined }}>
+          <ResultSlot empty={renewing}>
           {state.sourceLoading && <Typography role="status">Opening message…</Typography>}
           {state.sourceError && <Alert severity="warning">{state.sourceError}</Alert>}
           {source && <Stack spacing={2}>
@@ -126,6 +134,7 @@ export function MentionEvidenceDialog({ state, actions, onExited }: {
               </Box>}
             </Stack>}
           </Stack>}
+          </ResultSlot>
         </Box>
       </Box>
     </DialogContent>

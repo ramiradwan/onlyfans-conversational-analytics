@@ -197,6 +197,45 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
         assert await retention_maintenance.shutdown_default_retention_maintenance()
 
 
+@pytest.mark.asyncio
+async def test_each_acknowledged_deletion_requests_one_rebuild_while_fenced(tmp_path):
+    from app.analytics.opaque_refs import account_ref
+    from app.persistence.deletion_operations import ManagedDeletionOperations
+    from app.persistence.factory import open_canonical_history
+    from app.persistence.retention import CreatorVaultRetention
+    from app.services.derived_deletion import DerivedDeletionService
+
+    database = open_canonical_history(tmp_path / "canonical.sqlite3").database
+    operations = ManagedDeletionOperations(database)
+    requested = []
+
+    async def project(account_id):
+        pass
+
+    def erase(account_id, revision, **kwargs):
+        return {
+            "account_ref": account_ref(account_id), "target_revision": revision,
+            "account_revision": revision, "store_identity": "synthetic-store",
+            "deletion_evidence": operations.evidence(account_id, revision),
+        }
+
+    def request_rebuild(account_id):
+        requested.append((account_id, operations.fenced_accounts()))
+        if len(requested) == 1:
+            raise RuntimeError("synthetic request failure")
+
+    service = DerivedDeletionService(
+        operations, project_committed=project, reconcile_findings=erase, request_rebuild=request_rebuild,
+    )
+    for message in ("message-1", "message-2"):
+        CreatorVaultRetention(database).delete_message("owner", message)
+        # The second run finds the deletion complete.
+        for _ in range(2):
+            await service.finish("owner")
+            assert not operations.fenced_accounts()
+    assert requested == [("owner", {"owner"})] * 2
+
+
 def test_delete_all_reports_incomplete_and_retries_after_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

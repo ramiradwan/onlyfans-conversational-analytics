@@ -311,7 +311,7 @@ it('does not dispatch an unscoped action when a modern browser cannot report its
 
 it('keeps capture pending through a restart and shows inbox unavailability without an unknown outcome', async () => {
   let inbox = 'ready';
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox, analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox, findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   const request = vi.fn(async () => Response.json({ detail: 'starting' }, { status: 503 }));
   const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));

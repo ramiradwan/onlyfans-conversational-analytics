@@ -338,11 +338,11 @@ async def recurring_mentions(request: Request, response: Response,
 
 
 async def conversation_subjects(request: Request, response: Response,
-        request_version: str = Query(...), expected_publication_id: str = Query(...),
+        request_version: str = Query(...),
         conversation_id: SourceId = Query(...),
         row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(20, ge=1, le=100),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
+        policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
     response.headers.update(headers)
@@ -351,8 +351,7 @@ async def conversation_subjects(request: Request, response: Response,
         if any(key not in ConversationSubjectsRequest.model_fields or len(params.getlist(key)) != 1 for key in params):
             raise ValueError('invalid_report_parameters')
         plan = ConversationSubjectsRequest(
-            request_version=request_version, expected_publication_id=expected_publication_id,
-            conversation_id=conversation_id, row_cursor=row_cursor, row_limit=row_limit,
+            request_version=request_version, conversation_id=conversation_id, row_cursor=row_cursor, row_limit=row_limit,
             expected_normalization_sha256=expected_normalization_sha256)
         return await insights_service.fetch_findings(policy, plan)
     except AnalyticsError as error:

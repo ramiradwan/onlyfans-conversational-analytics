@@ -190,7 +190,7 @@ describe('Inbox REST paging', () => {
     const binding = 'boot.scope';
     const store = bridgeTransportStore;
     const search = vi.spyOn(websocketService, 'search').mockImplementation(() => {});
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' },
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
       { headers: { 'X-Bridge-Binding': binding } })));
     const stop = startReadiness(vi.fn(), binding);
     try {
@@ -392,7 +392,7 @@ it('keeps access to earlier search matches after last-page deletion', async()=>{
   const binding='boot.scope';
   const store=bridgeTransportStore;
   const search=vi.spyOn(websocketService,'search').mockImplementation(()=>{});
-  vi.stubGlobal('fetch', vi.fn(async()=>Response.json({inbox:'ready',analytics:'ready'},{headers:{'X-Bridge-Binding':binding}})));
+  vi.stubGlobal('fetch', vi.fn(async()=>Response.json({inbox:'ready',findings:'ready',analytics:'ready'},{headers:{'X-Bridge-Binding':binding}})));
   const stop=startReadiness(vi.fn(),binding);
   try{
     store.bindAccount('creator-1');
@@ -494,7 +494,7 @@ it('releases a scrolled page when the list goes away and when a search ends at t
 
   const binding = 'boot.scope';
   vi.spyOn(websocketService, 'search').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': binding } })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': binding } })));
   const stop = startReadiness(vi.fn(), binding);
   try {
     bridgeTransportStore.bindAccount('creator-1');
@@ -885,7 +885,7 @@ it('keeps search results through a drop and an update, until the view empties or
   const binding = 'boot.scope';
   const store = bridgeTransportStore;
   const search = vi.spyOn(websocketService, 'search').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' },
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
     { headers: { 'X-Bridge-Binding': binding } })));
   const stop = startReadiness(vi.fn(), binding);
   const session = (connection: string) => store.acceptSession({ creator_account_id: 'creator-1', binding, connection_id: connection,

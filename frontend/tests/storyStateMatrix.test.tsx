@@ -23,6 +23,7 @@ describe('complete story state matrix', () => {
   it('renders every selectable state in every view without duplicate IDs', () => {
     expect(storyAnalyticsStateOptions.map((option) => option.key)).toEqual([
       'loading',
+      'renewing',
       'unavailable',
       'building',
       'baseline',

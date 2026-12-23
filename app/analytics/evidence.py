@@ -274,7 +274,7 @@ class EvidenceResolver:
                 raise EvidenceUnavailable()
             try:
                 if report_read is not None:
-                    message = report_read(ref, entry.location, budget)
+                    message = report_read(ref, entry, budget)
                 else:
                     self._check_store(entry, account, budget)
                     message = self._read_exact(account, ref, entry.location, budget)

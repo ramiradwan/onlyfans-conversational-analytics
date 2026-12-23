@@ -406,6 +406,11 @@ def _display_response(projection, window, selected, opportunities, responded, ti
     )
 
 
+def _same_analysis(runtime, pipeline_revision, pipeline_config_digest) -> bool:
+    return (same_pipeline(pipeline_revision, runtime.pipeline.pipeline_revision)
+            and pipeline_config_digest == runtime.pipeline.pipeline_config_digest)
+
+
 def _projection_is_current(
     projection: AnalyticsProjection | None,
     runtime: AnalyticsRuntime,
@@ -414,9 +419,7 @@ def _projection_is_current(
     return bool(
         projection is not None
         and projection.source_revision == source_revision
-        and same_pipeline(projection.pipeline_revision, runtime.pipeline.pipeline_revision)
-        and projection.pipeline_config_digest
-        == runtime.pipeline.pipeline_config_digest
+        and _same_analysis(runtime, projection.pipeline_revision, projection.pipeline_config_digest)
     )
 
 
@@ -436,12 +439,13 @@ def _read_published(runtime, account, consume, *, summary=False):
         return None
 
     def accept(projection, *args):
-        if (not same_pipeline(projection.pipeline_revision, runtime.pipeline.pipeline_revision)
-                or projection.pipeline_config_digest != runtime.pipeline.pipeline_config_digest
+        if (not _same_analysis(runtime, projection.pipeline_revision, projection.pipeline_config_digest)
                 or runtime.pipeline._expired(projection)):
             raise ProjectionUnavailable(availability="building")
         return consume(projection, *args)
 
+    if consume is None:
+        accept = None
     from app.analytics.query_publication import PublicationAdvanced
 
     try:
@@ -454,6 +458,15 @@ def _read_published(runtime, account, consume, *, summary=False):
             return read(account, accept, summary=True)
     except ProjectionStorageUnavailable:
         return None
+
+
+def summary_answers(runtime, account) -> bool:
+    """Make the first checks of a summary read on its supported path, not all of them.
+
+    Assembly, the closing checks and the fallback are left out, so the read can still refuse after a yes.
+    """
+    row = _read_published(runtime, account, None, summary=True)
+    return row is not None and _same_analysis(runtime, row["pipeline_revision"], row["pipeline_config_digest"])
 
 
 async def _published(runtime, account, consume, *, summary=False):

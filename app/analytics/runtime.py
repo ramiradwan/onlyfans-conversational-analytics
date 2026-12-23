@@ -395,6 +395,7 @@ async def request_projection_rebuild(
     creator_account_id: str,
     *,
     source: CanonicalReadModelSource | None = None,
+    revision: int | None = None,
 ) -> bool:
     """Request a coalesced rebuild after a canonical commit."""
 
@@ -411,11 +412,28 @@ async def request_projection_rebuild(
     if runtime.scheduler.closed:
         return False
     runtime.scheduler.request_report_maintenance(creator_account_id)
-    revision = await runtime.scheduler.canonical_revision(creator_account_id)
+    if revision is None:
+        revision = await runtime.scheduler.canonical_revision(creator_account_id)
     await runtime.scheduler.request_recovery(creator_account_id, revision)
     if runtime.findings is not None:
         runtime.findings.wake()
     return True
+
+
+def request_rebuild_from_worker(creator_account_id: str, loop: asyncio.AbstractEventLoop) -> None:
+    """Request a rebuild if the source has a revision, and wait up to one second until it is pending.
+
+    This is best effort. If it fails or no scheduler runs, the periodic check finds the change, or the
+    check at the scheduler's next start.
+    """
+
+    read = getattr(analytics_runtime().source, "account_revision", None)
+    revision = read(creator_account_id) if callable(read) else None
+    if revision is not None:
+        # A busy loop must not hold the caller or a shutdown. The request can still run later.
+        asyncio.run_coroutine_threadsafe(
+            request_projection_rebuild(creator_account_id, revision=revision), loop
+        ).result(timeout=1)
 
 
 async def shutdown_default_analytics_runtime(*, timeout: float = 5.0) -> bool:

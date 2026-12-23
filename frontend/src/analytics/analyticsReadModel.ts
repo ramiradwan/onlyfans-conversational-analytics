@@ -95,6 +95,7 @@ export interface AnalyticsReadModel {
 export type AnalyticsFrameStatus = 'baseline' | 'model';
 
 export type AnalyticsReadState =
+  | { status: 'renewing'; data: null; isRefreshing: false; message: null }
   | { status: 'loading'; data: null; isRefreshing: false; message: string }
   | { status: 'building'; data: AnalyticsReadModel | null; isRefreshing: false; message: string; previousStatus: AnalyticsFrameStatus | null }
   | { status: 'unavailable'; data: null; isRefreshing: false; message: string }

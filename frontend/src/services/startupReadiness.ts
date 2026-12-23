@@ -3,9 +3,10 @@ import { z } from 'zod';
 import { startupCopy } from './startupCopy';
 
 const state = z.enum(['starting', 'ready', 'unavailable']);
-const responseSchema = z.object({ inbox: state, analytics: state });
-type Store = keyof z.infer<typeof responseSchema>;
-type Readiness = Record<Store, z.infer<typeof state> | 'checking'>;
+const responseSchema = z.object({ inbox: state, findings: state, analytics: state, removals: z.number().optional() });
+export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
+type Reported = Record<Exclude<Store, 'fan'>, z.infer<typeof state> | 'checking'> & { removals?: number; removed?: Record<string, number> };
+type Readiness = Reported & { fan: Reported['findings'] };
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
 let session: { onUnauthorized: () => void; binding?: string; verifying?: boolean } | null = null;
@@ -23,9 +24,47 @@ export function subscribeReadiness(listener: () => void) {
 }
 export function readiness() { return current; }
 
-function publish(next: Readiness | null) {
+type Heads = { metrics: string; findings: string };
+let beforeDisconnect: Heads | undefined;
+const versions = { metrics: 0, findings: 0 };
+// The findings version of the last removal in a conversation. The empty name stands for every conversation.
+const removals = new Map<string, number>();
+
+/** A reader of some conversations passes them, so the removals in all others leave its version as it is. */
+export function resultVersion(kind: keyof Heads, conversations?: readonly string[]) {
+  return conversations ? Math.max(...['', ...conversations].map(id => removals.get(id) ?? 0)) : versions[kind];
+}
+
+// Invalidate synchronously, including when both edges pass between React renders.
+export function onResultsRemoved(kind: keyof Heads, clear: () => void, conversations?: () => readonly string[]) {
+  let seen = versions[kind];
+  return subscribeReadiness(() => {
+    if (seen === versions[kind]) return;
+    const removed = resultVersion(kind, conversations?.()) > seen;
+    seen = versions[kind];
+    if (removed) clear();
+  });
+}
+
+// While the removals are all named, a fan's own report can be asked for. The service answers for each fan.
+function withFan({ removed, ...reported }: Reported): Readiness {
+  return reported.findings === 'starting' && removed ? { ...reported, removed, fan: 'ready' } : { ...reported, fan: reported.findings };
+}
+
+function publish(next: Readiness | null, markers?: Heads) {
+  const left = (store: Store) => current?.[store] === 'ready' && next?.[store] !== 'ready';
+  const gap = (kind: keyof Heads) => beforeDisconnect && markers && beforeDisconnect[kind] !== markers[kind];
+  const named = Object.entries(next?.removed ?? {}).filter(([id, count]) => current?.removed?.[id] !== count);
+  // The service counts every removal. Without names, a new count can concern any conversation.
+  const removal = current?.removals !== undefined && next && next.removals !== current.removals;
+  const unnamed = left('fan') || gap('findings') || removal && !next.removed;
+  if (left('analytics') || gap('metrics') || removal) versions.metrics++;
+  if (left('findings') || unnamed || named.length) versions.findings++;
+  if (unnamed) removals.clear();
+  for (const id of unnamed ? [''] : named.map(([id]) => id)) removals.set(id, versions.findings);
+  if (markers || !next) beforeDisconnect = undefined;
   // A repeated ready response still gives a waiting socket permission to retry.
-  if (next?.inbox !== current?.inbox || next?.analytics !== current?.analytics) current = next;
+  if (JSON.stringify(next) !== JSON.stringify(current)) current = next;
   for (const listener of listeners) listener();
 }
 
@@ -47,7 +86,7 @@ function schedule() {
 
 async function check() {
   const owner = session;
-  if (!owner || poll || bound) return;
+  if (!owner || poll || (bound && ![current?.findings, current?.fan, current?.analytics].includes('starting'))) return;
   cancelPoll();
   const controller = new AbortController();
   const ownsPoll = () => session === owner && poll === controller && !controller.signal.aborted;
@@ -69,8 +108,10 @@ async function check() {
     if (response.ok) {
       const result = responseSchema.safeParse(await response.json());
       if (ownsPoll() && result.success) {
-        retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready');
-        publish(result.data);
+        retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready')
+          || (bound && result.data.analytics === 'starting');
+        // Only the socket names removals, so its count and names stay together.
+        publish(withFan({ ...result.data, ...bound && { removals: current?.removals, removed: current?.removed } }));
       }
     }
   } catch {
@@ -124,7 +165,7 @@ export function startReadiness(onUnauthorized: () => void, binding?: string) {
   for (const name of ['online', 'visibilitychange', 'native-ready']) {
     (name === 'visibilitychange' ? document : window).addEventListener(name, wake, { signal: events.signal });
   }
-  publish({ inbox: 'checking', analytics: 'checking' });
+  publish(withFan({ inbox: 'checking', findings: 'checking', analytics: 'checking' }));
   void check();
   return () => {
     events.abort();
@@ -135,16 +176,21 @@ export function startReadiness(onUnauthorized: () => void, binding?: string) {
   };
 }
 
-export function acceptReadiness({ binding, ...stores }: Readiness & { binding: string }) {
+export function acceptReadiness({ binding, ...reported }: Reported & { binding: string }, markers?: Heads) {
   if (binding !== session?.binding) return false;
   bound = true;
   cancelPoll();
   attempt = 0;
-  publish(stores);
+  // A removal can hide in the gap until the markers are compared, so no name counts before that.
+  if (beforeDisconnect) delete reported.removed;
+  if (beforeDisconnect && reported.findings === 'ready') markers ??= { metrics: '', findings: '' };
+  publish(withFan(reported), markers);
   return true;
 }
 
-export function checkConnectionReadiness() {
+export function checkConnectionReadiness(publications?: Heads) {
+  // A connected page sees every removal. Only a gap needs a marker comparison.
+  beforeDisconnect = publications ?? beforeDisconnect;
   bound = false;
   if (poll || timer !== null) return;
   const since = Date.now() - lastClose;
@@ -159,13 +205,17 @@ export function recheck(store: Store, status: 'starting' | 'unavailable') {
   if (!current || current[store] === status) return;
   cancelPoll();
   publish({ ...current, [store]: status });
-  if (!bound) {
+  // A refusal can arrive after the socket has already delivered its last
+  // ready frame. Give the next frame priority, then verify readiness directly.
+  if (bound && store !== 'inbox' && status === 'starting') {
+    timer = setTimeout(check, Math.max(2000, retryAt - Date.now()));
+  } else if (!bound) {
     if (session && store === 'inbox') attempt = 0;
     schedule();
   }
 }
 
-function waitForReady(store: Store, signal?: AbortSignal | null, command = false) {
+export function waitForReady(store: Store, signal?: AbortSignal | null, command = false) {
   return new Promise<void>((resolve, reject) => {
     const finish = () => {
       const refused = command && current?.[store] === 'unavailable';
@@ -285,15 +335,15 @@ export async function readStoreData(store: Store, request: typeof fetch, url: st
 }
 
 // A read gets its normal deadline when it can run again.
-export function analyticsDeadline(expire: () => void, pause = true) {
-  if (!pause || !current) {
+export function analyticsDeadline(expire: () => void, store: Store | null = 'analytics') {
+  if (!store || !current) {
     const timer = setTimeout(expire, 12_000);
     return () => clearTimeout(timer);
   }
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let waiting: boolean | undefined;
   function sync() {
-    const next = current !== null && current.analytics !== 'ready';
+    const next = current !== null && current[store!] !== 'ready';
     if (next === waiting) return;
     waiting = next;
     clearTimeout(timeout);

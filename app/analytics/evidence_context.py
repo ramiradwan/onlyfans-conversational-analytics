@@ -10,7 +10,7 @@ from app.analytics.evidence_contracts import (
     ResolvedEvidenceContext,
 )
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
-from app.analytics.nlp_report_read import _accept, _latest_admitted, read_report
+from app.analytics.nlp_report_read import _accept, _latest_admitted, read_report, report_cut
 from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
 from app.analytics.query_sql import bounded_sql
 from app.models.question_evidence import ReportEvidenceReference, SourceSpan
@@ -139,8 +139,8 @@ def read_context(resources, policy, request, *, cancellation_check=None):
             raise EvidenceUnavailable()
         with resources.evidence.registered_report(policy, request.reference, budget) as entry:
             def select(db, state, selected):
-                if (state['availability'] != 'available' or request.expected_publication_id != state['publication_id']
-                        or request.reference.source_revision != state['source_revision']):
+                if (state['availability'] != 'available' or entry.source_cut != report_cut(state)
+                        or request.expected_publication_id != request.reference.report_publication):
                     raise EvidenceUnavailable()
                 with resources.source.history.database.read_snapshot() as c, bounded_sql(c, budget):
                     return neighbors(c, resources.source, account, entry.location, request,
@@ -149,8 +149,8 @@ def read_context(resources, policy, request, *, cancellation_check=None):
             def verify(c, account, state, page):
                 return verify_neighbors(c, account, request, page, resources.report_clock(), budget)
 
-            result = read_report(resources, policy, budget, select, verify=verify,
-                                 evidence_reference=request.reference, conversation=request.reference.conversation_ref)
+            result = read_report(resources, policy, budget, select, verify=verify, evidence_reference=request.reference,
+                                 chats=lambda *_: {entry.location.conversation_id})
             oldest = min(item.reference.sent_at for item in result.items)
             if isinstance(result.reply_to, EvidenceContextItem):
                 oldest = min(oldest, result.reply_to.reference.sent_at)

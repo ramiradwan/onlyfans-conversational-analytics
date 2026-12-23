@@ -1,6 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { useQuietReturn } from '../../hooks/useStartupMessage';
+import { startupCopy } from '../../services/startupCopy';
 import { VisuallyHidden } from '../ui';
+import { ResultSlot } from '../ui/ResultSlot';
+import { WaitingWords } from '../ui/StartupStatus';
 import './RecurringReportProgress.css';
 
 const stepOrder = ['unlock', 'files', 'scan', 'read', 'finish'] as const;
@@ -21,6 +25,7 @@ export type ReportProgressFinding = {
 };
 
 export type RecurringReportProgressProps = {
+  renewing?: boolean;
   scope: string;
   liveStatus: string;
   heading?: string;
@@ -176,7 +181,7 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
         const finding = known.get(id)!;
         const supporters = `${number.format(finding.supporters)} ${finding.supporters === 1 ? 'fan' : 'fans'}`;
         return <li key={id} data-finding-id={id} className="recurring-progress__finding">
-          <button type="button" className="recurring-progress__finding-link" onClick={() => onOpenPhrase(id)}>
+          <button type="button" data-result-key={finding.phrase} className="recurring-progress__finding-link" onClick={() => onOpenPhrase(id)}>
             <span className="recurring-progress__phrase" title={finding.phrase}>“{finding.phrase}”</span>
             <span className="recurring-progress__finding-bar" aria-hidden="true">
               <span style={{ width: `${finding.supporters / maximum * 100}%` }} />
@@ -199,13 +204,14 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
   </section>;
 }
 
-export function RecurringReportProgressCard({ scope, liveStatus, heading, steps, meter, findings, totalFindings, findingSummary,
+export function RecurringReportProgressCard({ renewing = false, scope, liveStatus, heading, steps, meter, findings, totalFindings, findingSummary,
   onOpenPhrase, onShowAll, footer, recovery }: RecurringReportProgressProps) {
   const title = useId();
   const ready = steps.files.status === 'done' && steps.unlock.status === 'done';
   const currentStep = stepOrder.find(id => steps[id].status === 'current');
+  const live = useQuietReturn(renewing, liveStatus);
   return <section className="recurring-progress" aria-labelledby={title} data-journey-state="textanalysis.report_progress">
-    <VisuallyHidden role="status">{liveStatus}</VisuallyHidden>
+    <VisuallyHidden role="status" aria-live={live}>{!renewing && liveStatus}</VisuallyHidden>
     <header className="recurring-progress__header">
       <ReportMark complete={steps.finish.status === 'done'} />
       <div>
@@ -213,8 +219,11 @@ export function RecurringReportProgressCard({ scope, liveStatus, heading, steps,
         <p>The app reads your saved fan messages. Open any phrase to read it in context.</p>
       </div>
     </header>
-    <ProgressMeter meter={meter} />
-    <div className="recurring-progress__body">
+    <div>
+      <WaitingWords renewing={renewing}>{startupCopy.report.starting}</WaitingWords>
+      <ResultSlot empty={renewing}><ProgressMeter meter={meter} /></ResultSlot>
+    </div>
+    <ResultSlot empty={renewing}><div className="recurring-progress__body">
       <ol className="recurring-progress__steps" aria-label="Progress">
         {stepOrder.map(id => {
           if (id === 'unlock' && ready) return null;
@@ -231,8 +240,8 @@ export function RecurringReportProgressCard({ scope, liveStatus, heading, steps,
       </ol>
       <EarlyFindings key={scope} findings={findings} totalFindings={totalFindings} findingSummary={findingSummary}
         onOpenPhrase={onOpenPhrase} onShowAll={onShowAll} />
-    </div>
-    <footer className="recurring-progress__footer" data-empty={footer?.title === '' && !recovery || undefined}>
+    </div></ResultSlot>
+    <ResultSlot empty={renewing}><footer className="recurring-progress__footer" data-empty={footer?.title === '' && !recovery || undefined}>
       <div>
         <strong>
           {footer?.estimated && <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -247,6 +256,6 @@ export function RecurringReportProgressCard({ scope, liveStatus, heading, steps,
         <p>{footer?.title !== '' && 'You can use the rest of the app meanwhile'}</p>
         {recovery && <button className="recurring-progress__action" type="button" onClick={recovery.run}>{recovery.label}</button>}
       </div>
-    </footer>
+    </footer></ResultSlot>
   </section>;
 }

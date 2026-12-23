@@ -1,11 +1,11 @@
 
 import { z } from 'zod';
 
-import { readBoundedFindingsJson } from './findingsClient';
-import { instantMicros } from './findingsContract';
-import { publication, reportPin, samePublication, type FindingsPublication } from './findingsPublication';
+import { FindingsClientError, readBoundedFindingsJson } from './findingsClient';
+import { FindingsContractError, instantMicros } from './findingsContract';
+import { publication } from './findingsPublication';
 import { literalKey, subjectKey } from './literalsContract';
-import { evidenceKey, reportEvidence } from './questionContract';
+import { evidenceKey, expectedAccountRef, reportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
 import { readStoreData } from '../services/startupReadiness';
@@ -30,6 +30,8 @@ const subject = z.object({
 const report = z.object({
   schema_version: z.literal('analytics-conversation-subjects.v1'),
   publication,
+  /** The subjects and counts cover every conversation with this fan. */
+  conversations: z.array(z.string()).min(1),
   normalization_sha256: z.string().regex(/^sha256:[0-9a-f]{64}$/).nullable(),
   effective_window: z.object({ scope: z.literal('effective'), start: instant.nullable(), end: instant.nullable() }).strict(),
   availability: z.enum(['available', 'unavailable']),
@@ -41,19 +43,31 @@ const report = z.object({
 
 export type ConversationSubjectsReport = z.infer<typeof report>;
 export type ConversationSubjectMention = z.infer<typeof mention>;
-type PageRequest = {
-  conversationId: string; baseline: FindingsPublication;
-  rowCursor?: string; normalization?: string;
-};
+type PageRequest = { account: string; conversationId: string; rowCursor?: string | null; normalization?: string | null };
 
 function check(condition: unknown): asserts condition {
-  if (!condition) throw new Error('The saved report could not be verified.');
+  if (!condition) throw new FindingsContractError();
 }
 
-function verifyReport(value: unknown, request: PageRequest): ConversationSubjectsReport {
+const refusal = z.object({ detail: z.object({ code: z.string() }) });
+
+/** A refused report has messages that are being removed, so nothing of it may stay on the screen. */
+export const refusedReport = () => new FindingsClientError('building', 'This report is changing.');
+
+async function readFailure(response: Response, request: PageRequest) {
+  const { status } = response;
+  if (status === 401 || status === 403) return new FindingsClientError('unavailable', 'Your session ended.');
+  const { data } = refusal.safeParse(await readBoundedFindingsJson(response, 4096).catch(() => null));
+  if (status === 503 && data?.detail.code.startsWith('report_')) return refusedReport();
+  // A newer report refuses the cursor of the last one, so the read starts again.
+  return new FindingsClientError('error', 'The report could not be read.', status >= 500 || Boolean(request.rowCursor));
+}
+
+async function verifyReport(value: unknown, request: PageRequest): Promise<ConversationSubjectsReport> {
   const page = report.parse(value);
-  check(samePublication(page.publication, request.baseline));
-  check(request.normalization === undefined || page.normalization_sha256 === request.normalization);
+  check(page.publication.account_ref === await expectedAccountRef(request.account)
+    && page.conversations.includes(request.conversationId));
+  check(!request.normalization || page.normalization_sha256 === request.normalization);
   const { start, end } = page.effective_window;
   const { items, next_cursor, has_more } = page.row_page;
   const available = page.availability === 'available';
@@ -99,18 +113,18 @@ function verifyReport(value: unknown, request: PageRequest): ConversationSubject
 }
 
 export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind(globalThis)) {
-  const sources = createQuestionApi({ fetcher });
+  const sources = createQuestionApi({ fetcher, store: 'fan' });
   return {
     evidence: sources.evidence,
     context: sources.context,
     async read(request: PageRequest, signal: AbortSignal) {
-      const params = new URLSearchParams({ ...reportPin(request.baseline), conversation_id: request.conversationId });
-      if (request.rowCursor !== undefined) params.set('row_cursor', request.rowCursor);
-      if (request.normalization !== undefined) params.set('expected_normalization_sha256', request.normalization);
-      const response = await readStoreData('analytics', fetcher, FINDINGS + '/conversation-subjects?' + params, {
+      const params = new URLSearchParams({ request_version: 'analytics-findings-request.v1', conversation_id: request.conversationId });
+      if (request.rowCursor) params.set('row_cursor', request.rowCursor);
+      if (request.normalization) params.set('expected_normalization_sha256', request.normalization);
+      const response = await readStoreData('fan', fetcher, FINDINGS + '/conversation-subjects?' + params, {
         credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Accept: 'application/json' },
       });
-      check(response.ok);
+      if (!response.ok) throw await readFailure(response, request);
       return verifyReport(await readBoundedFindingsJson(response), request);
     },
   };
