@@ -71,6 +71,7 @@ class AnalyticsProjectionStore(Protocol):
         creator_account_id: str,
         *,
         canonical_identity: CanonicalIdentity | None = None,
+        cancellation_check: CancellationCheck | None = None,
     ) -> AnalyticsProjection | None: ...
 
     def replace(
@@ -221,7 +222,9 @@ class InMemoryAnalyticsProjectionStore:
         creator_account_id: str,
         *,
         canonical_identity: CanonicalIdentity | None = None,
+        cancellation_check: CancellationCheck | None = None,
     ) -> AnalyticsProjection | None:
+        del cancellation_check
         with self._lock:
             generation = self._visible_generation_locked(
                 creator_account_id, canonical_identity

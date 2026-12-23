@@ -399,17 +399,18 @@ def insert_message(db, seq, generation, account, metric, item, key):
     fact_id = db.execute("INSERT INTO analysis_messages VALUES (NULL," +
         ",".join("?" for _ in values) + ")", values).lastrowid
     for kind, ordinal, ref, taxonomy, label, confidence, evidence in mentions:
-        existing = db.execute("""SELECT concept_id,taxonomy_or_type,label FROM analysis_concepts
+        identity = stable_node_id(account, GraphNodeKind.ENTITY if kind else GraphNodeKind.TOPIC,
+                                  opaque("x1" if kind else "t1", ref))
+        shared = (prefix(identity), taxonomy, label)
+        existing = db.execute("""SELECT concept_id,node_prefix,taxonomy_or_type,label FROM analysis_concepts
             WHERE creator_account_id=? AND kind=? AND reference=?""", (account, kind, ref)).fetchone()
         if existing:
-            if tuple(existing)[1:] != (taxonomy, label):
+            if tuple(existing)[1:] != shared:
                 raise ValueError("analysis_concept_collision")
             concept = existing[0]
         else:
-            identity = stable_node_id(account, GraphNodeKind.ENTITY if kind else GraphNodeKind.TOPIC,
-                                      opaque("x1" if kind else "t1", ref))
             concept = db.execute("INSERT INTO analysis_concepts VALUES (NULL,?,?,?,?,?,?,?)",
-                (generation, account, kind, ref, prefix(identity), taxonomy, label)).lastrowid
+                (generation, account, kind, ref, *shared)).lastrowid
         db.execute("INSERT INTO analysis_mentions VALUES (?,?,?,?,?,?)",
                    (fact_id, kind, ordinal, concept, confidence, evidence))
     nodes, edges = expanded_message(account, metric, item, None, routes_only=True)

@@ -9,7 +9,7 @@ import json
 import secrets
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import RLock
 from typing import Callable, ContextManager, Iterator, Protocol
@@ -109,7 +109,11 @@ class PipelineRun:
 
 @dataclass(frozen=True, slots=True)
 class ProjectionCandidate:
-    """Immutable handoff from background computation to active publication."""
+    """Handoff from background computation to active publication.
+
+    With a reference it holds no analysis content, and each artifact() call reads that exact generation again.
+    Without one it carries an encoded snapshot.
+    """
 
     creator_account_id: str
     source_revision: int
@@ -297,7 +301,32 @@ class AnalyticsPipeline:
                     else:
                         self._account_locks.pop(creator_account_id, None)
 
+    def _saved_generation(self, creator_account_id, canonical_identity, *, full_rebuild, cancellation_check):
+        """Read the saved generation in full, or only identify it if the build reuses none of its rows.
+
+        A store without generation references, such as the memory store, always gives the full projection.
+        """
+
+        read = getattr(self.projections, "active_generation_reference", None) if full_rebuild else None
+        if not callable(read):
+            read = self.projections.get
+        return read(creator_account_id, canonical_identity=canonical_identity, cancellation_check=cancellation_check)
+
+    def _unchanged_reference(self, creator_account_id, canonical_identity, projection, cancellation_check):
+        """Identify the live generation, which must still be the one that the projection was read from."""
+
+        reference = self.projections.active_generation_reference(
+            creator_account_id, canonical_identity=canonical_identity, cancellation_check=cancellation_check,
+        )
+        fields = ("projection_generation", "projection_digest", "graph_digest")
+        if (reference is None or projection is None
+                or any(getattr(reference, name) != getattr(projection, name) for name in fields)):
+            raise CanonicalRevisionChanged()
+        return reference
+
     def _expired(self, projection) -> bool:
+        if isinstance(projection, GenerationReference):
+            return projection.retention_due_at is not None and projection.retention_due_at <= self._retention_clock()
         first = getattr(projection.message_enrichments, "first_source_at", None)
         if first is not None:
             return first + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) <= self._retention_clock()
@@ -389,7 +418,10 @@ class AnalyticsPipeline:
         publication_epoch: str | None = None,
         cancellation_check: CancellationCheck | None = None,
     ) -> ProjectionCandidate:
-        """Compute an immutable candidate without mutating active stores."""
+        """Compute a candidate and stage it inactive.
+
+        The active publication stays as it is, except that one past its age limit is cleared first.
+        """
 
         check_cancelled(cancellation_check)
         if not creator_account_id.strip():
@@ -415,16 +447,19 @@ class AnalyticsPipeline:
                     )
                     current = None
                     if not verified_predecessor:
-                        current = self.projections.get(
-                            creator_account_id,
-                            canonical_identity=account_identity,
+                        current = self._saved_generation(
+                            creator_account_id, account_identity, full_rebuild=full_rebuild,
+                            cancellation_check=cancellation_check,
                         )
                     if current is not None and self._expired(current):
                         self.projections.clear(creator_account_id)
                         current = None
                     existing = current
                     if existing is None and not verified_predecessor and not self._uses_analysis_facts:
-                        existing = self.projections.get(creator_account_id)
+                        existing = self._saved_generation(
+                            creator_account_id, None, full_rebuild=full_rebuild,
+                            cancellation_check=cancellation_check,
+                        )
                     graph_revision = (None if force or verified_predecessor else self.graph.partition_revision(
                         account_ref(creator_account_id)
                     ))
@@ -438,16 +473,39 @@ class AnalyticsPipeline:
                         == self.pipeline_config_digest
                         and graph_revision == account.view_revision
                     ):
-                        return self._candidate(
-                            self._artifact(current, creator_account_id),
+                        if not getattr(self.projections, "generation_references_supported", lambda: False)():
+                            return self._candidate(
+                                self._artifact(current, creator_account_id),
+                                creator_account_id=creator_account_id,
+                                canonical_snapshot=account_identity,
+                                source_identity_proof=source_proof,
+                                publication_epoch=publication_epoch,
+                                staged_generation_id=None,
+                                reset_derived=False,
+                                requires_publication=False,
+                                attempts=attempt,
+                            )
+                        try:
+                            reference = self._unchanged_reference(
+                                creator_account_id, account_identity, current, cancellation_check)
+                        except CanonicalRevisionChanged:
+                            continue
+                        return ProjectionCandidate(
                             creator_account_id=creator_account_id,
-                            canonical_snapshot=account_identity,
-                            source_identity_proof=source_proof,
+                            source_revision=reference.source_revision,
+                            projection_generation=reference.projection_generation,
+                            pipeline_revision=reference.pipeline_revision,
+                            pipeline_config_digest=reference.pipeline_config_digest,
+                            canonical_content_digest=account_identity.content_digest,
                             publication_epoch=publication_epoch,
                             staged_generation_id=None,
+                            artifact_json=b"",
                             reset_derived=False,
                             requires_publication=False,
                             attempts=attempt,
+                            reference=reference,
+                            source_identity_proof=source_proof,
+                            _artifact_reader=lambda: self._read_reference(creator_account_id, reference),
                         )
 
                     reset_derived = force or (
@@ -475,10 +533,13 @@ class AnalyticsPipeline:
                     except CanonicalRevisionChanged:
                         continue
                     publication = {}
+                    if isinstance(current, GenerationReference):
+                        # The number of this build follows from it, and nothing has checked its content.
+                        publication["predecessor"] = current.generation_id
                     if getattr(account, "question_db", None) is not None:
                         from app.analytics.query_canonical import capture_removals
 
-                        publication = dict(removals=capture_removals(account.question_db, creator_account_id))
+                        publication["removals"] = capture_removals(account.question_db, creator_account_id)
                         if getattr(source_proof, "cut", None):
                             publication["source_identity_proof"] = source_proof
                 check_cancelled(cancellation_check)
@@ -520,6 +581,7 @@ class AnalyticsPipeline:
                     requires_publication=True,
                     attempts=attempt,
                 )
+        check_cancelled(cancellation_check)
         raise CanonicalRevisionChanged()
 
     def _read_reference(self, account_id, reference):
@@ -537,7 +599,8 @@ class AnalyticsPipeline:
         reference = candidate.reference
         artifact = None if reference is not None else candidate.artifact()
         projection = reference if reference is not None else artifact.projection
-        if reference is not None:
+        unchanged = candidate.staged_generation_id is None and not candidate.requires_publication
+        if reference is not None and not unchanged:
             if candidate.staged_generation_id != reference.generation_id or candidate.publication_epoch != reference.publication_epoch:
                 raise CanonicalRevisionChanged()
             self.projections.check_generation_reference(candidate.creator_account_id, reference)
@@ -593,6 +656,7 @@ class AnalyticsPipeline:
             existing = self.projections.get(
                 candidate.creator_account_id,
                 canonical_identity=expected_identity,
+                cancellation_check=candidate.publication_cancelled,
             )
             graph_revision = self.graph.partition_revision(
                 account_ref(candidate.creator_account_id)
@@ -600,14 +664,20 @@ class AnalyticsPipeline:
             if existing is not None and existing.source_revision > candidate.source_revision:
                 raise CanonicalRevisionChanged()
             if not candidate.requires_publication:
-                if (
-                    existing == projection
-                    and graph_revision == candidate.source_revision
-                ):
+                live = None
+                if reference is None:
+                    same = existing == projection
+                else:
+                    # Another build may have published the same content again. The run then refers to that generation.
+                    live = self._unchanged_reference(
+                        candidate.creator_account_id, expected_identity, existing, candidate.publication_cancelled)
+                    same = live == replace(reference, generation_id=live.generation_id,
+                                           publication_epoch=live.publication_epoch)
+                if same and graph_revision == candidate.source_revision:
                     return PipelineRun(
                         _artifact=artifact,
-                        _artifact_reader=candidate.artifact if artifact is None else None,
-                        reference=reference,
+                        _artifact_reader=(lambda: self._read_reference(candidate.creator_account_id, live)) if live else None,
+                        reference=live,
                         changed=False,
                         attempts=candidate.attempts,
                     )
@@ -799,7 +869,7 @@ class AnalyticsPipeline:
 
     def _next_generation(
         self,
-        existing: AnalyticsProjection | None,
+        existing: AnalyticsProjection | GenerationReference | None,
         source_revision: int,
     ) -> int:
         if existing is None:
