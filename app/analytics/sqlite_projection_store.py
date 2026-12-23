@@ -1811,11 +1811,7 @@ class SQLiteAnalyticsProjectionStore:
         if eligible is None:
             return 0
 
-        with self.database.transaction() as connection:
-            from app.analytics.validation_receipt import content_stamp
-            with self._startup_lock:
-                cached = self._active_analysis
-            refresh = cached and cached[2] == content_stamp(connection)
+        with self.proof_keeping_transaction() as connection:
             with generation_retirement_cache(connection):
                 rows = connection.execute(
                     f"""
@@ -1837,12 +1833,27 @@ class SQLiteAnalyticsProjectionStore:
                         "DELETE FROM projection_generations WHERE generation_id=? AND status='retired'",
                         (row[0],),
                     )
-            if refresh:
-                stamp = content_stamp(connection)
-                with self._startup_lock:
-                    if stamp and self._active_analysis is cached:
-                        self._active_analysis = (*cached[:2], stamp, cached[3])
         return len(rows)
+
+    @contextmanager
+    def proof_keeping_transaction(self):
+        """Hand the proof of the active publication on past writes that touch nothing it covers.
+
+        The proof must match before the first write. It takes the new stamp only after the commit.
+        """
+        from app.analytics.validation_receipt import content_stamp
+
+        with self.database.transaction() as connection:
+            with self._startup_lock:
+                proof = self._active_analysis
+            kept = (proof is not None and connection._secured_file_identity == self._opening_file_identity
+                    and proof[2] == content_stamp(connection))
+            yield connection
+            stamp = content_stamp(connection) if kept else None
+        if stamp is not None:
+            with self._startup_lock:
+                if self._active_analysis is proof:
+                    self._active_analysis = (*proof[:2], stamp, proof[3])
 
     def _validate_and_mark_generation(self, generation_id: str) -> None:
         self._validate_persisted_generation(generation_id, allow_building=True)

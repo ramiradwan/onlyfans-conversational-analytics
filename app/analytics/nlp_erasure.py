@@ -133,6 +133,8 @@ class FindingsErasure:
     def __init__(self, source, projections, *, clock):
         self.source = source
         self.database = projections.database
+        # Every write of the erasure uses this transaction. None may touch a row of a publication.
+        self.transaction = projections.proof_keeping_transaction
         self.deletions = ManagedDeletionOperations(source.history.database)
 
         def utc_clock():
@@ -145,7 +147,7 @@ class FindingsErasure:
 
     @contextmanager
     def _write(self, state):
-        with self.database.transaction() as db:
+        with self.transaction() as db:
             row = db.execute(
                 "SELECT * FROM nlp_erasure_state WHERE account_ref=?",
                 (state["account_ref"],),
@@ -176,7 +178,7 @@ class FindingsErasure:
         if state is None or (state["target_revision"] < target_revision
                              and (state["phase"] == "complete" or account_wide or not state["identity"])):
             # Serialize even an empty account with writers before issuing its receipt.
-            with self.database.transaction() as db:
+            with self.transaction() as db:
                 current = db.execute("SELECT * FROM nlp_erasure_state WHERE account_ref=?", (ref,)).fetchone()
                 if (dict(current) if current else None) != state:
                     return None

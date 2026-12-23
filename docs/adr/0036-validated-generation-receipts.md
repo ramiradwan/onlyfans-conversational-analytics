@@ -3,6 +3,7 @@
 - Status: accepted
 - Amended: 2026-12-14 (separate report assurance from graph receipts).
 - Amended: 2026-12-23 (reuse the scheduler's check while the storage stamp matches).
+- Amended: 2026-12-23 (keep the proof of the active publication past an erasure).
 
 <!-- CODE-VERIFY: Check validation_receipt.py, source_tokens.py, pipeline.py, sqlite_projection_store.py, and projection_activation.py before changing proof-reuse claims. -->
 
@@ -15,6 +16,10 @@ The analytics database maintains a monotonic content epoch through insert, updat
 Activation consumes a receipt once, inside its existing immediate transaction. That transaction excludes competing writers until the active-generation change commits. The receipt expires after 60 seconds; at most eight receipts are retained. The exact tracking-trigger definitions and catalog version must match the reviewed contract. No receipt is persisted or accepted from a caller.
 
 A missing, expired, evicted or mismatched receipt requires independent full validation. Changes to tracked generation content, the schema, store identity or bound generation fields invalidate reuse. A future catalog version disables reuse until its tracked tables are reviewed. Startup, recovery, explicit artifact reads and backup retain their full validation paths.
+
+### Proof of the active publication
+
+The process-local proof that a writer reuses for the active selection under ADR 0020 binds the same store, schema and content epoch. Two writers change tracked content without touching a row that this proof covers: the collection of retired generations and the findings erasure, which records its own progress. Each can hand the proof on to the stamp at the end of its own transaction, after the commit and only if the proof matched before the first write of that transaction. Any other tracked write, a changed schema or trigger, another file or a restart ends the proof. Receipts and currentness proofs are never handed on.
 
 ## Authority and retention
 

@@ -44,12 +44,22 @@ def point_changes(snapshot, account, publication, check):
             (locator, account)).fetchone()
         if row and row["chat_id"] == chat:
             current[chat].append(row)
-    return changes, current
+    # A deleted conversation or participant leaves no location for the messages that went with it.
+    deleted = {chat for chat, in db.execute("""SELECT scope_key FROM deletion_barriers
+            WHERE creator_account_id=? AND deletion_revision>? AND scope_kind='conversation'
+        UNION ALL SELECT s.chat_id FROM deletion_barriers AS b
+            JOIN participant_deletion_chat_scopes AS s
+              ON s.creator_account_id=b.creator_account_id AND s.participant_scope_key=b.scope_key
+            WHERE b.creator_account_id=? AND b.deletion_revision>? AND b.scope_kind='participant'""",
+        (account, watermark["cut"][9]) * 2)}
+    return changes, current, deleted
 
 
 def update_conversation(pipeline, account, snapshot, previous, points, cutoff, cancellation, check):
     db, chat = snapshot.question_db, previous.chat
-    locations, current = points
+    locations, current, deleted = points
+    if chat in deleted:
+        return NotImplemented
     changes = locations[chat]
     who = db.execute("""SELECT platform_user_id FROM account_chats
         WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""", (account, chat)).fetchone()
@@ -149,6 +159,9 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
     from app.analytics.graph_analysis_order import key, splice
     from app.analytics.graph_analysis_versions import detached_metrics, message_keys
 
+    locations, current, deleted = points
+    if chat in deleted:
+        return None
     ref = binary(old.conversation_ref)
     order = parent.order.get(ref)
     if not order or any(p.preceding_messages or p.following_messages for p in pipeline.enrichment._input_policies):
@@ -167,7 +180,6 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
         return None
     if coverage:
         coverage.pop("generation_id")
-    locations, current = points
     rows = parent.rows[ref]
     expired = bisect_right(rows, cutoff, key=lambda row: row[0].enrichment.sent_at)
     removed = set(range(expired))
