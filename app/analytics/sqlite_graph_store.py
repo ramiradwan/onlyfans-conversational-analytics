@@ -1919,15 +1919,15 @@ class SQLiteGraphGenerationWriter:
             return 0.0
         return max(0.0, deadline - time.monotonic())
 
-    def _lease_wait_hint_seconds(self) -> float:
+    def _lease_wait_hint_seconds(self, longest: float = 0.25) -> float:
         remaining = self._remaining_lease_seconds()
         if remaining <= 0:
             return min(0.25, max(0.01, self._lease_seconds / 2))
-        return min(0.25, max(0.01, remaining / 2))
+        return min(longest, max(0.01, remaining / 2))
 
     @observing_damage_within(lambda self: self.database)
     @contextmanager
-    def lease_session(self):
+    def lease_session(self, check: Callable[[], None] = lambda: None):
         thread_id = threading.get_ident()
         with self._state_lock:
             if self._lease_session_depth:
@@ -1953,7 +1953,9 @@ class SQLiteGraphGenerationWriter:
         try:
             self._check_heartbeat()
             self._write_connection = self.database.connect()
-            self._renew_on_connection(self._write_connection)
+            # A refused renewal ends the build, so it waits like any other write.
+            self._renew_on_connection(self._write_connection, longest_wait=self.database.busy_timeout_ms / 1_000)
+            check()
             with self._state_lock:
                 self._terminal_transition = False
             self._start_heartbeat()
@@ -2295,9 +2297,8 @@ class SQLiteGraphGenerationWriter:
         try:
             with self._write_gate:
                 self._check_heartbeat()
-                connection.execute(
-                    f"PRAGMA busy_timeout={max(1, int(self._lease_wait_hint_seconds() * 1_000))}"
-                )
+                wait = self._lease_wait_hint_seconds(self.database.busy_timeout_ms / 1_000)
+                connection.execute(f"PRAGMA busy_timeout={max(1, int(wait * 1_000))}")
                 connection.execute("BEGIN IMMEDIATE")
                 self._renew_owned(connection)
                 try:
@@ -2318,6 +2319,7 @@ class SQLiteGraphGenerationWriter:
         connection: sqlite3.Connection,
         *,
         nonblocking: bool = False,
+        longest_wait: float = 0.25,
     ) -> bool:
         acquired = self._write_gate.acquire(blocking=not nonblocking)
         if not acquired:
@@ -2325,7 +2327,7 @@ class SQLiteGraphGenerationWriter:
         started = time.monotonic()
         try:
             connection.execute(
-                f"PRAGMA busy_timeout={max(1, int(self._lease_wait_hint_seconds() * 1_000))}"
+                f"PRAGMA busy_timeout={max(1, int(self._lease_wait_hint_seconds(longest_wait) * 1_000))}"
             )
             connection.execute("BEGIN IMMEDIATE")
             try:

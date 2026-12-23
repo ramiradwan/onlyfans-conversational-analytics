@@ -16,6 +16,7 @@ import pytest
 
 from app.analytics.errors import (
     CanonicalRevisionChanged,
+    ProjectionBuildCancelled,
     ProjectionStorageUnavailable,
 )
 from app.analytics.graph_identity import graph_id
@@ -1410,6 +1411,209 @@ def test_operational_projection_open_retries_original_store(tmp_path, monkeypatc
         assert not list(tmp_path.glob(".*.quarantine*"))
     finally:
         store.close()
+
+
+@contextmanager
+def opened_lazy_store(tmp_path):
+    """An open lazy store, a pipeline that builds in it, and the failures it reports."""
+    from app.analytics.retention_store import RetentionBoundLazySQLiteAnalyticsProjectionStore
+    from tests.continuous_analytics_fixture import NOW, make_fixture
+
+    fixture = make_fixture(tmp_path)
+    fixture.stores.projections.close()
+    store = RetentionBoundLazySQLiteAnalyticsProjectionStore(
+        tmp_path / "analytics.sqlite3", activation=fixture.repositories.projection_activation,
+        canonical_identity_reader=fixture.source.read_identity, clock=lambda: NOW,
+    )
+    reported = []
+    store.set_failure_callback(reported.append)
+    try:
+        store.ensure_ready()
+        yield store, AnalyticsPipeline(fixture.source, projections=store, clock=lambda: NOW), reported
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("step", [
+    "_renew_on_connection", "_owned_transaction", "_quiesce_heartbeat_for_terminal_transition",
+], ids=["first_renewal", "content", "validation"])
+def test_build_waits_for_a_lock_that_another_connection_holds(tmp_path, monkeypatch, step):
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    run, waits = getattr(SQLiteGraphGenerationWriter, step), []
+    with opened_lazy_store(tmp_path) as (store, pipeline, reported):
+        opened = store._store
+        with closing(store.database.open_detached(store.path)) as other:
+            release = threading.Timer(0.5, other.rollback)
+
+            def ask_for_the_lock(statement):
+                if statement == "BEGIN IMMEDIATE" and not waits:
+                    waits.append(other.in_transaction)
+                    release.start()
+
+            def meet_a_held_lock_once(writer, *args, **kwargs):
+                if not waits:
+                    other.execute("BEGIN IMMEDIATE")
+                    # The lock is held until some time after this connection's own statement started.
+                    writer._write_connection.set_trace_callback(ask_for_the_lock)
+                return run(writer, *args, **kwargs)
+
+            monkeypatch.setattr(SQLiteGraphGenerationWriter, step, meet_a_held_lock_once)
+            try:
+                pipeline.project_account(ACCOUNT)
+            finally:
+                if waits:
+                    release.join()
+        assert waits == [True]
+        assert store._store is opened
+        assert not reported
+
+
+@pytest.mark.parametrize("step", ["_renew_on_connection", "_start_heartbeat"], ids=["renewed", "before_content"])
+def test_cancelled_build_does_not_wait_for_a_second_lock(tmp_path, monkeypatch, step):
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    run, cancelled = getattr(SQLiteGraphGenerationWriter, step), threading.Event()
+    with opened_lazy_store(tmp_path) as (store, pipeline, reported):
+        opened = store._store
+        with closing(store.database.open_detached(store.path)) as other:
+            def cancel_and_hold_the_lock(*args, **kwargs):
+                result = run(*args, **kwargs)
+                if not cancelled.is_set():
+                    cancelled.set()
+                    other.execute("BEGIN IMMEDIATE")
+                return result
+
+            monkeypatch.setattr(SQLiteGraphGenerationWriter, step, cancel_and_hold_the_lock)
+            with pytest.raises(ProjectionBuildCancelled):
+                pipeline.build_candidate(ACCOUNT, cancellation_check=cancelled.is_set)
+            assert other.in_transaction
+        assert store._store is opened
+        assert not reported
+
+
+def test_every_failure_of_a_reopened_store_is_reported(tmp_path, monkeypatch):
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    def fail(*args):
+        raise sqlite3.OperationalError("fixture disk error")
+
+    with opened_lazy_store(tmp_path) as (store, _, reported):
+        for failures in (1, 2):
+            monkeypatch.setattr(store._store, "get", fail)
+            for _ in range(2):
+                with pytest.raises(ProjectionStorageUnavailable):
+                    store.get(ACCOUNT)
+            assert reported == [ACCOUNT] * failures
+            # A bound reader can open the store again before the scheduler does.
+            with store.lifecycle_store():
+                pass
+
+
+@pytest.mark.asyncio
+async def test_refused_cleanup_after_the_store_closed_does_not_strand_the_account(tmp_path, monkeypatch):
+    from tests.continuous_analytics_fixture import ACCOUNT, NOW
+
+    second = f"{ACCOUNT}-second"
+
+    def fail(*args):
+        raise sqlite3.OperationalError("fixture disk error")
+
+    with opened_lazy_store(tmp_path) as (store, pipeline, _):
+        with pipeline.source.history.database.transaction() as db:
+            db.execute("INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,1,?)",
+                       (second, NOW.isoformat()))
+        opened, build, discard, refused = store._store, pipeline.build_candidate, pipeline.discard_candidate, []
+
+        def close_the_store_during_the_second_build(account, **kwargs):
+            candidate = build(account, **kwargs)
+            if account == second and store._store is opened:
+                monkeypatch.setattr(opened, "get", fail)
+                with pytest.raises(ProjectionStorageUnavailable):
+                    store.get(ACCOUNT)
+                with store.lifecycle_store():
+                    pass
+            return candidate
+
+        def observed_discard(candidate):
+            try:
+                discard(candidate)
+            except Exception as error:
+                refused.append((candidate.creator_account_id, type(error)))
+                raise
+
+        monkeypatch.setattr(pipeline, "build_candidate", close_the_store_during_the_second_build)
+        monkeypatch.setattr(pipeline, "discard_candidate", observed_discard)
+        scheduler = InProcessProjectionScheduler(pipeline, worker_count=1)
+
+        def readiness():
+            return [scheduler.startup_readiness(account) for account in (ACCOUNT, second)]
+
+        try:
+            await scheduler.reconcile_once()
+            workers = await asyncio.gather(*scheduler._workers, return_exceptions=True)
+            assert refused == [(second, ProjectionActivationConflict)]
+            assert readiness() == ["ready", "unavailable"]
+            assert workers == [None] and not scheduler._work
+            assert scheduler.state(second).reason_code == ProjectionStorageUnavailable.code
+
+            await scheduler.reconcile_once()
+            await asyncio.gather(*scheduler._workers)
+            assert readiness() == ["ready", "ready"]
+            assert scheduler.state(second).availability == AvailabilityStatus.AVAILABLE
+            assert store.get(second) is not None
+            assert not scheduler._work and len(refused) == 1
+        finally:
+            assert await scheduler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_failed", [False, True], ids=["open_store", "failed_store"])
+async def test_replaced_epochs_keep_no_canonical_connection_open(tmp_path, monkeypatch, store_failed):
+    def scheduler_reopens(store):
+        store.ensure_ready()
+
+    def reader_reopens(store):
+        with store.lifecycle_store():
+            pass
+
+    def refuse(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    with opened_lazy_store(tmp_path) as (store, pipeline, _):
+        activation, open_epoch = store.activation, pipeline.open_publication_epoch
+        path, revoke, epochs = activation.database.path, activation.revoke_publication_epoch, []
+
+        def fail(reopen):
+            store._mark_failed(store._store, None, quarantine=False)
+            reopen(store)
+
+        def fail_once_while_opening(*args, **kwargs):
+            monkeypatch.setattr(pipeline, "open_publication_epoch", open_epoch)
+            epoch = open_epoch(*args, **kwargs)
+            fail(scheduler_reopens)
+            return epoch
+
+        monkeypatch.setattr(pipeline, "open_publication_epoch", fail_once_while_opening)
+        scheduler = InProcessProjectionScheduler(pipeline, worker_count=1)
+        try:
+            for reopen, revocation in (
+                (scheduler_reopens, revoke), (reader_reopens, revoke), (scheduler_reopens, refuse), (reader_reopens, revoke),
+            ):
+                epochs.append(await scheduler._ensure_publication_epoch())
+                assert LocalSQLite.open_connection_count(path) == 1
+                fail(reopen)
+                monkeypatch.setattr(activation, "revoke_publication_epoch", revocation)
+            epochs.append(await scheduler._ensure_publication_epoch())
+            if store_failed:
+                store._mark_failed(store._store, None, quarantine=False)
+        finally:
+            assert await scheduler.close()
+        assert LocalSQLite.open_connection_count(path) == 0
+        with activation.database.read() as connection:
+            open_epochs = {row[0] for row in connection.execute(
+                "SELECT publication_epoch FROM analytics_projection_publication_epochs WHERE state='open'")}
+        assert open_epochs == {epochs[2]}
 
 
 def test_initial_projection_file_change_retries_checked_open(tmp_path, monkeypatch):

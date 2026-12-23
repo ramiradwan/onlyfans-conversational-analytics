@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -14,7 +15,7 @@ import pytest
 from tests.graph_algorithm_fixture import seed_legacy_metric
 from pydantic import ValidationError
 
-from app.analytics import networkx_adapter
+from app.analytics import networkx_adapter, sqlite_graph_store
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.errors import ProjectionBuildCancelled
 from app.analytics.graph_identity import graph_id
@@ -467,6 +468,38 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
             "SELECT COUNT(*) FROM graph_nodes WHERE generation_id=? AND node_id=?",
             (generation_id, graph_node("late-old-owner").node_id),
         ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("remaining,longest_wait_ms", [(120, 5_000), (4, 2_000)])
+def test_builds_own_writes_wait_no_longer_than_half_the_remaining_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remaining: int, longest_wait_ms: int,
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(sqlite_graph_store, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    harness = SQLiteGraphHarness(tmp_path / "lease-wait.sqlite3")
+    assert harness.database.busy_timeout_ms == 5_000
+    writer = SQLiteGraphGenerationWriter(
+        harness.database,
+        generation_id=harness.begin_build(),
+        partition_key=harness.account_ref,
+        owner=harness.owner,
+        lease_seconds=120,
+    )
+    renew, waits = writer._renew_owned, []
+
+    def observed_renewal(connection):
+        if connection is writer._write_connection:
+            waits.append(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+        renew(connection)
+
+    monkeypatch.setattr(writer, "_renew_owned", observed_renewal)
+    now[0] += 120 - remaining
+    with writer.lease_session():
+        now[0] += 120 - remaining
+        with writer._owned_transaction():
+            pass
+    first_renewal, content, _ = waits
+    assert (first_renewal, content) == (longest_wait_ms, longest_wait_ms)
 
 
 def test_heartbeat_failure_stops_thread_and_closes_connection(

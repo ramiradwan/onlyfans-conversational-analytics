@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from typing import Callable, Literal, TypeVar, cast
 from uuid import uuid4
@@ -26,6 +26,7 @@ from app.analytics.errors import (
     ProjectionStorageUnavailable,
 )
 from app.analytics.historical_derivation import ROLL_LEAD, projection_boundary
+from app.analytics.ownership import capability_digest
 from app.analytics.pipeline import (
     AnalyticsPipeline,
     ProjectionCandidate,
@@ -411,6 +412,7 @@ class InProcessProjectionScheduler:
         self._publication_capability = secrets.token_hex(32)
         self._publication_epoch: str | None = None
         self._publication_epoch_storage_serial = -1
+        self._replaced_epochs: list[str] = []
         self._projection_storage_failure_serial = 0
         self._epoch_lock = asyncio.Lock()
         self._opening_epoch = None
@@ -601,10 +603,11 @@ class InProcessProjectionScheduler:
     def _publish_if_open(self, candidate: ProjectionCandidate) -> None:
         with self._account_publication(candidate.creator_account_id):
             with self._state_lock:
-                closed = self._publication_closed.is_set()
-                current_epoch = self._publication_epoch
-                if closed or candidate.publication_epoch != current_epoch:
+                if self._publication_closed.is_set():
                     raise ProjectionCoordinatorClosed()
+                if candidate.publication_epoch != self._publication_epoch:
+                    # Only a storage failure replaces the epoch of an open scheduler.
+                    raise ProjectionStorageUnavailable()
                 self._active_publications += 1
             try:
                 candidate = replace(candidate, publication_cancelled=self._publication_closed.is_set)
@@ -613,7 +616,17 @@ class InProcessProjectionScheduler:
                 with self._state_lock:
                     self._active_publications -= 1
 
+    def _release_replaced_epochs(self):
+        while self._replaced_epochs:
+            epoch, activation = self._replaced_epochs.pop(), self.pipeline.projections.activation
+            # The connection must close even when the revocation fails.
+            with suppress(Exception):
+                activation.revoke_publication_epoch(
+                    epoch, self._scheduler_owner_id, capability_digest(self._publication_capability))
+            activation.release_publication_epoch_fence(epoch)
+
     def _open_epoch(self, storage_serial):
+        self._release_replaced_epochs()
         opened = self.pipeline.open_publication_epoch(
             self._scheduler_owner_id, self._publication_capability, retain_fence_connection=True,
         )
@@ -624,6 +637,8 @@ class InProcessProjectionScheduler:
             elif storage_serial == self._projection_storage_failure_serial:
                 self._publication_epoch = opened
                 self._publication_epoch_storage_serial = storage_serial
+            else:
+                self._replaced_epochs.append(opened)
 
     async def _ensure_publication_epoch(self) -> str:
         async with self._epoch_lock:
@@ -646,6 +661,8 @@ class InProcessProjectionScheduler:
     def _projection_storage_failed(self, creator_account_id: str | None) -> None:
         with self._state_lock:
             self._projection_storage_failure_serial += 1
+            if self._publication_epoch is not None:
+                self._replaced_epochs.append(self._publication_epoch)
             self._publication_epoch = None
             self._publication_epoch_storage_serial = -1
             if creator_account_id is None:
@@ -1185,9 +1202,10 @@ class InProcessProjectionScheduler:
                     )
                 except ProjectionStorageUnavailable as error:
                     reason_code = error.code
-                except (ProjectionCoordinatorClosed, ProjectionBackpressure):
-                    # Expired leases make abandoned inactive work reclaimable on
-                    # the next startup; it is never externally visible.
+                except Exception:
+                    # A failed cleanup must not end the worker. Expired leases make
+                    # abandoned inactive work reclaimable on the next startup; it
+                    # is never externally visible.
                     pass
 
             with publish_readiness(), self._state_lock:
@@ -1347,6 +1365,7 @@ class InProcessProjectionScheduler:
             if all(f.done() for f in self._closing_calls):
                 self._reports.executor.join()
                 self._executor.join()
+                self._release_replaced_epochs()
                 with self._state_lock:
                     can_close = self._closing_epoch is None
                 if can_close:

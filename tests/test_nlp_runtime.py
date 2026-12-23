@@ -364,6 +364,7 @@ async def test_inventory_and_preparation_final_check_use_consistent_lock_order(t
 async def test_selected_accounts_rotate_after_a_bounded_or_refused_turn(tmp_path, monkeypatch, refused):
     from app.analytics.errors import ProjectionBuildCancelled
     from app.analytics.nlp_processing import FindingsRunner
+    from app.analytics.nlp_runtime import FindingsRuntime
     from tests.test_text_analysis_identity import make_identity_fixture
 
     other = 'second-account'
@@ -408,7 +409,13 @@ async def test_selected_accounts_rotate_after_a_bounded_or_refused_turn(tmp_path
 
     monkeypatch.setattr(FindingsRunner, 'reconcile', scan)
     monkeypatch.setattr(FindingsRunner, 'process_batch', bounded)
+    built, turn = threading.Event(), FindingsRuntime._enrollment_turn
+    # The turns start after both builds, so no build can replace the store under them.
+    monkeypatch.setattr(FindingsRuntime, '_enrollment_turn', lambda self: turn(self) if built.is_set() else None)
     async with configured(tmp_path, monkeypatch, setup=setup) as x:
+        state = x.owned.scheduler.state
+        await eventually(lambda: all(state(account).availability == 'available' for account in (ACCOUNT, other)))
+        built.set()
         await eventually(lambda: len(completed) >= 4 or bool(x.owned.findings.observed_failures))
         if x.owned.findings.observed_failures:
             raise x.owned.findings.observed_failures[0]

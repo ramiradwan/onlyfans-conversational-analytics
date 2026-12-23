@@ -269,7 +269,6 @@ class LazySQLiteAnalyticsProjectionStore:
             self._startup_validation_required = False
             self._retirement_upgrade_failed = False
             self._needs_recovery = False
-            self._failure_notified = False
             self._failure_count = 0
             self._next_retry_at = 0.0
             self._recovery_count += 1
@@ -304,7 +303,7 @@ class LazySQLiteAnalyticsProjectionStore:
                 except Exception:
                     pass
             raise
-        self._open_failed = False
+        self._open_failed = self._failure_notified = False
         return store, file_identity, store_identity
 
     def generation_references_supported(self) -> bool:

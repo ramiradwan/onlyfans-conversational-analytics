@@ -1110,7 +1110,7 @@ class SQLiteAnalyticsProjectionStore:
             owner=self.build_owner,
             lease_seconds=self.lease_seconds,
         )
-        with self._checking_predecessor(creator_account_id, predecessor, cancellation_check), writer.lease_session():
+        with self._checking_predecessor(creator_account_id, predecessor, cancellation_check), writer.lease_session(check):
             stats = dict(
                 source_revision=projection.source_revision,
                 node_count=projection.graph.node_count if analysis else len(safe_nodes),
