@@ -162,22 +162,38 @@ def runtime_root_lease():
         return RuntimeRootLease.from_held_lock(_held_lease.path.parent, _held_lease)
 
 
+def _analytics_runner(database, **options):
+    """Build the analytics store's own runner. Only a pending migration imports the analytics application."""
+    from app.analytics.database import _AnalyticsMigrationRunner
+    from app.persistence.contributions import ContributionRepository
+    from app.persistence.database import CanonicalSQLite
+
+    # The canonical store migrates first. Without it the report migration refuses a saved choice.
+    path = database.path.with_name("canonical.sqlite3")
+    contributions = None
+    if path.exists():
+        contributions = ContributionRepository(CanonicalSQLite(
+            path, encryption_key=database_key(path, "canonical", create_if_missing=False)))
+    return _AnalyticsMigrationRunner(database, contributions=contributions, **options)
+
+
 def admit_retained_schemas(state: RetainedState, *,
                           should_cancel: Callable[[], bool] = lambda: False,
                           on_phase: Callable[[str], None] = lambda _: None,
                           deferred_checks: dict[str, RetainedHistoryCheck] | None = None) -> None:
     """Complete coordinated maintenance before a migrating constructor."""
     from app.persistence.database import SQLiteConfigurationError
-    from app.persistence.migrations import MigrationError, MigrationCancelled
+    from app.persistence.migrations import CanonicalMigrationRunner, MigrationError, MigrationCancelled
     from app.persistence import sqlite_api as sqlite3
     from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores, UpgradeRecoveryRequired
 
     application = Path(__file__).resolve().parents[1]
     stores = (
         UpgradeStore("auth.sqlite3", "auth", application / "persistence" / "auth_sql"),
-        UpgradeStore("canonical.sqlite3", "canonical", application / "persistence" / "sql"),
+        UpgradeStore("canonical.sqlite3", "canonical", application / "persistence" / "sql", CanonicalMigrationRunner),
         UpgradeStore("projections.sqlite3", "projection", application / "persistence" / "projection_sql"),
-        UpgradeStore("analytics-projections.sqlite3", "analytics-projection", application / "analytics" / "sql"),
+        UpgradeStore("analytics-projections.sqlite3", "analytics-projection", application / "analytics" / "sql",
+                     _analytics_runner),
     )
     try:
         release_id = "source-catalog/v1"

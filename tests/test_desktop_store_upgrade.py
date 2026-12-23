@@ -1,0 +1,272 @@
+"""A desktop update leaves each retained store as that store's own runner would."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+import json
+from pathlib import Path
+import shutil
+import sys
+
+import pytest
+
+from app.analytics.database import ProjectionsDatabase
+from app.core.first_run import VerifiedGrantBindings, initialize_production_configuration
+from app.core.startup_maintenance import StartupRefused, admit_retained_schemas, inspect_retained_state
+from app.persistence import upgrade_lifecycle as upgrade
+from app.persistence.contributions import ContributionRepository
+from app.persistence.database import AuthSQLite, CanonicalSQLite, ProjectionsSQLite, open_encrypted_sqlite
+from app.persistence.migrations import MigrationRunner
+from app.persistence.private_files import apply_private_file_security
+from app.security.local_data_key import database_key
+from tests.test_analysis_facts import pre_retirement_catalog, sealed_publications
+from tests.test_graph_logical_records import ACCOUNT, LONG, build_reference, source_rows
+from tests.test_startup_maintenance import _owner, _retained_stores
+from tests.test_text_analysis_enrollment import apply, authority_basis, command, contribution_data, enrolled, execution
+
+pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
+STORES = {store.filename: store for store in _retained_stores()}
+ANALYTICS = STORES["analytics-projections.sqlite3"]
+CANONICAL = STORES["canonical.sqlite3"]
+CLASSES = {"auth": AuthSQLite, "canonical": CanonicalSQLite, "projection": ProjectionsSQLite,
+           "analytics-projection": ProjectionsSQLite}
+# Migrations draw these values at random.
+RANDOM = {"store_id", "restore_incarnation", "membership_nonce"}
+
+
+def catalog(store, version, tmp_path):
+    directory = tmp_path / f"{store.key_scope}-{version}"
+    if not directory.exists():
+        directory.mkdir()
+        for path in sorted(store.catalog.glob("*.sql"))[:version]:
+            shutil.copyfile(path, directory / path.name)
+    return directory
+
+
+def seed(root, store, version, tmp_path):
+    """Create a store the way an installation at this version left it."""
+    database = CLASSES[store.key_scope](root / store.filename, key_scope=store.key_scope)
+    if version:
+        MigrationRunner(database, migrations_dir=catalog(store, version, tmp_path)).run()
+    else:
+        with database.transaction() as connection:
+            MigrationRunner._ensure_ledger(connection)
+
+
+def install(root, **files):
+    """Configure a root that holds copies of closed stores."""
+    root.mkdir(exist_ok=True)
+    for name, source in files.items():
+        assert not source.with_name(source.name + "-wal").exists()
+        target = root / (name.replace("_", "-") + ".sqlite3")
+        shutil.copyfile(source, target)
+        apply_private_file_security(target)
+    if not (root / "auth.sqlite3").exists():
+        _owner(STORES["auth.sqlite3"])(root / "auth.sqlite3")
+    initialize_production_configuration(bindings=VerifiedGrantBindings("synthetic-installation", "creator"),
+                                        extension_id="a" * 32, data_directory=root)
+    return root
+
+
+def admit(root, **options):
+    state = inspect_retained_state(root)
+    assert state.mode == "configured"
+    admit_retained_schemas(state, **options)
+
+
+@contextmanager
+def opened(root, store):
+    path = root / store.filename
+    key = database_key(path, store.key_scope, create_if_missing=False)
+    with closing(open_encrypted_sqlite(path, key, read_only=True, canonical=store.key_scope == "canonical",
+                                       immutable=not path.with_name(path.name + "-wal").exists())) as connection:
+        yield connection
+
+
+def version(root, store):
+    with opened(root, store) as connection:
+        return connection.execute("PRAGMA user_version").fetchone()[0]
+
+
+def contents(root, store, ignored=()):
+    """The whole schema and every row, without the time a migration ran."""
+    with opened(root, store) as connection:
+        schema = [tuple(row) for row in connection.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")]
+        rows = {}
+        for kind, name, *_ in schema:
+            if kind == "table":
+                cursor = connection.execute(f'SELECT * FROM "{name}"')
+                names = [column[0] for column in cursor.description]
+                rows[name] = sorted(([(column, value) for column, value in zip(names, row)
+                                      if column not in ignored and (name, column) != ("schema_migrations", "applied_at")]
+                                     for row in cursor), key=repr)
+        return schema, rows
+
+
+@pytest.mark.parametrize("oldest", [0, 1])
+def test_oldest_stores_reach_the_newest_schema_of_their_owners(tmp_path, monkeypatch, oldest):
+    desktop, owned = tmp_path / "desktop", tmp_path / "owned"
+    for root in (desktop, owned):
+        for store in STORES.values():
+            seed(root, store, oldest, tmp_path)
+    install(desktop)
+    used, process = {}, MigrationRunner._process_migrations
+
+    def observe(runner, *args, **options):
+        # The connection's functions and triggers follow the store name.
+        used.setdefault(runner.database.path, set()).add((type(runner), runner.database.store_name))
+        return process(runner, *args, **options)
+
+    monkeypatch.setattr(MigrationRunner, "_process_migrations", observe)
+    admit(desktop)
+    for store in STORES.values():
+        _owner(store)(owned / store.filename)
+        # An empty store cannot show a step that only existing rows need, so compare the runners too.
+        assert used[desktop / store.filename] == used[owned / store.filename]
+        assert version(desktop, store) == len(list(store.catalog.glob("*.sql")))
+        assert contents(desktop, store, RANDOM) == contents(owned, store, RANDOM)
+
+
+def test_saved_choice_is_adopted_before_its_migration(enrolled, tmp_path, monkeypatch):
+    from app.analytics.nlp_findings_store import digest
+    from app.analytics.opaque_refs import account_ref
+
+    x = enrolled
+    current = apply(x, command(x)).current
+    profile = x.profile.identity_digest()
+    with x.repo.database.transaction() as db:
+        # Before the report migration the choice was only in the analytics store.
+        db.execute("DELETE FROM findings_selections")
+        store = db.execute("SELECT store_id FROM knowledge_store_identity").fetchone()[0]
+    prior = tmp_path / "prior"
+    seed(prior, ANALYTICS, 37, tmp_path)
+    ref = account_ref(current.creator_account_id)
+    with ProjectionsSQLite(prior / ANALYTICS.filename, key_scope=ANALYTICS.key_scope).transaction() as db:
+        db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,?,1,?)",
+                   (ref, x.profile.model_dump_json(), current.state))
+        db.execute("INSERT INTO nlp_enrollment_reconciliation VALUES(?,?,?,?,?,?)",
+                   (ref, store, current.enrollment_id, current.mode_version, profile,
+                    digest({"current": current.model_dump(), "profile": profile})))
+    files = dict(auth=x.auth.database.path, canonical=x.repo.database.path,
+                 analytics_projections=prior / ANALYTICS.filename)
+    desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
+    # Stop at this migration, so that a later one cannot hide what it left out.
+    reports = catalog(ANALYTICS, 38, tmp_path)
+    maintain = upgrade.maintain_existing_stores
+    monkeypatch.setattr(upgrade, "maintain_existing_stores", lambda root, stores, **options: maintain(root, tuple(
+        replace(store, catalog=reports) if store.filename == ANALYTICS.filename else store for store in stores), **options))
+    before, cancelled, migrate = contents(desktop, ANALYTICS), [], MigrationRunner._apply
+
+    def cancel(connection, migration):
+        cancelled.append(migration.name)
+        migrate(connection, migration)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MigrationRunner, "_apply", staticmethod(cancel))
+        with pytest.raises(StartupRefused, match="startup_cancelled"):
+            admit(desktop, should_cancel=lambda: bool(cancelled))
+    assert cancelled == ["findings_reports"] and contents(desktop, ANALYTICS) == before
+    # The history store already holds the choice. Writing it again would raise its version.
+    adopted = contents(desktop, CANONICAL)
+    with opened(desktop, CANONICAL) as db:
+        assert [tuple(row) for row in db.execute("SELECT state,enrollment_id,profile_sha256 FROM findings_selections")] == [
+            ("selected", current.enrollment_id, profile)]
+    admit(desktop)
+    assert contents(desktop, CANONICAL) == adopted
+    ProjectionsDatabase(owned / ANALYTICS.filename, migrations_dir=reports,
+                        contributions=ContributionRepository(CanonicalSQLite(owned / CANONICAL.filename)))
+    for store in (CANONICAL, ANALYTICS):
+        assert contents(desktop, store) == contents(owned, store)
+
+
+def test_summary_buckets_are_computed_for_existing_metrics(tmp_path, pre_retirement_catalog):
+    participant, messages = source_rows()[ACCOUNT][LONG]
+    source = tmp_path / "source"
+    source.mkdir()
+    with contextmanager(build_reference)(source, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
+                                         migrations_dir=pre_retirement_catalog(46)) as fixture:
+        fixture.stores.projections.close()
+        files = dict(canonical=source / "canonical.sqlite3", projections=source / "projections.sqlite3",
+                     analytics_projections=source / "analytics.sqlite3")
+        desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
+    admit(desktop)
+    ProjectionsDatabase(owned / ANALYTICS.filename)
+    with opened(desktop, ANALYTICS) as db:
+        assert db.execute("SELECT count(*) FROM analysis_metrics WHERE summary <> '[]'").fetchone()[0] == 1
+    assert contents(desktop, ANALYTICS) == contents(owned, ANALYTICS)
+
+
+@pytest.mark.parametrize("ignored", ["set", "restored"])
+def test_validation_cache_failure_is_a_refused_start(tmp_path, monkeypatch, ignored):
+    from app.analytics.database import STARTUP_VALIDATION_CACHE_KIB
+    from app.persistence.database import _TrackedConnection
+
+    desktop = tmp_path / "desktop"
+    desktop.mkdir()
+    _owner(CANONICAL)(desktop / CANONICAL.filename)
+    seed(desktop, ANALYTICS, 46, tmp_path)
+    install(desktop)
+    skipped, execute = [], _TrackedConnection.execute
+
+    def skip(connection, sql, *args, **options):
+        # SQLite keeps the former size without reporting an error.
+        if sql.startswith("PRAGMA cache_size=") and sql.endswith(f"-{STARTUP_VALIDATION_CACHE_KIB}") == (ignored == "set"):
+            skipped.append(connection._tracked_path)
+            sql = "PRAGMA cache_size"
+        return execute(connection, sql, *args, **options)
+
+    monkeypatch.setattr(_TrackedConnection, "execute", skip)
+    with pytest.raises(StartupRefused, match="retained_schema_incompatible"):
+        admit(desktop)
+    assert skipped == [desktop / ANALYTICS.filename]
+
+
+def release(monkeypatch, tmp_path, number):
+    """Run admission as an installed build with this version."""
+    folder = tmp_path / f"build-{number}"
+    folder.mkdir()
+    (folder / "Brain.exe").write_bytes(f"synthetic build {number}".encode())
+    (folder / "release-manifest.json").write_text(json.dumps(
+        {"schema": "ofca-release-manifest/v1", "version": number, "architecture": "x64"}), encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(folder / "Brain.exe"))
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["source", "installed"])
+def test_next_start_completes_the_state_a_failed_update_left(sealed_publications, tmp_path, monkeypatch, installed):
+    from app.analytics import summary_buckets
+
+    fixture = sealed_publications
+    fixture.stores.projections.close()
+    source = tmp_path / "source"
+    seed(source, CANONICAL, 38, tmp_path)
+    files = dict(canonical=source / CANONICAL.filename, analytics_projections=fixture.directory / "analytics.sqlite3")
+    desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
+    before, failed = contents(desktop, ANALYTICS), []
+
+    def fail(*args):
+        failed.append(args)
+        raise RuntimeError("synthetic migration failure")
+
+    with monkeypatch.context() as failing:
+        if installed:
+            release(failing, tmp_path, "0.7.5")
+        failing.setattr(summary_buckets, "backfill_conversation_totals", fail)
+        with pytest.raises(StartupRefused, match="retained_schema_incompatible"):
+            admit(desktop)
+    assert len(failed) == 1
+    # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
+    assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
+    assert version(desktop, CANONICAL) == 39 and contents(desktop, ANALYTICS) == before
+    if installed:
+        release(monkeypatch, tmp_path, "0.7.6")
+    admit(desktop)
+    assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "complete"
+    assert not (desktop / upgrade.CHECKPOINT_DIRECTORY).exists()
+    for store in (CANONICAL, ANALYTICS):
+        _owner(store)(owned / store.filename)
+        assert contents(desktop, store) == contents(owned, store)
+    with opened(desktop, ANALYTICS) as db:
+        totals = [json.loads(row[0]) for row in db.execute("SELECT window_totals FROM analysis_publications")]
+    assert sorted(total[9]["all_model"] for total in totals) == [False, True]

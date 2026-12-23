@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from threading import RLock
 
-from app.persistence.database import ProjectionsSQLite
+from app.persistence.database import ProjectionsSQLite, SQLiteConfigurationError
 from app.persistence.migrations import MigrationError, MigrationFileChangedError, MigrationRunner
 from app.analytics.opaque_refs import normalize_account_ref
 
@@ -36,13 +36,13 @@ def startup_validation_cache(connection):
         if changed or int(connection.execute("PRAGMA cache_size").fetchone()[0]) != previous:
             connection.execute(f"PRAGMA cache_size={previous}")
             if int(connection.execute("PRAGMA cache_size").fetchone()[0]) != previous:
-                raise RuntimeError("analytics_startup_validation_cache_not_restored")
+                raise SQLiteConfigurationError("analytics_startup_validation_cache_not_restored")
 
     try:
         if changed:
             connection.execute(f"PRAGMA cache_size={target}")
             if int(connection.execute("PRAGMA cache_size").fetchone()[0]) != target:
-                raise RuntimeError("analytics_startup_validation_cache_not_set")
+                raise SQLiteConfigurationError("analytics_startup_validation_cache_not_set")
         yield
     except BaseException:
         try:
@@ -186,8 +186,10 @@ def apply_analytics_migration(connection, migration):
 
 
 class _AnalyticsMigrationRunner(MigrationRunner):
-    def __init__(self, database, *, migrations_dir, contributions=None):
-        super().__init__(database, migrations_dir=migrations_dir)
+    """The analytics store's runner, for its opener and for desktop maintenance."""
+
+    def __init__(self, database, *, contributions=None, **options):
+        super().__init__(database, **options)
         self.contributions = contributions
 
     def _apply(self, connection, migration):
