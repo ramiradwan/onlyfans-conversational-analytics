@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import RLock
 from typing import Callable
-import time
 
 from app.analytics.cancellation import check_cancelled
 from app.analytics.identity import CanonicalIdentity
@@ -14,19 +13,16 @@ from app.analytics.opaque_refs import account_ref
 from app.analytics.validation_receipt import content_stamp, generation_binding
 
 MAX_CURRENTNESS = 8
-CURRENTNESS_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
 class CurrentnessProof:
     snapshot: tuple
-    expires_at: float
     source_due_at: datetime | None
 
 
 class GenerationCurrentness:
-    def __init__(self, *, monotonic=time.monotonic):
-        self.clock = monotonic
+    def __init__(self):
         self.entries: OrderedDict[str, CurrentnessProof] = OrderedDict()
         self.lock = RLock()
 
@@ -57,7 +53,6 @@ class GenerationCurrentness:
         with self.lock:
             proof = self.entries.get(key)
             return (proof is not None and proof.snapshot == snapshot
-                    and self.clock() < proof.expires_at
                     and (proof.source_due_at is None or proof.source_due_at > retention_clock()))
 
     def matches(self, store, account: str, identity: CanonicalIdentity, revision: str,
@@ -77,9 +72,6 @@ class GenerationCurrentness:
             return startup[0] == snapshot[0]
         key = account_ref(account)
         with self.lock:
-            for expired in [key for key, value in self.entries.items()
-                            if self.clock() >= value.expires_at]:
-                self.entries.pop(expired, None)
             proof = self.entries.get(key)
             if (proof is not None and snapshot[2] is not None
                     and proof.snapshot == snapshot):
@@ -106,7 +98,7 @@ class GenerationCurrentness:
             return False
         if after == snapshot and snapshot[2] is not None:
             with self.lock:
-                self.entries[key] = CurrentnessProof(snapshot, self.clock() + CURRENTNESS_SECONDS, due)
+                self.entries[key] = CurrentnessProof(snapshot, due)
                 self.entries.move_to_end(key)
                 while len(self.entries) > MAX_CURRENTNESS:
                     self.entries.popitem(last=False)

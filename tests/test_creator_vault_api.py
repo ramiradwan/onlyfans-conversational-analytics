@@ -315,10 +315,10 @@ if failure == 'retirement_rebuild':
     check_current = InProcessProjectionScheduler._projection_is_current
     build = InProcessProjectionScheduler._build_observed
 
-    async def held_scan(self, account, revision):
+    async def held_scan(self, account, revision, **options):
         scan_entered.set()
         assert await asyncio.to_thread(scan_release.wait, 15)
-        return await check_current(self, account, revision)
+        return await check_current(self, account, revision, **options)
 
     def held_build(self, account, *args):
         build_entered.set()

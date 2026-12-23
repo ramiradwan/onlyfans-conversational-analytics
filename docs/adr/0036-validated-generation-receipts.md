@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Amended: 2026-12-14 (separate report assurance from graph receipts).
+- Amended: 2026-12-23 (reuse the scheduler's check while the storage stamp matches).
 
 <!-- CODE-VERIFY: Check validation_receipt.py, source_tokens.py, pipeline.py, sqlite_projection_store.py, and projection_activation.py before changing proof-reuse claims. -->
 
@@ -35,6 +36,10 @@ The canonical witness repository still checks the current source token and track
 
 ## Scheduler currentness
 
-Periodic reconciliation can reuse a positive result from a complete validated projection read. This separate process-local cache holds at most eight metadata proofs for 60 seconds without extending their lifetime on access. Each read checks the active generation, canonical identity, pipeline configuration, completed witness, content epoch and schema. Source expiry is checked against the original earliest message time on every hit.
+Periodic reconciliation can reuse a positive result from a complete validated projection read. This separate process-local cache holds at most eight metadata proofs. A proof has no time limit of its own. Each read checks the open file, active generation, canonical identity, pipeline configuration, completed witness, content epoch and schema, and any difference ends the proof. Source expiry is checked against the original earliest message time on every hit.
+
+Every table that the complete check reads raises the content epoch on insert, update and delete, or refuses the change. The generation's own row and its publication state do not: each read compares the row, and its publication epoch cannot be removed or renamed. SQLCipher's page authentication and the file check at the start keep their own rules.
+
+An analysis is therefore not verified in full again while its proof is kept and the store does not change. A build or cleanup ends the proof, and a ninth account evicts one. The binding that a start verified has no time limit either. Repeating the verification would find only what the content epoch does not claim to cover: a file rewritten outside the storage layer, or a stored page that went bad after it was checked. Page authentication reports a damaged page when a read, a build or a file check reaches it. A rewrite by a process that has the key is found only where one of them can recognize it. No timer looks for either.
 
 An invalid, missing or changed proof uses the complete read path. A changed source revision or unavailable projection returns not-current and leaves recovery to normal admission. The cache does not return message or graph data, authorize analysis, or replace explicit projection reads. Missing tracking, restart and catalog changes disable reuse until an independent read succeeds.

@@ -66,9 +66,11 @@ Mutation, missing tracking, schema change or restart prevents ordinary cache reu
 
 ## Reconciliation cost
 
-A successful complete currentness check can be reused for 60 seconds while its generation, source identity, pipeline and storage-change stamp remain identical. Each reuse still checks the completed witness and source expiry. This bounded metadata cache avoids repeatedly reading an unchanged graph during adjacent scheduler polls. It is separate from activation receipts and never grants analysis authority.
+A successful complete currentness check can be reused while its open file, generation, source identity, pipeline and storage-change stamp remain identical. It has no time limit of its own. Each reuse still checks the completed witness and source expiry. This bounded metadata cache avoids reading an unchanged graph again at each scheduler poll. It is separate from activation receipts and never grants analysis authority.
 
-When a positive proof expires, reconciliation checks the live binding. If it cannot reuse a verified startup binding, it verifies the stored generation without materializing a projection. Cancellation prevents installation of a currentness proof.
+When no positive proof matches, reconciliation checks the live binding. If it cannot reuse a verified startup binding, it verifies the stored generation without materializing a projection. The stamp covers the whole store, so a build or cleanup for one account also ends the proofs of the others. Cancellation prevents installation of a currentness proof.
+
+A periodic check gives way to a newer build and to a recovery request for the same account. The check that the recovery runs itself gives way to a request for a newer revision. None of them waits for the verification to finish. An ended check says nothing about the analysis. The recovery checks the newer request next. From the second ended check in a row it asks for a build instead, and does so after every further one until the queue admits a build. A periodic check hands over its revision unless a build or a waiting request covers it. A check under way doesn't, because it may have read the store before the revision or before a cleanup. Once published, a build answers the requests that waited when it read its source.
 
 For capacity measurements that need cold build followed directly by a real update, pass `--skip-unchanged-rebuild`. The report records that omission explicitly. It does not qualify forced unchanged rebuilds or make incomplete oracle verification a passing run. Keep the default workload for diagnosing repeated full-generation rebuild cost.
 

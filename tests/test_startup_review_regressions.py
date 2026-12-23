@@ -92,7 +92,7 @@ async def test_readiness_waits_for_work_on_another_account(monkeypatch, operatio
             await owner.reconcile_once()
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def hold_check(account, revision):
+        async def hold_check(account, revision, **_):
             if account == "other":
                 entered.set()
                 await release.wait()

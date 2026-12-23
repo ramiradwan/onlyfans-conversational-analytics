@@ -3,6 +3,8 @@
 import asyncio
 from datetime import timedelta
 from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -537,6 +539,374 @@ async def test_pending_revision_supersedes_an_older_currentness_check(ready, mon
     finally:
         release.set()
         await probe
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_periodic_check_gives_way_to_a_recovery_request(ready, monkeypatch, changed):
+    from app.analytics import sqlite_projection_store as storage
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    entered, release = [Event(), Event()], [Event(), Event()]
+    verify, build = storage.recompute_generation, f.pipeline.build_candidate
+    checks, builds, released = [], [], []
+
+    def held(*args, **kwargs):
+        if builds:
+            return verify(*args, **kwargs)
+        index = len(checks)
+        checks.append("ended")
+        entered[index].set()
+        released.append(release[index].wait(TEST_WAIT_SECONDS))
+        result = verify(*args, **kwargs)
+        checks[index] = "finished"
+        return result
+
+    def record(*args, **kwargs):
+        builds.append(args)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "recompute_generation", held)
+    monkeypatch.setattr(f.pipeline, "build_candidate", record)
+    revision = 1
+    periodic = asyncio.create_task(scheduler.reconcile_once())
+    try:
+        assert await asyncio.to_thread(entered[0].wait, TEST_WAIT_SECONDS)
+        if changed:
+            CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, "m-1-1")
+            revision = f.source.account_revision(ACCOUNT)
+            assert revision > 1
+        await scheduler.request_recovery(ACCOUNT, revision)
+        recovery = scheduler._recovery_task
+        release[0].set()
+        await asyncio.wait_for(periodic, TEST_WAIT_SECONDS)
+        assert checks[0] == "ended"
+        if not changed:
+            # Neither another periodic check nor another request ends the recovery's own check.
+            # Both leave a request, which the saved result of that check answers.
+            assert await asyncio.to_thread(entered[1].wait, TEST_WAIT_SECONDS)
+            await asyncio.wait_for(scheduler.reconcile_once(), TEST_WAIT_SECONDS)
+            assert scheduler._recovery_requests == {ACCOUNT: revision}
+            await scheduler.request_recovery(ACCOUNT, revision)
+            release[1].set()
+        await asyncio.wait_for(recovery, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert all(released)
+        assert checks == (["ended"] if changed else ["ended", "finished"])
+        assert len(builds) == int(changed)
+        assert f.stores.projections.database.active_generation(ACCOUNT).canonical_revision == revision
+    finally:
+        for gate in release:
+            gate.set()
+        await asyncio.gather(periodic, return_exceptions=True)
+        assert await scheduler.close(timeout=10)
+
+
+def _hold_first_result(pipeline, monkeypatch):
+    """Hold the first check after its last read, and record its result and its release."""
+    checked, release, results = Event(), Event(), []
+    prepare = pipeline.prepare_questions
+
+    def held(*args, **kwargs):
+        current = prepare(*args, **kwargs)
+        if not checked.is_set():
+            checked.set()
+            results.append((current, release.wait(TEST_WAIT_SECONDS)))
+        return current
+
+    monkeypatch.setattr(pipeline, "prepare_questions", held)
+    return checked, release, results
+
+
+@pytest.mark.asyncio
+async def test_analysis_that_expires_during_the_recovery_check_is_built_again(ready, monkeypatch):
+    from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='m-0-0'",
+                   ((NOW - timedelta(days=89)).isoformat(),))
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    checked, release, results = _hold_first_result(f.pipeline, monkeypatch)
+    revision = f.source.account_revision(ACCOUNT)
+    try:
+        await scheduler.request_recovery(ACCOUNT, revision)
+        recovery = scheduler._recovery_task
+        assert await asyncio.to_thread(checked.wait, TEST_WAIT_SECONDS)
+        f.clock.now += timedelta(days=2)
+        # This round clears the expired analysis. No other round follows.
+        await asyncio.wait_for(scheduler.reconcile_once(), TEST_WAIT_SECONDS)
+        cleared = f.stores.projections.database.active_generation(ACCOUNT)
+        assert (cleared.pipeline_revision, cleared.canonical_revision) == (CLEAR_PIPELINE_REVISION, revision)
+        release.set()
+        await asyncio.wait_for(recovery, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert results == [(True, True)]
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        artifact = f.stores.projections.get_artifact(ACCOUNT)
+        assert len(artifact.projection.message_enrichments) == 8
+        cold_equal(f, artifact)
+    finally:
+        release.set()
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_revision_that_only_the_periodic_check_finds_is_built(ready, monkeypatch):
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    checked, release, results = _hold_first_result(f.pipeline, monkeypatch)
+    try:
+        await scheduler.request_recovery(ACCOUNT, 1)
+        recovery = scheduler._recovery_task
+        assert await asyncio.to_thread(checked.wait, TEST_WAIT_SECONDS)
+        with f.repositories.database.transaction() as db:
+            advance(db)
+        await asyncio.wait_for(scheduler.reconcile_once(), TEST_WAIT_SECONDS)
+        assert scheduler._recovery_requests == {ACCOUNT: 2}
+        release.set()
+        await asyncio.wait_for(recovery, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert results == [(True, True)]
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert f.stores.projections.database.active_generation(ACCOUNT).canonical_revision == 2
+    finally:
+        release.set()
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_request_that_arrives_while_the_recovery_ends_is_answered(ready, monkeypatch):
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    work, workers = scheduler._recovery_worker, []
+
+    async def request_before_the_task_is_done():
+        await work()
+        if len(workers) == 1:
+            await scheduler.request_recovery(ACCOUNT, 1)
+            workers.append(scheduler._recovery_task)
+
+    monkeypatch.setattr(scheduler, "_recovery_worker", request_before_the_task_is_done)
+    try:
+        await scheduler.request_recovery(ACCOUNT, 1)
+        workers.append(scheduler._recovery_task)
+        for index in range(2):
+            await asyncio.wait_for(workers[index], TEST_WAIT_SECONDS)
+        assert not scheduler._recovery_requests
+        assert scheduler.state(ACCOUNT).availability == AvailabilityStatus.AVAILABLE
+    finally:
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moments, ended, builds", [
+    pytest.param(["read"], 1, [2], id="during-the-check"),
+    pytest.param(["read", "read", "read"], 1, [4], id="several-during-the-check"),
+    pytest.param(["verified"], 1, [2], id="just-before-the-end"),
+    pytest.param(["returned"], 0, [2], id="after-the-end"),
+    pytest.param(["read", "building", "built"], 1, [3, 4], id="until-the-first-build"),
+])
+async def test_newer_request_ends_the_recovery_check_and_is_built_once(ready, monkeypatch, moments, ended, builds):
+    from app.analytics import sqlite_projection_store as storage
+    from app.analytics.errors import ProjectionBuildCancelled
+
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    loop = asyncio.get_running_loop()
+    verify, prepare, build = storage.recompute_generation, f.pipeline.prepare_questions, f.pipeline.build_candidate
+    messages = iter([f"m-{chat}-1" for chat in range(3)])
+    checks, built = [], []
+
+    async def change():
+        CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, next(messages))
+        await scheduler.request_recovery(ACCOUNT, f.source.account_revision(ACCOUNT))
+
+    def reach(moment):
+        """Hold the work at this moment until the changes that belong to it are requested."""
+        while moments and moments[0] == moment:
+            moments.pop(0)
+            asyncio.run_coroutine_threadsafe(change(), loop).result(TEST_WAIT_SECONDS)
+
+    def held_verification(*args, **kwargs):
+        reach("read")
+        result = verify(*args, **kwargs)
+        reach("verified")
+        return result
+
+    def held_check(account, revision, **options):
+        try:
+            checks.append(prepare(account, revision, **options))
+        except ProjectionBuildCancelled:
+            checks.append("ended")
+            raise
+        reach("returned")
+        return checks[-1]
+
+    def held_build(*args, **kwargs):
+        reach("building")
+        candidate = build(*args, **kwargs)
+        built.append(candidate.source_revision)
+        reach("built")
+        return candidate
+
+    monkeypatch.setattr(storage, "recompute_generation", held_verification)
+    monkeypatch.setattr(f.pipeline, "prepare_questions", held_check)
+    monkeypatch.setattr(f.pipeline, "build_candidate", held_build)
+    try:
+        await scheduler.request_recovery(ACCOUNT, 1)
+        await asyncio.wait_for(scheduler._recovery_task, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert not moments
+        assert checks.count("ended") == ended
+        assert built == builds
+        assert f.stores.projections.database.active_generation(ACCOUNT).canonical_revision == builds[-1]
+        assert not scheduler._recovery_requests and not scheduler._work
+    finally:
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_steady_requests_do_not_hold_off_the_build(ready, monkeypatch):
+    f = ready
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    loop, checks = asyncio.get_running_loop(), []
+    prepare, build = f.pipeline.prepare_questions, Mock(wraps=f.pipeline.build_candidate)
+
+    def request_during_each_check(account, revision, **options):
+        if not build.called and len(checks) < 10:
+            checks.append(revision)
+            with f.repositories.database.transaction() as db:
+                advance(db)
+            asyncio.run_coroutine_threadsafe(
+                scheduler.request_recovery(account, revision + 1), loop).result(TEST_WAIT_SECONDS)
+        return prepare(account, revision, **options)
+
+    monkeypatch.setattr(f.pipeline, "prepare_questions", request_during_each_check)
+    monkeypatch.setattr(f.pipeline, "build_candidate", build)
+    try:
+        await scheduler.request_recovery(ACCOUNT, 1)
+        await asyncio.wait_for(scheduler._recovery_task, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        assert checks == [1, 2]
+        assert f.stores.projections.database.active_generation(ACCOUNT).canonical_revision == 3
+    finally:
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_full_queue_does_not_hold_off_the_build(monkeypatch):
+    from app.analytics.errors import ProjectionBackpressure
+    from app.analytics.pipeline import AnalyticsPipeline
+    from app.canonical.read_models import AccountReadModel
+
+    revisions = dict.fromkeys(["first", "second", "third"], 1)
+    pipeline = AnalyticsPipeline(SimpleNamespace(
+        account_exists=revisions.__contains__,
+        account_read_model=lambda account: AccountReadModel(view_revision=revisions[account])))
+    # One account is built and one waits. The queue refuses the third.
+    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
+    loop, may_build = asyncio.get_running_loop(), asyncio.Event()
+    prepare, drain, schedule = pipeline.prepare_questions, scheduler._drain_account, scheduler.schedule
+    checks, refused, admitted = [], [], []
+
+    def request_during_each_check(account, revision, **options):
+        if "third" not in admitted and checks.count("third") < 10:
+            checks.append(account)
+            revisions[account] += 1
+            asyncio.run_coroutine_threadsafe(
+                scheduler.request_recovery(account, revisions[account]), loop).result(TEST_WAIT_SECONDS)
+        return prepare(account, revision, **options)
+
+    async def hold_build(*args):
+        await may_build.wait()
+        await drain(*args)
+
+    async def schedule_or_empty_the_queue(account, revision, **options):
+        """The queue is full at this attempt and empty at the next check."""
+        try:
+            await schedule(account, revision, **options)
+        except ProjectionBackpressure:
+            refused.append(account)
+            may_build.set()
+            for other in revisions:
+                await scheduler.wait(other)
+            if "third" not in admitted:
+                may_build.clear()
+            raise
+        admitted.append(account)
+        if account == "third":
+            may_build.set()
+
+    monkeypatch.setattr(pipeline, "prepare_questions", request_during_each_check)
+    monkeypatch.setattr(scheduler, "_drain_account", hold_build)
+    monkeypatch.setattr(scheduler, "schedule", schedule_or_empty_the_queue)
+    try:
+        for account in revisions:
+            await scheduler.request_recovery(account, 1)
+        await asyncio.wait_for(scheduler._recovery_task, TEST_WAIT_SECONDS)
+        for account in revisions:
+            await asyncio.wait_for(scheduler.wait(account), TEST_WAIT_SECONDS)
+        # The first check ends, the second meets the full queue, the third is followed by the build.
+        assert checks.count("third") == 3
+        assert refused.count("third") == 1
+        assert {account: pipeline.projections.get(account).source_revision for account in revisions} == revisions
+    finally:
+        may_build.set()
+        assert await scheduler.close(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checking", [False, True])
+async def test_newer_request_for_a_current_analysis_builds_nothing(ready, monkeypatch, checking):
+    from app.analytics import sqlite_projection_store as storage
+
+    f = ready
+    with f.repositories.database.transaction() as db:
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    scheduler = InProcessProjectionScheduler(f.pipeline, worker_count=2)
+    check, build = Mock(wraps=f.pipeline.prepare_questions), Mock(wraps=f.pipeline.build_candidate)
+    monkeypatch.setattr(f.pipeline, "prepare_questions", check)
+    monkeypatch.setattr(f.pipeline, "build_candidate", build)
+    loop, newer = asyncio.get_running_loop(), [2]
+    prepare_epoch, verify = scheduler._ensure_publication_epoch, storage.recompute_generation
+
+    async def request():
+        while newer:
+            await scheduler.request_recovery(ACCOUNT, newer.pop())
+
+    async def request_while_waiting():
+        await request()
+        return await prepare_epoch()
+
+    def request_while_checking(*args, **kwargs):
+        asyncio.run_coroutine_threadsafe(request(), loop).result(TEST_WAIT_SECONDS)
+        return verify(*args, **kwargs)
+
+    if checking:
+        monkeypatch.setattr(storage, "recompute_generation", request_while_checking)
+    else:
+        monkeypatch.setattr(scheduler, "_ensure_publication_epoch", request_while_waiting)
+    try:
+        await scheduler.request_recovery(ACCOUNT, 1)
+        await asyncio.wait_for(scheduler._recovery_task, TEST_WAIT_SECONDS)
+        state = await asyncio.wait_for(scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
+        assert state.availability == AvailabilityStatus.AVAILABLE
+        build.assert_not_called()
+        assert [call.args for call in check.call_args_list] == [(ACCOUNT, 1), (ACCOUNT, 2)][not checking:]
+    finally:
         assert await scheduler.close(timeout=10)
 
 

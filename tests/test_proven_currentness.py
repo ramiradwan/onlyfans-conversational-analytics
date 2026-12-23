@@ -1,5 +1,6 @@
 """Repeat currentness uses checked immutable contents, not unverified stored digests."""
-from unittest.mock import Mock
+import os
+from shutil import copyfile
 
 import pytest
 
@@ -12,8 +13,6 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 def proven(tmp_path):
     f = make_fixture(tmp_path)
     f.pipeline.project_account(ACCOUNT)
-    f.now = [0.0]
-    f.stores.projections._currentness.clock = lambda: f.now[0]
     yield f
     cleanup(f)
 
@@ -27,7 +26,6 @@ def test_guard_changes_and_actual_corruption_cannot_use_content_proofs(proven, f
     from app.analytics.sqlite_projection_store import ProjectionValidationError
     f = proven
     assert current(f)
-    f.now[0] = 61
     with f.stores.database.transaction() as db:
         if fault == 'node':
             db.execute('DROP TRIGGER analysis_messages_immutable')
@@ -39,17 +37,25 @@ def test_guard_changes_and_actual_corruption_cannot_use_content_proofs(proven, f
         current(f)
 
 
-@pytest.mark.parametrize('fault', ['source', 'witness', 'expiry', 'pipeline', 'account'])
+@pytest.mark.parametrize('fault', ['source', 'witness', 'file', 'expiry', 'pipeline', 'account'])
 def test_verified_content_does_not_replace_live_authority_checks(proven, monkeypatch, fault):
     from datetime import timedelta
     f = proven
     assert current(f)
-    f.now[0] = 61
     if fault == 'source':
         with f.repositories.database.transaction() as db:
             db.execute("UPDATE account_messages SET text='A changed canonical message'")
     elif fault == 'witness':
         monkeypatch.setattr(f.stores.projections.activation, 'get', lambda _: None)
+    elif fault == 'file':
+        # An identical copy takes the place of the file that the check read.
+        database, copy = f.stores.database, f.stores.database.path.with_suffix('.copy')
+        with database.read() as db:
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        database.release_wal_anchor()
+        assert database.open_connection_count(database.path) == 0
+        copyfile(database.path, copy)
+        os.replace(copy, database.path)
     elif fault == 'expiry':
         f.clock.now += timedelta(days=91)
     elif fault == 'pipeline':
