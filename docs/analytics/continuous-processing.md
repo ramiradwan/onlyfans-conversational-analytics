@@ -22,6 +22,8 @@ Canonical digest calculation covers source content outside the selected period. 
 
 A message-local analyzer can reuse prior output whose verified input agrees, even if a deletion or late arrival changes its ordinal. Contextual analyzers recheck the selected context window. Staging and verification hash the complete logical result from the typed values. This work preserves exact publication digests and can take longer on large accounts.
 
+A build starts from the active publication only while its process-local proof still matches the stored content. Erasing findings after a deletion or an expiry leaves the publication unchanged and keeps that proof, so the next build recomputes the affected conversations. Any other tracked change ends this proof. The next build then needs a full check of the publication and reads every conversation again, although it can still reuse matching analyzer results. A conversation that is created again after its deletion is always read again from its canonical rows. See [ADR 0036](../adr/0036-validated-generation-receipts.md).
+
 ## Graph assembly and visibility
 
 Shared participants, topics, and entities use their stable identities. Only records supplied by current conversations enter the assembled graph. A conversation with no retained messages loses its predecessor graph membership as well as its metrics. Participant conversation timelines are reconstructed from the current metrics, so deleting a middle conversation reconnects its remaining neighbors without retaining the deleted conversation.

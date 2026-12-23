@@ -663,6 +663,7 @@ def _assert_bindings(f):
     from app.analytics.evidence_contracts import EvidenceLocation
     from app.analytics.graph_analysis_facts import binary
     from app.analytics.opaque_refs import conversation_ref, message_ref
+    from app.analytics.query_facts import imported_history_kind
     from app.analytics.source_coverage import AcquisitionCoverage
     import json
     from datetime import datetime
@@ -670,12 +671,12 @@ def _assert_bindings(f):
         generation = f.stores.database.active_generation(ACCOUNT).generation_id
         expected, coverage = {}, {}
         cutoff = f.pipeline._build_cutoff()
-        for row in canonical.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.chat_id,m.message_id,m.rowid
+        for row in canonical.execute(f"""SELECT {_EVIDENCE_COLUMNS},m.chat_id,m.message_id,m.rowid,m.event_kind_json
                 FROM {_EVIDENCE_TABLES} WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
                 (ACCOUNT,)):
-            if datetime.fromisoformat(row[2]) <= cutoff:
+            chat, key, locator, kind = tuple(row)[9:]
+            if datetime.fromisoformat(row[2]) <= cutoff or imported_history_kind(kind, chat) == "system":
                 continue
-            chat, key, locator = tuple(row)[9:]
             source = _transaction_message(ACCOUNT, EvidenceLocation(conversation_id=chat, message_id=key), row)
             expected[binary(message_ref(ACCOUNT, chat, key))] = (
                 locator, source.reference().source_version_digest, row[7], row[8], key)

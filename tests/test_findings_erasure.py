@@ -1,22 +1,32 @@
 """Synthetic findings across canonical deletion, durable cleanup and retries."""
 
+from contextlib import contextmanager
 from uuid import uuid4
 from datetime import timedelta
 from pathlib import Path
 import json
+import os
+import shutil
 
 import pytest
 
+from app.analytics import nlp_erasure, sqlite_projection_store as storage
 from app.analytics.nlp_erasure import FindingsErasure
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
-from app.analytics.opaque_refs import account_ref
+from app.analytics.opaque_refs import account_ref, message_ref
+from app.analytics.validation_receipt import content_stamp
+from app.core import lifecycle_receipts
+from app.persistence import sqlite_api
+from app.persistence.database import _TrackedConnection
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.retention import CreatorVaultRetention
 from app.services.derived_deletion import DerivedDeletionService
-from tests.continuous_analytics_fixture import ACCOUNT
+from tests.analytics_coverage_fixture import seed_coverage
+from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cleanup, cold_equal, insert_message, make_fixture
+from tests.test_append_materialization_work import _assert_bindings
 from tests.test_nlp_processing_publication import fixture
-from tests.test_report_maintenance import build, maintained
+from tests.test_report_maintenance import MESSAGES, authority_basis, build, drain as process_findings, env, maintained
 from tests.test_text_analysis_execution_authority import make_authority_basis
 
 from tests.wait_support import TEST_WAIT_SECONDS
@@ -851,7 +861,8 @@ def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_sto
         database = fixture.stores.database
     reopened = False
     for _ in range(60):
-        erasure = FindingsErasure(fixture.source, SimpleNamespace(database=database), clock=lambda: fixture.clock.now)
+        store = SimpleNamespace(database=database, proof_keeping_transaction=database.transaction)
+        erasure = FindingsErasure(fixture.source, store, clock=lambda: fixture.clock.now)
         receipt = erasure.step(ACCOUNT, revision, account_wide=wide)
         with database.read() as db:
             row = dict(db.execute("SELECT * FROM nlp_erasure_state").fetchone())
@@ -888,3 +899,469 @@ def test_empty_erasure_replaces_old_positions_in_the_same_receipt_write(fixture)
         assert row["phase"] == "complete" and row["target_revision"] == 2
         assert json.loads(row["receipt"]) == receipt
         assert row["cursor"] == "[]"
+
+
+# The proof of the active publication outlives a write only when that write touches nothing it covers.
+# These are the tables that a transaction of the erasure writes, also through a cascade or a trigger.
+ERASURE_WRITES = {
+    'nlp_erasure_state', 'nlp_accounts', 'nlp_epoch_ledger', 'nlp_jobs', 'nlp_sources', 'nlp_queue_positions',
+    'nlp_report_state', 'nlp_report_sources', 'nlp_report_findings',
+    'nlp_subjects', 'nlp_subject_senders', 'nlp_subject_totals', 'nlp_report_fan_coverage', 'nlp_report_task_coverage',
+    # Counters, and the two views through which triggers change them.
+    'analytics_capacity', 'analytics_capacity_delta', 'nlp_progress_inputs',
+    # The stamp itself. The erasure's own progress raises it.
+    'generation_content_epoch',
+}
+# SQLite's authorizer codes for the three statements that change a table.
+CHANGES = {9: 'delete', 18: 'insert', 23: 'update'}
+CHATS = {row[1]: row[0] for row in MESSAGES}
+
+
+@contextmanager
+def authorizer(db, record):
+    def authorize(action, table, column, schema, source):
+        record(action, table, column)
+        return sqlite_api.SQLITE_OK
+
+    db.set_authorizer(authorize)
+    try:
+        yield
+    finally:
+        db.set_authorizer(None)
+
+
+def recorded_changes(erasure):
+    """Collect what each transaction of the erasure changes, as SQLite authorizes it."""
+    changes, transaction = set(), erasure.transaction
+
+    def record(action, table, column):
+        if action in CHANGES:
+            changes.add((CHANGES[action], table, column))
+
+    @contextmanager
+    def observed():
+        with transaction() as db, authorizer(db, record):
+            yield db
+
+    erasure.transaction = observed
+    return changes
+
+
+def covered_tables(f):
+    """The tables that a complete check of the active publication reads or that raise the content stamp."""
+    tables = set()
+
+    def record(action, table, column):
+        if action == sqlite_api.SQLITE_READ and table:
+            tables.add(table)
+
+    with f.stores.database.read() as db:
+        generation, = db.execute("SELECT generation_id FROM projection_generations WHERE status='active'").fetchone()
+        with authorizer(db, record):
+            storage.recompute_generation(db, generation, materialize_graph=True)
+        assert {'analysis_messages', 'analysis_metrics', 'analytics_projections', 'graph_partition_stats'} <= tables
+        tables.update(row[0] for row in db.execute(
+            "SELECT tbl_name FROM sqlite_master WHERE type='trigger' AND name GLOB 'generation_content_*'"))
+    return tables
+
+
+def assert_uncovered(changes, tables):
+    written = {table for _, table, _ in changes}
+    assert written <= ERASURE_WRITES
+    # The erasure's progress is the one tracked table that no publication holds, and it raises the stamp.
+    assert written & tables == {'nlp_erasure_state', 'generation_content_epoch'}
+
+
+def proven(store):
+    with store.database.read() as db:
+        proof = store._active_analysis
+        return proof is not None and proof[2] is not None and proof[2] == content_stamp(db)
+
+
+@contextmanager
+def generation_checks(monkeypatch):
+    """Collect one entry for each check of a stored generation, True when it was given the proof to start from."""
+    checks, verify = [], storage.recompute_generation
+
+    def observe(*args, **kwargs):
+        checks.append(bool(kwargs.get('analysis_parent')))
+        return verify(*args, **kwargs)
+
+    with monkeypatch.context() as change:
+        change.setattr(storage, 'recompute_generation', observe)
+        yield checks
+
+
+def publish(f, monkeypatch):
+    """Publish the present history and return the checks of the build.
+
+    The result must equal an independent full rebuild, and its stored source bindings and acquisition
+    coverage must equal the canonical rows."""
+    with generation_checks(monkeypatch) as checks, monkeypatch.context() as change:
+        # A receipt that expires on a slow computer would add a check.
+        change.setattr(f.stores.projections._validation_receipts, 'clock', lambda: 0)
+        assert f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT)).changed
+    artifact = f.stores.projections.get_artifact(ACCOUNT)
+    cold_equal(f, artifact)
+    _assert_bindings(f)
+    return checks, artifact
+
+
+def finish(service):
+    for _ in range(96):
+        if service.reconcile(ACCOUNT):
+            return
+    pytest.fail('erasure did not finish')
+
+
+def removed_from(artifact, messages):
+    text = repr((artifact.projection, artifact.nodes, artifact.edges))
+    return not any(message_ref(ACCOUNT, CHATS[message], message) in text for message in messages)
+
+
+@pytest.fixture
+def analysed(env):
+    x = env()
+    with x.repository.database.transaction() as db:
+        seed_coverage(db, ACCOUNT, sorted(set(CHATS.values())), x.now)
+    process_findings(x)
+    maintained(x, x.cut)
+    x.f.pipeline.project_account(ACCOUNT)
+    assert proven(x.f.stores.projections)
+    return x, CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+
+
+def test_erasure_writes_no_table_that_the_proof_covers(env, monkeypatch):
+    x = env()
+    store = x.f.stores.projections
+    # Discovery stops at the first message, so the queue position names it.
+    x.runner.reconcile(ACCOUNT, maximum=1)
+    x.f.pipeline.project_account(ACCOUNT)
+    tables = covered_tables(x.f)
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
+    retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    written = set()
+
+    def follow(*expected, during=None):
+        """Finish the pending erasure and require the changes that tell its path."""
+        erasure, _, service = resources(x.f)
+        changes = recorded_changes(erasure)
+        if during:
+            service.max_steps = 4
+            assert not service.reconcile(ACCOUNT)
+            during()
+        finish(service)
+        assert changes >= set(expected)
+        assert_uncovered(changes, tables)
+        assert proven(store)
+        written.update(table for _, table, _ in changes)
+
+    receipt = ('update', 'nlp_erasure_state', 'receipt')
+    retention.delete_message(ACCOUNT, 'a1')
+    # The first record, then the message by key.
+    follow(('insert', 'nlp_erasure_state', None), ('delete', 'nlp_sources', None),
+           ('update', 'nlp_queue_positions', 'sweep'), receipt)
+    process_findings(x)
+    maintained(x, x.cut)
+    retention.delete_message(ACCOUNT, 'a2')
+    # The report withdraws the message under another publication id.
+    follow(('delete', 'nlp_report_sources', None), ('delete', 'nlp_report_findings', None),
+           ('update', 'nlp_report_state', 'publication_id'), receipt)
+    process_findings(x)
+    maintained(x, x.cut)
+    retention.delete_conversation(ACCOUNT, 'chat-b')
+    # A deleted conversation is scanned. The second one starts the scan again.
+    follow(('update', 'nlp_sources', 'erasure_seen_epoch'), ('update', 'nlp_erasure_state', 'scan_epoch'),
+           ('delete', 'nlp_queue_positions', None), receipt,
+           during=lambda: retention.delete_conversation(ACCOUNT, 'chat-c'))
+    process_findings(x)
+    maintained(x, x.cut)
+    retention.delete_all(ACCOUNT)
+    follow(('delete', 'nlp_report_state', None), ('insert', 'nlp_epoch_ledger', None),
+           ('delete', 'nlp_accounts', None), receipt)
+    # The account has nothing left, so the record is written with its receipt.
+    retention.delete_all(ACCOUNT)
+    follow(receipt)
+    assert written == ERASURE_WRITES
+
+
+def one_message(x, retention, service, build):
+    retention.delete_message(ACCOUNT, 'a1')
+    finish(service)
+    return {'a1'}
+
+
+def expired_messages(x, retention, service, build):
+    x.f.clock.now += timedelta(days=20, minutes=5)
+    assert set(retention.enforce(ACCOUNT)) == {'a1', 'a3'}
+    finish(service)
+    return {'a1', 'a3'}
+
+
+def one_chat(x, retention, service, build):
+    retention.delete_conversation(ACCOUNT, 'chat-b')
+    finish(service)
+    return {message for message, chat in CHATS.items() if chat == 'chat-b'}
+
+
+def one_participant(x, retention, service, build):
+    retention.delete_participant(ACCOUNT, 'fan-2')
+    finish(service)
+    return {message for message, chat in CHATS.items() if chat == 'chat-b'}
+
+
+def deleted_during_the_erasure(x, retention, service, build):
+    retention.delete_conversation(ACCOUNT, 'chat-c')
+    service.max_steps = 4
+    assert not service.reconcile(ACCOUNT)
+    retention.delete_message(ACCOUNT, 'a2')
+    finish(service)
+    return {'a2'} | {message for message, chat in CHATS.items() if chat == 'chat-c'}
+
+
+def stopped_between_two_passes(x, retention, service, build):
+    retention.delete_conversation(ACCOUNT, 'chat-c')
+    service.max_steps = 4
+    assert not service.reconcile(ACCOUNT)
+    removed = {message for message, chat in CHATS.items() if chat == 'chat-c'}
+    # The first part of the erasure is stored. This build finds the deletion, whatever the erasure has reached.
+    build(removed)
+    retention.delete_message(ACCOUNT, 'a3')
+    finish(service)
+    return {'a3'} | removed
+
+
+def restored_history(x, retention, service, build):
+    canonical = x.repository.database.path
+    copy = canonical.with_name('copy.sqlite3')
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(canonical, copy)
+    target = retention.delete_message(ACCOUNT, 'a1')
+    finish(service)
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(copy, canonical)
+    # The restored history has the first message again and deletes another one at the same revision.
+    x.f.clock.now += timedelta(seconds=1)
+    assert retention.delete_message(ACCOUNT, 'a3') == target
+    finish(service)
+    return {'a3'}
+
+
+@pytest.mark.parametrize('removal', [one_message, expired_messages, one_chat, one_participant,
+                                     deleted_during_the_erasure, stopped_between_two_passes, restored_history],
+                         ids=lambda case: case.__name__)
+def test_build_after_an_erasure_starts_from_the_proof(analysed, monkeypatch, removal):
+    x, retention = analysed
+    monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
+    tables = covered_tables(x.f)
+    erasure, operations, service = resources(x.f)
+    changes = recorded_changes(erasure)
+
+    def build(removed):
+        checks, artifact = publish(x.f, monkeypatch)
+        assert checks == [True]
+        assert removed_from(artifact, removed)
+        assert not removed_from(artifact, {'a4'}) and not removed_from(artifact, {'d1'})
+
+    removed = removal(x, retention, service, build)
+    assert ACCOUNT not in operations.fenced_accounts()
+    assert_uncovered(changes, tables)
+    build(removed)
+
+
+def test_build_after_an_account_erasure_holds_nothing(analysed, monkeypatch):
+    x, retention = analysed
+    _, _, service = resources(x.f)
+    retention.delete_all(ACCOUNT)
+    finish(service)
+    assert proven(x.f.stores.projections)
+    _, artifact = publish(x.f, monkeypatch)
+    assert removed_from(artifact, CHATS)
+    assert not artifact.projection.message_enrichments and not artifact.projection.conversation_metrics
+
+
+# A conversation of 64 messages is edited in place, a shorter one is assembled again.
+@pytest.mark.parametrize('size', [3, 64])
+@pytest.mark.parametrize('scope', ['conversation', 'participant', 'account'])
+def test_conversation_created_again_holds_no_removed_message(tmp_path, analytics_schema, monkeypatch, scope, size):
+    f = make_fixture(tmp_path, conversations=2, messages=size, schema=analytics_schema)
+    try:
+        with f.repositories.database.transaction() as db:
+            seed_coverage(db, ACCOUNT, ('chat-0', 'chat-1'), NOW)
+        retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now)
+        retention.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='enable-import')
+        f.pipeline.project_account(ACCOUNT)
+        if scope == 'conversation':
+            retention.delete_conversation(ACCOUNT, 'chat-0')
+        elif scope == 'participant':
+            retention.delete_participant(ACCOUNT, 'synthetic-fan')
+        else:
+            retention.delete_all(ACCOUNT)
+        _, _, service = resources(f)
+        finish(service)
+        assert proven(f.stores.projections)
+        f.clock.now += timedelta(seconds=1)
+        retention.import_message(
+            ACCOUNT, action_ref='import', conversation={'chat_id': 'chat-0', 'platform_user_id': 'synthetic-fan'},
+            message={'message_id': 'imported', 'chat_id': 'chat-0', 'sender_platform_user_id': 'synthetic-fan',
+                     'text': 'Thanks pricing', 'sent_at': NOW.isoformat(), 'direction': 'inbound'})
+        checks, artifact = publish(f, monkeypatch)
+        assert checks == [True]
+        kept = {message_ref(ACCOUNT, 'chat-0', 'imported')}
+        if scope == 'conversation':
+            kept |= {message_ref(ACCOUNT, 'chat-1', f'm-1-{n}') for n in range(size)}
+        assert {item.message_ref for item in artifact.projection.message_enrichments} == kept
+    finally:
+        cleanup(f)
+
+
+@pytest.fixture
+def published(tmp_path, analytics_schema):
+    f = make_fixture(tmp_path, schema=analytics_schema)
+    f.pipeline.project_account(ACCOUNT)
+    assert proven(f.stores.projections)
+    yield f
+    cleanup(f)
+
+
+def another_write(f):
+    with f.stores.database.transaction() as db:
+        db.execute('UPDATE generation_content_epoch SET value=value+1')
+
+
+def changed_schema(f):
+    with f.stores.database.transaction() as db:
+        db.execute('CREATE TABLE synthetic_change(value INTEGER)')
+
+
+def replaced_file(f):
+    database = f.stores.database
+    copy = database.path.with_name('copy.sqlite3')
+    with database.read() as db:
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    database.release_wal_anchor()
+    assert database.open_connection_count(database.path) == 0
+    shutil.copyfile(database.path, copy)
+    os.replace(copy, database.path)
+
+
+@pytest.mark.parametrize('change', [another_write, changed_schema, replaced_file], ids=lambda case: case.__name__)
+def test_erasure_does_not_renew_a_proof_that_no_longer_matched(published, monkeypatch, change):
+    f = published
+    store = f.stores.projections
+    proof = store._active_analysis
+    _, operations, service = resources(f)
+    CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
+    change(f)
+    finish(service)
+    assert ACCOUNT not in operations.fenced_accounts()
+    assert store._active_analysis is proof
+    if change is not replaced_file:
+        checks, _ = publish(f, monkeypatch)
+        assert checks and not any(checks)
+
+
+def test_erasure_refuses_a_missing_trigger_and_keeps_the_proof_as_it_was(published):
+    f = published
+    store = f.stores.projections
+    proof = store._active_analysis
+    _, _, service = resources(f)
+    CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
+    # A transaction that starts with the reviewed triggers and ends without them hands nothing on.
+    with store.proof_keeping_transaction() as db:
+        db.execute('DROP TRIGGER generation_content_nlp_erasure_update')
+    assert store._active_analysis is proof and not proven(store)
+    with pytest.raises(ValueError, match='nlp_erasure_guards_invalid'):
+        service.reconcile(ACCOUNT)
+    assert store._active_analysis is proof and not proven(store)
+
+
+def test_erasure_through_another_store_leaves_a_proof_behind(published, monkeypatch):
+    from app.analytics.factory import create_analytics_stores
+
+    f = published
+    store = f.stores.projections
+    proof = store._active_analysis
+    with generation_checks(monkeypatch) as checks:
+        reopened = create_analytics_stores(
+            'sqlite', projections_path=store.database.path, activation=f.repositories.projection_activation,
+            canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now).projections
+    try:
+        # A store that is opened again checks the publication in full and starts a proof of its own.
+        assert checks == [False] and proven(reopened)
+        CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
+        _, _, service = resources(f)
+        service.reconcile_findings = FindingsErasure(f.source, reopened, clock=lambda: f.clock.now).step
+        finish(service)
+        assert proven(reopened)
+        # Without that check the erasure has nothing to hand on and makes no proof.
+        reopened._active_analysis = None
+        with reopened.proof_keeping_transaction() as db:
+            db.execute('UPDATE generation_content_epoch SET value=value+1')
+        assert reopened._active_analysis is None
+    finally:
+        reopened.close()
+    assert store._active_analysis is proof and not proven(store)
+    checks, _ = publish(f, monkeypatch)
+    assert checks and not any(checks)
+
+
+def test_proof_is_handed_on_only_after_the_commit(published, monkeypatch):
+    store = published.stores.projections
+    proof = store._active_analysis
+
+    def fail(connection):
+        raise RuntimeError('commit failed')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(_TrackedConnection, 'commit', fail)
+        with pytest.raises(RuntimeError, match='commit failed'), store.proof_keeping_transaction() as db:
+            db.execute('UPDATE generation_content_epoch SET value=value+1')
+    assert store._active_analysis is proof and proven(store)
+    # Another write now reaches the stamp that the failed transaction had.
+    another_write(published)
+    assert store._active_analysis is proof and not proven(store)
+
+
+def test_a_write_right_after_the_commit_ends_the_proof(published, monkeypatch):
+    store = published.stores.projections
+    with store.proof_keeping_transaction() as db:
+        db.execute('UPDATE generation_content_epoch SET value=value+1')
+    assert proven(store)
+    committed, writes = lifecycle_receipts.committed, []
+
+    def follow(connection):
+        if not writes:
+            writes.append(1)
+            another_write(published)
+        return committed(connection)
+
+    with monkeypatch.context() as change:
+        change.setattr(lifecycle_receipts, 'committed', follow)
+        with store.proof_keeping_transaction() as db:
+            db.execute('UPDATE generation_content_epoch SET value=value+1')
+    assert writes and not proven(store)
+
+
+def test_a_newer_proof_is_not_replaced(published):
+    store = published.stores.projections
+    with store.proof_keeping_transaction() as db:
+        db.execute('UPDATE generation_content_epoch SET value=value+1')
+        newer = store._active_analysis = ('another-generation', *store._active_analysis[1:])
+    assert store._active_analysis is newer
+
+
+@pytest.mark.parametrize('matched', [True, False])
+def test_collection_hands_on_only_a_proof_that_matched(published, matched):
+    f = published
+    store = f.stores.projections
+    with f.repositories.database.transaction() as db:
+        insert_message(db, 'chat-0', 'later', NOW, 4)
+        advance(db)
+    f.pipeline.project_account(ACCOUNT)
+    if not matched:
+        another_write(f)
+    proof = store._active_analysis
+    store.rollback_retention = 0
+    assert store.collect_garbage(account_ref(ACCOUNT)) == 1
+    assert proven(store) is matched and (store._active_analysis is proof) is not matched
