@@ -22,6 +22,8 @@ from tests.text_analysis_execution_fixture import (
     close_execution_fixture, command, execution_http_client, make_execution_fixture,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PATH = "/sample"
 
@@ -845,7 +847,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         finally:
             import asyncio
             binding.watching.cancel()
-            done, _ = await asyncio.wait({binding.watching}, timeout=2)
+            done, _ = await asyncio.wait({binding.watching}, timeout=TEST_WAIT_SECONDS)
             assert binding.watching in done and binding.watching.cancelled()
         for started in (False, True):
             if started:

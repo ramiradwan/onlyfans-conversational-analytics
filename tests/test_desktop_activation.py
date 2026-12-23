@@ -13,9 +13,11 @@ from app.persistence.onboarding import OnboardingJourneyUnavailable
 from app.provisioning.events import events
 from app.security.capability_license_composition import CapabilityLicenseDeliveryReceipt
 from app.security.hosted_grants import HostedGrantUnavailable
-from test_desktop_coordinator import Owner, command
+from test_desktop_coordinator import Owner, command, start_watcher_at_idle
 from test_registered_continuation_context import owner as registered_owner
 from test_runtime_activation_entry import installed
+
+from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
@@ -177,7 +179,7 @@ def pending_activation(setup):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later", ["retry-ready", "existing-offer"])
-async def test_coordinator_keeps_unavailable_activation_and_observes_same_operation_readiness(pending_activation, later):
+async def test_coordinator_keeps_unavailable_activation_and_observes_same_operation_readiness(pending_activation, later, monkeypatch):
     activation, owner, operation, source, row, state, reads, completed, deliveries = pending_activation
     original = dict(operation), dict(row), dict(source)
     projection = Owner()
@@ -193,11 +195,9 @@ async def test_coordinator_keeps_unavailable_activation_and_observes_same_operat
     projection.automatic_recovery = lambda accepted: RuntimeSetupOwner.automatic_recovery(
         SimpleNamespace(activation=activation), accepted)
     coordinator = DesktopOnboardingCoordinator(ScopedAdmissions(owner.store, stage="runtime"), projection)
-    coordinator.start()
     try:
-        await asyncio.wait_for(finished.wait(), 2)
-        await asyncio.sleep(0)
-        await coordinator.drain()
+        await start_watcher_at_idle(coordinator, monkeypatch)
+        assert finished.is_set()
         pending = coordinator._pending()
         assert [(item["operation_id"], item["state"], item["reason"]) for item in pending] == [
             (operation["operation_id"], "waiting", "activation_unavailable")]
@@ -207,7 +207,7 @@ async def test_coordinator_keeps_unavailable_activation_and_observes_same_operat
         state["decision"] = "confirmation-required" if later == "existing-offer" else "unavailable"
         coordinator._retry_at[operation["operation_id"]] = 0
         events.publish()
-        await asyncio.wait_for(finished.wait(), 2)
+        await asyncio.wait_for(finished.wait(), TEST_WAIT_SECONDS)
         await asyncio.sleep(0)
         await coordinator.drain()
         assert reads == ["ceremony", "authentication", "decision"] * 2

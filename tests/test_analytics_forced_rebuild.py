@@ -10,6 +10,8 @@ from app.models.analytics import AvailabilityStatus
 from tests.test_continuous_analytics import ready, ACCOUNT
 from tests.test_analytics_lifecycle_receipts import sink, read_all
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
 
@@ -87,7 +89,7 @@ async def test_shutdown_receipt_requires_actual_build_cancellation(ready, monkey
         await scheduler.start(recover=False)
         revision = await scheduler.canonical_revision(ACCOUNT)
         await scheduler.schedule(ACCOUNT, revision, force=True)
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
     finally:
         joined = await scheduler.close(timeout=10)
     assert joined

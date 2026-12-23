@@ -25,6 +25,8 @@ from app.security.webauthn import WebAuthnAuthorityPort, WebAuthnVerificationErr
 from test_webauthn_routes import _seeded_store, _service, _policy, INSTANT, PRINCIPAL_ID, CREDENTIAL_ID
 from test_webauthn import registration_response
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("integration")]
 
 
@@ -102,7 +104,7 @@ async def test_commit_during_initial_snapshot_is_drained_without_polling():
         return result
     stream = owner.stream(read, lambda: None)
     first = await anext(stream)
-    second = await asyncio.wait_for(anext(stream), 1)
+    second = await asyncio.wait_for(anext(stream), TEST_WAIT_SECONDS)
     assert '"revision":0' in first
     assert '"revision":1' in second and '"installation":"verified"' in second
     assert len(reads) == 2
@@ -511,7 +513,7 @@ async def test_live_workspace_focus_is_bounded_to_journey_without_new_revision()
     await anext(stream)
     assert owner.request_focus(unrelated) is None
     assert owner.request_focus(journey) == journey
-    focused = await asyncio.wait_for(anext(stream), 1)
+    focused = await asyncio.wait_for(anext(stream), TEST_WAIT_SECONDS)
     assert focused == 'event: workspace-focus\ndata: {"journey_id":"' + journey + '"}\n\n'
     assert read()["revision"] == 0
     await stream.aclose()
@@ -538,7 +540,7 @@ async def test_known_expiry_wakes_snapshot_without_repeating_status_reads():
     stream = owner.stream(read, lambda: None, expires_in=remaining)
     first = await anext(stream)
     assert '"installation":"verified"' in first
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(TEST_WAIT_SECONDS):
         while True:
             result = await anext(stream)
             if result.startswith("event: onboarding"):
@@ -878,7 +880,7 @@ async def test_hosted_sse_delivers_small_frames_before_eof_and_closes_on_cancell
     pending = None
     try:
         body.arrivals.put_nowait(packets[0])
-        assert await asyncio.wait_for(anext(stream), 1) == events[0]
+        assert await asyncio.wait_for(anext(stream), TEST_WAIT_SECONDS) == events[0]
         assert not body.closed
         # The next owner transition arrives on the same still-open connection,
         # split across transport arrivals. Neither delivery depends on EOF.
@@ -886,7 +888,7 @@ async def test_hosted_sse_delivers_small_frames_before_eof_and_closes_on_cancell
         body.arrivals.put_nowait(b": keepalive\n\n")
         body.arrivals.put_nowait(packets[1][:halfway])
         body.arrivals.put_nowait(packets[1][halfway:])
-        assert await asyncio.wait_for(anext(stream), 1) == events[1]
+        assert await asyncio.wait_for(anext(stream), TEST_WAIT_SECONDS) == events[1]
         assert not body.closed
         assert len(requests) == 1
         assert requests[0].method == "POST"
@@ -894,7 +896,7 @@ async def test_hosted_sse_delivers_small_frames_before_eof_and_closes_on_cancell
             else "/v2/onboarding/installation-handoffs:wait")
         body.waiting.clear()
         pending = asyncio.create_task(anext(stream))
-        await asyncio.wait_for(body.waiting.wait(), 1)
+        await asyncio.wait_for(body.waiting.wait(), TEST_WAIT_SECONDS)
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending

@@ -38,6 +38,8 @@ from app.transport.manager import (
     utc_now,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
+
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
@@ -894,7 +896,7 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
     monkeypatch.setattr(main.analytics_source, "failed", False)
     monkeypatch.setattr(manager, "schedule_projection", lambda account: None)
     async def next_frame(kind):
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while not events:
                 await asyncio.sleep(0)
             frame = events.pop(0)[2]
@@ -949,19 +951,16 @@ async def test_slow_bridge_cannot_delay_another_and_overflow_closes_it():
     ) for socket in (slow, fast)]
     sample = manager.agent_state_payload(DEV_ACCOUNT_ID)
     try:
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
             await entered.wait()
-            while not events:
-                await asyncio.sleep(0)
+            await wait_for_test_state(lambda: events)
             assert events[0][:2] == ("fast", "send")
             for _ in range(40):
                 if bindings[0].connection_id not in manager.bridges:
                     break
                 await manager.send_bridge(slow, "agent.state", sample)
-                await asyncio.sleep(0)
-            while not any(e[:2] == ("slow", "close") for e in events):
-                await asyncio.sleep(0)
+            await wait_for_test_state(lambda: any(e[:2] == ("slow", "close") for e in events))
             assert list(manager.bridges) == [bindings[1].connection_id]
     finally:
         hold.set()
@@ -982,7 +981,7 @@ async def test_one_session_check_covers_the_frames_queued_while_it_runs():
     def reader():
         checks.append(len(events))
         started.set()
-        return answer.wait(2) and allowed
+        return answer.wait(TEST_WAIT_SECONDS) and allowed
 
     socket = RecordingWebSocket("page", events)
     socket.state = SimpleNamespace(pairing_reader=reader)
@@ -994,7 +993,7 @@ async def test_one_session_check_covers_the_frames_queued_while_it_runs():
     try:
         async with asyncio.timeout(5):
             await manager.send_bridge(socket, "agent.state", sample)
-            await asyncio.to_thread(started.wait, 2)
+            await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
             for _ in range(15):
                 await manager.send_bridge(socket, "agent.state", sample)
             assert not events
@@ -1061,6 +1060,7 @@ def test_companion_change_notices_reach_only_the_account_bridges_in_order(tmp_pa
             self.completed.put_nowait(self.sent[-1]["payload"]["revision"])
 
         async def next_revision(self):
+            # Keep the notice wait below the five-second pairing checkpoint.
             return await asyncio.wait_for(self.completed.get(), 4)
 
     mine, second, other = Recorder(), Recorder(), Recorder()
@@ -1074,13 +1074,25 @@ def test_companion_change_notices_reach_only_the_account_bridges_in_order(tmp_pa
 
     async def exercise() -> None:
         bindings = []
+        wake = transport_manager._pairing_wake
+        wait = wake.wait
+        idle = asyncio.Event()
+
+        async def watch_wait():
+            if not wake.is_set():
+                idle.set()
+            return await wait()
+
+        monkeypatch.setattr(wake, "wait", watch_wait)
         for socket, account in ((mine, DEV_ACCOUNT_ID), (second, DEV_ACCOUNT_ID), (other, "other-account")):
             binding = await transport_manager.bind_bridge(
                 socket, principal_id="principal", creator_account_id=account, bridge_session_id=uuid4()
             )
             bindings.append(binding)
             await transport_manager.watch_companion(binding)
+            idle.clear()
             assert await socket.next_revision() == 0
+        await asyncio.wait_for(idle.wait(), TEST_WAIT_SECONDS)
         await asyncio.to_thread(open_attempt)
         for socket in (mine, second):
             assert await socket.next_revision() == pairing.head(DEV_ACCOUNT_ID)[0] == 1
@@ -1168,6 +1180,7 @@ def test_companion_checkpoint_samples_committed_state_after_lost_wake(tmp_path, 
                 socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
                 bridge_session_id=uuid4(), capabilities=capabilities)
             await transport_manager.watch_companion(binding)
+            # Establish the baseline before the five-second checkpoint can send it.
             assert await asyncio.wait_for(socket.received.get(), 3) == 0
         assert len(transport_manager._companion_tasks) == 1
         assert await asyncio.wait_for(current.received.get(), 8) == 0
@@ -1203,7 +1216,7 @@ async def test_overflow_detaches_before_slow_close():
     try:
         for _ in range(slow.queue.maxsize):
             slow.queue.put_nowait(("{}", None))
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
             await entered.wait()
             assert slow.connection_id not in manager.bridges
@@ -1291,16 +1304,16 @@ async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
     socket.state.publication_path = db.path
     try:
         await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
-        assert await asyncio.wait_for(frames.get(), 2) == heads
-        await asyncio.wait_for(baseline.wait(), 2)
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
+        await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
         assert delivered[:2] == [None, heads]
         heads["findings"] = "f2"
         with db.transaction() as conn:
             conn.execute("UPDATE projection_store_identity SET schema_identity=schema_identity")
-        assert await asyncio.wait_for(frames.get(), 2) == heads
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         heads["metrics"] = "m2"
         await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
-        assert await asyncio.wait_for(frames.get(), 2) == heads
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         # A repair always takes a complete, checked sample.
         assert delivered[-1] is None
         assert frames.empty()
@@ -1414,16 +1427,16 @@ async def test_model_progress_follows_stage_and_repairs_without_a_second_command
     try:
         binding.model = ProgressStream(read, frames.put, clock=lambda: tick)
         await manager.watch_startup(binding, lambda _: dict(inbox="starting", analytics="ready"))
-        assert (await asyncio.wait_for(frames.get(), 1))["value"]["state"] == "running"
+        assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["value"]["state"] == "running"
         for _ in range(1000):
             readiness_changed()
         await asyncio.sleep(0)
         stage = "paused"
         readiness_changed()
-        assert (await asyncio.wait_for(frames.get(), 1))["value"]["state"] == "paused"
+        assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["value"]["state"] == "paused"
         tick = 2
         await binding.refresh_system(True)
-        assert (await asyncio.wait_for(frames.get(), 1))["sequence"] == 3
+        assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["sequence"] == 3
         assert reads == ["running", "paused", "paused"]
     finally:
         await manager.disconnect_bridge(binding.connection_id)
@@ -1468,20 +1481,20 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
     socket.state.publication_path = db.path
     try:
         await manager.watch_startup(binding, lambda _: dict(inbox="ready", analytics="ready"))
-        assert await asyncio.wait_for(frames.get(), 2) == heads
-        await asyncio.wait_for(baseline.wait(), 2)
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
+        await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
         assert delivered[:2] == [None, heads]
         heads["vault"] = "f2"
         with manager.canonical_database.transaction() as conn:
             conn.execute("INSERT OR IGNORE INTO account_heads(creator_account_id,updated_at) VALUES(?,?)", ("scope", "now"))
-        assert await asyncio.wait_for(frames.get(), 2) == heads
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         # A repair repeats the latest state even if the previous update arrived.
         heads["history"] = "m2"
         with manager.canonical_database.transaction() as conn:
             conn.execute("UPDATE account_heads SET updated_at='later' WHERE creator_account_id='scope'")
-        assert await asyncio.wait_for(frames.get(), 2) == heads
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
-        await asyncio.wait_for(repaired.wait(), 2)
+        await asyncio.wait_for(repaired.wait(), TEST_WAIT_SECONDS)
         assert frames.get_nowait() == heads
         assert delivered[-1] is None
         assert frames.empty()
@@ -1534,7 +1547,7 @@ async def test_disconnect_during_report_expiry_wake(tmp_path):
     watcher = binding.watching
     watcher.cancel()
     try:
-        done, _ = await asyncio.wait({watcher}, timeout=2)
+        done, _ = await asyncio.wait({watcher}, timeout=TEST_WAIT_SECONDS)
         assert watcher in done and watcher.cancelled()
         assert readiness_listeners == before
     finally:
@@ -1620,7 +1633,7 @@ async def test_pairing_commit_does_not_queue_behind_another_settings_repair(tmp_
             await manager._send_pairing_head(binding, 2)
 
         task = asyncio.create_task(deliver())
-        await asyncio.wait_for(held.wait(), 2)
+        await asyncio.wait_for(held.wait(), TEST_WAIT_SECONDS)
         assert [f["payload"]["revision"] for _, _, f in events if f["type"] == "companion.state"] == [1, 2]
     finally:
         release.set()

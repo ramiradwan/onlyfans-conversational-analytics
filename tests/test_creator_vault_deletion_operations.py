@@ -147,6 +147,7 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.persistence.factory import open_canonical_history
     from app.persistence.retention import CreatorVaultRetention
+    from app.services.derived_deletion import DerivedDeletionService
     from app.services import retention_maintenance
 
     database = open_canonical_history(tmp_path / "periodic.sqlite3").database
@@ -174,15 +175,22 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
     ))
     monkeypatch.setattr(runtime, "reconcile_findings_erasure", erase)
     monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+    periodic_pass = asyncio.Event()
+    run_pending = DerivedDeletionService.run_pending
+
+    async def observe_periodic_pass(service, *, startup_cancel=None):
+        result = await run_pending(service, startup_cancel=startup_cancel)
+        if startup_cancel is None:
+            periodic_pass.set()
+        return result
+
+    monkeypatch.setattr(DerivedDeletionService, "run_pending", observe_periodic_pass)
     stopped = asyncio.Event()
     await retention_maintenance.start_default_retention_maintenance(
         initial_sweep_applied=True, startup_cancel=stopped.is_set,
     )
     try:
-        for _ in range(60):
-            if not await asyncio.to_thread(operations.fenced_accounts):
-                break
-            await asyncio.sleep(.05)
+        await asyncio.wait_for(periodic_pass.wait(), 10)
         assert not operations.fenced_accounts(), "periodic erasure did not finish startup work"
     finally:
         stopped.set()

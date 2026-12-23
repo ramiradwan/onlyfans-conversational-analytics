@@ -11,7 +11,9 @@ from app.onboarding.coordinator import CommandRefused, DesktopOnboardingCoordina
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.provisioning.desktop_onboarding import ProvisioningSetupOwner
 from app.security.hosted_grants import HostedGrantUnavailable
-from test_desktop_coordinator import command
+from test_desktop_coordinator import command, start_watcher_at_idle
+
+from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
@@ -356,18 +358,20 @@ async def test_stale_and_replayed_extension_state_cannot_retarget_a_live_admissi
 
 
 @pytest.mark.asyncio
-async def test_passive_reads_do_not_complete_access_and_owner_event_settles_it(setup):
+async def test_passive_reads_do_not_complete_access_and_owner_event_settles_it(setup, monkeypatch):
     coordinator, tasks, native, _ = setup
     request, _, browser = await browser_access(setup)
-    tasks.observe(browser, observation(browser))
-    for _ in range(3):
-        coordinator.read(native)
-        assert coordinator.receipt(native, request["operation_id"])["state"] == "waiting"
-    coordinator.start()
-    async with asyncio.timeout(2):
-        while coordinator.receipt(native, request["operation_id"])["state"] != "completed":
-            await asyncio.sleep(0)
-    await coordinator.stop()
+    try:
+        await start_watcher_at_idle(coordinator, monkeypatch)
+        tasks.observe(browser, observation(browser))
+        for _ in range(3):
+            coordinator.read(native)
+            assert coordinator.receipt(native, request["operation_id"])["state"] == "waiting"
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while coordinator.receipt(native, request["operation_id"])["state"] != "completed":
+                await asyncio.sleep(0.01)
+    finally:
+        await coordinator.stop()
 
 
 @pytest.mark.asyncio
@@ -486,7 +490,7 @@ async def initial_ceremony_case(setup, *, active_wait=False):
         initial.resume = lambda _: None
     await initial.prepare(scope["source_journey_id"])
     if active_wait:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while not fixture.waits or initial.accepted_work():
                 await asyncio.sleep(0)
     class TerminalClient(Client):

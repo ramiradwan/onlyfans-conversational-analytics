@@ -11,6 +11,8 @@ import pytest
 from test_onboarding_enrollment_runtime import _continuity_diagnostic_fixture
 from test_registered_continuation_context import owner
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 
 pytestmark = [pytest.mark.ci_tier("integration")]
 JOURNEY = "11111111-1111-4111-8111-111111111111"
@@ -33,7 +35,7 @@ async def test_completed_initial_owner_passive_stream_does_not_report_an_effect(
     worker.continuity_stream = Stream()
     task = asyncio.create_task(worker._continuity(row))
     try:
-        await asyncio.wait_for(waiting.wait(), 1)
+        await asyncio.wait_for(waiting.wait(), TEST_WAIT_SECONDS)
         assert not task.done()
         assert worker.accepted_work() == ()
     finally:
@@ -54,7 +56,7 @@ async def test_actual_owner_effect_survives_caller_cancellation_until_thread_fin
     def blocking(*_, **__):
         calls.append(effect)
         entered.set()
-        assert release.wait(3), "Effect was not released"
+        assert release.wait(TEST_WAIT_SECONDS), "Effect was not released"
         return "binding_acquisition_unavailable"
 
     if effect == "registered-refresh":
@@ -104,7 +106,7 @@ async def test_actual_owner_effect_survives_caller_cancellation_until_thread_fin
     task = asyncio.create_task(operation)
     stopping = None
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         assert worker.accepted_work() == ("external:" + JOURNEY,)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -115,7 +117,7 @@ async def test_actual_owner_effect_survives_caller_cancellation_until_thread_fin
         assert not stopping.done()
         assert closed == []
         release.set()
-        await asyncio.wait_for(stopping, 1)
+        await asyncio.wait_for(stopping, TEST_WAIT_SECONDS)
         assert worker.accepted_work() == ()
         assert calls == [effect]
         assert closed == [True]
@@ -149,7 +151,7 @@ async def test_completed_registered_owner_passive_stream_does_not_report_an_effe
         stream=Stream(), grants=SimpleNamespace(close=lambda: None))
     worker.resume(journey)
     try:
-        await asyncio.wait_for(waiting.wait(), 1)
+        await asyncio.wait_for(waiting.wait(), TEST_WAIT_SECONDS)
         assert not worker._tasks[journey].done()
         assert worker.accepted_work() == ()
     finally:
@@ -227,12 +229,12 @@ async def test_detached_effect_failure_is_consumed_without_replay_or_exception_l
     def blocked():
         calls.append(True)
         entered.set()
-        assert release.wait(3)
+        assert release.wait(TEST_WAIT_SECONDS)
         raise PrivateFailure("private-response")
 
     task = asyncio.create_task(inventory.run(blocked, journey_id=JOURNEY))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         if timeout:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(task, .001)
@@ -242,7 +244,7 @@ async def test_detached_effect_failure_is_consumed_without_replay_or_exception_l
                 await task
         assert inventory.accepted_work() == ("external:" + JOURNEY,)
         release.set()
-        await asyncio.wait_for(inventory.drain(), 1)
+        await asyncio.wait_for(inventory.drain(), TEST_WAIT_SECONDS)
         await asyncio.sleep(0)
         assert inventory.accepted_work() == () and calls == [True] and unhandled == []
     finally:
@@ -283,7 +285,7 @@ def test_selection_gate_serializes_new_effect_admission_and_rechecks_lineage(ret
     def effect():
         calls.append(True)
         entered.set()
-        assert release.wait(3)
+        assert release.wait(TEST_WAIT_SECONDS)
         return "done"
 
     inventory.bind_effect_gate(gate, guard)
@@ -291,19 +293,19 @@ def test_selection_gate_serializes_new_effect_admission_and_rechecks_lineage(ret
         try:
             with gate:
                 result = executor.submit(asyncio.run, inventory.run(effect, journey_id=JOURNEY))
-                assert attempted.wait(1)
+                assert attempted.wait(TEST_WAIT_SECONDS)
                 assert calls == [] and inventory.accepted_work() == ()
                 lineage["retired"] = retired
             if retired:
                 with pytest.raises(OnboardingJourneyUnavailable):
-                    result.result(1)
+                    result.result(TEST_WAIT_SECONDS)
                 assert calls == [] and inventory.accepted_work() == ()
             else:
-                assert entered.wait(1)
+                assert entered.wait(TEST_WAIT_SECONDS)
                 with gate:
                     assert inventory.accepted_work() == ("external:" + JOURNEY,)
                 release.set()
-                assert result.result(1) == "done"
+                assert result.result(TEST_WAIT_SECONDS) == "done"
                 assert calls == [True] and inventory.accepted_work() == ()
         finally:
             release.set()

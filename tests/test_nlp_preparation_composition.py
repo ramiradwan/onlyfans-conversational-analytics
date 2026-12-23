@@ -10,6 +10,8 @@ from app.analytics.errors import ProjectionStorageUnavailable
 from app.services import nlp_dependencies
 from tests.test_nlp_dependency_runtime import setup_owner
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier('integration')
 
 
@@ -55,7 +57,7 @@ async def test_blocked_factory_keeps_owned_work_until_drain_and_does_not_block_l
     entered, release = threading.Event(), threading.Event()
     def blocked(*args):
         entered.set()
-        assert release.wait(2)
+        assert release.wait(TEST_WAIT_SECONDS)
         return factory(*args)
     owner.factory = blocked
     owner.start()

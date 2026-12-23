@@ -10,6 +10,8 @@ import pytest
 
 from app.core.process_lifetime import HANDLE_ENV, parent_lifetime, _shutdown_watchdog
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
 
@@ -107,4 +109,4 @@ Path(sys.argv[2]).write_text(str(observed))
                 os.close(descriptor)
         if process is not None and process.poll() is None:
             process.kill()
-            process.wait(timeout=2)
+            process.wait(timeout=TEST_WAIT_SECONDS)

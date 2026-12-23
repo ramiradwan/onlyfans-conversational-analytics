@@ -42,6 +42,8 @@ from tests.test_knowledge_contributions import historical_insert, write_legacy_f
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
 from tests.test_text_analysis_execution_authority import basis as authority_basis, make_authority_basis
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 ROOT = Path(__file__).resolve().parents[1]
 NUL_LITERAL = '\0' + 'é' * 253 + '\\"\n'
@@ -655,7 +657,7 @@ def test_report_store_wait_is_bounded_and_cannot_start_recovery(env, monkeypatch
         borrow()
     with ThreadPoolExecutor(max_workers=1) as pool, owner._lock:
         with pytest.raises(QuestionLimitExceeded):
-            pool.submit(borrow).result(timeout=2)
+            pool.submit(borrow).result(timeout=TEST_WAIT_SECONDS)
     assert not owner.recovery_count
     owner.close()
 

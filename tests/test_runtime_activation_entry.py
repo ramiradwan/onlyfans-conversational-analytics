@@ -13,6 +13,8 @@ from test_registered_continuation_context import owner
 from test_continuation_selection import finalize_fixture
 from test_installation_continuation_owner import approved, grant, worker, until, snapshot
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("integration")]
 ACTOR = "a" * 64
 
@@ -113,7 +115,7 @@ async def test_projection_work_remains_visible_without_blocking_protected_invent
     started, finish = Event(), Event()
     def work():
         started.set()
-        finish.wait(3)
+        finish.wait(TEST_WAIT_SECONDS)
     task = asyncio.create_task(effects.run(work, journey_id="11111111-1111-4111-8111-111111111111", protected=protected))
     try:
         await until(started.is_set)

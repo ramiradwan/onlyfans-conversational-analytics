@@ -16,6 +16,8 @@ from app.onboarding.routes import SCOPED_SETUP_EVENT, SETUP_EVENT_PROFILE, Deskt
 from test_desktop_browser_routes import headers
 from test_desktop_browser_tasks import browser_access, setup as browser_setup
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
 
@@ -51,7 +53,7 @@ class Served:
     async def close(self):
         self.disconnect.set()
         self.task.cancel()
-        await asyncio.wait_for(asyncio.gather(self.task, return_exceptions=True), 2)
+        await asyncio.wait_for(asyncio.gather(self.task, return_exceptions=True), TEST_WAIT_SECONDS)
 
 
 def task_row(coordinator, browser):
@@ -70,12 +72,12 @@ async def test_browser_task_events_frame_state_changes_and_end_after_terminal(tm
         assert value == {"task_id": task["task_id"], "admission_generation": browser.generation, "state": "pending"}
         assert tasks.helpers.live(task["task_id"], browser.generation)
         second = Served(BrowserTaskEventResponse(coordinator, browser, task_row(coordinator, browser), tasks.helpers)).start()
-        await asyncio.wait_for(second.task, 1)
+        await asyncio.wait_for(second.task, TEST_WAIT_SECONDS)
         assert second.status == 429
         tasks.complete(task["operation_id"])
         event, value = await served.frame()
         assert value["state"] == "completed"
-        await asyncio.wait_for(served.task, 1)
+        await asyncio.wait_for(served.task, TEST_WAIT_SECONDS)
         assert not tasks.helpers.live(task["task_id"], browser.generation)
     finally:
         await served.close()
@@ -344,7 +346,7 @@ async def test_open_reissues_at_once_for_a_sign_in_helper_still_waiting_for_its_
         import httpx
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
             response = await asyncio.wait_for(client.post("/api/v1/desktop/browser-tasks/" + task["task_id"] + "/open",
-                                                          json={}, headers=headers(native)), 1)
+                                                          json={}, headers=headers(native)), TEST_WAIT_SECONDS)
         assert response.json()["state"] == "entry"
     finally:
         await served.close()
@@ -428,7 +430,7 @@ async def test_a_served_sign_in_that_never_opens_shows_unavailable_and_ends_its_
         assert (event, value) == ("browser-task-end", {"task_id": task["task_id"], "admission_generation": browser.generation})
         assert tasks.current_notices(native) == [{"task_id": task["task_id"], "reason": "unavailable"}]
         assert task_row(coordinator, browser)["state"] == before
-        await asyncio.wait_for(served.task, 1)
+        await asyncio.wait_for(served.task, TEST_WAIT_SECONDS)
     finally:
         await served.close()
 
@@ -697,7 +699,7 @@ async def test_mixed_watches_yield_only_access_and_promote_after_close(tmp_path)
         for watch in watchers:
             await watch.frame()
         denied = helper()
-        await asyncio.wait_for(asyncio.shield(denied.task), 1)
+        await asyncio.wait_for(asyncio.shield(denied.task), TEST_WAIT_SECONDS)
         assert denied.status == 429
         assert not tasks.helpers.live(task["task_id"], browser.generation)
         third = access(True)
@@ -705,13 +707,13 @@ async def test_mixed_watches_yield_only_access_and_promote_after_close(tmp_path)
         assert optional.task.done()
         for request in [access, lambda: access(True)]:
             extra = request()
-            await asyncio.wait_for(asyncio.shield(extra.task), 1)
+            await asyncio.wait_for(asyncio.shield(extra.task), TEST_WAIT_SECONDS)
             assert extra.status == 429
         assert not any(w.task.done() for w in [first, second, third])
         await second.close()
         assert (await helper().frame())[0] == "browser-task"
         extra = access()
-        await asyncio.wait_for(asyncio.shield(extra.task), 1)
+        await asyncio.wait_for(asyncio.shield(extra.task), TEST_WAIT_SECONDS)
         assert extra.status == 429
     finally:
         for watch in watchers:
@@ -724,8 +726,9 @@ async def test_archive_repair_survives_unchanged_wakes(monkeypatch):
 
     now = 0
     clock = SimpleNamespace(time=lambda: now)
+    # Only the scripted wakes advance the archive to its virtual repair deadline.
     monkeypatch.setattr(webauthn, "asyncio", SimpleNamespace(
-        get_running_loop=lambda: clock, to_thread=asyncio.to_thread, timeout=asyncio.timeout))
+        get_running_loop=lambda: clock, to_thread=asyncio.to_thread, timeout=lambda _: asyncio.timeout(None)))
     entered = asyncio.Event()
 
     class Wake(asyncio.Event):
@@ -742,12 +745,12 @@ async def test_archive_repair_survives_unchanged_wakes(monkeypatch):
     second = asyncio.create_task(anext(stream))
     try:
         for tick in range(1, 13):
-            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
             assert not second.done()
             entered.clear()
             now = webauthn._KEEPALIVE_SECONDS * tick / 12
             wake.set()
-        assert await asyncio.wait_for(second, 1) == first
+        assert await asyncio.wait_for(second, TEST_WAIT_SECONDS) == first
     finally:
         if not second.done():
             second.cancel()

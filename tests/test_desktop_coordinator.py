@@ -15,6 +15,8 @@ from app.onboarding.coordinator import (
 )
 from app.persistence.auth import SQLiteAuthenticationStore
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
 
@@ -293,11 +295,20 @@ async def test_replacement_presentation_keeps_the_accepted_task_without_inventin
 
 @pytest.mark.asyncio
 async def test_transient_outage_recovers_accepted_operation_without_a_page_action(setup, monkeypatch):
-    monkeypatch.setattr("app.onboarding.coordinator.RECOVERY_INTERVAL_SECONDS", 0.01)
     coordinator, owner, session, _ = setup
-    owner.automatic_recovery = lambda operation: operation["action"] == "account.connect"
+    owner.automatic_recovery = lambda operation: owner.started.is_set() and operation["action"] == "account.connect"
     owner.facts["browser_access"] = "verified"
     owner.result = OSError("network unavailable")
+    execute = owner.execute
+
+    async def execute_then_enable_short_recovery(operation, *, reconcile, actor=None):
+        try:
+            return await execute(operation, reconcile=reconcile, actor=actor)
+        finally:
+            if not reconcile:
+                monkeypatch.setattr("app.onboarding.coordinator.RECOVERY_INTERVAL_SECONDS", 0.01)
+
+    owner.execute = execute_then_enable_short_recovery
     request = command(coordinator.read(session), "account.connect")
     coordinator.start()
     try:
@@ -305,7 +316,7 @@ async def test_transient_outage_recovers_accepted_operation_without_a_page_actio
         await owner.started.wait()
         assert coordinator.receipt(session, request["operation_id"])["state"] == "outcome_unknown"
         owner.result = OperationResult("completed")
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while coordinator.receipt(session, request["operation_id"])["state"] != "completed":
                 await asyncio.sleep(0.01)
         recovered_calls = len(owner.calls)
@@ -535,7 +546,7 @@ async def test_authentication_refresh_waits_for_inflight_parent_and_respects_clo
     await asyncio.sleep(0)
     assert not draining.done()
     release.set()
-    await asyncio.wait_for(draining, 1)
+    await asyncio.wait_for(draining, TEST_WAIT_SECONDS)
     assert parent_reads == ([(False, True, None), (True, True, None)] if ending == "refresh" else [(False, True, None)])
     assert not coordinator._workers
     await coordinator.stop()
@@ -566,14 +577,14 @@ async def test_open_sign_in_is_probed_and_reconciled_as_soon_as_its_outcome_chan
 
     request = await _probed_connect(setup, probe)
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while len(probes) < 3:
                 await asyncio.sleep(0.005)
         # An unchanged probe never repeats the full owner reconciliation.
         assert [reconcile for _, reconcile in owner.calls] == [False]
         owner.result = OperationResult("completed")
         changed.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while coordinator.receipt(session, request["operation_id"])["state"] != "completed":
                 await asyncio.sleep(0.005)
         assert [reconcile for _, reconcile in owner.calls] == [False, True]
@@ -584,21 +595,30 @@ async def test_open_sign_in_is_probed_and_reconciled_as_soon_as_its_outcome_chan
 
 @pytest.mark.asyncio
 async def test_failed_probe_falls_back_to_one_full_reconciliation_and_backs_off(setup, monkeypatch):
-    monkeypatch.setattr("app.onboarding.coordinator.RECOVERY_INTERVAL_SECONDS", 0.5)
+    backoff = 0.5
+    monkeypatch.setattr("app.onboarding.coordinator.RECOVERY_INTERVAL_SECONDS", backoff)
     coordinator, owner, _, _ = setup
     probes = []
+    retry_deadlines = []
+    start = coordinator._start
 
     async def probe(operation):
-        probes.append(operation["operation_id"])
+        if probes:
+            await asyncio.Future()
+        probes.append(asyncio.get_running_loop().time())
         raise OSError("authority unavailable")
 
+    def record_retry_deadline(operation, *, reconcile, **kwargs):
+        if reconcile:
+            retry_deadlines.append(coordinator._probe_at[operation["operation_id"]])
+        start(operation, reconcile=reconcile, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_start", record_retry_deadline)
     await _probed_connect(setup, probe)
     try:
-        async with asyncio.timeout(1):
-            while len(owner.calls) < 2:
-                await asyncio.sleep(0.005)
-        await asyncio.sleep(0.1)
-        assert len(probes) == 1
+        await asyncio.wait_for(owner.reconciled.wait(), TEST_WAIT_SECONDS)
+        retry_at, = retry_deadlines
+        assert retry_at >= probes[0] + backoff
         assert [reconcile for _, reconcile in owner.calls] == [False, True]
     finally:
         await coordinator.stop()
@@ -635,9 +655,9 @@ async def test_stop_cancels_an_inflight_probe_without_starting_owner_work(setup)
         return True
 
     await _probed_connect(setup, probe)
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(TEST_WAIT_SECONDS):
         await started.wait()
-    await asyncio.wait_for(coordinator.stop(), 1)
+    await asyncio.wait_for(coordinator.stop(), TEST_WAIT_SECONDS)
     release.set()
     await asyncio.sleep(0.02)
     assert [reconcile for _, reconcile in owner.calls] == [False]
@@ -685,7 +705,7 @@ async def _waited_connect(setup, wait, *, probe=None):
     return request, probes
 
 
-async def _until(condition, timeout=2):
+async def _until(condition, timeout=TEST_WAIT_SECONDS):
     async with asyncio.timeout(timeout):
         while not condition():
             await asyncio.sleep(0.005)
@@ -712,7 +732,7 @@ async def test_healthy_wait_suppresses_probe_and_retry(setup, monkeypatch):
     request, probes = await _waited_connect(setup, hints)
     try:
         await _until(lambda: request["operation_id"] in coordinator._held)
-        await asyncio.wait_for(owner.reconciled.wait(), 2)
+        await asyncio.wait_for(owner.reconciled.wait(), TEST_WAIT_SECONDS)
         assert [reconcile for _, reconcile in owner.calls] == [False, True]
         settled = len(owner.calls)
         probes.clear()
@@ -750,7 +770,7 @@ async def test_idle_confirmation_wakes_only_on_frame_expiry_or_failed_wait(setup
     await _until(lambda: operation_id in coordinator._held and not coordinator._workers)
     probes.clear()
     initial = clock[0]
-    expiry = initial.timestamp() + (0.25 if wake == "expiry" else 10)
+    expiry = initial.timestamp() + (3600 if wake in {"frame", "failure"} else 10)
     owner.confirmation_deadline = lambda _: expiry if coordinator.admissions._now() < expiry else None
     owner.probe_interval = lambda _: 0.01 if coordinator.admissions._now() < expiry else None
     passes, original = [], coordinator._pass_facts
@@ -766,19 +786,21 @@ async def test_idle_confirmation_wakes_only_on_frame_expiry_or_failed_wait(setup
 
     async def wait_for_confirmation_change():
         # Count only after the watcher has applied the deadline and consumed
-        # any startup wake. Start the expiry clock at that wait boundary.
+        # any startup wake. Run the expiry clock only after the idle check.
         if (not confirmation_waiting.is_set() and not signal.is_set()
                 and operation_id in coordinator._held and not coordinator._workers
                 and coordinator._confirmation_at.get(operation_id) == expiry):
-            started = time.monotonic()
-            coordinator.store._clock = lambda: initial + timedelta(seconds=time.monotonic() - started)
+            if wake != "expiry" or expiry_started:
+                started = time.monotonic()
+                coordinator.store._clock = lambda: initial + timedelta(seconds=time.monotonic() - started)
             confirmation_waiting.set()
         return await wait()
 
     monkeypatch.setattr(signal, "wait", wait_for_confirmation_change)
+    expiry_started = False
     try:
         signal.set()
-        await asyncio.wait_for(confirmation_waiting.wait(), 2)
+        await asyncio.wait_for(confirmation_waiting.wait(), TEST_WAIT_SECONDS)
         await _until(lambda: not coordinator._prefetches and not coordinator._probes)
         before, reads, prefetched = len(passes), len(owner.calls), len(prefetches)
         await asyncio.sleep(0.12)
@@ -790,6 +812,12 @@ async def test_idle_confirmation_wakes_only_on_frame_expiry_or_failed_wait(setup
             return
         if wake in {"frame", "failure"}:
             changed.set()
+        else:
+            expiry_started = True
+            expiry = initial.timestamp() + 0.12
+            confirmation_waiting.clear()
+            signal.set()
+            await asyncio.wait_for(confirmation_waiting.wait(), TEST_WAIT_SECONDS)
         await _until(lambda: len(owner.calls) == reads + 1)
         await _until(lambda: not coordinator._workers)
         await asyncio.sleep(0.01)
@@ -816,12 +844,12 @@ async def test_lost_wait_falls_back_to_probe_then_reconnects(setup, monkeypatch)
         probes.clear()
         lose.set()
         # The probe resumes while the wait is down, then the reconnected wait reconciles.
-        await _until(lambda: probes, timeout=1)
+        await _until(lambda: probes, timeout=TEST_WAIT_SECONDS)
         assert request["operation_id"] not in coordinator._held
         assert set(probes) == {request["operation_id"]}
-        await _until(lambda: len(hints.opened) >= 2, timeout=2)
+        await _until(lambda: len(hints.opened) >= 2, timeout=TEST_WAIT_SECONDS)
         reconnected_frame.set()
-        await _until(lambda: [reconcile for _, reconcile in owner.calls].count(True) > before, timeout=2)
+        await _until(lambda: [reconcile for _, reconcile in owner.calls].count(True) > before, timeout=TEST_WAIT_SECONDS)
         assert request["operation_id"] in coordinator._held
     finally:
         await coordinator.stop()
@@ -834,7 +862,7 @@ async def test_reconnect_honours_retry_after(setup):
     hints = Hints((CeremonyWaitUnavailable("busy", retry_after=0.3),), (_hint(1), "hold"))
     request, _ = await _waited_connect(setup, hints)
     try:
-        await _until(lambda: len(hints.opened) >= 2, timeout=2)
+        await _until(lambda: len(hints.opened) >= 2, timeout=TEST_WAIT_SECONDS)
         assert hints.opened[1] - hints.opened[0] >= 0.29
     finally:
         await coordinator.stop()
@@ -919,7 +947,7 @@ async def test_stop_cancels_wait_without_owner_work(setup):
     request, _ = await _waited_connect(setup, hints)
     await _until(lambda: len(hints.opened) >= 1)
     calls = len(owner.calls)
-    await asyncio.wait_for(coordinator.stop(), 1)
+    await asyncio.wait_for(coordinator.stop(), TEST_WAIT_SECONDS)
     await asyncio.sleep(0.02)
     assert len(owner.calls) == calls
     assert not coordinator._waits
@@ -944,7 +972,7 @@ async def test_hint_worker_coalesces_bursts_and_retains_later_revision(setup):
 
     owner.reconcile_hint = reconcile_hint
     coordinator._reconcile_soon(operation)
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
     for _ in range(20):
         coordinator._reconcile_soon(operation)
     release.set()
@@ -974,7 +1002,7 @@ async def test_non_hint_reconcile_during_active_worker_runs_full_followup(setup)
     owner.reconcile_hint = reconcile_hint
     owner.result = OperationResult("refused")
     coordinator._reconcile_soon(operation)
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
     coordinator._reconcile_soon(operation)
     await coordinator.reconcile(session, operation["operation_id"])
     coordinator._reconcile_soon(operation)
@@ -1061,11 +1089,11 @@ async def test_wait_opens_during_dispatch_but_prefetch_waits_for_its_first_frame
     coordinator.start()
     try:
         await coordinator.command(session, command(coordinator.read(session)))
-        await asyncio.wait_for(opened.wait(), 1)
+        await asyncio.wait_for(opened.wait(), TEST_WAIT_SECONDS)
         await asyncio.sleep(0.05)
         assert not prefetched.is_set()
         frame.set()
-        await asyncio.wait_for(prefetched.wait(), 1)
+        await asyncio.wait_for(prefetched.wait(), TEST_WAIT_SECONDS)
         assert coordinator._workers
     finally:
         release.set()
@@ -1159,8 +1187,34 @@ async def test_a_later_frame_with_the_outcome_a_hinted_read_closed_on_reads_noth
     assert (len(hints), len(owner.calls)) == (3, 3)
     await coordinator.stop()
 
+async def start_watcher_at_idle(coordinator, monkeypatch):
+    from app.provisioning.events import events
+
+    monkeypatch.setattr("app.onboarding.coordinator.RECOVERY_INTERVAL_SECONDS", 3600)
+    idle = asyncio.Event()
+    subscribe = events.subscribe
+
+    def observe_subscription(*args, **kwargs):
+        listener = subscribe(*args, **kwargs)
+        signal = listener[1]
+        wait = signal.wait
+
+        async def observe_wait():
+            if not signal.is_set() and not coordinator._workers:
+                idle.set()
+            return await wait()
+
+        startup.setattr(signal, "wait", observe_wait)
+        return listener
+
+    with monkeypatch.context() as startup:
+        startup.setattr(events, "subscribe", observe_subscription)
+        coordinator.start()
+        await asyncio.wait_for(idle.wait(), TEST_WAIT_SECONDS)
+
+
 @pytest.mark.asyncio
-async def test_a_watch_pass_reads_the_store_off_the_event_loop_and_keeps_a_wake_from_that_read(setup):
+async def test_a_watch_pass_reads_the_store_off_the_event_loop_and_keeps_a_wake_from_that_read(setup, monkeypatch):
     import threading
     from app.provisioning.events import events
     coordinator, owner, session, _ = setup
@@ -1190,15 +1244,13 @@ async def test_a_watch_pass_reads_the_store_off_the_event_loop_and_keeps_a_wake_
     owner.observe = observe
     settled = asyncio.Event()
     owner.settled = lambda operation, result: settled.set()
-    coordinator.start()
     try:
-        async with asyncio.timeout(2):
-            while not observed:
-                await asyncio.sleep(0.005)
+        await start_watcher_at_idle(coordinator, monkeypatch)
+        assert observed
         database.connect = counted
         state["commit"] = True
         events.publish()
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             await settled.wait()
         database.connect = connect
         assert loop_thread not in observed
@@ -1229,23 +1281,12 @@ async def test_verified_setup_resumes_when_reopened_after_the_watcher_is_idle(se
     coordinator, owner, first, now = setup
     journey = ready_for_finalization(coordinator, owner, first)
     now[0] += timedelta(hours=1)
-    checked = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    original = coordinator._admit_automatic_finalization
-
-    def observe_first_check():
-        result = original()
-        loop.call_soon_threadsafe(checked.set)
-        return result
-
-    monkeypatch.setattr(coordinator, "_admit_automatic_finalization", observe_first_check)
-    coordinator.start()
     try:
-        await asyncio.wait_for(checked.wait(), timeout=3)
+        await start_watcher_at_idle(coordinator, monkeypatch)
         assert not owner.calls
         entry = coordinator.admissions.prepare_desktop(journey)
         coordinator.admissions.consume(entry, role="desktop")
-        await asyncio.wait_for(owner.started.wait(), timeout=3)
+        await asyncio.wait_for(owner.started.wait(), timeout=TEST_WAIT_SECONDS)
         assert [call[0]["action"] for call in owner.calls] == ["setup.finalize"]
     finally:
         await coordinator.stop()

@@ -22,6 +22,8 @@ from tests.test_projection_v2 import (
     ACCOUNT, INSTALLATION, STREAM, StreamKey, catch_up_window, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier("integration")
 NOW = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
@@ -572,7 +574,7 @@ def test_inbox_authority_can_open_during_update_handle_check(tmp_path, replay_se
         try:
             assert pause.wait(5)
             read = workers.submit(repo.projection._projection_authority, ACCOUNT)
-            assert read.result(timeout=2)[1]
+            assert read.result(timeout=TEST_WAIT_SECONDS)[1]
         finally:
             resume.set()
         running.result()
@@ -1285,7 +1287,7 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
                                         bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
     try:
         await manager.send_bridge(socket, "agent.state", manager.agent_state_payload(ACCOUNT))
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
         if change == "search":
             from app.persistence.history import InboxSearch
             search = InboxSearch(manager.projection, ACCOUNT)
@@ -1305,7 +1307,7 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
         elif change != "overtaken":
             remove()
         release.set()
-        await asyncio.wait_for(finished.wait(), 2)
+        await asyncio.wait_for(finished.wait(), TEST_WAIT_SECONDS)
         delivered = change == "append"
         assert frames == ["agent.state", "state.snapshot"][:1 + delivered]
         assert (binding.connection_id in manager.bridges) is delivered
@@ -1434,13 +1436,13 @@ async def test_search_wakes_on_index_and_capacity_without_checkpoint(tmp_path):
         with pytest.raises(ProjectionReplayPending):
             read(0)
         await manager._run_projection_worker(ACCOUNT)
-        await asyncio.wait_for(wake.wait(), 1)
+        await asyncio.wait_for(wake.wait(), TEST_WAIT_SECONDS)
         assert all(read(n) == 110 for n in range(8))
         wake.clear()
         with pytest.raises(ProjectionReplayPending):
             read(8)
         sessions[1].close()
-        await asyncio.wait_for(wake.wait(), 1)
+        await asyncio.wait_for(wake.wait(), TEST_WAIT_SECONDS)
         assert read(8) == 110
     finally:
         for search in sessions:
@@ -1498,11 +1500,11 @@ async def test_window_activation_coalesces_and_never_materializes_full_list(tmp_
             task = manager.schedule_projection(ACCOUNT)
         await task
         async def replacement():
-            frame = await asyncio.wait_for(sent.get(), 2)
+            frame = await asyncio.wait_for(sent.get(), TEST_WAIT_SECONDS)
             assert frame["type"] == "state.snapshot"
             payload = frame["payload"]
             assert len(payload["conversations"]) == 50
-            assert (await asyncio.wait_for(sent.get(), 2))["type"] == "system.state"
+            assert (await asyncio.wait_for(sent.get(), TEST_WAIT_SECONDS))["type"] == "system.state"
             assert sent.empty()
             return payload
         first = await replacement()

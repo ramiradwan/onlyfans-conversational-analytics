@@ -98,6 +98,8 @@ from app.transport.manager import DEV_AGENT_AUTH_TICKET
 from app.canonical.read_models import AccountReadModel
 from tests.analytics_fixture_clock import fixture_clock
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
@@ -908,7 +910,7 @@ async def test_app_readiness_does_not_wait_for_projection_recovery(
     )
 
     try:
-        await asyncio.wait_for(main_module.startup_event(), timeout=0.5)
+        await asyncio.wait_for(main_module.startup_event(), timeout=TEST_WAIT_SECONDS)
         assert calls == ["broadcast", "transport", "projection-background"]
         assert recovery_task is not None and not recovery_task.done()
     finally:
@@ -1098,13 +1100,13 @@ async def test_projection_failure_drains_a_newer_revision(
         calls += 1
         if calls == 1:
             started.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=TEST_WAIT_SECONDS)
             raise CanonicalStateInvalid()
         return original(target_account_id, **kwargs)
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
     await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
     source.revisions[account_id] = 2
     await scheduler.schedule(account_id, 2)
     release.set()
@@ -1141,7 +1143,7 @@ async def test_projection_queue_is_bounded_and_backpressures(
         try:
             if target_account_id == account_ids[0]:
                 started.set()
-                assert release.wait(timeout=2)
+                assert release.wait(timeout=TEST_WAIT_SECONDS)
             return original(target_account_id, **kwargs)
         finally:
             with counter_lock:
@@ -1149,7 +1151,7 @@ async def test_projection_queue_is_bounded_and_backpressures(
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
     await scheduler.schedule(account_ids[0], 1)
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
     await scheduler.schedule(account_ids[1], 1)
     started_at = time.monotonic()
 
@@ -1193,7 +1195,7 @@ async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
 
     def blocked_preflight() -> None:
         entered.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
 
     monkeypatch.setattr(
         pipeline, "projection_storage_requires_recovery", lambda: True
@@ -1203,7 +1205,7 @@ async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
         pipeline, worker_count=1, queue_capacity=8
     )
     await scheduler.schedule("lazy-admission-0", 1)
-    assert await asyncio.to_thread(entered.wait, 1)
+    assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
 
     async def admit(index: int) -> str:
         try:
@@ -1215,7 +1217,7 @@ async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
     started = time.monotonic()
     results = await asyncio.wait_for(
         asyncio.gather(*(admit(index) for index in range(1, 201))),
-        timeout=0.5,
+        timeout=TEST_WAIT_SECONDS,
     )
     assert time.monotonic() - started < 0.5
     assert len(results) == 200
@@ -1242,12 +1244,12 @@ async def test_projection_revisions_coalesce_to_one_latest_build(
         nonlocal calls
         calls += 1
         started.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
         return original(target_account_id, **kwargs)
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
     await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
     source.revisions[account_id] = 3
     await scheduler.schedule(account_id, 2)
     await scheduler.schedule(account_id, 3)
@@ -1277,7 +1279,7 @@ async def test_projection_shutdown_is_awaited_and_fail_closed(
 
     def controlled_candidate(target_account_id: str, **kwargs):
         started.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
         try:
             return original(target_account_id, **kwargs)
         finally:
@@ -1285,7 +1287,7 @@ async def test_projection_shutdown_is_awaited_and_fail_closed(
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
     await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
     close_started = time.monotonic()
     assert await scheduler.close(timeout=0.02) is False
     close_elapsed = time.monotonic() - close_started
@@ -1295,7 +1297,7 @@ async def test_projection_shutdown_is_awaited_and_fail_closed(
         await scheduler.schedule(account_id, 2)
 
     release.set()
-    assert await asyncio.to_thread(finished.wait, 1)
+    assert await asyncio.to_thread(finished.wait, TEST_WAIT_SECONDS)
     assert pipeline.projections.get(account_id) is None
     assert pipeline.graph.partition_revision(account_ref(account_id)) is None
 
@@ -1329,7 +1331,7 @@ async def test_projection_shutdown_joins_cooperative_owned_worker(
 
     monkeypatch.setattr(pipeline, "build_candidate", cooperative_candidate)
     await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
 
     close_started = time.monotonic()
     assert await scheduler.close(timeout=0.5) is True
@@ -1552,7 +1554,7 @@ async def test_projection_build_coordination_is_per_account(
         *,
         projection_generation,
     ):
-        concurrent_builds.wait(timeout=2)
+        concurrent_builds.wait(timeout=TEST_WAIT_SECONDS)
         return original_build(
             creator_account_id,
             account,
@@ -1611,7 +1613,7 @@ async def test_scheduler_builds_different_accounts_concurrently(
         try:
             if creator_account_id == account_ids[0]:
                 first_started.set()
-            barrier.wait(timeout=2)
+            barrier.wait(timeout=TEST_WAIT_SECONDS)
             return original_build(
                 creator_account_id,
                 account,
@@ -1624,7 +1626,7 @@ async def test_scheduler_builds_different_accounts_concurrently(
 
     monkeypatch.setattr(pipeline, "_build", coordinated_build)
     await scheduler.schedule(account_ids[0], 1)
-    assert await asyncio.to_thread(first_started.wait, 1)
+    assert await asyncio.to_thread(first_started.wait, TEST_WAIT_SECONDS)
     await scheduler.schedule(account_ids[1], 1)
     states = await asyncio.gather(
         *(scheduler.wait(account_id) for account_id in account_ids)
@@ -1659,13 +1661,13 @@ async def test_different_accounts_publish_concurrently_without_global_io_lock(
             entered.add(candidate.creator_account_id)
             if entered == set(accounts):
                 both_entered.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
         return original(candidate)
 
     monkeypatch.setattr(pipeline, "publish_candidate", paused_publication)
     for account_id in accounts:
         await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(both_entered.wait, 2)
+    assert await asyncio.to_thread(both_entered.wait, TEST_WAIT_SECONDS)
     release.set()
     states = await asyncio.gather(*(scheduler.wait(item) for item in accounts))
     assert all(state.availability is AvailabilityStatus.AVAILABLE for state in states)

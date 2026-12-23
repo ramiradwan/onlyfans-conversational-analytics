@@ -36,6 +36,8 @@ from app.models.analytics import (
     GraphTraversalBounds,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
@@ -621,7 +623,7 @@ def test_inflight_algorithm_rechecks_active_generation_in_both_backends(
 
     def delayed(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -646,10 +648,10 @@ def test_inflight_algorithm_rechecks_active_generation_in_both_backends(
 
     thread = threading.Thread(target=run)
     thread.start()
-    assert entered.wait(timeout=2)
+    assert entered.wait(timeout=TEST_WAIT_SECONDS)
     publish(graph_case, [left], [], revision=2)
     release.set()
-    thread.join(timeout=3)
+    thread.join(timeout=TEST_WAIT_SECONDS)
 
     assert len(outcome) == 1
     assert isinstance(outcome[0], GraphStoreError)

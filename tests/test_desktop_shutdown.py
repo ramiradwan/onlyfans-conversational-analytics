@@ -20,6 +20,8 @@ from app.packaged_transition import SetupRuntimeTransition
 from app.core.bootstrap_status import BootstrapStatus
 from test_desktop_coordinator import command, setup as coordinator_setup
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat, pytest.mark.serial]
 
 
@@ -118,7 +120,7 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
     coordinator, owner, session, _ = coordinator_setup.__wrapped__(tmp_path, auth_schema)
     owner.release = asyncio.Event()
     accepted = await coordinator.command(session, command(coordinator.read(session)))
-    await asyncio.wait_for(owner.started.wait(), 1)
+    await asyncio.wait_for(owner.started.wait(), TEST_WAIT_SECONDS)
     draining = asyncio.Event()
     listeners_before = len(events._listeners)
 
@@ -153,7 +155,7 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
                  "Cookie": COOKIE_NAMES["desktop"] + "=" + session.identifier})
     response = None
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while not server.started:
                 if serving.done():
                     await serving
@@ -162,23 +164,24 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
             response = await client.send(client.build_request("GET", "/api/v1/desktop/setup/events"), stream=True)
             assert response.status_code == 200
             lines = response.aiter_lines()
-            assert await asyncio.wait_for(anext(lines), 1) == "event: setup-frame.v1"
+            assert await asyncio.wait_for(anext(lines), TEST_WAIT_SECONDS) == "event: setup-frame.v1"
         server.should_exit = True
         # The open response must not prevent lifespan cleanup from beginning.
-        await asyncio.wait_for(draining.wait(), 2)
+        # A held setup stream can also notice shutdown at its 15-second repair.
+        await asyncio.wait_for(draining.wait(), 5 if held_stream else TEST_WAIT_SECONDS)
         assert not serving.done(), "accepted owner work was abandoned"
         assert not observed.drained, "drain was acknowledged before accepted work finished"
         with pytest.raises(CommandRefused, match="refused"):
             await coordinator.command(session, command(coordinator.read(session)))
         owner.release.set()
-        await asyncio.wait_for(serving, 2)
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         assert observed.drained
         assert coordinator.receipt(session, accepted["operation_id"])["state"] == owner.result.state
         if response is not None:
             async def remaining_frames():
                 async for _ in lines:
                     pass
-            await asyncio.wait_for(remaining_frames(), 1)
+            await asyncio.wait_for(remaining_frames(), TEST_WAIT_SECONDS)
         assert len(events._listeners) == listeners_before
     finally:
         owner.release.set()
@@ -187,7 +190,7 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
         await client.aclose()
         server.should_exit = True
         server.force_exit = True  # Failure cleanup for this owned test only.
-        await asyncio.wait_for(serving, 3)
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         await coordinator.stop()
         listener.close()
 
@@ -211,14 +214,14 @@ async def test_real_lifespan_never_confirms_failed_owner_shutdown(failure):
     server = supervised_server(configuration, application)
     serving = asyncio.create_task(server.serve())
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while not server.started:
                 if serving.done():
                     await serving
                 await asyncio.sleep(.01)
         server.should_exit = True
-        await asyncio.wait_for(serving, 2)
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         assert not observed.drained
     finally:
         server.should_exit = True
-        await asyncio.wait_for(serving, 2)
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
