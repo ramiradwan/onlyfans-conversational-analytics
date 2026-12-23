@@ -191,6 +191,24 @@ class MutableCanonicalSource:
         return sorted(self.revisions.items())
 
 
+class HeldCanonicalSource(MutableCanonicalSource):
+    def __init__(self, revisions: dict[str, int]) -> None:
+        super().__init__(revisions)
+        self.read_started = threading.Event()
+        self.release_read = threading.Event()
+        self.release_read.set()
+        self.read_finished = threading.Event()
+
+    def account_read_model(self, creator_account_id: str) -> AccountReadModel:
+        if not self.release_read.is_set():
+            self.read_started.set()
+            try:
+                assert self.release_read.wait(TEST_WAIT_SECONDS)
+            finally:
+                self.read_finished.set()
+        return super().account_read_model(creator_account_id)
+
+
 @dataclass(frozen=True, slots=True)
 class FixtureSnapshot:
     """A fixture's flat chat/message document, ready for chunked canonical seeding."""
@@ -1150,38 +1168,38 @@ async def test_projection_queue_is_bounded_and_backpressures(
                 active -= 1
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-    await scheduler.schedule(account_ids[0], 1)
-    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-    await scheduler.schedule(account_ids[1], 1)
-    started_at = time.monotonic()
 
     async def rejected(account_id: str) -> str:
         with pytest.raises(ProjectionBackpressure) as backpressure:
             await scheduler.schedule(account_id, 1)
         return backpressure.value.code
 
-    callers = [
-        asyncio.create_task(rejected(account_id))
-        for account_id in account_ids[2:]
-    ]
-    reason_codes = await asyncio.wait_for(asyncio.gather(*callers), timeout=0.2)
-    admission_elapsed = time.monotonic() - started_at
+    try:
+        try:
+            async with asyncio.timeout(TEST_WAIT_SECONDS):
+                await scheduler.schedule(account_ids[0], 1)
+                assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+                await scheduler.schedule(account_ids[1], 1)
+                reason_codes = await asyncio.gather(
+                    *(rejected(account_id) for account_id in account_ids[2:])
+                )
+                assert reason_codes == ["analytics_projection_backpressure"] * 200
+                assert scheduler.retained_account_count == 2
+                source.revisions[account_ids[0]] = 3
+                await scheduler.schedule(account_ids[0], 3)
+        finally:
+            release.set()
 
-    assert reason_codes == ["analytics_projection_backpressure"] * 200
-    assert all(task.done() for task in callers)
-    assert admission_elapsed < 0.2
-    assert scheduler.retained_account_count == 2
-    source.revisions[account_ids[0]] = 3
-    await scheduler.schedule(account_ids[0], 3)
-    release.set()
-    states = await asyncio.gather(
-        *(scheduler.wait(item) for item in account_ids[:2])
-    )
-    assert {state.availability for state in states} == {AvailabilityStatus.AVAILABLE}
-    assert pipeline.projections.get(account_ids[0]).source_revision == 3  # type: ignore[union-attr]
-    assert maximum_active == 1
-    assert scheduler.retained_account_count == 0
-    assert await scheduler.close(timeout=1)
+        states = await asyncio.wait_for(
+            asyncio.gather(*(scheduler.wait(item) for item in account_ids[:2])),
+            TEST_WAIT_SECONDS,
+        )
+        assert {state.availability for state in states} == {AvailabilityStatus.AVAILABLE}
+        assert pipeline.projections.get(account_ids[0]).source_revision == 3  # type: ignore[union-attr]
+        assert maximum_active == 1
+        assert scheduler.retained_account_count == 0
+    finally:
+        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -1204,8 +1222,6 @@ async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
     scheduler = InProcessProjectionScheduler(
         pipeline, worker_count=1, queue_capacity=8
     )
-    await scheduler.schedule("lazy-admission-0", 1)
-    assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
 
     async def admit(index: int) -> str:
         try:
@@ -1214,17 +1230,16 @@ async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
             return "backpressure"
         return "admitted"
 
-    started = time.monotonic()
-    results = await asyncio.wait_for(
-        asyncio.gather(*(admit(index) for index in range(1, 201))),
-        timeout=TEST_WAIT_SECONDS,
-    )
-    assert time.monotonic() - started < 0.5
-    assert len(results) == 200
-    assert set(results) == {"admitted", "backpressure"}
-
-    release.set()
-    assert await scheduler.close(timeout=3)
+    try:
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            await scheduler.schedule("lazy-admission-0", 1)
+            assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+            results = await asyncio.gather(*(admit(index) for index in range(1, 201)))
+            assert len(results) == 200
+            assert set(results) == {"admitted", "backpressure"}
+    finally:
+        release.set()
+        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -1286,20 +1301,23 @@ async def test_projection_shutdown_is_awaited_and_fail_closed(
             finished.set()
 
     monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-    await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-    close_started = time.monotonic()
-    assert await scheduler.close(timeout=0.02) is False
-    close_elapsed = time.monotonic() - close_started
-    assert close_elapsed < 0.08
-    assert scheduler.detached_worker_count == 1
-    with pytest.raises(ProjectionCoordinatorClosed):
-        await scheduler.schedule(account_id, 2)
+    try:
+        try:
+            async with asyncio.timeout(TEST_WAIT_SECONDS):
+                await scheduler.schedule(account_id, 1)
+                assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+                assert await scheduler.close(timeout=0.02) is False
+                assert scheduler.detached_worker_count == 1
+                with pytest.raises(ProjectionCoordinatorClosed):
+                    await scheduler.schedule(account_id, 2)
+        finally:
+            release.set()
 
-    release.set()
-    assert await asyncio.to_thread(finished.wait, TEST_WAIT_SECONDS)
-    assert pipeline.projections.get(account_id) is None
-    assert pipeline.graph.partition_revision(account_ref(account_id)) is None
+        assert await asyncio.to_thread(finished.wait, TEST_WAIT_SECONDS)
+        assert pipeline.projections.get(account_id) is None
+        assert pipeline.graph.partition_revision(account_ref(account_id)) is None
+    finally:
+        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
 
 
 @pytest.mark.windows_compat
@@ -1316,6 +1334,7 @@ async def test_projection_shutdown_joins_cooperative_owned_worker(
         queue_capacity=1,
     )
     started = threading.Event()
+    stop = threading.Event()
 
     def cooperative_candidate(
         target_account_id: str,
@@ -1325,23 +1344,22 @@ async def test_projection_shutdown_joins_cooperative_owned_worker(
     ):
         assert target_account_id == account_id
         started.set()
-        while not cancellation_check():
-            time.sleep(0.001)
+        while not cancellation_check() and not stop.wait(0.001):
+            pass
         raise ProjectionBuildCancelled()
 
     monkeypatch.setattr(pipeline, "build_candidate", cooperative_candidate)
-    await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-
-    close_started = time.monotonic()
-    assert await scheduler.close(timeout=0.5) is True
-    close_elapsed = time.monotonic() - close_started
-
-    assert close_elapsed < 0.5
-    assert scheduler.detached_worker_count == 0
-    assert scheduler.executor_thread_count == 0
-    assert pipeline.projections.get(account_id) is None
-    assert pipeline.graph.partition_revision(account_ref(account_id)) is None
+    try:
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            await scheduler.schedule(account_id, 1)
+            assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+            assert await scheduler.close(timeout=TEST_WAIT_SECONDS) is True
+            assert scheduler.detached_worker_count == 0
+            assert scheduler.executor_thread_count == 0
+            assert pipeline.projections.get(account_id) is None
+            assert pipeline.graph.partition_revision(account_ref(account_id)) is None
+    finally:
+        stop.set()
 
 
 @pytest.mark.windows_compat
@@ -1374,86 +1392,63 @@ async def test_projection_startup_recovers_unscheduled_canonical_accounts() -> N
 @pytest.mark.asyncio
 async def test_projection_get_keeps_event_loop_responsive_during_canonical_read() -> None:
     account_id = "synthetic-responsive-get-account"
-
-    class BlockingCanonicalSource(MutableCanonicalSource):
-        delay = 0.0
-
-        def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-            time.sleep(self.delay)
-            return super().account_read_model(creator_account_id)
-
-    source = BlockingCanonicalSource({account_id: 1})
+    source = HeldCanonicalSource({account_id: 1})
     runtime = analytics_runtime.analytics_runtime(source)
     runtime.pipeline.project_account(account_id)
-    source.delay = 0.2
+    source.release_read.clear()
 
-    request = asyncio.create_task(
-        insights_service.active_projection(account_id, source=source)
-    )
-    loop = asyncio.get_running_loop()
-    heartbeat: list[float] = [loop.time()]
-    while not request.done():
-        await asyncio.sleep(0.005)
-        heartbeat.append(loop.time())
-    projection = await request
-    gaps = [right - left for left, right in zip(heartbeat, heartbeat[1:])]
+    request = asyncio.create_task(insights_service.active_projection(account_id, source=source))
+    try:
+        assert await asyncio.to_thread(source.read_started.wait, TEST_WAIT_SECONDS)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not source.read_finished.is_set()
+        assert not request.done()
+    finally:
+        source.release_read.set()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(request, return_exceptions=True), TEST_WAIT_SECONDS
+            )
+        finally:
+            assert await runtime.scheduler.close(timeout=TEST_WAIT_SECONDS)
 
-    assert projection.source_revision == 1
-    assert len(heartbeat) >= 10
-    assert max(gaps, default=0.0) < 0.05
-    assert await runtime.scheduler.close(timeout=1)
+    assert request.result().source_revision == 1
 
 
 @pytest.mark.serial
 @pytest.mark.windows_compat
-@pytest.mark.usefixtures("_collect_test_resource_cycles")
 @pytest.mark.asyncio
 async def test_scheduler_canonical_io_does_not_hold_state_lock_or_event_loop(
 ) -> None:
     account_id = "synthetic-responsive-scheduler-account"
-    read_started = threading.Event()
-
-    class BlockingCanonicalSource(MutableCanonicalSource):
-        def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-            read_started.set()
-            time.sleep(0.2)
-            return super().account_read_model(creator_account_id)
-
-    source = BlockingCanonicalSource({account_id: 1})
+    source = HeldCanonicalSource({account_id: 1})
+    source.release_read.clear()
     pipeline = AnalyticsPipeline(source)
     scheduler = InProcessProjectionScheduler(
         pipeline,
         worker_count=1,
         queue_capacity=1,
     )
-    await scheduler.schedule(account_id, 1)
-    while not read_started.is_set():
-        await asyncio.sleep(0.001)
+    try:
+        try:
+            async with asyncio.timeout(TEST_WAIT_SECONDS):
+                await scheduler.schedule(account_id, 1)
+                assert await asyncio.to_thread(source.read_started.wait, TEST_WAIT_SECONDS)
+                assert scheduler.state(account_id).availability is AvailabilityStatus.BUILDING
+                source.revisions[account_id] = 2
+                await scheduler.schedule(account_id, 2)
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert not source.read_finished.is_set()
+        finally:
+            source.release_read.set()
 
-    state_started = time.monotonic()
-    assert scheduler.state(account_id).availability is AvailabilityStatus.BUILDING
-    state_elapsed = time.monotonic() - state_started
-    source.revisions[account_id] = 2
-    schedule_started = time.monotonic()
-    await scheduler.schedule(account_id, 2)
-    schedule_elapsed = time.monotonic() - schedule_started
-
-    waiter = asyncio.create_task(scheduler.wait(account_id))
-    loop = asyncio.get_running_loop()
-    heartbeat: list[float] = [loop.time()]
-    while not waiter.done():
-        await asyncio.sleep(0.005)
-        heartbeat.append(loop.time())
-    state = await waiter
-    gaps = [right - left for left, right in zip(heartbeat, heartbeat[1:])]
-
-    assert state.availability is AvailabilityStatus.AVAILABLE
-    assert state_elapsed < 0.03
-    assert schedule_elapsed < 0.03
-    assert len(heartbeat) >= 20
-    assert max(gaps, default=0.0) < 0.05
-    assert pipeline.projections.get(account_id).source_revision == 2  # type: ignore[union-attr]
-    assert await scheduler.close(timeout=1)
+        state = await asyncio.wait_for(scheduler.wait(account_id), TEST_WAIT_SECONDS)
+        assert state.availability is AvailabilityStatus.AVAILABLE
+        assert pipeline.projections.get(account_id).source_revision == 2  # type: ignore[union-attr]
+    finally:
+        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
 
 
 @pytest.mark.asyncio

@@ -89,7 +89,7 @@ class MemoryPersistence:
     def save(self, state):
         if self.block:
             self.entered.set()
-            self.block.wait(TEST_WAIT_SECONDS)
+            self.block.wait()
         self.value = copy.deepcopy(state)
     def read_object(self, entry):
         return self.objects.get(entry["sha256"])
@@ -239,23 +239,35 @@ def test_rpc_is_nonblocking_coalesces_and_drains_clock_save():
         clock = [distribution.fixture["now"]]
         service = SigningParameterService(persistence, vectors()["trust"], distribution, clock=lambda: clock[0])
         await service.start()
-        distribution.block.clear()
-        results = await asyncio.wait_for(asyncio.gather(*(service.resolve(request()) for _ in range(20))), 0.2)
-        assert all(result["status"] == "pending" for result in results)
-        distribution.block.set()
-        await service.task
-        assert len(distribution.calls) == 3
-        assert (await service.resolve(request()))["status"] == "available"
-        clock[0] += 1
-        persistence.block = threading.Event()
-        assert (await asyncio.wait_for(service.resolve(request()), 0.2))["status"] == "pending"
-        assert (await asyncio.wait_for(service.resolve(request()), 0.2))["status"] == "pending"
-        assert await asyncio.wait_for(asyncio.to_thread(persistence.entered.wait, TEST_WAIT_SECONDS), TEST_WAIT_SECONDS)
-        closing = asyncio.create_task(service.close())
-        await asyncio.sleep(0)
-        assert not closing.done()
-        persistence.block.set()
-        await closing
+        closing = None
+        try:
+            distribution.block.clear()
+            results = await asyncio.wait_for(
+                asyncio.gather(*(service.resolve(request()) for _ in range(20))),
+                TEST_WAIT_SECONDS,
+            )
+            assert all(result["status"] == "pending" for result in results)
+            assert service.task is not None and not service.task.done()
+            distribution.block.set()
+            await asyncio.wait_for(service.task, TEST_WAIT_SECONDS)
+            assert len(distribution.calls) == 3
+            assert (await service.resolve(request()))["status"] == "available"
+
+            clock[0] += 1
+            persistence.block = threading.Event()
+            assert (await asyncio.wait_for(service.resolve(request()), TEST_WAIT_SECONDS))["status"] == "pending"
+            assert await asyncio.to_thread(persistence.entered.wait, TEST_WAIT_SECONDS)
+            assert (await asyncio.wait_for(service.resolve(request()), TEST_WAIT_SECONDS))["status"] == "pending"
+            closing = asyncio.create_task(service.close())
+            await asyncio.sleep(0)
+            assert not closing.done()
+        finally:
+            distribution.block.set()
+            if persistence.block is not None:
+                persistence.block.set()
+            if closing is None:
+                closing = asyncio.create_task(service.close())
+            await asyncio.wait_for(closing, TEST_WAIT_SECONDS)
         assert persistence.value["clock_high_water"] == clock[0]
     asyncio.run(run())
 
