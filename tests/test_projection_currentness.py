@@ -7,6 +7,7 @@ import pytest
 
 from app.analytics.currentness import GenerationCurrentness
 from app.analytics.sqlite_projection_store import ProjectionValidationError
+from app.persistence import sqlite_api
 from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -133,16 +134,30 @@ def test_actual_content_tamper_invalidates_a_currentness_proof(fixture, mutation
         current(fixture)
 
 
-def test_currentness_expiry_is_fixed_not_extended_by_reads(fixture):
-    now = [0.0]
-    fixture.stores.projections._currentness.clock = lambda: now[0]
-    assert current(fixture)
-    now[0] = 59
-    assert current(fixture)
-    assert fixture.reads.call_count == 1
-    now[0] = 60
-    assert current(fixture)
-    assert fixture.reads.call_count == 2
+@pytest.mark.parametrize('origin, verifications', [('built', 1), ('started', 0)])
+def test_unchanged_analysis_is_not_verified_again_while_the_app_runs(fixture, monkeypatch, origin, verifications):
+    from app.analytics import sqlite_projection_store as storage
+
+    verify = Mock(wraps=storage.recompute_generation)
+    monkeypatch.setattr(storage, 'recompute_generation', verify)
+    store = fixture.stores.projections
+    if origin == 'started':
+        store.close()
+        store = type(store)(
+            store.database.path, activation=store.activation, canonical_identity_reader=fixture.source.read_identity,
+            clock=lambda: fixture.clock.now,
+            startup_pipeline=(fixture.pipeline.pipeline_revision, fixture.pipeline.pipeline_config_digest),
+        )
+        monkeypatch.setattr(fixture.pipeline, 'projections', store)
+    elapsed = [0]
+    monkeypatch.setattr(store._currentness, 'clock', lambda: elapsed[0], raising=False)
+    try:
+        for _ in range(5):
+            assert fixture.pipeline.prepare_questions(ACCOUNT, 1)
+            elapsed[0] += 3600
+        assert verify.call_count == verifications
+    finally:
+        store.close()
 
 
 def test_source_expiry_is_checked_on_a_warm_proof(fixture):
@@ -161,12 +176,16 @@ def test_witness_is_checked_even_on_a_warm_proof(fixture, monkeypatch):
     assert not current(fixture)
 
 
-@pytest.mark.parametrize('change', ['changed_stamp', 'missing_stamp', 'restart'])
+@pytest.mark.parametrize('change', ['epoch', 'generation', 'changed_stamp', 'missing_stamp', 'restart'])
 def test_missing_or_changed_currentness_proof_reverifies_safely(fixture, monkeypatch, change):
     import app.analytics.currentness as module
     assert current(fixture)
     assert fixture.reads.call_count == 1
-    if change == 'restart':
+    if change in ('epoch', 'generation'):
+        with fixture.stores.database.transaction() as db:
+            db.execute('UPDATE generation_content_epoch SET value=value+1' if change == 'epoch' else
+                       "UPDATE projection_generations SET validated_at='2026-09-18T12:00:01.000000Z'")
+    elif change == 'restart':
         fixture.stores.projections._currentness = GenerationCurrentness()
     else:
         original = module.content_stamp
@@ -196,9 +215,69 @@ def test_currentness_cache_is_bounded_and_does_not_authorize_other_accounts(fixt
     cache.entries.clear()
     for index in range(MAX_CURRENTNESS + 1):
         cache.entries['synthetic-key-' + str(index)] = proof
+    assert fixture.reads.call_count == 1
     assert current(fixture)
+    assert fixture.reads.call_count == 2
     assert len(cache.entries) == MAX_CURRENTNESS
     assert not fixture.pipeline.projection_is_current('absent-synthetic-account', 1)
+
+
+def unnoticed_changes(db, tables):
+    """The kinds of change to these tables that neither raise the content epoch nor are refused."""
+    triggers = [' '.join(sql.split()) for sql, in db.execute("SELECT sql FROM sqlite_master WHERE type='trigger'")]
+    return {
+        (table, change) for table in tables for change in ('INSERT', 'UPDATE', 'DELETE')
+        if not any(
+            sql.endswith(f' AFTER {change} ON {table} BEGIN UPDATE generation_content_epoch '
+                         'SET value=value+1 WHERE singleton=1; END')
+            or f' BEFORE {change} ON {table} BEGIN SELECT RAISE(ABORT,' in sql
+            for sql in triggers
+        )
+    }
+
+
+@pytest.mark.parametrize('owned, layout', [(False, 'analysis'), (True, 'graph')])
+def test_a_proof_notices_changes_to_every_table_that_the_full_check_reads(tmp_path, monkeypatch, owned, layout):
+    from app.analytics import sqlite_projection_store as storage
+
+    f = make_fixture(tmp_path, owned=owned)
+    f.pipeline.project_account(ACCOUNT)
+    verify, reads = storage.recompute_generation, set()
+
+    def observed(connection, *args, **kwargs):
+        def authorize(action, table, *_):
+            if action == sqlite_api.SQLITE_READ:
+                reads.add(table)
+            return sqlite_api.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        try:
+            return verify(connection, *args, **kwargs)
+        finally:
+            connection.set_authorizer(None)
+
+    monkeypatch.setattr(storage, 'recompute_generation', observed)
+    try:
+        assert current(f)
+        with f.stores.database.transaction() as db:
+            assert db.execute('SELECT graph_layout FROM projection_generations').fetchone()[0] == layout
+            # Views read tables that the authorizer also reports. The stamp holds the schema itself.
+            tables = reads & {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert {'analytics_projections', 'graph_owned_nodes', 'projection_generations'} < tables
+            # The proof holds the binding of the generation row and compares it on each read.
+            tables.remove('projection_generations')
+            if 'projection_publication_epochs' in tables:
+                # The check only asks whether the epoch of the generation exists, and it can't go away.
+                for change in ('DELETE FROM projection_publication_epochs',
+                               "UPDATE projection_publication_epochs SET publication_epoch='other'"):
+                    with pytest.raises(sqlite_api.IntegrityError, match='projection_epoch_'):
+                        db.execute(change)
+                tables.remove('projection_publication_epochs')
+            assert unnoticed_changes(db, tables) == set()
+            db.execute('DROP TRIGGER generation_content_graph_owned_nodes_update')
+            assert unnoticed_changes(db, tables) == {('graph_owned_nodes', 'UPDATE')}
+    finally:
+        cleanup(f)
 
 
 def test_storage_change_during_validation_does_not_create_a_reusable_proof(fixture, monkeypatch):

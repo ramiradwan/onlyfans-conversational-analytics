@@ -654,13 +654,20 @@ class InProcessProjectionScheduler:
                 self._available.pop(creator_account_id, None)
 
     async def request_recovery(
-        self, creator_account_id: str, canonical_revision: int
+        self, creator_account_id: str, canonical_revision: int, *, unless_covered: bool = False
     ) -> None:
         """Queue one coalesced scheduler-owned repair/rebuild and return."""
 
         with publish_readiness(), self._state_lock:
             if self._publication_closed.is_set():
                 return
+            if unless_covered:
+                work = self._work.get(creator_account_id)
+                if canonical_revision <= max(
+                    work.requested_revision if work is not None else -1,
+                    self._recovery_requests.get(creator_account_id, -1),
+                ):
+                    return
             self._available.pop(creator_account_id, None)
             self._failures.pop(creator_account_id, None)
             self._recovery_requests[creator_account_id] = max(
@@ -677,15 +684,17 @@ class InProcessProjectionScheduler:
             )
 
     async def _recovery_worker(self) -> None:
-        delay = 0.05
+        delay, ended = 0.05, set()
         while True:
             with self._state_lock:
                 if self._publication_closed.is_set():
                     self._recovery_requests.clear()
                     return
-                requests = dict(self._recovery_requests)
-            if not requests:
-                return
+                accounts = list(self._recovery_requests)
+                if not accounts:
+                    # A request from now on starts another worker.
+                    self._recovery_task = None
+                    return
             try:
                 await self._ensure_projection_storage()
                 await self._ensure_publication_epoch()
@@ -701,24 +710,36 @@ class InProcessProjectionScheduler:
                     for account_id, revision in self._recovery_requests.items():
                         self._record_failure_locked(account_id, revision, revision, "analytics_projection_failed")
                     self._recovery_requests.clear()
-                return
-            for account_id, revision in requests.items():
+                continue
+            for account_id in accounts:
                 with publish_readiness(), self._state_lock:
+                    if self._publication_closed.is_set():
+                        return
+                    revision = self._recovery_requests.pop(account_id)
+                    # An earlier result does not answer this request.
+                    self._available.pop(account_id, None)
                     self._checking_recovery = account_id
-                    if self._recovery_requests.get(account_id) == revision:
-                        self._recovery_requests.pop(account_id, None)
                 try:
                     try:
-                        current = await self._projection_is_current(account_id, revision)
+                        current = await self._projection_is_current(account_id, revision, recovery=True)
                     except (ProjectionBackpressure, ProjectionCoordinatorClosed):
                         raise
+                    except ProjectionBuildCancelled:
+                        # Check the newer request, unless an earlier check ended too and
+                        # no build was admitted since. Steady requests cannot hold it off.
+                        with self._state_lock:
+                            if account_id in self._recovery_requests and account_id not in ended:
+                                ended.add(account_id)
+                                continue
+                        current = False
                     except Exception:
                         current = False
                     if current:
                         with self._state_lock:
                             self._record_available_locked(account_id, revision)
-                        continue
-                    await self.schedule(account_id, revision, retry_failed=True)
+                    else:
+                        await self.schedule(account_id, revision, retry_failed=True)
+                    ended.discard(account_id)
                 except ProjectionCoordinatorClosed:
                     return
                 except ProjectionBackpressure:
@@ -828,11 +849,19 @@ class InProcessProjectionScheduler:
                     await asyncio.sleep(0.001)
                 except ProjectionCoordinatorClosed:
                     raise
+                except ProjectionBuildCancelled:
+                    # Other work has this account. A check under way may have read it
+                    # before this revision or before the cleanup above.
+                    await self.request_recovery(creator_account_id, revision, unless_covered=True)
+                    current = None
+                    break
                 except Exception:
                     current = False
                     break
             else:
                 return
+            if current is None:
+                continue
             if current:
                 with self._state_lock:
                     self._record_available_locked(creator_account_id, revision)
@@ -936,12 +965,17 @@ class InProcessProjectionScheduler:
             with self._state_lock:
                 self._active_questions -= 1
 
-    def _reconciliation_cancelled(self, account, revision):
+    def _reconciliation_cancelled(self, account, revision, recovery=False):
         # A newer request needs this account's lock. An obsolete probe cannot
         # establish currentness and must leave publication to the queued build.
+        # A periodic check also gives way to any recovery request, and the check
+        # that the recovery runs itself gives way to a request for a newer revision.
         with self._state_lock:
             work = self._work.get(account)
-            if work is not None and work.requested_revision > revision:
+            requested = self._recovery_requests.get(account, -1)
+            if requested > revision or (work is not None and work.requested_revision > revision):
+                return True
+            if not recovery and (requested >= 0 or account == self._checking_recovery):
                 return True
             active = self._active_questions
         # Give the bounded question time to run between verification steps.
@@ -954,6 +988,8 @@ class InProcessProjectionScheduler:
         self,
         creator_account_id: str,
         canonical_revision: int,
+        *,
+        recovery: bool = False,
     ) -> bool:
         with self._state_lock:
             if creator_account_id in self._work:
@@ -964,7 +1000,7 @@ class InProcessProjectionScheduler:
                 creator_account_id,
                 canonical_revision,
                 cancellation_check=functools.partial(
-                    self._reconciliation_cancelled, creator_account_id, canonical_revision,
+                    self._reconciliation_cancelled, creator_account_id, canonical_revision, recovery,
                 ),
             )
         )

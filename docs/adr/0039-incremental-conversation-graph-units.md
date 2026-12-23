@@ -1,6 +1,7 @@
 # ADR 0039: Reuse immutable conversation graph units
 
 - Status: accepted
+- Amended: 2026-12-23 (ADR 0036 defines how long a positive-currentness proof holds).
 
 See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
@@ -34,7 +35,7 @@ Restart still discards process-local proofs. Normal scheduler preparation may es
 
 For a large dominant conversation, one message appended in canonical order may reuse a verified unchanged prefix. The complete canonical prefix digest, account, configuration, source times and predecessor proofs must match. Only message-local analyzers qualify. Equal timestamps are permitted only when the complete canonical prefix still matches; query uncertainty for tied events is unchanged. The builder reads verified prefix graph bytes, constructs the boundary and new-message graph, recalculates conversation metrics and stages the ordinary complete generation. An edit, deletion, late arrival, context-dependent analyzer, custom projector or missing proof uses the existing full path. This adds no graph representation or storage format.
 
-Periodic currentness checks may use these same complete-content proofs after rechecking every generation binding, the full enrichment stamp, source identity, completed witness and retention. This avoids rematerializing immutable records after the positive-currentness cache expires. Its 60-second lifetime is unchanged; missing proofs require full verification.
+Periodic currentness checks may use these same complete-content proofs after rechecking every generation binding, the full enrichment stamp, source identity, completed witness and retention. This avoids rematerializing immutable records when no positive-currentness proof matches. ADR 0036 defines how long such a proof holds; missing proofs require full verification.
 
 The append reader may frame already verified canonical graph bytes without rebuilding property dictionaries. The actual chunk hash must match the live complete-content proof. Record scope, identities, counts, categories and the selected conversation digest are rechecked. A missing proof or mismatch prevents this reuse; the stored format is unchanged.
 
