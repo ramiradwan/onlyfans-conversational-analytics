@@ -89,7 +89,6 @@ def test_locked_backup_cancels_on_first_busy(tmp_path):
     db = AuthSQLite(tmp_path / "auth.sqlite3")
     runner = MigrationRunner(db, migrations_dir=Path("app/persistence/auth_sql"))
     runner.run()
-    before = set(runner.backups_dir.iterdir())
     attempts = []
 
     def copy(destination, *, pages, progress):
@@ -112,7 +111,7 @@ def test_locked_backup_cancels_on_first_busy(tmp_path):
     with db.read() as source, pytest.raises(MigrationCancelled):
         runner._backup(SimpleNamespace(backup=copy), {}, 1)
     assert attempts == [5]  # SQLITE_BUSY
-    assert set(runner.backups_dir.iterdir()) == before
+    assert not list(runner.backups_dir.iterdir())
 
 
 def test_stalled_backup_reaches_silence_limit(tmp_path, monkeypatch):

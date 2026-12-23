@@ -82,8 +82,8 @@ def test_restart_removes_interrupted_migration_backup(tmp_path, monkeypatch, pen
     database = CanonicalSQLite(root / "canonical.sqlite3")
     runner = MigrationRunner(database, migrations_dir=alternate if pending else catalog)
     runner.run()
-    finished = runner.last_backup_path
-    assert finished is not None
+    with database.read() as connection:
+        finished = runner._backup(connection, {}, 1)
     with database.transaction() as connection:
         # Fill more than one SQLite backup step so the child pauses mid-copy.
         connection.execute("CREATE TABLE backup_payload (data BLOB)")
@@ -148,6 +148,7 @@ def test_start_removes_unfinished_backup_of_current_auth_store(tmp_path, monkeyp
     auth = AuthSQLite(tmp_path / "auth.sqlite3")
     runner = MigrationRunner(auth, migrations_dir=REPOSITORY / "app" / "persistence" / "auth_sql")
     runner.run()
+    runner.backups_dir.mkdir()
     temporary = _unfinished_backup(runner.backups_dir, auth.path.name)
     temporary.touch()
 
@@ -160,6 +161,7 @@ def test_space_check_follows_unfinished_backup_removal(tmp_path, monkeypatch):
     root = tmp_path / "retained"
     seed(root, stores)
     temporary = _unfinished_backup(root / "backups", stores[0].filename)
+    temporary.parent.mkdir()
     temporary.touch()
     monkeypatch.setattr(upgrade, "_available_disk_bytes", lambda _: 0 if temporary.exists() else 1 << 40)
 
@@ -259,10 +261,9 @@ def test_copy_verification_polls_during_integrity_check(tmp_path, monkeypatch, c
 
         monkeypatch.setattr(database, "open_detached", watch_copy)
         runner.should_cancel = cancelled
-        prior = set(runner.backups_dir.iterdir())
         with database.read() as connection, pytest.raises(MigrationCancelled):
             runner._backup(connection, {1: None}, 2)
-        assert set(runner.backups_dir.iterdir()) == prior
+        assert not list(runner.backups_dir.iterdir())
     assert verifying
     assert value(root, store) == "before migration"
 

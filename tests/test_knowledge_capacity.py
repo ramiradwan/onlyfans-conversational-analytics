@@ -30,7 +30,7 @@ def seed_jobs(db, count):
     )
 
 
-def test_populated_upgrade_seeds_both_budgets_and_checks_the_same_prefix(tmp_path):
+def store_at_version_22(tmp_path):
     previous = tmp_path / 'previous'
     previous.mkdir()
     for path in CANONICAL_MIGRATIONS_DIR.glob('*.sql'):
@@ -38,6 +38,11 @@ def test_populated_upgrade_seeds_both_budgets_and_checks_the_same_prefix(tmp_pat
             shutil.copy2(path, previous / path.name)
     database = CanonicalSQLite(tmp_path / 'canonical.sqlite3')
     MigrationRunner(database, migrations_dir=previous).run()
+    return database
+
+
+def test_populated_upgrade_seeds_both_budgets_and_checks_the_same_prefix(tmp_path):
+    database = store_at_version_22(tmp_path)
     with database.transaction() as db:
         seed_canonical_conflicts(db, lambda: None)
         before = ContributionRepository._scan_capacity(db)
@@ -365,7 +370,7 @@ def test_wrong_catalog_corrupt_value_and_missing_counter_refuse(data):
 def test_wrong_initial_total_rolls_back_the_migration(tmp_path, monkeypatch):
     from app.persistence.migrations import MigrationError
 
-    database = CanonicalSQLite(tmp_path / 'wrong-total.sqlite3')
+    database = store_at_version_22(tmp_path)
     with monkeypatch.context() as patch:
         patch.setattr(ContributionRepository, '_scan_capacity', staticmethod(lambda db: (0, 1)))
         with pytest.raises(MigrationError, match='canonical capacity verification failed'):

@@ -222,10 +222,14 @@ def test_migrations_are_idempotent_checksummed_and_backed_up(tmp_path: Path) -> 
     database = CanonicalSQLite(tmp_path / "canonical.sqlite3")
     runner = MigrationRunner(database, migrations_dir=migration_dir)
     assert runner.run() == [1]
-    assert runner.last_backup_path is not None and runner.last_backup_path.exists()
+    assert runner.last_backup_path is None
     assert runner.run() == []
     with database.read() as connection:
         assert connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 1
+
+    write_migration(migration_dir, "0002_added.sql", "CREATE TABLE added_value (id INTEGER PRIMARY KEY);")
+    assert runner.run() == [2]
+    assert runner.last_backup_path is not None and runner.last_backup_path.exists()
 
     write_migration(
         migration_dir,
@@ -250,6 +254,8 @@ def test_migration_backup_container_is_private_on_creation_and_preserves_existin
     write_migration(catalog, "0001_initial.sql", "CREATE TABLE retained_value (id INTEGER PRIMARY KEY);")
     runner = MigrationRunner(CanonicalSQLite(tmp_path / "canonical.sqlite3"), migrations_dir=catalog, backups_dir=directory)
     assert runner.run() == [1]
+    write_migration(catalog, "0002_added.sql", "CREATE TABLE added_value (id INTEGER PRIMARY KEY);")
+    assert runner.run() == [2]
     assert runner.last_backup_path.is_file()
     if existing:
         assert subprocess.run(["icacls", str(directory)], check=True, capture_output=True, timeout=10).stdout == before

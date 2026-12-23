@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
+
 from sqlcipher3 import dbapi2 as _dbapi
 
 
@@ -29,6 +32,18 @@ SQLITE_READ = _dbapi.SQLITE_READ
 SQLITE_SELECT = _dbapi.SQLITE_SELECT
 connect = _dbapi.connect
 sqlite_version = _dbapi.sqlite_version
+
+
+def script_statements(script: str) -> Iterator[str]:
+    """Split a script for execution inside an open transaction, which executescript would commit."""
+
+    start = 0
+    for semicolon in re.finditer(";", script):
+        if _dbapi.complete_statement(script[start:semicolon.end()]):
+            yield script[start:semicolon.end()]
+            start = semicolon.end()
+    # An unfinished statement must still reach SQLite and fail there.
+    yield script[start:]
 
 
 def require_cipher(connection: Connection) -> str:

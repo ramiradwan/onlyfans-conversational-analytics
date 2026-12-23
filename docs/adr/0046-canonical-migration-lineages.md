@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-10-02
+- Amended: 2026-12-23 (create a new file in one transaction).
 - Amends: [ADR 0029](0029-source-verification-tokens.md), canonical source-token migration numbering.
 
 <!-- CODE-VERIFY: Check persistence/migrations.py::resolve_migration_catalog, backup.py::_verify_database, retention_restore.py::restore_migration_backup_with_deletion_barriers, analytics/rebuild.py::ReadOnlyCanonicalDatabase.validate_schema, both canonical SQL catalogs, packaging/runtime-files.json, and test_canonical_migration_lineages.py before changing compatibility claims. -->
@@ -46,7 +47,7 @@ The compatibility rule applies only to the shipped canonical catalog, including 
 
 ## Use the same rule at every boundary
 
-`MigrationRunner.run` resolves and validates the catalog within the existing migration locks. Pending SQL, its new ledger row, and `user_version` use the existing transactional application path and verified migration backup. Existing ledger records, canonical content, deletion barriers, and existing source-token values remain unchanged.
+`MigrationRunner.run` resolves and validates the catalog within the existing migration locks. For an upgrade, pending SQL, its new ledger row, and `user_version` use the existing transactional application path and verified migration backup. A file that holds only an empty ledger is new: one transaction applies the whole catalog to it, without a backup. Existing ledger records, canonical content, deletion barriers, and existing source-token values remain unchanged.
 
 `backup._verify_database` resolves from the backup's own canonical ledger. Ordinary completed-backup verification still requires the complete current catalog, integrity checks, and foreign-key checks. This change does not admit old partial schemas as completed backups.
 
