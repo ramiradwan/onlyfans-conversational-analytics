@@ -1089,10 +1089,8 @@ def test_full_check_refuses_a_link_that_leaves_the_snapshot(tmp_path: Path, link
 
 
 @pytest.mark.contract_integrity
-@pytest.mark.parametrize("kind", ["folder", "fifo"])
+@pytest.mark.parametrize("kind", ["folder", "fifo"] if hasattr(os, "mkfifo") else ["folder"])
 def test_full_check_refuses_a_listed_file_that_is_not_regular_without_opening_it(tmp_path: Path, monkeypatch, kind) -> None:
-    if kind == "fifo" and not hasattr(os, "mkfifo"):
-        pytest.skip("this platform has no named pipes in the file system")
     snapshot = _snapshot_copy(tmp_path)
     listed = snapshot / "schemas/common/v1/definitions.schema.json"
     listed.unlink()
