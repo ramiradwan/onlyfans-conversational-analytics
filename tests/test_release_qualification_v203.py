@@ -31,7 +31,7 @@ SOURCE_COMMIT = "b" * 40
 BASELINE_COMMIT = "a" * 40
 RELEASE_TAG = "v2.0.3"
 RELEASE_VERSION = "2.0.3"
-BROWSER_CI_POLICIES = ["sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover", "sharded-v10-pr-cutover"]
+BROWSER_CI_POLICIES = ["sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover", "sharded-v10-pr-cutover", "sharded-v11-pr-cutover"]
 PRODUCT_CI_POLICIES = [None, "sharded-v1", "sharded-v2", "sharded-v2-pr-cutover", *BROWSER_CI_POLICIES]
 
 
@@ -176,6 +176,7 @@ class QualificationApi:
             "sharded-v8-pr-cutover": producer.REQUIRED_SHARDED_V8_PRODUCT_CI_JOB_NAMES,
             "sharded-v9-pr-cutover": producer.REQUIRED_SHARDED_V9_PRODUCT_CI_JOB_NAMES,
             "sharded-v10-pr-cutover": producer.REQUIRED_SHARDED_V10_PRODUCT_CI_JOB_NAMES,
+            "sharded-v11-pr-cutover": producer.REQUIRED_SHARDED_V11_PRODUCT_CI_JOB_NAMES,
         }
         self.product_ci_jobs = [
             {
@@ -191,9 +192,9 @@ class QualificationApi:
         ]
         if ci_policy in BROWSER_CI_POLICIES:
             next(job for job in self.product_ci_jobs if job["name"] == "browser-e2e-serial-control")["conclusion"] = "skipped"
-        if ci_policy == "sharded-v10-pr-cutover":
+        if ci_policy == "sharded-v11-pr-cutover":
             self.product_ci_source = (ROOT / ".github/workflows/ci.yml").read_bytes()
-        elif ci_policy in {"sharded-v2", "sharded-v2-pr-cutover", "sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"}:
+        elif ci_policy in {"sharded-v2", "sharded-v2-pr-cutover", *BROWSER_CI_POLICIES}:
             self.product_ci_source = (ROOT / f"tests/fixtures/product-ci-{ci_policy}.yml").read_bytes()
         else:
             source_jobs = (producer.SHARDED_PRODUCT_CI_JOB_IDS if ci_policy
@@ -208,7 +209,7 @@ class QualificationApi:
         # Mutation cases must target the same literal source on Windows/Linux.
         self.product_ci_source = self.product_ci_source.replace(b"\r\n", b"\n")
         self.product_ci_policy = (ROOT / (
-            f"tests/fixtures/product-ci-{ci_policy}-policy.json" if ci_policy in {"sharded-v3", "sharded-v3-pr-cutover", "sharded-v4-pr-cutover", "sharded-v5-pr-cutover", "sharded-v6-pr-cutover", "sharded-v7-pr-cutover", "sharded-v8-pr-cutover", "sharded-v9-pr-cutover"}
+            f"tests/fixtures/product-ci-{ci_policy}-policy.json" if ci_policy in BROWSER_CI_POLICIES[:-1]
             else producer.PRODUCT_CI_POLICY_PATH
         )).read_bytes()
         self.artifacts = [
@@ -1243,5 +1244,13 @@ def test_release_requires_both_scale_jobs(shard, fault):
         api.product_ci_jobs.remove(job)
     else:
         job["conclusion"] = fault
+    with pytest.raises(producer.ContractError):
+        _qualify_source(api)
+
+
+def test_v11_release_requires_the_sixth_platform_job():
+    api = QualificationApi(ci_policy="sharded-v11-pr-cutover")
+    assert _qualify_source(api).product_ci_run_id == 43
+    api.product_ci_jobs = [row for row in api.product_ci_jobs if row["name"] != "windows-platform-contract-6"]
     with pytest.raises(producer.ContractError):
         _qualify_source(api)

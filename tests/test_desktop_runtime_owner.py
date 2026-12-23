@@ -240,12 +240,12 @@ async def test_runtime_browser_access_uses_the_exact_operator_task_and_creator(s
 
 
 @pytest.mark.asyncio
-async def test_watcher_survives_an_unavailable_fact_and_reconciles_later(tmp_path):
+async def test_watcher_survives_an_unavailable_fact_and_reconciles_later(tmp_path, auth_schema):
     from test_desktop_coordinator import setup as core_setup
     from app.onboarding.coordinator import OperationResult
     from app.provisioning.events import events
 
-    coordinator, owner, native, _ = core_setup.__wrapped__(tmp_path)
+    coordinator, owner, native, _ = core_setup.__wrapped__(tmp_path, auth_schema)
     owner.result = OperationResult("waiting")
     request = command(coordinator.read(native))
     await coordinator.command(native, request)

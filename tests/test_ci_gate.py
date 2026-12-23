@@ -1180,7 +1180,7 @@ def _v9_reports(monkeypatch, *, event="push"):
             if not set(row["markers"]) & gate.LEGACY_EXCLUDED}
     platform = {"tests/test_platform.py": 1, "tests/test_boot.py": 2, gate.LOOP_TEST_FILE: 3}
     analytics = {"tests/test_projection1.py": 1}
-    for number in (4, 5):
+    for number in (4, 5, 6):
         name = f"tests/test_v9_platform_{number}.py"
         platform[name] = number
     analytics["tests/test_v9_analytics_2.py"] = 2
@@ -1236,7 +1236,7 @@ def test_v9_independent_coverage_contract(monkeypatch, event):
     reports, plan, contracts = _v9_reports(monkeypatch, event=event)
     result = v9.validate_coverage(reports, plan=plan, contracts=contracts, event=event)
     assert result["reports"] == len(v9.required_lanes(event))
-    assert result["legacy_windows"] == 30
+    assert result["legacy_windows"] == 31
 
 
 @pytest.mark.parametrize("fault", ["missing-focused", "skip-focused", "skip-full", "workers", "marker", "missing-loop", "wrong-profile", "extra-report", "retained"])
@@ -1275,10 +1275,10 @@ def test_v9_requires_all_producers_and_exact_latest_artifacts(tmp_path, monkeypa
         path.write_text(json.dumps(report), encoding="utf-8")
     v9.validate_needs(needs, jobs, event=event)
     assert v9.load_reports(tmp_path, source_commit=SHA, run_id=RUN, jobs=jobs, event=event) == reports
-    jobs["windows-platform-contract-5"]["run_attempt"] = 2
+    jobs["windows-platform-contract-6"]["run_attempt"] = 2
     with pytest.raises(gate.GateError, match="missing evidence"):
         v9.load_reports(tmp_path, source_commit=SHA, run_id=RUN, jobs=jobs, event=event)
-    jobs["windows-platform-contract-5"]["conclusion"] = "failure"
+    jobs["windows-platform-contract-6"]["conclusion"] = "failure"
     with pytest.raises(gate.GateError, match="latest mandatory"):
         v9.validate_needs(needs, jobs, event=event)
 

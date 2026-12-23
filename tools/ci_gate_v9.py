@@ -14,12 +14,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import ci_gate as gate
 from tools.ci_windows_shards import candidate_groups, candidate_counts, LEGACY_WINDOWS_EXPRESSION, _unique_pairs
+from tools.ci_windows_v9 import COUNTS
 
 ROOT = Path(__file__).resolve().parents[1]
-COUNTS = {"full": 8, "platform": 5, "analytics": 2}
-FULL = tuple(f"candidate-full-{n}" for n in range(1, 9))
-PLATFORM = tuple(f"candidate-platform-{n}" for n in range(1, 6))
-ANALYTICS = tuple(f"candidate-analytics-{n}" for n in range(1, 3))
+FULL = tuple(f"candidate-full-{n}" for n in range(1, COUNTS["full"] + 1))
+PLATFORM = tuple(f"candidate-platform-{n}" for n in range(1, COUNTS["platform"] + 1))
+ANALYTICS = tuple(f"candidate-analytics-{n}" for n in range(1, COUNTS["analytics"] + 1))
 FOCUSED = PLATFORM + ANALYTICS
 PARTITION = FULL + FOCUSED
 QUALIFICATION = "windows-qualification"

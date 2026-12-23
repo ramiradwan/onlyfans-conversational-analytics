@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from shutil import copyfile
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -53,9 +54,11 @@ class Owner:
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, auth_schema):
     now = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
-    store = SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=lambda: now[0])
+    path = tmp_path / auth_schema.name
+    copyfile(auth_schema, path)
+    store = SQLiteAuthenticationStore(path, clock=lambda: now[0])
     admissions = ScopedAdmissions(store, stage="setup")
     session = admissions.consume(admissions.prepare_desktop(), role="desktop")
     owner = Owner()

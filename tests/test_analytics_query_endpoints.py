@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from shutil import copyfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,7 +25,7 @@ from app.api.dependencies import get_authenticated_account_session
 from app.api.endpoints import insights
 from app.api.security import csrf_token
 from app.services import insights_service
-from tests.test_analytics_evidence import stored, policy, ACCOUNT, OTHER, LOCATION, NOW as FIXTURE_NOW
+from tests.test_analytics_evidence import _seed_repositories, policy, ACCOUNT, OTHER, LOCATION, NOW as FIXTURE_NOW
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -47,8 +48,16 @@ class KnownSyntheticSource(HistoryAnalyticsSource):
             yield scope
 
 
+@pytest.fixture(params=["memory", "sqlite"])
+def stored(request, tmp_path, analytics_schema):
+    if request.param == "sqlite":
+        for path in analytics_schema[:2]:
+            copyfile(path, tmp_path / path.name)
+    return _seed_repositories(request.param, tmp_path)
+
+
 @pytest.fixture
-def ready(stored, tmp_path, monkeypatch, request):
+def ready(stored, tmp_path, monkeypatch, request, analytics_schema):
     indexed = getattr(request, "param", None) == "indexed"
     with stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET sent_at=?", ((SOURCE_NOW-timedelta(hours=1)).isoformat(),))
@@ -62,6 +71,8 @@ def ready(stored, tmp_path, monkeypatch, request):
                 db.execute("UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND chat_id=?",
                            (json.dumps(kind), ACCOUNT, chat))
     source = (HistoryAnalyticsSource if indexed else KnownSyntheticSource)(stored.history)
+    projection_schema = analytics_schema[2]
+    copyfile(projection_schema, tmp_path / projection_schema.name)
     stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
         activation=stored.projection_activation,
         canonical_identity_reader=lambda account: canonical_identity(source.account_read_model(account)),
@@ -86,6 +97,22 @@ def ready(stored, tmp_path, monkeypatch, request):
             resources.close()
             scheduler.abort()
             stores.projections.close_retention_scheduler()
+
+
+@pytest.fixture
+def forbid_schema_migrations(analytics_schema, monkeypatch):
+    from app.persistence.migrations import MigrationRunner
+
+    def unexpected_migration(*args, **kwargs):
+        pytest.fail("The question fixture must use a copy of the initialized schema")
+
+    monkeypatch.setattr(MigrationRunner, "_apply", unexpected_migration)
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_question_fixture_uses_initialized_schema(forbid_schema_migrations, ready):
+    with ready.stored.database.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM account_messages").fetchone()[0] == 4
 
 
 @pytest.mark.parametrize('stored', ['sqlite'], indirect=True)

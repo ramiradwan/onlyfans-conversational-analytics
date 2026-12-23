@@ -305,11 +305,13 @@ def test_socket_loop_test_module_imports_without_application_dependencies(tmp_pa
 
 
 LANE_SOURCE = '''import os, time
+import lane_cache_probe
 from pathlib import Path
 import pytest
 pytestmark = pytest.mark.ci_tier("fast")
 @pytest.mark.parametrize("case", range(3))
 def test_parallel(case, unused_tcp_port):
+    assert lane_cache_probe.VALUE == 1
     assert int(os.environ["LOCAL_BACKEND_PORT_START"]) <= unused_tcp_port <= int(os.environ["LOCAL_BACKEND_PORT_END"])
     active = Path(ACTIVE) / (str(os.getpid()) + "-" + str(case))
     active.touch()
@@ -351,9 +353,14 @@ def run_lane_suite(tmp_path, source=LANE_SOURCE, workers=2, dist="load"):
         " serial: exclusive\n", encoding="utf-8")
     for name in ("test_a.py", "test_b.py"):
         (project / name).write_text(source.replace("ACTIVE", repr(str(active))), encoding="utf-8")
+    (project / "lane_cache_probe.py").write_text("VALUE = 1\n", encoding="utf-8")
     env = dict(os.environ, PYTEST_ADDOPTS="", CI_TEST_LANE="lane-fixture", PRODUCT_SHA="a" * 40,
                GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_JOB="backend-fast",
+               PYTHONDONTWRITEBYTECODE="1",
                PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")])))
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    env.pop("LOCAL_BACKEND_PYCACHE_PREFIX", None)
+    env.pop("CI_PYTEST_PREWARM", None)
     env.pop("GITHUB_STEP_SUMMARY", None)
     baseline_env = dict(env, LOCAL_BACKEND_PORT_START="31000", LOCAL_BACKEND_PORT_END="31063")
     baseline = subprocess.run([*lane_command(tmp_path, tmp_path / "serial"), "-p", "tools.test_backend_parallel"],
@@ -404,6 +411,14 @@ def test_parallel_lane_report_equals_serial_execution_evidence(tmp_path, monkeyp
     # The gate reads every JSON file in a lane artifact as a lane report.
     assert sorted(path.name for path in output.rglob("*.json")) == ["report.json"]
     assert len(list(output.glob("progress-gw*-parallel.jsonl"))) == 2
+    assert not list((tmp_path / "project").rglob("*.pyc"))
+    caches = list((tmp_path / "phases").glob("*/pyc"))
+    if os.name == "nt":
+        assert len(caches) == 1
+        assert list(caches[0].rglob("lane_cache_probe.*.pyc"))
+        assert list(caches[0].rglob("test_a.*-pytest-*.pyc"))
+    else:
+        assert caches == []
     for phase in ("parallel", "serial"):
         assert "monitor stopped" in (output / f"watchdog-{phase}.log").read_text(encoding="utf-8")
     assert "# Backend: lane-fixture" in (output / "summary.md").read_text(encoding="utf-8")
@@ -450,6 +465,26 @@ def test_lane_phase_command_keeps_rootdir_inputs_and_trailing_pytest_arguments(t
     assert parallel.lane_phase_command(command, directory, "serial", 4, "worksteal") == serial
     with pytest.raises(ValueError, match="scheduler"):
         parallel.lane_phase_command(command, directory, "parallel", 4, "loadfile")
+
+
+def test_collection_warmup_writes_rewritten_modules_without_running_cases(tmp_path, capsys):
+    from tools import test_backend_parallel as parallel
+
+    project = tmp_path / "project"
+    (project / "tests").mkdir(parents=True)
+    for name in ("test_a", "test_b"):
+        (project / "tests" / f"{name}.py").write_text(
+            "from pathlib import Path\n"
+            "def test_never_executed():\n"
+            "    Path('case-ran').touch()\n"
+            "    assert False\n", encoding="utf-8",
+        )
+    cache = tmp_path / "pyc"
+    env = dict(os.environ, LOCAL_BACKEND_PYCACHE_PREFIX=str(cache), PYTEST_ADDOPTS="-k doctest_only")
+    parallel.warm_collection(tmp_path / "work", env, 2, 20000, 128, root=project)
+    assert "exit codes [0, 0]" in capsys.readouterr().out
+    assert not list(project.rglob("*.pyc")) and not (project / "case-ran").exists()
+    assert {path.name.split(".", 1)[0] for path in cache.rglob("test_*-pytest-*.pyc")} >= {"test_a", "test_b"}
 
 
 def journal_lines(started_at, *tests):

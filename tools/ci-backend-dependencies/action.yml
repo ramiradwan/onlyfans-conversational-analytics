@@ -1,0 +1,27 @@
+name: Install CI backend dependencies
+description: Reuse the companion wheel for the exact build inputs and Python runtime
+runs:
+  using: composite
+  steps:
+    - name: Compute companion wheel key
+      id: companion-key
+      shell: bash
+      run: python tools/ci_companion_wheel.py key
+    - name: Restore companion wheel
+      id: companion-restore
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/ci-companion-wheel
+        key: ${{ steps.companion-key.outputs.key }}
+    - name: Verify or build the wheel and install dependencies
+      id: companion-install
+      shell: bash
+      run: python tools/ci_companion_wheel.py install
+    - name: Save companion wheel on protected main
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && steps.companion-restore.outputs.cache-hit != 'true' && steps.companion-install.outputs.built == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/ci-companion-wheel
+        key: ${{ steps.companion-key.outputs.key }}

@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
+from shutil import copyfile
 from struct import pack
 from types import SimpleNamespace
 from uuid import uuid4
@@ -227,7 +228,9 @@ def small_legacy(tmp_path):
 
 
 @pytest.fixture
-def small_owned(tmp_path):
+def small_owned(tmp_path, analytics_schema):
+    for path in analytics_schema:
+        copyfile(path, tmp_path / path.name)
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
                                          layout="owned") as fixture:
@@ -924,7 +927,9 @@ def test_startup_shares_verified_results_beyond_retention_budget(tmp_path, monke
 
 
 @pytest.fixture(params=("owned", "analysis"))
-def startup_layout_fixture(tmp_path, request):
+def startup_layout_fixture(tmp_path, request, analytics_schema):
+    for path in analytics_schema:
+        copyfile(path, tmp_path / path.name)
     participant, messages = source_rows()[ACCOUNT][LONG]
     with contextmanager(build_reference)(tmp_path, rows={ACCOUNT: {LONG: (participant, messages[:4])}},
                                          layout=request.param) as fixture:

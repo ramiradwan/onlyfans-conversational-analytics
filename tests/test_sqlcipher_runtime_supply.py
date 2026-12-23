@@ -113,10 +113,12 @@ def test_windows_requirement_requires_the_local_fixed_wheel() -> None:
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     readme = (ROOT / "packaging" / "sqlcipher" / "README.md").read_text(encoding="utf-8")
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    installer = (ROOT / "tools" / "ci_companion_wheel.py").read_text(encoding="utf-8")
     assert 'sqlcipher3==0.6.2+ofca.1 ; platform_system == "Windows"' in requirements
     assert "build-fixed-wheel.ps1" in readme
     assert "build-fixed-wheel.ps1" in workflow
-    assert "--find-links" in workflow
+    assert "uses: ./tools/ci-backend-dependencies" in workflow
+    assert 'command.extend(["--find-links", wheelhouse])' in installer
 
 
 def test_provenance_builder_records_the_resolved_windows_toolchain() -> None:

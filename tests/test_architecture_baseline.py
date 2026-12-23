@@ -101,12 +101,7 @@ REQUIRED_CI_CONTROLS = (
     "windows-browser-e2e",
     "browser-e2e-execution",
     "browser-reporting-safety",
-    "Run Brain Tier A general state machine",
-    "Run Agent Tier A general state machine",
-    "Run deterministic analytics rebuilds",
-    "Run incremental analytics convergence",
-    "Run derived deletion closure",
-    "Run analytics oracle falsifiers",
+    "Test backend profiles in parallel",
     "Build and audit deterministic extension artifact",
     "Qualify bounded 10k-message snapshot repair",
     "Run Product #5 evidence scenarios",
@@ -332,6 +327,13 @@ def test_composition_census_fences_governance_and_ci_remain_closed() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     for required in REQUIRED_CI_CONTROLS:
         assert required in workflow
+    from tools.ci_backend_profiles import invocations
+    assert {lane for lane, _, _, _ in invocations(Path("reports"), Path("tmp"))} == {
+        "backend-fast-brain-general", "backend-fast-brain-deletion",
+        "backend-fast-agent-general", "backend-fast-agent-deletion",
+        "backend-fast-analytics-determinism", "backend-fast-analytics-convergence",
+        "backend-fast-analytics-deletion", "backend-fast-analytics-falsifiers",
+    }
     assert "- Status: proposed" in (
         ROOT / "docs/adr/0012-brain-internal-boundaries.md"
     ).read_text(encoding="utf-8")

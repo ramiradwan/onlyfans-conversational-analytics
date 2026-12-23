@@ -63,16 +63,16 @@ jobs:
           key: visual-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/visual-capture/package-lock.json') }}
 
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
 
       - name: Install extension renderer dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
 
       - name: Build extension renderer artifact
         run: npm run build --prefix extension
 
       - name: Install visual capture dependencies
-        run: npm ci --prefix tools/visual-capture
+        run: npm ci --no-audit --no-fund --prefix tools/visual-capture
 
       - name: Install Chromium system dependencies
         working-directory: tools/visual-capture
@@ -100,7 +100,7 @@ jobs:
           python-version: '3.11'
       - name: Install pinned reporting safety dependencies
         run: |
-          npm ci --prefix tools/e2e-capture
+          npm ci --no-audit --no-fund --prefix tools/e2e-capture
           python -m pip install pytest==9.1.1 pytest-asyncio==1.4.0 starlette==1.8.0
       - name: Test restricted browser reporting
         run: npm run test:ci-tools --prefix tools/e2e-capture
@@ -149,16 +149,16 @@ jobs:
           key: visual-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/visual-capture/package-lock.json') }}
 
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
 
       - name: Install extension renderer dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
 
       - name: Build extension renderer artifact
         run: npm run build --prefix extension
 
       - name: Install visual capture dependencies
-        run: npm ci --prefix tools/visual-capture
+        run: npm ci --no-audit --no-fund --prefix tools/visual-capture
 
       - name: Install Chromium system dependencies
         working-directory: tools/visual-capture
@@ -229,16 +229,16 @@ jobs:
           key: visual-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/visual-capture/package-lock.json') }}
 
       - name: Install frontend dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
 
       - name: Install extension renderer dependencies
-        run: npm ci --prefix extension
+        run: npm ci --no-audit --no-fund --prefix extension
 
       - name: Build extension renderer artifact
         run: npm run build --prefix extension
 
       - name: Install visual capture dependencies
-        run: npm ci --prefix tools/visual-capture
+        run: npm ci --no-audit --no-fund --prefix tools/visual-capture
 
       - name: Install Chromium system dependencies
         working-directory: tools/visual-capture
@@ -303,7 +303,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install color qualification dependencies
-        run: npm ci --prefix frontend
+        run: npm ci --no-audit --no-fund --prefix frontend
       - name: Retrieve immutable complete visual inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:

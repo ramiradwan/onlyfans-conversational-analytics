@@ -114,8 +114,8 @@ async def test_account_passkey_setup_drains_before_configured_routes_on_same_lis
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("held_stream", [False, True])
-async def test_real_server_closes_presentation_before_draining_accepted_work(tmp_path, held_stream):
-    coordinator, owner, session, _ = coordinator_setup.__wrapped__(tmp_path)
+async def test_real_server_closes_presentation_before_draining_accepted_work(tmp_path, auth_schema, held_stream):
+    coordinator, owner, session, _ = coordinator_setup.__wrapped__(tmp_path, auth_schema)
     owner.release = asyncio.Event()
     accepted = await coordinator.command(session, command(coordinator.read(session)))
     await asyncio.wait_for(owner.started.wait(), 1)
