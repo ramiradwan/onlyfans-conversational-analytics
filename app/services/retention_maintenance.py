@@ -17,6 +17,7 @@ from app.persistence.retention import CreatorVaultRetention, utc_now
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
+MINIMUM_ERASURE_REST_SECONDS = 0.25
 STARTUP_DELETION_PASSES = 2
 
 
@@ -157,6 +158,20 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
 
         return reconcile_findings_erasure(account_id, revision, **kwargs)
 
+    def erasure_places():
+        from app.analytics.runtime import findings_erasure_places
+
+        try:
+            return findings_erasure_places(operations.fenced_accounts())
+        except Exception:
+            # Without a readable place the worker keeps its full pause.
+            return None
+
+    def moved_forward(before, after):
+        from app.analytics.nlp_erasure import moved_forward
+
+        return moved_forward(before, after)
+
     maintenance = RetentionMaintenance(
         transport_manager.canonical_database,
         managed_recovery_roots=_default_recovery_roots(),
@@ -181,6 +196,8 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
     if startup_cancel is None:
         await _owned(deletions.run_pending())
 
+    expired = asyncio.Event()
+
     async def run_deletions() -> None:
         if deletion_ready is not None:
             while not deletion_ready():
@@ -191,10 +208,22 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
                     await _owned(deletions.run_pending(startup_cancel=startup_cancel))
                 except Exception:
                     LOGGER.exception("retention_maintenance_event reason_code=startup_erasure_failed")
+        rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS
         while True:
-            await asyncio.sleep(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
+            # A sweep that expired something starts the erasure at once.
             try:
+                await asyncio.wait_for(expired.wait(), rest)
+            except asyncio.TimeoutError:
+                pass
+            expired.clear()
+            rest, started = DEFAULT_MAINTENANCE_INTERVAL_SECONDS, loop.time()
+            try:
+                before = await _owned(asyncio.to_thread(erasure_places))
                 await _owned(deletions.run_pending())
+                # A pass that moved the stored erasure forward is followed after a rest as long as the pass.
+                # Any other pass keeps the full pause.
+                if moved_forward(before, await _owned(asyncio.to_thread(erasure_places))):
+                    rest = min(rest, max(loop.time() - started, MINIMUM_ERASURE_REST_SECONDS))
             except Exception:
                 LOGGER.exception("retention_maintenance_event reason_code=periodic_erasure_failed")
 
@@ -204,7 +233,8 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
             while True:
                 await asyncio.sleep(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
                 try:
-                    await _owned(asyncio.to_thread(maintenance.run_once))
+                    if (await _owned(asyncio.to_thread(maintenance.run_once))).expired_message_count:
+                        expired.set()
                 except asyncio.CancelledError:
                     raise
                 except Exception:

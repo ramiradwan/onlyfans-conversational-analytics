@@ -826,21 +826,20 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     (False, None), (False, "index"), (False, "scan"), (False, "erase"),
     (True, None), (True, "index"), (True, "erase"),
 ])
-def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_store, whole, restart):
+def test_erasure_forgets_positions_only_at_completion(fixture, prior_erasure_store, monkeypatch, whole, restart):
     from types import SimpleNamespace
     if restart:
         _seed_previous_catalog(fixture, prior_erasure_store)
     else:
         run_report(fixture)
-        if not whole:
-            # Exercise scan recovery even when the message barrier is tracked.
-            with fixture.stores.database.transaction() as db:
-                db.execute("UPDATE nlp_queue_positions SET initialized=0")
     if whole:
         delete_all(fixture)
     else:
         CreatorVaultRetention(fixture.repositories.database, clock=lambda: fixture.clock.now).delete_message(
             ACCOUNT, "m-0-0")
+        # Exercise scan recovery with a deleted message, which the owner otherwise erases by key.
+        monkeypatch.setattr("app.analytics.nlp_erasure._has_source_rows", lambda *_: True)
+        monkeypatch.setattr(FindingsErasure, "_erase_keys", lambda *_: None)
     revision, wide = ManagedDeletionOperations(fixture.repositories.database).target(ACCOUNT)
     if restart:
         with prior_erasure_store.transaction() as db:

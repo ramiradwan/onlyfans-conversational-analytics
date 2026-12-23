@@ -16,9 +16,11 @@ from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded, QuestionLimits
 from app.analytics.validation_receipt import content_stamp
 from app.persistence.committed_results import ResultReader
-from app.persistence.deletion_operations import ManagedDeletionOperations, deletion_evidence
+from app.persistence.deletion_operations import ManagedDeletionOperations
 
 PAGE_SIZE = 64
+# Barriers read for one transaction of the erasure by key.
+KEY_PAGE = 256
 _REPORT_TABLES = ("nlp_report_findings", "nlp_report_sources", "nlp_report_state")
 
 
@@ -26,6 +28,12 @@ def _has_payload(db, ref):
     return any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? LIMIT 1', (ref,)).fetchone()
                for table in ('nlp_accounts', 'nlp_jobs', 'nlp_sources', 'nlp_subjects',
                              'nlp_queue_positions', *_REPORT_TABLES))
+
+
+def _has_source_rows(db, ref):
+    """Rows that hold derived payload. A queue position names messages and is cleared when the erasure ends."""
+    return any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? LIMIT 1', (ref,)).fetchone()
+               for table in ('nlp_jobs', 'nlp_sources', 'nlp_subjects', 'nlp_report_findings', 'nlp_report_sources'))
 
 
 def _erase_account_report(db, ref):
@@ -83,6 +91,44 @@ def _publish_retraction(db, ref, statuses):
                    (uuid4().hex, ref, sum(row[0] == 'invalid' for row in statuses), ref))
 
 
+def erasure_place(db, account_id):
+    """The stored place of an account's erasure: scan epoch, target, then values that grow as it moves forward."""
+    row = db.execute("SELECT scan_epoch,target_revision,phase,cursor FROM nlp_erasure_state WHERE account_ref=?",
+                     (account_ref(account_id),)).fetchone()
+    if row is None:
+        return None
+    try:
+        cursor = json.loads(row[3])
+        place = (0, cursor["after"], "") if isinstance(cursor, dict) else (1, 0, str(cursor[1]) if cursor else "")
+    except (ValueError, KeyError, IndexError):
+        place = ()
+    phase = ("scan", "erase", "complete").index(row[2]) if row[2] in ("scan", "erase", "complete") else -1
+    return row[0], row[1], phase, *place
+
+
+def moved_forward(before, after):
+    """True when an account left the pending ones or its stored erasure advanced.
+
+    Either argument is None when the places could not be read, which never counts. Within one scan epoch a later
+    phase, barrier or message counts. A scan that started again has another epoch and does not count, so a source
+    that keeps changing cannot make the worker run without its pause. After a completed record the erasure of a
+    higher target counts once it is past that record's target or has verified a message.
+    """
+    if before is None or after is None:
+        return False
+    for account, earlier in before.items():
+        if account not in after:
+            return True
+        later = after[account]
+        if later is None:
+            continue
+        if earlier is None or (later[0] == earlier[0] and later[2:] > earlier[2:]):
+            return True
+        if earlier[2] == 2 and later[2] == 0 and later[3:] > (0, earlier[1], "") and later[3:] != (1, 0, ""):
+            return True
+    return False
+
+
 class FindingsErasure:
     def __init__(self, source, projections, *, clock):
         self.source = source
@@ -126,7 +172,9 @@ class FindingsErasure:
         covered = state["covered_account_revision"] if state else 0
         if int(account_wide) <= covered:
             account_wide = 0
-        if state is None or state["target_revision"] < target_revision:
+        # A scan or an erasure by key that has started keeps its place when the target moves.
+        if state is None or (state["target_revision"] < target_revision
+                             and (state["phase"] == "complete" or account_wide or not state["identity"])):
             # Serialize even an empty account with writers before issuing its receipt.
             with self.database.transaction() as db:
                 current = db.execute("SELECT * FROM nlp_erasure_state WHERE account_ref=?", (ref,)).fetchone()
@@ -138,23 +186,63 @@ class FindingsErasure:
                 empty = not _has_payload(db, ref)
                 phase = "complete" if empty else ("erase" if account_wide else "scan")
                 receipt = None
+                identity, cursor = "", "[]"
+                if phase == "scan" and _has_source_rows(db, ref):
+                    page, evidence, earlier, start = self.deletions.message_barriers(
+                        account_id, target_revision, limit=1, recorded=state["target_revision"] if state else None)
+                    # The erasure by key starts only where this store's own record proves the earlier part.
+                    if page is not None and self._proves(state, stamp[0], earlier, start):
+                        identity, cursor = evidence, encoded(dict(after=start)).decode()
                 if empty:
                     covered = max(covered, int(account_wide))
                     receipt = self._receipt(db, ref, target_revision, covered,
                                             self.deletions.evidence(account_id, target_revision))
                 db.execute(
-                    "INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase,receipt,covered_account_revision) "
-                    "VALUES(?,?,?,?,?,?) ON CONFLICT(account_ref) DO UPDATE SET "
+                    "INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase,receipt,"
+                    "covered_account_revision,identity,cursor) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_ref) DO UPDATE SET "
                     "target_revision=excluded.target_revision,account_wide=excluded.account_wide,phase=excluded.phase,"
-                    "identity='',cursor='[]',due_at=NULL,receipt=excluded.receipt,"
+                    "identity=excluded.identity,cursor=excluded.cursor,due_at=NULL,receipt=excluded.receipt,"
                     "covered_account_revision=excluded.covered_account_revision",
-                    (ref, target_revision, int(account_wide), phase, encoded(receipt).decode() if receipt else None, covered),
+                    (ref, target_revision, int(account_wide), phase, encoded(receipt).decode() if receipt else None, covered,
+                     identity, cursor),
                 )
                 if not empty:
                     db.execute(
                         "UPDATE nlp_accounts SET admission_epoch=admission_epoch+1,"
                         "queue_epoch=queue_epoch+1 WHERE account_ref=?", (ref,))
+                    if phase == "scan" and not _has_source_rows(db, ref):
+                        # Without derived payload there is nothing to keep or remove, whatever the barriers name.
+                        return self._finish(
+                            db, dict(account_ref=ref, target_revision=target_revision, account_wide=0,
+                                     covered_account_revision=covered), deadline,
+                            self.deletions.evidence(account_id, target_revision))
                 return receipt
+        if state["target_revision"] < target_revision:
+            paged = state["cursor"].startswith("{")
+            with self._write(state) as db:
+                page, identity, earlier, _ = self.deletions.message_barriers(
+                    account_id, target_revision, limit=KEY_PAGE, after=state["target_revision"],
+                    recorded=state["target_revision"])
+                # What is done counts only while the recorded target still belongs to this history.
+                same = earlier == state["identity"]
+                if paged:
+                    # Another history leaves the earlier part unproven, which is the scan's work.
+                    restart = "" if same else ",cursor='[]',scan_epoch=scan_epoch+1,due_at=NULL"
+                    identity = identity if same else ""
+                else:
+                    # One page of later messages follows a running scan by key and leaves its place.
+                    follow = same and page is not None and page[-1][0] == target_revision
+                    if follow:
+                        # A page that the deadline cut keeps what it erased, and the scan covers the rest.
+                        erased = self._erase_keys(db, account_id, ref, page, deadline)
+                        follow = erased is not None and len(erased) == len(page)
+                    restart = "" if follow else ",phase='scan',cursor='[]',scan_epoch=scan_epoch+1,due_at=NULL"
+                db.execute("UPDATE nlp_accounts SET admission_epoch=admission_epoch+1,queue_epoch=queue_epoch+1 "
+                           "WHERE account_ref=?", (ref,))
+                db.execute("UPDATE nlp_erasure_state SET target_revision=?,identity=?,receipt=NULL" + restart
+                           + " WHERE account_ref=?", (target_revision, identity, ref))
+            return None
         if state["phase"] == "complete":
             receipt = json.loads(state["receipt"])
             identity = self.deletions.evidence(account_id, target_revision)
@@ -171,10 +259,8 @@ class FindingsErasure:
         if state["account_wide"] != int(account_wide):
             raise ValueError("nlp_erasure_target_changed")
         if state["phase"] == "scan":
-            if not state["identity"] and state["cursor"] == "[]":
-                receipt = self._erase_tracked_message(account_id, state, deadline)
-                if receipt is not None:
-                    return receipt
+            if state["cursor"].startswith("{"):
+                return self._erase_pages(account_id, state, deadline)
             with self.source.history.database.shared_reads():
                 self._scan(account_id, state, deadline)
             return None
@@ -189,151 +275,129 @@ class FindingsErasure:
                     account_revision=covered, deletion_evidence=evidence)
 
     @staticmethod
-    def _queue_covered(queue):
-        # A completed incremental page can still hold its acknowledged receipts.
-        applied, covered = queue['applied_revision'], queue['covered_revision']
-        if applied == covered:
-            return queue['receipts'] == '[]'
-        try:
-            receipts = json.loads(queue['receipts'])
-        except ValueError:
+    def _proves(state, store, earlier, start):
+        """True when the record shows that this store erased everything before the start in the present history."""
+        if state is None:
+            # Nothing was acknowledged before, by this store or by another.
+            return start == 0
+        if state["phase"] != "complete" or not state["receipt"]:
             return False
-        return (isinstance(receipts, list) and bool(receipts)
-                and all(isinstance(item, list) and len(item) == 3 and item[0] == 'message'
-                        and isinstance(item[1], str) and type(item[2]) is int
-                        and covered < item[2] <= applied for item in receipts)
-                and receipts[-1][2] == applied)
+        receipt = json.loads(state["receipt"])
+        return receipt.get("store_identity") == store and receipt.get("deletion_evidence") == earlier
 
-    def _tracked_message(self, account, target, store, report, queue, projection):
-        from app.analytics.nlp_report_maintenance import CONTRACT, ReportMaintenance, effective_selection, verify_tracking
+    @staticmethod
+    def _forget_in_position(db, ref, messages):
+        """Drop the erased messages from the queue position without moving discovery back to its start."""
+        row = db.execute('SELECT sweep,receipts FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
+        if row is None:
+            return
+        try:
+            sweep, receipts = json.loads(row[0]), json.loads(row[1])
+            readable = (isinstance(receipts, list) and all(isinstance(item, list) and len(item) == 3 for item in receipts)
+                        and (sweep is None or (isinstance(sweep, list) and len(sweep) == 6)))
+        except ValueError:
+            readable = False
+        if not readable:
+            # A position that cannot be read is rebuilt, as after a scan.
+            db.execute('DELETE FROM nlp_queue_positions WHERE account_ref=?', (ref,))
+            db.execute('UPDATE nlp_accounts SET scan_complete=0 WHERE account_ref=?', (ref,))
+            return
+        messages = set(messages)
+        kept = [item for item in receipts if item[0] != 'message' or item[1] not in messages]
+        named = sweep is not None and sweep[3] in messages
+        if named:
+            # The sweep resumes after the nearest remaining source and visits the keys between again.
+            scope, params = (('', (ref, sweep[3])) if sweep[0] == 'account' else
+                             (' AND conversation_id=?', (ref, sweep[3], sweep[1])))
+            sweep[3] = db.execute('SELECT max(message_id) FROM nlp_sources WHERE account_ref=? AND message_id<?' + scope,
+                                  params).fetchone()[0] or ''
+        if named or kept != receipts:
+            db.execute('UPDATE nlp_queue_positions SET sweep=?,receipts=? WHERE account_ref=?',
+                       (encoded(sweep).decode(), encoded(kept).decode(), ref))
 
-        with self.source.history.database.read_snapshot() as db:
-            verify_tracking(db, None)
-            pair = ReportMaintenance._pair(db)
-            selection, _ = effective_selection(db, account, pair[2])
-            heads = db.execute("SELECT * FROM analytics_change_heads WHERE creator_account_id=?", (account,)).fetchone()
-            work = db.execute(
-                "SELECT completed_revision FROM derived_deletion_work WHERE creator_account_id=? AND target_revision=?",
-                (account, target),
-            ).fetchone()
-            # Recovery selections can bind several messages to one result.
-            if heads is None or work is None or selection[2] is None:
-                return None
-            if (not report['complete'] or report['invalid_count'] or report['availability'] != 'available'
-                    or report['contract'] != CONTRACT or report['queue_completion_revision'] is not None
-                    or (report['canonical_store_id'], report['pair_incarnation']) != pair[:2]
-                    or (report['selection_version'], report['selection_state'], report['enrollment_id'],
-                        report['profile_sha256'], report['selection_installation_id']) != selection
-                    or report['applied_change_revision'] != heads['findings_applied_revision']
-                    or not queue['initialized'] or queue['sweep'] != 'null' or not self._queue_covered(queue)
-                    or queue['canonical_pair'] != encoded(pair).decode()
-                    or queue['selection'] != encoded(selection).decode()
-                    or queue['applied_revision'] != heads['queue_ack_revision']
-                    or queue['store_id'] != store or heads['queue_store_id'] != store
-                    or heads['findings_store_id'] != store or heads['queue_retirement_pending']):
-                return None
-            messages = []
-            revision = work[0]
-            contribution_revision = report['applied_contribution_revision']
-            for stamp, kind, message in db.execute(
-                    """SELECT deletion_revision,scope_kind,scope_key FROM deletion_barriers
-                       WHERE creator_account_id=? AND deletion_revision>? AND deletion_revision<=?
-                       ORDER BY deletion_revision""", (account, revision, target)):
-                revision += 1
-                if stamp != revision or kind != 'message' or db.execute(
-                        "SELECT 1 FROM account_messages WHERE creator_account_id=? AND message_id=? AND is_deleted=0",
-                        (account, message)).fetchone():
+    def _erase_pages(self, account, state, deadline):
+        """Erase by key the messages that the unfinished barriers name, whatever the consumers have applied.
+
+        Each transaction takes the next barriers in revision order and records the last one it finished, so a pass
+        keeps the pages it committed. A barrier of another scope, a message that is in the store again, a result that
+        several messages share or another history hands the account to the scan.
+        """
+        ref, target = state['account_ref'], state['target_revision']
+        while True:
+            with self._write(state) as db:
+                after = json.loads(state['cursor'])['after']
+                if after != target and not _has_source_rows(db, ref):
+                    return self._finish(db, state, deadline, self.deletions.evidence(account, target))
+                page, identity, _, _ = ((), self.deletions.evidence(account, target), None, None) if after == target \
+                    else self.deletions.message_barriers(account, target, limit=KEY_PAGE, after=after)
+                if identity != state['identity']:
+                    # The earlier pages were read from another history.
+                    db.execute("UPDATE nlp_erasure_state SET identity='',cursor='[]',scan_epoch=scan_epoch+1,due_at=NULL "
+                               "WHERE account_ref=?", (ref,))
                     return None
-                for consumer, applied, head in (
-                    ('findings', heads['findings_applied_revision'], heads['change_revision']),
-                    ('queue', heads['queue_ack_revision'], heads['queue_revision']),
-                ):
-                    if not db.execute(
-                            """SELECT 1 FROM analytics_dirty_scopes WHERE creator_account_id=? AND consumer=?
-                               AND scope_kind='message' AND scope_key=? AND last_change_revision>?
-                               AND last_change_revision<=? AND change_flags&8""",
-                            (account, consumer, message, applied, head)).fetchone():
-                        return None
-                child = projection.execute(
-                    "SELECT contribution_id FROM nlp_report_sources WHERE account_ref=? AND message_id=?",
-                    (report['account_ref'], message)).fetchone()
-                if child and child[0] is not None:
-                    if not db.execute(
-                            """SELECT 1 FROM text_analysis_intents WHERE contribution_id=? AND creator_account_id=?
-                               AND enrollment_id=? AND state='result_deleted'""",
-                            (child[0], account, selection[2])).fetchone():
-                        return None
-                    # Retirement records both the child and its contribution.
-                    contribution_revision += 2
-                messages.append(message)
-            if revision != target or contribution_revision != heads['contribution_revision']:
+                if after == target:
+                    # The last page is stored. Ending the erasure needs no further read of the barriers.
+                    return self._finish(db, state, deadline, identity, keyed=True)
+                erased = self._erase_keys(db, account, ref, page, deadline) if page else None
+                if erased is None:
+                    db.execute("UPDATE nlp_erasure_state SET identity=?,cursor='[]',scan_epoch=scan_epoch+1,due_at=NULL "
+                               "WHERE account_ref=?", (identity, ref))
+                    return None
+                self._forget_in_position(db, ref, erased)
+                position = encoded(dict(after=page[len(erased) - 1][0])).decode()
+                db.execute('UPDATE nlp_erasure_state SET identity=?,cursor=? WHERE account_ref=?',
+                           (identity, position, ref))
+            state.update(identity=identity, cursor=position)
+            if time.monotonic() >= deadline:
                 return None
-            # Each distinct barrier proved one safety scope per consumer above.
-            safety_count = db.execute(
-                "SELECT count(*) FROM analytics_dirty_scopes WHERE creator_account_id=? AND change_flags&8",
-                (account,)).fetchone()[0]
-            if safety_count != 2 * len(messages):
-                return None
-            return (messages, deletion_evidence(db, account, target)) if messages else None
 
-    def _erase_tracked_message(self, account, state, deadline):
-        """Retract only the message barriers covered by both consumers."""
-        from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
+    def _erase_keys(self, db, account, ref, page, deadline):
+        """Erase the rows of the page's messages in order and return the messages erased.
 
-        ref = state['account_ref']
-        with self.database.read_snapshot() as db:
-            store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
-            report = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
-            queue = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
-            if report is None or queue is None:
-                return None
-            report, queue = dict(report), dict(queue)
-            try:
-                proof = self._tracked_message(account, state['target_revision'], store, report, queue, db)
-            except ReportMaintenanceRefused:
-                return None
-        if not proof:
+        A job is written from its locator and removed with it, so the two locators give every job key. A job whose
+        locators are both gone is not found here. The deadline ends the work after a whole revision, so the page's
+        first revision is always erased. None is returned, before anything is removed, when a stored result is not
+        known to belong to one message.
+        """
+        located, results = [], set()
+        for _, message in page:
+            keys = {row[0] for row in db.execute(
+                'SELECT source_ref FROM nlp_sources INDEXED BY nlp_queue_message WHERE account_ref=? AND message_id=?',
+                (ref, message))}
+            for key, contribution in db.execute('SELECT source_ref,contribution_id FROM nlp_report_sources '
+                                                'WHERE account_ref=? AND message_id=?', (ref, message)):
+                keys.add(key)
+                results.add(contribution)
+            located.append((message, keys))
+        # A report without an enrollment can hold a result of several messages. While it is half applied, the row
+        # that named the result here may be gone and another member's row still there.
+        report = db.execute('SELECT enrollment_id,complete FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
+        behind = (report is not None and report[0] is None and not report[1] and db.execute(
+            'SELECT 1 FROM nlp_report_sources WHERE account_ref=? LIMIT 1', (ref,)).fetchone())
+        if behind or not self.deletions.single_source(account, results - {None}):
             return None
-        messages, identity = proof
-        if identity != self.deletions.evidence(account, state['target_revision']):
-            raise ValueError('nlp_erasure_source_changed')
-        check_deadline(deadline)
-        with self._write(state) as db:
-            current_report = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
-            current_queue = db.execute('SELECT * FROM nlp_queue_positions WHERE account_ref=?', (ref,)).fetchone()
-            if (dict(current_report or ()) != report or dict(current_queue or ()) != queue
-                    or db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0] != store):
-                return None
-            job_keys = []
-            for message in messages:
-                check_deadline(deadline)
-                params = (ref, message)
-                keys = db.execute(
-                    'SELECT source_ref FROM nlp_sources INDEXED BY nlp_queue_message WHERE account_ref=? AND message_id=? '
-                    'UNION SELECT source_ref FROM nlp_report_sources WHERE account_ref=? AND message_id=?',
-                    (*params, *params)).fetchall()
-                if not keys:
-                    return None
-                job_keys.extend(keys)
-            for key, in job_keys:
-                check_deadline(deadline)
+        erased, statuses = [], []
+        for index, (message, keys) in enumerate(located):
+            for key in keys:
                 db.execute('DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?', (ref, key))
-                if db.execute('SELECT 1 FROM nlp_jobs WHERE account_ref=? AND source_ref=?', (ref, key)).fetchone():
-                    raise ValueError('nlp_erasure_retry')
-            statuses = []
-            for message in messages:
-                check_deadline(deadline)
-                params = (ref, message)
-                statuses.extend(db.execute(
-                    'DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=? RETURNING status', params))
-                db.execute('DELETE FROM nlp_sources INDEXED BY nlp_queue_message WHERE account_ref=? AND message_id=?', params)
-                if any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? AND message_id=? LIMIT 1', params).fetchone()
-                       for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources')):
-                    raise ValueError('nlp_erasure_retry')
-            _publish_retraction(db, ref, statuses)
-            if identity != self.deletions.evidence(account, state['target_revision']):
-                raise ValueError('nlp_erasure_source_changed')
-            return self._finish(db, state, deadline, identity, tracked=True)
+                db.execute('DELETE FROM nlp_sources WHERE account_ref=? AND source_ref=?', (ref, key))
+            statuses.extend(db.execute(
+                'DELETE FROM nlp_report_sources WHERE account_ref=? AND message_id=? RETURNING status', (ref, message)))
+            db.execute('DELETE FROM nlp_sources INDEXED BY nlp_queue_message WHERE account_ref=? AND message_id=?',
+                       (ref, message))
+            # A delete that removed nothing leaves the barrier unfinished.
+            if (any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? AND source_ref=?', (ref, key)).fetchone()
+                    for key in keys for table in ('nlp_jobs', 'nlp_sources'))
+                    or any(db.execute(f'SELECT 1 FROM {table} WHERE account_ref=? AND message_id=? LIMIT 1',
+                                      (ref, message)).fetchone()
+                           for table in ('nlp_sources INDEXED BY nlp_queue_message', 'nlp_report_sources',
+                                         'nlp_report_findings'))):
+                raise ValueError('nlp_erasure_retry')
+            erased.append(message)
+            if time.monotonic() >= deadline and page[index][0] != page[min(index + 1, len(page) - 1)][0]:
+                break
+        _publish_retraction(db, ref, statuses)
+        return erased
 
     def _retired_member(self, db, account, ref, member):
         # A still-live sibling may have lost its entire multi-message contribution.
@@ -363,6 +427,7 @@ class FindingsErasure:
         position = json.loads(state["cursor"])
         cursor = position[:2] or None
         limit = min(PAGE_SIZE, position[2]) if len(position) > 2 else PAGE_SIZE
+        safety = self.deletions.safety(account_id)
         page = self.source.nlp_location_page(account_id, cursor, limit=limit)
         read_until = (time.monotonic() + deadline) / 2
         for verified, location in enumerate(page or (None,)):
@@ -382,7 +447,7 @@ class FindingsErasure:
                     return
             slow = time.monotonic() >= read_until
             next_limit = verified + 1 if slow else limit
-            if not self._checkpoint(account_id, state, cursor, location, message, next_limit, deadline):
+            if not self._checkpoint(account_id, state, cursor, location, message, next_limit, deadline, safety):
                 return
             if slow or time.monotonic() >= read_until:
                 return
@@ -396,7 +461,7 @@ class FindingsErasure:
             db.execute("UPDATE nlp_erasure_state SET cursor=?,receipt=? WHERE account_ref=?",
                        (retry, refusal, state["account_ref"]))
 
-    def _checkpoint(self, account_id, state, cursor, location, message, limit, deadline):
+    def _checkpoint(self, account_id, state, cursor, location, message, limit, deadline, safety):
         ref = state["account_ref"]
         due = state["due_at"]
         keep = None
@@ -406,9 +471,9 @@ class FindingsErasure:
                 binding = source_binding(message)
                 keep = (location.message_id, binding.source_ref, binding.source_version, binding.speaker_ref)
                 due = min(due, expires.isoformat()) if due else expires.isoformat()
-        if self.deletions.evidence(account_id, state["target_revision"]) != state["identity"] or (
-            due and due <= self.clock().isoformat()
-        ):
+        # A deletion or edit since the page was read leaves the scan in place and reads the page again.
+        if (self.deletions.evidence(account_id, state["target_revision"]) != state["identity"]
+                or self.deletions.safety(account_id) != safety or (due and due <= self.clock().isoformat())):
             raise ValueError("nlp_erasure_source_changed")
         if time.monotonic() >= deadline:
             self._read_timeout(state, cursor, 1)
@@ -472,13 +537,10 @@ class FindingsErasure:
                     return None
             return self._finish(db, state, deadline, identity)
 
-    def _finish(self, db, state, deadline, identity, *, tracked=False):
+    def _finish(self, db, state, deadline, identity, *, keyed=False):
         ref = state["account_ref"]
-        # A sweep or an unacknowledged receipt can name a deleted message.
-        if tracked:
-            db.execute("UPDATE nlp_queue_positions SET receipts='[]',covered_revision=applied_revision "
-                       "WHERE account_ref=? AND receipts!='[]'", (ref,))
-        else:
+        # After a scan a sweep or an unacknowledged receipt can name a message the scan removed.
+        if not keyed:
             db.execute("DELETE FROM nlp_queue_positions WHERE account_ref=?", (ref,))
         if state["account_wide"]:
             db.execute(
@@ -495,7 +557,7 @@ class FindingsErasure:
                 "WHERE account_ref=? AND state='running'",
                 (ref,),
             )
-            if not tracked:
+            if not keyed:
                 db.execute("UPDATE nlp_accounts SET scan_complete=0 WHERE account_ref=?", (ref,))
         check_deadline(deadline)
         covered = max(state["covered_account_revision"], state["account_wide"])
