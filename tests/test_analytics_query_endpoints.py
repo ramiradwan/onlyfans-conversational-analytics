@@ -556,25 +556,35 @@ def test_pricing_handler_reads_published_topics_without_inference(ready, monkeyp
 
 
 def test_locator_cleanup_does_not_hold_the_resource_lock(monkeypatch):
-    from threading import Thread
+    from threading import Event, Thread
     resources = QuestionResources(None, None)
     resources._remember(policy())
-    observed = []
+    workers = []
     original = resources.evidence.clear_account
+
     def clear(value):
+        acquired = Event()
+
         def acquire():
-            acquired = resources._lock.acquire(timeout=0.5)
-            observed.append(acquired)
-            if acquired:
-                resources._lock.release()
+            with resources._lock:
+                acquired.set()
+
         worker = Thread(target=acquire)
+        workers.append(worker)
         worker.start()
         worker.join(timeout=TEST_WAIT_SECONDS)
+        assert not worker.is_alive()
+        assert acquired.is_set()
         original(value)
+
     monkeypatch.setattr(resources.evidence, "clear_account", clear)
-    resources._remember(policy(OTHER))
-    resources.close()
-    assert observed == [True, True]
+    try:
+        resources._remember(policy(OTHER))
+        resources.close()
+        assert len(workers) == 2
+    finally:
+        for worker in workers:
+            worker.join(timeout=TEST_WAIT_SECONDS)
 
 
 def test_cache_notification_failure_does_not_stop_retention(stored):

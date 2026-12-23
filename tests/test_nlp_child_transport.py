@@ -1,4 +1,5 @@
 """Invented private frames, retained data and owned-session failure cases."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import hashlib
@@ -89,7 +90,7 @@ def capabilities(profile):
 
 
 class ChannelOwner:
-    def __init__(self, profile, *, tail=b'', delay=0, bad_bootstrap=False, cancellable=False,
+    def __init__(self, profile, *, tail=b'', bad_bootstrap=False, cancellable=False,
                  cancellable_prepare=False):
         read, write = os.pipe()
         self.input = os.fdopen(read, 'rb', buffering=0)
@@ -97,7 +98,7 @@ class ChannelOwner:
         read, write = os.pipe()
         self.stdout = os.fdopen(read, 'rb', buffering=0)
         self.output = os.fdopen(write, 'wb', buffering=0)
-        self.profile, self.tail, self.delay = profile, tail, delay
+        self.profile, self.tail = profile, tail
         self.bad_bootstrap, self.cancellable = bad_bootstrap, cancellable
         self.cancellable_prepare = cancellable_prepare
         self.allow_drain, self.graceful = True, True
@@ -166,7 +167,6 @@ class ChannelOwner:
                     if operation == 'cancel':
                         self.cancel_replied.set()
                 elif operation == 'close':
-                    time.sleep(self.delay)
                     self.reply(operation, CloseResult(request_id=request['request_id'], outcome='drained', reason='none'))
                     if self.tail:
                         self.output.write(self.tail)
@@ -250,21 +250,35 @@ def test_close_rejects_post_terminal_truncated_or_extra_frames(tail):
     owner.stdout.close()
 
 
-def test_delayed_close_is_graceful_and_concurrent_close_is_budgeted():
+def test_delayed_close_is_graceful_and_concurrent_close_is_budgeted(monkeypatch):
     profile, _ = example()
-    owner = ChannelOwner(profile, delay=.08)
+    owner = ChannelOwner(profile)
     client = ChildClient(profile, owner, NONCE)
-    result = []
-    closing = threading.Thread(target=lambda: result.append(client.close(2)))
-    closing.start()
-    while not client._closing:
-        time.sleep(.001)
-    before = time.monotonic()
-    assert client.close(0) is False
-    assert time.monotonic() - before < .1
-    closing.join(TEST_WAIT_SECONDS)
-    assert result == [True] and client.graceful
-    owner.stdout.close()
+    reply_started = threading.Event()
+    release_reply = threading.Event()
+    reply = owner.reply
+
+    def held_reply(operation, payload):
+        if operation == 'close':
+            reply_started.set()
+            release_reply.wait()
+        reply(operation, payload)
+
+    monkeypatch.setattr(owner, 'reply', held_reply)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            closing = callers.submit(client.close, TEST_WAIT_SECONDS)
+            try:
+                assert reply_started.wait(TEST_WAIT_SECONDS)
+                concurrent_close = callers.submit(client.close, 0)
+                assert concurrent_close.result(timeout=TEST_WAIT_SECONDS) is False
+                assert not closing.done()
+            finally:
+                release_reply.set()
+            assert closing.result(timeout=TEST_WAIT_SECONDS) is True
+        assert client.graceful
+    finally:
+        owner.stdout.close()
 
 
 @pytest.mark.parametrize('flush_in_time', [True, False], ids=['flushed', 'deadline'])
