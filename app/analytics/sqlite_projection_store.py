@@ -19,12 +19,16 @@ from typing import Callable
 from uuid import uuid4
 from weakref import WeakSet
 
+from pydantic import ValidationError
+
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.database import (
     GENERATION_VERIFICATION_CACHE_KIB, PERSISTED_GENERATION_READ_CACHE_KIB,
     ProjectionsDatabase, generation_retirement_cache, generation_verification_cache,
     startup_validation_cache,
 )
+from app.analytics.errors import CanonicalRevisionChanged, ProjectionBuildCancelled
+from app.analytics.generation_reference import GenerationReference, stored_reference, validate_live
 from app.analytics.graph_analysis_facts import AnalysisArtifact, write_analysis
 from app.analytics.graph_privacy import safe_graph_records
 from app.analytics.graph_digest import (
@@ -76,7 +80,8 @@ from app.persistence.projection_activation import (
     ProjectionActivationIntent,
     ProjectionActivationRepository,
 )
-from app.persistence.database import SQLiteFileChangedError, StartupValidationUnavailable
+from app.persistence.database import SQLiteConfigurationError, SQLiteFileChangedError, StartupValidationUnavailable
+from app.persistence.private_files import PrivateFileSecurityError
 
 
 PROJECTION_BUILD_VERSION = "analytics.projection.v3"
@@ -95,6 +100,29 @@ class ProjectionReconciliationError(RuntimeError):
 
 class VerifiedProjectionOpenError(RuntimeError):
     """The database passed SQLite checks but startup could not finish."""
+
+
+# The lazy store closes the database after one of these.
+_STORAGE_FAILURES = (
+    sqlite3.DatabaseError,
+    OSError,
+    PrivateFileSecurityError,
+    SQLiteConfigurationError,
+    ProjectionValidationError,
+    GraphReferentialIntegrityError,
+    ValidationError,
+    VerifiedProjectionOpenError,
+)
+
+
+@contextmanager
+def _interruptible(connection, stopped):
+    """Let a stop end the statements of this block, and no later one on a connection that is reused."""
+    connection.set_progress_handler(stopped, 1_000)
+    try:
+        yield
+    finally:
+        connection.set_progress_handler(None, 0)
 
 
 class SQLiteAnalyticsProjectionStore:
@@ -236,13 +264,13 @@ class SQLiteAnalyticsProjectionStore:
         verified = entry[0].receipt.stamp
         return verified[:3] == stamp[:3] and verified[3] <= stamp[3]
 
-    def _remember_startup_payload(self, partition, entry, projection):
+    def _remember_startup_payload(self, partition, entry, projection, check):
         if not isinstance(projection, AnalyticsProjection):
             return
         from app.analytics.projection_encoding import projection_chunks
 
         payload = bytearray()
-        for chunk in projection_chunks(projection):
+        for chunk in projection_chunks(projection, check=check):
             payload.extend(chunk.encode("utf-8"))
             if len(payload) > self._STARTUP_PROJECTION_BYTES:
                 return
@@ -351,7 +379,9 @@ class SQLiteAnalyticsProjectionStore:
                 entry = self._startup_projections.get(partition)
             if entry is not None and entry[0] is current:
                 try:
-                    self._remember_startup_payload(partition, entry, projection)
+                    self._remember_startup_payload(partition, entry, projection, check)
+                except ProjectionBuildCancelled:
+                    raise
                 except Exception:
                     startup_count("startup_handoff_unavailable")
         check()
@@ -689,6 +719,7 @@ class SQLiteAnalyticsProjectionStore:
         creator_account_id: str,
         *,
         canonical_identity: CanonicalIdentity | None = None,
+        cancellation_check: CancellationCheck | None = None,
     ) -> AnalyticsProjection | None:
         partition_ref = account_ref(creator_account_id)
         identity = canonical_identity or self.canonical_identity_reader(creator_account_id)
@@ -697,23 +728,27 @@ class SQLiteAnalyticsProjectionStore:
         clock = getattr(self, "_retention_clock", None)
         for _ in range(2):
             generation_id = self._matching_active_generation(
-                creator_account_id, partition_ref, canonical_identity=identity,
+                creator_account_id, partition_ref, canonical_identity=identity, cancellation_check=cancellation_check,
             )
             if generation_id is None:
                 return None
             try:
-                startup = self._startup_projection(creator_account_id, identity, clock, materialize=True)
+                startup = self._startup_projection(creator_account_id, identity, clock, materialize=True,
+                                                   cancellation_check=cancellation_check)
                 if startup is not None:
                     if startup[0] == generation_id:
                         return startup[1]
                     continue
-                values = self._validate_persisted_generation(generation_id, capture_publication=True)
+                values = self._validate_persisted_generation(generation_id, capture_publication=True,
+                                                             cancellation_check=cancellation_check)
             except ProjectionValidationError:
                 # A retired predecessor may already have been reclaimed.
                 if self._generation(generation_id) is not None:
                     raise
                 continue
-            if self._verified_publication_is_live(values["publication"], creator_account_id, identity):
+            live = self._verified_publication_is_live(values["publication"], creator_account_id, identity)
+            check_cancelled(cancellation_check)
+            if live:
                 if not self._startup_retention_valid(values["first_source_at"], clock):
                     return None
                 return values["projection"]
@@ -759,6 +794,32 @@ class SQLiteAnalyticsProjectionStore:
             creator_account_id=creator_account_id,
             canonical_identity=identity,
         )
+
+    def active_generation_reference(
+        self,
+        creator_account_id: str,
+        *,
+        canonical_identity: CanonicalIdentity | None = None,
+        cancellation_check: CancellationCheck | None = None,
+    ) -> GenerationReference | None:
+        """Identify the live generation under the visibility and age rules of get(), without checking its content."""
+        partition_ref = account_ref(creator_account_id)
+
+        def match():
+            return self._matching_active_generation(
+                creator_account_id, partition_ref, canonical_identity=canonical_identity,
+                cancellation_check=cancellation_check,
+            )
+
+        for _ in range(2):
+            generation_id = match()
+            if generation_id is None:
+                return None
+            reference = stored_reference(self, generation_id, partition_ref)
+            # A clear or an expiry may have replaced it between the two reads.
+            if reference is not None and match() == generation_id:
+                return reference
+        return None
 
     def next_projection_generation(self, creator_account_id: str) -> int:
         partition_ref = account_ref(creator_account_id)
@@ -837,8 +898,13 @@ class SQLiteAnalyticsProjectionStore:
         _copy_graph: bool = True,
         source_identity_proof=None,
         removals=None,
+        predecessor: str | None = None,
     ) -> str:
-        """Persist and validate an inactive generation from one canonical snapshot."""
+        """Persist and validate an inactive generation from one canonical snapshot.
+
+        A predecessor is the live generation that the build only identified. It must still be the live one, and its
+        content is checked if writing or validating the new generation fails.
+        """
 
         check = lambda: check_cancelled(cancellation_check)
         analysis = isinstance(artifact, AnalysisArtifact)
@@ -948,6 +1014,8 @@ class SQLiteAnalyticsProjectionStore:
             ):
                 raise ProjectionRevisionConflict("projection revision moved backwards")
             expected_id = None if active is None else active["generation_id"]
+            if predecessor is not None and predecessor != expected_id:
+                raise CanonicalRevisionChanged()
             expected_revision = (
                 None if active is None else int(active["canonical_revision"])
             )
@@ -964,7 +1032,6 @@ class SQLiteAnalyticsProjectionStore:
             if (row_layout and artifact.changes.components is not None
                     and artifact.changes.parent != expected_id
                     and (artifact.changes.partial or len(artifact.changes.components) != len(artifact.facts))):
-                from app.analytics.errors import CanonicalRevisionChanged
                 raise CanonicalRevisionChanged()
             layout_column = ", graph_layout" if analysis else ""
             layout_value = ", 'analysis'" if analysis else ""
@@ -1043,7 +1110,7 @@ class SQLiteAnalyticsProjectionStore:
             owner=self.build_owner,
             lease_seconds=self.lease_seconds,
         )
-        with writer.lease_session():
+        with self._checking_predecessor(creator_account_id, predecessor, cancellation_check), writer.lease_session():
             stats = dict(
                 source_revision=projection.source_revision,
                 node_count=projection.graph.node_count if analysis else len(safe_nodes),
@@ -1826,18 +1893,17 @@ class SQLiteAnalyticsProjectionStore:
 
         try:
             check()
-            with self.database.read() as connection:
+            with self.database.read() as connection, _interruptible(
+                connection,
+                lambda: int(
+                    (deadline is not None and time.monotonic() > deadline)
+                    or (
+                        cancellation_check is not None
+                        and cancellation_check()
+                    )
+                ),
+            ):
                 connection.execute("BEGIN")
-                connection.set_progress_handler(
-                    lambda: int(
-                        (deadline is not None and time.monotonic() > deadline)
-                        or (
-                            cancellation_check is not None
-                            and cancellation_check()
-                        )
-                    ),
-                    1_000,
-                )
                 generation = connection.execute(
                     "SELECT * FROM projection_generations WHERE generation_id=?",
                     (generation_id,),
@@ -1903,6 +1969,22 @@ class SQLiteAnalyticsProjectionStore:
             raise
         except (ValueError, TypeError, KeyError):
             raise ProjectionValidationError("projection_generation_invalid") from None
+
+    @contextmanager
+    def _checking_predecessor(self, creator_account_id, generation_id, cancellation_check):
+        """Run the check that a full rebuild skipped if the new generation fails for a reason of its own.
+
+        Only a failure of that check is damage. Otherwise the original error goes on.
+        """
+        try:
+            yield
+        except (ProjectionBuildCancelled, CanonicalRevisionChanged, *_STORAGE_FAILURES):
+            raise
+        except Exception:
+            if generation_id is not None:
+                validate_live(self, creator_account_id, generation_id, materialize_projection=False,
+                              cancellation_check=cancellation_check)
+            raise
 
     @staticmethod
     def _retire_active_generation(connection, generation_id, account_ref, retired_at) -> None:

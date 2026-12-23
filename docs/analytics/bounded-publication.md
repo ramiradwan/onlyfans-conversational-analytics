@@ -4,11 +4,17 @@
 
 ## Artifact access
 
-`PipelineRun.artifact` explicitly reads the referenced artifact when the result is deferred. It checks the exact generation, source identity, digests, and expiry. It never substitutes the latest generation. Changed source data, expiry, discard, retirement, or a missing generation prevents that read.
+`PipelineRun.artifact` explicitly reads the referenced artifact when the result is deferred. Each request reads it again and returns an independent copy. It checks the exact generation, source identity, digests, and expiry. It never substitutes the latest generation. Changed source data, expiry, discard, retirement, or a missing generation prevents that read.
 
-The direct `project_account` and rebuild helpers materialize the staged artifact before publication, preserving their snapshot behavior even when sources change immediately afterward. A forced rebuild retains one checked current projection and skips only the graph-revision read used by the unchanged no-op path. It does not skip staging or publication validation. Memory stores and projection catalogs without query metadata use inline artifacts.
+The direct `project_account` and rebuild helpers materialize the staged artifact before publication, preserving their snapshot behavior even when sources change immediately afterward.
 
-The deferred result contains a reference and a reader callback, not cached message or graph objects. Requesting its artifact is account-sized work. Callers that need only publication success should not request the artifact.
+A full rebuild takes no results from stored rows. If the live SQLite publication matches the source, the build reads its identity, generation number and age limit, not its analysis rows, and staging rejects the build if another generation has become live since. Damage in that publication is not found before the build, unless its document cannot be read, or its generation number or projection digest does not match the copy. A full rebuild that succeeds replaces the damage without reporting it. If writing or validating the new generation fails, and the error is not a stop, a changed revision or a storage failure, the skipped check of the live publication runs then. Its failure starts storage recovery, unless that publication has been cleared, expired or replaced meanwhile. If it passes, the original error is reported and the storage stays.
+
+If the live SQLite publication matches the source, a forced build that may reuse rows and an unforced build first read its projection. They check its stored rows too, unless startup already did. The memory store always returns the full projection and has no such check. Every forced build skips the graph-revision read used by the unchanged no-op path. None skips staging or publication validation.
+
+An unforced build that finds the SQLite publication current returns a reference to exactly that generation. Its graph is read only when a caller asks for the artifact. If that generation is replaced or removed, the candidate's artifact can no longer be read. Publishing the candidate still succeeds after an identical replacement, with the same source revision, generation number, pipeline, digests and age limit, and the result then refers to the replacement. Any other replacement is rejected. Memory stores and projection catalogs without query metadata use inline artifacts. An unchanged result from the memory store holds one copy, which every access returns.
+
+The deferred result contains a reference and a reader callback, not cached message or graph objects. The store itself may keep encoded copies of publications that were checked at startup, up to 64 MiB in total. Requesting an artifact is account-sized work that a stop does not interrupt. Callers that need only publication success should not request the artifact.
 
 ## Verification and encoding
 
@@ -34,6 +40,6 @@ Capacity runs can use `--verification-mode digests` to compare newly rebuilt pro
 
 ## Live validation receipts
 
-[ADR 0036](../adr/0036-validated-generation-receipts.md) defines the single-use receipt. The exact trigger contract, store identity, schema cookie, monotonic content epoch and generation fields must match inside the activation write transaction. Receipts expire after 60 seconds and are bounded to eight. A missing or invalid receipt requires full validation. Explicit reads and backups retain their complete checks.
+[ADR 0036](../adr/0036-validated-generation-receipts.md) defines the single-use receipt. The exact trigger contract, store identity, schema cookie, monotonic content epoch and generation fields must match inside the activation write transaction. Receipts expire after 60 seconds and are bounded to eight. A missing or invalid receipt requires full validation, which a stop does not interrupt. Explicit reads and backups retain their complete checks. Identifying the live generation for a full rebuild is not such a read and proves nothing about its content.
 
-A referenced read rejects a mismatched live canonical revision before scanning content. A matching revision is not sufficient: exact canonical identity, stored content, generation bindings and final checks still apply. Missing revision support keeps the full read path.
+A referenced read, of a staged or an unchanged generation, rejects a mismatched live canonical revision before scanning content. A matching revision is not sufficient: exact canonical identity, stored content, generation bindings and final checks still apply. Missing revision support keeps the full read path.

@@ -21,6 +21,7 @@ from app.analytics.errors import ProjectionStorageNotOpen, ProjectionStorageUnav
 from app.analytics.graph_store import GraphReferentialIntegrityError
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.sqlite_projection_store import (
+    _STORAGE_FAILURES,
     ProjectionValidationError,
     SQLiteAnalyticsProjectionStore,
     VerifiedProjectionOpenError,
@@ -423,6 +424,9 @@ class LazySQLiteAnalyticsProjectionStore:
     def get(self, creator_account_id: str, **kwargs):
         return self._read("get", creator_account_id, creator_account_id, **kwargs)
 
+    def active_generation_reference(self, creator_account_id: str, **kwargs):
+        return self._read("active_generation_reference", creator_account_id, creator_account_id, **kwargs)
+
     def get_artifact(self, creator_account_id: str, **kwargs):
         return self._read(
             "get_artifact", creator_account_id, creator_account_id, **kwargs
@@ -745,15 +749,3 @@ class _LazySQLiteGraphReader:
         except _STORAGE_FAILURES as error:
             self._owner._mark_failed(store, account_id, quarantine=_requires_quarantine(error))
             raise ProjectionStorageUnavailable() from None
-
-
-_STORAGE_FAILURES = (
-    sqlite3.DatabaseError,
-    OSError,
-    PrivateFileSecurityError,
-    SQLiteConfigurationError,
-    ProjectionValidationError,
-    GraphReferentialIntegrityError,
-    ValidationError,
-    VerifiedProjectionOpenError,
-)
