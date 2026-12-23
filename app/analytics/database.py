@@ -206,9 +206,11 @@ class _AnalyticsMigrationRunner(MigrationRunner):
                 raise ProjectionUpgradeError("analysis layout migration incomplete") from error
         if migration.name != "findings_reports":
             return apply_analytics_migration(connection, migration)
-        from app.analytics.nlp_report_upgrade import adopt_saved_choices
         try:
-            adopt_saved_choices(connection, self.contributions)
+            # A file created in the open transaction holds no saved choice.
+            if not connection.in_transaction:
+                from app.analytics.nlp_report_upgrade import adopt_saved_choices
+                adopt_saved_choices(connection, self.contributions)
             super()._apply(connection, migration)
         except Exception as error:
             raise ReportUpgradeError("saved report migration incomplete") from error

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "assignment_basis": {
-    "status": "measured",
-    "method": "Maximum observed four-worker equivalent file time with serial time weighted in full",
+    "status": "provisional_unmeasured",
+    "method": "preserved existing assignments; new files assigned deterministically by declared test counts",
     "timing_seconds": {
       "tests/hardening/falsifiers/test_falsifiers.py": 4.077028596000019,
       "tests/stateful/test_agent_delivery.py": 16.806748438000056,
@@ -366,6 +366,7 @@
     "tests/test_managed_recovery_publication.py": 3,
     "tests/test_message_observations.py": 1,
     "tests/test_msix_packaging.py": 4,
+    "tests/test_new_store_creation.py": 1,
     "tests/test_nlp_canonical_execution.py": 4,
     "tests/test_nlp_dependencies.py": 4,
     "tests/test_nlp_dependencies_api.py": 3,
@@ -514,6 +515,10 @@
       {
         "selector": "tests/test_desktop_store_upgrade.py",
         "reason": "The desktop's upgrade path must take every retained store to the newest schema with its owner's migration steps on the fixed Windows runtime."
+      },
+      {
+        "selector": "tests/test_new_store_creation.py",
+        "reason": "A process that ends while a store is created must leave a file that native Windows maintenance and the next start complete."
       },
       {
         "selector": "tests/test_upgrade_checkpoint.py",
@@ -1265,6 +1270,7 @@
     "tests/test_lost_enrollment_evidence.py": 1,
     "tests/test_msix_nlp_preparation.py": 1,
     "tests/test_msix_packaging.py": 2,
+    "tests/test_new_store_creation.py": 1,
     "tests/test_nlp_canonical_execution.py": 2,
     "tests/test_report_maintenance.py": 3,
     "tests/test_report_erasure_owner.py": 1,

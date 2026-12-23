@@ -317,6 +317,7 @@
     "tests/test_message_observations.py": 3,
     "tests/test_msix_nlp_preparation.py": 8,
     "tests/test_msix_packaging.py": 8,
+    "tests/test_new_store_creation.py": 7,
     "tests/test_nlp_application_contracts.py": 4,
     "tests/test_nlp_artifact_lifecycle.py": 1,
     "tests/test_nlp_artifact_store.py": 3,
@@ -590,6 +591,7 @@
     "tests/test_lost_enrollment_evidence.py": 2,
     "tests/test_msix_nlp_preparation.py": 3,
     "tests/test_msix_packaging.py": 3,
+    "tests/test_new_store_creation.py": 2,
     "tests/test_nlp_canonical_execution.py": 1,
     "tests/test_nlp_dispatch_fencing.py": 5,
     "tests/test_nlp_enrollment_reconciliation.py": 1,
@@ -678,101 +680,48 @@
     "tests/test_tied_insertion_scheduler.py": 1
   },
   "maintenance": {
-    "method": "Four-worker maximum observed file time with serial and fixture adjustments",
-    "inventory_sha256": "28383758d8433116dbacba4db057e39bb8267a1d8e3f3ddd0688b0d9e13dbb25",
+    "method": "preserve existing owners; allocate new files by selected node count",
+    "inventory_sha256": "eb6147e747760b62f654369860273959bb3d02c19489ff2400ee6d9454aa893a",
     "changes": {
       "full": {
         "added": [
-          "tests/test_ci_companion_wheel.py"
+          "tests/test_new_store_creation.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 359.6041701499997,
-          "2": 359.60413989999995,
-          "3": 359.6041379000002,
-          "4": 359.6041822966273,
-          "5": 359.6041501420355,
-          "6": 359.60425505411166,
-          "7": 359.6041885500001,
-          "8": 359.6040484499995
+          "1": 1348,
+          "2": 3042,
+          "3": 4534,
+          "4": 2210,
+          "5": 1275,
+          "6": 1343,
+          "7": 883,
+          "8": 1376
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_new_store_creation.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 499.54472312499996,
-          "2": 499.5419128249998,
-          "3": 499.54180705000016,
-          "4": 499.58024721136985,
-          "5": 499.6622963143001,
-          "6": 499.5430110750001
+          "1": 417,
+          "2": 429,
+          "3": 538,
+          "4": 640,
+          "5": 622,
+          "6": 605
         }
       },
       "analytics": {
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 374.49782770116076,
-          "2": 374.42768942500004
+          "1": 443,
+          "2": 431
         }
       }
     },
-    "timing_source": {
-      "source_commit": "78de8587c9e81be0c8db19ac7567e914b7566761",
-      "workflow_run_id": "51227216418",
-      "run_attempt": "1",
-      "report_sha256": {
-        "candidate-analytics-1": "ccab3ba2d9b9ddcc16c3ebd81eabe3a563613ce6542a6c4bb872e32a26562bfb",
-        "candidate-analytics-2": "b99e056a41f00b2141813918ac578d824eaa9d5ee46bd0487d4525e91dd47a51",
-        "candidate-full-1": "e8e0dfe5df25cf64a4d390b2c4c69609fb18e1f84f52eb72cdb901f2ff2a3fea",
-        "candidate-full-2": "f4fd9a54c2de05bcfa73317a50fa87dced134ea44881df2404bd6a338c40e3eb",
-        "candidate-full-3": "9e97e72a8a92e2055ced037aa9d6b1e588c319006489bf8481e8d34b154b90f8",
-        "candidate-full-4": "5b8908fa9d56ddf918cdf900063457b74ad8ccfd3a6934812f6291cfb8e6ecbf",
-        "candidate-full-5": "711065a36772b52868496d82032eed330e8c650899d12bb36e3631adeb0c6374",
-        "candidate-full-6": "e9b7f6e20faf5180d1e0cb5245109ad1773b03965ff8ef56e8d4fbee775ce4ee",
-        "candidate-full-7": "fe77d2b212ecbfd829d0793ef2eb9e4f02757b0f61f2b7b4d1cde3648c1b83a6",
-        "candidate-full-8": "2b43e48be17f954597c257e6548fada8a627e3c1b5e1a92f0e623b288d1ffb3e",
-        "candidate-platform-1": "263476bfbd77361d3b92d3c9a8cb4aa3558bfe48a89a8771aaa101830fe4163a",
-        "candidate-platform-2": "81593c6f3ac38324d4a75d0c44bd5662b1a2c6361ffec5e21ef62b47fbd7a533",
-        "candidate-platform-3": "bde5b20a198b8380cd72b6f0a13ceb9cb09e09703209e7a6d1fa4ee675212d72",
-        "candidate-platform-4": "8d9ad9d7ef065b4c5f35676207694713f36d9212465120ebef5cb877477f90cc",
-        "candidate-platform-5": "2611e452f4517c1fbe60f2cfc484752c21ba12d96c52073ec453ac9c2740f6a3"
-      }
-    },
-    "timing_adjustment": {
-      "fixture_setup_ratios": {
-        "tests/test_analytics_query_endpoints.py": 0.394,
-        "tests/test_analysis_facts.py": 0.6932,
-        "tests/test_desktop_coordinator.py": 0.2128,
-        "tests/test_recurring_mentions_progress.py": 0.6564,
-        "tests/test_text_analysis_execution_service.py": 0.7528
-      },
-      "estimated_added_case_seconds": {
-        "full": {
-          "tests/test_ci_execution_guards.py": 0.09276951111111076,
-          "tests/test_ci_companion_wheel.py": 0.25,
-          "tests/test_release_qualification_v203.py": 0.16673974329344277,
-          "tests/test_ci_workflow.py": 0.2451494533333352,
-          "tests/test_ci_windows_shards.py": 0.03171734203539811,
-          "tests/test_engineering_attestation.py": 0.0038546346666683147,
-          "tests/test_ci_pytest_reporting.py": 0.44010918333333177
-        },
-        "analytics": {
-          "tests/test_analytics_query_endpoints.py": 0.4573976426211111
-        }
-      },
-      "timing_inventory_sha256": "fa6967d5f3672c65bcbf62243b981bbf9a83b314e5833c7b61d59e4458b05248",
-      "comparison_run_id": "51160381034",
-      "comparison_report_sha256": {
-        "candidate-analytics-1": "95ee5e50e80a6e40e6ae4e73e9e18f25f4ec4fa5589ce455ebceb0e5e7cde5fe",
-        "candidate-analytics-2": "f6f94b17866a68875bedd090d600f3abd2aedd0e87263619c8b525a1e076ec0e",
-        "candidate-platform-1": "716aff2c52b930a229d8fb9932c9e2ce2a67bb0376a49ea881e9322546ecfc80",
-        "candidate-platform-2": "be2a42c6dc39378f45068e8de905ae3efea12e05feefc4685de517822ff2f0ce",
-        "candidate-platform-3": "8167046a869b53fe13e532ae74a09a949ea3bf6264eb8c0c4b56de9ce69bfee3",
-        "candidate-platform-4": "a4e36f0b610e89800dee25acaa41b1242d961d4b73038ae031dbc71c801fdbd9",
-        "candidate-platform-5": "bd64e081cd9b2b3366fb05ec9f4cdf71be8a3fe8c11e0011dbc7d9d2d5558356"
-      }
-    }
+    "timing_source": null
   }
 }

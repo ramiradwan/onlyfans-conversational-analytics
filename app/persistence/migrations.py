@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -511,23 +511,35 @@ class MigrationRunner:
         self._check_cancellation()
         with startup_span("startup.migration_ledger_validation"):
             self._ensure_ledger(connection)
+            creating = self._is_new(connection)
+            if creating:
+                # Another connection can fill the file until this one holds the write lock.
+                connection.execute("BEGIN IMMEDIATE")
+                creating = self._is_new(connection)
+                if not creating:
+                    connection.rollback()
             catalog = self._load_catalog(connection)
             applied = self._validate_applied(connection, catalog)
             pending = [item for item in catalog if item.version not in applied]
-        if pending:
+        if pending and not creating:
             self._check_cancellation()
             with startup_span("startup.migration_backup"):
                 self.last_backup_path = self._backup(
                     connection, applied, catalog[-1].version
                 )
         completed: list[int] = []
-        with startup_span("startup.migrations", pending_count=len(pending)):
+        # One transaction for the whole catalog leaves the file either new or complete.
+        with (startup_span("startup.migrations", pending_count=len(pending)),
+              connection if creating else nullcontext()):
             for migration in pending:
                 # The progress handler can cancel uncommitted work; _apply
                 # rolls back that transaction before cancellation returns.
                 self._check_cancellation()
                 self._apply(connection, migration)
                 completed.append(migration.version)
+            if creating:
+                # A new file never held the graph this view marks for compaction.
+                connection.execute("DROP VIEW IF EXISTS inbox_compaction_pending")
         if completed:
             with startup_span("startup.migration_ledger_validation"):
                 self._validate_applied(connection, catalog)
@@ -579,6 +591,14 @@ class MigrationRunner:
             )
             """
         )
+
+    @staticmethod
+    def _is_new(connection: sqlite3.Connection) -> bool:
+        """Whether the file holds nothing but an empty ledger."""
+        return not connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations) OR EXISTS(SELECT 1 FROM sqlite_schema WHERE (type,name)"
+            " NOT IN (VALUES('table','schema_migrations'),('index','sqlite_autoindex_schema_migrations_1')))"
+        ).fetchone()[0]
 
     @staticmethod
     def _validate_applied(
@@ -688,18 +708,23 @@ class MigrationRunner:
 
     @staticmethod
     def _apply(connection: sqlite3.Connection, migration: Migration) -> None:
+        """Commit one migration, or run it in the transaction the caller already holds."""
+        creating = connection.in_transaction
         name = migration.name.replace("'", "''")
         checksum = migration.checksum.replace("'", "''")
         applied_at = datetime.now(timezone.utc).isoformat().replace("'", "''")
         script = f"""
-        BEGIN IMMEDIATE;
         {migration.sql}
         INSERT INTO schema_migrations(version, name, checksum, applied_at)
         VALUES ({migration.version}, '{name}', '{checksum}', '{applied_at}');
         PRAGMA user_version = {migration.version};
         """
         try:
-            connection.executescript(script)
+            if creating:
+                for statement in sqlite3.script_statements(script):
+                    connection.execute(statement)
+            else:
+                connection.executescript(f"BEGIN IMMEDIATE;{script}")
             if migration.name == "canonical_change_record":
                 MigrationRunner._validate_change_record(connection, migration)
             elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
@@ -728,7 +753,8 @@ class MigrationRunner:
                         raise ValueError('nlp_capacity_mismatch')
                 except ValueError as error:
                     raise MigrationError("findings capacity verification failed") from error
-            connection.commit()
+            if not creating:
+                connection.commit()
         except BaseException:
             if connection.in_transaction:
                 connection.rollback()
