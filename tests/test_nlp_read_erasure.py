@@ -17,7 +17,9 @@ from app.persistence.retention import CreatorVaultRetention
 from tests import test_history_v2 as history_fixture
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_findings_erasure import resources
-from tests.test_report_maintenance import MESSAGES, _insert_message, authority_basis, drain, env, maintained
+from tests.test_report_maintenance import (
+    MESSAGES, _insert_message, _reader, authority_basis, drain, env, maintained, oracle,
+)
 
 pytestmark = pytest.mark.ci_tier("integration")
 
@@ -106,6 +108,12 @@ def pending(env):
     return x, CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now), rows
 
 
+def force_scan(monkeypatch):
+    # These tests exercise the scan with a deleted message, which the owner otherwise erases by key.
+    monkeypatch.setattr(nlp_erasure, '_has_source_rows', lambda *_: True)
+    monkeypatch.setattr(nlp_erasure.FindingsErasure, '_erase_keys', lambda *_: None)
+
+
 def reconcile_by_scan(x):
     _, operations, service = resources(x.f, max_steps=2)
     assert not service.reconcile(ACCOUNT)
@@ -127,29 +135,34 @@ def platform_delete(x, monkeypatch, other):
     assert history.commit_delta(stream, delta).status == 'accepted'
 
 
-@pytest.mark.parametrize('consumer', ['both', 'queue', 'findings'])
-def test_uncovered_platform_deletion_requires_scan(pending, monkeypatch, consumer):
+def test_platform_deletion_beside_a_barrier_is_left_to_the_consumers(pending, tmp_path, monkeypatch):
+    from app.analytics.nlp_report_read import ReportReadUnavailable
+
     x, retention, ((first, _), (other, key)) = pending
+    publication, _ = _reader(x, tmp_path, monkeypatch)
+    assert publication()
     platform_delete(x, monkeypatch, other)
-    if consumer != 'both':
-        with x.repository.database.transaction() as db:
-            db.execute('DELETE FROM analytics_dirty_scopes WHERE scope_key=? AND consumer!=?', (other, consumer))
+    # Before any barrier exists, the read refuses the publication for the platform deletion alone.
+    with pytest.raises(ReportReadUnavailable):
+        publication()
     retention.delete_message(ACCOUNT, first)
-    reconcile_by_scan(x)
-    with x.f.stores.database.read() as db:
-        for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources'):
-            assert not db.execute(f'SELECT 1 FROM {table} WHERE message_id IN (?,?)', (first, other)).fetchone()
-        assert not db.execute('SELECT 1 FROM nlp_jobs WHERE source_ref=?', (key,)).fetchone()
+    erasure, operations, service = resources(x.f, max_steps=2)
+    monkeypatch.setattr(erasure, '_scan', lambda *_: pytest.fail('unexpected history scan'))
+    assert service.reconcile(ACCOUNT)
+    assert ACCOUNT not in operations.fenced_accounts()
 
+    def remaining(message):
+        with x.f.stores.database.read() as db:
+            return [table for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources')
+                    if db.execute(f'SELECT 1 FROM {table} WHERE message_id=?', (message,)).fetchone()]
 
-def test_missing_job_locators_require_scan(pending):
-    x, retention, ((message, key), _) = pending
-    with x.f.stores.database.transaction() as db:
-        for table in ('nlp_report_sources', 'nlp_sources'):
-            db.execute(f'DELETE FROM {table} WHERE message_id=?', (message,))
-        assert db.execute('SELECT 1 FROM nlp_jobs WHERE source_ref=?', (key,)).fetchone()
-    retention.delete_message(ACCOUNT, message)
-    reconcile_by_scan(x)
+    assert not remaining(first) and 'nlp_report_sources' in remaining(other)
+    # The erasure left the platform deletion in place, and the read stays refused until the consumers apply it.
+    with pytest.raises(ReportReadUnavailable):
+        publication()
+    drain(x)
+    maintained(x, x.cut)
+    assert not remaining(other) and publication()
     with x.f.stores.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_jobs WHERE source_ref=?', (key,)).fetchone()
 
@@ -162,7 +175,7 @@ def test_canonical_changes_during_erasure(processed, monkeypatch, point, arrival
     with x.f.stores.database.read() as db:
         key = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a3'").fetchone()[0]
     target = retention.delete_message(ACCOUNT, 'a1')
-    obj, attr = {'proof': (erasure, '_tracked_message'), 'finish': (erasure, '_finish'),
+    obj, attr = {'proof': (erasure, '_erase_keys'), 'finish': (erasure, '_finish'),
                  'ack': (operations, 'acknowledge')}[point]
     original = getattr(obj, attr)
     calls = []
@@ -184,17 +197,19 @@ def test_canonical_changes_during_erasure(processed, monkeypatch, point, arrival
     with monkeypatch.context() as change:
         change.setattr(obj, attr, interleave)
         change.setattr(erasure, '_scan', lambda *_: pytest.fail('unexpected scan'))
-        assert service.reconcile(ACCOUNT) is arrival
+        # Neither an arrival nor a platform deletion restarts the erasure of the barrier's message.
+        assert service.reconcile(ACCOUNT)
     assert calls == [point]
+    assert ACCOUNT not in operations.fenced_accounts()
     if arrival:
         with x.repository.database.read() as db:
             assert db.execute("SELECT count(*) FROM analytics_dirty_scopes WHERE scope_key='b1'").fetchone()[0] == 2
     else:
-        assert ACCOUNT in operations.fenced_accounts()
-        for _ in range(16):
-            if service.reconcile(ACCOUNT):
-                break
-    assert ACCOUNT not in operations.fenced_accounts()
+        with x.f.stores.database.read() as db:
+            assert db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='a3'").fetchone()
+        # The platform deletion goes with the consumers' next pass.
+        drain(x)
+        maintained(x, x.cut)
     with x.f.stores.database.read() as db:
         for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources'):
             assert bool(db.execute(f"SELECT 1 FROM {table} WHERE message_id='a3'").fetchone()) is arrival
@@ -202,7 +217,7 @@ def test_canonical_changes_during_erasure(processed, monkeypatch, point, arrival
 
 
 @pytest.mark.parametrize('platform', [False, True])
-def test_restored_projection_requires_same_deletion_evidence(processed, tmp_path, monkeypatch, platform):
+def test_restored_history_with_a_later_barrier_time_is_erased_again(processed, tmp_path, monkeypatch, platform):
     x, retention = processed
     canonical = x.repository.database.path
     assert not canonical.with_name(canonical.name + '-wal').exists()
@@ -217,6 +232,9 @@ def test_restored_projection_requires_same_deletion_evidence(processed, tmp_path
     assert foreign
     assert not canonical.with_name(canonical.name + '-wal').exists()
     shutil.copyfile(tmp_path / canonical.name, canonical)
+    # The clock moves before the second history deletes, so its target barrier has another time. Two histories
+    # whose target barriers have the same scope and time are not told apart.
+    x.f.clock.now += timedelta(seconds=1)
     if platform:
         platform_delete(x, monkeypatch, 'a1')
     assert retention.delete_message(ACCOUNT, 'a2' if platform else 'a1') == target
@@ -292,7 +310,7 @@ def test_account_erasure_sweeps_all_pages(processed, monkeypatch):
     x, retention = processed
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
     erasure, operations, service = resources(x.f, max_steps=1)
-    monkeypatch.setattr(erasure, '_erase_tracked_message', lambda *_: pytest.fail('message shortcut'))
+    monkeypatch.setattr(erasure, '_erase_pages', lambda *_: pytest.fail('message shortcut'))
     target = retention.delete_all(ACCOUNT)
     assert not service.reconcile(ACCOUNT) and state(x)['phase'] == 'erase'
     assert not service.reconcile(ACCOUNT) and ACCOUNT in operations.fenced_accounts()
@@ -309,8 +327,7 @@ def test_account_erasure_sweeps_all_pages(processed, monkeypatch):
 def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays):
     x, retention = processed
     target = retention.delete_message(ACCOUNT, 'a3')
-    with x.f.stores.database.transaction() as db:
-        db.execute('UPDATE nlp_queue_positions SET initialized=0')
+    force_scan(monkeypatch)
     assert step(x, target) is None and step(x, target) is None
     _, operations, service = resources(x.f, budget_seconds=2, max_steps=1)
     read = x.f.source.read_evidence_message
@@ -363,8 +380,7 @@ def test_scan_checkpoints_before_a_blocking_read(processed, monkeypatch, delays)
 def test_slow_first_read_only_advances_verified_evidence(processed, monkeypatch, timeout):
     x, retention = processed
     target = retention.delete_message(ACCOUNT, 'a3')
-    with x.f.stores.database.transaction() as db:
-        db.execute('UPDATE nlp_queue_positions SET initialized=0')
+    force_scan(monkeypatch)
     assert step(x, target) is None and step(x, target) is None
     owner, operations, _ = resources(x.f)
     elapsed = 0
@@ -399,8 +415,7 @@ def test_slow_first_read_only_advances_verified_evidence(processed, monkeypatch,
 def test_slow_evidence_commits_a_prefix_and_shrinks_the_next_page(processed, monkeypatch, interrupt):
     x, retention = processed
     target = retention.delete_message(ACCOUNT, 'a3')
-    with x.f.stores.database.transaction() as db:
-        db.execute('UPDATE nlp_queue_positions SET initialized=0')
+    force_scan(monkeypatch)
     assert step(x, target) is None and step(x, target) is None
     elapsed = 0
     limits = []
@@ -443,12 +458,10 @@ def scan(env, monkeypatch):
     x = env(messages=MESSAGES[:4])
     drain(x)
     maintained(x, x.cut)
-    # Keep these tests on the fallback even when the deletion is tracked.
-    with x.f.stores.database.transaction() as db:
-        db.execute('UPDATE nlp_queue_positions SET initialized=0')
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 1)
     retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
     target = retention.delete_message(ACCOUNT, 'a3')
+    force_scan(monkeypatch)
     assert step(x, target) is None
     assert step(x, target) is None
     assert state(x)['phase'] == 'scan' and state(x)['identity']
@@ -511,7 +524,7 @@ def test_expiry_restarts_a_partial_scan_and_preserves_surviving_support(scan):
 @pytest.mark.parametrize('fault', [None, 'queue-revision', 'findings-revision', 'contribution-revision',
                                    'queue-store', 'report-pair', 'selection', 'receipts-false',
                                    'receipts-null', 'receipts-invalid', 'sweep-false', 'sweep-invalid'])
-def test_startup_message_erasure_requires_both_consumer_receipts(env, monkeypatch, fault):
+def test_message_erasure_by_key_ignores_the_consumers_state(env, monkeypatch, fault):
     x = env(messages=MESSAGES[:4])
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     maintained(x, x.cut)
@@ -548,19 +561,19 @@ def test_startup_message_erasure_requires_both_consumer_receipts(env, monkeypatc
 
     monkeypatch.setattr(owner, '_scan', scan)
     receipt = owner.step(ACCOUNT, target, account_wide=0, startup=True)
-    if fault is None:
-        assert not scans and receipt['target_revision'] == target
-        with x.f.stores.database.read() as db:
-            assert [tuple(row) for row in db.execute(
-                'SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'
-            )] == expected
-            assert not db.execute('SELECT 1 FROM nlp_sources WHERE message_id=?', (deleted,)).fetchone()
-    else:
-        assert scans and receipt is None, 'invalid receipt took the startup shortcut'
+    assert not scans and receipt['target_revision'] == target, 'a consumer state sent the erasure to the scan'
+    with x.f.stores.database.read() as db:
+        assert [tuple(row) for row in db.execute(
+            'SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'
+        )] == expected
+        assert not db.execute('SELECT 1 FROM nlp_sources WHERE message_id=?', (deleted,)).fetchone()
+        # A position that cannot be read is dropped, so discovery starts again.
+        unreadable = bool(fault) and fault.startswith(('receipts', 'sweep'))
+        assert bool(db.execute('SELECT 1 FROM nlp_queue_positions').fetchone()) is not unreadable
 
 
 @pytest.mark.parametrize('action', ['expiry', 'message', 'conversation', 'participant'])
-def test_retention_receipt_binds_the_new_safety_identity(processed, action):
+def test_retention_receipt_binds_the_target_barrier(processed, action):
     from app.analytics.nlp_report_maintenance import verify_tracking
     from app.persistence.deletion_operations import deletion_evidence
 
@@ -598,13 +611,21 @@ def test_retention_receipt_binds_the_new_safety_identity(processed, action):
             "SELECT consumer FROM analytics_dirty_scopes WHERE creator_account_id=? AND change_flags&8",
             (ACCOUNT,))} == {'findings', 'queue'}
         verify_tracking(db, None)
-        # Isolate the identity from the revision, target and store in a stale proof.
-        db.execute("SAVEPOINT prior_identity")
-        db.execute("UPDATE analytics_change_heads SET safety_identity=? WHERE creator_account_id=?",
-                   (previous_identity, ACCOUNT))
+        # A proof for the same target differs when the target barrier has another time. Equal times give equal proofs.
+        evidence = deletion_evidence(db, ACCOUNT, target)
+        db.execute("SAVEPOINT other_history")
+        db.execute("UPDATE deletion_barriers SET deleted_at='2000-01-01T00:00:00+00:00' "
+                   "WHERE creator_account_id=? AND deletion_revision=?", (ACCOUNT, target))
         stale_evidence = deletion_evidence(db, ACCOUNT, target)
-        db.execute("ROLLBACK TO prior_identity")
-        db.execute("RELEASE prior_identity")
+        db.execute("ROLLBACK TO other_history")
+        db.execute("RELEASE other_history")
+        # A later change of the account leaves the proof valid.
+        db.execute("SAVEPOINT later_change")
+        db.execute("UPDATE analytics_change_heads SET safety_revision=safety_revision+1,safety_identity=randomblob(16) "
+                   "WHERE creator_account_id=?", (ACCOUNT,))
+        assert deletion_evidence(db, ACCOUNT, target) == evidence != stale_evidence
+        db.execute("ROLLBACK TO later_change")
+        db.execute("RELEASE later_change")
 
     for _ in range(16):
         receipt = erasure.step(ACCOUNT, target, account_wide=wide)
@@ -677,3 +698,126 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
     assert service.reconcile(ACCOUNT)
     assert observed == ['purging', 'acknowledged']
     assert operations.target(ACCOUNT, pending_only=True) is None
+
+
+def derived(x):
+    with x.f.stores.database.read() as db:
+        return {table: sorted(row[0] for row in db.execute(f'SELECT message_id FROM {table}'))
+                for table in ('nlp_sources', 'nlp_report_sources')}
+
+
+def acknowledge_elsewhere(operations, target):
+    """Another analytics file finished the target, so the canonical store counts it as acknowledged."""
+    receipt = dict(target_revision=target, store_identity='another-store', account_revision=0,
+                   deletion_evidence=operations.evidence(ACCOUNT, target))
+    assert operations.acknowledge(ACCOUNT, target, 'another-store', json.dumps(receipt))
+
+
+def finish_and_follow(x, service, operations, deleted, *, same_history=True):
+    """End the erasure, then run the consumers. The rows are those a scan of the present history leaves."""
+    for _ in range(24):
+        if service.reconcile(ACCOUNT):
+            break
+    assert ACCOUNT not in operations.fenced_accounts()
+    live = sorted(row[1] for row in MESSAGES[:4] if row[1] not in deleted)
+    assert not set(deleted) & {message for rows in derived(x).values() for message in rows}
+    drain(x)
+    report = maintained(x, x.cut)
+    assert derived(x)['nlp_sources'] == live
+    if same_history:
+        assert report == oracle(x, x.cut)
+        assert derived(x)['nlp_report_sources'] == live
+    else:
+        # The scan removes. A message that only the other history had erased comes back with its next change.
+        assert set(derived(x)['nlp_report_sources']) <= set(live)
+
+
+def test_restored_history_that_passed_the_recorded_target_is_scanned(processed, tmp_path):
+    x, retention = processed
+    canonical = x.repository.database.path
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(canonical, tmp_path / canonical.name)
+    _, operations, service = resources(x.f)
+    recorded = retention.delete_message(ACCOUNT, 'a3')
+    assert service.reconcile(ACCOUNT)
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(tmp_path / canonical.name, canonical)
+    # The older copy deletes another message at the recorded revision, and that deletion counts as acknowledged.
+    x.f.clock.now += timedelta(seconds=1)
+    assert retention.delete_message(ACCOUNT, 'a1') == recorded
+    acknowledge_elsewhere(operations, recorded)
+    assert retention.delete_message(ACCOUNT, 'a2') > recorded
+    epoch = state(x)['scan_epoch']
+    # The record's receipt is of another history, so its earlier part is not proven and the scan covers it.
+    finish_and_follow(x, service, operations, {'a1', 'a2'}, same_history=False)
+    assert state(x)['scan_epoch'] > epoch
+
+
+@pytest.mark.parametrize('record', ['none', 'behind'])
+def test_analytics_store_behind_the_acknowledged_revision_erases_the_barriers_between(processed, monkeypatch, record):
+    x, retention = processed
+    erasure, operations, service = resources(x.f)
+    deleted = {'a1', 'a2'}
+    if record == 'behind':
+        retention.delete_message(ACCOUNT, 'a3')
+        assert service.reconcile(ACCOUNT)
+        deleted.add('a3')
+    # A deletion that this analytics store never erased counts as acknowledged in the canonical store.
+    acknowledge_elsewhere(operations, retention.delete_message(ACCOUNT, 'a1'))
+    retention.delete_message(ACCOUNT, 'a2')
+    if record == 'behind':
+        # The store's own record proves the part before it, and the erasure by key starts there.
+        monkeypatch.setattr(erasure, '_scan', lambda *_: pytest.fail('unexpected history scan'))
+    finish_and_follow(x, service, operations, deleted)
+
+
+def test_due_time_in_the_erase_phase_starts_the_scan_of_another_history_again(processed, tmp_path):
+    x, retention = processed
+    canonical = x.repository.database.path
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(canonical, tmp_path / canonical.name)
+    target = retention.delete_message(ACCOUNT, 'a3')
+    while step(x, target) is None:
+        pass
+    assert not canonical.with_name(canonical.name + '-wal').exists()
+    shutil.copyfile(tmp_path / canonical.name, canonical)
+    x.f.clock.now += timedelta(seconds=1)
+    assert retention.delete_message(ACCOUNT, 'a1') == target
+    with pytest.raises(ValueError, match='nlp_erasure_source_changed'):
+        step(x, target)
+    for _ in range(24):
+        assert step(x, target) is None
+        if state(x)['phase'] == 'erase':
+            break
+    before = state(x)
+    assert before['phase'] == 'erase' and before['due_at']
+    # Every kept source passes its age limit before the sweep of stale rows.
+    x.f.clock.now += timedelta(days=90)
+    assert step(x, target) is None and step(x, target) is None
+    after = state(x)
+    assert after['phase'] == 'scan' and after['scan_epoch'] == before['scan_epoch'] + 1
+    assert not after['cursor'].startswith('{')
+    for _ in range(24):
+        if step(x, target):
+            break
+    assert json.loads(state(x)['receipt'])['target_revision'] == target
+    assert derived(x)['nlp_sources'] == []
+
+
+def test_evidence_covers_every_barrier_at_the_target_revision(processed):
+    from app.persistence.deletion_operations import deletion_evidence
+
+    x, retention = processed
+    retention.delete_message(ACCOUNT, 'a1')
+    target = retention.delete_message(ACCOUNT, 'a2')
+    with x.repository.database.transaction() as db:
+        # A restore can merge a barrier at a revision that another barrier already has.
+        db.execute("UPDATE deletion_barriers SET deletion_revision=? WHERE scope_key='a1'", (target,))
+        evidence = deletion_evidence(db, ACCOUNT, target)
+        for message in ('a1', 'a2'):
+            db.execute('SAVEPOINT other_history')
+            db.execute("UPDATE deletion_barriers SET deleted_at='2000-01-01T00:00:00+00:00' WHERE scope_key=?", (message,))
+            assert deletion_evidence(db, ACCOUNT, target) != evidence
+            db.execute('ROLLBACK TO other_history')
+            db.execute('RELEASE other_history')
+        assert deletion_evidence(db, ACCOUNT, target) == evidence

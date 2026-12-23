@@ -13,19 +13,22 @@ DeletionStatus = Literal["pending", "incomplete", "complete"]
 
 
 def deletion_evidence(db, account_id, target_revision):
-    """Bind the account's safety history without retaining source identifiers."""
+    """Bind the store, the pair and the barriers at the target revision.
+
+    Later changes of the account leave it unchanged. Two histories of one store differ in it when a barrier at the
+    target revision differs in scope or time. Histories with the same barriers there are not told apart.
+    """
     row = db.execute(
-        """SELECT i.store_id,i.restore_incarnation,p.incarnation,p.valid,coalesce(h.safety_revision,0),
-                  hex(coalesce(h.safety_identity,zeroblob(16))),b.scope_kind,b.scope_key
-           FROM knowledge_store_identity i
-           LEFT JOIN authoritative_pair p ON p.singleton=i.singleton
-           LEFT JOIN analytics_change_heads h ON h.creator_account_id=?
-           LEFT JOIN deletion_barriers b ON b.creator_account_id=? AND b.deletion_revision=?
-           WHERE i.singleton=1""", (account_id, account_id, target_revision),
-    ).fetchone()
+        """SELECT i.store_id,i.restore_incarnation,p.incarnation,p.valid FROM knowledge_store_identity i
+           LEFT JOIN authoritative_pair p ON p.singleton=i.singleton WHERE i.singleton=1""").fetchone()
     if row is None:
         raise ValueError("nlp_erasure_source_changed")
-    return hashlib.sha256(json.dumps([account_id, target_revision, *row]).encode()).hexdigest()
+    # A restore can leave several barriers at one revision. All of them count, in a fixed order.
+    barriers = db.execute(
+        "SELECT scope_kind,scope_key,deleted_at FROM deletion_barriers WHERE creator_account_id=? "
+        "AND deletion_revision=? ORDER BY scope_kind,scope_key", (account_id, target_revision)).fetchall()
+    return hashlib.sha256(json.dumps(
+        [account_id, target_revision, *row, [list(barrier) for barrier in barriers]]).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,56 @@ class ManagedDeletionOperations:
     def evidence(self, account_id, target_revision):
         with self.database.read() as db:
             return deletion_evidence(db, account_id, target_revision)
+
+    def safety(self, account_id):
+        with self.database.read() as db:
+            row = db.execute("SELECT safety_revision,safety_identity FROM analytics_change_heads "
+                             "WHERE creator_account_id=?", (account_id,)).fetchone()
+            return tuple(row) if row else None
+
+    def message_barriers(self, account_id, target_revision, *, limit, after=None, recorded=None):
+        """Return the next message barriers in revision order, with the evidence of the same snapshot.
+
+        The page starts after a revision. Without one it starts after the acknowledged revision, or after the recorded
+        revision when that is lower. Each entry is a revision and a message. The page is None when the range names more
+        than messages, a message that is in the store again, or nothing. The other values are the evidence of the
+        target, the evidence of the recorded revision in the same history, and the revision the page starts after.
+        """
+        with self.database.read_snapshot() as db:
+            evidence = deletion_evidence(db, account_id, target_revision)
+            earlier = None if recorded is None else deletion_evidence(db, account_id, recorded)
+            low = after
+            if low is None:
+                work = db.execute("SELECT completed_revision FROM derived_deletion_work WHERE creator_account_id=?",
+                                  (account_id,)).fetchone()
+                if work is None:
+                    return None, evidence, earlier, None
+                low = work[0] if recorded is None else min(work[0], recorded)
+                if db.execute(
+                        "SELECT 1 FROM deletion_barriers WHERE creator_account_id=? AND deletion_revision>? "
+                        "AND deletion_revision<=? AND scope_kind!='message' LIMIT 1",
+                        (account_id, low, target_revision)).fetchone():
+                    return None, evidence, earlier, low
+            # The page ends with a whole revision.
+            barriers = db.execute(
+                "SELECT b.deletion_revision,b.scope_kind,b.scope_key,EXISTS(SELECT 1 FROM account_messages m "
+                "WHERE m.creator_account_id=b.creator_account_id AND m.message_id=b.scope_key AND m.is_deleted=0) "
+                "FROM deletion_barriers b WHERE b.creator_account_id=?1 AND b.deletion_revision>?2 "
+                "AND b.deletion_revision<=(SELECT max(deletion_revision) FROM (SELECT deletion_revision "
+                "FROM deletion_barriers WHERE creator_account_id=?1 AND deletion_revision>?2 AND deletion_revision<=?3 "
+                "ORDER BY deletion_revision LIMIT ?4)) ORDER BY b.deletion_revision",
+                (account_id, low, target_revision, limit)).fetchall()
+            if not barriers or any(kind != "message" or stored for _, kind, _, stored in barriers):
+                return None, evidence, earlier, low
+            return [(revision, key) for revision, _, key, _ in barriers], evidence, earlier, low
+
+    def single_source(self, account_id, contributions):
+        """True when each result was written for one message, by what the store keeps of it after its retirement."""
+        with self.database.read() as db:
+            return all(db.execute(
+                "SELECT 1 FROM text_analysis_intents WHERE contribution_id=? AND creator_account_id=? "
+                "AND enrollment_id IS NOT NULL", (contribution, account_id)).fetchone()
+                for contribution in contributions)
 
     def get(self, creator_account_id: str, operation_id: str) -> ManagedDeletionOperation | None:
         with self.database.transaction() as connection:

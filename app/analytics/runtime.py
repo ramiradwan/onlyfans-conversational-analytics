@@ -317,6 +317,21 @@ def reconcile_findings_erasure(
         )
 
 
+def findings_erasure_places(accounts):
+    """Read where each account's erasure stands in the store, for the pacing of the deletion worker."""
+    from app.analytics.nlp_erasure import erasure_place
+
+    with _RUNTIME_LOCK:
+        configuration = _DEFAULT_CONFIGURATION
+    if configuration is None or configuration.backend == "memory":
+        return dict.fromkeys(accounts)
+    with analytics_runtime().pipeline.projections.lifecycle_store() as store:
+        if store is None:
+            return dict.fromkeys(accounts)
+        with store.database.read_snapshot() as db:
+            return {account: erasure_place(db, account) for account in accounts}
+
+
 def projection_scheduler(
     source: CanonicalReadModelSource | None = None,
 ) -> InProcessProjectionScheduler:
