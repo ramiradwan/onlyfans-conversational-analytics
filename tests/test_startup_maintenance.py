@@ -939,3 +939,552 @@ def test_retained_admission_is_consumed_once(tmp_path, monkeypatch):
         events.clear()
         ProjectionsDatabase.open_with_validated_read(path, lambda c: events.append((path, "reader")))
     assert events == _pair(path) + [(path, "reader")]
+
+
+def _writer(root):
+    from app.core.startup_maintenance import WRITER_LOCK_FILENAME
+    from app.persistence.migrations import InstallationMigrationLock
+
+    return InstallationMigrationLock(root / WRITER_LOCK_FILENAME)
+
+
+def _recorded(root, close=False):
+    """Begin a session as a packaged start does. Return what its record admits."""
+    from app.persistence import upgrade_lifecycle
+
+    with _writer(root) as lock:
+        recorded = upgrade_lifecycle._begin_session(root, "synthetic", lock)
+        if close:
+            upgrade_lifecycle.record_normal_close(root)
+    return recorded
+
+
+def _closed_stores(root):
+    stores = _retained_stores()
+    paths = [root / store.filename for store in stores]
+    for store, path in zip(stores, paths):
+        _owner(store)(path)
+    _recorded(root, close=True)
+    return stores, paths
+
+
+def _start(root, stores, paths, release="synthetic", close=False):
+    """Admit every store as one packaged start does, then open each owner."""
+    from app.persistence.migrations import startup_migration_supervision
+    from app.persistence.upgrade_lifecycle import maintain_existing_stores, record_normal_close
+
+    checks = {}
+    history = tuple(path for path in paths if path.name != "auth.sqlite3")
+    with _writer(root) as lock, startup_migration_supervision(lambda: False, retained_history=history):
+        assert not maintain_existing_stores(root, stores, release_id=release, deferred_checks=checks,
+                                            writer_lock=lock)
+        for store, path in zip(stores, paths):
+            if path.name in checks:
+                checks[path.name]()
+            _owner(store)(path)
+        if close:
+            record_normal_close(root)
+
+
+def _sign_in_checks(path):
+    # POSIX authentication opens cannot reuse a raw file digest under SQLite locks.
+    return _pair(path) * (1 if os.name == "nt" else 2)
+
+
+def _write(path, store, *statements):
+    from contextlib import closing
+    from app.persistence.database import LocalSQLite
+
+    with closing(LocalSQLite(path, key_scope=store.key_scope).connect()) as connection:
+        for statement in statements:
+            connection.execute(statement)
+
+
+_ORPHAN = ("PRAGMA foreign_keys=OFF", "CREATE TABLE probe_parent(id INTEGER PRIMARY KEY)",
+           "CREATE TABLE probe_child(id INTEGER REFERENCES probe_parent)", "INSERT INTO probe_child VALUES(1)")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Authentication reuses one validation on Windows only")
+def test_start_after_normal_close_skips_history_checks(tmp_path, monkeypatch):
+    from app.persistence.upgrade_lifecycle import NORMAL_CLOSE_FILENAME
+
+    stores, paths = _closed_stores(tmp_path)
+    assert (tmp_path / NORMAL_CLOSE_FILENAME).is_file()
+    assert not list(tmp_path.glob("*-wal"))
+    statements = _trace_checks(monkeypatch)
+    _start(tmp_path, stores, paths)
+    assert statements == _pair(paths[0])
+    # The record stays on disk and names a session that is over: the next start checks every store.
+    assert (tmp_path / NORMAL_CLOSE_FILENAME).is_file()
+    statements.clear()
+    _start(tmp_path, stores, paths, close=True)
+    assert sorted(statements) == sorted(pair for path in paths for pair in _pair(path))
+    # A normal close after such a start gives the skip again.
+    statements.clear()
+    _start(tmp_path, stores, paths)
+    assert statements == _pair(paths[0])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="An open file refuses replacement on Windows only")
+@pytest.mark.parametrize("between", ["crash", "record_held", "record_restored", "direct_owner"])
+def test_record_counts_for_one_start_whatever_happens_to_its_file(tmp_path, monkeypatch, between):
+    from app.persistence import upgrade_lifecycle
+
+    stores, paths = _closed_stores(tmp_path)
+    record = tmp_path / upgrade_lifecycle.NORMAL_CLOSE_FILENAME
+    first = record.read_bytes()
+    if between == "record_held":
+        # The session between cannot replace the record another program holds open.
+        with open(record, "rb"), pytest.raises(OSError):
+            _start(tmp_path, stores, paths, close=True)
+    elif between == "direct_owner":
+        # A start that does not hold the writer lock neither uses, writes nor ends the record.
+        assert not upgrade_lifecycle.maintain_existing_stores(tmp_path, stores, release_id="synthetic")
+        for store, path in zip(stores, paths):
+            _owner(store)(path)
+        upgrade_lifecycle.record_normal_close(tmp_path)
+    else:
+        # The session between ends without a record.
+        _start(tmp_path, stores, paths)
+    if between == "record_restored":
+        # A normal close replaces the record, and a power loss brings the older file back.
+        _start(tmp_path, stores, paths, close=True)
+        assert record.read_bytes() != first
+        record.write_bytes(first)
+    assert record.read_bytes() == first
+    statements = _trace_checks(monkeypatch)
+    _start(tmp_path, stores, paths)
+    history = [] if between == "direct_owner" else [pair for path in paths[1:] for pair in _pair(path)]
+    assert sorted(statements) == sorted(_pair(paths[0]) + history)
+
+
+@pytest.mark.parametrize("change", ["no_record", "journal", "written", "replaced", "unreadable_record", "update"])
+def test_start_checks_a_history_store_that_is_not_as_recorded(tmp_path, monkeypatch, change):
+    from app.persistence.private_files import apply_private_file_security
+    from app.persistence.upgrade_lifecycle import NORMAL_CLOSE_FILENAME
+
+    stores, paths = _closed_stores(tmp_path)
+    changed = paths[1:]
+    if change == "no_record":
+        (tmp_path / NORMAL_CLOSE_FILENAME).unlink()
+    elif change == "unreadable_record":
+        (tmp_path / NORMAL_CLOSE_FILENAME).write_bytes(b"not a record")
+    elif change == "journal":
+        changed = paths[2:3]
+        _crash_with_wal(changed[0], stores[2], broken=False)
+        assert changed[0].with_name(changed[0].name + "-wal").stat().st_size
+    elif change == "written":
+        changed = paths[3:]
+        _write(changed[0], stores[3], "CREATE TABLE written_while_closed(id INTEGER PRIMARY KEY)")
+        assert not changed[0].with_name(changed[0].name + "-wal").exists()
+    elif change != "update":
+        changed = paths[1:2]
+        copy = tmp_path / "copy"
+        shutil.copy2(changed[0], copy)
+        apply_private_file_security(copy)
+        before = changed[0].stat()
+        copy.replace(changed[0])
+        after = changed[0].stat()
+        assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    statements = _trace_checks(monkeypatch)
+    # Another release with the same schemas is an update without a migration.
+    _start(tmp_path, stores, paths, release="another release" if change == "update" else "synthetic")
+    assert sorted(statements) == sorted(_sign_in_checks(paths[0]) + [pair for path in changed for pair in _pair(path)])
+
+
+@pytest.mark.parametrize("index", [1, 2, 3], ids=["canonical", "inbox", "analytics"])
+def test_start_refuses_a_broken_store_changed_after_its_record(tmp_path, index):
+    from app.persistence.migrations import MigrationIntegrityError
+
+    stores, paths = _closed_stores(tmp_path)
+    _write(paths[index], stores[index], *_ORPHAN)
+    with pytest.raises(MigrationIntegrityError, match="foreign-key"):
+        _start(tmp_path, stores[index:index + 1], paths[index:index + 1])
+
+
+def test_start_with_pending_migration_ignores_the_record(tmp_path, monkeypatch):
+    from app.persistence.database import CanonicalSQLite
+    from app.persistence.migrations import MigrationRunner
+    from app.persistence.upgrade_lifecycle import NORMAL_CLOSE_FILENAME, UpgradeStore, maintain_existing_stores
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    store = UpgradeStore("canonical.sqlite3", "canonical", catalog)
+    path = tmp_path / store.filename
+    (catalog / "0001_initial.sql").write_bytes(b"CREATE TABLE initial(id INTEGER PRIMARY KEY);")
+    MigrationRunner(CanonicalSQLite(path), migrations_dir=catalog).run()
+    _recorded(tmp_path, close=True)
+    assert (tmp_path / NORMAL_CLOSE_FILENAME).is_file()
+    (catalog / "0002_second.sql").write_bytes(b"CREATE TABLE second(id INTEGER PRIMARY KEY);")
+    statements = _trace_checks(monkeypatch)
+    checks = {}
+    with _writer(tmp_path) as lock:
+        assert maintain_existing_stores(tmp_path, (store,), release_id="synthetic", deferred_checks=checks,
+                                        writer_lock=lock)
+    assert not checks and not _recorded(tmp_path)
+    # Whole-file checks at inspection, at the checkpoint, after the migration and at completion.
+    assert [event for event in statements if event[0] == path] == _pair(path) * 4
+
+
+@pytest.mark.parametrize("damage", ["read", "snapshot", "processing", "update_slot", "recovery"])
+def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
+    from app.persistence import sqlite_api
+    from app.persistence.database import ProcessingConnections, SQLiteFileChangedError
+
+    stores = _retained_stores()
+    paths = [tmp_path / store.filename for store in stores]
+    for store, path in zip(stores, paths):
+        _owner(store)(path)
+    damaged = 3 if damage == "recovery" else 2
+    if damage == "recovery":
+        from app.analytics.resilient_projection_store import (LazySQLiteAnalyticsProjectionStore,
+                                                              ProjectionStorageUnavailable)
+
+        store = LazySQLiteAnalyticsProjectionStore(paths[3], activation=None, canonical_identity_reader=lambda _: None)
+        store._startup_validation_required = False
+
+        def replaced():
+            raise SQLiteFileChangedError("synthetic")
+
+        monkeypatch.setattr(store, "_open_checked_store", replaced)
+        monkeypatch.setattr(store, "_quarantine_unlocked", lambda: None)
+        with pytest.raises(ProjectionStorageUnavailable):
+            store.ensure_ready()
+    elif damage == "update_slot":
+        database = _owner(stores[2])(paths[2])
+        error = sqlite_api.DatabaseError("synthetic")
+        error.sqlite_errorcode = 11
+        with database.update_connections():
+            with database.read():
+                pass
+            # The connection kept for the update reports the damage.
+            with pytest.raises(sqlite_api.DatabaseError), database.read():
+                raise error
+    else:
+        database = _owner(stores[2])(paths[2])
+        _damage(paths[2])
+        with pytest.raises(sqlite_api.DatabaseError):
+            if damage == "read":
+                with database.read() as connection:
+                    connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            elif damage == "snapshot":
+                with database.read_snapshot(existing_only=True):
+                    pass
+            else:
+                with ProcessingConnections(database) as connections, database.read(connections=connections):
+                    pass
+    _recorded(tmp_path, close=True)
+    assert sorted(_recorded(tmp_path)) == sorted(path.name for path in paths[1:] if path != paths[damaged])
+
+
+def _damage(path):
+    content = bytearray(path.read_bytes())
+    content[16:1024] = bytes(1008)
+    path.write_bytes(content)
+    journal = path.with_name(path.name + "-wal")
+    if journal.exists() and journal.stat().st_size > 32:
+        journal.write_bytes(journal.read_bytes()[:32] + bytes(journal.stat().st_size - 32))
+
+
+@pytest.mark.parametrize("reader", ["catch_up", "search", "fence", "fence_revoke", "question", "graph_session",
+                                    "graph_transaction", "graph_refresh", "graph_heartbeat"])
+def test_damage_on_a_directly_opened_connection_is_observed(tmp_path, reader):
+    from functools import partial
+    from app.persistence import database, sqlite_api
+    from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
+
+    path = tmp_path / "store.sqlite3"
+    if reader.startswith("graph"):
+        from app.analytics.sqlite_graph_store import GraphStoreError, SQLiteGraphGenerationWriter
+        from tests.test_sqlite_graph_store import SQLiteGraphHarness
+
+        harness = SQLiteGraphHarness(path)
+        writer = SQLiteGraphGenerationWriter(harness.database, generation_id=harness.begin_build(),
+                                             partition_key=harness.account_ref, owner=harness.owner, lease_seconds=30)
+
+        def transaction():
+            with writer._owned_transaction():
+                pass
+
+        def session():
+            with writer.lease_session():
+                pass
+
+        def heartbeat():
+            import threading
+            writer._heartbeat_worker(threading.Event(), threading.Event())
+            raise writer._heartbeat_error
+
+        read = {"graph_session": session, "graph_transaction": transaction, "graph_refresh": writer.refresh,
+                "graph_heartbeat": heartbeat}[reader]
+        expected = (sqlite_api.DatabaseError, GraphStoreError)
+    else:
+        store = (ProjectionsSQLite if reader in ("question", "search") else CanonicalSQLite)(
+            path, encryption_key=b"k" * 32)
+        with store.transaction() as connection:
+            connection.execute("CREATE TABLE records(value INTEGER)")
+        expected = sqlite_api.DatabaseError
+        if reader == "catch_up":
+            from app.persistence.history import ProjectionRepository
+
+            repository = ProjectionRepository.__new__(ProjectionRepository)
+            repository.canonical = SimpleNamespace(database=store)
+            read = partial(repository.catch_up, "account")
+        elif reader == "search":
+            from app.persistence.history import InboxSearch
+
+            owner = SimpleNamespace(database=store, _projection_authority=lambda *_, **__: (None, {}))
+            search = InboxSearch(owner, "account")
+            read = partial(search.page, "query", False, None, None)
+        elif reader == "question":
+            from app.analytics.question_connections import QuestionReadLease
+            from app.analytics.query_execution import QuestionBudget, QuestionLimits
+
+            pair = SimpleNamespace(analytics=None, analytics_database=store, poisoned=False, revoked=False)
+            lease = QuestionReadLease(pair, "analytics", QuestionBudget(QuestionLimits()))
+
+            def read():
+                with lease.read():
+                    pass
+        else:
+            from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+
+            repository = SQLiteProjectionActivationRepository(store)
+            if reader == "fence":
+                read = partial(repository.prepare_publication_epoch_fence, "epoch", "owner", "digest")
+            else:
+                # The kept connection reports the damage, as a page it reads after the fence opened would.
+                def execute(*_):
+                    error = sqlite_api.DatabaseError("synthetic")
+                    error.sqlite_errorcode = 11
+                    raise error
+
+                repository._publication_fences["epoch"] = SimpleNamespace(
+                    scheduler_owner_id="owner", capability_digest="digest", revoked=False, lock=nullcontext(),
+                    connection=SimpleNamespace(execute=execute, rollback=lambda: None))
+                read = partial(repository.revoke_publication_epoch, "epoch", "owner", "digest")
+    database.mark_sound(path)
+    _damage(path)
+    with pytest.raises(expected):
+        read()
+    assert path not in database._SOUND
+
+
+@pytest.mark.parametrize("code,withdrawn", [(10, True), (266, True), (11, True), (26, True), (5, False), (13, False)])
+def test_damage_codes_include_input_output_errors(tmp_path, code, withdrawn):
+    from app.persistence import database, sqlite_api
+
+    path = tmp_path / "store.sqlite3"
+    database.mark_sound(path)
+    error = sqlite_api.OperationalError("synthetic")
+    error.sqlite_errorcode = code
+    with pytest.raises(RuntimeError):
+        with database.observe_damage(path):
+            try:
+                raise error
+            except sqlite_api.Error as cause:
+                raise RuntimeError("wrapped") from cause
+    assert (path not in database._SOUND) == withdrawn
+
+
+def test_record_omits_unvalidated_and_open_stores(tmp_path):
+    from app.persistence.database import LocalSQLite
+
+    stores = _retained_stores()
+    paths = [tmp_path / store.filename for store in stores]
+    for store, path in zip(stores[:3], paths[:3]):
+        _owner(store)(path)
+    # No migration runner validated this file in the process.
+    _write(paths[3], stores[3], "CREATE TABLE unvalidated(id INTEGER PRIMARY KEY)")
+    held = LocalSQLite(paths[2], key_scope=stores[2].key_scope).connect()
+    try:
+        _recorded(tmp_path, close=True)
+    finally:
+        held.close()
+    assert list(_recorded(tmp_path)) == [paths[1].name]
+
+
+def test_record_is_protected_and_never_admits_the_sign_in_store(tmp_path, monkeypatch):
+    from app.persistence import upgrade_lifecycle
+    from app.persistence.migrations import retained_files
+    from app.persistence.private_files import private_file_identity
+
+    stores, paths = _closed_stores(tmp_path)
+    record = tmp_path / upgrade_lifecycle.NORMAL_CLOSE_FILENAME
+    private_file_identity(record, repair_permissions=False)
+    assert b"sqlite3" not in record.read_bytes() and b"stores" not in record.read_bytes()
+    value = upgrade_lifecycle._read_protected(record)
+    assert sorted(value["stores"]) == sorted(path.name for path in paths[1:])
+    value["stores"]["auth.sqlite3"] = list(retained_files(paths[0])[0])
+    upgrade_lifecycle._atomic_protected(record, value)
+    statements = _trace_checks(monkeypatch)
+    _start(tmp_path, stores, paths)
+    assert statements == _sign_in_checks(paths[0])
+
+
+def test_error_in_a_skipped_inspection_makes_the_repeat_check_the_whole_file(tmp_path, monkeypatch):
+    from app.persistence import sqlite_api, upgrade_lifecycle
+    from app.persistence.migrations import startup_migration_supervision
+
+    stores, paths = _closed_stores(tmp_path)
+    statements = _trace_checks(monkeypatch)
+    inspect, failed = upgrade_lifecycle.inspect_existing_stores, []
+
+    def failing(root, inspected, **options):
+        if options.get("retained_start") and inspected[0].filename == paths[3].name and not failed:
+            failed.append(options["lineage_only"])
+            raise sqlite_api.OperationalError("disk I/O error")
+        return inspect(root, inspected, **options)
+
+    monkeypatch.setattr(upgrade_lifecycle, "inspect_existing_stores", failing)
+    checks = {}
+    with _writer(tmp_path) as lock, startup_migration_supervision(lambda: False, retained_history=tuple(paths[1:])):
+        assert not upgrade_lifecycle.maintain_existing_stores(tmp_path, stores, release_id="synthetic",
+                                                             deferred_checks=checks, writer_lock=lock)
+        with pytest.raises(sqlite_api.OperationalError):
+            checks[paths[3].name]()
+        checks[paths[3].name]()
+    # The failed inspection was the short one. Its repeat no longer relies on the record.
+    assert failed == [True]
+    assert [event for event in statements if event[0] == paths[3]] == _pair(paths[3])
+
+
+def test_start_fails_before_any_inspection_when_the_session_cannot_be_synced(tmp_path, monkeypatch):
+    from app.persistence import upgrade_lifecycle
+
+    stores, paths = _closed_stores(tmp_path)
+    inspected = []
+    monkeypatch.setattr(upgrade_lifecycle, "inspect_existing_stores", lambda *a, **k: inspected.append(a))
+
+    def refused(descriptor):
+        raise OSError("synthetic")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", refused)
+        with pytest.raises(OSError, match="synthetic"):
+            _start(tmp_path, stores, paths)
+    assert not inspected
+    monkeypatch.undo()
+    # The record of the earlier close no longer names the session in the lock file.
+    statements = _trace_checks(monkeypatch)
+    _start(tmp_path, stores, paths)
+    assert sorted(statements) == sorted(_sign_in_checks(paths[0]) + [pair for path in paths[1:] for pair in _pair(path)])
+
+
+def test_session_is_durable_before_the_first_store_is_inspected(tmp_path, monkeypatch):
+    from app.persistence import upgrade_lifecycle
+
+    def session():
+        with open(_writer(tmp_path).path, "rb") as handle:
+            handle.seek(1)
+            return handle.read()
+
+    stores, paths = _closed_stores(tmp_path)
+    before, seen, synced = session(), [], []
+    inspect, sync = upgrade_lifecycle.inspect_existing_stores, os.fsync
+    monkeypatch.setattr(os, "fsync", lambda descriptor: (synced.append(session()), sync(descriptor))[1])
+
+    def observed(*arguments, **options):
+        seen.append((session(), list(synced)))
+        return inspect(*arguments, **options)
+
+    monkeypatch.setattr(upgrade_lifecycle, "inspect_existing_stores", observed)
+    _start(tmp_path, stores, paths)
+    assert len(before) == 32 and seen[0][0] != before and len(seen[0][0]) == 32
+    # The new session was written and synced before the first inspection.
+    assert seen[0][0] in seen[0][1] and {state for state, _ in seen} == {session()}
+
+
+@pytest.mark.parametrize("drained", [False, True])
+def test_packaged_entry_records_only_a_drained_shutdown(tmp_path, monkeypatch, drained):
+    from app.core import bootstrap_status, process_lifetime, startup_maintenance
+    from app.onboarding import timing
+    from app.persistence import migrations
+    from app.persistence.upgrade_lifecycle import NORMAL_CLOSE_FILENAME
+
+    stores = _retained_stores()
+    paths = [tmp_path / store.filename for store in stores]
+    for store, path in zip(stores, paths):
+        _owner(store)(path)
+    state = startup_maintenance.RetainedState(tmp_path, "configured", tuple(path.name for path in paths))
+    status = SimpleNamespace(cancelled=lambda: False, maintenance_phase=lambda phase: None,
+                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None)
+    monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda _: nullcontext(status))
+    monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)
+    monkeypatch.setattr(startup_maintenance, "_validate_configuration", lambda root: None)
+    monkeypatch.setattr(timing, "record_to", lambda _: None)
+    monkeypatch.setattr(packaged_entry, "uvicorn_loop", lambda: "asyncio")
+    app = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(packaged_entry, "select_brain_application", lambda **kwargs: app)
+    statements = _trace_checks(monkeypatch)
+
+    def server(configuration, served):
+        def serve():
+            with migrations.startup_migration_supervision(lambda: False, retained_history=tuple(paths[1:])):
+                for store, path in zip(stores, paths):
+                    if path != paths[0]:
+                        app.state.retained_history_checks[path.name]()
+                    _owner(store)(path)
+            configuration.app.drained = drained
+        return SimpleNamespace(run=serve)
+
+    monkeypatch.setattr(packaged_entry, "supervised_server", server)
+    # Each process holds the writer lock that carries its session.
+    with _writer(tmp_path) as lock:
+        monkeypatch.setattr(startup_maintenance, "_held_lease", lock)
+        assert packaged_entry.run_brain() == 0
+    assert (tmp_path / NORMAL_CLOSE_FILENAME).is_file() == drained
+    statements.clear()
+    with _writer(tmp_path) as lock:
+        monkeypatch.setattr(startup_maintenance, "_held_lease", lock)
+        assert packaged_entry.run_brain() == 0
+    history = [event for event in statements if event[0] != paths[0]]
+    assert sorted(history) == sorted([] if drained else [pair for path in paths[1:] for pair in _pair(path)])
+
+
+@pytest.mark.parametrize("index", [1, 2, 3], ids=["canonical", "inbox", "analytics"])
+def test_whole_file_check_refuses_an_older_authentic_page(tmp_path, index):
+    from app.persistence import sqlite_api
+    from app.persistence.migrations import MigrationIntegrityError
+
+    store = _retained_stores()[index]
+    path = tmp_path / store.filename
+    _owner(store)(path)
+    _write(path, store, "CREATE TABLE probe(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+           "CREATE INDEX probe_value ON probe(value)",
+           "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) "
+           "INSERT INTO probe SELECT i, printf('%06d', i * 7919 % 100003) || hex(zeroblob(40)) FROM n")
+    older = path.read_bytes()
+    _write(path, store, "DELETE FROM probe WHERE id % 3 = 0",
+           "UPDATE probe SET value = substr(value, 4, 3) || substr(value, 1, 3) || substr(value, 7) WHERE id % 3 = 1")
+    newer = bytearray(path.read_bytes())
+    size = 4096
+    stale = [offset for offset in range(size, min(len(older), len(newer)), size)
+             if older[offset:offset + size] != newer[offset:offset + size]]
+    assert len(stale) > 20
+    offset = stale[len(stale) // 2]
+    newer[offset:offset + size] = older[offset:offset + size]
+    path.write_bytes(newer)
+    with pytest.raises((MigrationIntegrityError, sqlite_api.DatabaseError)):
+        _gate(tmp_path, store)
+
+
+@pytest.mark.parametrize("index", range(4), ids=["auth", "canonical", "inbox", "analytics"])
+def test_read_only_inspection_does_not_evaluate_check_constraints(tmp_path, index):
+    from app.persistence.migrations import MigrationIntegrityError, startup_migration_supervision
+
+    store = _retained_stores()[index]
+    path = tmp_path / store.filename
+    _owner(store)(path)
+    _write(path, store, "CREATE TABLE probe(value INTEGER CHECK (value > 0))",
+           "PRAGMA ignore_check_constraints=ON", "INSERT INTO probe VALUES (0)")
+    with pytest.raises(MigrationIntegrityError, match="integrity"):
+        _owner(store)(path)
+    with startup_migration_supervision(lambda: False, retained_history=(path,) if index else ()):
+        _gate(tmp_path, store)
+        if index or os.name == "nt":  # A POSIX sign-in open checks the file again.
+            _owner(store)(path)
+    _write(path, store, "DELETE FROM probe", *_ORPHAN)
+    with pytest.raises(MigrationIntegrityError, match="foreign-key"):
+        _gate(tmp_path, store)

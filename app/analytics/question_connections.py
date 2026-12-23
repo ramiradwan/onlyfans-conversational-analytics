@@ -7,7 +7,7 @@ from weakref import WeakSet, ref
 
 from app.analytics.errors import ProjectionBackpressure, ProjectionUnavailable
 from app.persistence import sqlite_api
-from app.persistence.database import SQLiteConfigurationError, SQLiteFileChangedError
+from app.persistence.database import SQLiteConfigurationError, SQLiteFileChangedError, observing_damage_within
 
 
 def _read_authorizer(action, first, second, _database, _trigger):
@@ -257,6 +257,7 @@ class QuestionReadLease:
         self._observation = files[0]
         return files[0]
 
+    @observing_damage_within(lambda self: self.database)
     @contextmanager
     def read(self):
         self._check(reading=False)

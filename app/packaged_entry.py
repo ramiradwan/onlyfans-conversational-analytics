@@ -252,6 +252,13 @@ def run_brain() -> int:
             if stopped.is_set():
                 server.should_exit = True
             server.run()
+            if observed_application.drained:
+                from app.persistence.upgrade_lifecycle import record_normal_close
+                try:
+                    record_normal_close(state.root)
+                except Exception:
+                    # Without a record the next start runs the whole-file checks.
+                    pass
             if status.phase == "ready-to-check-listener":
                 status.shutdown_complete(observed_application.drained)
     return 75 if (state.mode != "configured" and application.state.completion_requested

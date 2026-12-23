@@ -711,10 +711,14 @@ def test_final_publication_refuses_replaced_physical_file(lazy_ready, monkeypatc
         observed=original()
         return observed if len(seen)==1 else ((-1,-1), *observed[1:])
     monkeypatch.setattr(store.database,'_observe_private_files',changed)
+    from app.persistence import database
+    assert store.path in database._SOUND
     result=ready.client.post('/api/v1/insights/questions',json=plan())
     assert result.status_code==503 and 'rows' not in result.json()
     assert not ready.resources.evidence._entries
     assert store._needs_recovery
+    # A store that needs recovery gets no normal-close record.
+    assert store.path not in database._SOUND
 
 
 

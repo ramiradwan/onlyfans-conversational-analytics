@@ -18,7 +18,8 @@ from uuid import uuid4
 from app.core.bootstrap_status import poll_without_progress
 from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import LocalSQLite, ProjectionsSQLite, _checked_capacity_rows, _checked_durable_capacity
+from app.persistence.database import (LocalSQLite, ProjectionsSQLite, _checked_capacity_rows,
+                                      _checked_durable_capacity, mark_sound)
 from app.persistence.managed_recovery import prune_managed_recovery_files
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -399,6 +400,7 @@ class MigrationRunner:
                             self._validate_database(connection)
                     finally:
                         connection.rollback()
+                mark_sound(self.database.path)
                 return completed
 
     @classmethod
@@ -464,6 +466,7 @@ class MigrationRunner:
                     if not validated:
                         self._validate_database(connection)
                     self._require_startup_snapshot(connection, identity)
+                    mark_sound(self.database.path)
                     rejected = False
 
                     def authorize(action, *_details):

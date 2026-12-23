@@ -1070,9 +1070,26 @@ impl Drop for Brain {
     }
 }
 
+/// Windows ends processes in descending level order, and a child starts at 0x280.
+pub const SESSION_END_LEVEL: u32 = 0x300;
+
+/// Receive a Windows session end before the service this process supervises.
+pub fn end_session_before_children() -> bool {
+    unsafe { SetProcessShutdownParameters(SESSION_END_LEVEL, 0) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_end_reaches_this_process_before_a_default_level_child() {
+        let (mut level, mut flags) = (0, 0);
+        assert!(end_session_before_children());
+        assert!(unsafe { GetProcessShutdownParameters(&mut level, &mut flags) } != 0);
+        assert_eq!((level, flags), (SESSION_END_LEVEL, 0));
+        assert!((0x281..=0x3ff).contains(&level));
+    }
+
     #[test]
     fn servicing_diagnostics_refuse_dynamic_values_and_are_bounded() {
         assert!(servicing_marker("windows_stage_failed").is_some());

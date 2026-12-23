@@ -216,8 +216,12 @@ def admit_retained_schemas(state: RetainedState, *,
                         raise ValueError("release manifest invalid")
                     release_coordinate = {"kind": "legacy", "version": value.get("version"),
                                           "identity": {"product": "brain-bridge/v1"}}
+        with _lease_guard:
+            writer_lock = _held_lease
+        if writer_lock is not None and writer_lock.path != state.root / WRITER_LOCK_FILENAME:
+            writer_lock = None
         maintain_existing_stores(state.root, stores, release_id=release_id,
-                                 release_coordinate=release_coordinate,
+                                 release_coordinate=release_coordinate, writer_lock=writer_lock,
                                  should_cancel=should_cancel, on_phase=on_phase,
                                  **({"deferred_checks": deferred_checks}
                                     if deferred_checks is not None and state.mode == "configured" else {}))
