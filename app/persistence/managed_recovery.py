@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from app.persistence.private_files import PrivateFileSecurityError, reject_path_aliases
 from app.persistence.retention import MANAGED_RECOVERY_MAX_DAYS
 
 _MIGRATION_BACKUP_TIME = re.compile(r"\.(?P<stamp>\d{8}T\d{12}Z)-[0-9a-f]{8}\.bak$")
@@ -49,6 +51,28 @@ def managed_recovery_is_current(
     if created_at is None:
         return False
     return created_at >= _aware(now) - timedelta(days=max_age_days)
+
+
+def prune_unfinished_migration_backups(directory: Path, store_name: str) -> None:
+    """Remove a store's unpublished backups during exclusively owned startup."""
+    pattern = re.compile(
+        rf"{re.escape(store_name)}\.schema-v(?:0|[1-9][0-9]*)-to-v[1-9][0-9]*\."
+        r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}\.bak\.tmp(?:-wal|-shm|-journal)?"
+    )
+    try:
+        entries = list(reject_path_aliases(directory).iterdir())
+    except (OSError, PrivateFileSecurityError):
+        return
+    for path in entries:
+        if not pattern.fullmatch(path.name):
+            continue
+        try:
+            metadata = path.lstat()
+            if (stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+                    and not getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                path.unlink()
+        except OSError:
+            continue
 
 
 def prune_managed_recovery_files(

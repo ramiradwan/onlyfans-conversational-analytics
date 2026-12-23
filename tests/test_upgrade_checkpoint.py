@@ -5,13 +5,16 @@ from contextlib import closing
 from pathlib import Path
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
-from app.persistence.database import LocalSQLite, open_encrypted_sqlite
-from app.persistence.migrations import MigrationRunner, MigrationCancelled
+from app.core import startup_maintenance as startup
+from app.persistence.database import AuthSQLite, CanonicalSQLite, LocalSQLite, open_encrypted_sqlite
+from app.persistence.migrations import InstallationMigrationLock, MigrationLockError, MigrationRunner, MigrationCancelled
 from app.persistence.private_files import apply_private_file_security
 from app.persistence import upgrade_lifecycle as upgrade
 from app.security.local_data_key import database_key
@@ -50,6 +53,168 @@ def value(root, store, *, snapshot=False):
     with closing(open_encrypted_sqlite(path, key, read_only=True,
                                       immutable=not path.with_name(path.name + "-wal").exists())) as connection:
         return connection.execute("SELECT value FROM retained").fetchone()[0]
+
+
+def _restart(root, monkeypatch):
+    with InstallationMigrationLock(root / startup.WRITER_LOCK_FILENAME, timeout_seconds=3) as lease:
+        with monkeypatch.context() as patch:
+            patch.setattr(startup, "_held_lease", lease)
+            databases = tuple(path.name for path in root.glob("*.sqlite3"))
+            startup.admit_retained_schemas(startup.RetainedState(root, "provisioning", databases))
+
+
+def _unfinished_backup(directory, store_name):
+    return directory / f"{store_name}.schema-v1-to-v2.20260831T120000000000Z-deadbeef.bak.tmp"
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["current", "pending"])
+def test_restart_removes_interrupted_migration_backup(tmp_path, monkeypatch, pending):
+    root = tmp_path / "retained"
+    catalog = REPOSITORY / "app" / "persistence" / "sql"
+    alternate = tmp_path / "alternate-catalog"
+    alternate.mkdir()
+    sources = sorted(catalog.glob("*.sql"))
+    for path in sources[:-1] if pending else sources:
+        shutil.copyfile(path, alternate / path.name)
+    if not pending:
+        version = int(sources[-1].name.split("_", 1)[0]) + 1
+        (alternate / f"{version:04}_backup_fixture.sql").write_text("SELECT 1;", encoding="utf-8")
+    database = CanonicalSQLite(root / "canonical.sqlite3")
+    runner = MigrationRunner(database, migrations_dir=alternate if pending else catalog)
+    runner.run()
+    finished = runner.last_backup_path
+    assert finished is not None
+    with database.transaction() as connection:
+        # Fill more than one SQLite backup step so the child pauses mid-copy.
+        connection.execute("CREATE TABLE backup_payload (data BLOB)")
+        connection.execute("INSERT INTO backup_payload VALUES (zeroblob(6 * 1024 * 1024))")
+
+    script = """
+import sys
+from pathlib import Path
+from threading import Event
+from app.core.startup_maintenance import WRITER_LOCK_FILENAME
+from app.persistence.database import CanonicalSQLite
+from app.persistence.migrations import InstallationMigrationLock, MigrationRunner
+
+root, catalog = map(Path, sys.argv[1:])
+
+def pause_copy():
+    if any((root / 'backups').glob('*.bak.tmp-journal')):
+        (root / 'copy-started').touch()
+        Event().wait()
+    return False
+
+with InstallationMigrationLock(root / WRITER_LOCK_FILENAME):
+    MigrationRunner(CanonicalSQLite(root / 'canonical.sqlite3'), migrations_dir=catalog,
+                    should_cancel=pause_copy).run()
+"""
+    ready = root / "copy-started"
+    with subprocess.Popen([sys.executable, "-B", "-c", script, str(root), str(catalog if pending else alternate)],
+                          cwd=REPOSITORY) as child:
+        try:
+            deadline = time.monotonic() + 60
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), f"child did not reach the backup write (exit {child.poll()})"
+            [temporary] = runner.backups_dir.glob("*.bak.tmp")
+            journal = temporary.with_name(temporary.name + "-journal")
+            assert journal.is_file()
+            with pytest.raises(MigrationLockError), InstallationMigrationLock(root / startup.WRITER_LOCK_FILENAME):
+                pytest.fail("a second start acquired the live writer's lease")
+        finally:
+            child.kill()
+            child.wait(timeout=30)
+
+    assert temporary.is_file() and journal.is_file()
+    sidecars = [temporary.with_name(temporary.name + suffix) for suffix in ("-wal", "-shm")]
+    for sidecar in sidecars:
+        sidecar.touch()
+    if pending:
+        finished.unlink()
+
+    _restart(root, monkeypatch)
+    assert not any(path.exists() for path in (temporary, journal, *sidecars))
+    [published] = runner.backups_dir.iterdir()
+    if pending:
+        assert published.suffix == ".bak" and published != finished
+    else:
+        assert published == finished
+    with database.read() as connection:
+        assert not MigrationRunner.inspect(connection, migrations_dir=catalog).pending_versions
+
+
+def test_start_removes_unfinished_backup_of_current_auth_store(tmp_path, monkeypatch):
+    auth = AuthSQLite(tmp_path / "auth.sqlite3")
+    runner = MigrationRunner(auth, migrations_dir=REPOSITORY / "app" / "persistence" / "auth_sql")
+    runner.run()
+    temporary = _unfinished_backup(runner.backups_dir, auth.path.name)
+    temporary.touch()
+
+    _restart(tmp_path, monkeypatch)
+    assert not temporary.exists()
+
+
+def test_space_check_follows_unfinished_backup_removal(tmp_path, monkeypatch):
+    stores = catalogs(tmp_path)
+    root = tmp_path / "retained"
+    seed(root, stores)
+    temporary = _unfinished_backup(root / "backups", stores[0].filename)
+    temporary.touch()
+    monkeypatch.setattr(upgrade, "_available_disk_bytes", lambda _: 0 if temporary.exists() else 1 << 40)
+
+    with InstallationMigrationLock(root / startup.WRITER_LOCK_FILENAME) as lease:
+        assert upgrade.maintain_existing_stores(root, stores, release_id="synthetic-B", writer_lock=lease)
+    assert not temporary.exists()
+
+
+def test_migration_backup_cleanup_preserves_other_entries(tmp_path, monkeypatch):
+    root = tmp_path / "projection-backups"
+    root.mkdir()
+    name = _unfinished_backup(root, "projections.sqlite3").name
+    similar = root / name.replace(".schema-v", ".schema-x", 1)
+    other_store = root / name.replace("projections.sqlite3", "auth.sqlite3", 1)
+    directory = root / (name + "-journal")
+    link = root / (name + "-wal")
+    stray_sidecar = root / (name + "-shm")
+    similar.touch()
+    other_store.touch()
+    directory.mkdir()
+    try:
+        link.symlink_to(similar)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        link.hardlink_to(similar)  # Windows can restrict symlink creation.
+    stray_sidecar.touch()
+
+    _restart(tmp_path, monkeypatch)
+    assert not stray_sidecar.exists()
+    assert similar.is_file() and other_store.is_file() and directory.is_dir()
+    assert link.samefile(similar)
+
+
+def test_migration_backup_cleanup_retries_after_unlink_failure(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    temporary = _unfinished_backup(root, "canonical.sqlite3")
+    sidecar = temporary.with_name(temporary.name + "-wal")
+    temporary.touch()
+    sidecar.touch()
+    unlink = Path.unlink
+
+    def deny_unlink(path: Path, *args, **kwargs):
+        if path == temporary:
+            raise PermissionError("test file is busy")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deny_unlink)
+        _restart(tmp_path, monkeypatch)
+    assert temporary.is_file()
+    assert not sidecar.exists()
+    _restart(tmp_path, monkeypatch)
+    assert not temporary.exists()
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])

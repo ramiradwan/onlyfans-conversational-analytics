@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from app.persistence.database import (AuthSQLite, CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache,
                                       open_encrypted_sqlite, sound_and_closed)
+from app.persistence.managed_recovery import prune_unfinished_migration_backups
 from app.persistence.migrations import (MigrationError, MigrationRunner, SchemaInspection, SchemaCompatibilityError,
                                        admit_history, cancellable_sql, copy_with_progress, retained_files,
                                        MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
@@ -562,6 +563,10 @@ def _verify_checkpoint(root: Path, cohort: Path, metadata: dict, stores, *,
             raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
 
 
+def _migration_backups_dir(root: Path, filename: str) -> Path:
+    return root / ("projection-backups" if filename == "projections.sqlite3" else "backups")
+
+
 def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
     for store in stores:
         if store.filename not in inspections or not inspections[store.filename].pending_versions:
@@ -573,9 +578,8 @@ def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
             encryption_key=database_key(root / store.filename, store.key_scope, create_if_missing=False))
         lock = {"auth.sqlite3": ".auth-migration.lock", "projections.sqlite3": ".projection-migration.lock"}.get(
             store.filename, ".bridge-installation-migration.lock")
-        backups = "projection-backups" if store.filename == "projections.sqlite3" else "backups"
         runner = store.runner(database, migrations_dir=store.catalog, lock_path=root / lock,
-                              backups_dir=root / backups, should_cancel=should_cancel)
+                              backups_dir=_migration_backups_dir(root, store.filename), should_cancel=should_cancel)
         try:
             runner.run()
         except MigrationError:
@@ -630,6 +634,8 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
         defer = False
         inspections = inspect_existing_stores(root, stores, should_cancel=should_cancel)
     _remove_journal_temporaries(root)
+    for store in stores:
+        prune_unfinished_migration_backups(_migration_backups_dir(root, store.filename), store.filename)
     root_id = hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
     catalogs = {s.filename: [(m.version, m.name, m.checksum) for m in load_migration_catalog(s.catalog)] for s in stores}
     legacy_target = _target(release_id, catalogs)
