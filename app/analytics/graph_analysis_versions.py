@@ -451,6 +451,7 @@ def _maintained_metrics(db, account, generation, seq, plan):
 
 def write_versions(writer, conversations, plan, check, stats):
     account, generation = writer.partition_key, writer.generation_id
+    check()
     with writer._owned_transaction() as db:
         parent = db.execute("""SELECT expected_active_generation_id FROM projection_generations
             WHERE generation_id=?""", (generation,)).fetchone()[0]
