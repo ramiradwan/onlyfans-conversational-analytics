@@ -7,9 +7,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
-
-import networkx as nx
+from typing import TYPE_CHECKING, Any, Callable
 
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.graph_store import GraphDeadlineExceeded, UnsupportedGraphAlgorithm
@@ -21,6 +19,10 @@ from app.models.analytics import (
     GraphEdge,
     GraphNode,
 )
+
+# Imported where a graph is analysed. The stores load this module for its parameter helpers.
+if TYPE_CHECKING:
+    import networkx as nx
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +116,8 @@ class BoundedNetworkXAlgorithms:
         cancellation_check: CancellationCheck | None = None,
         deadline: float | None = None,
     ) -> GraphCentralityResult:
+        import networkx as nx
+
         normalized = normalize_algorithm_parameters(algorithm, parameters)
         check = self._checker(cancellation_check, deadline)
         check()
@@ -165,6 +169,8 @@ class BoundedNetworkXAlgorithms:
         cancellation_check: CancellationCheck | None = None,
         deadline: float | None = None,
     ) -> GraphCommunityResult:
+        import networkx as nx
+
         normalized = normalize_algorithm_parameters(algorithm, parameters)
         check = self._checker(cancellation_check, deadline)
         check()
@@ -216,6 +222,8 @@ class BoundedNetworkXAlgorithms:
 
     @staticmethod
     def _graph(subgraph: BoundedSubgraph, check: Callable[[], None]) -> nx.MultiGraph:
+        import networkx as nx
+
         graph = nx.MultiGraph()
         for node in sorted(subgraph.nodes, key=lambda item: item.node_id):
             check()

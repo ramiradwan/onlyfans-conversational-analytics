@@ -258,7 +258,7 @@
     "manifest_sha256": "2bec6ab790fb310951850232cbd01d1e6f386971ca5ca0450895ffccd4449dc8",
     "consumer_pin_sha256": "fa733bb24d363452d45065e1b1865a96f1e381735eec0eddf18c637bca721914",
     "root_file_sha256": {
-      "loader.py": "df2d94f4a500545327bf022b83a38a9becb585fdb0d6f8a9ea73614f18a327bb",
+      "loader.py": "39d23b6989166ab541ba15899246f3930c6cc5645d970fcc422351bbfd0a56f3",
       "verify.py": "e954e65aba92ffb85619ada60fafbc0e68a7c0e80947da84f4a6b1d6580b708e"
     },
     "root_files": [

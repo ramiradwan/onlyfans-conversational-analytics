@@ -132,7 +132,7 @@ it('recovers automatically for each store and stops checking once both are ready
   expect(screen.queryByText(inbox)).toBeNull();
   expect(document.activeElement).toBe(focus);
   await advance(90000);
-  expect(checks).toEqual([0, 100, 350, 850, 1850]);
+  expect(checks).toEqual([0, 100, 350, 850, 1350]);
 });
 
 it('opens no WebSocket before inbox readiness and ignores a refused upgrade while starting', async () => {
@@ -202,7 +202,7 @@ it.each(['starting', 'missed', 'slow', 'stalled'])('serializes discovery through
   try {
     const cost = mode === 'slow' ? 750 : mode === 'stalled' ? 2000 : 0;
     const schedule = [0];
-    for (const gap of [100, 250, 500, 1000, ...Array(15).fill(2000)]) schedule.push(schedule.at(-1)! + cost + gap);
+    for (const gap of [100, 250, ...Array(98).fill(500), 10000]) schedule.push(schedule.at(-1)! + cost + gap);
     await advance(schedule.at(-1)! - 1);
     expect(checks).toEqual(schedule.slice(0, -1));
     readiness = async () => Response.json({ inbox: 'ready', analytics: 'ready' });

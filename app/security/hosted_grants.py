@@ -304,6 +304,12 @@ def hosted_stream_tls_context() -> ssl.SSLContext:
     return httpx.create_ssl_context(trust_env=False)
 
 
+@lru_cache(maxsize=1)
+def _hosted_json_tls_context() -> ssl.SSLContext:
+    """One verifying TLS context for hosted JSON requests, which also read SSL_CERT_FILE and SSL_CERT_DIR."""
+    return httpx.create_ssl_context()
+
+
 class HTTPXHostedTransport:
     """HTTPS transport for hosted JSON requests."""
 
@@ -319,14 +325,27 @@ class HTTPXHostedTransport:
         self._used_at = -math.inf
         self._warming = False
         self._warm_lock = Lock()
-        self._client = httpx.Client(
-            base_url=require_hosted_origin(base_url),
-            follow_redirects=False,
-            timeout=timeout_seconds,
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20,
-                                keepalive_expiry=keepalive_seconds),
-            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-        )
+        self._origin = require_hosted_origin(base_url)
+        self._client_lock = Lock()
+        self._client: httpx.Client | None = None
+        self._closed = False
+
+    def _open_client(self) -> httpx.Client:
+        """The connection pool, built at first use because its TLS context loads the CA bundle."""
+        with self._client_lock:
+            if self._client is None:
+                if self._closed:
+                    raise RuntimeError("Hosted transport is closed")
+                self._client = httpx.Client(
+                    base_url=self._origin,
+                    follow_redirects=False,
+                    timeout=self._timeout_seconds,
+                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20,
+                                        keepalive_expiry=self._keepalive_seconds),
+                    headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                    verify=_hosted_json_tls_context(),
+                )
+            return self._client
 
     def request(
         self,
@@ -339,8 +358,8 @@ class HTTPXHostedTransport:
         self._used_at = monotonic()
         trace = _HostedRequestTrace()
         try:
-            with self._client.stream(method, path, json=json_body,
-                                     extensions={"trace": trace}) as response:
+            with self._open_client().stream(method, path, json=json_body,
+                                            extensions={"trace": trace}) as response:
                 if monotonic() >= deadline:
                     raise HostedTransportFailure("Hosted response exceeded deadline", stage=HostedFailureStage.RESPONSE_TIMEOUT)
                 if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
@@ -380,8 +399,8 @@ class HTTPXHostedTransport:
     def _warm(self) -> None:
         try:
             self._used_at = monotonic()
-            with self._client.stream("GET", WARM_PATH, headers={"Accept": "*/*"},
-                                     extensions={"trace": _HostedRequestTrace()}) as response:
+            with self._open_client().stream("GET", WARM_PATH, headers={"Accept": "*/*"},
+                                            extensions={"trace": _HostedRequestTrace()}) as response:
                 size = 0
                 # Read the bounded answer so the connection returns to the pool.
                 for chunk in response.iter_raw():
@@ -395,7 +414,10 @@ class HTTPXHostedTransport:
                 self._warming = False
 
     def close(self) -> None:
-        self._client.close()
+        with self._client_lock:
+            self._closed = True
+            if self._client is not None:
+                self._client.close()
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,12 +4,15 @@ import base64
 import gzip
 import hashlib
 import json
+import ssl
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Any
 
 import httpx
@@ -19,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
+from app.security import hosted_grants
 from app.security.hosted_grants import (
     CLAIM_PROFILE,
     CREATOR_ASSOCIATION_PROFILE,
@@ -902,7 +906,7 @@ def test_concrete_transport_is_constructed_against_an_https_origin(
 ) -> None:
     transport = HTTPXHostedTransport(base_url)
     try:
-        client_base_url = transport._client.base_url
+        client_base_url = transport._open_client().base_url
     finally:
         transport.close()
 
@@ -934,6 +938,104 @@ def test_concrete_transport_refuses_a_base_url_that_is_not_a_bare_origin(
         HTTPXHostedTransport(base_url)
 
     assert "opaque-value" not in str(caught.value)
+
+
+def _count_tls_contexts(monkeypatch) -> list[ssl.SSLContext]:
+    built = []
+    create = ssl.create_default_context
+
+    def counted(*args, **kwargs):
+        built.append(create(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(ssl, "create_default_context", counted)
+    return built
+
+
+def test_hosted_transports_share_one_verifying_tls_context_built_at_first_use(monkeypatch) -> None:
+    built = _count_tls_contexts(monkeypatch)
+    transports = [HTTPXHostedTransport("https://control.example") for _ in range(3)]
+    try:
+        assert built == []
+        hosted_grants._hosted_json_tls_context.cache_clear()
+        used = [transport._open_client()._transport._pool._ssl_context for transport in transports]
+        assert len(built) == 1 and all(context is built[0] for context in used)
+        assert built[0].verify_mode is ssl.CERT_REQUIRED and built[0].check_hostname
+    finally:
+        for transport in transports:
+            transport.close()
+
+
+def test_a_hosted_transport_closed_before_its_first_request_builds_nothing_and_refuses(monkeypatch) -> None:
+    built = _count_tls_contexts(monkeypatch)
+    transport = HTTPXHostedTransport("https://control.example")
+    transport.close()
+    with pytest.raises(HostedGrantUnavailable):
+        transport.request("POST", "/v1/test", json_body={})
+    assert transport._client is None and built == []
+
+
+class _WatchedLock:
+    """The lock of a transport, and an event for the second thread that asks for it."""
+
+    def __init__(self, transport):
+        self.lock, self._asked, self.second = transport._client_lock, count(), Event()
+        transport._client_lock = self
+
+    def __enter__(self):
+        if next(self._asked):
+            self.second.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *error):
+        return self.lock.__exit__(*error)
+
+
+def test_two_threads_at_first_use_share_one_client(monkeypatch) -> None:
+    transport = HTTPXHostedTransport("https://control.example")
+    watched, context, builds = _WatchedLock(transport), hosted_grants._hosted_json_tls_context, count(1)
+
+    def build():
+        if next(builds) == 2:
+            watched.second.set()  # Two threads build at once, so neither has to wait for the lock.
+        assert watched.second.wait(10) and watched.lock.locked()
+        return context()
+
+    monkeypatch.setattr(hosted_grants, "_hosted_json_tls_context", build)
+    try:
+        with ThreadPoolExecutor(2) as threads:
+            first, second = threads.map(lambda _: transport._open_client(), range(2))
+        assert first is second is transport._client and next(builds) == 2
+    finally:
+        transport.close()
+
+
+@pytest.mark.parametrize("closed", ["during", "after"])
+def test_closing_a_hosted_transport_around_its_first_use_closes_the_client_and_refuses(monkeypatch, closed) -> None:
+    transport = HTTPXHostedTransport("https://control.example")
+    watched, context, finished = _WatchedLock(transport), hosted_grants._hosted_json_tls_context, Event()
+
+    def close():
+        transport.close()
+        finished.set()
+        watched.second.set()
+
+    closer = Thread(target=close)
+
+    def build():
+        if closed == "during":
+            closer.start()
+            assert watched.second.wait(10) and watched.lock.locked() and not finished.is_set()
+        return context()
+
+    monkeypatch.setattr(hosted_grants, "_hosted_json_tls_context", build)
+    client = transport._open_client()
+    if closed == "after":
+        closer.start()
+    closer.join(10)
+    assert finished.is_set() and client.is_closed and transport._client is client
+    with pytest.raises(HostedGrantUnavailable):
+        transport.request("POST", "/v1/test", json_body={})
 
 
 def _json_response(
@@ -1151,7 +1253,6 @@ class _CountingResponseStream(httpx.SyncByteStream):
 
 def _stream_transport(stream: _CountingResponseStream, *, encoding: str = "identity"):
     transport = HTTPXHostedTransport("https://control.example")
-    transport._client.close()
     transport._client = httpx.Client(
         base_url="https://control.example",
         transport=httpx.MockTransport(lambda request: httpx.Response(
@@ -1252,7 +1353,6 @@ def test_new_connection_and_tls_durations_are_recorded_without_request_details(m
                               stream=_CountingResponseStream([b"{}"]))
 
     transport = HTTPXHostedTransport("https://control.example")
-    transport._client.close()
     transport._client = httpx.Client(base_url="https://control.example", transport=httpx.MockTransport(handler))
     try:
         transport.request("POST", "/v1/test", json_body={})
@@ -1311,7 +1411,6 @@ def test_a_warm_up_opens_a_connection_with_one_bodiless_liveness_read_until_the_
         return httpx.Response(404, stream=_CountingResponseStream([b"{}"]))
 
     transport = HTTPXHostedTransport("https://control.example", keepalive_seconds=60.0)
-    transport._client.close()
     transport._client = httpx.Client(base_url="https://control.example", transport=httpx.MockTransport(handler))
     try:
         assert transport.warm() is True

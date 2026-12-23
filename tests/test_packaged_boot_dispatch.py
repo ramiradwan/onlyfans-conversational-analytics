@@ -5,11 +5,13 @@ from __future__ import annotations
 import builtins
 import ast
 import asyncio
+import gc
 import os
 import re
 import subprocess
 import sys
 import types
+from contextlib import nullcontext
 from unittest.mock import AsyncMock
 from pathlib import Path
 
@@ -258,6 +260,36 @@ def test_runtime_configuration_presence_selects_runtime_application(tmp_path, mo
     monkeypatch.setitem(sys.modules, "app.main", main_module)
 
     assert packaged_entry.select_brain_application(tmp_path) is sentinel
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_runtime_application_is_imported_without_garbage_collections(tmp_path, monkeypatch, enabled, fails) -> None:
+    (tmp_path / "runtime.env").touch()
+    sentinel, collecting = object(), []
+
+    class MainModule(types.ModuleType):
+        def __getattr__(self, name):
+            if name != "app":
+                raise AttributeError(name)
+            collecting.append(gc.isenabled())
+            if fails:
+                raise RuntimeError("import failed")
+            return sentinel
+
+    monkeypatch.setitem(sys.modules, "app.main", MainModule("app.main"))
+    before = gc.isenabled()
+    gc.unfreeze()
+    try:
+        gc.enable() if enabled else gc.disable()
+        with pytest.raises(RuntimeError, match="import failed") if fails else nullcontext():
+            assert packaged_entry.select_brain_application(tmp_path) is sentinel
+        assert collecting == [False]
+        assert gc.isenabled() is enabled
+        assert (gc.get_freeze_count() == 0) is fails
+    finally:
+        gc.enable() if before else gc.disable()
+        gc.unfreeze()
 
 
 _RUNNING_MUTEX_PROBE = """\

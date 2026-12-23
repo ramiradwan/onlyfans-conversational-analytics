@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from pathlib import Path
@@ -55,8 +56,17 @@ def select_brain_application(
 ):
     """Select the boot mode using only the runtime configuration file's presence."""
     if runtime_configuration_file(data_directory).exists():
-        from app.main import app
+        # What the import creates stays for the life of the process. Collections
+        # would only scan it, while it loads and again after the start.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            from app.main import app
 
+            gc.freeze()
+        finally:
+            if collecting:
+                gc.enable()
         return app
     from app.provisioning.app import create_provisioning_app
     from app.provisioning.claim_submission import hosted_transport, installation_proof_authority

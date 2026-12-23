@@ -148,3 +148,21 @@ async def test_retained_inbox_opens_before_analytics_import(monkeypatch):
     await main._start_durable_history(asyncio.Event())
     deletions.pending_accounts.assert_called_once()
     assert order == ["inbox", "analytics"]
+
+
+def test_analytics_runtime_does_not_load_the_graph_library():
+    program = """
+import sys
+import app.analytics.runtime
+assert 'app.analytics.networkx_adapter' in sys.modules
+assert 'networkx' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=Path(__file__).resolve().parents[1],
+        env=dict(os.environ, CANONICAL_PERSISTENCE_BACKEND="sqlite"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
