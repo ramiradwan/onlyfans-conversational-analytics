@@ -196,7 +196,7 @@ async def test_sign_in_proof_clients_share_one_long_lived_connection_pool(tmp_pa
     assert all(client.transport is shared for client in (
         ceremonies.decisions.client, ceremonies.authentication.client, ceremonies.authentication.waits,
         ceremonies.replacement_client))
-    assert shared._client._transport._pool._keepalive_expiry == SIGN_IN_KEEPALIVE_SECONDS == 60
+    assert shared._open_client()._transport._pool._keepalive_expiry == SIGN_IN_KEEPALIVE_SECONDS == 60
     await core.close()
     assert shared._client.is_closed
 

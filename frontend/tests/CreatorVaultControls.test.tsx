@@ -294,7 +294,7 @@ it.each(['history', 'stored messages', 'export'])('recovers the %s read after a 
     </ThemeProvider>);
     await act(() => vi.advanceTimersByTimeAsync(0));
     if (kind === 'export') fireEvent.click(screen.getByRole('button', { name: 'Download messages' }));
-    await act(() => vi.advanceTimersByTimeAsync(500));
+    await act(() => vi.advanceTimersByTimeAsync(50));
     expect(screen.getByText('Opening your inbox…').closest('[aria-live="polite"]')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(1000));

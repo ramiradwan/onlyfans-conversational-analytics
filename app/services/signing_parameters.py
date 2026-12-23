@@ -16,6 +16,7 @@ import httpx
 
 from app.core.resource_paths import resource_path
 from app.protocol.signing_parameters import RETRY_MS
+from app.security.hosted_grants import hosted_stream_tls_context
 from app.security.signing_parameter_publications import (
     CATALOG_LIMIT, KEYSET_LIMIT, OBJECT_LIMIT, ENGINE, PARAMETER_SCHEMA,
     PRODUCTION_TRUST_SHA256, PublicationRejected, canonical, sha256, closed,
@@ -50,7 +51,8 @@ class FixedDistribution:
         # aiter_bytes bounds decoded bytes even if the server uses compression.
         try:
             async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
-                async with httpx.AsyncClient(follow_redirects=False, timeout=10, trust_env=False) as client:
+                tls = await asyncio.to_thread(hosted_stream_tls_context)
+                async with httpx.AsyncClient(follow_redirects=False, timeout=10, trust_env=False, verify=tls) as client:
                     async with client.stream("GET", self.base + relative, headers={"Accept": "application/json, application/jose"}) as response:
                         response.raise_for_status()
                         require(response.status_code == 200)

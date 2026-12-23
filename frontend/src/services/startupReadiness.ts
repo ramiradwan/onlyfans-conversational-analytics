@@ -8,7 +8,7 @@ type Store = keyof z.infer<typeof responseSchema>;
 type Readiness = Record<Store, z.infer<typeof state> | 'checking'>;
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
-let session: { onUnauthorized: () => void; binding?: string; verifying?: boolean; recoveringInbox?: boolean } | null = null;
+let session: { onUnauthorized: () => void; binding?: string; verifying?: boolean } | null = null;
 let poll: AbortController | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 export const CHECK_INTERVAL_MS = 800;
@@ -37,8 +37,10 @@ function cancelPoll() {
 }
 
 function schedule() {
-  const ms = attempt >= 32 ? 10000 : session?.recoveringInbox ? CHECK_INTERVAL_MS
-    : [100, 250, 500, 1000][attempt] ?? 2000;
+  // A long pause would show the inbox later than it opens.
+  const opening = current?.inbox !== 'ready';
+  const ms = attempt >= (opening ? 100 : 32) ? 10000
+    : [100, 250, 500, opening ? 500 : 1000][attempt] ?? (opening ? 500 : 2000);
   attempt++;
   timer = setTimeout(check, Math.max(retryAt - Date.now(), Math.min(ms, ms * (0.95 + Math.random() / 10))));
 }
@@ -68,7 +70,6 @@ async function check() {
       const result = responseSchema.safeParse(await response.json());
       if (ownsPoll() && result.success) {
         retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready');
-        if (result.data.inbox === 'ready') owner.recoveringInbox = false;
         publish(result.data);
       }
     }
@@ -159,10 +160,7 @@ export function recheck(store: Store, status: 'starting' | 'unavailable') {
   cancelPoll();
   publish({ ...current, [store]: status });
   if (!bound) {
-    if (session && store === 'inbox') {
-      session.recoveringInbox = true;
-      attempt = 0;
-    }
+    if (session && store === 'inbox') attempt = 0;
     schedule();
   }
 }

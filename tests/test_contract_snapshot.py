@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import io
 import json
+import os
 import shutil
 from pathlib import Path
 from urllib.parse import urljoin
@@ -1009,3 +1011,141 @@ def test_trust_set_load_reads_only_verified_bytes() -> None:
         load_trust_set("production/../production/grant-profile-v1/trust-set.json")
     with pytest.raises(ContractsIntegrityError, match="not a vendored file: trust-set.json"):
         load_trust_set("trust-set.json")
+
+
+def _snapshot_copy(tmp_path: Path) -> Path:
+    snapshot = (tmp_path / "contracts").resolve()
+    shutil.copytree(ROOT, snapshot, ignore=shutil.ignore_patterns("__pycache__"))
+    return snapshot
+
+
+def _redirect(path: Path, outside: Path) -> None:
+    """Move a file or folder away and leave a link to it in its place."""
+    folder = path.is_dir()
+    path.rename(outside)
+    if folder and os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(path))
+        return
+    try:
+        path.symlink_to(outside, target_is_directory=folder)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("this account lacks the privilege to create links")
+
+
+def _when_hashed(monkeypatch, content: bytes, act) -> None:
+    """Act once, after these bytes were read and before their digest is known."""
+    sha256, pending = hashlib.sha256, [act]
+
+    def hashed(data=b"", **kwargs):
+        if data == content and pending:
+            pending.pop()()
+        return sha256(data, **kwargs)
+
+    monkeypatch.setattr(loader.hashlib, "sha256", hashed)
+
+
+def _record_opened(monkeypatch, *, refused: Path | None = None) -> list[Path]:
+    """Record what is opened, and fail instead of opening the refused path: a named pipe would wait for a writer."""
+    opened, open_file = [], io.open
+
+    def recorded(file, *args, **kwargs):
+        opened.append(file)
+        assert file != refused, f"opened {file}"
+        return open_file(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", recorded)
+    return opened
+
+
+@pytest.mark.contract_integrity
+def test_full_check_opens_each_file_once_and_resolves_each_folder_twice(monkeypatch) -> None:
+    files = [ROOT / entry["path"] for entry in json.loads((ROOT / "manifest.json").read_bytes())["files"]]
+    resolved, resolve = [], Path.resolve
+
+    def counted(path, *args, **kwargs):
+        resolved.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    opened = _record_opened(monkeypatch)
+    loader.verify_manifest(ROOT)
+
+    assert sorted(path for path in resolved if path != ROOT) == sorted(2 * list({path.parent for path in files} - {ROOT}))
+    assert sorted(path for path in opened if path != ROOT / "manifest.json") == sorted(files)
+
+
+@pytest.mark.contract_integrity
+@pytest.mark.parametrize("linked", ["file", "folder"])
+def test_full_check_refuses_a_link_that_leaves_the_snapshot(tmp_path: Path, linked) -> None:
+    snapshot = _snapshot_copy(tmp_path)
+    listed = snapshot / "schemas/common/v1/definitions.schema.json"
+    _redirect(listed if linked == "file" else listed.parent, tmp_path / "outside")
+    with pytest.raises(ContractsIntegrityError, match="escapes"):
+        loader.verify_manifest(snapshot)
+
+
+@pytest.mark.contract_integrity
+@pytest.mark.parametrize("kind", ["folder", "fifo"])
+def test_full_check_refuses_a_listed_file_that_is_not_regular_without_opening_it(tmp_path: Path, monkeypatch, kind) -> None:
+    if kind == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("this platform has no named pipes in the file system")
+    snapshot = _snapshot_copy(tmp_path)
+    listed = snapshot / "schemas/common/v1/definitions.schema.json"
+    listed.unlink()
+    listed.mkdir() if kind == "folder" else os.mkfifo(listed)
+    opened = _record_opened(monkeypatch, refused=listed)
+    with pytest.raises(ContractsIntegrityError, match="missing vendored file: schemas/common/v1/definitions.schema.json"):
+        loader.verify_manifest(snapshot)
+    assert snapshot / "manifest.json" in opened
+
+
+@pytest.mark.contract_integrity
+def test_full_check_refuses_a_file_that_grows_after_its_content_was_read(tmp_path: Path, monkeypatch) -> None:
+    snapshot = _snapshot_copy(tmp_path)
+    listed = snapshot / "schemas/common/v1/definitions.schema.json"
+
+    def grow():
+        with listed.open("ab") as file:
+            file.write(b" ")
+
+    _when_hashed(monkeypatch, listed.read_bytes(), grow)
+    with pytest.raises(ContractsIntegrityError, match="size mismatch: schemas/common/v1/definitions.schema.json"):
+        loader.verify_manifest(snapshot)
+
+
+@pytest.mark.contract_integrity
+def test_full_check_refuses_a_file_replaced_by_one_of_another_size_after_its_content_was_read(tmp_path: Path, monkeypatch) -> None:
+    snapshot = _snapshot_copy(tmp_path)
+    listed = snapshot / "schemas/common/v1/definitions.schema.json"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(listed.read_bytes() + b" ")
+    open_file = io.open
+
+    class ReplacedWhenClosed(io.FileIO):
+        """Windows doesn't let an open file be replaced."""
+
+        def close(self):
+            super().close()
+            if replacement.exists():
+                replacement.replace(listed)
+
+    monkeypatch.setattr(io, "open", lambda file, *args, **kwargs: (
+        ReplacedWhenClosed(file) if file == listed else open_file(file, *args, **kwargs)))
+    with pytest.raises(ContractsIntegrityError, match="size mismatch: schemas/common/v1/definitions.schema.json"):
+        loader.verify_manifest(snapshot)
+    assert not replacement.exists()
+
+
+@pytest.mark.contract_integrity
+def test_full_check_refuses_a_folder_redirected_after_its_files_were_read(tmp_path: Path, monkeypatch) -> None:
+    snapshot = _snapshot_copy(tmp_path)
+    last = json.loads((snapshot / "manifest.json").read_bytes())["files"][-1]["path"]
+    folder = snapshot / "schemas/common/v1"
+    assert last > "schemas/common/v1/"
+    _when_hashed(monkeypatch, (snapshot / last).read_bytes(), lambda: _redirect(folder, tmp_path / "outside"))
+    with pytest.raises(ContractsIntegrityError, match="contract folder changed during the check: v1"):
+        loader.verify_manifest(snapshot)

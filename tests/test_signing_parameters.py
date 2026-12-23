@@ -16,7 +16,7 @@ from app.security.signing_parameter_publications import (
     PublicationRejected, canonical, decode, verify_keyset, verify_catalog, verify_object,
     validate_trust, monotonic, checkpoint,
 )
-from app.services.signing_parameters import SigningParameterService, DistributionUnavailable
+from app.services.signing_parameters import FixedDistribution, SigningParameterService, DistributionUnavailable
 
 from tests.wait_support import TEST_WAIT_SECONDS
 
@@ -314,3 +314,35 @@ def test_auth_store_checkpoint_row_is_authoritative(tmp_path):
         connection.execute("DELETE FROM signing_publication_authority")
     with pytest.raises(PublicationRejected):
         store.load()
+
+
+def test_distribution_reads_share_one_tls_context_built_off_the_event_loop(monkeypatch):
+    import ssl
+    import httpx
+    from app.security.hosted_grants import hosted_stream_tls_context
+
+    built, used = [], []
+    create = ssl.create_default_context
+
+    def counted(*args, **kwargs):
+        built.append((threading.get_ident(), create(*args, **kwargs)))
+        return built[-1][1]
+
+    async def answer(transport, request):
+        used.append(transport._pool._ssl_context)
+        return httpx.Response(200, content=b"{}")
+
+    async def read_twice():
+        distribution = FixedDistribution()
+        assert [await distribution.read("catalog.jws", 10) for _ in range(2)] == [b"{}", b"{}"]
+        return threading.get_ident()
+
+    monkeypatch.setattr(ssl, "create_default_context", counted)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    hosted_stream_tls_context.cache_clear()
+    event_loop_thread = asyncio.run(read_twice())
+    assert len(built) == 1
+    builder, context = built[0]
+    assert builder != event_loop_thread
+    assert used == [context, context]
+    assert context.verify_mode is ssl.CERT_REQUIRED and context.check_hostname

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -127,6 +128,17 @@ def _valid_relative_path(value: str) -> bool:
     )
 
 
+def _files_below(folder: Path | str, relative: str) -> Iterator[str]:
+    """Paths of the files below a folder, from one listing per folder. Links to folders are not followed."""
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            path = f"{relative}/{entry.name}"
+            if entry.is_dir(follow_symlinks=False):
+                yield from _files_below(entry.path, path)
+            elif entry.is_file():
+                yield path
+
+
 def verify_manifest(root: Path | None = None) -> dict[str, Any]:
     """Verify every manifest-listed byte and return the manifest.
 
@@ -153,6 +165,7 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
     ):
         raise ContractsIntegrityError("manifest.json has an invalid selection")
     seen: set[str] = set()
+    folders: dict[Path, Path] = {}
     for entry in entries:
         if (
             not isinstance(entry, dict)
@@ -168,7 +181,20 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
         ):
             raise ContractsIntegrityError("manifest contains an invalid file entry")
         relative = entry["path"]
-        candidate = (contract_root / relative).resolve()
+        candidate = contract_root / relative
+        # A path leaves the root only through a link: its folder is resolved before the
+        # first and after the last file, the file itself only if it is a link.
+        folder = folders.get(candidate.parent)
+        if folder is None:
+            folder = folders[candidate.parent] = candidate.parent.resolve()
+        candidate = folder / candidate.name
+        try:
+            mode = candidate.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                candidate = candidate.resolve()
+                mode = candidate.lstat().st_mode
+        except OSError:
+            mode = 0
         try:
             candidate.relative_to(contract_root)
         except ValueError as exc:
@@ -176,25 +202,26 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
         if relative in seen:
             raise ContractsIntegrityError(f"duplicate manifest entry: {relative}")
         seen.add(relative)
-        if not candidate.is_file():
+        if not stat.S_ISREG(mode):
             raise ContractsIntegrityError(f"missing vendored file: {relative}")
-        digest = _sha256(candidate)
-        if digest != entry.get("sha256"):
+        with candidate.open("rb", buffering=0) as file:
+            digest = hashlib.sha256(file.readall()).hexdigest()
+            size = os.fstat(file.fileno()).st_size
+        if digest != entry["sha256"]:
             raise ContractsIntegrityError(f"digest mismatch: {relative}")
-        size = candidate.stat().st_size
-        if size != entry.get("size"):
+        # The path can lead to another file than the one that was read.
+        if size != entry["size"] or candidate.stat().st_size != entry["size"]:
             raise ContractsIntegrityError(f"size mismatch: {relative}")
+    for folder, resolved in folders.items():
+        if folder.resolve() != resolved:
+            raise ContractsIntegrityError(f"contract folder changed during the check: {folder.name}")
     if [entry["path"] for entry in entries] != sorted(seen):
         raise ContractsIntegrityError("manifest paths are not sorted")
     for selected in export_set:
         selected_root = contract_root / selected
         if not selected_root.is_dir():
             raise ContractsIntegrityError(f"selected export is missing: {selected}")
-        actual = {
-            path.relative_to(contract_root).as_posix()
-            for path in selected_root.rglob("*")
-            if path.is_file()
-        }
+        actual = set(_files_below(selected_root, selected))
         expected = {path for path in seen if path == selected or path.startswith(f"{selected}/")}
         if actual != expected:
             difference = sorted(actual ^ expected)
